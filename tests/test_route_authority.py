@@ -36,6 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from goldenswing.execution.mt5_runner import (
+    DESK_ORDER_ROUTES,
     LIVE_ORDER_ROUTES,
     MT5Runner,
 )
@@ -111,12 +112,15 @@ def test_route_audit_completeness_both_directions():
         f"routes named in the runner but not declared live: "
         f"{sorted(literals - table)}")
     # Every live route is reachable: a call-site literal, the
-    # playbook map, or the connected-routes map (hot_scalp and
-    # arrival_zone ride routes the registry does not name).
+    # playbook map, the connected-routes map (hot_scalp and
+    # arrival_zone ride routes the registry does not name), or
+    # the v0.3 desk routes (named dynamically as desk_<desk>
+    # at the seam, census4 slice B).
     reachable = literals | {
         order_route_for(spec.name) or spec.name
         for spec in PLAYBOOK_REGISTRY} \
-        | set(CONNECTED_ORDER_ROUTES.values())
+        | set(CONNECTED_ORDER_ROUTES.values()) \
+        | set(DESK_ORDER_ROUTES)
     assert table <= reachable, (
         f"live routes no call site can reach: "
         f"{sorted(table - reachable)}")

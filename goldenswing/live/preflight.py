@@ -116,6 +116,10 @@ def _tf_checks(snap: dict) -> list[Check]:
         return [Check("timeframes", FAIL,
                       "expected TF list EMPTY — no warm clock "
                       "can be proven")]
+    if len(set(expected)) != len(expected):
+        return [Check("timeframes", FAIL,
+                      "expected TF list carries duplicates — "
+                      "warm clocks double-counted")]
     if any(not tf.strip() for tf in expected):
         return [Check("timeframes", FAIL,
                       "expected TF list carries blank names — "
@@ -182,6 +186,17 @@ def _warmup_checks(snap: dict) -> list[Check]:
                 or not isinstance(name, str) or not name.strip():
             not_warmed.append(name if isinstance(name, str)
                               and name.strip() else "?")
+    names = [row.get("playbook").strip() for row in report
+             if isinstance(row, dict)
+             and isinstance(row.get("playbook"), str)
+             and row.get("playbook").strip()]
+    if len(set(names)) != len(names):
+        # 129 copies of one warmed playbook read "129/129
+        # warmed" while the rest of the roster never ran.
+        return [Check("warmup", FAIL,
+                      f"warm report carries duplicate playbooks "
+                      f"({len(names)} rows, {len(set(names))} "
+                      f"distinct) — roster warm state unproven")]
     if not_warmed:
         return [Check("warmup", FAIL,
                       f"{len(report) - len(not_warmed)}/{len(report)} "
@@ -414,6 +429,9 @@ def _export_fx_checks(snap: dict) -> list[Check]:
         return [Check("export_fx", WARN,
                       "/export_fx registered, args parse, "
                       "symbol count unreadable")]
+    if symbols > 100_000:
+        return [Check("export_fx", FAIL,
+                      f"/export_fx symbol count corrupt: {symbols}")]
     if symbols < 1:
         return [Check("export_fx", FAIL,
                       "/export_fx registered but exports "
@@ -431,7 +449,8 @@ def _registry_checks(snap: dict) -> list[Check]:
     executing = _exact_int(reg.get("executing"))
     if total is None or executing is None:
         return [Check("registry", WARN, "registry counts unavailable")]
-    if total <= 0 or executing < 0 or executing > total:
+    if total <= 0 or total > 100_000 or executing < 0 \
+            or executing > total:
         return [Check("registry", FAIL,
                       f"registry counts corrupt: {executing}/{total} "
                       "executing — roster truth unproven")]
@@ -445,6 +464,12 @@ def _registry_checks(snap: dict) -> list[Check]:
                       f"{executing}/{total} executing; disabled "
                       "list unreadable")]
     if disabled:
+        if len(set(disabled)) != len(disabled) \
+                or any(not d.strip() for d in disabled):
+            return [Check("registry", FAIL,
+                          f"{executing}/{total} executing; "
+                          f"disabled list carries duplicates/"
+                          f"blanks — roster truth unproven")]
         return [Check("registry", WARN,
                       f"{executing}/{total} executing; disabled: "
                       f"{', '.join(disabled)}")]

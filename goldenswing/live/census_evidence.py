@@ -187,16 +187,18 @@ def _pattern_dict(inst, frame: pd.DataFrame) -> dict:
         "target": _num(getattr(inst, "target", None))}
 
 
-def _block_dict(b: dict, frame: pd.DataFrame) -> dict:
+def _block_dict(b: dict, frame: pd.DataFrame,
+                offset: int = 0) -> dict:
     idx = _exact_int(b.get("bar_index"))
+    pos = idx + offset if idx is not None else None
     return {
         "kind": _str_or_none(b.get("kind")),
         "direction": _exact_int(b.get("direction"),
-                                allowed=(-1, 0, 1)),
+                                allowed=(-1, 1)),
         "top": _num(b.get("top")), "bottom": _num(b.get("bottom")),
         "level": _num(b.get("level")),
-        "bar_ts": (str(frame.index[idx])
-                   if idx is not None and 0 <= idx < len(frame)
+        "bar_ts": (str(frame.index[pos])
+                   if pos is not None and 0 <= pos < len(frame)
                    else None)}
 
 
@@ -216,12 +218,39 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
         return _unavailable("no bars to evaluate")
     active = getattr(last, "active", None)
     event = getattr(last, "event", None)
+
+    def _sound_pattern(inst):
+        # A counted pattern is a real producer shape: known
+        # kind/direction/status, positive levels.  Junk rows
+        # (direction 0, forged kind, negative neckline) were
+        # recorded and counted as active patterns.
+        d = _pattern_dict(inst, frame)
+        kinds = {"head_shoulders": -1, "double_top": -1,
+                 "inv_head_shoulders": 1, "double_bottom": 1}
+        if kinds.get(d["kind"]) != d["direction"] \
+                or d["status"] not in ("active", "broken") \
+                or any(d[k] is None or d[k] <= 0 for k in
+                       ("neckline", "extreme", "target")):
+            return None
+        return d
+
+    rows, seen = [], set()
+    if isinstance(active, (list, tuple)):
+        for inst in active:
+            d = _sound_pattern(inst)
+            if d is None:
+                continue
+            key = tuple(d[k] for k in (
+                "kind", "direction", "status", "formed_bar_ts",
+                "neckline", "extreme", "target"))
+            if key in seen:  # same pattern counted twice
+                continue
+            seen.add(key)
+            rows.append(d)
     return {
         "status": "recorded",
-        "active": [_pattern_dict(p, frame)
-                   for p in active] if isinstance(
-                       active, (list, tuple)) else [],
-        "event": (_pattern_dict(event, frame)
+        "active": rows,
+        "event": (_sound_pattern(event)
                   if event is not None else None)}
 
 
@@ -282,24 +311,50 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
         return dict(un), dict(un)
     positional = frame.reset_index(drop=True)
 
-    def _snap(blocks) -> dict:
+    # The helpers tail(lookback=60) internally, so their
+    # bar_index is relative to that tail — mapping it straight
+    # onto a longer frame stamped every freshest block with a
+    # bar up to (len-60) bars too old.
+    window = min(len(frame), 60)
+    offset = len(frame) - window
+
+    def _snap(blocks, kinds) -> dict:
         if not isinstance(blocks, (list, tuple)):
             return _unavailable("block detector produced no read")
-        valid = []
+        valid, seen = [], set()
         for b in blocks:
             if not isinstance(b, dict):
                 continue
             top, bottom = _num(b.get("top")), _num(b.get("bottom"))
-            if top is None or bottom is None or top < bottom:
+            level = _num(b.get("level"))
+            kind = b.get("kind")
+            direction = _exact_int(b.get("direction"),
+                                   allowed=(-1, 1))
+            idx = _exact_int(b.get("bar_index"))
+            if top is None or bottom is None or bottom <= 0 \
+                    or top < bottom or kind not in kinds \
+                    or direction is None \
+                    or kinds[kind] not in (None, direction) \
+                    or idx is None or not 0 <= idx < window \
+                    or (level is not None
+                        and not bottom <= level <= top):
                 continue
+            key = (kind, direction, top, bottom, level, idx)
+            if key in seen:  # duplicate row, counted once
+                continue
+            seen.add(key)
             valid.append(b)
+        valid.sort(key=lambda b: _exact_int(b.get("bar_index")),
+                   reverse=True)
         return {"status": "recorded", "count": len(valid),
-                "freshest": [_block_dict(b, frame)
+                "freshest": [_block_dict(b, frame, offset)
                              for b in valid[:_MAX_BLOCKS]]}
     return (_section(lambda: _snap(
-                _live_patterns.breaker_blocks(positional))),
+                _live_patterns.breaker_blocks(positional),
+                {"breaker": None})),
             _section(lambda: _snap(
-                _live_patterns.mitigation_blocks(positional))))
+                _live_patterns.mitigation_blocks(positional),
+                {"bullish_ob": 1, "bearish_ob": -1})))
 
 
 def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
@@ -384,23 +439,37 @@ def _taxonomy(frame) -> list:
     hits = detect_named_patterns(frame, window=_TAXONOMY_WINDOW)
     if not isinstance(hits, (list, tuple)):
         return []
-    out = []
+    out, seen = [], set()
     for hit in hits:
         if not isinstance(hit, dict):
             continue
         name = _str_or_none(hit.get("name"))
         direction = _exact_int(hit.get("direction"),
                                allowed=(-1, 0, 1))
-        if name is None or direction is None:
+        bar_index = _exact_int(hit.get("bar_index"))
+        bars_ago = _exact_int(hit.get("bars_ago"))
+        # Producer bounds: completing bar inside the frame,
+        # age inside the taxonomy window.  Negative/huge ages
+        # and duplicate hits inflated the recorded census.
+        if name is None or direction is None \
+                or any(ch.isspace() for ch in name) \
+                or bar_index is None \
+                or not 0 <= bar_index < len(frame) \
+                or bars_ago is None \
+                or not 0 <= bars_ago < _TAXONOMY_WINDOW:
             continue
+        key = (name, direction, bar_index, bars_ago)
+        if key in seen:
+            continue
+        seen.add(key)
         # Only the producer's own fields ride the record; a
         # junk extra field (inf/object) must not leak into
         # the journaled snapshot.
         out.append({
             "name": name, "direction": direction,
-            "bar_index": _exact_int(hit.get("bar_index")),
+            "bar_index": bar_index,
             "bar_ts": _str_or_none(hit.get("bar_ts")),
-            "bars_ago": _exact_int(hit.get("bars_ago"))})
+            "bars_ago": bars_ago})
     return out
 
 

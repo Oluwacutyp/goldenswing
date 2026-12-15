@@ -136,6 +136,16 @@ def _pos(v):
     return f if f is not None and 0 < f <= 1e15 else None
 
 
+def _clean_text(v: str) -> str:
+    """Journal text with no lone surrogates: a surrogate
+    detail crashed the first strict utf-8 encode downstream
+    (console/Telegram/report) — degrade at the seam."""
+    if not any(0xD800 <= ord(c) <= 0xDFFF for c in v):
+        return v
+    from ..finite import _clean_str
+    return _clean_str(v)
+
+
 def _canonical_name(v) -> str:
     """One producer, one name: case/whitespace/separator
     variants are the same voice (" Age " argued with a
@@ -145,7 +155,7 @@ def _canonical_name(v) -> str:
     if type(v) is not str:
         return "unknown"
     name = "_".join(
-        v.strip().lower().replace("-", " ").split())
+        _clean_text(v).strip().lower().replace("-", " ").split())
     if not name or len(name) > _MAX_NAME:
         return "unknown"
     return name
@@ -164,7 +174,7 @@ def _weight_key(k):
 
 
 def _detail(v) -> str:
-    return v[:_MAX_DETAIL] if type(v) is str else ""
+    return _clean_text(v[:_MAX_DETAIL]) if type(v) is str else ""
 
 
 def _evidence_items(evidence) -> list:
@@ -271,6 +281,8 @@ class Evidence:
                 and self.name == _canonical_name(self.name)
                 and type(self.detail) is str
                 and len(self.detail) <= _MAX_DETAIL
+                and self.detail == _clean_text(self.detail)
+                and self.name == _clean_text(self.name)
                 and type(self.value) is float
                 and -1.0 <= self.value <= 1.0
                 and type(self.force) is float
@@ -312,6 +324,8 @@ def _sound_evidence(ev) -> Evidence:
             and ev.name == _canonical_name(ev.name) \
             and type(ev.detail) is str \
             and len(ev.detail) <= _MAX_DETAIL \
+            and ev.detail == _clean_text(ev.detail) \
+            and ev.name == _clean_text(ev.name) \
             and type(ev.value) is float \
             and -1.0 <= ev.value <= 1.0 \
             and type(ev.force) is float \
@@ -377,15 +391,26 @@ class EvidenceWeights:
         name = _canonical_name(name)
         if name == "age":
             return 0.0  # time never argues, whatever persisted
-        if not isinstance(self.weights, dict):
-            return 1.0
-        if name in self.weights:
-            raw = self.weights[name]
+        # Stored fields, never properties: an uninitialized or
+        # subclass-forged weights object is plain voice, and a
+        # dict subclass that lies through __contains__/items
+        # is snapshotted plain or abstains.
+        stored = self.__dict__.get("weights") \
+            if isinstance(self.__dict__, dict) else None
+        if type(stored) is not dict:
+            if not isinstance(stored, dict):
+                return 1.0
+            try:
+                stored = dict(islice(stored.items(), 1000))
+            except Exception:  # noqa: BLE001 — unreadable dict
+                return 1.0
+        if name in stored:
+            raw = stored[name]
         else:
             # Forged in after construction under a variant
             # spelling: still the same producer's weight.
             raw = 1.0
-            for k, v in islice(self.weights.items(), 1000):
+            for k, v in islice(stored.items(), 1000):
                 if _weight_key(k) == name:
                     raw = v
                     break
@@ -427,8 +452,9 @@ class EvidenceWeights:
         items = _evidence_items(evidence)
         if not items:
             return {}
-        if not isinstance(self.weights, dict):
-            self.weights = dict(DEFAULT_WEIGHTS)
+        if type(self.__dict__.get("weights")) is not dict:
+            object.__setattr__(
+                self, "weights", dict(DEFAULT_WEIGHTS))
         by_name: dict[str, list[float]] = {}
         for item in items:
             if not isinstance(item, Evidence):
@@ -437,17 +463,23 @@ class EvidenceWeights:
             if ev.name == "age":
                 continue  # time never learns a voice
             by_name.setdefault(ev.name, []).append(ev.value)
-        if not by_name:
-            return {}  # nothing learnable: no outcome counted
+        if not by_name or all(
+                v == 0.0 for values in by_name.values()
+                for v in values):
+            return {}  # nothing argued: no outcome counted
         deltas: dict[str, float] = {}
         for name, values in by_name.items():
-            w = self.weight(name)
+            # Unbound: a subclass weight() must not teach.
+            w = EvidenceWeights.weight(self, name)
             step = rate * err * (sum(values) / len(values))
             new = max(WEIGHT_MIN, min(WEIGHT_MAX, w + step))
             if new != w:
-                self.weights[name] = new
+                self.__dict__["weights"][name] = new
                 deltas[name] = round(new - w, 4)
-        self.outcomes = (_count(self.outcomes) or 0) + 1
+        object.__setattr__(
+            self, "outcomes",
+            min(10 ** 9, (_count(
+                self.__dict__.get("outcomes")) or 0) + 1))
         return deltas
 
     def to_dict(self) -> dict:
@@ -455,13 +487,21 @@ class EvidenceWeights:
         # in-memory dict must not write NaN/extremes to disk
         # for the next restart to inherit.
         weights: dict[str, float] = {}
-        if isinstance(self.weights, dict):
-            for k in islice(self.weights, 1000):
+        stored = self.__dict__.get("weights") \
+            if isinstance(self.__dict__, dict) else None
+        if isinstance(stored, dict):
+            try:
+                keys = list(islice(stored, 1000))
+            except Exception:  # noqa: BLE001 — unreadable dict
+                keys = []
+            for k in keys:
                 name = _weight_key(k)
                 if name is not None:
-                    weights.setdefault(name, self.weight(name))
+                    weights.setdefault(
+                        name, EvidenceWeights.weight(self, name))
         return {"weights": weights,
-                "outcomes": _count(self.outcomes) or 0}
+                "outcomes": _count(
+                    self.__dict__.get("outcomes")) or 0}
 
     @classmethod
     def from_dict(cls, d: dict | None) -> EvidenceWeights:
@@ -518,25 +558,31 @@ class ValidityState:
             if lo is not None else _logit(self.prior))
         if _count(self.bars_judged) is None:
             self.bars_judged = 0
+        # Copies, never aliases: mutating the caller's list
+        # or mover/history dicts must not rewrite the state.
         self.last_evidence = (
-            self.last_evidence[:_MAX_EVIDENCE]
-            if isinstance(self.last_evidence, list) else [])
-        self.last_movers = (
-            self.last_movers[:_MAX_EVIDENCE]
-            if isinstance(self.last_movers, list) else [])
-        self.history = (self.history[-200:]
-                        if isinstance(self.history, list)
-                        else [])
+            [_sound_evidence(e)
+             for e in self.last_evidence[:_MAX_EVIDENCE]
+             if isinstance(e, Evidence)]
+            if isinstance(self.last_evidence, (list, tuple))
+            else [])
+        self.last_movers = _sound_movers(self.last_movers)
+        self.history = (
+            [dict(h) for h in self.history[-200:]
+             if isinstance(h, dict)]
+            if isinstance(self.history, (list, tuple)) else [])
 
     def _log_odds(self) -> float:
         """Current log-odds, revalidated: forged/persisted
         extremes are capped so a breach can always collapse
         the state, and a corrupt value falls back to the
         (sanitized) prior, never to a parsed string."""
-        lo = _fin(self.log_odds)
+        fields = self.__dict__ if isinstance(
+            self.__dict__, dict) else {}
+        lo = _fin(fields.get("log_odds"))
         return (max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, lo))
                 if lo is not None
-                else _logit(_prior(self.prior)))
+                else _logit(_prior(fields.get("prior"))))
 
     @property
     def conviction(self) -> float:
@@ -559,17 +605,47 @@ class ValidityState:
         return cls(prior=min(0.9, max(0.4, s / 100.0)))
 
     def to_dict(self) -> dict:
+        # Stored fields via unbound reads: a subclass
+        # conviction/alive property must not journal a keep,
+        # and forged movers never persist as NaN/objects.
+        fields = self.__dict__ if isinstance(
+            self.__dict__, dict) else {}
+        lo = ValidityState._log_odds(self)
+        conv = _sigmoid(lo)
         return {
-            "prior": round(_prior(self.prior), 4),
-            "conviction": round(self.conviction, 4),
-            "log_odds": round(self._log_odds(), 4),
-            "bars_judged": _count(self.bars_judged) or 0,
-            "alive": bool(self.alive),
-            "movers": (list(islice(self.last_movers,
-                                    _MAX_EVIDENCE))
-                       if isinstance(self.last_movers,
-                                     (list, tuple)) else []),
+            "prior": round(_prior(fields.get("prior")), 4),
+            "conviction": round(conv, 4),
+            "log_odds": round(lo, 4),
+            "bars_judged": _count(fields.get("bars_judged")) or 0,
+            "alive": conv >= KILL_CONVICTION,
+            "movers": _sound_movers(fields.get("last_movers")),
         }
+
+
+def _sound_movers(movers) -> list:
+    """Movers as bounded, finite, copied dicts: forged
+    aggregates (NaN contribution, object detail, surrogate
+    text) never journal or persist, and the copies break
+    aliasing with the caller's dicts."""
+    out = []
+    if not isinstance(movers, (list, tuple)):
+        return out
+    for m in islice(movers, _MAX_EVIDENCE):
+        if type(m) is not dict:
+            continue
+        contrib = _fin(m.get("contribution"))
+        value = _fin(m.get("value"))
+        if contrib is None or value is None:
+            continue
+        weight = _fin(m.get("weight"))
+        out.append({
+            "name": _canonical_name(m.get("name")),
+            "value": max(-1.0, min(1.0, value)),
+            "weight": (max(0.0, min(4.0, weight))
+                       if weight is not None else 0.0),
+            "contribution": max(-44.0, min(44.0, contrib)),
+            "detail": _detail(m.get("detail"))})
+    return out
 
 
 @dataclass
@@ -587,55 +663,26 @@ class Verdict:
         # Alive is derived, never asserted over a corrupt
         # conviction (NaN + alive=True journaled a keep).
         self.alive = self.conviction >= KILL_CONVICTION
-        self.movers = (list(islice(self.movers, _MAX_EVIDENCE))
-                       if isinstance(self.movers,
-                                     (list, tuple)) else [])
+        self.movers = _sound_movers(self.movers)
         self.evidence = (
-            list(islice(self.evidence, _MAX_EVIDENCE))
+            [_sound_evidence(e)
+             for e in islice(self.evidence, _MAX_EVIDENCE)
+             if isinstance(e, Evidence)]
             if isinstance(self.evidence, (list, tuple)) else [])
-        if type(self.detail) is not str:
-            self.detail = ""
+        self.detail = _detail(self.detail) \
+            if type(self.detail) is str else ""
 
     def _conviction(self) -> float:
-        conv = _fin(self.conviction)
+        fields = self.__dict__ if isinstance(
+            self.__dict__, dict) else {}
+        conv = _fin(fields.get("conviction"))
         return max(0.0, min(1.0, conv)) if conv is not None \
             else 0.0
 
     def _sound_movers(self) -> list:
-        out = []
-        movers = self.movers if isinstance(
-            self.movers, (list, tuple)) else []
-        for m in islice(movers, _MAX_EVIDENCE):
-            if not isinstance(m, dict):
-                continue
-            # Fast path: mover already in sound shape (the
-            # rejudge-built shape) — validation below is the
-            # identity on it; callers only read.
-            _c = m.get("contribution")
-            _v = m.get("value")
-            _w = m.get("weight")
-            if (type(_c) is float and -44.0 <= _c <= 44.0
-                    and type(_v) is float and -1.0 <= _v <= 1.0
-                    and type(_w) is float and 0.0 < _w <= 4.0
-                    and type(m.get("name")) is str
-                    and m["name"] == _canonical_name(m["name"])
-                    and type(m.get("detail")) is str
-                    and len(m["detail"]) <= _MAX_DETAIL):
-                out.append(m)
-                continue
-            contrib = _fin(m.get("contribution"))
-            value = _fin(m.get("value"))
-            if contrib is None or value is None:
-                continue
-            weight = _fin(m.get("weight"))
-            out.append({
-                "contribution": max(-44.0, min(44.0, contrib)),
-                "value": max(-1.0, min(1.0, value)),
-                "name": _canonical_name(m.get("name")),
-                "weight": (max(0.0, min(4.0, weight))
-                           if weight is not None else 0.0),
-                "detail": _detail(m.get("detail"))})
-        return out
+        fields = self.__dict__ if isinstance(
+            self.__dict__, dict) else {}
+        return _sound_movers(fields.get("movers"))
 
     def kill_detail(self) -> str:
         """The journal line for a kill: the actual evidence."""
@@ -705,14 +752,20 @@ def rejudge(state: ValidityState, evidence: list,
         Evidence(name,
                  sum(e.value for e in evs) / len(evs),
                  next((e.detail for e in evs if e.detail), ""),
-                 max(evs, key=lambda e: abs(e.force)).force)
+                 # Strongest force wins; an equal-and-opposite
+                 # tie fails closed (the kill fact is not
+                 # outvoted by list order).
+                 max(evs, key=lambda e: (
+                     abs(e.force), -e.force)).force)
         for name, evs in by_name.items()]
     total_w = 0.0
     weighted = 0.0
     force = 0.0
     movers = []
     for ev in evidence:
-        w = weights.weight(ev.name)
+        # Unbound: a subclass weight() returning 0 for kill
+        # evidence must not suppress erosion.
+        w = EvidenceWeights.weight(weights, ev.name)
         contrib = w * float(ev.value)
         total_w += w
         weighted += contrib
@@ -725,25 +778,51 @@ def rejudge(state: ValidityState, evidence: list,
             "detail": ev.detail})
     accum = (weighted / math.sqrt(total_w)
              if total_w > 0 else 0.0)
-    state.prior = _prior(state.prior)
-    state.log_odds = max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, (
-        DECAY * state._log_odds() + GAIN * accum + force)))
-    state.bars_judged = (_count(state.bars_judged) or 0) + 1
-    state.last_evidence = list(evidence)
+    fields = state.__dict__ if isinstance(
+        state.__dict__, dict) else {}
+    pre_lo = ValidityState._log_odds(state)
+    new_lo = max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, (
+        DECAY * pre_lo + GAIN * accum + force)))
+    if _sigmoid(pre_lo) < KILL_CONVICTION:
+        # Dead is terminal for the state: neutral decay
+        # toward 0.5 (or a supportive bar after the caller
+        # crashed before its terminal transition) must never
+        # resurrect a collapsed setup.  Further erosion is
+        # still journaled; recovery above the floor is not.
+        new_lo = min(new_lo, pre_lo)
+    object.__setattr__(state, "prior", _prior(fields.get("prior")))
+    object.__setattr__(state, "log_odds", new_lo)
+    object.__setattr__(
+        state, "bars_judged",
+        min(10 ** 9, (_count(fields.get("bars_judged")) or 0) + 1))
+    object.__setattr__(state, "last_evidence", list(evidence))
     movers.sort(key=lambda m: -abs(m["contribution"]))
-    state.last_movers = movers
-    conv = state.conviction
+    # Copies: mutating the verdict's movers must not rewrite
+    # the state's journaled movers (and vice versa).
+    object.__setattr__(
+        state, "last_movers", [dict(m) for m in movers])
+    conv = _sigmoid(new_lo)
     verdict = Verdict(
         conviction=conv, alive=conv >= KILL_CONVICTION,
         movers=movers, evidence=list(evidence), detail="")
     verdict.detail = (verdict.keep_detail() if verdict.alive
                       else verdict.kill_detail())
-    if not isinstance(state.history, list):
-        state.history = []
-    elif len(state.history) > 199:
-        state.history = state.history[-199:]
-    state.history.append({
-        "bars_judged": state.bars_judged,
+    history = fields.get("history")
+    if type(history) is not list:
+        # A list subclass that raises on append (or junk)
+        # cannot crash the judgment after conviction moved.
+        try:
+            history = [dict(h) for h in islice(
+                history, 200) if isinstance(h, dict)] \
+                if isinstance(history, (list, tuple)) else []
+        except Exception:  # noqa: BLE001 — unreadable history
+            history = []
+    elif len(history) > 199:
+        history = [dict(h) if isinstance(h, dict) else h
+                   for h in history[-199:]]
+    object.__setattr__(state, "history", history)
+    history.append({
+        "bars_judged": state.__dict__["bars_judged"],
         "conviction": round(conv, 4),
         "alive": verdict.alive,
         "top_mover": movers[0]["name"] if movers else None})
@@ -772,9 +851,32 @@ _PRODUCERS: list = []
 
 
 def register_producer(fn):
-    if callable(fn):
+    try:
+        duplicate = any(fn is known for known in _PRODUCERS)
+    except Exception:  # noqa: BLE001 — forged registry
+        duplicate = True
+    if callable(fn) and not duplicate:
         _PRODUCERS.append(fn)
     return fn
+
+
+def _ctx_snapshot(ctx: dict) -> dict:
+    """Per-producer context copy: nested frames are copied
+    too, so a producer cannot rewrite the bars/direction a
+    later producer reads."""
+    snap = dict(ctx)
+    frames = snap.get("frames")
+    if isinstance(frames, dict):
+        copied = {}
+        for tf, frame in islice(frames.items(), 32):
+            if isinstance(frame, dict):
+                copied[tf] = {
+                    k: (list(v) if isinstance(v, list) else v)
+                    for k, v in islice(frame.items(), 16)}
+            else:
+                copied[tf] = frame
+        snap["frames"] = copied
+    return snap
 
 
 def producers() -> list:
@@ -787,10 +889,21 @@ def gather_evidence(ctx: dict) -> list:
     evidence against the setup."""
     if not isinstance(ctx, dict):
         return []
+    # Snapshot: a producer mutating ctx must not rewrite the
+    # context later producers (or the caller) read — a vandal
+    # producer flipped direction/price for the breach read.
+    try:
+        ctx = dict(ctx)
+    except Exception:  # noqa: BLE001 — unreadable ctx abstains
+        return []
     out: list = []
-    for fn in tuple(_PRODUCERS):
+    try:
+        registry = tuple(_PRODUCERS)
+    except Exception:  # noqa: BLE001 — forged registry
+        registry = ()
+    for fn in registry:
         try:
-            ev = fn(ctx)
+            ev = fn(_ctx_snapshot(ctx))
         except Exception:  # noqa: BLE001 — producer abstains;
             # a crashed read is not evidence against the setup
             ev = None
@@ -978,7 +1091,7 @@ def _structure(ctx: dict):
         tf, arrays = "H4", _frame_arrays(frames.get("H4"))
     else:
         tf = _entry_tf(ctx)
-        arrays = _entry_arrays(ctx, fallback=True)
+        arrays = _entry_arrays(ctx, fallback=False)
     highs = arrays.get("high") if arrays else None
     lows = arrays.get("low") if arrays else None
     if not highs or not lows or len(highs) < 40:
@@ -1018,7 +1131,9 @@ def _opposing_displacement(ctx: dict):
     is failing.  ``kind`` in ctx selects the reading; absent
     kind reads as limit (the resting-order default)."""
     tf = _entry_tf(ctx)
-    arrays = _entry_arrays(ctx, fallback=True)
+    # Own clock only: H1 bodies journaled as an M5 read are
+    # wrong-clock evidence (owner: own trigger clock).
+    arrays = _entry_arrays(ctx, fallback=False)
     o = arrays.get("open") if arrays else None
     c = arrays.get("close") if arrays else None
     if not o or not c or len(c) < 6:
@@ -1187,7 +1302,7 @@ def _distance_approach(ctx: dict):
     if atr is None:
         return None
     dist = _scaled(abs(price - level), atr)
-    arrays = _entry_arrays(ctx, fallback=True)
+    arrays = _entry_arrays(ctx, fallback=False)
     if arrays is None:
         return None  # impossible bars: no approach read
     closes = arrays.get("close")
@@ -1291,8 +1406,12 @@ def _rescore(ctx: dict):
     if floor > 0:
         val = max(-1.0, min(1.0, (cur - floor) / max(floor, 1.0)
                             * 2.0 + 0.3))
-    else:
+    elif cur > 0:
         val = 0.3
+    else:
+        # A zero re-score with no floor is no emission
+        # strength, never +0.3 support.
+        val = -0.7
     return Evidence(
         "rescore", val,
         f"re-scored {cur:.0f} vs floor {floor:.0f}")

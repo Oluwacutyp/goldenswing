@@ -63,6 +63,8 @@ ports this function byte-for-byte
 """
 from __future__ import annotations
 
+from types import MappingProxyType
+
 #: Census read names that vote in the judgment.  Empty since the
 #: 2026-12-12 re-measure: no family currently earns a read.  The
 #: constant stays as the single source of truth for both rungs
@@ -74,7 +76,7 @@ CENSUS_READ_NAMES: tuple = ()
 #: reasons are the one-line verdicts of the measurement, not
 #: guesses.  Key order is load-bearing: the Go rung reproduces
 #: this dict's order byte-for-byte.
-RECORDED_ONLY_REASONS = {
+RECORDED_ONLY_REASONS = MappingProxyType({
     "chart_patterns": (
         "no weight earned — active patterns do not move expectancy "
         "(levels: active-for shift -0.34R, wrong direction)"),
@@ -105,7 +107,15 @@ RECORDED_ONLY_REASONS = {
     "engulfing": (
         "no weight earned — too rare (levels: for n=3) and the "
         "against read moved the wrong way (+0.24R)"),
-}
+})
+
+#: Sections a recorded snapshot must actually carry
+#: (live/census_evidence.census_snapshot).  A bare
+#: {"status": "recorded"} is a forged census: it claimed the
+#: families were read when none were.
+_CENSUS_SECTIONS = ("chart_patterns", "premium_discount",
+                    "breaker_blocks", "mitigation_blocks",
+                    "relative_strength", "candles")
 
 
 def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
@@ -124,13 +134,27 @@ def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }
-    if census.get("status") != "recorded":
+    if dict.get(census, "status") != "recorded":
         return [], {
             "status": "not_recorded",
-            "reason": (census.get("reason")
-                       if isinstance(census.get("reason"), str)
-                       and census.get("reason")
+            "reason": (dict.get(census, "reason")
+                       if isinstance(dict.get(census, "reason"),
+                                     str)
+                       and dict.get(census, "reason")
                        else "census unavailable"),
+            "voted": [],
+            "recorded_only": dict(RECORDED_ONLY_REASONS),
+        }
+    sections = [dict.get(census, key)
+                for key in _CENSUS_SECTIONS]
+    if any(not isinstance(sec, dict)
+           or dict.get(sec, "status")
+           not in ("recorded", "unavailable")
+           for sec in sections):
+        return [], {
+            "status": "not_recorded",
+            "reason": "census snapshot incomplete — family "
+                      "sections missing or unreadable",
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }

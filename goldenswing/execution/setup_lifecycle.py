@@ -237,7 +237,11 @@ class TrackedSetup:
         if _exact_int(self.validity_bars) is None \
                 or _exact_int(self.validity_bars) < 0:
             raise ValueError("setup validity_bars is corrupt")
-        self.validity_bars = _exact_int(self.validity_bars)
+        # Declared horizon evidence, bounded: a forged
+        # 10**9-bar horizon stamped ancient candidates fresh
+        # through the provenance window.
+        self.validity_bars = min(
+            10000, _exact_int(self.validity_bars))
         for name in ("score", "entry_ref", "invalidation",
                      "atr", "conviction_prior"):
             value = getattr(self, name)
@@ -326,6 +330,11 @@ class TrackedSetup:
             raise ValueError("setup alert_id is corrupt")
         if not 0.0 <= self.conviction_prior <= 1.0:
             raise ValueError("setup conviction_prior is corrupt")
+        # Mirror validity._prior: 0/1 are corrupt, not
+        # certainty, and the prior lives in [0.05, 0.95].
+        self.conviction_prior = (
+            min(0.95, max(0.05, self.conviction_prior))
+            if 0.0 < self.conviction_prior < 1.0 else 0.6)
         if self.conviction_log_odds is not None:
             if isinstance(self.conviction_log_odds,
                           (bool, str, bytes)):
@@ -337,11 +346,15 @@ class TrackedSetup:
                     "setup conviction is corrupt") from exc
             if not math.isfinite(log_odds):
                 raise ValueError("setup conviction is corrupt")
-            self.conviction_log_odds = log_odds
+            # Cap at validity.LOG_ODDS_MAX: stale certainty
+            # (1e308) sat at conviction 1.0 where a breach
+            # could never collapse the binding read.
+            self.conviction_log_odds = max(
+                -3.0, min(3.0, log_odds))
         judged = _exact_int(self.conviction_bars_judged)
         if judged is None or judged < 0:
             raise ValueError("setup conviction_bars_judged corrupt")
-        self.conviction_bars_judged = judged
+        self.conviction_bars_judged = min(10 ** 9, judged)
         if not isinstance(self.conviction_detail, str):
             raise TypeError("setup conviction_detail is corrupt")
         # trigger_tf must name a real clock even when an
@@ -491,6 +504,10 @@ class SetupLifecycleStore:
         re-detection on the scan record itself)."""
         if not isinstance(setup, TrackedSetup):
             raise TypeError("register expects a TrackedSetup")
+        if setup.stage in TERMINAL_STAGES:
+            # A terminal record never resurrects as a fresh
+            # detection under register().
+            return False
         if setup.setup_id in self._setups:
             return False
         # Order4c: the store owns a COPY — later mutation of the
@@ -567,8 +584,8 @@ class SetupLifecycleStore:
         Not a lifecycle transition — no history entry; the
         runner journals the link on the setup-event chain."""
         s = self._setups.get(setup_id)
-        if s is None:
-            return False
+        if s is None or s.stage in TERMINAL_STAGES:
+            return False  # terminal records are audit, frozen
         if not isinstance(thesis_id, str) \
                 or not thesis_id.strip():
             return False

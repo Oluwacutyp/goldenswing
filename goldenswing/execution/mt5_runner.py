@@ -729,10 +729,60 @@ def _tick_now_utc(last_tick: dict | None) -> datetime | None:
 #: authorities.  The route a playbook rides is declared in the
 #: registry (playbook_registry.order_route_for); this list is the
 #: same truth, derived, for the manifest's per-route table.
+#: The v0.3 desks' order routes (route == desk playbook name,
+#: _execute_desk_candidate).  They trade through the judgment
+#: seam like every route, so the manifest table must list
+#: them — a route that can order but is absent from the
+#: derived table is invisible to the route audit.
+DESK_ORDER_ROUTES: tuple = ("desk_swing", "desk_intraday",
+                            "desk_scalp")
+
 LIVE_ORDER_ROUTES: frozenset = frozenset(
     _order_route_for(spec.name) or spec.name
     for spec in PLAYBOOK_REGISTRY) | frozenset(
-    _CONNECTED_ORDER_ROUTES.values())
+    _CONNECTED_ORDER_ROUTES.values()) | frozenset(
+    DESK_ORDER_ROUTES)
+
+
+def _route_tf_list(values, allowed) -> list:
+    """A family scan's TF list, fail-closed: only a real
+    list/tuple/set of exact allowed clock names, deduped in
+    order.  A bare string iterated per character, a duplicate
+    clock scanned (and setup-registered) twice, and junk
+    entries are routing defects, never scans."""
+    if not isinstance(values, (list, tuple, set, frozenset)):
+        return []
+    out: list = []
+    for value in values:
+        if isinstance(value, str) and value in allowed \
+                and value not in out:
+            out.append(value)
+    return out
+
+
+def _exact_direction(value) -> int:
+    """Exactly +1/-1 as an int (bool/float/str junk is 0 =
+    no direction, never an aliased side)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if value in (1, -1) else 0
+
+
+def _candidate_route_ok(cand, frame_len: int) -> bool:
+    """A native-route candidate's routing identity is exact:
+    signal_index a real in-frame bar (a negative index wrapped
+    to the last bar and routed as fresh), candidate and
+    signal directions the SAME exact +/-1 (True aliased long;
+    a cand/sig mismatch keyed the instance on one side and
+    ordered the other)."""
+    idx = getattr(cand, "signal_index", None)
+    if isinstance(idx, bool) or not isinstance(idx, int) \
+            or not 0 <= idx < frame_len:
+        return False
+    sig = getattr(getattr(cand, "outcome", None), "signal", None)
+    direction = _exact_direction(getattr(cand, "direction", None))
+    return bool(direction) and direction == _exact_direction(
+        getattr(sig, "direction", None))
 
 
 #: Native-route playbooks with bespoke runner wrappers (their own
@@ -4133,7 +4183,7 @@ class MT5Runner:
         spec = None
         try:
             from .playbook_registry import spec_for as _spec_for
-            spec = _spec_for(str(pb_name)) if pb_name else None
+            spec = _spec_for(pb_name) if pb_name else None
         except Exception:  # noqa: BLE001 — the registry lookup
             # must never break the order path
             spec = None
@@ -6324,20 +6374,25 @@ class MT5Runner:
                 "source": "live",
                 "governing_now": bool(mode == "active"),
             }
-            playbook = None
-            for spec in PLAYBOOK_REGISTRY:
-                if (_order_route_for(spec.name) or spec.name) \
-                        == route:
-                    playbook = spec.name
-                    break
-            if playbook is None:
-                for pb, rt in _CONNECTED_ORDER_ROUTES.items():
-                    if rt == route:
-                        playbook = pb
-                        break
-            if playbook is not None:
-                row["judgment_records_this_run"] = int(
-                    counts.get(playbook, 0))
+            # A shared route (h1_roster, a family route) counts
+            # EVERY playbook riding it — counting only the
+            # first spec understated the route's judged
+            # history by every other member.  Connected and
+            # desk routes count their own playbook name.
+            members = [spec.name for spec in PLAYBOOK_REGISTRY
+                       if (_order_route_for(spec.name)
+                           or spec.name) == route]
+            members += [pb for pb, rt
+                        in _CONNECTED_ORDER_ROUTES.items()
+                        if rt == route]
+            if route in DESK_ORDER_ROUTES:
+                members.append(route)
+            if members:
+                row["judgment_records_this_run"] = sum(
+                    int(counts.get(pb, 0) or 0)
+                    if isinstance(counts.get(pb, 0), int)
+                    and not isinstance(counts.get(pb, 0), bool)
+                    else 0 for pb in members)
             table.append(row)
         return table
 
@@ -6433,7 +6488,7 @@ class MT5Runner:
         # verbatim and must not gain a key here.
         try:
             from .playbook_registry import spec_for as _spec_for
-            _spec = _spec_for(str(playbook)) if playbook else None
+            _spec = _spec_for(playbook) if playbook else None
             _reversal = bool(getattr(_spec, "reversal", False)) \
                 if _spec is not None else False
         except Exception:  # noqa: BLE001 — unknown playbook
@@ -6797,7 +6852,7 @@ class MT5Runner:
         _declared = False
         try:
             from .playbook_registry import spec_for as _spec_for
-            _spec = _spec_for(str(playbook))
+            _spec = _spec_for(playbook)
             _cls = getattr(_spec, "playbook_class", None)
             _declared = bool(
                 getattr(_cls, "first_touch_execution", False))
@@ -13153,6 +13208,13 @@ class MT5Runner:
                     appended_counts[_tf] = _accepted
                     self._last_processed[_tf] = bar_period_end(
                         _tf, self._stack.cursors[_tf])
+        # Earners on clocks the append loop never iterates
+        # (M1's isolated refresh, derived H2/M3): dispatch
+        # them here, once, or an earner registered on such a
+        # clock is dead live despite EARNER_CLOCKS deriving it.
+        for _tf in dict.fromkeys(appended):
+            if _tf in EARNER_CLOCKS and _tf not in closed_tfs:
+                self._run_earners(_tf, stats)
         # PASS 0 — MarketSituation (shadow): refresh the shared
         # market read from the just-appended closes, BEFORE this
         # cycle's evaluations run, so their funnel records carry
@@ -25571,7 +25633,7 @@ class MT5Runner:
             _first_touch = False
             try:
                 from .playbook_registry import spec_for as _spec_for
-                _spec = _spec_for(str(getattr(pb, "name", "")))
+                _spec = _spec_for(getattr(pb, "name", ""))
                 _first_touch = bool(getattr(
                     getattr(_spec, "playbook_class", None),
                     "first_touch_execution", False))
@@ -28879,6 +28941,11 @@ class MT5Runner:
             out: list[dict] = []
             last_index = len(m5_df) - 1
             for cand in pb.candidates(ctx):
+                if not _candidate_route_ok(cand, len(m5_df)):
+                    self.journal.log_note(
+                        "mt5 qm_m5 candidate refused — routing "
+                        "identity is not exact; never routed")
+                    continue
                 # The annotation state follows the LATEST touch,
                 # evaluated for an order or not (the old
                 # annotation scanner's contract, now fed by the
@@ -30073,6 +30140,11 @@ class MT5Runner:
                                   + pd.Timedelta(days=1))
                       ).total_seconds())
             for cand in pb.candidates(ctx):
+                if not _candidate_route_ok(cand, len(d1_df)):
+                    self.journal.log_note(
+                        "mt5 qm_d1 candidate refused — routing "
+                        "identity is not exact; never routed")
+                    continue
                 _ts = d1_df.index[cand.signal_index]
                 if (self._qm_d1_last_logged is not None
                         and _ts <= self._qm_d1_last_logged):
@@ -31376,6 +31448,23 @@ class MT5Runner:
         including no-touch closes — writes its funnel record.
         Kill switch: ``/set playbook.<name> off``.
         """
+        # Route identity, fail-closed: only a REGISTERED native
+        # playbook on one of its declared clocks (native or
+        # trigger) may route candidates to the order path.  An
+        # unknown name minted a tradeable ``<name>_native``
+        # route, and a wrong/junk clock evaluated the playbook
+        # on bars that are not its own (freshness defaulted to
+        # 15m) — both routed, neither named.
+        _spec = _spec_for(name)
+        if _spec is None or _spec.route != "native" \
+                or clock not in tuple(
+                    tf for tf in (_spec.native_tf,
+                                  _spec.trigger_tf) if tf):
+            self.journal.log_note(
+                f"mt5: desk-native route refused — {name!r} on "
+                f"{clock!r} is not a registered native route "
+                f"on its declared clock (no scan, no order)")
+            return []
         stats = stats if stats is not None else {}
         if name in (self.cfg.disabled_playbooks or ()):
             if not getattr(self, disabled_attr, False):
@@ -31448,6 +31537,15 @@ class MT5Runner:
             last_index = len(frame) - 1
             cursor = getattr(self, cursor_attr, None)
             for cand in pb.candidates(ctx):
+                if not _candidate_route_ok(cand, len(frame)):
+                    self.journal.log_note(
+                        f"mt5 {name} candidate refused — routing "
+                        f"identity is not exact (index "
+                        f"{getattr(cand, 'signal_index', None)!r}, "
+                        f"direction "
+                        f"{getattr(cand, 'direction', None)!r}); "
+                        f"never routed")
+                    continue
                 cand_ts = frame.index[cand.signal_index]
                 if cursor is not None and cand_ts <= cursor:
                     continue  # already evaluated on an earlier scan
@@ -31672,7 +31770,16 @@ class MT5Runner:
         threaded via set_frames (M5/H1/H4/D1), scan on its own
         clock's frame, desk-native route (geometry floor +
         judgment + desk like every native route)."""
-        cls, clock = self._EARNERS[name]
+        route = self._EARNERS.get(name) \
+            if isinstance(name, str) else None
+        if route is None:
+            # Unknown earner vocabulary: named refusal, never a
+            # KeyError into warmup / the tick pump.
+            self.journal.log_note(
+                f"mt5: earner route refused — {name!r} is not "
+                f"a registered earner (no scan, no order)")
+            return []
+        cls, clock = route
         pb = cls()
         try:
             pb.set_frames(self._stack.frames.get("M5"),
@@ -31701,6 +31808,14 @@ class MT5Runner:
 
     def _run_earners(self, clock, stats: dict | None = None, *,
                      source: str = _lifecycle.SOURCE_LIVE_CLOSE):
+        if not isinstance(clock, str) \
+                or clock not in EARNER_CLOCKS:
+            # A junk clock silently dispatched nobody — the
+            # missing-earner shape.  Name it.
+            self.journal.log_note(
+                f"mt5: earner dispatch refused — clock "
+                f"{clock!r} carries no registered earner route")
+            return
         for name, (_cls, earner_clock) in self._EARNERS.items():
             if earner_clock == clock:
                 try:
@@ -31974,6 +32089,11 @@ class MT5Runner:
                         **({"missed_counterfactual": _missed_cf}
                            if _missed_cf is not None else {})},
             source=_src,
+            # Route-stamped tap verdict: without the stamp the
+            # earner/bespoke-native history was unidentifiable
+            # as this route's and book evaluation could never
+            # grade it (missing earner routes).
+            judgment_route=f"{name}_native",
             precomputed_judgment=None)
         self._announce_assessment(_rec)
         return _ocode
@@ -32027,8 +32147,16 @@ class MT5Runner:
         }
         if stage == "h4_generation":
             clock, itf, atf = "h4_generation", "H4", "H4"
-        else:
+        elif stage == "h1_refinement":
             clock, itf, atf = "h1_refinement", "H1", "H1"
+        else:
+            # Unknown stage vocabulary is not a scan: the old
+            # else-default ran an h1_refinement scan (live
+            # setup registration included) for any junk stage.
+            self.journal.log_note(
+                f"mt5: range family scan refused — unknown "
+                f"stage {stage!r} (no scan, no registration)")
+            return
         for spec in RANGE_SPECS:
             try:
                 self._sweep_eval_one(
@@ -32145,9 +32273,7 @@ class MT5Runner:
                         "recorded with the family's evaluations, "
                         "never consulted as permission",
         }
-        for tf in tfs:
-            if tf not in FORMATION_TFS_VOL:
-                continue
+        for tf in _route_tf_list(tfs, FORMATION_TFS_VOL):
             frame = (self._stack.frames.get(tf)
                      if self._stack is not None else None)
             try:
@@ -32280,9 +32406,8 @@ class MT5Runner:
             "d1_role": "context only — recorded, never consulted "
                        "as permission (D1 never vetoes)",
         }
-        for formation_tf in formation_tfs:
-            if formation_tf not in FORMATION_TFS_TREND:
-                continue
+        for formation_tf in _route_tf_list(
+                formation_tfs, FORMATION_TFS_TREND):
             trigger_tf = TRIGGER_TF_DOWN_TREND[formation_tf]
             frame = (self._stack.frames.get(trigger_tf)
                      if self._stack is not None else None)
@@ -32436,9 +32561,8 @@ class MT5Runner:
                                  "records, never dressed "
                                  "as traded volume",
         }
-        for formation_tf in formation_tfs:
-            if formation_tf not in FORMATION_TFS_AUCTION:
-                continue
+        for formation_tf in _route_tf_list(
+                formation_tfs, FORMATION_TFS_AUCTION):
             trigger_tf = TRIGGER_TF_DOWN_AUCTION[formation_tf]
             frame = (self._stack.frames.get(trigger_tf)
                      if self._stack is not None else None)
@@ -32612,9 +32736,8 @@ class MT5Runner:
         except Exception as exc:  # noqa: BLE001
             self.journal.log_note(
                 f"mt5: reversion arm journal failed: {exc}")
-        for trigger_tf in trigger_tfs:
-            if trigger_tf not in TRIGGER_TFS_REVERSION:
-                continue
+        for trigger_tf in _route_tf_list(
+                trigger_tfs, TRIGGER_TFS_REVERSION):
             frame = frames.get(trigger_tf)
             for spec in REVERSION_SPECS:
                 try:
@@ -32772,9 +32895,8 @@ class MT5Runner:
                                  "records, never dressed "
                                  "as traded volume",
         }
-        for formation_tf in formation_tfs:
-            if formation_tf not in FORMATION_TFS_SESSION:
-                continue
+        for formation_tf in _route_tf_list(
+                formation_tfs, FORMATION_TFS_SESSION):
             trigger_tf = TRIGGER_TF_DOWN_SESSION[formation_tf]
             frame = (self._stack.frames.get(trigger_tf)
                      if self._stack is not None else None)

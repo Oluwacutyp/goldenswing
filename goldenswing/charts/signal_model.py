@@ -147,6 +147,20 @@ _FAMILY_ROUTES = frozenset({
     "mean_reversion", "session_range",
 })
 
+#: Clocks a chart role may name (the nine-ladder plus W1/MN1,
+#: mirroring the registry's KNOWN_TFS — charts sits below
+#: execution, so the vocabulary is restated, not imported).
+_KNOWN_TFS = frozenset({
+    "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4", "D1",
+    "W1", "MN1"})
+
+
+def _tf(x) -> str:
+    """An exact known clock name, else "" (junk TF vocabulary
+    is absent, never a rendered clock)."""
+    v = _text(x)
+    return v if v in _KNOWN_TFS else ""
+
 
 @dataclass(frozen=True)
 class ChartClocks:
@@ -172,10 +186,12 @@ class ChartClocks:
         for name, default in (("management_tf", "H1"),
                               ("context_tf", "H4"),
                               ("entry_tf", "M15"),
-                              ("formation_tf", ""),
-                              ("source", "route_default")):
-            v = _text(getattr(self, name))[:32]
-            object.__setattr__(self, name, v or default)
+                              ("formation_tf", "")):
+            object.__setattr__(
+                self, name, _tf(getattr(self, name)) or default)
+        object.__setattr__(
+            self, "source",
+            _text(self.source)[:32] or "route_default")
         object.__setattr__(self, "context_hold",
                            self.context_hold is True)
 
@@ -205,13 +221,13 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
     the fallback stamped in ``source`` — never a silent guess."""
     pb = _text(playbook)
     rt = _text(route)
-    ec = _text(entry_clock)
+    ec = _tf(entry_clock)
     horizon = _text(horizon)
-    native_tf = _text(native_tf) or None
+    native_tf = _tf(native_tf) or None
     declared: dict = {}
     if isinstance(clocks, dict):
-        declared = {k: _text(v) for k, v in clocks.items()
-                    if isinstance(k, str) and _text(v)}
+        declared = {k: _tf(v) for k, v in clocks.items()
+                    if isinstance(k, str) and _tf(v)}
     if not isinstance(available, (list, tuple, set, frozenset)):
         available = None
 

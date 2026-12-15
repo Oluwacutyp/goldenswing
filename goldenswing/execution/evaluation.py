@@ -254,6 +254,42 @@ def verdict_for(slot: dict, *, family: str = "§G"
         f"an action")
 
 
+def _clean_routes_map(routes_map) -> dict:
+    """Playbook -> accepted route stamps, fail-closed.
+
+    None = the range default (the documented default); an
+    explicitly empty/junk map is NOT the range map (the old
+    ``routes_map or RANGE...`` aliased {} to range grading).
+    Keys/values must be exact strings; a value may be a
+    tuple/list of stamps — a family playbook's scan history
+    stamps its own name, its governing history stamps the
+    family route, and both are that route's history."""
+    if routes_map is None:
+        routes_map = RANGE_JUDGMENT_ROUTES
+    if not isinstance(routes_map, dict):
+        return {}
+    out: dict[str, tuple[str, ...]] = {}
+    for playbook, route in routes_map.items():
+        if not isinstance(playbook, str) or not playbook:
+            continue
+        stamps = route if isinstance(route, (tuple, list)) \
+            else (route,)
+        clean = tuple(dict.fromkeys(
+            s for s in stamps if isinstance(s, str) and s))
+        if clean:
+            out[playbook] = clean
+    return out
+
+
+def _clean_playbooks(playbooks, routes_map: dict) -> tuple:
+    if playbooks is None:
+        return RANGE_PLAYBOOKS
+    if not isinstance(playbooks, (list, tuple)):
+        return ()
+    return tuple(dict.fromkeys(
+        p for p in playbooks if isinstance(p, str) and p))
+
+
 def snapshot(state: dict, *, routes_map: dict | None = None,
              playbooks: tuple | None = None,
              basis: str | None = None, family: str = "§G"
@@ -265,20 +301,26 @@ def snapshot(state: dict, *, routes_map: dict | None = None,
     The keyword parameters let callers grade a different
     playbook→route map, playbook set, window basis and
     verdict voice — the computation is unchanged."""
-    routes_map = routes_map or RANGE_JUDGMENT_ROUTES
-    playbooks = playbooks or RANGE_PLAYBOOKS
+    routes_map = _clean_routes_map(routes_map)
+    playbooks = _clean_playbooks(playbooks, routes_map)
+    if not isinstance(state, dict):
+        state = {}
     routes: dict[str, Any] = {}
     pending_counts: dict[str, int] = {}
     for entry in state.get("pending") or []:
         if not isinstance(entry, dict):
             continue
-        pb = str(entry.get("playbook") or "")
-        pending_counts[pb] = pending_counts.get(pb, 0) + 1
+        pb = entry.get("playbook")
+        if isinstance(pb, str) and pb:
+            pending_counts[pb] = pending_counts.get(pb, 0) + 1
     for playbook in playbooks:
         slot = (state.get("routes") or {}).get(playbook) or {}
+        if not isinstance(slot, dict):
+            slot = {}
         verdict, reason = verdict_for(slot, family=family)
+        stamps = routes_map.get(playbook) or ()
         routes[playbook] = {
-            "route": routes_map[playbook],
+            "route": stamps[-1] if stamps else "unregistered",
             "playbook": playbook,
             "authority": "live",
             "evaluated": _count(slot.get("evaluated")),
@@ -315,19 +357,23 @@ def _stamped_judgment(row: dict, routes_map: dict | None = None
     ``routes_map`` is the playbook -> route map; the default
     is the range family's map.  The pre-rework record type
     "judgment_shadow" is accepted for old journals."""
-    routes_map = routes_map or RANGE_JUDGMENT_ROUTES
+    routes_map = _clean_routes_map(routes_map)
     if not isinstance(row, dict):
         return None
     if row.get("type") not in JUDGMENT_RECORD_TYPES:
         return None
-    playbook = str(row.get("playbook") or "")
-    route = routes_map.get(playbook)
-    if route is None:
+    # Exact strings only: an object whose __str__ returns a
+    # registered name/route is not that playbook/route.
+    playbook = row.get("playbook")
+    if not isinstance(playbook, str):
+        return None
+    stamps = routes_map.get(playbook)
+    if not stamps:
         return None
     judgment = row.get("judgment")
     if not isinstance(judgment, dict):
         return None
-    if str(judgment.get("authority_route") or "") != route:
+    if judgment.get("authority_route") not in stamps:
         return None
     return playbook
 

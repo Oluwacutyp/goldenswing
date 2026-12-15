@@ -256,6 +256,7 @@ func census2115() map[string]any {
 		"mitigation_blocks": map[string]any{"status": "recorded", "count": float64(2)},
 		"relative_strength": map[string]any{"status": "unavailable"},
 		"candles": map[string]any{
+			"status":    "recorded",
 			"engulfing": map[string]any{"direction": float64(0)},
 			"taxonomy": []any{
 				map[string]any{"name": "evening_star", "direction": float64(-1), "bars_ago": float64(9)},

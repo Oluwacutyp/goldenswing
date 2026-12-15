@@ -624,6 +624,31 @@ func censusReads(census map[string]any) ([]read, oj) {
 			{"recorded_only", recordedOnly},
 		}
 	}
+	// A bare {"status": "recorded"} is a forged census: a
+	// recorded snapshot must carry every family section
+	// (census_reads.py _CENSUS_SECTIONS, same check).
+	for _, key := range []string{
+		"chart_patterns", "premium_discount",
+		"breaker_blocks", "mitigation_blocks",
+		"relative_strength", "candles"} {
+		sec, ok := get(census, key).(map[string]any)
+		if !ok {
+			return nil, oj{
+				{"status", "not_recorded"},
+				{"reason", "census snapshot incomplete — family sections missing or unreadable"},
+				{"voted", []any{}},
+				{"recorded_only", recordedOnly},
+			}
+		}
+		if st, _ := get(sec, "status").(string); st != "recorded" && st != "unavailable" {
+			return nil, oj{
+				{"status", "not_recorded"},
+				{"reason", "census snapshot incomplete — family sections missing or unreadable"},
+				{"voted", []any{}},
+				{"recorded_only", recordedOnly},
+			}
+		}
+	}
 	return nil, oj{
 		{"status", "recorded"},
 		{"voted", []any{}},

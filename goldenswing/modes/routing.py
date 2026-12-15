@@ -134,20 +134,33 @@ class RouteTable:
     muted: frozenset = frozenset()
     min_n: int = MUTE_MIN_N
     cap: float = 59.0
+    golden_threshold: float = 60.0
 
     def __post_init__(self):
         # A non-finite cap is no cap at all while the cell still
-        # reads muted; junk muted entries can never match honestly.
+        # reads muted; a cap at/above the golden threshold
+        # mutes nothing while reading muted.  Junk muted
+        # entries (unknown phase vocabulary) can never match
+        # honestly — phase_group only ever returns PHASE_GROUPS.
+        if isinstance(self.golden_threshold, bool) \
+                or not isinstance(self.golden_threshold,
+                                  (int, float)) \
+                or not math.isfinite(self.golden_threshold) \
+                or self.golden_threshold <= 0:
+            self.golden_threshold = 60.0
         if isinstance(self.cap, bool) \
                 or not isinstance(self.cap, (int, float)) \
-                or not math.isfinite(self.cap) or self.cap <= 0:
-            # cap <= 0 is not a cap below any positive threshold.
-            self.cap = 59.0
+                or not math.isfinite(self.cap) or self.cap <= 0 \
+                or self.cap >= self.golden_threshold:
+            self.cap = (self.golden_threshold - 1.0
+                        if self.golden_threshold > 1.0
+                        else self.golden_threshold / 2.0)
         try:
             self.muted = frozenset(
                 k for k in self.muted
                 if isinstance(k, tuple) and len(k) == 2
-                and all(isinstance(x, str) for x in k))
+                and k[0] in PHASE_GROUPS
+                and isinstance(k[1], str) and k[1])
         except TypeError:
             self.muted = frozenset()
 
@@ -175,6 +188,8 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
     muted = frozenset(
         key for key, c in cells.items()
         if isinstance(key, tuple) and len(key) == 2
+        and key[0] in PHASE_GROUPS
+        and isinstance(key[1], str) and key[1]
         and isinstance(getattr(c, "n", None), int)
         and not isinstance(c.n, bool)
         and c.n >= min_n
@@ -187,7 +202,7 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
     cap = (golden_threshold - 1.0 if golden_threshold > 1.0
            else golden_threshold / 2.0)
     return RouteTable(cells=dict(cells), muted=muted, min_n=min_n,
-                      cap=cap)
+                      cap=cap, golden_threshold=golden_threshold)
 
 
 def matrix_rows(cells: dict[tuple[str, str], CellStats]):

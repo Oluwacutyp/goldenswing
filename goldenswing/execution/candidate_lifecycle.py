@@ -108,10 +108,22 @@ def instance_key(playbook: str, *, pattern_ts, direction: int,
     """
     if not isinstance(playbook, str) or not playbook.strip():
         raise ValueError("instance_key playbook is not a name")
-    if pattern_ts is None or isinstance(pattern_ts, bool) \
-            or not str(pattern_ts).strip() \
-            or (isinstance(pattern_ts, float)
-                and not math.isfinite(pattern_ts)):
+    playbook = playbook.strip()
+    # Deterministic identity only: an arbitrary object's
+    # str() embeds a memory address, minting a fresh setup
+    # instance on every rescan (duplicate routing).
+    # datetime covers pandas Timestamp; str() preserves the
+    # persisted key format exactly (isoformat would mint new
+    # keys for already-routed instances after an upgrade).
+    from datetime import date as _date
+    if isinstance(pattern_ts, bool) or not isinstance(
+            pattern_ts, (str, int, float, _date)):
+        raise TypeError("instance_key pattern_ts is missing")
+    if isinstance(pattern_ts, float) \
+            and not math.isfinite(pattern_ts):
+        raise ValueError("instance_key pattern_ts is missing")
+    ts_text = str(pattern_ts)
+    if not ts_text.strip() or len(ts_text) > 128:
         raise ValueError("instance_key pattern_ts is missing")
     d = _exact_int(direction)
     if d not in (1, -1):
@@ -130,7 +142,7 @@ def instance_key(playbook: str, *, pattern_ts, direction: int,
     # level at full float precision via hex (2000.001 and
     # 2000.004 are different defended levels — the old %.2f
     # rounding merged them into one instance).
-    ts = str(pattern_ts)
+    ts = ts_text
     return (f"{len(playbook)}:{playbook}|{len(ts)}:{ts}|{d}|"
             f"{level_f.hex()}")
 
@@ -155,7 +167,9 @@ def assess_eligibility(*, source: str, touch_age_bars,
                 "the stamp is evidence, the order path decides)")
     age = _exact_int(touch_age_bars)
     window = _exact_int(validity_window_bars)
-    if age is None or window is None or window < 0:
+    # A forged horizon (10**9 bars) stamped an ancient touch
+    # fresh: declared discovery windows are bars, not eons.
+    if age is None or window is None or not 0 <= window <= 10000:
         return (False, CODE_STALE_CANDIDATE,
                 "candidate age/window cannot be established "
                 f"(age {touch_age_bars!r}, horizon "
@@ -204,7 +218,7 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
     - ``evaluation_ts``: when the evaluation happened.
     """
     window = _exact_int(validity_window_bars)
-    if window is not None and window < 0:
+    if window is not None and not 0 <= window <= 10000:
         window = None
     # Only a real True is eligible: a junk truthy stamp
     # ("false") must never upgrade a candidate, and an

@@ -189,15 +189,20 @@ def conviction_for(playbook: str, session: str,
             or not isinstance(session_marg, dict):
         return None
     cell = (session, regime)
+    overall_row = _cell_row(overall)
     for source, row in (("measured", cells.get(cell)),
                         ("session", session_marg.get(session))):
         parsed = _cell_row(row)
-        if parsed is not None and parsed[0] >= MIN_CELL_N:
+        # Forged aggregate: a cell claiming more samples
+        # than the playbook overall is not a measurement.
+        if parsed is not None and parsed[0] >= MIN_CELL_N \
+                and overall_row is not None \
+                and parsed[0] <= overall_row[0]:
             n, win, exp = parsed
             return {"score": _score(exp), "n": n,
                     "win_rate": win, "expectancy": exp,
                     "source": source, "cell": cell}
-    parsed = _cell_row(overall)
+    parsed = overall_row
     if parsed is None:
         return None
     n, win, exp = parsed
@@ -536,6 +541,14 @@ def _measured_row(table, score: float):
     if n is None or conv is None or mult is None \
             or overall_win is None \
             or type(status) is not str or not status.strip():
+        return None
+    # Aggregate consistency: multiplier is DEFINED as
+    # conviction / overall win rate, and a bin cannot hold
+    # more setups than the strategy measured.  A forged row
+    # (conv 0.99, mult 10) is no measured table.
+    table_n = _count(table.get("n"))
+    if table_n is None or n > table_n or overall_win <= 0 \
+            or abs(mult - conv / overall_win) > 0.02:
         return None
     return label, n, conv, mult, status.strip(), overall_win
 

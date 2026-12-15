@@ -64,37 +64,55 @@ CONNECTED_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
-def _routes_map_for(specs) -> dict[str, str]:
-    """Playbook -> live route for a spec group (the registry's
-    order_route_for, one truth)."""
-    return {spec.name: (_order_route_for(spec.name) or spec.name)
+def _routes_map_for(specs) -> dict[str, tuple[str, ...]]:
+    """Playbook -> accepted route stamps for a spec group.
+
+    A family playbook's history carries TWO stamps: its
+    scheduled-scan tap stamps the playbook's own name
+    (_sweep_eval_one judgment_route=name), its governing
+    trigger verdict stamps the family route
+    (order_route_for).  Accepting only the family route made
+    every scan judgment invisible to this grading."""
+    return {spec.name: tuple(dict.fromkeys(
+                (spec.name,
+                 _order_route_for(spec.name) or spec.name)))
             for spec in specs}
 
 
 def _playbooks_for(specs) -> tuple[str, ...]:
     return tuple(spec.name for spec in specs)
 
-#: The roster / native routes and the playbooks whose judged
-#: history is stamped with them: the roster playbooks ride
-#: the h1_roster route, the two natives ride their own
-#: native routes.  (The same playbooks' family-route history
-#: is a different question and is graded in those families'
-#: own rows, never here.)
-GOVERNING_ROUTES: tuple[str, ...] = (
-    "h1_roster", "qm_m5_native", "qm_d1_native")
+#: The roster / native / desk routes and the playbooks whose
+#: judged history is stamped with them: the roster playbooks
+#: ride the h1_roster route, EVERY native spec (bespoke +
+#: registered earners) rides its own ``<name>_native`` route,
+#: and the v0.3 desks ride their desk names.  Derived from
+#: the registry — the old hand tuple (h1_roster, qm_m5_native,
+#: qm_d1_native) left 98 native earner routes and all three
+#: desk routes ungraded.  (The same playbooks' family-route
+#: history is a different question and is graded in those
+#: families' own rows, never here.)
+DESK_ROUTES: tuple[str, ...] = (
+    "desk_swing", "desk_intraday", "desk_scalp")
+GOVERNING_ROUTES: tuple[str, ...] = tuple(dict.fromkeys(
+    ["h1_roster"]
+    + [_order_route_for(spec.name) or spec.name
+       for spec in NATIVE_SPECS]
+    + list(DESK_ROUTES)))
 GOVERNING_JUDGMENT_ROUTES: dict[str, str] = {
-    spec.name: (_order_route_for(spec.name) or spec.name)
-    for spec in tuple(ROSTER_SPECS) + tuple(NATIVE_SPECS)
-    if (_order_route_for(spec.name) or spec.name)
-    in GOVERNING_ROUTES}
+    **{spec.name: (_order_route_for(spec.name) or spec.name)
+       for spec in tuple(ROSTER_SPECS) + tuple(NATIVE_SPECS)
+       if (_order_route_for(spec.name) or spec.name)
+       in GOVERNING_ROUTES},
+    **{desk: desk for desk in DESK_ROUTES}}
 GOVERNING_PLAYBOOKS: tuple[str, ...] = tuple(
     GOVERNING_JUDGMENT_ROUTES)
 
 _GOVERNING_BASIS = (
-    "roster / native routes' own route-stamped judgment "
-    "records only (judgment.authority_route naming the "
-    "route: h1_roster for the roster, qm_m5_native / "
-    "qm_d1_native for the native routes).")
+    "roster / native / desk routes' own route-stamped "
+    "judgment records only (judgment.authority_route naming "
+    "the route: h1_roster for the roster, <name>_native for "
+    "every native spec, desk_<name> for the v0.3 desks).")
 
 _COMPARISON_BASIS = (
     "one instrument for every row: S4 pairing at +4h, "

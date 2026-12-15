@@ -63,7 +63,14 @@ from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook, sound_spread
+from .base import (
+    Candidate,
+    EngineContext,
+    Playbook,
+    _exact_direction,
+    _finite_number,
+    sound_spread,
+)
 from .chart_patterns import earner_triggers as pattern_triggers
 from .chart_patterns_mtf import earner_triggers_mtf
 from .market_maker import build_context, gen_pools, gen_triggers
@@ -80,18 +87,65 @@ _TIMEOUT = 96
 
 def _norm(df):
     """Frame with a real ``time`` column (runner frames carry a
-    DatetimeIndex; lane pipelines read df["time"])."""
-    if df is None or len(df) == 0:
+    DatetimeIndex; lane pipelines read df["time"]).  Junk is
+    absent (None), never a crash that leaves the previous
+    threaded frames in place to trade stale."""
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
         return None
-    if "time" in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df["time"]):
-            return df
+    cols = list(df.columns)
+    if any(cols.count(c) != 1
+           for c in ("open", "high", "low", "close")):
+        return None
+    try:
+        if "time" in cols:
+            if cols.count("time") != 1:
+                return None
+            if pd.api.types.is_datetime64_any_dtype(df["time"]):
+                return df
+            out = df.copy()
+            out["time"] = pd.to_datetime(df["time"], utc=True,
+                                         errors="raise")
+            if out["time"].isna().any():
+                return None
+            return out
+        if not isinstance(df.index, pd.DatetimeIndex) \
+                or df.index.hasnans:
+            return None
         out = df.copy()
-        out["time"] = pd.to_datetime(df["time"], utc=True)
+        out["time"] = pd.DatetimeIndex(df.index)
         return out
-    out = df.copy()
-    out["time"] = pd.DatetimeIndex(df.index)
-    return out
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _setup_facts(context, signal, name):
+    """(direction, entry, stop, target, evidence) or an error
+    string.  Exact numbers only: NaN geometry passed every
+    comparison below (risk<=0 and target-distance both False
+    for NaN), string/bool direction fabricated a side, and a
+    string context crashed the gate instead of refusing."""
+    c = context if context is not None else getattr(
+        signal, "live_context", None)
+    if not isinstance(c, dict):
+        return None, "setup facts absent or unreadable"
+    need = ("entry", "stop", "target", "direction", name)
+    missing = [k for k in need if k not in c]
+    if missing:
+        return None, f"missing setup facts: {missing}"
+    d = _exact_direction(c["direction"])
+    if d == 0:
+        return None, (f"direction must be +/-1, "
+                      f"got {c['direction']!r}")
+    prices = [_finite_number(c[k])
+              for k in ("entry", "stop", "target")]
+    if any(v is None or v <= 0 for v in prices):
+        return None, "entry/stop/target must be positive numbers"
+    ev = c[name]
+    if ev is None:
+        ev = {}
+    if not isinstance(ev, dict):
+        return None, f"{name} evidence unreadable"
+    return (d, *prices, ev), ""
 
 
 def _times(df) -> pd.DatetimeIndex:
@@ -109,10 +163,11 @@ class _EarnerBase(Playbook):
     target_r = 1.5
     measured = ""
     timeout = _TIMEOUT
+    _scan_tf = ""
 
     def __init__(self, *, spread: float = 0.24) -> None:
         self.spread = sound_spread(spread)
-        self._m5 = self._m15 = self._h1 = self._h4 = self._d1 = None
+        self._m1 = self._m5 = self._m15 = self._h1 = self._h4 = self._d1 = None
 
     def set_frames(self, m5_df=None, h1_df=None, h4_df=None,
                    d1_df=None, m15_df=None, m1_df=None) -> None:
@@ -137,7 +192,7 @@ class _EarnerBase(Playbook):
         try:
             ext, internal, align = structure_states(
                 m15, self._m5, self._h1, self._h4)
-        except Exception:  # noqa: BLE001 — evidence only; absence labelled None
+        except Exception:  # noqa: BLE001 - junk frame absent, never crash
             return None
         return ext, internal, align
 
@@ -154,7 +209,7 @@ class _EarnerBase(Playbook):
             scan = scan.reset_index(drop=True)
         try:
             pairs = self._triggers(scan)
-        except Exception as exc:  # noqa: BLE001 — fail closed
+        except Exception as exc:  # noqa: BLE001 - journaled via last_error
             # Never silent: a swallowed defect reads as a dead
             # earner live (liveaudit 2026-12-12). Runner journals.
             self.last_error = f"{type(exc).__name__}: {exc}"
@@ -167,11 +222,38 @@ class _EarnerBase(Playbook):
                   if self._scan_tf == "M15" else None)
         out: list[Candidate] = []
         active_until = -1
-        for trig, evidence in sorted(pairs, key=lambda p: p[0].index):
+        if not isinstance(pairs, (list, tuple)):
+            self.last_error = "trigger producer returned no list"
+            return []
+        clean = []
+        for pair in pairs:
+            if not isinstance(pair, (list, tuple)) \
+                    or len(pair) != 2:
+                continue
+            trig, evidence = pair
+            idx = getattr(trig, "index", None)
+            d = _exact_direction(getattr(trig, "direction", None))
+            prices = [_finite_number(getattr(trig, k, None))
+                      for k in ("entry", "stop", "target")]
+            if isinstance(idx, bool) or not isinstance(idx, int) \
+                    or not 0 <= idx < len(scan) or d == 0 \
+                    or any(v is None or v <= 0 for v in prices) \
+                    or (prices[0] - prices[1]) * d <= 0 \
+                    or (prices[2] - prices[0]) * d <= 0 \
+                    or not isinstance(evidence, dict):
+                continue
+            clean.append((trig, evidence))
+        seen_trig = set()
+        for trig, evidence in sorted(clean,
+                                     key=lambda p: p[0].index):
             i = trig.index + offset
             d = trig.direction
-            if i <= active_until or i >= len(frame):
+            key = (i, d, float(trig.entry), float(trig.stop),
+                   float(trig.target))
+            if key in seen_trig or i <= active_until \
+                    or i >= len(frame):
                 continue
+            seen_trig.add(key)
             full = Trigger(trig.kind, i, d, trig.entry, trig.stop,
                            trig.target, trig.zone)
             sim = simulate(frame, full, spread=self.spread,
@@ -182,7 +264,16 @@ class _EarnerBase(Playbook):
                 risk = abs(full.entry - full.stop)
                 sim = {"r": -self.spread / risk if risk > 0 else 0.0,
                        "exit": i, "why": "open"}
-            exit_idx, why = int(sim["exit"]), str(sim["why"])
+            if not isinstance(sim, dict):
+                continue
+            exit_raw, r_raw = sim.get("exit"), sim.get("r")
+            if isinstance(exit_raw, bool) \
+                    or not isinstance(exit_raw, int) \
+                    or not i <= exit_raw < len(frame) \
+                    or _finite_number(r_raw) is None \
+                    or not isinstance(sim.get("why"), str):
+                continue
+            exit_idx, why = exit_raw, sim["why"]
             if (why == "timeout" and exit_idx == len(frame) - 1
                     and i + 1 + self.timeout > len(frame)):
                 why = "open"
@@ -245,25 +336,22 @@ class _EarnerBase(Playbook):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None
                           ) -> tuple[bool, str]:
-        c = context or getattr(signal, "live_context", None) or {}
-        need = ("entry", "stop", "target", "direction", self.name)
-        missing = [k for k in need if k not in c]
-        if missing:
-            return False, f"missing setup facts: {missing}"
-        d = int(c["direction"])
-        if d not in (1, -1):
-            return False, f"direction must be +/-1, got {d}"
-        entry, stop, target = (float(c["entry"]), float(c["stop"]),
-                               float(c["target"]))
+        facts, err = _setup_facts(context, signal, self.name)
+        if facts is None:
+            return False, err
+        d, entry, stop, target, ev = facts
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
+        target_r = _finite_number(self.target_r)
+        if target_r is None or target_r <= 0:
+            return False, "declared target_r unreadable"
         if abs((target - entry) * d
-               - self.target_r * risk) > 1e-6 * risk:
+               - target_r * risk) > 1e-6 * risk:
             return False, (
                 f"target distance {(target - entry) * d:.4f} != "
-                f"{self.target_r}R — the measured shape")
-        return self._check_evidence(c[self.name] or {}, d)
+                f"{target_r}R — the measured shape")
+        return self._check_evidence(ev, d)
 
     def _check_evidence(self, ev: dict, d: int) -> tuple[bool, str]:
         return True, ""
@@ -308,8 +396,8 @@ class _ConvictionSeqBase(_EarnerBase):
         if ev.get("trigger") != self.trigger_kind:
             return False, (f"trigger {ev.get('trigger')!r} != "
                            f"{self.trigger_kind!r}")
-        conv = ev.get("conviction")
-        if conv is None or float(conv) < 3.0:
+        conv = _finite_number(ev.get("conviction"))
+        if conv is None or conv < 3.0:
             return False, (f"conviction {conv} below advance "
                            f"threshold 3.0 — scanner regression")
         return True, ""
@@ -587,7 +675,8 @@ class _MtfPatternBase(_EarnerBase):
 
     @property
     def frames_threaded(self) -> bool:
-        bias = getattr(self, self._bias_attr[self._scan_tf], None)
+        attr = self._bias_attr.get(self._scan_tf)
+        bias = getattr(self, attr, None) if attr else None
         return bias is not None and len(bias) > 0
 
     def _triggers(self, scan):
@@ -788,16 +877,10 @@ class _ObMidpointBase(_EarnerBase):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None
                           ) -> tuple[bool, str]:
-        c = context or getattr(signal, "live_context", None) or {}
-        need = ("entry", "stop", "target", "direction", self.name)
-        missing = [k for k in need if k not in c]
-        if missing:
-            return False, f"missing setup facts: {missing}"
-        d = int(c["direction"])
-        if d not in (1, -1):
-            return False, f"direction must be +/-1, got {d}"
-        entry, stop, target = (float(c["entry"]), float(c["stop"]),
-                               float(c["target"]))
+        facts, err = _setup_facts(context, signal, self.name)
+        if facts is None:
+            return False, err
+        d, entry, stop, target, ev = facts
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
@@ -805,13 +888,14 @@ class _ObMidpointBase(_EarnerBase):
             return False, (
                 f"target distance {(target - entry) * d:.4f} below "
                 f"2R minimum — liquidity_max measured shape")
-        return self._check_evidence(c[self.name] or {}, d)
+        return self._check_evidence(ev, d)
 
     def _check_evidence(self, ev, d):
         if ev.get("trigger") != f"{self.kind}_midpoint":
             return False, (f"trigger {ev.get('trigger')!r} != "
                            f"{self.kind}_midpoint")
-        if int(ev.get("score") or 0) < self.min_score:
+        score = _finite_number(ev.get("score"))
+        if score is None or score < self.min_score:
             return False, (f"validity score {ev.get('score')} below "
                            f"{self.min_score} — measured shape")
         return True, ""
@@ -923,29 +1007,47 @@ class _RosterHierBase(_EarnerBase):
             pb = self.roster_cls()
             self._thread_inner(pb)
             inner = pb.candidates(ctx)
-        except Exception as exc:  # noqa: BLE001 — fail closed, loud
+        except Exception as exc:  # noqa: BLE001 - journaled via last_error
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
         times = _times(frame)
         out: list[Candidate] = []
+        if not isinstance(inner, (list, tuple)):
+            self.last_error = "roster producer returned no list"
+            return []
+        seen_cand = set()
         for cand in inner:
-            i = cand.signal_index
-            if i < 0 or i >= len(frame):
+            i = getattr(cand, "signal_index", None)
+            if isinstance(i, bool) or not isinstance(i, int) \
+                    or i < 0 or i >= len(frame):
                 continue
-            d = cand.direction
-            if d not in (1, -1):
+            d = _exact_direction(getattr(cand, "direction", None))
+            if d == 0:
                 continue
             when = times[i]
             if not (self._bias(self._d1, when, d)
                     and self._bias(self._h4, when, d)):
                 continue
             sig = cand.outcome.signal
-            entry = float(sig.entry_ref)
-            stop = float(sig.invalidation)
-            targets = [float(t) for t in (sig.targets or [])]
-            if not targets or (entry - stop) * d <= 0:
+            entry = _finite_number(getattr(sig, "entry_ref", None))
+            stop = _finite_number(
+                getattr(sig, "invalidation", None))
+            raw_targets = getattr(sig, "targets", None)
+            targets = ([_finite_number(t) for t in raw_targets]
+                       if isinstance(raw_targets, (list, tuple))
+                       else [])
+            if entry is None or stop is None or entry <= 0 \
+                    or stop <= 0 or not targets \
+                    or any(t is None or t <= 0 for t in targets) \
+                    or (entry - stop) * d <= 0 \
+                    or (targets[0] - entry) * d <= 0:
                 continue
-            context = dict(cand.context or {})
+            key = (i, d, entry, stop, targets[0])
+            if key in seen_cand:
+                continue
+            seen_cand.add(key)
+            context = dict(cand.context) \
+                if isinstance(cand.context, dict) else {}
             context.update({
                 "entry": entry, "stop": stop,
                 "target": targets[0], "targets": targets,
@@ -969,16 +1071,10 @@ class _RosterHierBase(_EarnerBase):
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None
                           ) -> tuple[bool, str]:
-        c = context or getattr(signal, "live_context", None) or {}
-        need = ("entry", "stop", "target", "direction", self.name)
-        missing = [k for k in need if k not in c]
-        if missing:
-            return False, f"missing setup facts: {missing}"
-        d = int(c["direction"])
-        if d not in (1, -1):
-            return False, f"direction must be +/-1, got {d}"
-        entry, stop, target = (float(c["entry"]), float(c["stop"]),
-                               float(c["target"]))
+        facts, err = _setup_facts(context, signal, self.name)
+        if facts is None:
+            return False, err
+        d, entry, stop, target, _ev = facts
         if (entry - stop) * d <= 0:
             return False, "stop on the wrong side"
         if (target - entry) * d <= 0:

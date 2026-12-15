@@ -642,14 +642,31 @@ def management_census(records) -> dict:
             "structure_break": 0, "thesis_exits": 0,
             "exit_reasons": {}, "validity_window_minutes": None})
 
-    if not isinstance(records, (list, tuple)):
+    # A generator is real input: reading it as () reported a
+    # zero census for a window full of verdicts.  Text/dicts
+    # are not record sequences.
+    if isinstance(records, (str, bytes, dict)):
+        records = ()
+    elif isinstance(records, (list, tuple, set, frozenset)):
+        records = list(records)
+    elif hasattr(records, "__next__") \
+            and hasattr(records, "__iter__"):
+        drained = []
+        for rec in records:
+            drained.append(rec)
+            if len(drained) > 1_000_000:
+                break
+        records = drained
+    else:
         records = ()
     for rec in records:
         if not isinstance(rec, dict):
             continue
         rtype = rec.get("type")
         if rtype == "management_verdict":
-            horizon = str(rec.get("horizon") or "unstamped")
+            horizon = rec.get("horizon")
+            if horizon not in ("scalp", "intraday", "swing"):
+                horizon = "unstamped"
             c = cell(horizon)
             c["verdicts"] += 1
             for key in ("stall", "validity_expired",
@@ -659,17 +676,21 @@ def management_census(records) -> dict:
             tf = rec.get("management_tf")
             bars = _integral(rec.get("validity_window_bars"))
             if isinstance(tf, str) and tf in TF_MINUTES \
-                    and bars is not None and bars > 0:
+                    and bars is not None \
+                    and 0 < bars <= 100_000:
                 windows.setdefault(horizon, []).append(
                     float(bars) * TF_MINUTES[tf])
         elif rtype == "signal" \
                 and rec.get("decision") == "management":
             ctx = rec.get("context")
             ctx = ctx if isinstance(ctx, dict) else {}
-            horizon = str(ctx.get("management_horizon")
-                          or "unstamped")
+            horizon = ctx.get("management_horizon")
+            if horizon not in ("scalp", "intraday", "swing"):
+                horizon = "unstamped"
             c = cell(horizon)
-            reason = str(rec.get("reason") or "")
+            reason = rec.get("reason")
+            if not isinstance(reason, str):
+                reason = ""
             c["exit_reasons"][reason] = \
                 c["exit_reasons"].get(reason, 0) + 1
             if reason == "thesis_exit":

@@ -98,8 +98,21 @@ class Opportunity:
 
     def _record(self, state: str, now: datetime, detail: str = "") -> None:
         self.state = state
+        if type(self.history) is not list:
+            # A forged history container must not crash the
+            # order path or strand the record.
+            try:
+                self.history = list(self.history) \
+                    if isinstance(self.history, (list, tuple)) \
+                    else []
+            except Exception:  # noqa: BLE001 — unreadable
+                self.history = []
+        if not isinstance(detail, str):
+            detail = ""
+        from ..finite import _clean_str
         self.history.append(
-            {"state": state, "ts": now.isoformat(), "detail": detail})
+            {"state": state, "ts": now.isoformat(),
+             "detail": _clean_str(detail[:500])})
 
 
 def _finite(value) -> float | None:
@@ -131,6 +144,16 @@ def _key(value) -> str | None:
     Unhashable/junk keys raised TypeError into the order path
     (order4a) — they are simply unknown identities here."""
     return _name(value)
+
+
+def _sound_conviction(validity) -> float | None:
+    """Conviction from stored log-odds, never a subclass
+    property: a forged validity object cannot journal a
+    keep over a collapsed state."""
+    from .validity import ValidityState, _sigmoid
+    if not isinstance(validity, ValidityState):
+        return None
+    return _sigmoid(ValidityState._log_odds(validity))
 
 
 def classify(*, direction: int, invalidation: float,
@@ -333,12 +356,25 @@ class OpportunityTracker:
             return opp
         if existing is not None and existing.state != OPP_EXPIRED:
             opp = existing
-            opp.re_evaluations += 1
+            # A forged count (junk/negative) must not crash
+            # the order path or erase consumption evidence.
+            prior_evals = opp.re_evaluations \
+                if type(opp.re_evaluations) is int \
+                and opp.re_evaluations >= 0 else 0
+            opp.re_evaluations = min(10 ** 9, prior_evals + 1)
             opp.refused_at = now_f
             opp.alert_id = alert_s
             opp.bid, opp.ask = bid_f, ask_f
             opp.order_type = order_s
             opp.age_s = age_f
+            # Current facts, not stale ones: a re-refusal on a
+            # different trigger clock / targets / ATR must not
+            # keep awaiting on the old clock and geometry.
+            opp.targets = list(targets_f)
+            opp.atr = atr_f
+            opp.trigger_tf = trigger_s
+            opp.setup_key = setup_s
+            opp.expires_at = None  # nothing expires by clock
             opp.reason_code = "order.wrong_sided_price"
         else:
             opp = Opportunity(
@@ -361,9 +397,12 @@ class OpportunityTracker:
         now = now_f
         bid, ask, age_s, order_type = bid_f, ask_f, age_f, order_s
         entry_ref, invalidation, direction = entry_f, inv_f, d
-        if opp.validity is None:
-            from .validity import ValidityState
-            opp.validity = ValidityState(prior=0.6)
+        from .validity import ValidityState as _VS
+        if not isinstance(opp.validity, _VS):
+            # Junk/forged validity object: fresh plain state,
+            # never a property that lies or raises into the
+            # order path.
+            opp.validity = _VS(prior=0.6)
         if opp.re_evaluations > 0:
             # Repeated refusal at the level: consumption
             # evidence, growing with each oscillation.
@@ -388,8 +427,7 @@ class OpportunityTracker:
             live_bid=bid, live_ask=ask, age_s=age_s,
             validity_window_s=validity_window_s,
             re_evaluations=opp.re_evaluations,
-            conviction=(opp.validity.conviction
-                        if opp.validity is not None else None))
+            conviction=_sound_conviction(opp.validity))
         opp.valid_at_execution = valid
         opp.validity_reason = reason
         opp._record(state, now, reason)
@@ -425,18 +463,25 @@ class OpportunityTracker:
                 verdict = rejudge(opp)
             except Exception:  # noqa: BLE001,S112 — read abstains
                 continue
+            if opp.state != OPP_AWAITING_CONFIRMATION:
+                continue  # callback terminal-transitioned it
             if verdict is None:
                 continue
             try:
                 conviction, detail = verdict
             except (TypeError, ValueError):
                 continue
-            if isinstance(conviction, bool) or not isinstance(
-                    conviction, (int, float)) or not math.isfinite(
-                    float(conviction)):
-                continue  # NaN conviction never expires, never holds
-            conviction = max(0.0, min(1.0, float(conviction)))
-            detail = detail if isinstance(detail, str) else ""
+            # Exact contract: a huge int crashed float(), and
+            # an out-of-range conviction clamped to maximum
+            # support (2.0 held forever).  Junk abstains —
+            # never expires, never holds.
+            conv = _finite(conviction)
+            if conv is None or not 0.0 <= conv <= 1.0:
+                continue
+            conviction = conv
+            from ..finite import _clean_str
+            detail = _clean_str(detail[:500]) \
+                if isinstance(detail, str) else ""
             opp.last_verdict = {
                 "conviction": round(conviction, 3),
                 "detail": detail}

@@ -31,6 +31,7 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from ..playbooks import (
     AbcdLooseBiasPlaybook,
@@ -66,6 +67,7 @@ from ..playbooks import (
     DoubleTopPlaybook,
     EmaCrossHierM1Playbook,
     FibHierM1Playbook,
+    FreshLevelH4Playbook,
     FVGEdgeM15Playbook,
     FVGLimitH4Playbook,
     FVGLimitPlaybook,
@@ -88,6 +90,8 @@ from ..playbooks import (
     KijunBouncePlaybook,
     KillzoneHierPlaybook,
     KillzoneOpenPlaybook,
+    LeftShoulderH4M1Playbook,
+    LeftShoulderRetestCounterM1Playbook,
     LevelsH4SupBuyPlaybook,
     LevelsQMPlaybook,
     MacdHierM1Playbook,
@@ -104,12 +108,9 @@ from ..playbooks import (
     OwnerEmaDirPlaybook,
     OwnerShapeHaHierPlaybook,
     OwnerShapePlaybook,
-    FreshLevelH4Playbook,
-    LeftShoulderH4M1Playbook,
-    LeftShoulderRetestCounterM1Playbook,
-    RbsHaHierPlaybook,
     PennantM5Playbook,
     PivotHierM1Playbook,
+    Playbook,
     PocHierM1Playbook,
     QMD1Playbook,
     QmM5HierM1Playbook,
@@ -123,6 +124,7 @@ from ..playbooks import (
     RangeMeanReversionPlaybook,
     RangeQMPlaybook,
     RangeSweepReclaimPlaybook,
+    RbsHaHierPlaybook,
     RectangleDnBiasPlaybook,
     RectangleDnH4Playbook,
     RetracementTrapPlaybook,
@@ -266,6 +268,14 @@ CLOCK_ROLES: tuple[str, ...] = (
     "entry_tf", "management_tf", "invalidation_tf")
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+#: Connected order routes outside the registry (below).  A spec
+#: may never take one of these names: order_route_for /
+#: management_horizon_for resolve the spec first, so a registry
+#: entry named e.g. "hot_scalp" would silently shadow the
+#: connected path while the census counted both as one.
+RESERVED_PLAYBOOK_NAMES: frozenset = frozenset(
+    {"hot_scalp", "arrival_zone"})
 
 
 def _exact_name(name) -> str | None:
@@ -430,9 +440,31 @@ class PlaybookSpec:
                 or not _NAME_RE.fullmatch(self.name):
             raise ValueError(
                 f"playbook name must be snake_case text: {self.name!r}")
-        if not isinstance(self.playbook_class, type):
-            raise ValueError(  # noqa: TRY004 - declaration refusal
-                f"{self.name}: playbook_class must be a class")
+        if self.name in RESERVED_PLAYBOOK_NAMES:
+            raise ValueError(
+                f"{self.name}: reserved connected-route name")
+        cls = self.playbook_class
+        if not isinstance(cls, type) \
+                or not issubclass(cls, Playbook) \
+                or getattr(cls, "__abstractmethods__", None):
+            raise ValueError(
+                f"{self.name}: playbook_class must be a concrete "
+                f"Playbook subclass")
+        # Identity must agree across the census: the registry
+        # name is what config/kill-switch/journal route by, the
+        # class name is what the instance stamps on candidates.
+        # A mismatch registers one playbook and executes
+        # another (unkillable by its registered name); a
+        # non-True live flag ("false"/1) is a dead-live entry
+        # the census counts as executing.
+        try:
+            cls_name, cls_live = cls.name, cls.live
+        except Exception:  # noqa: BLE001 - junk class attrs refuse, never crash
+            cls_name, cls_live = None, None
+        if cls_name != self.name or cls_live is not True:
+            raise ValueError(
+                f"{self.name}: playbook_class declares "
+                f"name={cls_name!r} live={cls_live!r}")
         if self.route not in ROUTES:
             raise ValueError(
                 f"{self.name}: undeclared route {self.route!r}")
@@ -452,12 +484,13 @@ class PlaybookSpec:
                     f"{self.name}: {field_name} must be a bool")
         if isinstance(self.validity_bars, bool) \
                 or not isinstance(self.validity_bars, int) \
-                or self.validity_bars <= 0:
+                or not 0 < self.validity_bars <= 100_000:
             raise ValueError(
-                f"{self.name}: validity_bars must be a positive int")
+                f"{self.name}: validity_bars must be a positive int "
+                f"<= 100000 (a huge window never expires)")
         if isinstance(self.chase_skip_atr, bool) \
                 or not isinstance(self.chase_skip_atr, (int, float)) \
-                or not (0.0 <= float(self.chase_skip_atr) <= 2.0):
+                or not (0.0 <= self.chase_skip_atr <= 2.0):
             raise ValueError(
                 f"{self.name}: chase_skip_atr "
                 f"{self.chase_skip_atr!r}")
@@ -469,14 +502,18 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: management_horizon "
                 f"{self.management_horizon!r}")
-        if not isinstance(self.flip_premise, str):
-            raise ValueError(f"{self.name}: flip_premise must be text")  # noqa: TRY004 - declaration refusal
+        if not isinstance(self.flip_premise, str) \
+                or (self.flip_premise
+                    and not self.flip_premise.strip()):
+            raise ValueError(f"{self.name}: flip_premise must be text")
         studies = self.chart_studies
         if isinstance(studies, list):
             studies = tuple(studies)
             object.__setattr__(self, "chart_studies", studies)
         if not isinstance(studies, tuple) or any(
-                not isinstance(x, str) or not x for x in studies):
+                not isinstance(x, str)
+                or not _NAME_RE.fullmatch(x) for x in studies) \
+                or len(set(studies)) != len(studies):
             raise ValueError(
                 f"{self.name}: chart_studies must be a tuple of "
                 f"study names")
@@ -488,7 +525,9 @@ class PlaybookSpec:
         if not isinstance(clocks, tuple) or any(
                 not isinstance(pair, tuple) or len(pair) != 2
                 or pair[0] not in CLOCK_ROLES
-                or pair[1] not in KNOWN_TFS for pair in clocks):
+                or pair[1] not in KNOWN_TFS for pair in clocks) \
+                or len({pair[0] for pair in clocks}) \
+                != len(clocks):
             raise ValueError(
                 f"{self.name}: clocks must be (role, timeframe) "
                 f"pairs over the declared roles/clocks")
@@ -1041,8 +1080,11 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  management_horizon="intraday", reversal=True),
 )
 
-_BY_NAME: dict[str, PlaybookSpec] = {s.name: s
-                                    for s in PLAYBOOK_REGISTRY}
+# Immutable: a mutated _BY_NAME / authority table forges or
+# deletes a playbook while PLAYBOOK_NAMES and every census
+# count derived from the registry tuple stay unchanged.
+_BY_NAME = MappingProxyType({s.name: s
+                             for s in PLAYBOOK_REGISTRY})
 
 # Registry integrity, checked at import: a duplicate name would
 # silently shadow the earlier spec in _BY_NAME (one of the two
@@ -1149,7 +1191,7 @@ SESSION_SPECS: tuple[PlaybookSpec, ...] = tuple(
 #: config ``min_score = 60.0`` is a legacy default that NO live
 #: route applies as a flat floor any more; the floors that DO
 #: apply, per route, are:
-FLOOR_AUTHORITY: dict[str, str] = {
+FLOOR_AUTHORITY = MappingProxyType({
     ROUTE_H1_ROSTER:
         "per-style Asymmetry floors: floor_for(style_key) rows "
         "(total + component minimums) applied to the Asymmetry "
@@ -1211,7 +1253,7 @@ FLOOR_AUTHORITY: dict[str, str] = {
         "MACRO_SWING_OPEN Asymmetry floor (Path B): floor_for "
         "row applied to the Asymmetry total in "
         "_execute_qm_d1_candidate",
-}
+})
 
 
 def decay_exempt(playbook_name: str) -> bool:
@@ -1251,10 +1293,10 @@ def spec_for(name: str) -> PlaybookSpec | None:
 #: hot_scalp runs its own M5 research engine, arrival_zone is the
 #: resting-limit path's journal name.  Both are live order routes
 #: (owner order 2026-11-25/27), not promotion-gated.
-CONNECTED_ORDER_ROUTES: dict[str, str] = {
+CONNECTED_ORDER_ROUTES = MappingProxyType({
     "hot_scalp": "hot_scalp_promotion",
     "arrival_zone": "resting_limit",
-}
+})
 
 
 def order_route_for(playbook: str) -> str | None:
@@ -1309,13 +1351,13 @@ MANAGEMENT_HORIZONS: tuple[str, ...] = ("scalp", "intraday", "swing")
 #:   trail and value partials.  Where no established rule set
 #:   exists for a horizon parameter, the parameter inherits
 #:   standard_v1's value (POLICY_PARAMS says so per policy).
-MANAGEMENT_POLICIES: dict[str, int] = {
+MANAGEMENT_POLICIES = MappingProxyType({
     "fixed_bracket_v1": 1,
     "ladder_v1": 1,
     "standard_v1": 1,
     "standard_scalp_v1": 1,
     "standard_swing_v1": 1,
-}
+})
 
 #: MarketSituation Pass 6 (SPEC §7.1): each policy's parameter
 #: bundle — the canonical profile style its declared plan is
@@ -1325,7 +1367,7 @@ MANAGEMENT_POLICIES: dict[str, int] = {
 #: position on that evidence).  "inherits_standard" names the
 #: fields a horizon policy deliberately takes from standard_v1
 #: unchanged (the spec's inheritance rule, stated not hidden).
-POLICY_PARAMS: dict[str, dict] = {
+_POLICY_PARAMS_RAW: dict[str, dict] = {
     "fixed_bracket_v1": {
         "profile_style": None,
         "profit_lock_mode": "none",
@@ -1387,13 +1429,22 @@ POLICY_PARAMS: dict[str, dict] = {
 }
 
 
+#: Immutable, nested: mutating a policy bundle in place would
+#: rewire every position managed under that policy id while
+#: the registry census still reported the declared policy.
+POLICY_PARAMS = MappingProxyType({
+    pid: MappingProxyType(params)
+    for pid, params in _POLICY_PARAMS_RAW.items()})
+
+
 def policy_params_for(policy_id: str) -> dict:
     """The Pass 6 parameter bundle for a resolved policy id
     (a copy; {} for an unknown id)."""
     exact = _exact_name(policy_id)
     params = (POLICY_PARAMS.get(exact)
               if exact is not None else None)
-    return copy.deepcopy(params) if params is not None else {}
+    return ({k: copy.deepcopy(v) for k, v in params.items()}
+            if params is not None else {})
 
 
 def management_policy_for_horizon(horizon: str) -> tuple[str, int]:
