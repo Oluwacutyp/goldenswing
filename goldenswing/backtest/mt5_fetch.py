@@ -48,13 +48,16 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
 
-from .mt5_native_data import TF_MINUTES, _holes, build_bars_from_ticks, dedupe_ticks
+from .mt5_native_data import (
+    TF_MINUTES, _holes, _validate_symbol, build_bars_from_ticks,
+    dedupe_ticks)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "mt5_native"
@@ -107,17 +110,23 @@ def _server_utc_offset_hours(mt5) -> float:
         raw = getattr(mt5.terminal_info(), "timezone", None)
     except Exception:
         return 0.0
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return 0.0
     try:
         raw = float(raw)
     except (TypeError, ValueError):
         return 0.0
+    if not math.isfinite(raw):
+        return 0.0
     if abs(raw) > 24 * 60:  # seconds
-        return raw / 3600.0
-    if abs(raw) > 24:  # minutes
-        return raw / 60.0
-    return raw  # hours
+        hours = raw / 3600.0
+    elif abs(raw) > 24:  # minutes
+        hours = raw / 60.0
+    else:
+        hours = raw  # hours
+    # No broker server sits more than a day from UTC; an absurd
+    # offset is unusable, never a bucket-shifting poison.
+    return hours if abs(hours) <= 24 else 0.0
 
 
 def _initialize(mt5, terminal_path: str | None = None) -> bool:
@@ -325,6 +334,50 @@ def _diag_summary(diag: dict) -> str:
         f"requested={req.get('start')}..{req.get('end')}")
 
 
+_MAX_PRICE = 1e7
+_MAX_VOLUME = 1e15
+_EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
+_TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
+
+
+def _strict_window(start, end):
+    """(start, end) as aware UTC Timestamps, start < end, inside
+    a sane clock. Numeric/bool/NaT bounds are loud, never an
+    epoch window fetched from the terminal."""
+    out = []
+    for v in (start, end):
+        if isinstance(v, bool) or v is None or not isinstance(
+                v, (str, datetime, pd.Timestamp)):
+            raise ValueError(f"unusable window bound {v!r}")
+        try:
+            ts = pd.Timestamp(v)
+        except Exception as e:
+            raise ValueError(f"unusable window bound {v!r}") from e
+        if pd.isna(ts):
+            raise ValueError(f"unusable window bound {v!r}")
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None \
+            else ts.tz_convert("UTC")
+        if ts < _EPOCH_FLOOR or ts > _TIME_CEIL:
+            raise ValueError(f"unusable window bound {v!r}")
+        out.append(ts)
+    if out[1] <= out[0]:
+        raise ValueError(f"window end {end!r} <= start {start!r}")
+    return out[0], out[1]
+
+
+def _validate_fetch_args(symbol, start, end, tick_chunk_days):
+    """Symbol is a filename component (traversal = write outside
+    the cache), chunk days drive a while loop (<= 0 = forever)."""
+    _validate_symbol(symbol)
+    if isinstance(tick_chunk_days, bool) \
+            or not isinstance(tick_chunk_days, int) \
+            or not 1 <= tick_chunk_days <= 3660:
+        raise ValueError(
+            f"tick_chunk_days must be an int in [1, 3660]: "
+            f"{tick_chunk_days!r}")
+    return _strict_window(start, end)
+
+
 def _rates_filename(tf: str, symbol: str) -> str:
     return f"MT5_{symbol}_{tf}_native.csv"
 
@@ -363,82 +416,172 @@ def _bar_covers(first: pd.Timestamp, last: pd.Timestamp, tf: str,
                 and last_covers_to >= end - pd.Timedelta(seconds=1))
 
 
+
+def _sound_cache_span(path: Path, kind: str):
+    """(first, last) iff the cache file's rows are all sound.
+
+    Cover is not just a time span: a cache whose times cover the
+    window but whose OHLC/bid-ask rows are corrupt (inf, negative,
+    impossible geometry, junk stamps) must not satisfy ensure —
+    it would be served as mt5_cache and explode in the loader
+    instead of refetching. Any unsound row -> None (no cover)."""
+    need = ("time", "open", "high", "low", "close") if kind == "bars" \
+        else ("time", "bid", "ask")
+    try:
+        df = pd.read_csv(path)
+    except Exception:
+        return None
+    if not len(df) or df.columns.duplicated().any() \
+            or any(c not in df.columns for c in need):
+        return None
+    if getattr(df["time"].dtype, "kind", "O") in "fiu":
+        return None  # epoch-int stamps are fabrications, not ISO
+    ts = pd.to_datetime(df["time"], utc=True, errors="coerce")
+    if ts.isna().any() or ts.min() < _EPOCH_FLOOR \
+            or ts.max() > _TIME_CEIL:
+        return None
+    import numpy as _np
+    for c in need[1:]:
+        if getattr(df[c].dtype, "kind", "O") not in "fiu":
+            return None
+        v = df[c].to_numpy(dtype=float)
+        if not (_np.isfinite(v) & (v > 0)
+                & (v <= _MAX_PRICE)).all():
+            return None
+    if kind == "bars":
+        o, h, lo, cl = (df[c].to_numpy(dtype=float)
+                        for c in ("open", "high", "low", "close"))
+        if not ((h >= _np.maximum(o, cl))
+                & (lo <= _np.minimum(o, cl))).all():
+            return None
+    elif not (df["ask"].to_numpy(dtype=float)
+              >= df["bid"].to_numpy(dtype=float)).all():
+        return None
+    for c in ("volume", "tick_volume", "real_volume", "spread"):
+        if c in df.columns:
+            if getattr(df[c].dtype, "kind", "O") not in "fiu":
+                return None
+            v = df[c].to_numpy(dtype=float)
+            present = ~_np.isnan(v)  # NaN = unknown, allowed
+            if not (_np.isfinite(v[present]) & (v[present] >= 0)
+                    & (v[present] <= _MAX_VOLUME)).all():
+                return None
+    return ts.min(), ts.max()
+
+
 def _cache_covers(cache_dir: Path, symbol: str, start: pd.Timestamp,
                   end: pd.Timestamp) -> bool:
-    """True iff every TF CSV + ticks CSV covers [start, end].
-
-    Reads only the ``time`` column. A missing or short file means
-    the cache does NOT cover the window — fetch (or re-fetch) it.
-    Filenames carry the symbol (``MT5_{symbol}_...``) so caches
-    for different broker symbols never get mixed up. Bars are
-    checked bar-aware (last open + TF length covers ``end``).
-    """
+    """True iff every TF CSV + ticks CSV covers [start, end] with
+    sound rows. A missing, short or corrupt file means the cache
+    does NOT cover the window — fetch (or re-fetch) it. Filenames
+    carry the symbol so caches never mix across broker symbols.
+    Bars are checked bar-aware (last open + TF length covers
+    ``end``)."""
+    try:
+        _validate_symbol(symbol)
+        start, end = _strict_window(start, end)
+    except ValueError:
+        return False
     for tf in REQUIRED_TFS:
         path = _rates_file(cache_dir, symbol, tf)
         if path is None:
             return False
-        try:
-            times = pd.read_csv(path, usecols=["time"])
-        except Exception:
+        span = _sound_cache_span(path, "bars")
+        if span is None or not _bar_covers(span[0], span[1], tf,
+                                           start, end):
             return False
-        if len(times) == 0:
-            return False
-        ts = pd.to_datetime(times["time"], utc=True)
-        if not _bar_covers(ts.min(), ts.max(), tf, start, end):
-            return False
-    ticks = cache_dir / _ticks_filename(symbol)
-    if not ticks.exists():
-        return False
-    try:
-        times = pd.read_csv(ticks, usecols=["time"])
-    except Exception:
-        return False
-    if len(times) == 0:
-        return False
-    ts = pd.to_datetime(times["time"], utc=True)
-    return bool(ts.min() <= start
-                and ts.max() >= end - pd.Timedelta(hours=1))
+    span = _sound_cache_span(cache_dir / _ticks_filename(symbol),
+                             "ticks")
+    return bool(span is not None and span[0] <= start
+                and span[1] >= end - pd.Timedelta(hours=1))
 
 
 def _cache_covers_tick_window(cache_dir: Path, symbol: str
                               ) -> tuple[pd.Timestamp, pd.Timestamp] | None:
-    """(tick_start, tick_end) iff the cache covers the TICK window.
+    """(tick_start, tick_end) iff the cache covers the TICK window
+    with sound rows.
 
     Broker tick history is LIMITED (bars go back to 2023, ticks
     only from Jan 2026), so a cache that covers the tick window
     is sufficient for a tick-window run even though it does not
     cover the originally requested 3-year window. Returns None
-    when ticks are missing or any TF's bars do not cover
-    [first tick, last tick].
-    """
-    ticks = cache_dir / _ticks_filename(symbol)
-    if not ticks.exists():
-        return None
+    when ticks are missing/corrupt or any TF's bars do not cover
+    [first tick, last tick]."""
     try:
-        times = pd.read_csv(ticks, usecols=["time"])
-    except Exception:
+        _validate_symbol(symbol)
+    except ValueError:
         return None
-    if len(times) == 0:
+    span = _sound_cache_span(cache_dir / _ticks_filename(symbol),
+                             "ticks")
+    if span is None:
         return None
-    ts = pd.to_datetime(times["time"], utc=True)
-    tick_start, tick_end = ts.min(), ts.max()
+    tick_start, tick_end = span
     if tick_end <= tick_start:
         return None
     for tf in REQUIRED_TFS:
         path = _rates_file(cache_dir, symbol, tf)
         if path is None:
             return None
-        try:
-            ftimes = pd.read_csv(path, usecols=["time"])
-        except Exception:
-            return None
-        if len(ftimes) == 0:
-            return None
-        fts = pd.to_datetime(ftimes["time"], utc=True)
-        if not _bar_covers(fts.min(), fts.max(), tf,
-                           tick_start, tick_end):
+        fspan = _sound_cache_span(path, "bars")
+        if fspan is None or not _bar_covers(fspan[0], fspan[1], tf,
+                                            tick_start, tick_end):
             return None
     return (tick_start, tick_end)
+
+
+
+def _sound_terminal_frame(raw, kind: str) -> pd.DataFrame:
+    """Terminal rates/ticks -> sound rows only, time as UTC.
+
+    The terminal is a data source, not a truth oracle: corrupt
+    rows (inf/negative/impossible OHLC, crossed ticks, epoch-junk
+    stamps, missing columns) are absent, never written verbatim
+    into the cache to poison every later run. Rates are sorted
+    and deduplicated (keep last); ticks keep tape order sorted
+    by time. Empty frame = nothing sound came back."""
+    import numpy as _np
+    need = ("time", "open", "high", "low", "close") \
+        if kind == "rates" else ("time", "bid", "ask")
+    try:
+        df = pd.DataFrame(raw)
+    except Exception:
+        return pd.DataFrame()
+    if not len(df) or df.columns.duplicated().any() \
+            or any(c not in df.columns for c in need):
+        return pd.DataFrame()
+    for c in need:
+        if getattr(df[c].dtype, "kind", "O") not in "fiu":
+            return pd.DataFrame()
+        df[c] = df[c].astype(float)
+    lo_s = _EPOCH_FLOOR.timestamp()
+    hi_s = _TIME_CEIL.timestamp()
+    ok = _np.isfinite(df["time"]) & (df["time"] >= lo_s) \
+        & (df["time"] <= hi_s)
+    for c in need[1:]:
+        ok &= _np.isfinite(df[c]) & (df[c] > 0) \
+            & (df[c] <= _MAX_PRICE)
+    if kind == "rates":
+        ok &= (df["high"] >= df[["open", "close"]].max(axis=1)) \
+            & (df["low"] <= df[["open", "close"]].min(axis=1))
+    else:
+        ok &= df["ask"] >= df["bid"]
+    df = df[ok].copy()
+    if not len(df):
+        return df
+    for c in ("volume", "tick_volume", "real_volume", "spread",
+              "last"):
+        if c in df.columns:
+            if getattr(df[c].dtype, "kind", "O") in "fiu":
+                v = df[c].astype(float)
+                df[c] = v.where(_np.isfinite(v) & (v >= 0)
+                                & (v <= _MAX_VOLUME), 0.0)
+            else:
+                df[c] = 0.0
+    df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    df = df.sort_values("time", kind="stable")
+    if kind == "rates":
+        df = df[~df["time"].duplicated(keep="last")]
+    return df.reset_index(drop=True)
 
 
 def _fetch_with_module(mt5, symbol: str, start: pd.Timestamp,
@@ -447,6 +590,8 @@ def _fetch_with_module(mt5, symbol: str, start: pd.Timestamp,
                        terminal_path: str | None = None) -> dict:
     """Fetch via an already-imported MetaTrader5 module. Raises
     MT5Unavailable when initialize / symbol_select fails."""
+    start, end = _validate_fetch_args(symbol, start, end,
+                                      tick_chunk_days)
     if not _initialize(mt5, terminal_path):
         raise MT5Unavailable(MT5_NOT_RUNNING_MSG)
     try:
@@ -491,23 +636,20 @@ def _fetch_with_module(mt5, symbol: str, start: pd.Timestamp,
             # Logging only the requested window made the chunk log
             # and the tick window disagree by 410k ticks.
             ret_start = ret_end = None
-            if ticks is not None and len(ticks) > 0:
-                _tdf = pd.DataFrame(ticks)
-                _times = pd.to_datetime(_tdf["time"], unit="s",
-                                        utc=True)
-                ret_start = str(_times.min())
-                ret_end = str(_times.max())
+            tdf = _sound_terminal_frame(ticks, "ticks") \
+                if ticks is not None and len(ticks) > 0 \
+                else pd.DataFrame()
+            if len(tdf):
+                ret_start = str(tdf["time"].min())
+                ret_end = str(tdf["time"].max())
+                chunks.append(tdf)
             tick_chunks.append({
                 "chunk_start": str(chunk_start),
                 "chunk_end": str(chunk_end),
-                "rows": n_ticks, "mode": tick_mode,
+                "rows": n_ticks, "sound_rows": int(len(tdf)),
+                "mode": tick_mode,
                 "returned_start": ret_start,
                 "returned_end": ret_end})
-            if ticks is not None and len(ticks) > 0:
-                tdf = pd.DataFrame(ticks)
-                tdf["time"] = pd.to_datetime(tdf["time"], unit="s",
-                                             utc=True)
-                chunks.append(tdf)
             chunk_start = chunk_end
         if not chunks:
             diag = diagnose_mt5(mt5, symbol, start, end)
@@ -562,10 +704,13 @@ def _fetch_with_module(mt5, symbol: str, start: pd.Timestamp,
                 mt5, symbol, getattr(mt5, TF_ATTRS[tf]),
                 start_dt, end_dt)
             datetime_modes[tf] = mode
-            if rates is not None and len(rates) > 0:
-                df = pd.DataFrame(rates)
-                df["time"] = pd.to_datetime(df["time"], unit="s",
-                                            utc=True)
+            df = _sound_terminal_frame(rates, "rates") \
+                if rates is not None and len(rates) > 0 \
+                else pd.DataFrame()
+            if len(df):
+                # Present-but-corrupt rates are absent, not cache
+                # poison: zero sound rows falls through to the
+                # tick-built fallback below.
                 df.to_csv(cache_dir / _rates_filename(tf, symbol),
                           index=False)
                 manifest["tfs"][tf] = {
@@ -640,6 +785,8 @@ def fetch_mt5_native(symbol: str, start: pd.Timestamp,
     terminal's exe (else ``MT5_TERMINAL_PATH`` env, else bare
     ``initialize()`` — which can attach to the wrong terminal).
     """
+    start, end = _validate_fetch_args(symbol, start, end,
+                                      tick_chunk_days)
     cache = Path(cache_dir) if cache_dir is not None \
         else DEFAULT_CACHE_DIR
     if terminal_path is None:
@@ -671,6 +818,8 @@ def ensure_mt5_native(symbol: str, start: pd.Timestamp,
     ticks, so the run proceeds on the tick window instead of
     re-fetching forever), ``mt5_terminal_live_fetch`` on a fetch.
     """
+    start, end = _validate_fetch_args(symbol, start, end,
+                                      tick_chunk_days)
     cache = Path(cache_dir) if cache_dir is not None \
         else DEFAULT_CACHE_DIR
     if not force and _cache_covers(cache, symbol, start, end):
@@ -712,6 +861,13 @@ def default_window(years: int = 3,
                    end: datetime | None = None
                    ) -> tuple[pd.Timestamp, pd.Timestamp]:
     """Default fetch window: the last ``years`` years, ending now."""
-    end_ts = pd.Timestamp(end or datetime.now(timezone.utc))
+    if isinstance(years, bool) or not isinstance(years, int) \
+            or not 1 <= years <= 50:
+        raise ValueError(f"years must be an int in [1, 50]: {years!r}")
+    end_ts = pd.Timestamp(datetime.now(timezone.utc)) if end is None \
+        else _strict_window(
+            pd.Timestamp("1980-01-01", tz="UTC"), end)[1]
     start_ts = end_ts - pd.Timedelta(days=365 * years)
+    if start_ts < _EPOCH_FLOOR:
+        raise ValueError("window start before 1980")
     return start_ts, end_ts

@@ -52,12 +52,19 @@ CANONICAL_COLUMNS = ["open", "high", "low", "close", "volume",
 #: index / epoch-seconds value coerced to a timestamp), never FX
 #: history — absent, not 1970 bars.
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
+#: Magnitude/clock caps mirroring intelligence.data.sound_bars:
+#: a finite 1e308 price or a year-2200 stamp is corrupt data.
+_MAX_PRICE = 1e7
+_MAX_VOLUME = 1e15
+_TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
 
 
 def _clean_numeric(series: pd.Series) -> pd.Series:
-    """Float series where corrupt = NaN: bool, complex, oversized
-    ints (10**400) and junk objects never become 1.0 / crash."""
+    """Float series where corrupt = NaN: bool, string, complex,
+    oversized ints (10**400) and junk objects never become a
+    price / crash. CSV loaders read numeric dtypes, so a string
+    value here is a corrupt frame, not a measurement."""
     kind = getattr(series.dtype, "kind", "O")
     if kind in "fiu":
         return pd.to_numeric(series, errors="coerce").astype(float)
@@ -65,7 +72,8 @@ def _clean_numeric(series: pd.Series) -> pd.Series:
         return pd.Series(np.nan, index=series.index, dtype=float)
 
     def _one(v):
-        if isinstance(v, (bool, np.bool_, complex, np.complexfloating)):
+        if isinstance(v, (bool, np.bool_, str, complex,
+                          np.complexfloating)):
             return np.nan
         try:
             return float(v)
@@ -142,7 +150,8 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
         return out
     df = _dedupe_columns(df.copy())
     df.index = _parse_times(df.index)
-    df = df[df.index.notna() & (df.index >= _EPOCH_FLOOR)].sort_index()
+    df = df[df.index.notna() & (df.index >= _EPOCH_FLOOR)
+            & (df.index <= _TIME_CEIL)].sort_index()
     df = df[~df.index.duplicated(keep="last")]
     for col in CANONICAL_COLUMNS:
         if col not in df.columns:
@@ -150,23 +159,26 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
         df[col] = _clean_numeric(df[col])
     ok = df[["open", "high", "low", "close"]].notna().all(axis=1)
     for c in ("open", "high", "low", "close"):
-        ok &= df[c].map(math.isfinite) & (df[c] > 0)
+        ok &= df[c].map(math.isfinite) & (df[c] > 0) \
+            & (df[c] <= _MAX_PRICE)
     ok &= df["high"] >= df["low"]
     ok &= df["open"].between(df["low"], df["high"])
     ok &= df["close"].between(df["low"], df["high"])
     df = df[ok]
     vol = df["volume"]
     df["volume"] = vol.where(
-        vol.map(lambda v: pd.notna(v) and math.isfinite(v) and v >= 0),
+        vol.map(lambda v: pd.notna(v) and math.isfinite(v)
+                and 0 <= v <= _MAX_VOLUME),
         0.0)
     sp = df["spread_price"]
     df["spread_price"] = sp.where(
-        sp.map(lambda v: pd.notna(v) and math.isfinite(v) and v > 0))
+        sp.map(lambda v: pd.notna(v) and math.isfinite(v)
+                and 0 < v <= _MAX_PRICE))
     if "spread_points" in df.columns:
         pts = _clean_numeric(df["spread_points"])
         df["spread_points"] = pts.where(
             pts.map(lambda v: pd.notna(v) and math.isfinite(v)
-                    and v >= 0))
+                    and 0 <= v <= _MAX_VOLUME))
     return df
 
 
@@ -252,15 +264,19 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
             or "bid" not in ticks.columns or "ask" not in ticks.columns:
         raise ValueError("ticks need a DatetimeIndex and bid/ask columns")
     t = _dedupe_columns(ticks.copy())
-    if t.index.tz is None:
-        t.index = t.index.tz_localize("UTC")
-    t = t[t.index.notna() & (t.index >= _EPOCH_FLOOR)].sort_index()
+    # Bucket on the UTC clock: a non-UTC aware index resampled
+    # as-is aligns H4/D1 to local midnight, not the canonical
+    # UTC day start.
+    t.index = t.index.tz_localize("UTC") if t.index.tz is None \
+        else t.index.tz_convert("UTC")
+    t = t[t.index.notna() & (t.index >= _EPOCH_FLOOR)
+          & (t.index <= _TIME_CEIL)].sort_index()
     for c in ("bid", "ask"):
         t[c] = _clean_numeric(t[c])
     # Corrupt tick = absent: a sound bid builds the bar; the spread
     # term additionally needs a sound ask at/above the bid.
     t = t[t["bid"].map(lambda v: pd.notna(v) and math.isfinite(v)
-                       and v > 0)]
+                       and 0 < v <= _MAX_PRICE)]
     if not len(t):
         return _canonical(t)
     spread = (t["ask"] - t["bid"]).where(
@@ -411,6 +427,10 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
             _EPOCH_FLOOR if idx.tz is not None
             else _EPOCH_FLOOR.tz_localize(None)):
         reasons.append("pre-1980 bars (epoch fabrication?)")
+    if len(idx) and idx.max() > (
+            _TIME_CEIL if idx.tz is not None
+            else _TIME_CEIL.tz_localize(None)):
+        reasons.append("post-2100 bars (future fabrication?)")
     report["first"] = str(idx.min())
     report["last"] = str(idx.max())
     report["span_days"] = round(
@@ -419,7 +439,8 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
         {c: _clean_numeric(df[c])
          for c in ("open", "high", "low", "close")})
     finite_pos = ohlc.map(
-        lambda v: pd.notna(v) and math.isfinite(v) and v > 0).all(axis=1)
+        lambda v: pd.notna(v) and math.isfinite(v)
+        and 0 < v <= _MAX_PRICE).all(axis=1)
     bad = int((~finite_pos |
                (ohlc["high"] < ohlc[["open", "close"]].max(axis=1)) |
                (ohlc["low"] > ohlc[["open", "close"]].min(axis=1)) |
@@ -466,7 +487,8 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
         if "spread_price" in df.columns else pd.Series(
             np.nan, index=df.index, dtype=float)
     known = spread.map(
-        lambda v: pd.notna(v) and math.isfinite(v) and v > 0)
+        lambda v: pd.notna(v) and math.isfinite(v)
+        and 0 < v <= _MAX_PRICE)
     # Present-but-impossible spread (<=0, inf) is a violation;
     # NaN is honestly unknown and only lowers coverage.
     def _bool_count(col):
@@ -486,7 +508,8 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
     if "volume" in df.columns:
         vol = _clean_numeric(df["volume"])
         bad_vol = int((vol.notna() & vol.map(
-            lambda v: not math.isfinite(v) or v < 0)).sum()) \
+            lambda v: not math.isfinite(v) or v < 0
+            or v > _MAX_VOLUME)).sum()) \
             + _bool_count("volume")
     else:
         bad_vol = 0
@@ -521,7 +544,9 @@ def digits_from_price_strings(prices: list[str]) -> int:
             continue
         s = p.strip()
         if "." in s and s.replace(".", "", 1).lstrip("-").isdigit():
-            digits.append(len(s.split(".")[1]))
+            n = len(s.split(".")[1])
+            if n <= 12:  # no real quote prints 5000 decimals
+                digits.append(n)
     if not digits:
         raise ValueError("no decimal price strings to measure")
     return max(digits)
@@ -613,15 +638,24 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                     f"{canonical} {tf}: duplicate members {matches}")
             name = matches[0]
             try:
-                if zf is None:
-                    per_tf[tf] = load_mt5_export_csv(
-                        path / name, point=point)
-                else:
-                    per_tf[tf] = load_mt5_export_csv(
-                        io.BytesIO(zf.read(name)), point=point)
+                raw = (path / name).read_bytes() if zf is None \
+                    else zf.read(name)
+                per_tf[tf] = load_mt5_export_csv(
+                    io.BytesIO(raw), point=point)
             except Exception as exc:
                 raise _bad(
                     f"{canonical} {tf} member {name}: {exc}") from exc
+            # Manifest depth is evidence: count is the rows the
+            # export wrote. A member whose raw row count disagrees
+            # (truncated, swapped, inflated depth claim) or that
+            # cleans to nothing is not the export it claims to be.
+            raw_rows = max(0, len([ln for ln in
+                                   raw.splitlines() if ln.strip()]) - 1)
+            if not len(per_tf[tf]) or raw_rows != info["count"]:
+                raise _bad(
+                    f"{canonical} {tf}: manifest count "
+                    f"{info['count']} but member {name} has "
+                    f"{raw_rows} rows / {len(per_tf[tf])} sound bars")
         if per_tf:
             frames[canonical] = per_tf
     return frames, manifest
@@ -642,7 +676,9 @@ def to_replay_frame(df: pd.DataFrame) -> pd.DataFrame:
     loads from the /export_all CSVs.  The symbol-agnostic method
     framework runs on FX frames through this one adapter; spread
     rides along as ``spread_price`` for simulate()."""
-    out = df.reset_index(names="time")
+    # The adapter is a gate, not a passthrough: corrupt/unsorted/
+    # duplicated bars never reach replay wearing a canonical label.
+    out = _canonical(df).reset_index(names="time")
     cols = ["time", "open", "high", "low", "close", "volume"]
     if "spread_price" in out.columns:
         cols.append("spread_price")

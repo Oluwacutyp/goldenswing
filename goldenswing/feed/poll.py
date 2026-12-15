@@ -285,9 +285,12 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
             or not isinstance(df.index, pd.DatetimeIndex):
         # RangeIndex/str index TypeError'd the comparison.
         return _empty_bars()
+    df = df.copy()
     if df.index.tz is None:
-        df = df.copy()
         df.index = df.index.tz_localize("UTC")
+    # Unsorted/duplicate input dropped an arbitrary row and
+    # returned unsorted bars (data4b audit).
+    df = df[~df.index.duplicated(keep="last")].sort_index()
     # Time-based closed filter: "all but last" delivered
     # future-stamped bars as closed under clock skew.  H1
     # interval of this feed: open + 1h <= now.
@@ -403,21 +406,21 @@ class PollingFeed:
         if self._last_bar_time is None:
             return {"ok": False, "reason": "no bars yet",
                     "consecutive_failures": self._failures}
-        grace = self.cfg.weekend_grace is True
-        if not (
-                grace and market_closed_now()):
-            bar_ts = _since_or_none(self._last_bar_time)
-            if bar_ts is None:
-                return {"ok": False,
-                        "reason": "newest bar stamp unreadable"}
-            age_h = (datetime.now(timezone.utc)
-                     - bar_ts.to_pydatetime()) \
-                .total_seconds() / 3600.0
-            stale_bar = _fin(self.cfg.stale_bar_hours, 8.0)
-            if age_h < -1.0 or age_h > (
-                    stale_bar if stale_bar > 0 else 8.0):
-                return {"ok": False,
-                        "reason": f"newest closed bar is {age_h:.1f}h old"}
+        bar_ts = _since_or_none(self._last_bar_time)
+        if bar_ts is None:
+            return {"ok": False,
+                    "reason": "newest bar stamp unreadable"}
+        age_h = (datetime.now(timezone.utc)
+                 - bar_ts.to_pydatetime()).total_seconds() / 3600.0
+        stale_bar = _fin(self.cfg.stale_bar_hours, 8.0)
+        stale_h = stale_bar if stale_bar and stale_bar > 0 else 8.0
+        # Weekend grace is bounded (data4b audit): an ancient
+        # bar read fresh forever while the market was closed.
+        if self.cfg.weekend_grace is True and market_closed_now():
+            stale_h = max(stale_h, 120.0)
+        if age_h < -1.0 or age_h > stale_h:
+            return {"ok": False,
+                    "reason": f"newest closed bar is {age_h:.1f}h old"}
         return {"ok": True, "reason": None,
                 "consecutive_failures": self._failures}
 

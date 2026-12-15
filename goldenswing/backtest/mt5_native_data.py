@@ -87,6 +87,10 @@ BUILDABLE_FROM_TICKS = ("M1", "M5", "M15", "M30",
 #: integer/epoch-seconds value coerced to a timestamp), never
 #: market history — absent, not 1970 data.
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
+#: Magnitude/clock caps mirroring intelligence.data.sound_bars.
+_MAX_PRICE = 1e7
+_MAX_VOLUME = 1e15
+_TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
 #: A broker symbol is a plain name (XAUUSDm, EURUSD, US30, XAUUSD.)
 #: — never a path or a glob. Separators/metachars would let the
@@ -112,7 +116,8 @@ def _clean_numeric(series: pd.Series) -> pd.Series:
         return pd.Series(np.nan, index=series.index, dtype=float)
 
     def _one(v):
-        if isinstance(v, (bool, np.bool_, complex, np.complexfloating)):
+        if isinstance(v, (bool, np.bool_, str, complex,
+                          np.complexfloating)):
             return np.nan
         try:
             return float(v)
@@ -204,7 +209,8 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
     df = _dedupe_columns(ticks_df)
     if "time" in df.columns:
         parsed = _parse_times(df["time"])
-        df = df[parsed.notna() & (parsed >= _EPOCH_FLOOR)]
+        df = df[parsed.notna() & (parsed >= _EPOCH_FLOOR)
+                & (parsed <= _TIME_CEIL)]
         df = df.assign(time=parsed.loc[df.index]).sort_values("time")
     return df.drop_duplicates().reset_index(drop=True)
 
@@ -256,7 +262,8 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         raise ValueError("build_bars_from_ticks needs a time column")
     df["time"] = _parse_times(df["time"])
     df = df[df["time"].notna()
-            & (df["time"] >= _EPOCH_FLOOR)].sort_values("time")
+            & (df["time"] >= _EPOCH_FLOOR)
+            & (df["time"] <= _TIME_CEIL)].sort_values("time")
     if "bid" not in df.columns:
         if "mid" not in df.columns:
             raise ValueError(
@@ -271,16 +278,17 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     # Corrupt tick = absent; a sound bid with a corrupt/crossed ask
     # still builds its bar, its spread term is simply unmeasured.
     df = df[df["bid"].map(lambda v: pd.notna(v) and math.isfinite(v)
-                          and v > 0)]
+                          and 0 < v <= _MAX_PRICE)]
     if not len(df):
         return pd.DataFrame(columns=["open", "high", "low", "close",
                                      "volume", "real_volume", "spread"])
     df["volume"] = df["volume"].where(
         df["volume"].map(lambda v: pd.notna(v) and math.isfinite(v)
-                         and v >= 0), 0.0)
+                         and 0 <= v <= _MAX_VOLUME), 0.0)
     df["spread_tick"] = (df["ask"] - df["bid"]).where(
         df["ask"].map(lambda v: pd.notna(v) and math.isfinite(v)
-                      and v > 0) & (df["ask"] >= df["bid"]))
+                      and 0 < v <= _MAX_PRICE)
+        & (df["ask"] >= df["bid"]))
     df["bucket"] = _bucket_times(df["time"], tf,
                                  server_utc_offset_hours)
     grouped = df.groupby("bucket")
@@ -296,13 +304,24 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         rv = _clean_numeric(df["real_volume"])
         df["real_volume"] = rv.where(
             rv.map(lambda v: pd.notna(v) and math.isfinite(v)
-                   and v >= 0), 0.0)
+                   and 0 <= v <= _MAX_VOLUME), 0.0)
         bars["real_volume"] = df.groupby("bucket")["real_volume"].sum()
     else:
         bars["real_volume"] = 0.0
     bars.index.name = "timestamp"
     bars = bars[["open", "high", "low", "close", "volume",
                  "real_volume", "spread"]].sort_index()
+    # Summed volume can overflow to inf from finite ticks; an
+    # impossible total is unknown (NaN), never an inf bar field.
+    for c in ("volume", "real_volume"):
+        v = bars[c]
+        bars[c] = v.where(v.map(
+            lambda x: pd.notna(x) and math.isfinite(x)
+            and 0 <= x <= _MAX_VOLUME))
+    sp = bars["spread"]
+    bars["spread"] = sp.where(sp.map(
+        lambda x: pd.notna(x) and math.isfinite(x)
+        and 0 < x <= _MAX_PRICE))
     return bars
 
 
@@ -405,7 +424,8 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     # never a DateParseError escaping to the caller.
     out["timestamp"] = _parse_times(out["timestamp"])
     out = out[out["timestamp"].notna()
-              & (out["timestamp"] >= _EPOCH_FLOOR)]
+              & (out["timestamp"] >= _EPOCH_FLOOR)
+              & (out["timestamp"] <= _TIME_CEIL)]
     if len(df) and not len(out):
         raise ValueError(f"{source}: no sound timestamps")
     out = out.set_index("timestamp").sort_index()
@@ -417,7 +437,8 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     # NaN comparisons are False: finiteness/positivity explicit, or
     # NaN/inf/negative bars sail through the geometry check.
     bad = (~out[["open", "high", "low", "close"]].map(
-        lambda v: pd.notna(v) and math.isfinite(v) and v > 0)
+        lambda v: pd.notna(v) and math.isfinite(v)
+        and 0 < v <= _MAX_PRICE)
         .all(axis=1)
         | (out["high"] < out[["open", "close"]].max(axis=1) - 1e-9)
         | (out["low"] > out[["open", "close"]].min(axis=1) + 1e-9))
@@ -432,11 +453,12 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
             out[col] = np.nan
             continue
         vals = _clean_numeric(out[col])
+        cap = _MAX_PRICE if col == "spread" else _MAX_VOLUME
         floor_ok = (lambda v: v > 0) if col == "spread" \
             else (lambda v: v >= 0)
         out[col] = vals.where(vals.map(
-            lambda v, ok=floor_ok: pd.notna(v)
-            and math.isfinite(v) and ok(v)))
+            lambda v, ok=floor_ok, cap=cap: pd.notna(v)
+            and math.isfinite(v) and ok(v) and v <= cap))
     return out[["open", "high", "low", "close", "volume",
                 "real_volume", "spread"]]
 
@@ -875,11 +897,13 @@ def load_native_ticks(data_dir: Path | None = None,
             real_vol = d.get("real_volume", 0.0)
             if pd.isna(d["time"]) or not (
                     math.isfinite(bid) and math.isfinite(ask)
-                    and 0 < bid <= ask):
+                    and 0 < bid <= ask <= _MAX_PRICE):
                 continue  # corrupt tick = absent
-            if not math.isfinite(vol) or vol < 0:
+            if not math.isfinite(vol) or vol < 0 \
+                    or vol > _MAX_VOLUME:
                 vol = 0.0
-            if not math.isfinite(real_vol) or real_vol < 0:
+            if not math.isfinite(real_vol) or real_vol < 0 \
+                    or real_vol > _MAX_VOLUME:
                 real_vol = 0.0
             ticks.append({"bid": float(bid), "ask": float(ask),
                           "mid": (bid + ask) / 2,
@@ -904,8 +928,14 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
     m1 = _dedupe_columns(m1)
     floor = _EPOCH_FLOOR if m1.index.tz is not None \
         else _EPOCH_FLOOR.tz_localize(None)
+    ceil = _TIME_CEIL if m1.index.tz is not None \
+        else _TIME_CEIL.tz_localize(None)
+    # Proxy ticks are a tape: sorted, one bar per stamp (keep
+    # last), never unsorted/duplicated lookahead fodder.
+    m1 = m1[m1.index.notna()].sort_index()
+    m1 = m1[~m1.index.duplicated(keep="last")]
     for ts, row in m1.iterrows():
-        if pd.isna(ts) or ts < floor:
+        if pd.isna(ts) or ts < floor or ts > ceil:
             continue
         raw = [row.get(c) for c in ("open", "high", "low", "close")]
         if any(isinstance(v, (bool, np.bool_, complex,
@@ -916,9 +946,12 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
         except (TypeError, ValueError, OverflowError):
             continue
         o, h, lo, cl = prices
-        if not all(math.isfinite(v) and v > 0 for v in prices) \
+        if not all(math.isfinite(v) and 0.10 < v <= _MAX_PRICE
+                   for v in prices) \
                 or h < lo or not lo <= o <= h or not lo <= cl <= h:
-            continue  # corrupt bar mints no proxy ticks
+            # Corrupt bar mints no proxy ticks; price <= 0.10
+            # would mint a non-positive bid (price - 0.10).
+            continue
         for off_s, price in ((0, o), (15, h), (30, lo), (45, cl)):
             t = ts + pd.Timedelta(seconds=int(off_s))
             ticks.append({"bid": float(price) - 0.10,

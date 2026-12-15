@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -30,11 +31,11 @@ def _no_future(df: pd.DataFrame) -> pd.DataFrame:
     skew, poisoned cache)."""
     if not len(df) or not isinstance(df.index, pd.DatetimeIndex):
         return df
+    if df.index.tz is None or df.index.hasnans:
+        # A naive clock is absent, never localized by guess.
+        return df.iloc[0:0]
     now = pd.Timestamp.now(tz="UTC")
-    idx = df.index
-    if idx.tz is None:
-        idx = idx.tz_localize("UTC")
-    return df[idx <= now]
+    return df[df.index <= now]
 
 
 def _safe_tag(tag) -> str:
@@ -44,11 +45,27 @@ def _safe_tag(tag) -> str:
     return cleaned.strip("._") or "cache"
 
 
+def _numeric_ohlcv(df: pd.DataFrame) -> bool:
+    """OHLCV columns are real numeric dtypes: bool/string columns
+    would be coerced by clean_bars into fabricated prices."""
+    cols = {str(c).lower(): c for c in df.columns}
+    return all(c in cols and df[cols[c]].dtype.kind in "fiu"
+               for c in ("open", "high", "low", "close")) and all(
+        df[cols[c]].dtype.kind in "fiu"
+        for c in ("volume",) if c in cols)
+
+
 def fetch_intraday(symbol: str, interval: str, period: str,
                    cache_path: Path) -> pd.DataFrame | None:
     """Fetch one symbol at one interval; None on any failure (modes
     degrade the same way the RS peers do — missing data is data)."""
     try:
+        if not all(isinstance(v, str) and v.strip()
+                   for v in (symbol, interval, period)):
+            return None
+        cache_path = Path(cache_path)
+        if cache_path.is_symlink() or cache_path.is_dir():
+            return None
         import yfinance as yf
 
         raw = yf.download(symbol, period=period, interval=interval,
@@ -57,24 +74,47 @@ def fetch_intraday(symbol: str, interval: str, period: str,
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
-        df = _no_future(clean_bars(raw.rename(columns=str.lower)))
+        raw = raw.rename(columns=str.lower)
+        if not _numeric_ohlcv(raw):
+            return None
+        df = _no_future(clean_bars(raw))
         if len(df) == 0:
             return None
-        cache_path = Path(cache_path)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(cache_path.suffix + ".tmp")
-        df.to_csv(tmp)
-        os.replace(tmp, cache_path)
+        if cache_path.is_symlink():
+            return None
+        # Unpredictable temp + atomic replace: a planted
+        # "<cache>.tmp" symlink is never written through, and a
+        # partial write never replaces a complete cache.
+        fd, tmp = tempfile.mkstemp(dir=cache_path.parent,
+                                   prefix=cache_path.name + ".",
+                                   suffix=".tmp")
+        try:
+            os.close(fd)
+            df.to_csv(tmp)
+            if cache_path.is_symlink():
+                os.unlink(tmp)
+                return None
+            os.replace(tmp, cache_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         return df
     except Exception:
         return None
 
 
 def _load_cached(cache_path: Path) -> pd.DataFrame | None:
-    if not cache_path.exists():
+    if cache_path.is_symlink() or not cache_path.is_file():
         return None
     try:
-        df = _no_future(clean_bars(pd.read_csv(cache_path, index_col=0)))
+        raw = pd.read_csv(cache_path, index_col=0)
+        if not _numeric_ohlcv(raw):
+            return None
+        df = _no_future(clean_bars(raw))
         if len(df) > 100:
             return df
     except Exception:
@@ -86,7 +126,11 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
                   refresh: bool = False) -> pd.DataFrame | None:
     """Load (cache-first) ``symbol`` at ``interval``; ``tag`` names
     the cache file (e.g. GCF_M15_60d)."""
-    cache_path = REPO_ROOT / "data" / f"{_safe_tag(tag)}.csv"
+    if not isinstance(tag, str) or not tag or tag != _safe_tag(tag):
+        # Sanitizing here would alias distinct tags ("a/b", "a_b")
+        # onto one cache file — one symbol reading another's bars.
+        raise ValueError(f"cache tag must be a safe token, got {tag!r}")
+    cache_path = REPO_ROOT / "data" / f"{tag}.csv"
     if refresh is not True:
         df = _load_cached(cache_path)
         if df is not None:

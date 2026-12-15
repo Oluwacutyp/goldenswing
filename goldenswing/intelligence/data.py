@@ -155,10 +155,13 @@ def grid_defects(frame, tf) -> int:
     a bar opening off its timeframe grid, or closer than one
     bar duration to its predecessor (1-minute bars filed as
     M5), is not a bar of that clock.  0 = clean clock."""
-    if not valid_tf(tf) or not isinstance(frame, pd.DataFrame) \
-            or not len(frame) \
-            or not isinstance(frame.index, pd.DatetimeIndex):
+    if not isinstance(frame, pd.DataFrame) or not len(frame):
         return 0
+    if not valid_tf(tf) \
+            or not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.tz is None or frame.index.hasnans:
+        # An unsound clock is never a clean clock (0 defects).
+        return len(frame)
     step = TF_MINUTES[tf] * 60
     epoch = frame.index.to_numpy(dtype="datetime64[s]").astype("int64")
     defects = int((epoch % step != 0).sum())
@@ -205,26 +208,26 @@ def sound_bars(frame) -> pd.DataFrame:
             or frame.index.tz is None \
             or not frame.index.is_monotonic_increasing \
             or frame.index.has_duplicates or frame.index.isna().any():
-        return frame.iloc[0:0].copy()
+        return pd.DataFrame(columns=cols + ["volume"])
     if any(c not in frame.columns for c in cols) \
             or frame.columns.has_duplicates:
-        return frame.iloc[0:0].copy()
+        return pd.DataFrame(columns=cols + ["volume"])
     # Bool/str/object/complex OHLCV is corrupt, not a price:
     # to_numeric coerced True->1.0 and "5"->5.0, fabricating bars,
     # and math.isfinite(complex) crashed.  Only a real int/float
     # dtype kind is a measurement.
     for c in cols + (["volume"] if "volume" in frame.columns else []):
         if frame[c].dtype.kind not in "fiu":
-            return frame.iloc[0:0].copy()
+            return pd.DataFrame(columns=cols + ["volume"])
     # Explicit UTC: a non-UTC aware clock was accepted as-is,
     # and _aggregate's start_day resample then aligned D1 to
     # NY midnight.  Instants are preserved; the clock is UTC.
     try:
         index = frame.index.tz_convert("UTC")
     except Exception:  # noqa: BLE001 — unconvertible clock absent
-        return frame.iloc[0:0].copy()
+        return pd.DataFrame(columns=cols + ["volume"])
     if index.year.min() < 2000 or index.year.max() > 2100:
-        return frame.iloc[0:0].copy()
+        return pd.DataFrame(columns=cols + ["volume"])
     # Whitelist: extra columns (spread=inf, junk labels) rode
     # through untouched.  real_volume/spread survive only as
     # clean finite non-negative measurements; every other
@@ -241,7 +244,7 @@ def sound_bars(frame) -> pd.DataFrame:
             out[c] = pd.to_numeric(
                 out[c], errors="coerce").astype("float64")
     except (TypeError, ValueError, OverflowError):
-        return frame.iloc[0:0].copy()
+        return pd.DataFrame(columns=cols + ["volume"])
     # Vectorized finite/geometry mask (reader4 slice C): the
     # per-element .map(math.isfinite) passes were the hot spot on
     # long M1 frames.  Identical predicate: finite positive OHLC,
@@ -315,6 +318,8 @@ def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _load_oanda(path: Path) -> pd.DataFrame:
     path = _path_or_error(path, "oanda csv path")
+    if path.is_symlink():
+        raise ValueError(f"{path}: symlink csv refused")
     try:
         df = pd.read_csv(path)
     except pd.errors.EmptyDataError as e:
@@ -371,6 +376,8 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     last = pd.Timestamp(end.year, end.month, 1, tz="UTC")
     while month <= last:
         path = m1_dir / f"xauusd_bid_m1_{month.year}_{month.month:02d}.csv"
+        if path.is_symlink():
+            raise ValueError(f"{path}: symlink csv refused")
         if path.exists():
             try:
                 d = pd.read_csv(path)
@@ -381,6 +388,9 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
             if missing or d.columns.has_duplicates:
                 raise ValueError(f"{path}: missing columns {missing}")
             if len(d):
+                if d["timestamp"].dtype.kind not in "fiu":
+                    raise ValueError(
+                        f"{path}: timestamp must be epoch ms numbers")
                 d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
                                          utc=True, errors="coerce")
                 d = d[d["ts"].notna()]

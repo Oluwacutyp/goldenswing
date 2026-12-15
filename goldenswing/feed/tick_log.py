@@ -76,7 +76,18 @@ TICK_CSV_RETAIN_DAYS = 30
 #: volume 1e308) are corrupt, not warehouse rows — they were
 #: written as 309-digit numbers.
 MAX_PRICE = 1e7
+#: Below the CSV's 5-decimal price resolution a print writes
+#: as 0.00000 — a zero warehouse row (data4b audit).
+MIN_PRICE = 1e-5
+#: Degenerate-spread bound (data4b audit): ask = 2x bid was
+#: warehoused under spread <= bid.  Beyond 5% of bid (floored
+#: at 1 price unit) is a corrupt print.
+MAX_SPREAD_FRACTION = 0.05
 MAX_VOLUME = 1e12
+
+
+def _spread_degenerate(bid: float, ask: float) -> bool:
+    return ask - bid > max(MAX_SPREAD_FRACTION * bid, 1.0)
 #: Ticks stamped before 2000 are corrupt (a 1970 print minted
 #: a 1970 day file); after 2100 likewise.
 MIN_TICK_YEAR = 2000
@@ -333,8 +344,9 @@ class TickLogger:
         except (TypeError, ValueError):
             return None
         if not (math.isfinite(bid) and math.isfinite(ask)
-                and 0 < bid <= MAX_PRICE and bid <= ask <= MAX_PRICE
-                and ask - bid <= bid):
+                and MIN_PRICE <= bid <= MAX_PRICE
+                and bid <= ask <= MAX_PRICE
+                and not _spread_degenerate(bid, ask)):
             return None
         return key, bid
 
@@ -402,14 +414,16 @@ class TickLogger:
                     return None  # 10**400 counted corrupt below
                 return f if math.isfinite(f) else None
             bid, ask = _num("bid"), _num("ask")
-            if bid is None or ask is None or bid <= 0 or ask < bid \
-                    or ask > MAX_PRICE or ask - bid > bid:
+            if bid is None or ask is None or bid < MIN_PRICE \
+                    or ask < bid or ask > MAX_PRICE \
+                    or _spread_degenerate(bid, ask):
                 # NaN/inf/inverted/absurd-magnitude prints were
                 # written verbatim into the warehouse.
                 self.dropped_corrupt += 1
                 return False
             spread = _num("spread", ask - bid)
-            if spread is None or spread < 0 or spread > bid:
+            if spread is None or spread < 0 \
+                    or _spread_degenerate(bid, bid + spread):
                 spread = ask - bid
             tick_symbol = tick.get("symbol")
             if tick_symbol is not None and tick_symbol != "" \
@@ -668,9 +682,11 @@ def normalize_tick_frame(df, symbol: str = ""):
     ok = times.notna() \
         & (times >= pd.Timestamp(MIN_TICK_YEAR, 1, 1, tz="UTC")) \
         & (times <= now + pd.Timedelta(seconds=60)) \
-        & (work["bid"] > 0) & (work["ask"] >= work["bid"]) \
+        & (work["bid"] >= MIN_PRICE) \
+        & (work["ask"] >= work["bid"]) \
         & (work["ask"] <= MAX_PRICE) \
-        & ((work["ask"] - work["bid"]) <= work["bid"])
+        & ((work["ask"] - work["bid"])
+           <= (work["bid"] * MAX_SPREAD_FRACTION).clip(lower=1.0))
     work = work[ok]
     times = times[ok]
     order = times.argsort(kind="stable")

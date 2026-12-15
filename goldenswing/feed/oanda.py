@@ -463,6 +463,22 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
         {"granularity": to_oanda_granularity(granularity),
          "count": count, "price": price},
     )
+    # Identity (data4b audit): a payload naming a different
+    # instrument/granularity is another series, never served
+    # as the requested one.  Absent fields stay tolerated
+    # (older fakes); present-and-wrong is refused.
+    if payload.get("instrument") is not None \
+            and payload.get("instrument") != instrument:
+        raise RuntimeError(
+            f"OANDA candles instrument mismatch: requested "
+            f"{instrument}, payload {payload.get('instrument')!r}")
+    if payload.get("granularity") is not None \
+            and payload.get("granularity") \
+            != to_oanda_granularity(granularity):
+        raise RuntimeError(
+            f"OANDA candles granularity mismatch: requested "
+            f"{granularity}, payload "
+            f"{payload.get('granularity')!r}")
     df = normalize_oanda_candles(
         payload, complete_only=complete_only is not False)
     # Over-return cap: count=5 returning 1000 candles served
@@ -497,6 +513,11 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
     )
     try:
         p = payload["prices"][0]
+        if isinstance(p, dict) and p.get("instrument") is not None \
+                and p.get("instrument") != instrument:
+            raise RuntimeError(
+                f"OANDA pricing instrument mismatch: requested "
+                f"{instrument}, payload {p.get('instrument')!r}")
         raw_bid = p["bids"][0]["price"]
         raw_ask = p["asks"][0]["price"]
         def _px(v):
@@ -549,8 +570,9 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     df = df.copy()
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
-    # Duplicate stamps: keep the last print per stamp.
-    df = df[~df.index.duplicated(keep="last")]
+    # Duplicate stamps: keep the last print per stamp, then
+    # sort — unsorted input returned unsorted bars (data4b).
+    df = df[~df.index.duplicated(keep="last")].sort_index()
     reasons: list[str] = []
     keep = pd.Series(True, index=df.index)
     ohlc = pd.DataFrame(
@@ -595,9 +617,17 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
             ref = pd.DataFrame(
                 {c: _numeric_series(ref[c])
                  for c in ("high", "low", "close")}, index=ref.index)
+            # Geometry too (data4b audit): inverted ref rows
+            # (high < low) inflated ATR until the gate passed
+            # anything.  Corrupt ref rows are absent context.
             ref = ref[ref.notna().all(axis=1)
                       & (ref > 0).all(axis=1)
-                      & (ref <= _MAX_PRICE).all(axis=1)]
+                      & (ref <= _MAX_PRICE).all(axis=1)
+                      & (ref["high"] >= ref["low"])
+                      & (ref["low"] <= ref["close"])
+                      & (ref["close"] <= ref["high"])]
+            if isinstance(ref.index, pd.DatetimeIndex):
+                ref = ref.sort_index()
             atr = None
             if len(ref) >= 14:
                 tr = pd.concat([
@@ -682,7 +712,9 @@ class OandaFeed:
                              count=self.cfg.warm_bars)
             df, rej, why = sanity_gate(df, None, self.cfg)
             self._note_gate(rej, why)
-            self._ref = df
+            # Copy: the caller owns the returned frame; mutating
+            # it poisoned the ATR reference (data4b audit).
+            self._ref = df.copy()
             if len(df) == 0:
                 # Zero bars is not a successful warm start:
                 # poll_status read ok True on an empty frame.
@@ -735,7 +767,7 @@ class OandaFeed:
                         ~merged.index.duplicated(keep="last")]
                     self._ref = merged.iloc[-2000:]
                 else:
-                    self._ref = gated
+                    self._ref = gated.copy()
             self._note_success(df)
         except Exception as exc:
             self._note_failure(str(exc))
@@ -772,20 +804,21 @@ class OandaFeed:
         if self._last_bar_time is None:
             return {"ok": False, "reason": "no bars yet",
                     "consecutive_failures": self._failures}
-        if not (
-                self.cfg.weekend_grace is True
-                and market_closed_now()):
-            bar_ts = _stamp_or_none(self._last_bar_time)
-            if bar_ts is None:
-                return {"ok": False,
-                        "reason": "newest bar stamp unreadable"}
-            age_h = (datetime.now(timezone.utc)
-                     - bar_ts.to_pydatetime()) \
-                .total_seconds() / 3600.0
-            if age_h < -1.0 or age_h > _cfg_num(
-                    self.cfg.stale_bar_hours, 8.0, 0.0, 8760.0):
-                return {"ok": False,
-                        "reason": f"newest closed bar is {age_h:.1f}h old"}
+        bar_ts = _stamp_or_none(self._last_bar_time)
+        if bar_ts is None:
+            return {"ok": False,
+                    "reason": "newest bar stamp unreadable"}
+        age_h = (datetime.now(timezone.utc)
+                 - bar_ts.to_pydatetime()).total_seconds() / 3600.0
+        stale_h = _cfg_num(self.cfg.stale_bar_hours, 8.0, 0.0, 8760.0)
+        # Weekend grace is bounded (data4b audit): an ancient
+        # bar read fresh forever while the market was closed.
+        # The longest real closure spans ~5 days.
+        if self.cfg.weekend_grace is True and market_closed_now():
+            stale_h = max(stale_h, 120.0)
+        if age_h < -1.0 or age_h > stale_h:
+            return {"ok": False,
+                    "reason": f"newest closed bar is {age_h:.1f}h old"}
         return {"ok": True, "reason": None,
                 "consecutive_failures": self._failures}
 

@@ -68,7 +68,9 @@ def _close_or_none(value, now: datetime,
         # usable tzinfo arithmetic.
         if value != value:  # noqa: PLR0124 — NaT self-inequality
             return None
-        ts = _aware(value)
+        # astimezone inside the try: an evil tzinfo whose
+        # utcoffset raises crashed the health check (data4b).
+        ts = _aware(value).astimezone(timezone.utc)
     except Exception:  # noqa: BLE001 — degenerate stamp = missing
         return None
     if ts.year < 2000 or ts - now > max_future:
@@ -92,7 +94,7 @@ def _parse_now(value) -> datetime | None:
                 value.replace("Z", "+00:00"))
         if value != value:  # noqa: PLR0124 — NaT self-inequality
             return None
-        ts = _aware(value)
+        ts = _aware(value).astimezone(timezone.utc)
     except Exception:  # noqa: BLE001 — degenerate = absent
         return None
     wall = datetime.now(timezone.utc)
@@ -118,7 +120,7 @@ def _stamp_or_none(value) -> datetime | None:
                 value.replace("Z", "+00:00"))
         if value != value:  # noqa: PLR0124 — NaT self-inequality
             return None
-        ts = _aware(value)
+        ts = _aware(value).astimezone(timezone.utc)
     except Exception:  # noqa: BLE001 — degenerate = absent
         return None
     return ts if 2000 <= ts.year <= 2100 else None
@@ -428,6 +430,11 @@ class GapTracker:
         now = _now_or_wall(now)
         heat = _heat_or_holding(current_heat_pct)
         now_iso = now.isoformat()
+        # Revalidate in-memory state (data4b audit): a corrupt
+        # open_gap shape crashed update() on fromisoformat.
+        validated = _valid_gap_state(
+            self._state if isinstance(self._state, dict) else None)
+        self._state = validated or {"open_gap": None}
         open_gap = self._state["open_gap"]
         # Degenerate health (None/junk/"false", or a property
         # that raises) is unhealthy unknown, never a

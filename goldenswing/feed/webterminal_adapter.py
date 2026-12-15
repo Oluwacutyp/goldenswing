@@ -224,7 +224,9 @@ def _candle_list(value) -> list | None:
 
 def candles_to_frame(candles: Sequence[CandleLike],
                      utc_offset_seconds: int = 0,
-                     timeframe: str | None = None) -> pd.DataFrame:
+                     timeframe: str | None = None,
+                     expected_symbol: str | None = None,
+                     ) -> pd.DataFrame:
     """Candle records -> GS OHLC frame (UTC index, forming bar last).
 
     ``volume`` is ``tick_volume`` (the old bots' convention, same as
@@ -253,6 +255,13 @@ def candles_to_frame(candles: Sequence[CandleLike],
         # were served as bars); junk fields — including a
         # property that raises — never crash the frame.
         try:
+            # Foreign-symbol record (data4b audit): a candle
+            # carrying another symbol's name is another series.
+            rec_symbol = getattr(c, "symbol", None)
+            if expected_symbol is not None \
+                    and rec_symbol is not None \
+                    and rec_symbol != expected_symbol:
+                continue
             t = _exact_int(getattr(c, "time", None))
             o, h = _fin(getattr(c, "open", None)), _fin(
                 getattr(c, "high", None))
@@ -347,7 +356,8 @@ def tick_to_dict(tick: TickLike,
             raise ValueError(
                 f"corrupt web-terminal tick: {type(tick).__name__}")
     if bid is None or ask is None or bid < MIN_PRICE or ask < bid \
-            or ask > MAX_PRICE or ask - bid > bid \
+            or ask > MAX_PRICE \
+            or ask - bid > max(0.05 * bid, 1.0) \
             or stamp is None \
             or not EPOCH_FLOOR <= stamp < EPOCH_CEILING:
         raise ValueError(
@@ -469,7 +479,8 @@ class WebTerminalFeed:
                 f"web-terminal get_candles({self.symbol} {tf}) "
                 "returned nothing usable")
         frame = candles_to_frame(candles, self._utc_offset_seconds,
-                                 timeframe=tf)
+                                 timeframe=tf,
+                                 expected_symbol=self.symbol)
         if not len(frame):
             # All-corrupt reply: never silently used as history,
             # exactly like an empty raw reply.
@@ -537,7 +548,8 @@ class WebTerminalFeed:
                 "returned an unusable reply shape")
         if not candles:
             return candles_to_frame([], offset)
-        frame = candles_to_frame(candles, offset, timeframe=tf)
+        frame = candles_to_frame(candles, offset, timeframe=tf,
+                                 expected_symbol=self.symbol)
         if not len(frame):
             raise MT5Unavailable(
                 f"web-terminal get_candles({self.symbol} {tf}) "

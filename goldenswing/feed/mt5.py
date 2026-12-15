@@ -64,6 +64,15 @@ _MAX_PRICE = 1e12
 _MAX_VOLUME = 1e15
 _MAX_SPREAD_POINTS = 1e9
 _FUTURE_SKEW_S = 60.0
+#: Degenerate-spread bound (data4b audit): ask = 2x bid served
+#: as a live quote under the old spread <= bid bound.  A spread
+#: beyond 5% of bid (floored at 1 price unit for low-priced
+#: symbols) is a corrupt print, not a quote.
+_MAX_SPREAD_FRACTION = 0.05
+
+
+def _spread_degenerate(bid: float, ask: float) -> bool:
+    return ask - bid > max(_MAX_SPREAD_FRACTION * bid, 1.0)
 _EPOCH_FLOOR_S = 946684800  # 2000-01-01 UTC
 
 
@@ -402,6 +411,10 @@ class MT5Feed:
         #: TF -> cursor refusal reason (junk/future/int cursor
         #: read ok forever with empty frames; feed3 audit).
         self._cursor_errors: dict = {}
+        #: TF -> last refresh/backfill failure (data4b audit):
+        #: a TF that succeeded once then failed every refresh
+        #: read poll_status ok forever.
+        self._tf_errors: dict = {}
         self.connected = False
         #: Tick-warning throttle: cause -> (last warned
         #: monotonic, suppressed count).  A zero/inverted
@@ -1706,11 +1719,14 @@ class MT5Feed:
                 # unmoved, next close retries this TF.
                 _log.warning("MT5 %s refresh failed; other TFs "
                              "continue", tf, exc_info=True)
+                self._tf_errors[tf] = "refresh failed"
+                self._tf_last_ok.pop(tf, None)
                 out[tf] = pd.DataFrame(
                     columns=["open", "high", "low", "close", "volume",
                              "real_volume", "spread"],
                     index=pd.DatetimeIndex([], tz="UTC"))
                 continue
+            backfill_error = None
             period = timedelta(minutes=float(
                 TF_MINUTES.get(tf, 60.0)))
             if since is not None and len(frame) \
@@ -1731,10 +1747,18 @@ class MT5Feed:
                         "MT5 %s gap backfill failed; %d bars since "
                         "cursor may be missing", tf, 500,
                         exc_info=True)
+                    backfill_error = (
+                        "gap backfill failed; bars since "
+                        "cursor may be missing")
             if since is not None:
                 frame = frame[frame.index > since]
             out[tf] = self._closed_only(frame, tf, now)
-            self._tf_last_ok[tf] = time.monotonic()
+            if backfill_error is not None:
+                self._tf_errors[tf] = backfill_error
+                self._tf_last_ok.pop(tf, None)
+            else:
+                self._tf_errors.pop(tf, None)
+                self._tf_last_ok[tf] = time.monotonic()
         return out
 
     @staticmethod
@@ -1796,6 +1820,11 @@ class MT5Feed:
                 tf0 = min(cursor_bad)
                 return {"ok": False,
                         "reason": f"{tf0} {cursor_bad[tf0]}"}
+            tf_errors = getattr(self, "_tf_errors", {})
+            if tf_errors:
+                tf0 = min(tf_errors)
+                return {"ok": False,
+                        "reason": f"{tf0} {tf_errors[tf0]}"}
             dead = sorted(tf for tf in self._tf_attempted
                           if isinstance(tf, str)
                           and tf not in self._tf_last_ok)
@@ -1841,7 +1870,7 @@ class MT5Feed:
         # inf passes bid>0 and NaN-only checks (feed lane
         # 2026-12-12) — finiteness is the real gate.
         if not (bid > 0 and ask >= bid and ask <= _MAX_PRICE
-                and ask - bid <= bid):  # absurd spread = corrupt
+                and not _spread_degenerate(bid, ask)):
             self._tick_warn(
                 "invalid",
                 "MT5 invalid tick ignored: bid=%s ask=%s",
@@ -1982,7 +2011,8 @@ class MT5Feed:
             & (df["time"] - offset <= now_s + _FUTURE_SKEW_S) \
             & (df["bid"] > 0) & (df["ask"] >= df["bid"]) \
             & (df["ask"] <= _MAX_PRICE) \
-            & ((df["ask"] - df["bid"]) <= df["bid"])
+            & ((df["ask"] - df["bid"])
+               <= (df["bid"] * _MAX_SPREAD_FRACTION).clip(lower=1.0))
         for col in ("volume", "volume_real"):
             if col in df.columns:
                 ok &= df[col].notna() & (df[col] >= 0) \
@@ -1993,7 +2023,11 @@ class MT5Feed:
         df = df[df["time"].notna()].sort_values("time")
         if offset:
             df["time"] = df["time"] - pd.Timedelta(seconds=offset)
-        return df
+        # Window-exact (data4b audit): ticks outside [start, end)
+        # leaked to direct callers, the bars_range leak shape.
+        lo = pd.Timestamp(start).tz_convert("UTC")
+        hi = pd.Timestamp(end).tz_convert("UTC")
+        return df[(df["time"] >= lo) & (df["time"] < hi)]
 
     # ------------------------------------------------- account / positions
     def market_open(self) -> tuple[bool, str]:
@@ -2260,10 +2294,22 @@ def _valid_tick(tick) -> bool:
         return False
     if isinstance(ts, datetime) and not 2000 <= ts.year <= 2100:
         return False
+    # Future stamp (data4b audit): one 2099 print delivered,
+    # then every real tick read out-of-order and the pump was
+    # blind forever.  Same 60s skew bound as tick().
+    try:
+        stamp = ts.timestamp() if isinstance(ts, datetime) \
+            else _fin(ts)
+        if isinstance(ts, datetime) and ts.tzinfo is None:
+            stamp = ts.replace(tzinfo=timezone.utc).timestamp()
+    except Exception:  # noqa: BLE001 - corrupt stamp absent
+        return False
+    if stamp is None or stamp > time.time() + _FUTURE_SKEW_S:
+        return False
     bid, ask = _fin(tick.get("bid")), _fin(tick.get("ask"))
     return bid is not None and ask is not None \
         and bid > 0 and ask >= bid and ask <= _MAX_PRICE \
-        and ask - bid <= bid
+        and not _spread_degenerate(bid, ask)
 
 
 class TickPump:
@@ -2601,10 +2647,16 @@ class TickPump:
                 # never kills the pump; reported via on_error.
                 consec_failures += 1
                 _report(exc)
+                _maybe_reconnect()
                 self._sleep_safe()
                 continue
             consec_failures = 0
             idle_spins = 0
             self.delivered += 1
+            # Watchdog on the delivered path too (data4b audit):
+            # same-stamp ticks delivering forever never reached
+            # the idle watchdog, so a frozen-stamp stream never
+            # reconnected once future prints were refused.
+            _maybe_reconnect()
             self._sleep_safe()
         return self.delivered

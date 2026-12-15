@@ -15,7 +15,9 @@ Auth reuses the feed module's token file (``.oanda_token``).
 """
 from __future__ import annotations
 
+import datetime as _dt
 import math
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -28,6 +30,43 @@ DATA_DIR = REPO_ROOT / "data"
 
 INSTRUMENT = "XAU_USD"
 MAX_PER_REQUEST = 5000
+#: Pagination bound: 2000 pages x 5000 = 10M bars (~1140 years of
+#: H1). A server that keeps advancing forever is degenerate, not
+#: history — fail loud instead of accumulating without bound.
+MAX_PAGES = 2000
+_GRANULARITIES = {"M1", "M5", "M15", "M30", "H1", "H2", "H3", "H4",
+                  "H6", "H8", "H12", "D1", "W1", "MN1",
+                  "S5", "S10", "S15", "S30", "M2", "M4", "M10"}
+_INSTRUMENT_OK = re.compile(r"^[A-Za-z0-9]+(_[A-Za-z0-9]+)*$")
+_EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
+_TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
+
+
+def _strict_ts(value, what: str) -> pd.Timestamp:
+    """A range bound from a datetime / datetime string only.
+    Numeric values are epoch fabrications (pd.Timestamp(int) is
+    ns-since-1970), bools/None/NaT are absent — all loud."""
+    if isinstance(value, bool) or value is None or not isinstance(
+            value, (str, _dt.datetime, _dt.date, pd.Timestamp)):
+        raise ValueError(f"unusable {what} {value!r}")
+    try:
+        ts = pd.Timestamp(value)
+    except Exception as e:
+        raise ValueError(f"unusable {what} {value!r}") from e
+    if pd.isna(ts):
+        raise ValueError(f"unusable {what} {value!r}")
+    ts = ts.tz_localize("UTC") if ts.tzinfo is None \
+        else ts.tz_convert("UTC")
+    if ts < _EPOCH_FLOOR or ts > _TIME_CEIL:
+        raise ValueError(f"unusable {what} {value!r}")
+    return ts
+
+
+def _strict_granularity(granularity) -> str:
+    if not isinstance(granularity, str) \
+            or granularity not in _GRANULARITIES:
+        raise ValueError(f"unknown granularity {granularity!r}")
+    return granularity
 
 
 def fetch_oanda_range(instrument: str = INSTRUMENT,
@@ -39,21 +78,26 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
     ``start``/``end`` are ISO-8601 UTC strings. Walks forward in
     5000-candle pages until a short page or ``end`` is reached.
     """
+    if not isinstance(instrument, str) \
+            or not _INSTRUMENT_OK.match(instrument):
+        raise ValueError(f"not a plain OANDA instrument {instrument!r}")
+    _strict_granularity(granularity)
     frames: list[pd.DataFrame] = []
-    cursor = start
-    try:
-        start_ts = pd.Timestamp(start, tz="UTC") if start else None
-        end_ts = pd.Timestamp(end, tz="UTC") if end else None
-    except Exception as e:
-        raise ValueError(f"unusable range {start!r}..{end!r}") from e
-    if (start_ts is not None and pd.isna(start_ts)) or \
-            (end_ts is not None and pd.isna(end_ts)):
-        raise ValueError(f"unusable range {start!r}..{end!r}")
+    start_ts = _strict_ts(start, "start") if start is not None else None
+    end_ts = _strict_ts(end, "end") if end is not None else None
+    cursor = (start_ts.isoformat().replace("+00:00", "Z")
+              if start_ts is not None else None)
     if start_ts is not None and end_ts is not None and end_ts <= start_ts:
         return pd.DataFrame(
             columns=["open", "high", "low", "close", "volume"])
     last_seen = None
+    pages = 0
     while True:
+        pages += 1
+        if pages > MAX_PAGES:
+            raise RuntimeError(
+                f"OANDA pagination exceeded {MAX_PAGES} pages for "
+                f"{instrument} {granularity} — degenerate feed")
         # OANDA pagination: from + count (max 5000). `to` cannot
         # combine with `count`, and a bare from/to range errors when
         # it spans more than 5000 candles — so walk with count and
@@ -91,8 +135,11 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
 
 
 def _cache_path(granularity: str, start: str, end: str) -> Path:
-    s = pd.Timestamp(start, tz="UTC").strftime("%Y%m%d")
-    e = pd.Timestamp(end, tz="UTC").strftime("%Y%m%d")
+    # Granularity lands in a filename: whitelist it, never let a
+    # "../" granularity write outside DATA_DIR.
+    _strict_granularity(granularity)
+    s = _strict_ts(start, "start").strftime("%Y%m%d")
+    e = _strict_ts(end, "end").strftime("%Y%m%d")
     return DATA_DIR / f"OANDA_XAU_USD_{granularity}_{s}_{e}.csv"
 
 
@@ -100,13 +147,25 @@ def load_oanda(granularity: str, start: str, end: str,
                refresh: bool = False) -> pd.DataFrame:
     """Cached HTF history for a backtest window."""
     cp = _cache_path(granularity, start, end)
+    start_ts = _strict_ts(start, "start")
+    end_ts = _strict_ts(end, "end")
+    if end_ts <= start_ts:
+        raise ValueError(f"unusable range {start!r}..{end!r}")
     if cp.exists() and not refresh:
         try:
             df = clean_bars(pd.read_csv(cp, index_col=0))
         except (OSError, ValueError, KeyError, TypeError):
             df = pd.DataFrame(
                 columns=["open", "high", "low", "close", "volume"])
-        if len(df) > 100:
+        # The filename claims a window; the contents must prove
+        # it. A cache holding another window's bars (stale,
+        # swapped, corrupt) is not served — clip to the window
+        # and require coverage of both ends within a calendar
+        # gap (weekend/holiday), else refetch.
+        df = df[(df.index >= start_ts) & (df.index < end_ts)]
+        tol = pd.Timedelta(days=4)
+        if len(df) > 100 and df.index[0] <= start_ts + tol \
+                and df.index[-1] >= end_ts - tol:
             return df
     df = fetch_oanda_range(INSTRUMENT, granularity, start, end)
     if len(df) == 0:
@@ -131,15 +190,12 @@ def fetch_ltf_window(center: pd.Timestamp, granularity: str = "M5",
         raise ValueError(f"no LTF window for granularity {granularity!r}")
     for n in (bars_before, bars_after):
         if isinstance(n, bool) or not isinstance(n, (int, float)) \
-                or not math.isfinite(n) or n < 0:
-            raise ValueError("bars_before/bars_after must be finite, >= 0")
-    center = pd.Timestamp(center)
-    if pd.isna(center):
-        raise ValueError("unusable center timestamp")
-    if center.tzinfo is None:
-        center = center.tz_localize("UTC")
-    else:
-        center = center.tz_convert("UTC")
+                or not math.isfinite(n) or n < 0 or n != int(n) \
+                or n > 100_000:
+            raise ValueError(
+                "bars_before/bars_after must be integral, "
+                "0 <= n <= 100000")
+    center = _strict_ts(center, "center")
     start = (center - pd.Timedelta(minutes=mult * bars_before * 2)
              ).isoformat()
     end = (center + pd.Timedelta(minutes=mult * bars_after * 2)

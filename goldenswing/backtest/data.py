@@ -13,7 +13,9 @@ be mislabelled as futures.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import logging
+import re
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +35,61 @@ VENDORED_OANDA_H1 = REPO_ROOT / "data" / "OANDA_XAU_USD_H1_20241001_20261012.csv
 
 OHLCV = ["open", "high", "low", "close", "volume"]
 
+#: Magnitude caps mirroring intelligence.data.sound_bars: a finite
+#: 1e308 price/volume is corrupt data, not a measurement.
+_MAX_PRICE = 1e7
+_MAX_VOLUME = 1e15
+_EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
+_TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
+_NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+
+
+def _strict_numeric(series: pd.Series) -> pd.Series:
+    """Float series where corrupt = NaN. Only a real numeric dtype
+    or numeric scalar is a measurement: bool (True -> $1 bar),
+    string ("100" -> price), complex and oversized ints are absent,
+    never coerced into bars (the sound_bars doctrine, applied
+    BEFORE conversion instead of after it)."""
+    kind = getattr(series.dtype, "kind", "O")
+    if kind in "fiu":
+        return pd.to_numeric(series, errors="coerce").astype(float)
+    if kind in "bc":
+        return pd.Series(np.nan, index=series.index, dtype=float)
+
+    def _one(v):
+        if isinstance(v, (bool, np.bool_, str, complex,
+                          np.complexfloating)) or v is None:
+            return np.nan
+        try:
+            return float(v)
+        except (TypeError, ValueError, OverflowError):
+            return np.nan
+
+    return series.map(_one).astype(float)
+
+
+def _strict_times(index) -> pd.DatetimeIndex:
+    """Timestamps from datetimes / datetime strings only. Numeric
+    index values (RangeIndex, epoch-ns ints) and bools are NOT
+    times — pd.to_datetime would fabricate 1970/2026 bars from
+    them; they parse to NaT (absent) instead."""
+    if isinstance(index, pd.DatetimeIndex):
+        idx = index
+        return idx.tz_localize("UTC") if idx.tz is None \
+            else idx.tz_convert("UTC")
+    masked = []
+    for v in index:
+        if (isinstance(v, (pd.Timestamp, _dt.datetime, _dt.date))
+                and not isinstance(v, bool)) or (
+                isinstance(v, str) and v.strip()
+                and not _NUMERIC_STR.match(v.strip())):
+            masked.append(v)
+        else:
+            masked.append(None)
+    return pd.DatetimeIndex(
+        pd.to_datetime(pd.Series(masked, dtype=object),
+                       utc=True, errors="coerce", format="mixed"))
+
 
 def clean_bars(df) -> pd.DataFrame:
     """One loader gate for every bar source in this module family.
@@ -47,16 +104,19 @@ def clean_bars(df) -> pd.DataFrame:
     if not isinstance(df, pd.DataFrame) or not len(df) \
             or df.columns.duplicated().any():
         return empty
-    cols = {str(c).lower(): c for c in df.columns}
+    lowered = [str(c).lower() for c in df.columns]
+    if len(set(lowered)) != len(lowered):
+        return empty  # case-variant duplicates are ambiguous
+    cols = dict(zip(lowered, df.columns))
     if any(c not in cols for c in OHLCV[:4]):
         return empty
     out = pd.DataFrame({c: df[cols[c]] for c in OHLCV[:4]})
     out["volume"] = df[cols["volume"]] if "volume" in cols else 0.0
-    out.index = pd.to_datetime(df.index, utc=True, errors="coerce")
+    out.index = _strict_times(df.index)
     out = out[out.index.notna()].sort_index()
     out = out[~out.index.duplicated(keep="last")]
     for c in OHLCV:
-        out[c] = pd.to_numeric(out[c], errors="coerce")
+        out[c] = _strict_numeric(out[c])
     vol = out["volume"]
     out["volume"] = vol.where(vol.map(
         lambda v: pd.notna(v) and abs(v) != float("inf") and v >= 0), 0.0)
@@ -79,19 +139,24 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
             or df.columns.duplicated().any():
         raise ValueError("frame lacks usable OHLC columns")
     out = df.copy()
-    out.index = pd.to_datetime(out.index, utc=True, errors="coerce")
-    out = out[out.index.notna()]
+    out.index = _strict_times(out.index)
+    out = out[out.index.notna()
+              & (out.index >= _EPOCH_FLOOR)
+              & (out.index <= _TIME_CEIL)]
     for c in cols + (["volume"] if "volume" in out.columns else []):
-        out[c] = pd.to_numeric(out[c], errors="coerce")
+        out[c] = _strict_numeric(out[c])
     o, h, l, cl = (out[c].to_numpy(dtype=float) for c in cols)
     ok = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
           & np.isfinite(cl) & (o > 0) & (h > 0) & (l > 0) & (cl > 0)
+          & (o <= _MAX_PRICE) & (h <= _MAX_PRICE)
+          & (l <= _MAX_PRICE) & (cl <= _MAX_PRICE)
           & (h >= np.maximum(o, cl)) & (l <= np.minimum(o, cl)))
     out = out[ok]
     if "volume" in out.columns:
         vol = out["volume"].to_numpy(dtype=float)
         out["volume"] = np.where(
-            np.isfinite(vol) & (vol >= 0), vol, np.nan)
+            np.isfinite(vol) & (vol >= 0) & (vol <= _MAX_VOLUME),
+            vol, np.nan)
     out = out[~out.index.duplicated(keep="last")].sort_index()
     keep = cols + (["volume"] if "volume" in out.columns else [])
     return out[keep]
@@ -205,7 +270,7 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
 
     Returns None when unavailable — callers must treat that as "RS
     unavailable", never as zeros."""
-    symbol = PEER_SYMBOLS.get(name)
+    symbol = PEER_SYMBOLS.get(name) if isinstance(name, str) else None
     if symbol is None:
         return None  # unknown peer is unavailable data, not a crash
     cache_path = REPO_ROOT / "data" / f"{name.upper()}_H1_2y.csv"

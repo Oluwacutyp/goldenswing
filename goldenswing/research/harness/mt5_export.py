@@ -51,7 +51,7 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         raise FileNotFoundError(f"export dir {export_dir} not found")
     matches = sorted(
         f for f in export_dir.glob(f"mt5-{timeframe}-*.csv")
-        if f.is_file())
+        if f.is_file() and not f.is_symlink())
     if not matches:
         raise FileNotFoundError(
             f"no mt5-{timeframe}-*.csv in {export_dir}")
@@ -63,11 +63,19 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     missing = [c for c in _REQUIRED if c not in header]
     if missing:
         raise ValueError(f"{path.name}: missing columns {missing}")
-    df = pd.read_csv(path, parse_dates=["time"])
+    df = pd.read_csv(path, dtype={"time": str})
     if df.empty:
         raise ValueError(f"{path.name}: no bars")
+    # Full date+time instants only: a date-only stamp guessed
+    # midnight and an epoch number guessed 1970.  Extra columns
+    # are dropped, never handed downstream as measured data.
+    if not df["time"].map(
+            lambda v: isinstance(v, str) and ":" in v).all():
+        raise ValueError(f"{path.name}: timestamps must carry a time")
+    df = df[list(_REQUIRED)]
     times = pd.to_datetime(df["time"], utc=True, errors="coerce")
-    if times.isna().any():
+    if times.isna().any() or (times.dt.year < 2000).any() \
+            or (times.dt.year > 2100).any():
         raise ValueError(f"{path.name}: unparseable timestamps")
     index = pd.DatetimeIndex(times)
     if index.has_duplicates:
@@ -84,14 +92,16 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         if not np.all(np.isfinite(values)):
             raise ValueError(f"{path.name}: {col} not finite")
         if col in ("open", "high", "low", "close") \
-                and np.any(values <= 0):
-            raise ValueError(f"{path.name}: {col} must be positive")
+                and (np.any(values <= 0) or np.any(values > 1e7)):
+            raise ValueError(f"{path.name}: {col} out of band")
         if col in ("volume", "real_volume", "spread") \
-                and np.any(values < 0):
-            raise ValueError(f"{path.name}: {col} must be >= 0")
-    if np.any(df["high"].to_numpy(dtype=float)
-              < df["low"].to_numpy(dtype=float)):
-        raise ValueError(f"{path.name}: high < low")
+                and (np.any(values < 0) or np.any(values > 1e15)):
+            raise ValueError(f"{path.name}: {col} out of band")
+    o, h, lo, c = (df[k].to_numpy(dtype=float)
+                   for k in ("open", "high", "low", "close"))
+    if np.any(h < lo) or np.any(o < lo) or np.any(o > h) \
+            or np.any(c < lo) or np.any(c > h):
+        raise ValueError(f"{path.name}: OHLC geometry impossible")
     df = df.rename(columns={"volume": "tick_volume"})
     df.index = index
     df = df.drop(columns=["time"])
@@ -115,7 +125,9 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
     never fabricates a profitable r_net."""
     if not isinstance(bars, pd.DataFrame) \
             or not isinstance(bars.index, pd.DatetimeIndex) \
-            or bars.index.hasnans:
+            or bars.index.tz is None or bars.index.hasnans \
+            or bars.index.has_duplicates \
+            or not bars.index.is_monotonic_increasing:
         raise ValueError(
             "bars must be a DataFrame with a valid DatetimeIndex")
     if not isinstance(candidates, (list, tuple)):
