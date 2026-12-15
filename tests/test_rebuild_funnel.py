@@ -18,6 +18,7 @@ cf9669c6 and PASSES after the rebuild:
 """
 from __future__ import annotations
 
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pandas as pd
@@ -580,7 +581,12 @@ def test_m15_pending_conviction_erodes_not_wall_time(tmp_path):
         runner._check_pending_score_decay({}, clock="M15")
         convictions.append(state.validity.conviction)
     assert convictions[-1] < convictions[0]
-    assert state.validity.bars_judged >= 10
+    # Dies by conviction collapse under sustained contrary
+    # evidence, gradually over multiple closes — never at a
+    # fixed bar count (owner 2026-12-12).
+    assert state.validity.bars_judged > 1
+    assert state.ticket not in runner._pending_orders
+    assert all(b <= a for a, b in pairwise(convictions))
 
 
 def test_native_route_pending_never_decays_by_re_emission(tmp_path):
