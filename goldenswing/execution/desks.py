@@ -482,9 +482,23 @@ def _stop_for(state: dict | None, direction: int, price: float,
     last opposite swing less 0.15 x ATR, else 1.5 ATR; clamped to
     a minimum of ``min_mult`` ATR; None when the swing stop is
     beyond ``max_mult`` ATR — too far to trade."""
-    atr = _atr(state)
-    if atr is None:
+    # Exact direction (geo4b): direction 0 read as "short" and
+    # returned the entry price itself as a stop; True/1.0/2
+    # fabricated a side.  Price/mult/ATR magnitude likewise:
+    # an ATR larger than price, or a clamp distance >50% of
+    # price, is corrupt evidence, not a protective stop.
+    if isinstance(direction, bool) \
+            or not isinstance(direction, int) \
+            or direction not in (1, -1):
         return None
+    price_f = _pos(price)
+    min_f, max_f = _fin(min_mult), _fin(max_mult)
+    atr = _atr(state)
+    if price_f is None or atr is None or atr > price_f \
+            or min_f is None or max_f is None \
+            or not 0 < min_f <= max_f <= 10.0:
+        return None
+    price, min_mult, max_mult = price_f, min_f, max_f
     side = "long" if direction > 0 else "short"
     swing = _swing_price(state, side)
     if swing is not None and ((direction > 0 and swing < price)
@@ -498,6 +512,9 @@ def _stop_for(state: dict | None, direction: int, price: float,
     if dist < min_mult * atr:
         sl = price - direction * min_mult * atr
     elif dist > max_mult * atr:
+        return None
+    if (price - sl) * direction <= price * 1e-5 \
+            or (price - sl) * direction > price * 0.5:
         return None
     return sl if _pos(sl) is not None else None
 
@@ -534,12 +551,27 @@ def _build_plan(desk: str, direction: int, price: float, sl: float,
     no-op — no graduated Python forecast exists — and the plan
     records that instead of faking one."""
     geo = _DESK_GEOMETRY[desk]
+    # Exact direction + executor price envelope (geo4b):
+    # direction=True planned as long with dir=True on the
+    # record; price/sl at 1e12 planned off a corrupt universe.
     if _pos(price) is None or _pos(sl) is None \
+            or not (1e-4 <= float(price) <= 1e7) \
+            or not (1e-4 <= float(sl) <= 1e7) \
+            or isinstance(direction, bool) \
+            or not isinstance(direction, int) \
             or direction not in (1, -1):
         return DeskEvaluation(
             None, "desk geometry unreadable — no plan")
-    risk = abs(price - sl)
-    if not math.isfinite(risk) or risk < price * _STOP_REL_MIN:
+    price, sl = float(price), float(sl)
+    # Signed risk (geo4b): abs() planned a full ladder off a
+    # wrong-side stop (long sl above entry) as if protective;
+    # a stop ~100% from entry sized off a fiction.
+    risk = (price - sl) * direction
+    if not math.isfinite(risk) or risk > price * 0.5:
+        return DeskEvaluation(
+            None, "desk stop wrong-side / implausibly far "
+                  "from the entry — no plan")
+    if risk < price * _STOP_REL_MIN:
         # Sub-tick stop (epsilon ATR clamped the stop onto the
         # entry): sizing divides by this distance, so the plan
         # would mint an astronomical size — no plan.
@@ -549,11 +581,13 @@ def _build_plan(desk: str, direction: int, price: float, sl: float,
     tag = "rr"
     pool = _nearest_pool(situation, geo["target_tfs"], direction,
                          price, geo["min_rr"] * risk)
-    if pool is not None and abs(pool - price) <= _MAX_TARGET_R * risk:
+    if pool is not None and 1e-4 <= pool <= 1e7 \
+            and abs(pool - price) <= _MAX_TARGET_R * risk:
         tp = pool
         tag = "pool"
     rr = abs(tp - price) / risk
-    if _pos(tp) is None or not math.isfinite(rr):
+    if _pos(tp) is None or not (1e-4 <= tp <= 1e7) \
+            or not math.isfinite(rr):
         return DeskEvaluation(
             None, "desk target unreadable — no plan")
     if rr > _R_MAX:

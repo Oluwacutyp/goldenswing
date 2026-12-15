@@ -380,6 +380,9 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
             exit_price, exit_idx, reason = float(close[k]), k, "tp3"
             break
     else:
+        if last < t + horizon:
+            return None  # truncated horizon: unmeasured, never
+            # booked as a timeout at the last available bar
         exit_price, exit_idx, reason = float(close[last]), last, \
             "timeout"
 

@@ -76,9 +76,26 @@ def _fin(value) -> float | None:
     return out if math.isfinite(out) else None
 
 
+#: Executor price envelope (geo4b): a 1e307/1e-300 price
+#: universe built a full TP ladder on ratio arithmetic alone.
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+
+
 def _pos(value) -> float | None:
     out = _fin(value)
-    return out if out is not None and out > 0 else None
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
+
+
+def _risk_ok(entry, stop, direction) -> float | None:
+    """Signed risk distance when geometry is measurable
+    (geo4b): adverse side, above the relative epsilon floor
+    (1e-5 of entry), within magnitude (<= entry)."""
+    if None in (entry, stop, direction):
+        return None
+    r = (entry - stop) * direction
+    return r if entry * 1e-5 < r <= entry else None
 
 
 def _direction(value) -> int | None:
@@ -149,9 +166,8 @@ def plan_management(*, direction: int, entry_price: float,
     entry_price, stop = _pos(entry_price), _pos(stop)
     # Signed risk: abs() built a full ladder off a wrong-side
     # stop (long stop above entry) as if it were protection.
-    r = (entry_price - stop) * d \
-        if None not in (entry_price, stop, d) else None
-    if r is None or not math.isfinite(r) or r <= 0:
+    r = _risk_ok(entry_price, stop, d)
+    if r is None:
         plan.log = "management plan invalid: bad entry/stop"
         return plan
     direction = d
@@ -230,9 +246,8 @@ def upgrade_plan(plan: ManagementPlan, *, entry_price: float,
         return plan
     d = _direction(direction)
     entry_price, stop = _pos(entry_price), _pos(stop)
-    r = (entry_price - stop) * d \
-        if None not in (entry_price, stop, d) else None
-    if r is None or not math.isfinite(r) or r <= 0:
+    r = _risk_ok(entry_price, stop, d)
+    if r is None:
         return plan
     tp2 = entry_price + d * r * 2.0
     tp3 = entry_price + d * r * 3.0
@@ -338,7 +353,14 @@ def remaining_after_partials(plan: dict, taken: list) -> float:
             or not isinstance(taken, (list, tuple)):
         return 1.0
     left = 1.0
+    seen = set()
     for key in taken:
+        # Duplicate partial records (geo4b): ["tp1", "tp1"]
+        # double-counted the banked fraction to zero remaining.
+        if isinstance(key, str):
+            if key in seen:
+                continue
+            seen.add(key)
         pct = _fin(plan.get(f"{key}_pct")) \
             if isinstance(key, str) else None
         if pct is not None and 0.0 < pct <= 1.0:
@@ -365,7 +387,7 @@ def compute_trailing_stop(*, direction: int, current_sl: float,
     structure, step = _pos(structure_level), _fin(trail_step_atr)
     atr_f = _pos(atr)
     if d is None or structure is None or atr_f is None \
-            or step is None or step < 0:
+            or step is None or not 0 <= step <= 3.0:
         return cur
     # Negative step put the stop beyond structure (long 120
     # behind a 110 swing): an instant stop-out, not a trail.
@@ -462,8 +484,8 @@ def evaluate_management(*, plan: dict, direction: int,
             "STATE 6: unreadable entry/stop/price — no action")
         return action
     direction = d
-    r = (entry_price - stop) * direction
-    if not math.isfinite(r) or r <= 0:
+    r = _risk_ok(entry_price, stop, direction)
+    if r is None:
         action.log.append("STATE 6: invalid entry/stop — no action")
         return action
     current_r = _fin((current_price - entry_price) * direction / r)
@@ -498,9 +520,14 @@ def evaluate_management(*, plan: dict, direction: int,
     # AND confirm FVG mitigated.  A junk extreme (inf used to
     # read as "through" for every long) never invalidates.
     choch = _pos(choch_extreme)
-    through = choch is not None and (
-        (direction > 0 and current_price < choch)
-        or (direction < 0 and current_price > choch))
+    # Side check (geo4b, tick-manager mirror): an extreme far
+    # on the favourable side (>1R from entry) is not this
+    # trade's invalidation level; within 1R the through-check
+    # stands as pinned.
+    through = choch is not None \
+        and (choch - entry_price) * direction <= r and (
+            (direction > 0 and current_price < choch)
+            or (direction < 0 and current_price > choch))
     invalid, reason = check_invalidation(
         through_choch=through, fvg_mitigated=fvg_mitigated)
     if invalid:
@@ -580,24 +607,33 @@ def evaluate_management(*, plan: dict, direction: int,
         action.log.append(
             "STATE 6: unreadable current SL — stop not moved")
         return action
-    candidates = [cur_sl]
+    # Never wider than the fill stop (geo4b): a current_sl
+    # record wider than the placement stop (3600 vs fill
+    # 3690) let a structure trail "tighten" to 3655 — still
+    # wider than the stop the trade was placed with.  The
+    # tightest of fill/current is the floor a candidate must
+    # beat to be emitted.
+    floor_sl = max(cur_sl, stop) if direction > 0 \
+        else min(cur_sl, stop)
+    candidates = [floor_sl]
     if action.breakeven:
         candidates.append(entry_price)
     if structure_level is not None and atr > 0:
         trail = compute_trailing_stop(
-            direction=direction, current_sl=cur_sl,
+            direction=direction, current_sl=floor_sl,
             structure_level=structure_level, atr=atr,
             trail_step_atr=action.plan.get("trail_step_atr", 0.5),
             trail_cap_price=action.plan.get("trail_cap_price"))
         if trail is not None:
             candidates.append(trail)
     candidates = [c for c in candidates
-                  if (direction > 0 and c < current_price)
-                  or (direction < 0 and c > current_price)
-                  or c == cur_sl]
+                  if _pos(c) is not None and (
+                      (direction > 0 and c < current_price)
+                      or (direction < 0 and c > current_price)
+                      or c == floor_sl)]
     new_sl = max(candidates) if direction > 0 else min(candidates)
-    if (direction > 0 and new_sl > cur_sl) \
-            or (direction < 0 and new_sl < cur_sl):
+    if (direction > 0 and new_sl > floor_sl) \
+            or (direction < 0 and new_sl < floor_sl):
         action.new_sl = new_sl
         action.log.append(f"STATE 6: SL -> {new_sl:.2f}")
     return action

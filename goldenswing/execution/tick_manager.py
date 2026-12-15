@@ -78,6 +78,55 @@ def _flag(value, default: bool = True) -> bool:
     return value if isinstance(value, bool) else default
 
 
+# Price/volume magnitude envelope (geo4b): the executor's
+# [1e-4, 1e7] price and [0.001, 100] lot bounds — a 1e308 stop
+# adopted/set/applied here governed as a real stop (instant
+# stop_hit at any price, R basis 1e308) while every order-path
+# guard refused the same shape.
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+_VOLUME_MIN = 0.001
+_VOLUME_MAX = 100.0
+#: Relative epsilon floor for a stop distance (executor shape):
+#: 1e-5 of entry is below spread/quote precision on gold and
+#: scales to FX/index prices; an epsilon stop inflates R ~1e8x.
+_EPS_REL = 1e-5
+#: Adverse stop-distance magnitude cap, as a fraction of entry:
+#: a protective stop more than 50% from entry is corrupt
+#: geometry, not protection (desk stops run ~1% of price).
+_STOP_DIST_MAX_REL = 0.5
+
+
+def _price(value) -> float | None:
+    """Envelope price or None (bool/str/NaN/inf/out-of-envelope
+    are absent, never a governing level)."""
+    out = _pos_fin(value)
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
+
+
+def _volume(value) -> float | None:
+    out = _pos_fin(value)
+    return out if out is not None \
+        and _VOLUME_MIN <= out <= _VOLUME_MAX else None
+
+
+def _cfg_cap(obj, name: str, default: float, *,
+             lo: float | None = None, hi: float | None = None,
+             lo_exclusive: bool = False) -> float:
+    """Config numeric at USE time with magnitude caps (geo4b):
+    a config mutated after construction (profit-lock fraction
+    1e6) read through _cfg_num's floor-only check and minted a
+    lock level millions past price.  Unreadable / at-or-below an
+    exclusive floor reads as the standing default; above the
+    cap clamps to the cap."""
+    out = _fin(getattr(obj, name, None))
+    if out is None or (lo is not None and (
+            out <= lo if lo_exclusive else out < lo)):
+        return default
+    return min(out, hi) if hi is not None else out
+
+
 def _playbooks(value) -> tuple:
     if isinstance(value, str):
         return (value,)
@@ -255,23 +304,33 @@ class TickConfig:
         # moved the stop on an adverse tick, inf offset emitted an
         # inf modify_sl, negative panic severity panicked at entry,
         # tier fraction 2.0 banked the whole position at tier 1).
-        def num(name, default, lo=None, hi=None):
+        def num(name, default, lo=None, hi=None, lo_exclusive=False):
             v = _fin(getattr(self, name))
-            if v is None or (lo is not None and v < lo):
+            if v is None or (lo is not None and (
+                    v <= lo if lo_exclusive else v < lo)):
                 v = default
             if hi is not None:
                 v = min(v, hi)
             object.__setattr__(self, name, v)
-        num("breakeven_trigger_r", 1.0, lo=0.0)
-        num("breakeven_backstop_r", 2.0, lo=0.0)
+        num("breakeven_trigger_r", 1.0, lo=0.0, hi=10.0)
+        num("breakeven_backstop_r", 2.0, lo=0.0, hi=10.0)
         num("breakeven_offset_r", 0.0, lo=-1.0, hi=10.0)
-        num("tier_min_volume", 0.03, lo=0.0)
-        num("profit_lock_trigger_r", 1.0, lo=0.0)
-        num("profit_lock_progress", 0.50, lo=0.0, hi=1.0)
-        num("profit_lock_fraction_of_risk", 0.50, lo=0.0)
-        num("profit_lock_atr_mult", 0.75, lo=0.0)
-        num("profit_lock_zone_buffer_r", 0.05, lo=0.0)
-        num("profit_lock_backstop_r", 2.0, lo=0.0)
+        num("tier_min_volume", 0.03, lo=0.0, hi=_VOLUME_MAX)
+        # Profit-lock caps (geo4b): trigger/progress 0 armed the
+        # lock at best_r 0 — underwater, level past price; a
+        # fraction of 1e6 minted a lock millions beyond market.
+        # Degenerate reads as the standing default, magnitude
+        # clamps (use-time reads re-cap via _cfg_cap: a config
+        # mutated after construction must not re-open this).
+        num("profit_lock_trigger_r", 1.0, lo=0.0, hi=10.0,
+            lo_exclusive=True)
+        num("profit_lock_progress", 0.50, lo=0.0, hi=1.0,
+            lo_exclusive=True)
+        num("profit_lock_fraction_of_risk", 0.50, lo=0.0, hi=2.0)
+        num("profit_lock_atr_mult", 0.75, lo=0.0, hi=3.0)
+        num("profit_lock_zone_buffer_r", 0.05, lo=0.0, hi=1.0)
+        num("profit_lock_backstop_r", 2.0, lo=0.0, hi=10.0,
+            lo_exclusive=True)
         num("chandelier_atr_mult", 3.0, lo=0.0)
         num("chandelier_activation_r", 1.5, lo=0.0)
         num("panic_mult", 3.0)
@@ -503,10 +562,25 @@ class _TickState:
         # A broker_sl mutated to NaN/True/str is absent, never a
         # fabricated stop or a crash: the structural/trail stop
         # governs (exec3 audit — the safety net must survive).
-        broker = _pos_fin(self.broker_sl)
+        # Geo4b: the TIGHTEST of the broker record and the
+        # engine-applied trail governs — an external widen of
+        # the broker record (96) erased a profit-lock trail
+        # (105) and price sailed through the lock with no
+        # stop_hit.  stop0 does NOT compete when a broker
+        # record exists: reconcile drift legitimately moves
+        # the record off the placement stop (the record is
+        # broker truth), only an applied tighten outranks it.
+        broker = _price(self.broker_sl)
+        trail = _price(getattr(self.pos, "trail_level", None))
+        d = _direction(getattr(self.pos, "direction", None))
+        if broker is not None and trail is not None \
+                and d is not None:
+            return max(broker, trail) if d == 1 \
+                else min(broker, trail)
         if broker is not None:
             return broker
-        return self.pos.active_stop
+        active = _price(self.pos.active_stop)
+        return active if active is not None else 0.0
 
 
 #: Max identical modify_sl submissions per side-valid window.
@@ -528,7 +602,7 @@ def sl_level_valid(direction: int, level: float, bid: float, ask: float,
     distance, is rejected as "Invalid stops" — and resubmitting
     it unchanged every tick is spam, not management.
     """
-    lvl, b, a, m = _pos_fin(level), _pos_fin(bid), _pos_fin(ask), \
+    lvl, b, a, m = _price(level), _price(bid), _price(ask), \
         _fin(margin)
     if None in (lvl, b, a, m) or m < 0:
         return False
@@ -575,17 +649,46 @@ class TickManager:
         """
         ex = exits if isinstance(exits, ExitConfig) else ExitConfig()
         d = _direction(getattr(request, "direction", None))
-        sl = _pos_fin(getattr(request, "stop_loss", None))
+        sl = _price(getattr(request, "stop_loss", None))
         if d is None or sl is None:
             return 0.0
-        atr = _pos_fin(getattr(request, "atr", None)) or 0.0
-        buffer = _cfg_num(ex, "stop_buffer_atr", 0.0, lo=0.0) * atr
+        # Side/magnitude against the entry reference when one is
+        # declared (geo4b): a long stop ABOVE entry buffered to
+        # a placeable-looking 3747.5, an epsilon stop minted R
+        # off quote noise, a stop 99% from entry sized off a
+        # fiction.  Entry-less sizing probes (entry_ref absent)
+        # keep the envelope checks only.
+        entry = _price(getattr(request, "entry_ref", None))
+        if entry is not None:
+            dist = (entry - sl) * d
+            if dist <= entry * _EPS_REL \
+                    or dist > entry * _STOP_DIST_MAX_REL:
+                return 0.0
+        # Buffer default is the standing 0.25 ATR (geo4b): a
+        # mutated negative/NaN buffer read through a 0.0 default
+        # and silently returned the RAW invalidation — a tighter
+        # stop than the measured one.  An explicit 0.0 buffer
+        # stays honoured (declared no-buffer variants).
+        buffer_mult = _cfg_num(ex, "stop_buffer_atr", 0.25, lo=0.0)
+        atr = _price(getattr(request, "atr", None))
+        if buffer_mult > 0:
+            # Degenerate ATR cannot place the BUFFERED stop:
+            # fail closed (0.0 sentinel), never drop the buffer
+            # and place the raw invalidation.  Epsilon ATR
+            # (<= 1e-5 of the level) measures nothing either.
+            anchor = entry if entry is not None else sl
+            if atr is None or atr <= anchor * _EPS_REL \
+                    or atr > anchor:
+                return 0.0
+            buffer = buffer_mult * atr
+        else:
+            buffer = 0.0
         if not math.isfinite(buffer):
             return 0.0
         # Overflow geometry (atr 1e308, huge buffer) produced a
         # negative / -inf "placeable" SL; 0.0 is the documented
         # non-placeable sentinel.
-        out = _pos_fin(sl - d * buffer)
+        out = _price(sl - d * buffer)
         return out if out is not None else 0.0
 
     def open(self, *, ticket: int, request: OrderRequest,
@@ -645,7 +748,7 @@ class TickManager:
             # No honest identity/direction/size to manage: the
             # degenerate-marked position is returned unbooked.
             return pos
-        broker = _pos_fin(broker_sl)
+        broker = _price(broker_sl)
         if pos.closed:
             # Degenerate geometry (fill through the stop, NaN
             # fill): the broker position is real, so book the
@@ -666,7 +769,7 @@ class TickManager:
             pos.no_partial = True
             pos.partial_done = True
         if broker is None:
-            broker = _pos_fin(pos.stop0)
+            broker = _price(pos.stop0)
         pos.is_scalp = getattr(request, "is_scalp", False) is True
         opened = _pos_fin(now)
         pos.opened_at = opened if opened is not None else time.time()
@@ -680,7 +783,7 @@ class TickManager:
             if isinstance(management_policy_id, str) else ""
         zone = None
         if isinstance(entry_zone, (list, tuple)) and len(entry_zone) >= 2:
-            _zlo, _zhi = _pos_fin(entry_zone[0]), _pos_fin(entry_zone[1])
+            _zlo, _zhi = _price(entry_zone[0]), _price(entry_zone[1])
             if _zlo is not None and _zhi is not None and _zhi > _zlo:
                 zone = (_zlo, _zhi)
         alert_id = getattr(request, "alert_id", "")
@@ -734,10 +837,27 @@ class TickManager:
         if not isinstance(plan, dict):
             return False
         st.narrative_plan = dict(plan)
-        st.narrative_atr = _pos_fin(atr) or 0.0
+        st.narrative_atr = _price(atr) or 0.0
+        # FVG shape is validated at attach (geo4b): a junk dict
+        # stored as-is read as "an FVG exists" at check time
+        # while a junk non-dict read as NO FVG — and no-FVG is
+        # the choch-alone-invalidates path.  A supplied but
+        # unreadable FVG is recorded invalid: it can never
+        # confirm mitigation, so invalidation cannot fire off
+        # it.  Only an absent FVG (None) is choch-alone.
+        if fvg is None:
+            fvg_rec = None
+        elif isinstance(fvg, dict) \
+                and _price(fvg.get("top")) is not None \
+                and _price(fvg.get("bottom")) is not None \
+                and _price(fvg.get("top")) > _price(fvg.get("bottom")):
+            fvg_rec = {"top": _price(fvg.get("top")),
+                       "bottom": _price(fvg.get("bottom"))}
+        else:
+            fvg_rec = {"invalid": True}
         st.narrative_context = {
-            "choch_extreme": _pos_fin(choch_extreme),
-            "fvg": dict(fvg) if isinstance(fvg, dict) and fvg else None}
+            "choch_extreme": _price(choch_extreme),
+            "fvg": fvg_rec}
         return True
 
     def narrative_plan(self, ticket: int) -> dict | None:
@@ -913,18 +1033,37 @@ class TickManager:
         st = self._state(ticket)
         if st is None or st.narrative_plan is None:
             return False
-        choch = _pos_fin(st.narrative_context.get("choch_extreme"))
-        price = _pos_fin(price)
-        if choch is None or price is None:
+        choch = _price(st.narrative_context.get("choch_extreme"))
+        price = _price(price)
+        entry = _price(st.pos.entry_price)
+        if choch is None or price is None or entry is None:
             return False
         d = _direction(st.pos.direction)
+        # Side check (geo4b): a CHoCH extreme far on the
+        # FAVOURABLE side of entry (long 110 vs entry 100,
+        # 2R away) read price at entry as "through" and
+        # invalidated the trade at its fill — that level is
+        # not this trade's invalidation extreme.  An extreme
+        # within 1R favourable is the retest-level shape the
+        # management runtime pins; adverse always qualifies.
+        risk = _pos_fin(st.pos.risk_price)
+        if d is None or (risk is not None
+                         and (choch - entry) * d > risk) \
+                or (risk is None
+                    and (entry - choch) * d <= entry * _EPS_REL):
+            return False
         through = (d == 1 and price < choch) or \
             (d == -1 and price > choch)
         if not through:
             return False
-        if st.narrative_context.get("fvg") is None:
+        fvg = st.narrative_context.get("fvg")
+        if fvg is None:
             return True
-        return bool(fvg_mitigated)
+        if not isinstance(fvg, dict) or fvg.get("invalid") is True:
+            return False
+        # is-True identity (geo4b): fvg_mitigated="false" is a
+        # truthy string and confirmed mitigation nobody measured.
+        return fvg_mitigated is True
 
     @staticmethod
     def _narrative_tiers(plan: dict) -> tuple[tuple[float, float], ...]:
@@ -980,7 +1119,7 @@ class TickManager:
                 "reason": "duplicate adopt refused: ticket already "
                           "tracked, live management kept"}
             return self._states[tkt].pos
-        vol, entry = _pos_fin(volume), _pos_fin(entry_price)
+        vol, entry = _volume(volume), _price(entry_price)
         bar = -1 if entry_bar is None else _integral(entry_bar)
         if tkt is None or _direction(direction) is None \
                 or vol is None or entry is None \
@@ -988,27 +1127,44 @@ class TickManager:
                 or bar is None or bar < -1:
             # entry_bar inf used to raise OverflowError past the
             # ValueError journal-and-skip contract; str/True were
-            # coerced into a fabricated age.
+            # coerced into a fabricated age.  Geo4b: entry/volume
+            # outside the executor envelope (1e308 lots, a
+            # 1e-300 price universe) is the same corrupt row.
             raise ValueError(
                 f"degenerate adopted position ticket {ticket}: "
                 f"direction={direction} volume={volume} "
                 f"entry={entry_price} entry_bar={entry_bar}")
         volume, entry_price = vol, entry
         # Junk SL/TP is no stop/target at all, never a crash.
-        sl = _pos_fin(sl)
-        tp = _pos_fin(tp)
+        # Geo4b envelope: sl=1e308 governed as a real stop —
+        # instant stop_hit at entry, risk basis 1e308.  An
+        # adverse stop >50% from entry is likewise corrupt
+        # (naked + protection lane, never a fiction basis); a
+        # profit-locked stop beyond entry stays legitimate.
+        sl = _price(sl)
+        if sl is not None and (entry_price - sl) * direction \
+                > entry_price * _STOP_DIST_MAX_REL:
+            sl = None
+        tp = _price(tp)
         targets: tuple[float, ...] = ()
-        if tp is not None and direction * (tp - entry_price) > 0:
+        if tp is not None and direction * (tp - entry_price) \
+                > entry_price * _EPS_REL:
             targets = (tp,)
         alert_id = alert_id if isinstance(alert_id, str) else ""
         playbook = playbook if isinstance(playbook, str) else ""
+        # Epsilon stop distance (geo4b): the broker stop still
+        # safety-nets, but it is no R denominator — risk 0
+        # keeps R-rules off instead of inflating them ~1e8x.
+        risk = abs(entry_price - sl) if sl is not None else 0.0
+        if risk <= entry_price * _EPS_REL:
+            risk = 0.0
         pos = TrackedPosition(
             ticket=tkt, symbol=symbol, direction=direction,
             volume=volume, orig_volume=volume, entry_price=entry_price,
             signal_bar=bar, entry_bar=bar,
             invalidation=sl if sl is not None else entry_price,
             stop0=sl if sl is not None else entry_price,
-            risk_price=abs(entry_price - sl) if sl is not None else 0.0,
+            risk_price=risk,
             alert_id=alert_id, targets=targets, partial_price=None,
             partial_done=True, no_partial=True)
         self._states[tkt] = _TickState(
@@ -1038,8 +1194,8 @@ class TickManager:
         current broker SL is refused."""
         tkt = _ticket(ticket)
         st = self._state(ticket)
-        new_sl = _pos_fin(sl)
-        new_tp = _pos_fin(tp) if tp is not None else None
+        new_sl = _price(sl)
+        new_tp = _price(tp) if tp is not None else None
         if st is None or new_sl is None \
                 or (tp is not None and new_tp is None):
             # sl None raised TypeError, sl True booked a 1.0 stop
@@ -1051,21 +1207,22 @@ class TickManager:
             return False
         pos = st.pos
         d = _direction(pos.direction)
-        entry = _pos_fin(pos.entry_price)
+        entry = _price(pos.entry_price)
         if d is None or entry is None or pos.closed:
             self._protection_refusals[tkt] = (
                 "set_protection refused: position closed or "
                 "direction/entry corrupt")
             return False
+        adverse = (entry - new_sl) * d
         # Never widen against the EFFECTIVE stop: the TIGHTEST
         # of broker / trail / structural governs (order4c — a
         # loose broker record 96 beside a profit-lock trail 105
         # used to let 100 through, widening the real stop).
         # A naked adoption (no broker stop, no trail, stop0 ==
         # entry placeholder, risk 0) has no stop to widen.
-        broker = _pos_fin(st.broker_sl)
-        trail = _pos_fin(pos.trail_level)
-        stop0 = _pos_fin(pos.stop0)
+        broker = _price(st.broker_sl)
+        trail = _price(pos.trail_level)
+        stop0 = _price(pos.stop0)
         risk = _pos_fin(pos.risk_price)
         stops = [x for x in (broker, trail) if x is not None]
         if stop0 is not None and (risk is not None
@@ -1080,16 +1237,43 @@ class TickManager:
                 f"set_protection refused: sl {new_sl} would widen "
                 f"the effective stop {current}")
             return False
+        # Epsilon/magnitude geometry (geo4b): sl == entry booked
+        # risk 0 with a broker stop at entry (instant stop_hit
+        # on the entry tick); sl=1e308 booked a 1e308 R basis;
+        # an adverse stop >50% from entry is corrupt, not
+        # protection.  A profit-locked stop beyond entry (the
+        # tightening case) stays legitimate.  Judged after the
+        # widen check so a widening refusal names the widen.
+        if abs(entry - new_sl) <= entry * _EPS_REL \
+                or adverse > entry * _STOP_DIST_MAX_REL:
+            self._protection_refusals[tkt] = (
+                f"set_protection refused: sl {new_sl} is "
+                f"epsilon-close to / implausibly far from "
+                f"entry {entry}")
+            return False
+        if current is None and adverse <= entry * _EPS_REL:
+            # Establishing protection on a naked position: the
+            # stop must sit on the adverse side — a beyond-entry
+            # "stop" would mint a wrong-side R basis.
+            self._protection_refusals[tkt] = (
+                f"set_protection refused: sl {new_sl} is "
+                f"wrong-side of entry {entry} for a naked "
+                f"position")
+            return False
         # Wrong-side legs are refused and NAMED, never silently
         # dropped: a TP behind entry never books, an SL beyond
         # the first target is nonsense geometry.  A refused TP
         # leg does not block the SL leg.
         refusal = ""
-        if new_tp is not None and d * (new_tp - entry) <= 0:
+        if new_tp is not None and (
+                d * (new_tp - entry) <= entry * _EPS_REL
+                or d * (new_tp - entry) > entry):
             refusal = (f"set_protection tp leg refused: tp "
-                       f"{new_tp} is wrong-side of entry {entry}")
+                       f"{new_tp} is wrong-side of / epsilon-close "
+                       f"to / implausibly far from entry {entry}")
             new_tp = None
-        targets = _clean_targets(pos.targets)
+        targets = tuple(t for t in _clean_targets(pos.targets)
+                        if _price(t) is not None)
         if new_tp is not None:
             targets = (new_tp,)
         if targets and d * (new_sl - targets[0]) > 0:
@@ -1097,10 +1281,21 @@ class TickManager:
                 f"set_protection refused: sl {new_sl} is "
                 f"wrong-side beyond target {targets[0]}")
             return False
-        pos.invalidation = new_sl
-        pos.stop0 = new_sl
-        pos.risk_price = abs(entry - new_sl)
+        # No R-basis rewrite (geo4b): tightening an existing
+        # stop (95 -> 97) rewrote invalidation/stop0/risk_price,
+        # so every later R (best_r, tiers, lock) denominated on
+        # the tightened distance — the trade's measured risk
+        # changed because management moved.  The basis is
+        # established ONLY on a naked position (no current
+        # stop); otherwise only the broker record + trail move.
+        if current is None:
+            pos.invalidation = new_sl
+            pos.stop0 = new_sl
+            pos.risk_price = abs(entry - new_sl)
         st.broker_sl = new_sl
+        if trail is None or (d == 1 and new_sl > trail) \
+                or (d == -1 and new_sl < trail):
+            pos.trail_level = new_sl
         if isinstance(st.layers, list) and st.layers:
             # Only the BASE layer's stop is the broker SL; added
             # layers keep their own engine-side stops (order4c:
@@ -1207,8 +1402,7 @@ class TickManager:
         st = self._state(ticket)
         if st is None:
             return None
-        eff = _pos_fin(st.effective_stop)
-        return eff
+        return _price(st.effective_stop)
 
     def is_fixed_bracket(self, ticket: int) -> bool:
         """Step 13: True when this position's playbook rides a
@@ -1238,7 +1432,7 @@ class TickManager:
         st = self._state(ticket)
         if st is None:
             return False
-        lvl = _pos_fin(level)
+        lvl = _price(level)
         if level is not None and lvl is None:
             # Junk level (NaN/inf/negative) is not a removal —
             # booking it as one erased the broker-stop record.
@@ -1306,14 +1500,17 @@ class TickManager:
         tracked volume grows by the layer; management (breakeven /
         trail / partial) keeps keying off the BASE entry + risk."""
         st = self._state(ticket)
-        ent, vol, stop = _pos_fin(entry), _pos_fin(volume), _pos_fin(sl)
+        ent, vol, stop = _price(entry), _volume(volume), _price(sl)
         d = _direction(st.pos.direction) if st is not None else None
         current = _pos_fin(st.pos.volume) if st is not None else None
         orig = _pos_fin(st.pos.orig_volume) if st is not None else None
         if st is None or st.pos.closed or None in (ent, vol, stop) \
                 or d is None or current is None or orig is None \
                 or not isinstance(st.layers, list) \
-                or d * (ent - stop) <= 0 \
+                or d * (ent - stop) <= ent * _EPS_REL \
+                or d * (ent - stop) > ent * _STOP_DIST_MAX_REL \
+                or current + vol > _VOLUME_MAX \
+                or orig + vol > _VOLUME_MAX \
                 or not math.isfinite(current + vol) \
                 or not math.isfinite(orig + vol):
             # Degenerate layer (negative/NaN volume poisoned the
@@ -1380,22 +1577,27 @@ class TickManager:
         # 89.5 and tick 80 returned [] through the stop, and a
         # str broker_sl raised.  A junk broker_sl is absent; the
         # structural stop below still nets.
-        broker = _pos_fin(st.broker_sl)
+        broker = _price(st.broker_sl)
         net_volume = _pos_fin(pos.volume) or 0.0
         if broker is not None and ((d == 1 and price <= broker)
                                    or (d == -1 and price >= broker)):
             return [TickAction("stop_hit", level=broker,
                                 volume=net_volume, reason="stop")]
-        entry = _pos_fin(pos.entry_price)
+        entry = _price(pos.entry_price)
         volume = _pos_fin(pos.volume)
         orig = _pos_fin(pos.orig_volume)
-        invalidation = _pos_fin(pos.invalidation)
-        stop = _pos_fin(st.effective_stop)
+        invalidation = _price(pos.invalidation)
+        stop = _price(st.effective_stop)
         if None in (entry, volume, orig, invalidation, stop):
             # Degenerate tracked geometry = absent read beyond
             # the safety net: no partial/SL move is fabricated.
             return []
         risk = _pos_fin(pos.risk_price)
+        if risk is not None and (risk <= entry * _EPS_REL
+                                 or risk > entry):
+            # Epsilon/magnitude R basis (geo4b): R-rules off,
+            # broker net above already governed.
+            risk = None
         if risk is None:
             # Zero/unknown risk basis (adopted naked, or SL
             # exactly at entry): R-rules cannot run and a naked
@@ -1414,10 +1616,12 @@ class TickManager:
         pos.worst_r = worst_r if worst_r is not None \
             and worst_r > 0 else 0.0
         atr = _fin(pos.atr)
-        pos.atr = atr if atr is not None and atr > 0 else 0.0
-        pos.targets = _clean_targets(pos.targets)
-        pos.partial_price = _pos_fin(pos.partial_price)
-        pos.trail_level = _pos_fin(pos.trail_level)
+        pos.atr = atr if atr is not None and 0 < atr <= entry \
+            else 0.0
+        pos.targets = tuple(t for t in _clean_targets(pos.targets)
+                            if _price(t) is not None)
+        pos.partial_price = _price(pos.partial_price)
+        pos.trail_level = _price(pos.trail_level)
         pos.entry_price, pos.volume, pos.orig_volume = entry, volume, orig
         pos.invalidation, pos.risk_price = invalidation, risk
         tiers_done = _integral(pos.tiers_done)
@@ -1597,7 +1801,7 @@ class TickManager:
             # equivalent.
             be_trig = _fin(plan.get("breakeven_at_r", 1.0))
             be_trig = be_trig if be_trig is not None \
-                and be_trig >= 0 else 1.0
+                and 0 <= be_trig <= 10.0 else 1.0
             # P3: the plan's be_mode governs.  "earned" (clean
             # profile): the plan's touch threshold no longer arms
             # breakeven by itself — an earning event (funding /
@@ -1606,20 +1810,20 @@ class TickManager:
             if str(plan.get("be_mode", "touch")) == "earned":
                 backstop = _fin(plan.get("be_backstop_r"))
                 backstop = backstop if backstop is not None \
-                    and backstop >= 0 else _cfg_num(
+                    and 0 <= backstop <= 10.0 else _cfg_num(
                         tcfg, "breakeven_backstop_r", 2.0, lo=0.0)
                 be_armed = st.be_earned or pos.best_r >= backstop
             else:
                 be_armed = pos.best_r >= be_trig
             if not st.breakeven_done and be_armed:
                 candidates.append((pos.entry_price, "breakeven"))
-            narrative_atr = _pos_fin(st.narrative_atr) or 0.0
+            narrative_atr = _price(st.narrative_atr) or 0.0
             if narrative_atr > 0:
                 best_price = entry + d * pos.best_r * risk
                 step = _fin(plan.get("trail_step_atr", 0.5))
-                step = step if step is not None and step >= 0 else 0.5
+                step = step if step is not None and 0 <= step <= 3.0 else 0.5
                 cand = best_price - d * step * narrative_atr
-                cap = _pos_fin(plan.get("trail_cap_price"))
+                cap = _price(plan.get("trail_cap_price"))
                 if cap is not None:
                     if d == 1 and cap >= stop:
                         cand = min(cand, cap)
@@ -1650,18 +1854,23 @@ class TickManager:
                     # the tick it first holds, so the record names
                     # it even when a tighter candidate (trail /
                     # chandelier) wins that tick's modify.
-                    if not st.pl_earned and pos.best_r >= _cfg_num(
-                            tcfg, "profit_lock_backstop_r", 2.0, lo=0.0):
+                    if not st.pl_earned and pos.best_r >= _cfg_cap(
+                            tcfg, "profit_lock_backstop_r", 2.0,
+                            lo=0.0, hi=10.0, lo_exclusive=True):
                         st.pl_earned = True
                         st.pl_earned_by = (
                             f"backstop (best_r {pos.best_r:.2f}R)")
                     lock_armed = st.pl_earned
                 else:
+                    # Capped use-time reads (geo4b): trigger/
+                    # progress 0 armed underwater at best_r 0.
                     lock_armed = \
-                        pos.best_r >= _cfg_num(
-                            tcfg, "profit_lock_trigger_r", 1.0, lo=0.0) \
-                        or (progress >= _cfg_num(
-                                tcfg, "profit_lock_progress", 0.50, lo=0.0)
+                        pos.best_r >= _cfg_cap(
+                            tcfg, "profit_lock_trigger_r", 1.0,
+                            lo=0.0, hi=10.0, lo_exclusive=True) \
+                        or (progress >= _cfg_cap(
+                                tcfg, "profit_lock_progress", 0.50,
+                                lo=0.0, hi=1.0, lo_exclusive=True)
                             # Manual intent (adopt2): no lock
                             # before +1R — progress alone never
                             # tightens an owner's trade.
@@ -1672,10 +1881,11 @@ class TickManager:
                                 ())))
                 if lock_armed:
                     lock_dist = max(
-                        _cfg_num(tcfg, "profit_lock_fraction_of_risk",
-                                 0.50, lo=0.0) * risk,
-                        _cfg_num(tcfg, "profit_lock_atr_mult", 0.75,
-                                 lo=0.0) * pos.atr
+                        _cfg_cap(tcfg,
+                                 "profit_lock_fraction_of_risk",
+                                 0.50, lo=0.0, hi=2.0) * risk,
+                        _cfg_cap(tcfg, "profit_lock_atr_mult", 0.75,
+                                 lo=0.0, hi=3.0) * pos.atr
                         if pos.atr > 0 else 0.0)
                     lock_level = entry + d * lock_dist
                     # Structure floor (2026-11-05): a zone-born
@@ -1685,34 +1895,71 @@ class TickManager:
                     # and a touch of the edge ate it.  Cap the
                     # level a buffer INSIDE the far edge; if the
                     # capped level no longer tightens the current
-                    # stop, the tighter-filter below drops it and
-                    # the lock stays pending (never marked done).
-                    # The decision is recorded on the state either
-                    # way — the runner journals capped/held locks
-                    # from profit_lock_state().
+                    # stop, the lock stays pending (never marked
+                    # done).  The decision is recorded on the
+                    # state either way — the runner journals
+                    # capped/held locks from profit_lock_state().
+                    #
+                    # Geo4b zone identity: the cap binds only a
+                    # zone that plausibly IS this entry's zone —
+                    # it contains entry, or its far edge sits
+                    # within 1R adverse of entry (a breakout fill
+                    # just beyond the edge).  A zone further away
+                    # is stale/mismatched data: capping to it
+                    # suppressed the lock forever.  And a capped
+                    # level on the adverse side of ENTRY never
+                    # fires: it burned the one-shot for a
+                    # sub-entry "profit" lock.
                     st.profit_lock_zone_cap = None
                     zone = st.entry_zone if isinstance(
                         st.entry_zone, (list, tuple)) \
                         and len(st.entry_zone) >= 2 else None
-                    zlo = _pos_fin(zone[0]) if zone else None
-                    zhi = _pos_fin(zone[1]) if zone else None
-                    if zlo is not None and zhi is not None and zhi > zlo:
-                        buffer = _cfg_num(
-                            tcfg, "profit_lock_zone_buffer_r", 0.05,
-                            lo=0.0) * risk
-                        cap = zhi - buffer if d == 1 else zlo + buffer
-                        if (d == 1 and lock_level > cap) or \
-                                (d == -1 and lock_level < cap):
-                            st.profit_lock_zone_cap = {
-                                "raw_level": lock_level,
-                                "level": cap,
-                                "zone_low": zlo, "zone_high": zhi,
-                                "buffer": buffer,
-                                "suppressed": not (
-                                    (d == 1 and cap > stop)
-                                    or (d == -1 and cap < stop))}
-                            lock_level = cap
-                    candidates.append((lock_level, "profit_lock"))
+                    zlo = _price(zone[0]) if zone else None
+                    zhi = _price(zone[1]) if zone else None
+                    lock_suppressed = lock_dist <= 0
+                    if zlo is not None and zhi is not None \
+                            and zhi > zlo:
+                        far_edge = zhi if d == 1 else zlo
+                        edge_adverse_r = (entry - far_edge) * d \
+                            / risk
+                        if edge_adverse_r <= 1.0:
+                            buffer = _cfg_cap(
+                                tcfg, "profit_lock_zone_buffer_r",
+                                0.05, lo=0.0, hi=1.0) * risk
+                            cap = zhi - buffer if d == 1 \
+                                else zlo + buffer
+                            if (d == 1 and lock_level > cap) or \
+                                    (d == -1 and lock_level < cap):
+                                tightens = (d == 1 and cap > stop) \
+                                    or (d == -1 and cap < stop)
+                                in_profit = (cap - entry) * d >= 0
+                                st.profit_lock_zone_cap = {
+                                    "raw_level": lock_level,
+                                    "level": cap,
+                                    "zone_low": zlo,
+                                    "zone_high": zhi,
+                                    "buffer": buffer,
+                                    "suppressed": not (
+                                        tightens and in_profit)}
+                                if tightens and in_profit:
+                                    lock_level = cap
+                                else:
+                                    lock_suppressed = True
+                    # A lock level past the current price AND
+                    # beyond the best excursion ever seen is
+                    # not a lock (geo4b huge-fraction shape:
+                    # level minted past market by config
+                    # magnitude).  A level past price only
+                    # because price retraced from the excursion
+                    # that earned it keeps the step9 contract:
+                    # on_tick emits, the runner stands it down
+                    # and journals it, the lock stays pending.
+                    if not lock_suppressed and not (
+                            (price - lock_level) * d < 0
+                            and lock_dist > pos.best_r * risk
+                            and not st.pl_earned):
+                        candidates.append((lock_level,
+                                           "profit_lock"))
             # P3: earned mode — the +1R touch alone does NOT move
             # the stop (F13); an earning event or the backstop
             # excursion does.  Touch mode keeps the legacy rule
@@ -1743,7 +1990,7 @@ class TickManager:
                         tcfg, "chandelier_atr_mult", 3.0, lo=0.0)
                     * pos.atr, "chandelier"))
         tighter = [(lvl, rsn) for lvl, rsn in candidates
-                   if _pos_fin(lvl) is not None
+                   if _price(lvl) is not None
                    and ((d == 1 and lvl > stop)
                         or (d == -1 and lvl < stop))]
         if tighter:
@@ -1778,9 +2025,9 @@ class TickManager:
         reason = getattr(action, "reason", "")
         reason = reason if isinstance(reason, str) else ""
         if kind == "modify_sl":
-            level = _pos_fin(getattr(action, "level", None))
+            level = _price(getattr(action, "level", None))
             d = _direction(pos.direction)
-            stop = _pos_fin(st.effective_stop)
+            stop = _price(st.effective_stop)
             if level is None or d is None or stop is None:
                 return
             if not ((d == 1 and level > stop)
@@ -1829,7 +2076,7 @@ class TickManager:
                     st.pl_earned_by = st.pl_earned_by or "backstop"
             # Keep the stepper's trail level in sync so active_stop
             # never disagrees with the broker SL on the next tick.
-            trail = _pos_fin(pos.trail_level)
+            trail = _price(pos.trail_level)
             if trail is None or (d == 1 and level > trail) \
                     or (d == -1 and level < trail):
                 pos.trail_level = level

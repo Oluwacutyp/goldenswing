@@ -419,10 +419,44 @@ _AT_LEVEL_ATR = 0.25
 _MARKET_CHASE_CAP_ATR = 0.50
 
 
+#: Executor price envelope (geo4b): beyond it a level/ATR is
+#: corrupt evidence, not a measurement to select against.
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+
+
+def _envelope_price(value) -> float | None:
+    if isinstance(value, bool) or not _finite_positive(value):
+        return None
+    out = float(value)
+    return out if _PRICE_MIN <= out <= _PRICE_MAX else None
+
+
+def _atr_measurable(atr, price, entry_ref) -> float | None:
+    """ATR usable for chase arithmetic, else None (geo4b).
+
+    A degenerate ATR (NaN/zero/str/negative/1e308) used to make
+    the chase cap silently vanish: ``_chase_capped`` read False
+    and a market-intent entry chased unlimited past entry_ref.
+    An ATR larger than the price itself is likewise corrupt —
+    no bar range on a positive-price instrument averages more
+    than the price."""
+    out = _envelope_price(atr)
+    if out is None:
+        return None
+    anchor = max(float(price), float(entry_ref))
+    return out if out <= anchor else None
+
+
 def _chase_capped(direction, price, entry_ref, atr) -> bool:
-    return bool(_finite_positive(atr)
-                and direction * (float(price) - float(entry_ref))
-                > _MARKET_CHASE_CAP_ATR * float(atr))
+    # Fail CLOSED (geo4b): unmeasurable ATR means the cap cannot
+    # be proven un-breached, so a past-entry market intent rests
+    # as a retest limit instead of chasing unlimited.
+    measurable = _atr_measurable(atr, price, entry_ref)
+    if measurable is None:
+        return direction * (float(price) - float(entry_ref)) > 0
+    return direction * (float(price) - float(entry_ref)) \
+        > _MARKET_CHASE_CAP_ATR * measurable
 
 
 def select_order_type(*, direction: int, price: float,
@@ -488,24 +522,41 @@ def select_order_type(*, direction: int, price: float,
     The zone-failed INVALID verdict binds both families: when the
     premise is gone, no thesis resurrects it.
     """
-    if isinstance(direction, bool) or direction not in (1, -1) \
-            or not _finite_positive(price):
+    if isinstance(direction, bool) \
+            or not isinstance(direction, int) \
+            or direction not in (1, -1) \
+            or _envelope_price(price) is None:
         return ("invalid", 0.0,
                 (f"degenerate selection inputs: direction "
                  f"{direction!r}, price {price!r}"))
+    price = float(price)
     if isinstance(entry_ref, bool) or entry_ref is None \
             or not _finite_positive(entry_ref) and entry_ref != 0:
         return ("invalid", 0.0,
                 "entry_ref is not finite — no level to select "
                 "against")
     if entry_ref <= 0:
-        return "market", float(price), "no entry_ref: market at price"
-    tol = (_AT_LEVEL_ATR * float(atr)
-           if _finite_positive(atr) else 0.0)
+        # Legacy no-level fallback stays for limit/None intent
+        # (pinned), but a MARKET thesis with no entry_ref has
+        # no level to cap the chase against — unlimited market
+        # is refused, never sanctioned by a missing level.
+        if intent_family == "market":
+            return ("invalid", 0.0,
+                    ("market intent with no entry_ref: chase "
+                     "cannot be measured — no unlimited market"))
+        return "market", price, "no entry_ref: market at price"
+    if _envelope_price(entry_ref) is None:
+        return ("invalid", 0.0,
+                ("entry_ref outside the price envelope — no "
+                 "level to select against"))
+    entry_ref = float(entry_ref)
+    atr_measurable = _atr_measurable(atr, price, entry_ref)
+    tol = (_AT_LEVEL_ATR * atr_measurable
+           if atr_measurable is not None else 0.0)
     if zone is not None:
         if not isinstance(zone, dict) \
-                or not _finite_positive(zone.get("bottom")) \
-                or not _finite_positive(zone.get("top")) \
+                or _envelope_price(zone.get("bottom")) is None \
+                or _envelope_price(zone.get("top")) is None \
                 or float(zone["top"]) <= float(zone["bottom"]):
             return ("invalid", 0.0,
                     "corrupt zone — the zone-failed check cannot "
@@ -532,10 +583,20 @@ def select_order_type(*, direction: int, price: float,
     # stays. Declared per playbook (PlaybookSpec.chase_skip_atr);
     # 0 disables. Limit thesis only — market thesis has its cap.
     if intent_family != "market" \
-            and _finite_positive(chase_skip_atr) \
-            and _finite_positive(atr):
-        _chase = direction * (float(price) - float(entry_ref))
-        if 0.0 < _chase <= float(chase_skip_atr) * float(atr):
+            and _finite_positive(chase_skip_atr):
+        _chase = direction * (price - entry_ref)
+        if _chase > 0 and atr_measurable is None:
+            # Declared skip bucket, unmeasurable ATR (geo4b):
+            # cannot prove price is OUTSIDE the adverse-
+            # selection bucket — resting the limit is exactly
+            # the measured loser.  Fail closed, no order.
+            return ("invalid", 0.0,
+                    (f"chase skip unmeasurable: price {price:.2f} "
+                     f"past entry {entry_ref:.2f} with degenerate "
+                     "ATR — bucket cannot be ruled out, "
+                     "no order"))
+        if atr_measurable is not None and 0.0 < _chase \
+                <= float(chase_skip_atr) * atr_measurable:
             return ("invalid", 0.0,
                     (f"chase skip: price {price:.2f} already "
                      f"{_chase:.2f} past entry {entry_ref:.2f} "
@@ -597,6 +658,8 @@ def select_order_type(*, direction: int, price: float,
         return ("limit", float(entry_ref),
                 f"past POI: price {price:.2f} already past entry "
                 f"{entry_ref:.2f} — resting limit at POI, never chase")
+    _cap_note = ("chase unmeasurable: degenerate ATR"
+                 if atr_measurable is None else ">0.50 ATR")
     if direction > 0:
         if entry_ref < price - tol:
             if intent_family == "market" and not _chase_capped(
@@ -607,7 +670,7 @@ def select_order_type(*, direction: int, price: float,
                         f"execution intent MARKET, no resting limit")
             _why = ("chase cap: market intent but price already "
                     f"{price - entry_ref:.2f} past entry "
-                    f"{entry_ref:.2f} (>0.50 ATR) — resting retest "
+                    f"{entry_ref:.2f} ({_cap_note}) — resting retest "
                     "limit, never chase (adopt2 measured)"
                     if intent_family == "market" else
                     f"pullback: entry {entry_ref:.2f} below price "
@@ -625,7 +688,7 @@ def select_order_type(*, direction: int, price: float,
                     f"execution intent MARKET, no resting limit")
         _why = ("chase cap: market intent but price already "
                 f"{entry_ref - price:.2f} past entry "
-                f"{entry_ref:.2f} (>0.50 ATR) — resting retest "
+                f"{entry_ref:.2f} ({_cap_note}) — resting retest "
                 "limit, never chase (adopt2 measured)"
                 if intent_family == "market" else
                 f"pullback: entry {entry_ref:.2f} above price "

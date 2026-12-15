@@ -59,12 +59,19 @@ every candidate as a SCORED input, never a veto.  Fill-R on the live
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
-from ..live.shared_mechanisms import R_FLOOR, declare_ladder, ladder_progress
+from ..live.shared_mechanisms import (
+    R_FLOOR,
+    LadderDeclaration,
+    declare_ladder,
+    ladder_progress,
+)
 from ..v2_confluence.fvg import FVGTracker, FVGZone
 from .base import Candidate, EngineContext, Playbook
 from .common import SPREAD, confirmed_swings
@@ -95,6 +102,35 @@ SLEEVE_BASE_SCORE = 60.0
 #: place.  While False, candidates() and the live path keep the
 #: fixed-1.5R exit exactly as validated.
 LADDER_ADOPTED = False
+
+
+def _strict_price(x) -> float | None:
+    """Finite positive price; bool/string/NaN/inf are not prices."""
+    if isinstance(x, (bool, np.bool_, str, bytes)) \
+            or not isinstance(x, (int, float, np.integer, np.floating)):
+        return None
+    v = float(x)
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def _strict_nonneg(x) -> float | None:
+    if isinstance(x, (bool, np.bool_, str, bytes)) \
+            or not isinstance(x, (int, float, np.integer, np.floating)):
+        return None
+    v = float(x)
+    return v if math.isfinite(v) and v >= 0 else None
+
+
+def _bar_sound(o, h, l, c, k: int) -> bool:
+    """Geometrically possible bar; a corrupt bar in the walk
+    voids the outcome (unknown is not a fill, not a hold)."""
+    try:
+        vals = [float(o[k]), float(h[k]), float(l[k]), float(c[k])]
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return False
+    oo, hh, ll, cc = vals
+    return all(math.isfinite(v) and v > 0 for v in vals) \
+        and hh >= max(oo, cc) and ll <= min(oo, cc)
 
 
 def _atr(high: np.ndarray, low: np.ndarray, close: np.ndarray,
@@ -184,6 +220,9 @@ def _simulate(zone: FVGZone, touch_idx: int,
     two paths can never drift apart.
     """
     n = len(c)
+    if getattr(zone, "direction", None) not in (1, -1) \
+            or isinstance(getattr(zone, "direction", None), bool):
+        return None
     fill = _fill(zone, touch_idx, h, l, c)
     if fill is None:
         return None
@@ -197,6 +236,8 @@ def _simulate(zone: FVGZone, touch_idx: int,
     cost_r = SPREAD / risk
     r, exit_idx, reason = None, None, None
     for k in range(touch_idx + 1, min(touch_idx + MAX_HOLD_BARS + 1, n)):
+        if not _bar_sound(o, h, l, c, k):
+            return None  # corrupt bar in the walk: unmeasured
         if d == 1:
             if l[k] <= stop:
                 fill = min(float(o[k]), stop)
@@ -246,33 +287,65 @@ def _pools_ahead(h: np.ndarray, l: np.ndarray, up_to: int,
 
 
 def declare_floor_ladder(*, entry: float, stop: float, direction: int,
-                         pools=()):
+                         pools=(), spread: float = SPREAD):
     """The S1 Nina ladder (``live.shared_mechanisms.declare_ladder``),
-    floor-aware: TP1 is the first pool at/above the 1.50R floor; when
-    no pool clears the floor, TP1 is the 1.5R rung itself (the
-    validated fixed target as conservative fallback — never a
-    sub-floor pool).  TP2 is the next structure >= TP1 + 1R step,
-    else the next R rung; TP3 is the open runner.  Fractions are the
-    desk's standing 50/25/25.
+    floor-aware: TP1 is the first pool clearing the 1.50R floor
+    NET of ``spread``; when no pool clears it, TP1 is the net
+    floor rung itself (entry +/- (1.50R + spread) — the validated
+    fixed target plus the cost of crossing, never a sub-floor
+    pool and never a gross-1.50R rung that nets below the floor
+    the moment any spread is paid).  TP2 is the next structure
+    >= TP1 + 1R step, else the next R rung; TP3 is the open
+    runner.  Fractions are the desk's standing 50/25/25.
 
-    The 1.50R floor is the conservative fallback from hot scalp, NOT
-    a Nina number — no record settles one for this setup.
+    Strict (geo4): corrupt entry/stop/direction/spread declares
+    NO ladder.  Pools are candidate structure, not declared
+    targets: a pool that is not a finite positive price ahead
+    of entry is absent structure (an inf pool used to become
+    TP1 itself; a string pool was coerced into a level nobody
+    measured) — the net floor rung is declared instead.
+
+    The 1.50R floor is the conservative fallback from hot scalp,
+    NOT a Nina number — no record settles one for this setup.
     """
-    risk = (entry - stop) * direction
-    if risk <= 0:
-        return declare_ladder(entry=entry, stop=stop,
-                              direction=direction)
-    floor_px = entry + direction * R_FLOOR * risk
-    ahead = sorted(
-        (float(p) for p in (pools or [])
-         if (float(p) - entry) * direction > 0),
-        key=lambda p: (p - entry) * direction)
-    at_floor = [p for p in ahead
-                if (p - entry) * direction / risk >= R_FLOOR]
+    empty = LadderDeclaration(None, None, None, [])
+    entry_v, stop_v = _strict_price(entry), _strict_price(stop)
+    spread_v = _strict_nonneg(spread)
+    if entry_v is None or stop_v is None or spread_v is None \
+            or isinstance(direction, (bool, np.bool_)) \
+            or not isinstance(direction, (int, np.integer)) \
+            or int(direction) not in (1, -1):
+        return empty
+    d = int(direction)
+    risk = (entry_v - stop_v) * d
+    if not math.isfinite(risk) \
+            or risk <= max(1e-7, abs(entry_v) * 1e-10):
+        return empty
+    if pools is None:
+        pools = ()
+    if not isinstance(pools, (list, tuple)):
+        return empty
+    ahead = []
+    for pool in pools:
+        v = _strict_price(pool)
+        if v is None or (v - entry_v) * d <= 0:
+            continue  # corrupt/behind pool: absent structure
+        ahead.append(v)
+    ahead = sorted(set(ahead), key=lambda p_: (p_ - entry_v) * d)
+    floor_px = entry_v + d * (R_FLOOR * risk + spread_v)
+    at_floor = [p_ for p_ in ahead
+                if ((p_ - entry_v) * d - spread_v) / risk >= R_FLOOR]
     targets = at_floor if at_floor else [floor_px]
-    return declare_ladder(entry=entry, stop=stop, direction=direction,
-                          targets=targets)
-
+    lad = declare_ladder(entry=entry_v, stop=stop_v, direction=d,
+                         targets=targets)
+    if lad.tp1 is None:
+        # Exactly-at-floor geometry can miss the shared
+        # declaration's >= test by float dust; nudge the
+        # declared rung by 1e-9R rather than declaring nothing.
+        lad = declare_ladder(
+            entry=entry_v, stop=stop_v, direction=d,
+            targets=[targets[0] + d * risk * 1e-9])
+    return lad
 
 def _simulate_ladder(zone: FVGZone, touch_idx: int,
                      o: np.ndarray, h: np.ndarray, l: np.ndarray,
@@ -280,91 +353,142 @@ def _simulate_ladder(zone: FVGZone, touch_idx: int,
     """The ladder exit machine on the VALIDATED fill model.
 
     Entry/stop/risk come from :func:`_fill` (byte-identical fill:
-    0.10 ATR penetration, first-touch, edge price); invalidation,
-    stop and the 48-bar hold are the control's rules verbatim
-    (invalidation first, stop wins a same-bar stop+target, unresolved
-    legs dropped at the hold — never booked).  Only the target
-    changes: TP1/TP2 bank 50%/25% via the S1 ``ladder_progress``
-    execution; the runner (25%) rides until invalidation, stop, or
-    the hold (dropped at the hold, like the control's unresolved
-    trades).  ``pools`` overrides the confirmed-swing pool list
-    (tests / callers with their own structure read); None builds it
-    causally from bars <= ``touch_idx``.
+    0.10 ATR penetration, first-touch, edge price); stop and the
+    48-bar hold are the control's rules.  Within a bar, time
+    order: intrabar stop first (stop wins a same-bar
+    stop+target), then intrabar TP legs (a gap through a leg
+    fills at the open, never at the planned price the market
+    jumped over), then the invalidation CLOSE — bar-end
+    knowledge that never pre-empts an intrabar bank.  A corrupt
+    bar in the walk voids the outcome.  Banked fractions plus
+    the remaining fraction sum to 1 on every exit; at the hold,
+    banked legs keep their R and the remaining fraction is
+    dropped unbooked, mirroring the control's unresolved rule
+    (``dropped_fraction`` in metrics names it).  ``pools``
+    overrides the confirmed-swing pool list (tests / callers
+    with their own structure read); None builds it causally
+    from bars <= ``touch_idx``.
 
-    Returns ``(entry, stop, r_net, exit_idx, reason, metrics)`` or
-    None when the touch fails the fill model, or when nothing banked
-    and the hold expired (dropped, as the control drops unresolved
-    trades).  ``metrics`` carries MFE/MAE in R, target reach rates
-    and the banked legs — the per-family measurement (roster §4d).
+    Returns ``(entry, stop, r_net, exit_idx, reason, metrics)``
+    or None when the touch fails the fill model, the ladder
+    cannot be declared, a walk bar is corrupt, or nothing
+    banked and the hold expired.  ``metrics`` carries MFE/MAE
+    in R, target reach rates and the banked legs.
     """
+    try:
+        n = len(c)
+        if not (len(o) == len(h) == len(l) == n):
+            return None
+    except TypeError:
+        return None
+    if isinstance(touch_idx, (bool, np.bool_)) \
+            or not isinstance(touch_idx, (int, np.integer)) \
+            or not 0 <= int(touch_idx) < n:
+        return None
+    touch_idx = int(touch_idx)
     fill = _fill(zone, touch_idx, h, l, c)
     if fill is None:
         return None
     entry, stop, _target, risk = fill
     d = zone.direction
-    n = len(c)
+    if d not in (1, -1) or _strict_price(zone.top) is None \
+            or _strict_price(zone.bottom) is None \
+            or not zone.top > zone.bottom:
+        return None
     if pools is None:
         pools = _pools_ahead(h, l, touch_idx, d, entry)
     ladder = declare_floor_ladder(entry=entry, stop=stop, direction=d,
                                   pools=pools)
+    legs = [leg for leg in (ladder.legs or [])
+            if isinstance(leg, dict)]
+    fracs = [_strict_nonneg(leg.get("fraction")) for leg in legs]
+    prices = [_strict_price(leg.get("price")) for leg in legs]
+    roles = [leg.get("role") for leg in legs]
+    if ladder.tp1 is None or len(legs) != 3 \
+            or roles != ["tp1", "tp2", "runner"] \
+            or any(f is None or not 0 < f <= 1 for f in fracs) \
+            or sum(fracs) > 1.0 + 1e-9 \
+            or any(p is None or (p - entry) * d <= 0 for p in prices) \
+            or not ((prices[1] - prices[0]) * d > 0
+                    and (prices[2] - prices[1]) * d > 0):
+        return None  # undeclared/corrupt ladder: nothing to walk
     banked: dict[str, float] = {}
     banked_roles: list[str] = []
+    banked_frac = 0.0
     mfe, mae = 0.0, 0.0
     r_net = exit_idx = reason = None
     last = min(touch_idx + MAX_HOLD_BARS, n - 1)
     for k in range(touch_idx + 1, last + 1):
+        if not _bar_sound(o, h, l, c, k):
+            return None  # corrupt bar in the walk: unmeasured
         mfe = max(mfe, (h[k] - entry) * d / risk)
         mae = min(mae, (l[k] - entry) * d / risk)
         banked_r = sum(banked.values())
-        remaining = 1.0 - sum(
-            leg["fraction"] for leg in ladder.legs
-            if leg["role"] in banked)
-        # intrabar stop before invalidation close (bar-end);
-        # gap through stop fills at open (backtest lane parity)
+        remaining = 1.0 - banked_frac
+        # 1. intrabar stop (gap through fills at the open)
         if d == 1 and l[k] <= stop:
-            fill = min(float(o[k]), stop)
+            fill_px = min(float(o[k]), stop)
             r_net, exit_idx, reason = (
-                banked_r + remaining * (fill - entry) / risk, k, "stop")
+                banked_r + remaining * (fill_px - entry) / risk,
+                k, "stop")
             break
         if d == -1 and h[k] >= stop:
-            fill = max(float(o[k]), stop)
+            fill_px = max(float(o[k]), stop)
             r_net, exit_idx, reason = (
-                banked_r + remaining * (entry - fill) / risk, k, "stop")
+                banked_r + remaining * (entry - fill_px) / risk,
+                k, "stop")
             break
-        if d == 1 and c[k] < zone.bottom:
-            exit_r = (c[k] - entry) / risk
-            r_net, exit_idx, reason = (
-                banked_r + remaining * exit_r, k, "invalidation")
-            break
-        if d == -1 and c[k] > zone.top:
-            exit_r = (entry - c[k]) / risk
-            r_net, exit_idx, reason = (
-                banked_r + remaining * exit_r, k, "invalidation")
-            break
+        # 2. intrabar TP legs, in ladder order; a gap through a
+        #    leg fills at the open (the price actually traded).
         price = h[k] if d == 1 else l[k]
         prog = ladder_progress(ladder=ladder, direction=d, price=price,
                                banked=banked_roles, thesis_holds=True)
-        for role, _leg_price, frac in prog["bank"]:
-            leg = next(leg for leg in ladder.legs
-                       if leg["role"] == role)
-            banked[role] = frac * leg["r_multiple"]
+        for role, leg_price, frac in prog["bank"]:
+            if role in banked:
+                continue
+            fill_px = (max(float(o[k]), leg_price) if d == 1
+                       else min(float(o[k]), leg_price))
+            banked[role] = frac * d * (fill_px - entry) / risk
             banked_roles.append(role)
+            banked_frac += frac
+        if banked_frac > 1.0 + 1e-9:
+            return None  # fractions must sum to at most the position
+        # 3. invalidation close (bar-end) exits what remains
+        remaining = 1.0 - banked_frac
+        if d == 1 and c[k] < zone.bottom:
+            r_net, exit_idx, reason = (
+                sum(banked.values())
+                + remaining * (c[k] - entry) / risk,
+                k, "invalidation")
+            break
+        if d == -1 and c[k] > zone.top:
+            r_net, exit_idx, reason = (
+                sum(banked.values())
+                + remaining * (entry - c[k]) / risk,
+                k, "invalidation")
+            break
     if r_net is None:
-        # Hold expiry: banked legs keep their R, unbanked legs are
-        # dropped (never booked) — the control's unresolved rule.
+        # Hold expiry: banked legs keep their R, the remaining
+        # fraction is dropped (never booked) — the control's
+        # unresolved rule, with the dropped share named.
         if not banked:
             return None
         r_net, exit_idx, reason = sum(banked.values()), last, "hold"
     r_net -= SPREAD / risk  # spread charged once, live parity
+    if not math.isfinite(r_net):
+        return None
     metrics = {
         "mfe_r": mfe, "mae_r": mae,
         "tp1_reached": "tp1" in banked,
         "tp2_reached": "tp2" in banked,
         "legs_banked": list(banked_roles),
+        "banked_fraction": banked_frac,
+        "dropped_fraction": (1.0 - banked_frac
+                             if reason == "hold" else 0.0),
         "tp1_price": ladder.tp1, "tp2_price": ladder.tp2,
         "runner_price": ladder.runner,
-        "tp1_r": ladder.legs[0]["r_multiple"],
-        "tp2_r": ladder.legs[1]["r_multiple"],
+        "tp1_r": legs[0]["r_multiple"],
+        "tp2_r": legs[1]["r_multiple"],
     }
     return entry, stop, r_net, exit_idx, reason, metrics
 

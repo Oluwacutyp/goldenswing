@@ -27,6 +27,8 @@ variants reuse owner_method.simulate with only the target swapped.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from goldenswing.playbooks.owner_method import SPREAD_GOLD, Trigger
@@ -65,6 +67,14 @@ def structural_target(t: Trigger, swing_list: list) -> float | None:
     return best
 
 
+def _strict(x) -> float | None:
+    if isinstance(x, (bool, np.bool_, str, bytes)) \
+            or not isinstance(x, (int, float, np.integer, np.floating)):
+        return None
+    v = float(x)
+    return v if math.isfinite(v) else None
+
+
 def simulate_ladder(high, low, close, t: Trigger, t2: float,
                     spread: float = SPREAD_GOLD,
                     timeout: int = 96, open_=None) -> dict | None:
@@ -72,43 +82,104 @@ def simulate_ladder(high, low, close, t: Trigger, t2: float,
 
     Same-bar stop-first throughout: a bar touching the stop exits
     whatever remains at the stop, even if it also touches a target.
-    A bar touching both targets (no stop) fills both.
+    A bar touching both targets (no stop) fills both; a gap
+    through a target fills at the open when opens are supplied.
+
+    Strict (geo4): t2 must lie beyond the partial target (a
+    behind/at-entry t2 used to book "both_targets" on the first
+    favourable bar); a corrupt bar in the walk voids the outcome
+    (an inf high minted both fills); and a horizon truncated by
+    the data end is UNMEASURED (None), never booked as a timeout
+    at whatever bar the data happened to stop.
     """
-    risk = abs(t.entry - t.stop)
-    if risk <= 0 or t.index + 1 >= len(close):
+    d = getattr(t, "direction", None)
+    entry = _strict(getattr(t, "entry", None))
+    stop = _strict(getattr(t, "stop", None))
+    target = _strict(getattr(t, "target", None))
+    t2_v = _strict(t2)
+    spread_v = _strict(spread)
+    idx = getattr(t, "index", None)
+    if isinstance(d, (bool, np.bool_)) \
+            or not isinstance(d, (int, np.integer)) \
+            or int(d) not in (1, -1) \
+            or entry is None or stop is None or target is None \
+            or t2_v is None or spread_v is None or spread_v < 0 \
+            or min(entry, stop, target, t2_v) <= 0 \
+            or isinstance(idx, (bool, np.bool_)) \
+            or not isinstance(idx, (int, np.integer)) or int(idx) < 0 \
+            or isinstance(timeout, (bool, np.bool_)) \
+            or not isinstance(timeout, (int, np.integer)) \
+            or int(timeout) < 1:
         return None
-    if (t.target - t.entry) * t.direction <= 0:
+    d, idx, timeout = int(d), int(idx), int(timeout)
+    risk = (entry - stop) * d
+    if risk <= max(1e-7, abs(entry) * 1e-10):
+        return None  # stop on the wrong side / epsilon risk
+    if (target - entry) * d <= 0 or (t2_v - target) * d <= 0:
+        return None  # partial behind entry, or runner not beyond it
+    try:
+        n = len(close)
+        if len(high) != n or len(low) != n \
+                or (open_ is not None and len(open_) != n):
+            return None
+    except TypeError:
         return None
-    cost_r = spread / risk
-    t1_r = (t.target - t.entry) * t.direction / risk
-    t2_r = (t2 - t.entry) * t.direction / risk
+    if idx + 1 >= n:
+        return None
+    cost_r = spread_v / risk
+    t1_r = (target - entry) * d / risk
     partial = False
-    end = min(len(close), t.index + 1 + timeout)
-    for j in range(t.index + 1, end):
-        stopped = low[j] <= t.stop if t.direction > 0 \
-            else high[j] >= t.stop
+    partial_r = t1_r
+    end = min(n, idx + 1 + timeout)
+    for j in range(idx + 1, end):
+        vals = [_strict(high[j]), _strict(low[j]), _strict(close[j])]
+        open_v = _strict(open_[j]) if open_ is not None else None
+        if any(v is None or v <= 0 for v in vals) \
+                or (open_ is not None
+                    and (open_v is None or open_v <= 0)):
+            return None  # corrupt bar in the walk: unmeasured
+        hh, ll, cc = vals
+        body_hi = max(cc, open_v) if open_v is not None else cc
+        body_lo = min(cc, open_v) if open_v is not None else cc
+        if hh < body_hi or ll > body_lo:
+            return None  # impossible bar
+        stopped = ll <= stop if d > 0 else hh >= stop
         if stopped:
-            fill = t.stop
-            if open_ is not None:  # gap through stop fills at open
-                fill = min(float(open_[j]), t.stop) \
-                    if t.direction > 0 else max(float(open_[j]), t.stop)
-            stop_r = (fill - t.entry) * t.direction / risk
-            r = (0.5 * t1_r + 0.5 * stop_r) if partial else stop_r
+            fill = stop
+            if open_v is not None:  # gap through stop fills at open
+                fill = min(open_v, stop) if d > 0 else max(open_v, stop)
+            stop_r = (fill - entry) * d / risk
+            r = (0.5 * partial_r + 0.5 * stop_r) if partial else stop_r
             return {"r": float(r - cost_r), "exit": j,
                     "why": "partial_stop" if partial else "stop"}
-        hit2 = high[j] >= t2 if t.direction > 0 else low[j] <= t2
+        hit2 = hh >= t2_v if d > 0 else ll <= t2_v
         if hit2:
-            return {"r": float(0.5 * t1_r + 0.5 * t2_r - cost_r),
+            fill2 = t2_v if open_v is None else (
+                max(open_v, t2_v) if d > 0 else min(open_v, t2_v))
+            t2_r = (fill2 - entry) * d / risk
+            if not partial:
+                fill1 = target if open_v is None else (
+                    max(open_v, target) if d > 0
+                    else min(open_v, target))
+                partial_r = (fill1 - entry) * d / risk
+            return {"r": float(0.5 * partial_r + 0.5 * t2_r - cost_r),
                     "exit": j, "why": "both_targets"}
-        hit1 = high[j] >= t.target if t.direction > 0 \
-            else low[j] <= t.target
-        if hit1:
+        hit1 = hh >= target if d > 0 else ll <= target
+        if hit1 and not partial:
             partial = True
-    last_r = (close[end - 1] - t.entry) * t.direction / risk
-    r = (0.5 * t1_r + 0.5 * last_r) if partial else last_r
+            if open_v is not None:
+                fill1 = (max(open_v, target) if d > 0
+                         else min(open_v, target))
+                partial_r = (fill1 - entry) * d / risk
+    if end < idx + 1 + timeout:
+        return None  # truncated horizon: unmeasured, not a timeout
+    last_close = _strict(close[end - 1])
+    if last_close is None:
+        return None
+    last_r = (last_close - entry) * d / risk
+    r = (0.5 * partial_r + 0.5 * last_r) if partial else last_r
     return {"r": float(r - cost_r), "exit": end - 1,
             "why": "partial_timeout" if partial else "timeout"}
-
 
 def excursions(high, low, t: Trigger, exit_idx: int) -> tuple[float, float]:
     """(MAE_R, MFE_R) magnitudes over bars entry+1..exit inclusive."""

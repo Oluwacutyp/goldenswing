@@ -33,11 +33,13 @@ M5-only under the same floor, saying so on the plan.
 """
 from __future__ import annotations
 
+import itertools
+import math
+import numbers
+import uuid
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
-import math
-import uuid
 
 import pandas as pd
 
@@ -52,6 +54,42 @@ from .stacking import StackingConfig, child_entry_id
 
 
 CATEGORY_WEIGHTS = dict(BASE_CATEGORY_WEIGHTS)
+
+
+# Price magnitude envelope (geo4): ratio arithmetic alone
+# planned entry/target 1e308; outside the executor envelope
+# a price is corrupt evidence, not a measurement.
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+_RISK_REL_MIN = 1e-5
+_MAX_HIERARCHY = 1024
+
+
+def _num(value) -> float | None:
+    """Finite real number or None — bool/string/hostile
+    ``__float__`` are never coerced."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _price(value) -> float | None:
+    out = _num(value)
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
+
+
+def _direction(value) -> int:
+    """Exactly +1/-1; 0/2/True/"1" are corrupt, never a side."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
+        return 0
+    return int(value) if value in (1, -1) else 0
 
 
 @dataclass(frozen=True)
@@ -147,19 +185,43 @@ class HotScalpConfig:
     multi_target_planning_enabled: bool = True
 
     def __post_init__(self):
-        if self.max_setup_age_minutes <= 0:
-            raise ValueError("max_setup_age_minutes must be positive")
-        if self.max_active_setups < 1:
-            raise ValueError("max_active_setups must be positive")
-        if self.stop_buffer_atr < 0 or self.trigger_band_atr <= 0:
-            raise ValueError("ATR buffers are invalid")
-        if self.max_spread_atr_m1 <= 0 or self.min_net_reward_risk <= 0:
-            raise ValueError("cost and reward-risk limits must be positive")
-        if self.min_planned_net_rr <= 0 or self.min_ladder_step_r <= 0:
-            raise ValueError("planned-objective floor and ladder step "
-                             "must be positive")
-        if self.min_objective_separation_atr < 0:
-            raise ValueError("objective separation must not be negative")
+        # Strict finite/magnitude/type validation (geo4):
+        # NaN comparisons are all False, so a NaN floor/step
+        # slipped every <= check and disabled the gate; a
+        # bool floor (True == 1.0) lowered it; a string
+        # crashed or coerced.  Every field is checked.
+        for name in ("enabled", "arrival_trigger_enabled",
+                     "multi_target_planning_enabled"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(  # noqa: TRY004 - config contract
+                    f"{name} must be a bool")
+        for name in ("max_active_setups", "min_m5_bars",
+                     "min_m15_bars", "min_m1_bars"):
+            v = _num(getattr(self, name))
+            if v is None or v != int(v) or not 1 <= v <= 100000:
+                raise ValueError(f"{name} must be a bounded "
+                                 "positive count")
+        bounds = {
+            "max_setup_age_minutes": (0.0, 1e7, False),
+            "stop_buffer_atr": (0.0, 100.0, True),
+            "trigger_band_atr": (0.0, 100.0, False),
+            "max_spread_atr_m1": (0.0, 100.0, False),
+            "min_net_reward_risk": (0.0, 100.0, False),
+            "min_planned_net_rr": (0.0, 100.0, False),
+            "min_ladder_step_r": (0.0, 100.0, False),
+            "min_objective_separation_atr": (0.0, 1000.0, True),
+            "fresh_m1_seconds": (0.0, 1e8, False),
+            "fresh_m5_seconds": (0.0, 1e8, False),
+            "fresh_m15_seconds": (0.0, 1e8, False),
+            "fresh_h1_seconds": (0.0, 1e8, False),
+            "friction_limit": (0.0, 10.0, True),
+        }
+        for name, (lo, hi, allow_lo) in bounds.items():
+            v = _num(getattr(self, name))
+            if v is None or v > hi or v < lo \
+                    or (v == lo and not allow_lo):
+                raise ValueError(f"{name} is not a finite "
+                                 "bounded number in range")
 
 
 def _utc(value: Any) -> pd.Timestamp:
@@ -542,7 +604,10 @@ def _htf_swings(frame: pd.DataFrame, direction: int, edge: float,
     invented distance.  ``[]`` when the frame is absent or too short
     to confirm a swing.
     """
-    if frame is None or len(frame) < 2 * 3 + 1:
+    direction = _direction(direction)
+    edge = _price(edge)
+    if direction == 0 or edge is None or frame is None \
+            or len(frame) < 2 * 3 + 1:
         return []
     try:
         highs, lows = find_swings(frame["high"].to_numpy(dtype=float),
@@ -551,9 +616,10 @@ def _htf_swings(frame: pd.DataFrame, direction: int, edge: float,
         return []
     pool = highs if direction > 0 else lows
     side = "high" if direction > 0 else "low"
-    found = [(int(pos), float(price)) for pos, price in pool
-             if (float(price) > edge if direction > 0
-                 else float(price) < edge)]
+    found = [(int(pos), _price(price)) for pos, price in pool
+             if _price(price) is not None
+             and (_price(price) > edge if direction > 0
+                  else _price(price) < edge)]
     found.sort(key=lambda item: item[1], reverse=direction < 0)
     return [{
         "price": price,
@@ -571,13 +637,18 @@ def _targets_from_structure(m5: pd.DataFrame, direction: int,
     TP1 is the nearest opposing swing; TP2 the next one out.  The
     runner leg beyond TP2 is open (no structural level) by design.
     """
+    direction = _direction(direction)
+    entry = _price(entry)
+    if direction == 0 or entry is None or m5 is None:
+        return []
     try:
         highs, lows = find_swings(m5["high"].to_numpy(dtype=float),
                                   m5["low"].to_numpy(dtype=float), 3)
         levels = sorted(
-            (float(p) for _, p in (highs if direction > 0 else lows)
-             if (float(p) > entry if direction > 0
-                 else float(p) < entry)),
+            (_price(p) for _, p in (highs if direction > 0 else lows)
+             if _price(p) is not None
+             and (_price(p) > entry if direction > 0
+                  else _price(p) < entry)),
             reverse=direction < 0)
         if levels:
             return levels
@@ -654,19 +725,30 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
     Fallback mirrors the legacy target search (recent-window
     extreme) when no confirmed swing exists beyond the edge.
     """
-    edge = float(zone_high) if direction > 0 else float(zone_low)
+    direction = _direction(direction)
+    if direction == 0 or m5 is None:
+        return []
+    edge = _price(zone_high) if direction > 0 else _price(zone_low)
+    if edge is None:
+        return []
     found: list[tuple[int, float]] = []
     try:
         highs, lows = find_swings(m5["high"].to_numpy(dtype=float),
                                   m5["low"].to_numpy(dtype=float), 3)
         pool = highs if direction > 0 else lows
-        found = [(int(pos), float(price)) for pos, price in pool
-                 if (float(price) > edge if direction > 0
-                     else float(price) < edge)]
+        found = [(int(pos), _price(price)) for pos, price in pool
+                 if _price(price) is not None
+                 and (_price(price) > edge if direction > 0
+                      else _price(price) < edge)]
         found.sort(key=lambda item: item[1], reverse=direction < 0)
     except (ValueError, TypeError, IndexError, KeyError):
         found = []
-    min_sep = float(min_separation_atr) * float(atr)
+    _atr = _num(atr)
+    _sep = _num(min_separation_atr)
+    min_sep = (_sep * _atr if _atr is not None and _sep is not None
+               and _atr > 0 and _sep >= 0 else 0.0)
+    if not math.isfinite(min_sep):
+        min_sep = 0.0
     if min_sep > 0 and found:
         kept: list[tuple[int, float]] = []
         for pos, price in found:
@@ -691,15 +773,17 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
         beyond = recent.loc[(recent[column] > edge if direction > 0
                              else recent[column] < edge), column]
         if len(beyond):
-            price = float(beyond.min() if direction > 0
-                          else beyond.max())
-            extreme_label = (beyond.idxmin() if direction > 0
-                             else beyond.idxmax())
-            objectives = [{"rank": 1, "role": "tp1", "price": price,
-                           "source": ("recent_extreme_high"
-                                      if direction > 0
-                                      else "recent_extreme_low"),
-                           "swing_ts": _utc(extreme_label).isoformat()}]
+            price = _price(beyond.min() if direction > 0
+                           else beyond.max())
+            if price is not None:
+                extreme_label = (beyond.idxmin() if direction > 0
+                                 else beyond.idxmax())
+                objectives = [{
+                    "rank": 1, "role": "tp1", "price": price,
+                    "source": ("recent_extreme_high"
+                               if direction > 0
+                               else "recent_extreme_low"),
+                    "swing_ts": _utc(extreme_label).isoformat()}]
     # Higher-timeframe anchor: the next M15/H1 swing beyond the
     # edge is the setup's real objective.  HTF levels collapse
     # among themselves by the same ATR rule, then keep their level
@@ -728,6 +812,21 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
                             else "continuation")
         objectives = objectives + htf_levels
         objectives.sort(key=lambda o: o["price"],
+                        reverse=direction < 0)
+    # Exact duplicates are one level however the ATR read
+    # went (a NaN ATR disabled the separation collapse and
+    # the same HTF swing rode twice): keep the strongest
+    # provenance per price.
+    _rank_kind = {"htf_anchor": 0, "htf": 1, "m5": 2}
+    _by_price: dict[float, dict] = {}
+    for _obj in objectives:
+        _kind = _obj.get("kind") or "m5"
+        _prev = _by_price.get(_obj["price"])
+        if _prev is None or _rank_kind.get(_kind, 3) \
+                < _rank_kind.get(_prev.get("kind") or "m5", 3):
+            _by_price[_obj["price"]] = _obj
+    objectives = sorted(_by_price.values(),
+                        key=lambda o: o["price"],
                         reverse=direction < 0)
     # One ranking for the merged hierarchy; every objective carries
     # its kind and timeframe so the planner (and the journal) can
@@ -812,66 +911,155 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     No leg's price ever comes from anywhere but the hierarchy the
     setup was created with.
     """
-    entry = float(entry_mid) + (direction * float(spread) / 2.0)
-    risk = (entry - float(stop)) if direction > 0 else \
-        (float(stop) - entry)
-    # The anchor rides the kinds, not a position: a stored hierarchy
-    # from before this lane carries no kinds at all, and a
-    # length-mismatched kinds list is a caller bug — both fall back
-    # to the c4e1d892 M5-only behaviour instead of misreading a leg.
-    if leg_kinds is not None and \
-            len(leg_kinds) == len(hierarchy_prices):
-        kinds = [str(k) for k in leg_kinds]
+    # Strict validation (geo4): bool/string/NaN/inf/huge/
+    # epsilon geometry, a negative spread, a corrupt config
+    # or a forged HTF anchor never plan — the plan blocks
+    # with the defect on the legs, never coerces.
+    d = _direction(direction)
+    mid = _price(entry_mid)
+    stop_f = _price(stop)
+    spread_f = _num(spread)
+    floor = _num(getattr(cfg, "min_planned_net_rr", None))
+    step_r = _num(getattr(cfg, "min_ladder_step_r", None))
+    cfg_ok = isinstance(cfg, HotScalpConfig) \
+        and floor is not None and 0 < floor <= 100 \
+        and step_r is not None and 0 < step_r <= 100
+    if floor is None or not 0 < floor <= 100:
+        floor = 1.50
+    if step_r is None or not 0 < step_r <= 100:
+        step_r = 1.0
+    corrupt = not cfg_ok or d == 0 or mid is None \
+        or stop_f is None or spread_f is None \
+        or spread_f < 0 or spread_f > _PRICE_MAX \
+        or (mid is not None and spread_f is not None
+            and spread_f > mid)
+    entry = (mid + d * spread_f / 2.0
+             if mid is not None and spread_f is not None
+             and d != 0 else (mid or 0.0))
+    risk = ((entry - stop_f) * d
+            if stop_f is not None and d != 0 else 0.0)
+    if not math.isfinite(entry) or entry <= 0 \
+            or entry > _PRICE_MAX or not math.isfinite(risk) \
+            or risk <= 0 or (mid is not None
+                             and risk <= mid * _RISK_REL_MIN):
+        corrupt = True
+        risk = risk if math.isfinite(risk) and risk > 0 else 0.0
+    # Hierarchy: bounded consumption, never an unbounded drain.
+    raw_prices: list = []
+    if isinstance(hierarchy_prices, (str, bytes, dict)):
+        corrupt = True
     else:
-        kinds = ["m5"] * len(hierarchy_prices)
-    anchor_idx = next((i for i, k in enumerate(kinds)
+        try:
+            raw_prices = list(itertools.islice(
+                iter(hierarchy_prices), _MAX_HIERARCHY + 1))
+            if len(raw_prices) > _MAX_HIERARCHY:
+                corrupt = True
+                raw_prices = raw_prices[:_MAX_HIERARCHY]
+        except TypeError:
+            raw_prices = [hierarchy_prices]
+            corrupt = True
+        except Exception:  # noqa: BLE001 - hostile iterable
+            corrupt = True
+            raw_prices = raw_prices or [None]
+    prices = [_price(v) for v in raw_prices]
+    if any(v is None for v in prices):
+        corrupt = True
+    # The anchor rides the kinds, not a position: a stored
+    # hierarchy from before this lane carries no kinds at
+    # all, and a length-mismatched kinds list is a caller
+    # bug — both fall back to M5-only.  Unknown kinds or
+    # multiple anchors are corrupt, never selectable.
+    kinds = ["m5"] * len(raw_prices)
+    if isinstance(leg_kinds, (list, tuple)) \
+            and len(leg_kinds) == len(raw_prices):
+        if all(isinstance(k, str)
+               and k in ("m5", "htf", "htf_anchor")
+               for k in leg_kinds) \
+                and list(leg_kinds).count("htf_anchor") <= 1:
+            kinds = list(leg_kinds)
+        else:
+            corrupt = True
+    elif leg_kinds is not None \
+            and not isinstance(leg_kinds, (list, tuple)):
+        corrupt = True
+    pairs = list(zip(prices, kinds))
+    if not corrupt:
+        # Nearest-first, kinds riding their prices: an
+        # unsorted hierarchy must not skip the nearer
+        # clearing leg for a farther one.
+        pairs.sort(key=lambda pk: (pk[0] - mid) * d)
+    anchor_idx = next((i for i, (_, k) in enumerate(pairs)
                        if k == "htf_anchor"), None)
+    anchor = None
     if anchor_idx is not None:
-        _anchor_src = htf_objective or {}
-        anchor = {
-            "price": float(hierarchy_prices[anchor_idx]),
-            "timeframe": _anchor_src.get("timeframe"),
-            "source": _anchor_src.get("source"),
-            "swing_ts": _anchor_src.get("swing_ts"),
-        }
-    else:
-        anchor = None
+        src = htf_objective if isinstance(
+            htf_objective, dict) else {}
+        tf = src.get("timeframe")
+        source = src.get("source")
+        swing_ts = src.get("swing_ts")
+        expected_source = (
+            f"{tf.lower()}_swing_"
+            f"{'high' if d > 0 else 'low'}"
+            if tf in ("M15", "H1") else None)
+        if _price(src.get("price")) is None \
+                or _price(src.get("price")) != pairs[anchor_idx][0] \
+                or source != expected_source \
+                or not (swing_ts is None
+                        or (isinstance(swing_ts, str)
+                            and len(swing_ts) <= 64)):
+            corrupt = True  # forged anchor provenance
+        else:
+            anchor = {"price": pairs[anchor_idx][0],
+                      "timeframe": tf, "source": source,
+                      "swing_ts": swing_ts}
     legs: list[dict] = []
     planned_rank: int | None = None
-    for rank, raw_price in enumerate(hierarchy_prices, start=1):
-        price = float(raw_price)
-        kind = kinds[rank - 1]
-        gross = (price - entry) if direction > 0 else (entry - price)
-        net_reward = gross - float(spread) / 2.0
-        net_rr = (net_reward / risk) if risk > 0 else 0.0
-        if kind == "m5" and anchor_idx is not None:
-            verdict = "m5_leg"
-            reason = ("M5 structural leg, priced for audit — the plan "
-                      "is anchored on HTF levels; an M5 leg never "
-                      "selects while an HTF objective exists (owner "
-                      "order 2026-12-08)")
-        elif gross <= 0:
-            verdict = "exhausted"
-            reason = ("no reward remains at the attainable entry — "
-                      "price already reached this objective")
-        elif net_reward <= 0:
+    for rank, (price, kind) in enumerate(pairs, start=1):
+        if corrupt or price is None:
+            gross = net_reward = net_rr = 0.0
             verdict = "rejected"
-            reason = ("no net reward remains at the attainable entry — "
-                      "the spread eats the gross reward")
-        elif net_rr < cfg.min_planned_net_rr:
-            verdict = "rejected"
-            reason = (f"pays net reward {net_rr:.2f}R but below the "
-                      f"{cfg.min_planned_net_rr:.2f}R planned-objective "
-                      f"floor (owner order 2026-12-07)")
-        elif planned_rank is None:
-            verdict = "selected"
-            planned_rank = rank
-            reason = ("first objective whose remaining reward clears "
-                      "the planned-objective floor at the attainable "
-                      "entry")
+            reason = ("corrupt plan geometry (entry/stop/"
+                      "spread/direction/config/hierarchy/"
+                      "anchor unreadable) — blocked, "
+                      "nothing coerced")
         else:
-            verdict = "viable"
-            reason = "also clears the floor; rides behind the plan"
+            gross = (price - entry) * d
+            net_reward = gross - spread_f / 2.0
+            net_rr = net_reward / risk if risk > 0 else 0.0
+            if not math.isfinite(net_rr):
+                net_rr = 0.0
+            if kind == "m5" and anchor_idx is not None:
+                verdict = "m5_leg"
+                reason = ("M5 structural leg, priced for audit — "
+                          "the plan is anchored on HTF levels; "
+                          "an M5 leg never selects while an "
+                          "HTF objective exists (owner order "
+                          "2026-12-08)")
+            elif gross <= 0:
+                verdict = "exhausted"
+                reason = ("no reward remains at the attainable "
+                          "entry — price already reached this "
+                          "objective")
+            elif net_reward <= 0:
+                verdict = "rejected"
+                reason = ("no net reward remains at the "
+                          "attainable entry — the spread eats "
+                          "the gross reward")
+            elif net_rr < floor:
+                verdict = "rejected"
+                reason = (f"pays net reward {net_rr:.2f}R but "
+                          f"below the {floor:.2f}R "
+                          "planned-objective floor (owner "
+                          "order 2026-12-07)")
+            elif planned_rank is None:
+                verdict = "selected"
+                planned_rank = rank
+                reason = ("first objective whose remaining "
+                          "reward clears the planned-objective "
+                          "floor at the attainable entry")
+            else:
+                verdict = "viable"
+                reason = "also clears the floor; rides behind the plan"
         legs.append({
             "rank": rank,
             "role": ("tp1" if rank == 1 else
@@ -888,26 +1076,17 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         plan_kind = "no_target"
     elif planned_rank is None:
         plan_kind = "blocked"
-    elif anchor_idx is not None and planned_rank == anchor_idx + 1:
+    elif legs[planned_rank - 1]["kind"] == "htf_anchor":
         plan_kind = "htf_objective"
     elif planned_rank == 1:
         plan_kind = "standard"
     else:
         plan_kind = "continuation"
-    planned = (legs[planned_rank - 1] if planned_rank is not None
-               else None)
-    # The planned ladder is SEPARATED: a rung is a separate
-    # structural level only when it sits at least min_ladder_step_r
-    # (in risk multiples) from the previous planned target.  The
-    # hierarchy's dense rungs (0.5 apart on the live trade — 372 legs)
-    # collapse to the levels that actually differ.  The full legs
-    # table above still prices every objective.  In an anchored
-    # plan the ladder is HTF levels only — an M5 leg between two
-    # HTF levels is not a rung, it is the same noise the anchor
-    # exists to skip.
+    planned = (legs[planned_rank - 1]
+               if planned_rank is not None else None)
     planned_targets: list[float] = []
     if planned_rank is not None:
-        step = cfg.min_ladder_step_r * risk
+        step = step_r * risk
         last_kept: float | None = None
         for leg in legs[planned_rank - 1:]:
             if anchor_idx is not None and \
@@ -915,63 +1094,60 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                 continue
             price = leg["price"]
             if last_kept is None or \
-                    (price - last_kept) * direction >= step:
+                    (price - last_kept) * d >= step:
                 planned_targets.append(price)
                 last_kept = price
-    # The HTF story, on the plan for the journal: which level
-    # anchors it, whether it held, and why not when it did not.
     if anchor is None:
         htf_status = "no_htf_level"
-        htf_reason = (f"no M15/H1 swing beyond the zone edge — M5-only "
-                      f"plan under the {cfg.min_planned_net_rr:.2f}R "
-                      f"floor")
+        htf_reason = (f"no M15/H1 swing beyond the zone edge — "
+                      f"M5-only plan under the {floor:.2f}R floor")
     else:
         _anchor_leg = legs[anchor_idx]
         _anchor_tf = anchor.get("timeframe") or "HTF"
         _anchor_src = anchor.get("source") or "swing"
         if _anchor_leg["verdict"] == "selected":
             htf_status = "anchored"
-            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
-                          f"({_anchor_tf} {_anchor_src}) anchors the "
-                          f"plan at {_anchor_leg['net_rr']:.2f}R net")
+            htf_reason = (f"HTF objective "
+                          f"{_anchor_leg['price']:.5f} "
+                          f"({_anchor_tf} {_anchor_src}) anchors "
+                          f"the plan at "
+                          f"{_anchor_leg['net_rr']:.2f}R net")
         elif _anchor_leg["verdict"] == "exhausted":
             htf_status = "anchor_exhausted"
-            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
-                          f"({_anchor_tf} {_anchor_src}) is spent — "
-                          f"price already reached it")
+            htf_reason = (f"HTF objective "
+                          f"{_anchor_leg['price']:.5f} "
+                          f"({_anchor_tf} {_anchor_src}) is "
+                          "spent — price already reached it")
         elif _anchor_leg["net_rr"] > 0:
             htf_status = "anchor_below_floor"
-            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
+            htf_reason = (f"HTF objective "
+                          f"{_anchor_leg['price']:.5f} "
                           f"({_anchor_tf} {_anchor_src}) pays "
-                          f"{_anchor_leg['net_rr']:.2f}R net, below the "
-                          f"{cfg.min_planned_net_rr:.2f}R floor")
+                          f"{_anchor_leg['net_rr']:.2f}R net, "
+                          f"below the {floor:.2f}R floor")
         else:
             htf_status = "anchor_no_net"
-            htf_reason = (f"HTF objective {_anchor_leg['price']:.5f} "
-                          f"({_anchor_tf} {_anchor_src}) pays no net "
-                          f"reward at the attainable entry")
+            htf_reason = (f"HTF objective "
+                          f"{_anchor_leg['price']:.5f} "
+                          f"({_anchor_tf} {_anchor_src}) pays "
+                          "no net reward at the attainable entry")
     return {
         "entry_attainable": entry,
-        "entry_reference_mid": float(entry_mid),
+        "entry_reference_mid": mid if mid is not None else 0.0,
         "risk": risk,
-        "spread": float(spread),
-        # Recorded for reference only; it no longer gates anything
-        # (survey finding 1.4).
-        "min_net_reward_risk": float(cfg.min_net_reward_risk),
-        # The LIVE gates (owner order 2026-12-07, ticket 646323819):
-        # the planned objective must clear this net R:R floor, and
-        # the planned ladder steps by this many risk multiples.
-        "min_planned_net_rr": float(cfg.min_planned_net_rr),
-        "min_ladder_step_r": float(cfg.min_ladder_step_r),
+        "spread": spread_f if spread_f is not None
+                  and spread_f >= 0 else 0.0,
+        "min_net_reward_risk": _num(
+            getattr(cfg, "min_net_reward_risk", None)) or 0.0,
+        "min_planned_net_rr": floor,
+        "min_ladder_step_r": step_r,
         "legs": legs,
-        "planned_objective": (planned["price"] if planned else None),
+        "planned_objective": (planned["price"] if planned
+                              else None),
         "planned_rank": planned_rank,
         "plan_kind": plan_kind,
         "planned_targets": planned_targets,
         "runner": "open",
-        # The HTF objective (owner order 2026-12-08): the level the
-        # trade is sized around, with its provenance — or None when
-        # no M15/H1 swing exists beyond the zone edge.
         "htf_objective": anchor,
         "htf_status": htf_status,
         "htf_reason": htf_reason,

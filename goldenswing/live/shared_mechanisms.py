@@ -43,7 +43,9 @@ re-priced.
 """
 from __future__ import annotations
 
+import itertools
 import math
+import numbers
 from dataclasses import dataclass, field
 
 #: The R floor, in net risk multiples on the actual fill.
@@ -74,11 +76,28 @@ LADDER_MIN_STEP_R = 1.0
 #: unrelated level would trade a different setup.
 EXTENSION_MIN_FIRST_R = R_FLOOR - 0.25
 
+#: Price magnitude envelope (geo4): ratio arithmetic alone
+#: passed entry/target 1e308; a price outside the executor
+#: envelope is corrupt evidence, not a measurement.
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+#: Declared-target / extension bound: a ladder is short, and
+#: an unbounded iterable must not drain (cap + 1 read).
+_MAX_LEVELS = 64
+#: Epsilon risk: a stop within this fraction of entry is
+#: inside quote precision (geometry_floor's ATR rule shape).
+_RISK_REL_MIN = 1e-5
+#: An R multiple beyond this is corrupt, not a floor.
+_R_MAX = 100.0
+
 
 def _num(value) -> float | None:
-    """Finite real number or None.  Bool is not a price and a
-    numeric string is a corrupt shape, not a producer price."""
-    if isinstance(value, (bool, str, bytes)):
+    """Finite real number or None.  Bool is not a price, a
+    numeric string is a corrupt shape, and a hostile
+    ``__float__`` is never invoked — only a real number
+    (int/float/numpy scalar) is a producer number."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         out = float(value)
@@ -89,14 +108,33 @@ def _num(value) -> float | None:
 
 def _price(value) -> float | None:
     out = _num(value)
-    return out if out is not None and out > 0 else None
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
 
 
 def _direction(value) -> int:
     """Exactly +1/-1; True/1.9/"1" are corrupt, never truncated."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return 0
     return int(value) if value in (1, -1) else 0
+
+
+def _bounded_seq(values, cap=_MAX_LEVELS):
+    """At most ``cap + 1`` items of an iterable, or None when
+    the container is corrupt / hostile / over the cap.  A
+    scalar is one item; None is [].  Never drains unbounded."""
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes, dict)):
+        return None
+    try:
+        seq = list(itertools.islice(iter(values), cap + 1))
+    except TypeError:
+        return [values]
+    except Exception:  # noqa: BLE001 - hostile iterable
+        return None
+    return seq if len(seq) <= cap else None
 
 
 def _price_list(values) -> list[float] | None:
@@ -104,14 +142,9 @@ def _price_list(values) -> list[float] | None:
     any element is corrupt.  A string iterates characters and a
     dict iterates labels — neither is a target list.  A scalar
     price is one declared target.  None/empty is []."""
-    if values is None:
-        return []
-    if isinstance(values, (str, bytes, dict)):
+    seq = _bounded_seq(values)
+    if seq is None:
         return None
-    try:
-        seq = list(values)
-    except TypeError:
-        seq = [values]
     out = [_price(v) for v in seq]
     return None if any(v is None for v in out) else out
 
@@ -140,11 +173,8 @@ def _extension_levels(values) -> list[tuple[float, str]]:
     NaN — none is a real level, and an invented extension
     would trade geometry nobody measured.  A level without a
     named source is dropped too: provenance is the point."""
-    if values is None or isinstance(values, (str, bytes, dict)):
-        return []
-    try:
-        seq = list(values)
-    except TypeError:
+    seq = _bounded_seq(values)
+    if seq is None:
         return []
     out: list[tuple[float, str]] = []
     for item in seq:
@@ -156,8 +186,14 @@ def _extension_levels(values) -> list[tuple[float, str]]:
             price, source = _price(item[0]), item[1]
         else:
             continue
+        # Provenance is a named real source family, not any
+        # string: the runner stamps census pattern/PD/block
+        # levels, structural zones, the opposing zone.
         if price is None or not isinstance(source, str) \
-                or not source.strip():
+                or len(source) > 128 or not source.strip() \
+                .lower().startswith(
+                    ("census", "structural zone",
+                     "opposing structural zone")):
             continue
         out.append((price, source.strip()))
     return out
@@ -217,12 +253,13 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
         return {**refuse,
                 "reason": "r_floor: entry/stop/direction unreadable "
                           "— cannot measure the floor"}
-    if spread_f is None or spread_f < 0:
+    if spread_f is None or spread_f < 0 \
+            or spread_f > _PRICE_MAX or spread_f > fill:
         return {**refuse,
                 "reason": "r_floor: spread is not a finite "
                           "non-negative price distance — cannot "
                           "measure the floor"}
-    if floor_f is None or floor_f <= 0:
+    if floor_f is None or floor_f <= 0 or floor_f > _R_MAX:
         return {**refuse,
                 "reason": "r_floor: floor is not a finite positive "
                           "R multiple — a corrupt floor never "
@@ -233,10 +270,13 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
     attainable = fill + d * spread_f / 2.0
     risk = (attainable - stop_f) * d
     if not math.isfinite(attainable) or attainable <= 0 \
-            or not math.isfinite(risk) or risk <= 0:
+            or attainable > _PRICE_MAX \
+            or not math.isfinite(risk) or risk <= 0 \
+            or risk <= fill * _RISK_REL_MIN:
         return {**refuse,
-                "reason": "r_floor: no risk distance — the fill "
-                          "sits on the stop"}
+                "reason": "r_floor: no measurable risk distance "
+                          "— the fill sits on the stop (or "
+                          "inside quote precision)"}
     declared = _price_list(targets)
     if declared is None:
         return {**refuse,
@@ -289,7 +329,7 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
         ((p, s) for p, s in _extension_levels(extension_levels)
          if (p - first) * d > 0),
         key=lambda ps: (ps[0] - attainable) * d) \
-        if first_r >= EXTENSION_MIN_FIRST_R else []
+        if first_r >= floor_f - 0.25 else []
     for price, source in extensions:
         net_r = _net_r(attainable=attainable, stop=stop_f,
                        target=price, direction=d, spread=spread_f)
@@ -328,19 +368,35 @@ class LadderDeclaration:
     legs: list = field(default_factory=list)
 
     def journal(self) -> dict:
-        """JSON-safe record for the management block / journal."""
-        def clean(v):
-            out = _num(v)
-            return out
+        """JSON-safe record for the management block / journal.
+
+        A forged declaration must not journal NaN/inf, a string
+        price, a bool, or a 10**400 multiple verbatim: only
+        whitelisted leg fields with strict types survive, and
+        a non-iterable legs container is no legs."""
         legs = []
-        for leg in self.legs or []:
+        raw = _bounded_seq(self.legs)
+        for leg in raw or []:
             if not isinstance(leg, dict):
                 continue
-            legs.append({k: (clean(v) if isinstance(v, float)
-                             else v)
-                         for k, v in leg.items()})
-        return {"tp1": clean(self.tp1), "tp2": clean(self.tp2),
-                "runner": clean(self.runner),
+            role = leg.get("role")
+            price = _price(leg.get("price"))
+            frac = _num(leg.get("fraction"))
+            mult = _num(leg.get("r_multiple"))
+            source = leg.get("source")
+            legs.append({
+                "role": role if role in ("tp1", "tp2", "runner")
+                        else None,
+                "price": price,
+                "fraction": frac if frac is not None
+                            and 0 < frac <= 1 else None,
+                "r_multiple": mult if mult is not None
+                              and 0 < mult <= _R_MAX else None,
+                "source": source if isinstance(source, str)
+                          and len(source) <= 128 else None,
+            })
+        return {"tp1": _price(self.tp1), "tp2": _price(self.tp2),
+                "runner": _price(self.runner),
                 "legs": legs,
                 "fractions": list(LADDER_FRACTIONS)}
 
@@ -350,12 +406,14 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     """Declare the TP1/TP2 + runner ladder for one setup.
 
     The narrative ladder shape (``live/entry.py``), generalized:
-    TP1 is the setup's first structural target ahead (its own
-    level — never moved by this slice); TP2 is the next
+    TP1 is the first structural target ahead clearing the
+    1.50R floor (its own level — never moved by this slice); TP2 is the next
     structural level ahead beyond TP1, else the next R rung;
     the runner is the next level beyond TP2, else the next R
     rung.  With no structural targets at all the ladder is the
-    plain R-rung ladder (TP1 +1R, TP2 +2R, runner +3R).  Rungs
+    plain R-rung ladder floored at TP1 +1.50R (TP2 +2.50R,
+    runner +3.50R); declared targets that never clear the
+    floor, or sit at/behind entry, declare no ladder.  Rungs
     sit at least ``LADDER_MIN_STEP_R`` (1.0R, hot_scalp's
     ladder step) apart — a rung closer than one R to the
     previous planned target is the same level re-priced, not a
@@ -369,15 +427,22 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     if entry_f is None or stop_f is None or d == 0:
         return LadderDeclaration(None, None, None, [])
     risk = (entry_f - stop_f) * d
-    if risk <= 0 or not math.isfinite(risk):
+    if risk <= 0 or not math.isfinite(risk) \
+            or risk <= entry_f * _RISK_REL_MIN:
         return LadderDeclaration(None, None, None, [])
     ahead: list[float] = []
+    declared_any = False
     for src in (targets, structural_levels):
         prices = _price_list(src)
         if prices is None:
             return LadderDeclaration(None, None, None, [])
-        ahead.extend(t for t in prices
-                     if (t - entry_f) * d > 0)
+        if prices:
+            declared_any = True
+        # A declared rung at/behind entry is corrupt geometry:
+        # a far rung must not mask it (geo4).
+        if any((t - entry_f) * d <= 0 for t in prices):
+            return LadderDeclaration(None, None, None, [])
+        ahead.extend(prices)
     ahead = sorted(set(ahead), key=lambda t: (t - entry_f) * d)
     step = LADDER_MIN_STEP_R * risk
 
@@ -388,9 +453,16 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
                 return t, "structural_target"
         return None, ""
 
-    tp1, tp1_src = _next_beyond(entry_f, 0.0)
+    # TP1 must clear the 1.50R floor: a sub-floor nearest
+    # target plans further to the first clearing level; when
+    # declared targets exist but none clears, no rung is
+    # invented.  With no declared target at all the plain
+    # R-rung ladder stands, floored at 1.50R.
+    tp1, tp1_src = _next_beyond(entry_f, R_FLOOR * risk)
     if tp1 is None:
-        tp1 = entry_f + d * 1.0 * risk
+        if declared_any:
+            return LadderDeclaration(None, None, None, [])
+        tp1 = entry_f + d * R_FLOOR * risk
         tp1_src = "r_rung"
     tp1_r = (tp1 - entry_f) * d / risk
     tp2, tp2_src = _next_beyond(tp1, step)
@@ -403,8 +475,10 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
         runner_p = entry_f + d * (tp2_r + LADDER_MIN_STEP_R) * risk
         runner_src = "r_rung"
     runner_r = (runner_p - entry_f) * d / risk
-    if not all(math.isfinite(v) and v > 0 for v in
-               (tp1, tp2, runner_p, tp1_r, tp2_r, runner_r)):
+    if not all(_price(v) is not None
+               for v in (tp1, tp2, runner_p)) \
+            or not all(math.isfinite(v) and 0 < v <= _R_MAX
+                       for v in (tp1_r, tp2_r, runner_r)):
         return LadderDeclaration(None, None, None, [])
     legs = [
         {"role": "tp1", "price": float(tp1),
@@ -425,11 +499,15 @@ def _ladder_legs(ladder) -> list:
     if ladder is None:
         return []
     if isinstance(ladder, LadderDeclaration):
-        return list(ladder.legs)
-    if isinstance(ladder, dict):
-        legs = ladder.get("legs")
-        return list(legs) if isinstance(legs, (list, tuple)) else []
-    return []
+        raw = ladder.legs
+    elif isinstance(ladder, dict):
+        raw = ladder.get("legs")
+    else:
+        return []
+    if isinstance(raw, (str, bytes, dict)):
+        return []
+    seq = _bounded_seq(raw)
+    return seq if seq is not None else []
 
 
 def ladder_progress(*, ladder, direction: int, price: float,
@@ -462,21 +540,45 @@ def ladder_progress(*, ladder, direction: int, price: float,
                 "runner_lives": lives,
                 "reason": "ladder: price/direction unreadable"}
     bank: list = []
+    # Forged legs bank nothing beyond the position: only the
+    # declared roles, in role order, at strictly advancing
+    # prices, and the banked fractions (already-banked legs
+    # included) never sum past 1.0.
+    legs_by_role = {}
     for leg in _ladder_legs(ladder):
-        if not isinstance(leg, dict):
-            continue
-        role = leg.get("role")
-        if not isinstance(role, str) or not role \
-                or role in done or role == "runner":
+        if isinstance(leg, dict) \
+                and leg.get("role") in ("tp1", "tp2", "runner") \
+                and leg["role"] not in legs_by_role:
+            legs_by_role[leg["role"]] = leg
+    spent = 0.0
+    for role in ("tp1", "tp2"):
+        leg = legs_by_role.get(role)
+        if leg is not None and role in done:
+            frac = _num(leg.get("fraction"))
+            if frac is not None and 0 < frac <= 1:
+                spent += frac
+    last_price = None
+    for role in ("tp1", "tp2"):
+        leg = legs_by_role.get(role)
+        if leg is None:
             continue
         leg_price = _price(leg.get("price"))
         frac = _num(leg.get("fraction"))
         if leg_price is None or frac is None \
                 or not 0 < frac <= 1:
             continue
+        if last_price is not None \
+                and (leg_price - last_price) * d <= 0:
+            continue  # same/backwards level: not a new rung
+        last_price = leg_price
+        if role in done:
+            continue
+        if spent + frac > 1.0 + 1e-9:
+            continue  # would bank more than the position
         if (price_f - leg_price) * d >= 0:
             bank.append((role, leg_price, frac))
             done.add(role)
+            spent += frac
     if bank:
         reason = ("ladder: banked " + ", ".join(
             f"{r} {p:.2f} ({f:.0%})" for r, p, f in bank)

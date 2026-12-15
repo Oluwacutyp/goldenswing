@@ -14,6 +14,7 @@ table).  Profiles here are data; the runner enacts them.
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass
 
 
@@ -27,7 +28,8 @@ from dataclasses import dataclass
 def _fin(value) -> float | None:
     """Finite float or None — bool/str/bytes/NaN/inf are absent,
     never coerced (book4b audit)."""
-    if isinstance(value, (bool, str, bytes)):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         out = float(value)
@@ -53,9 +55,10 @@ def _integral(value) -> int | None:
 
 
 def _direction(value) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
-    return value if value in (1, -1) else None
+    return int(value) if value in (1, -1) else None
 
 
 REDUCE_RULE = ("profile partial ladder fires on stall evidence "
@@ -283,9 +286,12 @@ def tp_ladder(*, entry: float, stop: float, direction: int,
     (just before the proximal edge), and the final target sits
     ~1R BEFORE the opposing zone — never assume the full
     traverse.  With no zones ahead the ladder is the plain
-    R-rung ladder.  Returns the adjust_tps-shaped dict the
-    runner already consumes (tp prices + banking fractions +
-    a human log).
+    R-rung ladder floored at TP1 +1.50R.  Zones supplied but
+    corrupt / behind / sub-floor declare NO ladder — a plain
+    1R/2R/3R ladder is never fabricated over them (geo4).
+    TP1 must clear 1.50R and rungs sit >= 1R apart.  Returns
+    the adjust_tps-shaped dict the runner already consumes
+    (tp prices + banking fractions + a human log).
     """
     out = {"tp1": None, "tp2": None, "tp3": None,
            "tp1_pct": 0.0, "tp2_pct": 0.0, "tp3_pct": 0.0,
@@ -294,47 +300,56 @@ def tp_ladder(*, entry: float, stop: float, direction: int,
            "log": []}
 
     def _price(v):
-        if isinstance(v, (bool, str, bytes)):
-            return None
-        try:
-            out_v = float(v)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return out_v if math.isfinite(out_v) and out_v > 0 else None
+        out_v = _fin(v)
+        return out_v if out_v is not None \
+            and 1e-4 <= out_v <= 1e7 else None
 
     entry_f = _price(entry)
     stop_f = _price(stop)
-    d = direction if (not isinstance(direction, bool)
-                      and isinstance(direction, (int, float))
-                      and direction in (1, -1)) else 0
-    if entry_f is None or stop_f is None or d == 0:
+    d = _direction(direction)
+    if entry_f is None or stop_f is None or d is None:
         out["log"].append("tp ladder: entry/stop/direction "
                           "unreadable — no rungs")
         return out
-    entry, stop, direction = entry_f, stop_f, int(d)
+    entry, stop, direction = entry_f, stop_f, d
     # abs() accepted a wrong-side stop as risk distance.
     risk = (entry - stop) * direction
-    if not math.isfinite(risk) or risk <= 0:
-        out["log"].append("tp ladder: no risk distance — R rungs")
+    if not math.isfinite(risk) or risk <= 0 \
+            or risk <= entry * 1e-5:
+        out["log"].append("tp ladder: no measurable risk "
+                          "distance — no rungs")
         return out
-    rungs: list[float] = []
-    labels: list[str] = []
-    zones = []
-    zone_seq = zones_ahead if isinstance(
-        zones_ahead, (list, tuple)) else []
-    for z in zone_seq:
+    if not isinstance(zones_ahead, (list, tuple)):
+        out["log"].append("tp ladder: zones unreadable — "
+                          "no rungs")
+        return out
+    zones: list[float] = []
+    for z in zones_ahead[:64]:
         if not isinstance(z, dict):
             continue
-        prox = z.get("proximal")
-        if prox is None:
-            prox = z.get("level")
-        prox = _price(prox)
-        if prox is None:
+        if "proximal" in z and z.get("proximal") is not None:
+            prox = _price(z.get("proximal"))
+        elif "level" in z and z.get("level") is not None:
+            prox = _price(z.get("level"))
+        elif z.get("top") is not None \
+                and z.get("bottom") is not None:
+            top, bottom = _price(z.get("top")), _price(
+                z.get("bottom"))
+            if top is None or bottom is None or top <= bottom:
+                continue
+            # Proximal edge of a band ahead: the near edge.
+            prox = bottom if direction > 0 else top
+        else:
             continue
+        if prox is None:
+            continue  # corrupt zone: dropped, never coerced
         if (prox - entry) * direction <= 0:
             continue  # not actually ahead
         zones.append(prox)
-    zones.sort(key=lambda p: (p - entry) * direction)
+    zones = sorted(set(zones),
+                   key=lambda p: (p - entry) * direction)
+    rungs: list[float] = []
+    labels: list[str] = []
     for i, prox in enumerate(zones):
         if len(rungs) >= 3:
             break
@@ -346,25 +361,35 @@ def tp_ladder(*, entry: float, stop: float, direction: int,
         else:
             price = prox - direction * 0.25 * risk
             label = f"magnet {prox:.1f} - 0.25R"
-        if (price - entry) * direction < 0.5 * risk:
+        # TP1 floor: the first rung must clear 1.50R; a
+        # sub-floor magnet is skipped for a further zone,
+        # never banked as TP1.
+        if not rungs and (price - entry) * direction \
+                < 1.5 * risk:
             continue
         # Separation (declared-ladder rule): rungs >=1R apart —
         # clustered zones are one level, banking fractions there
         # is the same exit three times (audit 2026-12-12).
         if rungs and (price - rungs[-1]) * direction < 1.0 * risk:
             continue
-        if not math.isfinite(price) or price <= 0:
+        if _price(price) is None:
             continue
         rungs.append(price)
         labels.append(label)
     if not rungs:
+        if zones_ahead:
+            out["log"].append(
+                "tp ladder: supplied zones declare no rung "
+                "clearing the 1.50R TP1 floor — no rungs, "
+                "none fabricated")
+            return out
         rungs = [entry + direction * risk * m
-                 for m in (1.0, 2.0, 3.0)]
-        if not all(math.isfinite(r) and r > 0 for r in rungs):
+                 for m in (1.5, 2.5, 3.5)]
+        if not all(_price(r) is not None for r in rungs):
             out["log"].append("tp ladder: R rungs not finite "
                               "positive prices — no rungs")
             return out
-        labels = ["1R rung", "2R rung", "3R rung"]
+        labels = ["1.5R rung", "2.5R rung", "3.5R rung"]
     pcts = {3: (0.5, 0.25, 0.25), 2: (0.5, 0.5, 0.0),
             1: (1.0, 0.0, 0.0)}[len(rungs)]
     for i, price in enumerate(rungs[:3]):

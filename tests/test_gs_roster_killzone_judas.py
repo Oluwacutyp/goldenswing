@@ -374,8 +374,9 @@ def test_simulate_ladder_exit_banks_legs_and_drops_unresolved():
     assert sim2 is not None
     r2, exit_idx2, reason2 = sim2
     assert exit_idx2 == 49 and reason2 == "max_hold"
-    # 0.5*1.5 + 0.25*2.5 + 0.25*(102.6-100) = 0.75+0.625+0.65
-    assert r2 == pytest.approx(1.785)  # 2.025 gross - spread
+    # gap opens at 102.6 beyond both legs: fill at open (geo4)
+    # 0.75*2.6 + 0.25*2.6 = 2.6 gross
+    assert r2 == pytest.approx(2.36)  # 2.6 gross - spread
     # Nothing banked, no invalidation/stop within the hold: dropped.
     c3 = np.full(60, 100.0)
     h3 = np.full(60, 100.0)

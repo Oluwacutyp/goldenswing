@@ -156,6 +156,34 @@ def _exact_f(value):
     return out if math.isfinite(out) else None
 
 
+#: Executor price envelope (geo4b): entry/stop/target outside
+#: [1e-4, 1e7] is a corrupt universe (1e307 entry, 1e-300
+#: entry both judged "take" on ratio arithmetic alone).
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+
+
+def _price_f(value):
+    out = _exact_f(value)
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
+
+
+def _geometry_ok(entry, stop, direction) -> bool:
+    """Trade-existence geometry (geo4b): envelope prices, stop
+    on the adverse side, distance above the float-noise
+    epsilon floor and within magnitude (<= entry; a stop
+    further than the price itself is corrupt).  The floor is
+    1e-9 of entry, not the order path's 1e-5: judgment is the
+    evidence layer (a merely tight stop still judges, its
+    expected_r capped — judgment4 pin), while the executor /
+    geometry floor enforce the tradable epsilon downstream."""
+    if entry is None or stop is None or direction not in (1, -1):
+        return False
+    dist = (entry - stop) * direction
+    return entry * 1e-9 < dist <= entry
+
+
 def _direction(value) -> int:
     """Exactly +1/-1 (integral float ok); 1.9, True, "1", NaN
     are no direction — int() truncation fabricated a side."""
@@ -701,7 +729,7 @@ def measure_decision_structure(*, candidate: dict,
     if not isinstance(targets, (list, tuple)):
         targets = []
     target_level = None
-    for raw in targets:
+    for raw in targets[:64]:
         t = _exact_f(raw)
         # First target AHEAD of entry: a behind-entry level is
         # not the payoff, and must not mask a real target.
@@ -1174,13 +1202,11 @@ def verdict_from_structure(structure: DecisionStructure,
     market_state["anchor"] = _deep(anchor)
 
     # 1. Trade-existence: no direction, no entry, no stop,
-    # or a zero stop distance — there is no trade to judge.
-    # (A degenerate-but-nonzero stop still judges; its
-    # expected_r caps -- judgment4 core audit.)
-    if direction not in (1, -1) or entry is None \
-            or stop is None or entry <= 0 or stop <= 0 \
-            or not stop_dist or not math.isfinite(stop_dist) \
-            or (entry - stop) * direction <= 0:
+    # or degenerate stop geometry — there is no trade to
+    # judge (geo4b envelope/epsilon/magnitude; expected_r
+    # still caps for a merely wide payoff).
+    entry, stop = _price_f(entry), _price_f(stop)
+    if not _geometry_ok(entry, stop, direction):
         return {
             "mode": "live", "rung": "code",
             "decision": "abstain", "direction": 0,

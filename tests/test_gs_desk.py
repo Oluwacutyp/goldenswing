@@ -40,7 +40,7 @@ def _proposal(**overrides):
         "entry": 4200.0,
         "stop": 4195.0,
         "tp1": 4207.5,   # 1.5R on a 5.0 stop
-        "tp2": 4210.0,   # 2.0R
+        "tp2": 4212.5,   # 2.5R, >=1R above TP1
         "tp3": None,
         "score": 85.0,
         "htf_agrees": True,

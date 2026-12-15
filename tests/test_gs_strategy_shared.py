@@ -183,11 +183,11 @@ def test_shared_broker_tp_stays_at_tp1_for_r_rung_ladder(tmp_path):
 # ------------------------------------------------------- 2. TP ladder
 def test_declare_ladder_narrative_shape_no_targets():
     """No structural targets: the plain R-rung ladder — the
-    narrative shape (TP1 +1R, TP2 +2R, runner +3R)."""
+    narrative shape (TP1 +1.5R, TP2 +2.5R, runner +3.5R)."""
     lad = declare_ladder(entry=4260.0, stop=4245.0, direction=1)
-    assert lad.tp1 == pytest.approx(4275.0)
-    assert lad.tp2 == pytest.approx(4290.0)
-    assert lad.runner == pytest.approx(4305.0)
+    assert lad.tp1 == pytest.approx(4282.5)
+    assert lad.tp2 == pytest.approx(4297.5)
+    assert lad.runner == pytest.approx(4312.5)
     assert [leg["fraction"] for leg in lad.legs] == [0.50, 0.25, 0.25]
     assert [leg["role"] for leg in lad.legs] == ["tp1", "tp2", "runner"]
 

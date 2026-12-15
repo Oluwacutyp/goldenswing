@@ -543,8 +543,8 @@ def test_tp_ladder_from_zones():
     # No zones ahead: plain R rungs.
     lad = tp_ladder(entry=2000.0, stop=1990.0, direction=1,
                     zones_ahead=[])
-    assert lad["tp1"] == pytest.approx(2010.0)
-    assert lad["tp3"] == pytest.approx(2030.0)
+    assert lad["tp1"] == pytest.approx(2015.0)
+    assert lad["tp3"] == pytest.approx(2035.0)
 
 
 # -------------------------------------------------- I: clock float

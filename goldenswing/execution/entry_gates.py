@@ -293,6 +293,7 @@ class EntryGate:
             if cd > 0 and now - self._last_close_at < cd:
                 if setup_key and trigger_key \
                         and setup_key == self._last_close_setup_key \
+                        and self._last_close_trigger_key \
                         and trigger_key != self._last_close_trigger_key:
                     revalidated = True
                 else:
@@ -377,14 +378,45 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
     and the dedup keys on the pair: the same levels under a new
     trigger are a re-form, a second trade (survey finding 1.9)."""
     def _lvl(v) -> str:
-        if isinstance(v, (bool, str, bytes)):
-            return "invalid"
+        # Degenerate identity stays distinct (geo4b): every
+        # junk shape collapsed to "invalid", so a NaN-geometry
+        # setup and a string-geometry setup shared one
+        # fingerprint and deduped against each other.  Numeric
+        # junk keeps the pinned "invalid"; non-numeric shapes
+        # carry their class (+ a digest for str/bytes values).
+        if isinstance(v, bool):
+            return "invalid:bool"
+        if isinstance(v, (str, bytes)):
+            raw = v.encode("utf-8", "replace") \
+                if isinstance(v, str) else v
+            digest = hashlib.sha256(raw).hexdigest()[:8]
+            return f"invalid:{type(v).__name__}:{digest}"
+        if v is None:
+            return "invalid:none"
         try:
             f = float(v)
+        except OverflowError:
+            return "invalid"  # numeric magnitude: pinned shape
         except Exception:  # noqa: BLE001 - hostile __float__
-            return "invalid"
+            return f"invalid:{type(v).__name__}"
         return f"{f:.2f}" if math.isfinite(f) \
             and 1e-4 <= f <= 1e7 else "invalid"
+
+    def _pair(entry_v, inv_v) -> tuple[str, str]:
+        # Epsilon geometry distinct (geo4b): entry 3700.004 /
+        # stop 3699.996 (0.008 stop) and entry == stop both
+        # rounded to 3700.00:3700.00 — one fingerprint for a
+        # sub-cent stop and a zero stop.  When cent rounding
+        # would erase a real difference, keep full precision.
+        e_lvl, i_lvl = _lvl(entry_v), _lvl(inv_v)
+        try:
+            e_f, i_f = float(entry_v), float(inv_v)
+        except Exception:  # noqa: BLE001 - hostile __float__
+            return e_lvl, i_lvl
+        if e_lvl != "invalid" and i_lvl != "invalid" \
+                and e_f != i_f and f"{e_f:.2f}" == f"{i_f:.2f}":
+            return repr(e_f), repr(i_f)
+        return e_lvl, i_lvl
     # Exact int direction (size4c: a hostile __eq__ raised on
     # `direction in (1, -1)`; 1.0 read as BUY via ==).
     d = 0
@@ -398,7 +430,8 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
             d = 0
     name = playbook if isinstance(playbook, str) \
         and 0 < len(playbook) <= 128 else "invalid"
-    return f"{name}:{d:+d}:{_lvl(entry_ref)}:{_lvl(invalidation)}"
+    e_lvl, i_lvl = _pair(entry_ref, invalidation)
+    return f"{name}:{d:+d}:{e_lvl}:{i_lvl}"
 
 
 # ------------------------------------------------------------ session / friday

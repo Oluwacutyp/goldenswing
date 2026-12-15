@@ -327,7 +327,10 @@ def verdict_blocks(*, analytical: str,
             "verdict": analytical,
             "reason_code": analytical_code},
         "execution": {
-            "eligible": bool(eligible),
+            # is-True identity (geo4b): eligible="false" is a
+            # truthy string and recorded an ineligible candidate
+            # as execution-eligible.
+            "eligible": eligible is True,
             "outcome": outcome,
             "reason_code": execution_code},
     }
@@ -703,6 +706,13 @@ def classify_reason(reason: str) -> str:
     CLASS even when the exact code is generic."""
     r = str(reason or "")
     low = r.lower()
+    # Geometry floor (geo4b): its detail text classified as
+    # gate.location, conflating invalid geometry with the
+    # location class in every census built on this fallback.
+    if "geometry floor" in low or "risk.geometry" in low \
+            or "invalid geometry" in low \
+            or ("invalidation" in low and "noise" in low):
+        return "risk.geometry"
     if r.startswith("asymmetry_floor") or "asymmetry_floor" in low \
             or low.startswith("min_score"):
         return "floor.total"
@@ -820,7 +830,7 @@ def funnel_fold_record(by_playbook: dict, state: dict,
             if cat is not None:
                 slot["refusals_by_category"][cat] = \
                     slot["refusals_by_category"].get(cat, 0) + 1
-        if dec.get("execution_eligible"):
+        if dec.get("execution_eligible") is True:
             slot["reached_execution"] += 1
         ores = dec.get("order_result")
         if ores:

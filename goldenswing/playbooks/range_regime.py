@@ -345,6 +345,10 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     frac1 = _fin_nonneg(frac1)
     if frac1 is None or not 0.0 < frac1 < 1.0:
         return None
+    if runner is not True and runner is not False:
+        return None
+    if runner and frac1 + 0.25 > 1.0:
+        return None  # fractions would sum past the position
     # atr="5" crashed on `sig.atr > 0`; atr=True read 1.0.
     atr_v = _fin_nonneg(getattr(sig, "atr", None))
     if atr_v is None:
@@ -372,8 +376,10 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     if tp1 is None or tp2 is None:
         return None
     if (tp1 - entry) * d <= 0 or (tp2 - entry) * d <= 0 \
-            or (tp2 - tp1) * d < 0:
-        return None
+            or (tp2 - tp1) * d <= 0:
+        return None  # behind/at entry, or tp2 == tp1: one level
+        # is not a two-rung ladder (both legs banking it double-
+        # counts the same exit)
     last = min(t + HORIZON, n - 1)
     r_banked = 0.0
     rest_frac = 1.0
@@ -382,6 +388,10 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     trail_level: float | None = None
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     for k in range(t + 1, last + 1):
+        if any(_fin_pos(arr[k]) is None
+               for arr in (open_, high, low, close)):
+            return None  # corrupt bar in the walk: unmeasured,
+            # never skipped so a later bar banks through it
         active_stop = stop0
         stop_is_trail = False
         if trail_level is not None and (
@@ -429,6 +439,9 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
                     or (d == -1 and lvl < trail_level):
                 trail_level = lvl
     else:
+        if last < t + HORIZON:
+            return None  # truncated horizon: unmeasured, never
+            # booked as a timeout at the last available bar
         exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     if _fin_pos(exit_price) is None or not math.isfinite(r_banked):
         return None

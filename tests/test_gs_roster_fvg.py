@@ -127,8 +127,8 @@ def test_limit_ladder_tp1_floor_fallback():
     sub-floor pool."""
     lad = declare_floor_ladder(entry=100.0, stop=89.5, direction=1,
                                pools=[105.0, 110.0])
-    assert lad.tp1 == pytest.approx(115.75)  # 1.5R rung, not 105/110
-    assert lad.legs[0]["r_multiple"] == pytest.approx(1.5)
+    assert lad.tp1 == pytest.approx(115.99)  # net 1.5R rung + spread
+    assert lad.legs[0]["r_multiple"] == pytest.approx(15.99/10.5)
     lad2 = declare_floor_ladder(entry=100.0, stop=89.5, direction=1,
                                 pools=[121.0, 131.5])
     assert lad2.tp1 == pytest.approx(121.0)  # first pool >= floor
@@ -320,7 +320,7 @@ def test_midline_ladder_tp1_floor():
     df = _mid_df()
     fill = _mid_fill()
     _out, metrics = simulate_ladder_trade(df, fill, pools=[110.0, 115.0])
-    assert metrics["tp1_price"] == pytest.approx(105.0 + 1.5 * 12.5)
+    assert metrics["tp1_price"] == pytest.approx(105.0 + 1.5 * 12.5 + 0.24)
     _out2, metrics2 = simulate_ladder_trade(df, fill, pools=[130.0])
     assert metrics2["tp1_price"] == pytest.approx(130.0)
 

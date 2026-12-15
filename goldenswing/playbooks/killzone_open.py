@@ -118,11 +118,17 @@ import pandas as _pd
 
 
 def _fin(x) -> float | None:
-    try:
-        v = float(x)
-    except (TypeError, ValueError, OverflowError):
+    """Finite float; bool/string are not numbers (geo4 strict)."""
+    if isinstance(x, (bool, np.bool_, str, bytes)) \
+            or not isinstance(x, (int, float, np.integer, np.floating)):
         return None
+    v = float(x)
     return v if math.isfinite(v) else None
+
+
+def _dir_exact(d) -> bool:
+    return isinstance(d, (int, np.integer)) \
+        and not isinstance(d, (bool, np.bool_)) and int(d) in (1, -1)
 
 
 def _bar_sound(o, h, l, c, t) -> bool:
@@ -217,22 +223,29 @@ def declare_nina_ladder(*, entry: float, stop: float, direction: int,
     NOT a Paul/Nina number — no record settles one
     (``shared_mechanisms.R_FLOOR_NOTE``).
     """
-    if direction not in (1, -1) or _fin(entry) is None \
-            or _fin(stop) is None:
+    if not _dir_exact(direction) or _fin(entry) is None \
+            or _fin(stop) is None or entry <= 0 or stop <= 0:
         return LadderDeclaration(None, None, None, [])
     risk = (entry - stop) * direction
     if risk <= 0:
         return LadderDeclaration(None, None, None, [])
-    floor_price = entry + direction * R_FLOOR * risk
     structural = [lv for lv in (levels_ahead or [])
                   if _fin(lv) is not None
                   and (lv - entry) * direction >= R_FLOOR * risk]
     if structural:
-        return declare_ladder(entry=entry, stop=stop,
-                              direction=direction,
-                              structural_levels=structural)
-    return declare_ladder(entry=entry, stop=stop, direction=direction,
-                          targets=[floor_price])
+        lad = declare_ladder(entry=entry, stop=stop,
+                             direction=direction,
+                             structural_levels=structural)
+        if lad.tp1 is not None:
+            return lad
+        # A level exactly at the floor can miss the shared
+        # declaration's >= test by float dust; fall through to
+        # the floor rung rather than declaring no ladder.
+    # No declared target: the shared plain R-rung ladder is
+    # floored at TP1 +1.50R (passing the floor price as a
+    # declared target re-tests it against the same floor and
+    # float dust refuses the rung it just computed).
+    return declare_ladder(entry=entry, stop=stop, direction=direction)
 
 
 def simulate_ladder_exit(direction: int, entry: float, stop: float,
@@ -267,8 +280,9 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     there, so the 1.5R is given up.  The A/B measures exactly that
     trade-off.
     """
-    if direction not in (1, -1) or _fin(entry) is None \
+    if not _dir_exact(direction) or _fin(entry) is None \
             or _fin(stop) is None or _fin(invalidation) is None \
+            or entry <= 0 or stop <= 0 or invalidation <= 0 \
             or isinstance(start_idx, bool) \
             or not isinstance(start_idx, (int, np.integer)) \
             or isinstance(max_hold, bool) \
@@ -276,20 +290,42 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
             or max_hold < 1 or start_idx < 0:
         return None
     risk = (entry - stop) * direction
-    if risk <= 0:
+    if risk <= max(1e-7, abs(entry) * 1e-10):
         return None
+    # Legs strict (geo4): a declared tp1/tp2 leg that is corrupt,
+    # duplicated, behind/at entry, or out of order refuses the
+    # whole exit — silently skipping it re-plans the trade, and
+    # a behind leg used to "bank" on the first bar.  The leg's
+    # stored r_multiple is NEVER trusted (a stale/forged 100R
+    # banked 100R); R is recomputed from the fill price below.
     legs = []
-    if ladder is not None:
-        for leg in (getattr(ladder, "legs", None) or []):
-            if not isinstance(leg, dict) \
-                    or leg.get("role") not in ("tp1", "tp2") \
-                    or _fin(leg.get("price")) is None \
-                    or _fin(leg.get("fraction")) is None \
-                    or not 0 < float(leg["fraction"]) <= 1 \
-                    or _fin(leg.get("r_multiple")) is None:
-                continue
-            legs.append(leg)
-    if not legs or sum(float(x["fraction"]) for x in legs) > 1.0:
+    seen_roles: set[str] = set()
+    raw_legs = getattr(ladder, "legs", None) if ladder is not None \
+        else None
+    if not isinstance(raw_legs, (list, tuple)):
+        return None
+    for leg in raw_legs:
+        if not isinstance(leg, dict):
+            return None
+        role = leg.get("role")
+        if role == "runner":
+            continue  # open runner: planning rung, never an exit
+        if role not in ("tp1", "tp2") or role in seen_roles:
+            return None
+        seen_roles.add(role)
+        price, frac = _fin(leg.get("price")), _fin(leg.get("fraction"))
+        if price is None or price <= 0 or frac is None \
+                or not 0 < frac <= 1 \
+                or (price - entry) * direction <= 0:
+            return None
+        legs.append({"role": role, "price": price, "fraction": frac})
+    legs.sort(key=lambda leg: (leg["price"] - entry) * direction)
+    if not legs or "tp1" not in seen_roles \
+            or [leg["role"] for leg in legs] != sorted(seen_roles) \
+            or sum(leg["fraction"] for leg in legs) > 1.0 + 1e-9:
+        return None
+    if len(legs) == 2 and (legs[1]["price"] - legs[0]["price"]) \
+            * direction <= 0:
         return None
     banked_r = 0.0
     banked_frac = 0.0
@@ -299,7 +335,8 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     cost_r = SPREAD / risk
     for k in range(start_idx + 1, min(last_bar + 1, n)):
         if not _bar_sound(o, h, l, c, k):
-            continue  # corrupt bar: unknown, not a fill
+            return None  # corrupt bar in the walk: outcome void,
+            # never skipped so a later bar can bank through it
         # intrabar stop first (gap fills at open); invalidation
         # close is bar-end knowledge, checked after legs below.
         if direction == 1 and l[k] <= stop:
@@ -313,16 +350,21 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
             return (banked_r + rem * (entry - fill) / risk
                     - cost_r, k, "stop")
         for leg in legs:
-            role = str(leg.get("role") or "")
+            role = leg["role"]
             if role in banked:
                 continue
-            hit = (direction == 1 and h[k] >= float(leg["price"])) \
-                or (direction == -1 and l[k] <= float(leg["price"]))
+            hit = (direction == 1 and h[k] >= leg["price"]) \
+                or (direction == -1 and l[k] <= leg["price"])
             if hit:
                 banked.add(role)
-                frac = float(leg.get("fraction") or 0.0)
+                frac = leg["fraction"]
                 banked_frac += frac
-                banked_r += frac * float(leg.get("r_multiple") or 0.0)
+                # R recomputed from the fill (gap through the leg
+                # fills at the open), never the stored r_multiple.
+                fill = (max(float(o[k]), leg["price"])
+                        if direction == 1
+                        else min(float(o[k]), leg["price"]))
+                banked_r += frac * direction * (fill - entry) / risk
         if (direction == 1 and c[k] < invalidation) or \
                 (direction == -1 and c[k] > invalidation):
             rem = 1.0 - banked_frac
@@ -736,6 +778,17 @@ class KillzoneOpenPlaybook(Playbook):
                 ab = setup["absorption"]
                 vol_txt = ("n/a" if ab["volume_ratio"] is None else
                            f"{ab['volume_ratio']:.2f}x median")
+                if lad.get("tp1") is not None \
+                        and len(lad.get("legs") or []) >= 2:
+                    ladder_txt = (
+                        f"ladder TP1 {lad['tp1']:.1f} "
+                        f"({lad['legs'][0]['r_multiple']:.2f}R, "
+                        f"{lad['legs'][0]['source']}) / TP2 "
+                        f"{lad['tp2']:.1f} "
+                        f"({lad['legs'][1]['r_multiple']:.2f}R, "
+                        f"{lad['legs'][1]['source']}) / runner open; ")
+                else:
+                    ladder_txt = "ladder undeclared; "
                 thesis = (
                     f"killzone_open {side} ({setup['session']} open, "
                     f"retest bar {t}): pre-range "
@@ -743,12 +796,7 @@ class KillzoneOpenPlaybook(Playbook):
                     f"breakout bar {setup['breakout_idx']}, retest entry "
                     f"{setup['entry']:.1f}, stop {setup['stop']:.1f}, "
                     f"target {setup['target']:.1f} ({TARGET_R}R); "
-                    f"ladder TP1 {lad['tp1']:.1f} "
-                    f"({lad['legs'][0]['r_multiple']:.2f}R, "
-                    f"{lad['legs'][0]['source']}) / TP2 "
-                    f"{lad['tp2']:.1f} "
-                    f"({lad['legs'][1]['r_multiple']:.2f}R, "
-                    f"{lad['legs'][1]['source']}) / runner open; "
+                    + ladder_txt +
                     f"absorption at the edge: {ab['read']} "
                     f"(vol {vol_txt}, "
                     f"rejection {ab['rejection_atr']:.2f} ATR, "

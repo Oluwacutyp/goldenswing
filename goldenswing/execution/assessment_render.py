@@ -239,6 +239,59 @@ def _fmt_price(v) -> str:
         return str(v)
 
 
+def _strict_num(v):
+    """Finite float; bool/string/NaN/inf are not numbers here —
+    a corrupt geometry field renders absent, never as a price."""
+    import math
+    if isinstance(v, (bool, str, bytes)) \
+            or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _strict_price(v):
+    f = _strict_num(v)
+    return f if f is not None and f > 0 else None
+
+
+def _strict_direction(v):
+    """Exactly +/-1 as an int; 0/2/True/"1" name no side."""
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v if v in (1, -1) else None
+
+
+def _shown_targets(cand, direction, entry):
+    """(label, price) target rows for the geometry table.
+
+    ``planned_targets`` — the ladder actually sent to the order
+    path — wins over the raw signal targets whenever the record
+    carries it (even empty: a targetless plan shows no target,
+    never the raw levels it declined to send).  Only strict
+    prices ahead of entry render, deduplicated; a string field
+    is never iterated into per-character targets, and without a
+    valid side/entry no target can be validated, so none show.
+    """
+    if direction is None or entry is None:
+        return []
+    if "planned_targets" in cand:
+        raw, label = cand.get("planned_targets"), "planned target"
+    else:
+        raw, label = cand.get("targets"), "target"
+    if not isinstance(raw, (list, tuple)):
+        return []
+    rows, seen = [], set()
+    for t in raw:
+        v = _strict_price(t)
+        if v is None or v in seen or (v - entry) * direction <= 0:
+            continue
+        seen.add(v)
+        rows.append((label if not rows
+                     else f"{label} {len(rows) + 1}", v))
+    return rows
+
+
 def _kv_lines(block: dict, skip=("status", "note")) -> list[str]:
     """Itemized key/value lines for a context block (structure
     read / HTF context).  Nested values render compactly; the
@@ -603,37 +656,45 @@ def render_assessment(record: dict, *,
             lines.extend(kv_lines(_pairs))
 
     # --- candidate geometry: a table, not a sentence -----------
-    if isinstance(cand, dict) and cand.get("direction") is not None:
-        side = "LONG" if int(cand["direction"]) > 0 else "SHORT"
-        pairs = [("side", side)]
-        if cand.get("entry") is not None:
-            pairs.append(("entry", _fmt_price(cand["entry"])))
-        if cand.get("stop") is not None:
-            pairs.append(("stop (invalidation)",
-                          _fmt_price(cand["stop"])))
-        targets = cand.get("targets") or []
-        if targets:
-            pairs.append(("target", _fmt_price(targets[0])))
-            for i, t in enumerate(targets[1:], start=2):
-                pairs.append((f"target {i}", _fmt_price(t)))
-        if cand.get("asymmetry_score") is not None:
+    # Strict (geo4): direction exactly +/-1 or no side is named
+    # (0/"x" used to render SHORT / crash); entry/stop/targets
+    # are strict prices or absent (NaN/inf/True/"120" rendered
+    # as geometry); planned_targets (sent) over raw targets.
+    if isinstance(cand, dict) and cand:
+        direction = _strict_direction(cand.get("direction"))
+        entry = _strict_price(cand.get("entry"))
+        stop = _strict_price(cand.get("stop"))
+        pairs = []
+        if direction is not None:
+            pairs.append(("side",
+                          "LONG" if direction > 0 else "SHORT"))
+        if entry is not None:
+            pairs.append(("entry", _fmt_price(entry)))
+        if stop is not None and not (
+                direction is not None and entry is not None
+                and (entry - stop) * direction <= 0):
+            pairs.append(("stop (invalidation)", _fmt_price(stop)))
+        for label, price in _shown_targets(cand, direction, entry):
+            pairs.append((label, _fmt_price(price)))
+        if _strict_num(cand.get("asymmetry_score")) is not None:
             pairs.append(("asymmetry score",
                           _fmt_num(cand["asymmetry_score"])))
-        if cand.get("sleeve_base_score") is not None:
+        if _strict_num(cand.get("sleeve_base_score")) is not None:
             # The sleeve base is a ranking placeholder, never a
             # floor — the qualifier rides the value (it wraps
             # onto a continuation line in the table).
             pairs.append(("sleeve base",
                           _fmt_num(cand["sleeve_base_score"])
                           + " (ranking placeholder, never a floor)"))
-        elif cand.get("score") is not None:
+        elif _strict_num(cand.get("score")) is not None:
             # Desk score is a market-context score (direction/
             # price/frame), identical for same-side candidates
             # on the same bar — geometry is not an input
             # (solvency lane 2026-12-13, identical 38.4201 x4).
             pairs.append(("score (market context)",
                           _fmt_num(cand["score"])))
-        lines.extend(kv_lines(pairs))
+        if pairs:
+            lines.extend(kv_lines(pairs))
 
     # --- the two verdict layers, in plain words ----------------
     av = dec.get("analytical_verdict") or {}

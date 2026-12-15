@@ -71,7 +71,9 @@ the invalidation floor.
 """
 from __future__ import annotations
 
+import itertools
 import math
+import numbers
 from dataclasses import dataclass
 
 # Declared-measurement floor 2026-12-12 (see module docstring).
@@ -171,7 +173,8 @@ def _finite(value) -> float | None:
 
     Bool is not a price (True == 1.0 minted a 1.0 entry) and a
     numeric string is a corrupt shape, not a producer price."""
-    if isinstance(value, (bool, str, bytes)):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         out = float(value)
@@ -195,7 +198,8 @@ def _safe_repr(value) -> str:
 
 def _direction(value) -> int:
     """Exactly +1/-1 (int or float); True/1.9/"1" are corrupt."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return 0
     return int(value) if value in (1, -1) else 0
 
@@ -216,7 +220,10 @@ def _nearest_target(targets, entry: float, direction: int):
     if isinstance(targets, (str, bytes, dict)):
         return None, "corrupt"
     try:
-        seq = list(targets)
+        # Cap consumption: read at most cap+1 — an unbounded
+        # iterable must not drain to prove it is over.
+        seq = list(itertools.islice(iter(targets),
+                                    _MAX_TARGETS + 1))
     except TypeError:
         seq = [targets]
     except Exception:  # noqa: BLE001 - hostile iterable
@@ -380,6 +387,31 @@ def _x_text(value) -> str:
     return f"{out:.2f}x ATR" if out is not None else "not measured"
 
 
+def _revalidated(geo) -> GeometryAssessment:
+    """A foreign / duck-typed / mutated verdict object is not
+    a floor reading: only a real GeometryAssessment whose
+    measurements re-validate through the constructor may
+    read as passed (geo4).  Anything else refuses."""
+    if not isinstance(geo, GeometryAssessment):
+        return GeometryAssessment(
+            refused=True,
+            detail="geometry floor: foreign verdict object — "
+                   "fail closed, no order")
+    try:
+        return GeometryAssessment(
+            refused=geo.refused,
+            inv_distance=geo.inv_distance,
+            tgt_distance=geo.tgt_distance,
+            range_distance=geo.range_distance, atr=geo.atr,
+            inv_x=geo.inv_x, tgt_x=geo.tgt_x,
+            range_x=geo.range_x, detail=geo.detail)
+    except Exception:  # noqa: BLE001 - hostile attribute
+        return GeometryAssessment(
+            refused=True,
+            detail="geometry floor: unreadable verdict object "
+                   "— fail closed, no order")
+
+
 def floor_verdict_line(geo: GeometryAssessment) -> str:
     """The floor verdict in plain words, verdict first.
 
@@ -388,6 +420,7 @@ def floor_verdict_line(geo: GeometryAssessment) -> str:
     the reason code.  Numbers are the assessment's own — an
     unmeasured leg says so, never a fabricated figure.
     """
+    geo = _revalidated(geo)
     legs = (
         f"invalidation {_x_text(geo.inv_x)} "
         f"(floor {MIN_INVALIDATION_ATR:.2f}x ATR), "
@@ -408,6 +441,7 @@ def floor_verdict_block(geo: GeometryAssessment) -> dict:
     candidate): reason code, plain-words line, and the
     numbers that refused it — invalidation/ATR and
     target/ATR against their floors."""
+    geo = _revalidated(geo)
     return {
         "reason_code": geo.reason_code,
         "verdict": "refused" if geo.refused is not False

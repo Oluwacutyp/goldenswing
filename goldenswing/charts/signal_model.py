@@ -267,35 +267,51 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
 
 
 def effective_r(*, entry: float, broker_stop: float | None,
-                targets, direction: int = 0) -> float | None:
+                targets, direction: int = 0,
+                spread: float = 0.0) -> float | None:
     """Reward/risk to the nearest target on the BROKER stop.
 
     Direction-aware: the stop must sit on the loss side and the
     target on the profit side of entry — a wrong-side target is
     not a reward, however far away it sits (the old abs() read
     it as one). ``direction`` exact +/-1 when the caller knows
-    it; otherwise the side is read from the broker stop itself.
-    Bounded: an R beyond 1000 (a near-zero risk distance) is
-    corrupt geometry, not a stated reward. None when no broker
-    stop is known yet — the structural distance is not a
-    substitute for it.
+    it; 0/None means unknown and the side is read from the
+    broker stop itself — but a CORRUPT direction (2, "1", True)
+    is refused, never silently inferred over.  ``spread`` (price
+    units, when the caller measured it) makes the R net: the
+    attainable entry pays half the spread, so a gross-1.50R
+    target nets below the floor; the default 0.0 is the gross
+    figure and must not be compared to a net floor.  Bounded:
+    an R beyond 1000 (a near-zero risk distance) is corrupt
+    geometry, not a stated reward. None when no broker stop is
+    known yet — the structural distance is not a substitute.
     """
     entry = _price(entry)
     broker_stop = _price(broker_stop)
     legs = _price_list(targets)
     if entry is None or broker_stop is None or not legs:
         return None
-    d = _direction(direction)
+    if direction is None or direction == 0 \
+            and not isinstance(direction, (bool, str, bytes)):
+        d = 0
+    else:
+        d = _direction(direction)
+        if d == 0:
+            return None  # corrupt direction: refuse, don't infer
     if d == 0:
         d = 1 if broker_stop < entry else -1 \
             if broker_stop > entry else 0
-    if d == 0 or (entry - broker_stop) * d <= 0:
+    spread_v = _fin(spread)
+    if spread_v is None or spread_v < 0:
         return None
-    ahead = [t for t in legs if (t - entry) * d > 0]
+    attainable = entry + d * spread_v / 2.0
+    if d == 0 or (attainable - broker_stop) * d <= 0:
+        return None
+    ahead = [t for t in legs if (t - attainable) * d > 0]
     if not ahead:
         return None
-    risk = abs(entry - broker_stop)
-    r = min(abs(t - entry) for t in ahead) / risk
+    risk = abs(attainable - broker_stop)
+    r = min(abs(t - attainable) for t in ahead) / risk
     return r if math.isfinite(r) and r <= 1000.0 else None
 
 
@@ -369,9 +385,11 @@ def chart_targets(targets, *, entry: float, direction: int,
     # the old fallback drew them anyway when no right-side leg
     # existed, labeling the loss side as the plan.
     if direction > 0:
-        legs = sorted(t for t in legs if t > entry)
+        legs = sorted({t for t in legs if t > entry})
     else:
-        legs = sorted((t for t in legs if t < entry), reverse=True)
+        legs = sorted({t for t in legs if t < entry}, reverse=True)
+    # Duplicate rungs are one level, not three: deduped above so
+    # total/ranks count distinct planned prices (geo4).
     total = len(legs)
     if cap == 0:
         return [], total
@@ -1132,9 +1150,19 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
             lc.structural_stop,
             f" STOP {fmt(lc.structural_stop)} (structural)",
             "#d32f2f", bold=True))
-    shown, _total = chart_targets(lc.targets, entry=lc.entry_ref,
-                                  direction=d)
+    # Targets are filtered against the FILL when one exists: a
+    # planned leg behind the actual fill is already passed, not
+    # a planned exit.  Ranks stay the plan's true ranks (the
+    # legs the fill jumped over still count in the numbering).
+    ref = lc.fill_price if lc.fill_price is not None else lc.entry_ref
+    shown, _total = chart_targets(lc.targets, entry=ref, direction=d)
+    offset = 0
+    if lc.fill_price is not None and lc.entry_ref is not None and d:
+        offset = len({t for t in lc.targets
+                      if (t - lc.entry_ref) * d > 0
+                      and (t - lc.fill_price) * d <= 0})
     for rank, t in shown:
+        rank += offset
         specs.append(label_spec(
             t, f" T{rank} {fmt(t)} (planned)", "#2e7d32"))
     for p in lc.partials:

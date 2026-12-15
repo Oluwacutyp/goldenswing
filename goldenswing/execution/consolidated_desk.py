@@ -47,8 +47,10 @@ from __future__ import annotations
 import bisect
 import functools
 import hashlib
+import itertools
 import json
 import math
+import numbers
 import threading
 import time
 import uuid
@@ -100,7 +102,7 @@ def _fin(v) -> float | None:
     ints too large for float (10**400) are absent evidence
     (desks2 lane: direction True proposed, entry "4300" crashed
     degenerate_reason, "false" booleans classified LOW)."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
         return None
     try:
         f = float(v)
@@ -113,6 +115,19 @@ def _pos(v) -> float | None:
     f = _fin(v)
     return f if f is not None \
         and _PRICE_MIN <= f <= _PRICE_MAX else None
+
+
+#: Proposal-geometry envelope (geo4): the executor's
+#: [1e-4, 1e7] — ratio arithmetic alone classified an
+#: entry/target far outside it LOW.
+_GEO_PRICE_MIN = 1e-4
+_GEO_PRICE_MAX = 1e7
+
+
+def _geo_pos(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None \
+        and _GEO_PRICE_MIN <= f <= _GEO_PRICE_MAX else None
 
 
 def _count(v) -> int | None:
@@ -313,71 +328,94 @@ class DeskProposal:
     lower_tf_confirmed: bool = False
     lower_tf_measured: bool = False
     first_touch_declared: bool = False
+    #: Live spread in price units when the caller measured
+    #: it (0.0 = unmeasured): planned_r / tp1_r are NET of
+    #: it on the shared r_floor math, never gross dressed
+    #: as net (geo4).
+    spread: float = 0.0
 
     @property
     def risk_distance(self) -> float:
         """The trade's R unit: |entry - stop| (0.0 unreadable —
         junk/huge geometry never overflows a caller)."""
-        entry, stop = _pos(self.entry), _pos(self.stop)
+        entry, stop = _geo_pos(self.entry), _geo_pos(self.stop)
         if entry is None or stop is None:
             return 0.0
         dist = abs(entry - stop)
         return dist if math.isfinite(dist) else 0.0
 
+    def _spread_f(self) -> float | None:
+        f = _fin(getattr(self, "spread", 0.0))
+        return f if f is not None and 0 <= f <= _GEO_PRICE_MAX \
+            else None
+
+    def _net_r_of(self, target) -> float | None:
+        """Net R of one rung on the shared r_floor math:
+        attainable entry pays half the spread, exit pays
+        the other half, risk is attainable-to-stop."""
+        entry, stop, tgt = (_geo_pos(self.entry),
+                            _geo_pos(self.stop),
+                            _geo_pos(target))
+        spread = self._spread_f()
+        if entry is None or stop is None or tgt is None \
+                or spread is None or spread > entry:
+            return None
+        if _fin(self.direction) not in (1.0, -1.0):
+            return None
+        d = int(self.direction)
+        attainable = entry + d * spread / 2.0
+        risk = (attainable - stop) * d
+        gain = (tgt - attainable) * d - spread / 2.0
+        if risk <= 0 or risk < entry * _STOP_REL_MIN \
+                or not math.isfinite(gain):
+            return None
+        r = gain / risk
+        return r if math.isfinite(r) and r <= _R_MAX else None
+
     def tp1_r(self) -> float | None:
-        """TP1 expressed in R (None when targetless — absent
-        payoff is never invented and never a gate; 0.0 when
-        degenerate: non-finite geometry, direction not +/-1,
-        stop/TP1 on the wrong side — a corrupt read must never
-        price as a clean trade)."""
+        """TP1 expressed in NET R (None when targetless —
+        absent payoff is never invented and never a gate;
+        0.0 when degenerate: non-finite geometry, direction
+        not +/-1, stop/TP1 on the wrong side — a corrupt
+        read must never price as a clean trade)."""
         if self.tp1 is None:
             return None
         if _fin(self.direction) not in (1.0, -1.0) or not all(
-                _pos(v) is not None
+                _geo_pos(v) is not None
                 for v in (self.entry, self.stop, self.tp1)):
             return 0.0
         if (self.entry - self.stop) * self.direction <= 0:
             return 0.0
         if (self.tp1 - self.entry) * self.direction <= 0:
             return 0.0
-        # A denormal risk distance fabricated tp1_r=inf, which
-        # compared False against the floor and classified LOW.
-        dist = self.risk_distance
-        gain = (float(self.tp1) - float(self.entry)) * self.direction
-        if dist < float(self.entry) * _STOP_REL_MIN \
-                or not math.isfinite(gain):
-            return 0.0  # sub-tick stop: payoff unreadable
-        r = gain / dist
-        return r if math.isfinite(r) and r <= _R_MAX else 0.0
+        r = self._net_r_of(self.tp1)
+        return r if r is not None else 0.0
 
     def planned_r(self) -> float | None:
-        """The R the trade actually plans to: the furthest
-        sound rung.  The order path's r_floor gate plans
-        further when TP1 is sub-floor but a later rung clears
-        (shared_mechanisms plan_further / extension) — the
-        desk must read the same geometry verdict, not flag
-        tp1_below_floor on a ladder that plans past it
-        (owner live 2026-12-14: desk proposed, order path
-        refused, neither shared the other's geometry)."""
-        # Huge-int entry/stop: _pos refuses them, but float()
-        # below raised OverflowError before the gain check
-        # (battery13, intel3 huge-proposal audit).
-        if _pos(self.entry) is None or _pos(self.stop) is None:
+        """The NET R the trade actually plans to: the
+        furthest sound rung, net of the measured spread on
+        the shared r_floor math.  The order path's r_floor
+        gate plans further when TP1 is sub-floor but a later
+        rung clears (shared_mechanisms plan_further /
+        extension) — the desk must read the same geometry
+        verdict, not flag tp1_below_floor on a ladder that
+        plans past it (owner live 2026-12-14: desk proposed,
+        order path refused, neither shared the other's
+        geometry)."""
+        if _geo_pos(self.entry) is None \
+                or _geo_pos(self.stop) is None:
             return 0.0
         best = None
         for v in (self.tp1, self.tp2, self.tp3):
-            if v is None or _pos(v) is None:
+            if v is None or _geo_pos(v) is None:
                 continue
             if _fin(self.direction) not in (1.0, -1.0):
                 return 0.0
-            gain = (float(v) - float(self.entry)) \
-                * self.direction
-            dist = self.risk_distance
-            if dist < float(self.entry) * _STOP_REL_MIN \
-                    or gain <= 0 or not math.isfinite(gain):
-                continue  # sub-tick stop: no planned R
-            r = gain / dist
-            if math.isfinite(r) and r <= _R_MAX:
+            if (float(v) - float(self.entry)) \
+                    * self.direction <= 0:
+                continue
+            r = self._net_r_of(v)
+            if r is not None:
                 best = r if best is None else max(best, r)
         return best
 
@@ -401,8 +439,10 @@ class DeskProposal:
                 if f is None or abs(f) > _R_MAX:
                     return f"{name} is not a bounded finite number"
         if self.invalidation_level not in (0, 0.0) \
-                and _pos(self.invalidation_level) is None:
+                and _geo_pos(self.invalidation_level) is None:
             return "invalidation_level is not a finite positive price"
+        if self._spread_f() is None:
+            return "spread is not a finite non-negative distance"
         if not isinstance(self.confluence_pieces, (list, tuple)) \
                 or len(self.confluence_pieces) > 256 or any(
                     not isinstance(x, str) or len(x) > 4096
@@ -411,10 +451,18 @@ class DeskProposal:
             return "confluence_pieces is not a bounded name list"
         for name in ("entry", "stop", "tp1", "tp2", "tp3"):
             v = getattr(self, name)
-            if v is not None and _pos(v) is None:
+            if v is not None and _geo_pos(v) is None:
                 return f"{name} is not a finite positive price"
         if (self.entry - self.stop) * self.direction <= 0:
             return "stop is not on the loss side of entry"
+        # Invalidation must sit on the LOSS side of entry:
+        # a level ahead of a long (or at entry) is not an
+        # invalidation, it is the target wearing its name.
+        if self.invalidation_level not in (0, 0.0) and \
+                (float(self.entry)
+                 - float(self.invalidation_level)) \
+                * self.direction <= 0:
+            return "invalidation_level is not on the loss side of entry"
         if self.risk_distance < float(self.entry) * _STOP_REL_MIN:
             # Sub-tick stop: sizing divides by this distance and
             # mints an astronomical size (size4 slice B).
@@ -506,6 +554,18 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
     if _tp1_r is not None and _tp1_r < R_FLOOR and (
             _planned_r is None or _planned_r < R_FLOOR):
         high.append("tp1_below_floor")
+    # Ladder spacing: consecutive rungs closer than 1.0R
+    # are the same level re-priced (declared-ladder rule) —
+    # a sub-floor TP1 with epsilon rungs behind it planned
+    # past the floor on paper and classified LOW (geo4).
+    _rungs = [_geo_pos(v) for v in
+              (proposal.tp1, proposal.tp2, proposal.tp3)]
+    _risk = proposal.risk_distance
+    if _risk > 0 and _fin(proposal.direction) in (1.0, -1.0):
+        _present = [v for v in _rungs if v is not None]
+        if any((b - a) * int(proposal.direction) < _risk
+               for a, b in itertools.pairwise(_present)):
+            high.append("ladder_spacing_below_1r")
     # MEDIUM factors (each grounded — see module docstring).
     if proposal.in_killzone is not True:
         medium.append("outside_killzone")

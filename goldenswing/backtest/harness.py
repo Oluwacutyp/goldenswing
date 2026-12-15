@@ -69,18 +69,46 @@ def _int_ok(i) -> int | None:
     return None
 
 
-def _targets(sig) -> list[float]:
-    """The signal's usable target levels: finite positive only.
-    A non-list targets field is absent, never a crash."""
+def _targets(sig, entry: float | None = None,
+             d: int | None = None) -> list[float] | None:
+    """The signal's declared target levels, strict (geo4).
+
+    ``None``/empty is the honest absence of pools (the declared
+    R-rung/floor target applies).  Anything else must be a real
+    list/tuple of finite positive prices AHEAD of the actual
+    entry: a corrupt entry (NaN/inf/string/bool) or a level
+    behind/at the fill is corrupt geometry, and silently
+    dropping it re-plans the trade to a further target the
+    signal never declared — refuse (``None``) instead."""
     raw = getattr(sig, "targets", None)
-    if not isinstance(raw, (list, tuple)):
+    if raw is None:
         return []
+    if not isinstance(raw, (list, tuple)):
+        return None
     out = []
     for p in raw:
         v = _pos(p)
-        if v is not None:
-            out.append(v)
+        if v is None or (entry is not None and d is not None
+                         and (v - entry) * d <= 0):
+            return None
+        out.append(v)
     return out
+
+
+def _atr_buffer(sig, coeff: float) -> float | None:
+    """Stop buffer from the signal ATR, or None to refuse.
+
+    A corrupt ATR (NaN/inf/string/bool/negative/missing) must
+    not silently read as a zero buffer: that tightens the stop
+    inside the invalidation and inflates every R.  Zero buffer
+    is honest only when the ATR measured 0 or the config
+    coefficient is 0 (buffer disabled by declaration)."""
+    if coeff == 0:
+        return 0.0
+    atr = _fin(getattr(sig, "atr", None))
+    if atr is None or atr < 0:
+        return None
+    return coeff * atr
 
 
 def _frame_arrays(df):
@@ -187,10 +215,10 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
     # the setup is spent, not re-armed with a fresh 2R target from the
     # gapped entry (the old check for this could never fire, because
     # the recomputed 2R target is always ahead of the entry open).
-    targets = _targets(sig)
-    ahead = [p for p in targets if (p - entry) * d > 0]
-    if targets and not ahead:
-        return None
+    targets = _targets(sig, entry, d)
+    if targets is None:
+        return None  # corrupt/behind target: refuse, never re-plan
+    ahead = targets
     target = entry + d * 2.0 * risk
     if ahead:
         nearest = min(ahead, key=lambda p: abs(p - entry))
@@ -347,15 +375,18 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     if head is None:
         return None
     (open_, high, low, close, valid), t, d, entry, inv, last = head
-    atr = _pos(getattr(sig, "atr", None))
-    buffer = exits.stop_buffer_atr * atr if atr is not None else 0.0
+    buffer = _atr_buffer(sig, exits.stop_buffer_atr)
+    if buffer is None:
+        return None  # corrupt ATR: no silent zero buffer
     stop0 = inv - d * buffer
     if stop0 <= 0:
         return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
     if not _risk_ok(risk, entry):
         return None
-    targets = _targets(sig)
+    targets = _targets(sig, entry, d)
+    if targets is None:
+        return None  # corrupt/behind target: refuse, never re-plan
 
     # R on the actual fill: refuse when the fill collapses R below the
     # floor, plan to the first clearing target when the nearest pool is
@@ -488,15 +519,18 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     if head is None:
         return None
     (open_, high, low, close, valid), t, d, entry, inv, last = head
-    atr = _pos(getattr(sig, "atr", None))
-    buffer = exits.stop_buffer_atr * atr if atr is not None else 0.0
+    buffer = _atr_buffer(sig, exits.stop_buffer_atr)
+    if buffer is None:
+        return None  # corrupt ATR: no silent zero buffer
     stop0 = inv - d * buffer
     if stop0 <= 0:
         return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
     if not _risk_ok(risk, entry):
         return None
-    targets = _targets(sig)
+    targets = _targets(sig, entry, d)
+    if targets is None:
+        return None  # corrupt/behind target: refuse, never re-plan
 
     # partial target: nearest pool ahead at least partial_min_r away
     partial_price: float | None = None

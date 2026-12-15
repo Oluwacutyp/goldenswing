@@ -116,10 +116,10 @@ def test_signal_degenerates_refused():
         assert simulate_signal(CLEAN, sig(), cost=c) is None, c
     for inv in (0.0, -10.0, float("inf"), "90", None, True):
         assert simulate_signal(CLEAN, sig(invalidation=inv)) is None, inv
-    # junk targets are absent, never a crash; atr junk = no buffer
-    assert simulate_signal(CLEAN, sig(targets=["120", None])) is not None
+    # junk targets/atr refuse, never silently dropped (geo4)
+    assert simulate_signal(CLEAN, sig(targets=["120", None])) is None
     assert simulate_signal(CLEAN, sig(targets=None)) is not None
-    assert simulate_signal_v2(CLEAN_LONG, sig(atr="5")) is not None
+    assert simulate_signal_v2(CLEAN_LONG, sig(atr="5")) is None
     assert simulate_signal(None, sig()) is None
     assert simulate_signal(CLEAN.drop(columns=["low"]), sig()) is None
 

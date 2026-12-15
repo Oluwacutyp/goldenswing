@@ -87,6 +87,7 @@ ALTERNATES:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -309,6 +310,29 @@ def _nested_entry(m5_frame, m1_frame, m15_fvg: dict,
 
 # ---------------------------------------------------------------- entry
 
+def _strict_num(x) -> float | None:
+    """Finite float; bool/string/NaN/inf are not prices."""
+    if isinstance(x, (bool, np.bool_, str, bytes)) \
+            or not isinstance(x, (int, float, np.integer, np.floating)):
+        return None
+    v = float(x)
+    return v if math.isfinite(v) else None
+
+
+def _invalidate(plan: EntryPlan, reason: str, log: str) -> EntryPlan:
+    """An invalid plan carries NO ladder: tp1/tp2/tp3/rr/lots are
+    cleared so no consumer can trade the geometry of a plan the
+    desk already refused (an inverted tp2 < tp1 used to ride
+    out on the R:R-refused plan)."""
+    plan.valid = False
+    plan.tp1 = plan.tp2 = plan.tp3 = None
+    plan.rr_tp2 = 0.0
+    plan.lots = None
+    plan.invalid_reason = reason
+    plan.log = log
+    return plan
+
+
 def _zf(zone, name, default=None):
     if isinstance(zone, dict):
         return zone.get(name, default)
@@ -337,10 +361,19 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     tier); tiering never gates.
     """
     plan = EntryPlan()
-    if frame_m15 is None or len(frame_m15) == 0 or atr <= 0:
+    atr_v = _strict_num(atr)
+    if isinstance(direction, (bool, np.bool_)) \
+            or not isinstance(direction, (int, np.integer)) \
+            or int(direction) not in (1, -1):
+        return _invalidate(plan, "no direction for entry",
+                           "STATE 5: direction is not +/-1 — no entry")
+    direction = int(direction)
+    if frame_m15 is None or len(frame_m15) == 0 \
+            or atr_v is None or atr_v <= 0:
         plan.invalid_reason = "no bars for entry"
         plan.log = "STATE 5: no bars — no entry"
         return plan
+    atr = atr_v
     conf = confirmation or {}
     conf_decision = conf.get("decision", "wait_structure") \
         if isinstance(conf, dict) else getattr(
@@ -371,12 +404,33 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         plan.invalid_reason = "no FVG for entry"
         plan.log = "STATE 5: no FVG — no entry"
         return plan
-    last_close = float(frame_m15["close"].iloc[-1])
-    fvg_top = float(fvg.get("top", last_close)) if fvg else last_close
-    fvg_bottom = float(fvg.get("bottom", last_close)) if fvg \
-        else last_close
-    fvg_ce = float(fvg.get("ce", (fvg_top + fvg_bottom) / 2.0)) \
-        if fvg else last_close
+    last_close = _strict_num(frame_m15["close"].iloc[-1])
+    if last_close is None or last_close <= 0:
+        return _invalidate(plan, "corrupt last close",
+                           "STATE 5: last close unreadable — no entry")
+    if breakout_edge is not None:
+        breakout_edge = _strict_num(breakout_edge)
+        if breakout_edge is None or breakout_edge <= 0:
+            return _invalidate(plan, "corrupt breakout edge",
+                               "STATE 5: breakout edge unreadable "
+                               "— no entry")
+    if fvg:
+        fvg_top = _strict_num(fvg.get("top", last_close))
+        fvg_bottom = _strict_num(fvg.get("bottom", last_close))
+        if fvg_top is None or fvg_bottom is None \
+                or fvg_top <= 0 or fvg_bottom <= 0 \
+                or fvg_top < fvg_bottom:
+            return _invalidate(plan, "corrupt FVG geometry",
+                               "STATE 5: FVG top/bottom unreadable "
+                               "or inverted — no entry")
+        fvg_ce = _strict_num(
+            fvg.get("ce", (fvg_top + fvg_bottom) / 2.0))
+        if fvg_ce is None or not fvg_bottom <= fvg_ce <= fvg_top:
+            return _invalidate(plan, "corrupt FVG CE",
+                               "STATE 5: FVG CE outside the zone "
+                               "— no entry")
+    else:
+        fvg_top = fvg_bottom = fvg_ce = last_close
     bars_since = conf.get("bars_since_choch", 0) \
         if isinstance(conf, dict) else getattr(
             conf, "bars_since_choch", 0)
@@ -454,11 +508,21 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     else:
         cands = []
         if sweep and sweep.get("wick") is not None:
-            cands.append(float(sweep["wick"]))
+            wick = _strict_num(sweep["wick"])
+            if wick is None or wick <= 0:
+                return _invalidate(plan, "corrupt sweep wick",
+                                   "STATE 5: sweep wick unreadable "
+                                   "— no entry")
+            cands.append(wick)
         if fvg:
             cands.append(fvg_bottom if direction > 0 else fvg_top)
         if choch_extreme is not None:
-            cands.append(float(choch_extreme))
+            choch_v = _strict_num(choch_extreme)
+            if choch_v is None or choch_v <= 0:
+                return _invalidate(plan, "corrupt CHoCH extreme",
+                                   "STATE 5: CHoCH extreme "
+                                   "unreadable — no entry")
+            cands.append(choch_v)
         if breakout_edge is not None:
             cands.append(float(breakout_edge))
     if not cands and plan.stop is None:
@@ -470,7 +534,18 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             plan.stop = min(cands) - SL_BUFFER_ATR * atr
         else:
             plan.stop = max(cands) + SL_BUFFER_ATR * atr
-    risk = abs(entry - float(plan.stop))
+    if _strict_num(entry) is None or entry <= 0 \
+            or _strict_num(plan.stop) is None or plan.stop <= 0:
+        return _invalidate(plan, "corrupt entry/stop geometry",
+                           "STATE 5: entry/stop unreadable — no entry")
+    signed_risk = (entry - float(plan.stop)) * direction
+    if signed_risk <= 0:
+        # Stop on the profit side: abs() used to mint a valid
+        # plan whose stop was its target.
+        return _invalidate(
+            plan, "stop on wrong side of entry, invalid",
+            "STATE 5: SL sits ahead of entry — invalid, no entry")
+    risk = signed_risk
     plan.risk_atr = risk / atr
     if plan.risk_atr < SL_MIN_ATR:
         plan.invalid_reason = "SL too tight, <0.5 ATR, invalid"
@@ -486,10 +561,12 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # +3R or opposite zone. ---
     opp = None
     for lv in (opposite_levels or []):
-        if (direction > 0 and float(lv) > entry) or \
-                (direction < 0 and float(lv) < entry):
-            if opp is None or abs(float(lv) - entry) < abs(opp - entry):
-                opp = float(lv)
+        lv_v = _strict_num(lv)
+        if lv_v is None or lv_v <= 0:
+            continue  # a corrupt level is absent, never coerced
+        if (lv_v - entry) * direction > 0:
+            if opp is None or abs(lv_v - entry) < abs(opp - entry):
+                opp = lv_v
     tp1 = entry + direction * risk
     two_r = entry + direction * 2 * risk
     three_r = entry + direction * 3 * risk
@@ -497,20 +574,28 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         tp2, tp3 = two_r, three_r
     elif abs(opp - entry) >= 2 * risk:
         tp2 = two_r
-        tp3 = opp if abs(opp - entry) <= 3 * risk else three_r
+        tp3 = opp if 2 * risk < abs(opp - entry) <= 3 * risk \
+            else three_r
     else:
         tp2, tp3 = opp, three_r
     plan.tp1, plan.tp2, plan.tp3 = tp1, tp2, tp3
     plan.rr_tp2 = abs(tp2 - entry) / risk if risk > 0 else 0.0
-    if plan.rr_tp2 < 2.0:
+    if not ((tp1 - entry) * direction > 0
+            and (tp2 - tp1) * direction > 0
+            and (tp3 - tp2) * direction > 0) \
+            or plan.rr_tp2 < 2.0:
         # Late confirm: R:R recalculated on the late entry —
-        # if < 2, skip, never enter late with broken R:R.
-        plan.invalid_reason = (
+        # if < 2, skip, never enter late with broken R:R.  An
+        # opposite level inside +1R also inverts the ladder
+        # (tp2 < tp1): refused, and the invalid plan carries
+        # no ladder at all.
+        rr = plan.rr_tp2
+        return _invalidate(
+            plan,
             "late confirm, R:R <2, skip" if late_confirm
-            else "R:R <2, skip")
-        plan.log = (f"STATE 5: R:R {plan.rr_tp2:.2f} < 2 — skip"
-                    + (" (late confirm)" if late_confirm else ""))
-        return plan
+            else "R:R <2, skip",
+            f"STATE 5: R:R {rr:.2f} < 2 — skip"
+            + (" (late confirm)" if late_confirm else ""))
     # --- Sizing multipliers (margin shield is runner-owned). ---
     mult = 1.0
     tier = str(_zf(zone, "tier", "MAJOR") or "MAJOR")
@@ -554,10 +639,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             open_trades=open_trades)
         plan.min_lot = decision
         if decision["decision"] == "skip":
-            plan.valid = False
-            plan.invalid_reason = decision["log"]
-            plan.log = f"STATE 5: {decision['log']}"
-            return plan
+            return _invalidate(plan, decision["log"],
+                               f"STATE 5: {decision['log']}")
         if decision.get("lots") is not None:
             plan.lots = float(decision["lots"])
             plan.flags.append("min_lot_floor")
