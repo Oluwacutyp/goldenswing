@@ -77,6 +77,22 @@ class GoldenSignal:
     atr: float = 0.0                # ATR at the signal bar
     sweep_index: int | None = None  # bar of the sweep (sweep_reversal only)
 
+    def __post_init__(self):
+        # Producers that never set a zone get the entry point as
+        # the zone — (0, 0) is not a price and alert validation
+        # rightly refuses it.  An explicit zone is ordered.
+        try:
+            zone = tuple(float(x) for x in self.entry_zone)
+        except (TypeError, ValueError):
+            zone = ()
+        if len(zone) == 2 and zone[0] > 0 and zone[1] > 0:
+            self.entry_zone = (min(zone), max(zone))
+        elif isinstance(self.entry_ref, (int, float)) \
+                and not isinstance(self.entry_ref, bool) \
+                and self.entry_ref > 0:
+            self.entry_zone = (float(self.entry_ref),
+                               float(self.entry_ref))
+
     @property
     def is_golden(self) -> bool:
         return self.score >= 60.0
@@ -235,7 +251,7 @@ class GoldenSwingDetector:
             score=score,
             kind=kind,
             factors=factors,
-            entry_zone=(float(zone[0]), float(zone[1])),
+            entry_zone=(float(min(zone)), float(max(zone))),
             entry_ref=float(s.close),
             invalidation=float(inv),
             targets=[float(x) for x in targets],

@@ -299,7 +299,7 @@ def test_bundle_validation(tmp_path):
 
 def test_bundle_stats_strict_json(tmp_path):
     zp, family = build_desk_bundle(
-        out_dir=tmp_path, day="2026-11-09", png=b"\x89PNGx",
+        out_dir=tmp_path, day="2026-11-09", png=bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c6360000200000500017a5eab3f0000000049454e44ae426082"),
         caption="cap",
         stats={"pnl": float("nan"), "equity": INF, "trades": "7",
                "win_rate": 500, "currency": ["USD"],

@@ -473,9 +473,13 @@ def next_button_rows(*commands: str, back: bool = True) -> list:
     for cmd in commands:
         if not isinstance(cmd, str) or not cmd.strip():
             continue
-        nxt = _normalize_command_name(_next_command(cmd))
-        if nxt is None:
+        base = _normalize_command_name(_next_command(cmd).split()[0])
+        if base is None:
             continue
+        rest = _next_command(cmd)[len(_next_command(cmd).split()[0]):].strip()
+        if rest and not all(c.isalnum() or c in "_- " for c in rest):
+            continue
+        nxt = base + (f" {rest.lower()}" if rest else "")
         # Telegram caps callback_data at 64 bytes; an over-long
         # button makes the API refuse the WHOLE message.  A lone
         # surrogate cannot encode at all — same refusal.

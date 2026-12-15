@@ -377,7 +377,7 @@ def test_backtest_ack_snapshot_reconcile_carry_buttons(tmp_path, monkeypatch):
     engine.mkdir()
     (engine / "manifest.json").write_text(json.dumps({"snapshots": [
         {"watermark": 5, "snapshot_root": "abcdef1234567890",
-         "chain_n": 3}]}))
+         "chain_n": "aabbcc"}]}))
     res = _snapshot(CommandContext(journal_path=str(tmp_path / "j.jsonl")),
                     [])
     assert "➡️ Next:" not in res.text

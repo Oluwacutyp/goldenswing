@@ -39,7 +39,7 @@ from goldenswing.live.chart_read import ChartRead, poc_window_bars, read_chart
 
 AS_OF = pd.Timestamp("2026-12-01 05:00", tz="UTC")
 TS0 = pd.Timestamp("2026-12-01", tz="UTC")
-PNG = b"\x89PNG\r\n\x1a\n" + b"card" * 16
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c6360000200000500017a5eab3f0000000049454e44ae426082")
 
 
 def frame(n=60, start="2026-12-01", freq="5min", base=4000.0):

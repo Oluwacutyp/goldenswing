@@ -79,7 +79,7 @@ def test_daily_summary_counts_the_day():
                               open_positions=1, alerts_sent=5)
     assert "DAILY SUMMARY — 2026-10-11" in txt
     assert "+60.00" in txt and "+0.50R" in txt
-    assert "Trades closed: 2 (1W / 1L)" in txt
+    assert "Trades closed: 2 (1W / 1L / 0BE)" in txt
     assert "Opened: 1" in txt and "alerts sent: 5" in txt
     assert "Open positions: 1" in txt
     assert "Balance: 10,600.00" in txt

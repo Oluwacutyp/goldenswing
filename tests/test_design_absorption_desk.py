@@ -325,7 +325,7 @@ class _TextOnlySender:
 def test_reply_command_sends_photo_once_with_caption_and_markup(tmp_path):
     sender = _PhotoSender()
     runner = _bare_runner(tmp_path, sender)
-    markup = {"inline_keyboard": []}
+    markup = {"inline_keyboard": [[{"text": "/status", "callback_data": "mt5:cmd:/status"}]]}
     runner._reply_command(CommandResult(
         photo=b"\x89PNG-fake", caption="🖥️ Desk summary",
         reply_markup=markup))
