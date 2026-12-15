@@ -67,7 +67,8 @@ def test_monthly_target_degenerate(monkeypatch):
         prog = R.monthly_target_progress(
             None, date(2026, 12, 12), target=tgt)
         assert prog["month_pct"] is None
-        assert math.isfinite(prog["monthly_target"])
+        # journal4b: junk target is unknown, not a finite 0
+        assert prog["monthly_target"] is None
 
 
 def test_daily_image_stats_vitals_finite(monkeypatch):
@@ -81,7 +82,8 @@ def test_daily_image_stats_vitals_finite(monkeypatch):
     assert out["equity"] is None and out["balance"] is None
     assert out["drawdown_pct"] is None
     assert out["drawdown_limit"] == 0.15
-    assert out["open_positions"] == 0
+    # journal4b: negative count is unknown, not fabricated 0
+    assert out["open_positions"] is None
 
 
 def test_mirror_prefix_boundary():
@@ -110,6 +112,7 @@ def test_report_bundle_unknown_r_counted(tmp_path):
                   "pnl_money": NAN, "ts": "2026-12-12T01:00:00+00:00",
                   "reason": "tp", "exit": 2})
     bundle = R.report_bundle(j, "2026-12-12")
-    assert math.isfinite(bundle["book"]["total_r"])
+    # journal4b: all-unknown R total is undefined, not 0.0
+    assert bundle["book"]["total_r"] is None
     text = R.render_report_markdown(bundle, [], bundle["recent"])
     assert "+nan" not in text.lower()

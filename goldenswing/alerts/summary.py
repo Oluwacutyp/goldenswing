@@ -119,7 +119,22 @@ def build_daily_summary(*, day: str | None = None,
         except Exception:  # noqa: BLE001 — torn journal is unknown
             record_list = []
             records_known = False
-    todays = [r for r in record_list if _day_of(r) == day]
+    # Duplicate journal rows (same type + alert_id) count once:
+    # a replayed close is not a second trade.  Id-less rows
+    # cannot be told apart and all count.
+    seen_ids = set()
+    deduped = []
+    for r in record_list:
+        if isinstance(r, dict):
+            aid = r.get("alert_id")
+            if isinstance(aid, (str, int)) \
+                    and not isinstance(aid, bool) and str(aid):
+                key = (str(r.get("type")), str(aid))
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+        deduped.append(r)
+    todays = [r for r in deduped if _day_of(r) == day]
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
     skips = [r for r in todays if r.get("type") == "skip"]

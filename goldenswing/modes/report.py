@@ -21,22 +21,74 @@ from .runner import ModeRun, RoutingStudy, run_mode, run_swing_routing
 from ..golden.detector import PLAYBOOKS
 
 
-def _num(b: dict, key: str) -> float:
-    v = b.get(key, 0.0) if isinstance(b, dict) else 0.0
-    if isinstance(v, bool) or not isinstance(v, (int, float)) \
-            or not math.isfinite(v):
-        return 0.0
-    return float(v)
+_MAX_RENDER = 1e15
+
+
+def _num(b, key: str, lo=None, hi=None):
+    """Bounded finite stat or None — unknown is n/a, never a
+    fabricated 0.0 win rate / PF / Sharpe."""
+    v = b.get(key) if isinstance(b, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        v = float(v)
+    except OverflowError:
+        return None
+    if not math.isfinite(v) or abs(v) > _MAX_RENDER:
+        return None
+    if lo is not None and v < lo:
+        return None
+    if hi is not None and v > hi:
+        return None
+    return v
+
+
+def _fmt(v, fmt="{:.2f}"):
+    return "n/a" if v is None else fmt.format(v)
+
+
+def _count(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    if not math.isfinite(f) or f < 0 or f > 10 ** 12 \
+            or f != int(f):
+        return None
+    return int(f)
+
+
+def _n(v) -> str:
+    n = _count(v)
+    return str(n) if n is not None else "n/a"
+
+
+def _line(v, cap=200) -> str:
+    text = "".join(
+        ch if ch.isprintable() and ch not in "\u2028\u2029"
+        else " " for ch in str(v))
+    return " ".join(text.split())[:cap]
+
+
+def _md(v) -> str:
+    return _line(v).replace("\\", "\\\\").replace("|", "\\|")
 
 
 def _book_row(label: str, b: dict) -> str:
-    trades = b.get("trades", 0) if isinstance(b, dict) else 0
-    if isinstance(trades, bool) or not isinstance(trades, int):
-        trades = 0
-    return (f"| {label} | {trades} | {_num(b, 'win_rate'):.1f} | "
-            f"{_num(b, 'pf'):.2f} | {_num(b, 'return_pct'):+.2f}% | "
-            f"{_num(b, 'max_dd_pct'):.2f}% | {_num(b, 'sharpe'):.2f} | "
-            f"{_num(b, 'avg_r'):+.3f} | {_num(b, 'avg_hold'):.1f} |")
+    trades = _count(b.get("trades")) if isinstance(b, dict) else None
+    ret = _num(b, "return_pct")
+    dd = _num(b, "max_dd_pct", 0.0, 100.0)
+    return (f"| {_md(label)} | "
+            f"{trades if trades is not None else 'n/a'} | "
+            f"{_fmt(_num(b, 'win_rate', 0.0, 100.0), '{:.1f}')} | "
+            f"{_fmt(_num(b, 'pf', 0.0))} | "
+            f"{_fmt(ret, '{:+.2f}') + '%' if ret is not None else 'n/a'} | "
+            f"{_fmt(dd) + '%' if dd is not None else 'n/a'} | "
+            f"{_fmt(_num(b, 'sharpe'))} | "
+            f"{_fmt(_num(b, 'avg_r'), '{:+.3f}')} | "
+            f"{_fmt(_num(b, 'avg_hold', 0.0), '{:.1f}')} |")
 
 
 def _strict(obj):
@@ -45,7 +97,7 @@ def _strict(obj):
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
-        return {k: _strict(v) for k, v in obj.items()}
+        return {str(k): _strict(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_strict(v) for v in obj]
     return obj
@@ -53,23 +105,50 @@ def _strict(obj):
 
 def _mode_section(r: ModeRun) -> list[str]:
     m = r.mode
+    bars = _count(getattr(r, "bars", None))
+    years = _num({"y": getattr(r, "years", None)}, "y", 0.0)
+    peers = getattr(r, "peers_available", None)
+    peers = peers if isinstance(peers, dict) else {}
+    kinds = getattr(m, "allowed_kinds", None)
+    kinds_txt = (", ".join(sorted(_line(k, 64) for k in kinds))
+                 if isinstance(kinds, (set, frozenset, list, tuple))
+                 and kinds else "all")
+    cost = _num({"c": getattr(m, "cost_per_oz", None)}, "c", 0.0)
+    horizon = _count(getattr(m, "horizon", None))
+    disp = _num({"d": getattr(m, "min_displacement", None)}, "d")
+    n_scan = _count(getattr(r, "n_scanned", None))
+    n_filt = _count(getattr(r, "n_filtered", None))
+    n_sim = _count(getattr(r, "n_simulated", None))
+    skipped = (n_filt - n_sim if n_filt is not None
+               and n_sim is not None and n_filt >= n_sim else None)
+    def _n(v):
+        return str(v) if v is not None else "n/a"
     lines = [
-        f"## Mode: {m.name} ({m.interval})",
+        f"## Mode: {_line(getattr(m, 'name', '?'), 64)} "
+        f"({_line(getattr(m, 'interval', '?'), 32)})",
         "",
-        f"**Data:** GC=F {m.interval}, {r.bars:,} bars, {r.start} → "
-        f"{r.end} ({r.years:.3f} years). RS peers at the same "
-        f"interval: " + ", ".join(
-            f"{k} {'available' if v else 'UNAVAILABLE'}"
-            for k, v in sorted(r.peers_available.items())) + ".",
+        f"**Data:** GC=F {_line(getattr(m, 'interval', '?'), 32)}, "
+        f"{f'{bars:,}' if bars is not None else 'n/a'} bars, "
+        f"{_line(getattr(r, 'start', '?'), 32)} → "
+        f"{_line(getattr(r, 'end', '?'), 32)} "
+        f"({_fmt(years, '{:.3f}')} years). RS peers at the same "
+        f"interval: " + (", ".join(
+            f"{_line(k, 64)} "
+            f"{'available' if v is True else 'UNAVAILABLE'}"
+            for k, v in sorted(peers.items(), key=lambda kv: str(kv[0])))
+            or "none recorded") + ".",
         "",
-        f"Filters: killzone_only={m.killzone_only}, "
-        f"allowed_kinds={sorted(m.allowed_kinds) if m.allowed_kinds else 'all'}, "
-        f"min_displacement={m.min_displacement}, exit={m.exit_style}, "
-        f"horizon={m.horizon} bars, cost=${m.cost_per_oz:.2f}/oz.",
+        f"Filters: killzone_only="
+        f"{m.killzone_only if isinstance(getattr(m, 'killzone_only', None), bool) else 'unknown'}, "
+        f"allowed_kinds={kinds_txt}, "
+        f"min_displacement={_fmt(disp)}, "
+        f"exit={_line(getattr(m, 'exit_style', '?'), 64)}, "
+        f"horizon={_n(horizon)} bars, "
+        f"cost=${_fmt(cost)}/oz.",
         "",
-        f"Signals: {r.n_scanned} scanned → {r.n_filtered} after mode "
-        f"filters → {r.n_simulated} simulated "
-        f"({r.n_filtered - r.n_simulated} skipped by the simulator).",
+        (f"Signals: {_n(n_scan)} scanned → {_n(n_filt)} after mode "
+         f"filters → {_n(n_sim)} simulated "
+         f"({_n(skipped)} skipped by the simulator)."),
         "",
         "| Book @ ≥60 | Trades | Win% | PF | Return | MaxDD | Sharpe | "
         "Avg R | Avg hold (bars) |",
@@ -78,26 +157,32 @@ def _mode_section(r: ModeRun) -> list[str]:
         _book_row("zero cost (signal quality only)", r.book_zero_cost),
         "",
         f"Shadow (all simulated signals, standalone): n="
-        f"{r.shadow.get('n', 0)}, win {_num(r.shadow, 'win_rate'):.1f}%, "
-        f"avg R {_num(r.shadow, 'avg_r'):+.3f}, "
-        f"PF {_num(r.shadow, 'pf'):.2f}. "
-        f"Shadow @≥60: n={r.shadow60.get('n', 0)}, avg R "
-        f"{_num(r.shadow60, 'avg_r'):+.3f}.",
+        f"{_n(r.shadow.get('n')) if isinstance(r.shadow, dict) else 'n/a'}, "
+        f"win {_fmt(_num(r.shadow, 'win_rate', 0.0, 100.0), '{:.1f}')}%, "
+        f"avg R {_fmt(_num(r.shadow, 'avg_r'), '{:+.3f}')}, "
+        f"PF {_fmt(_num(r.shadow, 'pf', 0.0))}. "
+        f"Shadow @≥60: "
+        f"n={_n(r.shadow60.get('n')) if isinstance(r.shadow60, dict) else 'n/a'}, "
+        f"avg R {_fmt(_num(r.shadow60, 'avg_r'), '{:+.3f}')}.",
     ]
-    if r.cost_r_mean is not None:
+    cost_mean = _num({"v": getattr(r, "cost_r_mean", None)}, "v", 0.0)
+    if cost_mean is not None:
         lines += [
             "",
             f"**Cost in R** (per simulated trade, cost / risk at the "
-            f"buffered stop): mean {r.cost_r_mean:.3f}R, median "
-            f"{r.cost_r_median:.3f}R, p90 {r.cost_r_p90:.3f}R. "
+            f"buffered stop): mean {cost_mean:.3f}R, median "
+            f"{_fmt(_num({'v': r.cost_r_median}, 'v', 0.0), '{:.3f}')}R, "
+            f"p90 {_fmt(_num({'v': r.cost_r_p90}, 'v', 0.0), '{:.3f}')}R. "
             f"For scale, the same $0.45 costs 0.022R on the swing "
             f"mode's H1 stops (VALIDATION.md).",
         ]
-        if r.exit_mix:
-            lines.append(
-                "Book exit mix: " + ", ".join(
-                    f"{k} {v:.1f}%" for k, v in sorted(r.exit_mix.items()))
-                + ".")
+        mix = r.exit_mix if isinstance(r.exit_mix, dict) else {}
+        parts = []
+        for k in sorted(mix, key=str):
+            v = _num({"v": mix[k]}, "v", 0.0, 100.0)
+            parts.append(f"{_line(k, 64)} {_fmt(v, '{:.1f}')}%")
+        if parts:
+            lines.append("Book exit mix: " + ", ".join(parts) + ".")
     lines.append("")
     return lines
 
@@ -107,37 +192,50 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         "## Phase→playbook routing (swing mode)",
         "",
         f"Matrix measured from the routing-OFF shadow book "
-        f"({st.n_signals_off} simulated signals, GC=F H1, "
-        f"{st.start} → {st.end}). Playbooks: **sweep_reversal** "
+        f"({_n(getattr(st, 'n_signals_off', None))} simulated "
+        f"signals, GC=F H1, "
+        f"{_line(getattr(st, 'start', '?'), 32)} → "
+        f"{_line(getattr(st, 'end', '?'), 32)}). Playbooks: "
+        f"**sweep_reversal** "
         f"(detector kind), **breakout** (continuation riding a fresh "
         f"BOS, age ≤ 5), **trend_continuation** (any other "
         f"continuation). Muting rule: avg R < 0 AND n ≥ "
-        f"{st.table.min_n if st.table else 30} → the playbook is "
-        f"capped at {st.table.cap if st.table else 59.0:.0f} in that "
-        f"phase.",
+        f"{_n(getattr(st.table, 'min_n', None)) if st.table else 30} "
+        f"→ the playbook is capped at "
+        f"{_fmt(_num({'v': getattr(st.table, 'cap', None)}, 'v', 0.0, 100.0), '{:.0f}') if st.table else '59'} "
+        f"in that phase.",
         "",
         "| Phase | " + " | ".join(
             f"{pb} n / win% / avg R" for pb in PLAYBOOKS) + " |",
         "|---|" + "---|" * len(PLAYBOOKS),
     ]
-    cells = st.cells
+    cells = st.cells if isinstance(st.cells, dict) else {}
+    muted_set = getattr(st.table, "muted", None) if st.table else None
+    if not isinstance(muted_set, (set, frozenset, list, tuple)):
+        muted_set = ()
     for ph in PHASE_GROUPS:
-        row = [f"| {ph}"]
+        row = [f"| {_md(ph)}"]
         for pb in PLAYBOOKS:
             c = cells.get((ph, pb))
-            if c is None or c.n == 0:
+            n = _count(getattr(c, "n", None)) if c is not None else None
+            if c is None or n == 0:
                 row.append("— (n=0)")
+            elif n is None:
+                row.append("— (n unknown)")
             else:
-                muted = st.table is not None and (ph, pb) in st.table.muted
+                muted = (ph, pb) in muted_set
                 row.append(
-                    f"{c.n} / {c.win_rate:.1f} / {c.avg_r:+.3f}"
+                    f"{n} / "
+                    f"{_fmt(_num({'v': c.win_rate}, 'v', 0.0, 100.0), '{:.1f}')} / "
+                    f"{_fmt(_num({'v': c.avg_r}, 'v'), '{:+.3f}')}"
                     + (" **MUTED**" if muted else ""))
         lines.append(" | ".join(row) + " |")
     lines += [
         "",
-        f"Signals emitted: OFF {st.n_signals_off} simulated, ON "
-        f"{st.n_signals_on} simulated (routing caps scores; it does "
-        f"not change the emitted set).",
+        f"Signals emitted: OFF "
+        f"{_n(getattr(st, 'n_signals_off', None))} simulated, ON "
+        f"{_n(getattr(st, 'n_signals_on', None))} simulated "
+        f"(routing caps scores; it does not change the emitted set).",
         "",
         "| Book | Trades | Win% | PF | Return | MaxDD | Sharpe | "
         "Avg R | Avg hold |",
@@ -147,10 +245,11 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         _book_row("Routing OFF @ ≥50", st.off_book50),
         _book_row("Routing ON @ ≥50", st.on_book50),
         "",
-        f"Shadow @≥60 avg R: OFF {_num(st.off_shadow60, 'avg_r'):+.3f} "
-        f"(n={st.off_shadow60.get('n', 0)}) → ON "
-        f"{_num(st.on_shadow60, 'avg_r'):+.3f} "
-        f"(n={st.on_shadow60.get('n', 0)}) "
+        f"Shadow @≥60 avg R: OFF "
+        f"{_fmt(_num(st.off_shadow60, 'avg_r'), '{:+.3f}')} "
+        f"(n={_n(st.off_shadow60.get('n')) if isinstance(st.off_shadow60, dict) else 'n/a'}) → ON "
+        f"{_fmt(_num(st.on_shadow60, 'avg_r'), '{:+.3f}')} "
+        f"(n={_n(st.on_shadow60.get('n')) if isinstance(st.on_shadow60, dict) else 'n/a'}) "
         f"— the ON shadow grade mechanically excludes the muted "
         f"cells from the ≥60 region, so it is not independent "
         f"evidence; the book comparison is the test.",

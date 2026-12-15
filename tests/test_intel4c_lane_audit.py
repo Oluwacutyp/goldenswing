@@ -390,7 +390,7 @@ def test_calibration_zero_eff_forged_collisions_priors():
         jc.episode_key({"situation_id": "1"})
     cal = {"cells": {"trend|with_bias": {
         "priors": {"continuation": 0.9, "reversal": 0.05,
-                   "chop": 0.05}, "eff_n": 10}}}
+                   "chop": 0.05}, "eff_n": 1000}}}
     p = jc.PriorsProvider(calibration=cal,
                           verdict={"verdict": "measured_wins"},
                           mode="calibrated")

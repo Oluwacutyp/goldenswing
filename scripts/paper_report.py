@@ -36,15 +36,22 @@ def main(argv: list[str] | None = None) -> int:
     journal = TradeJournal(path)
     stats = paper_book_stats(journal)
     per_pb = stats["per_playbook"]
-    if not any(s["trades"] for s in per_pb.values()):
+    if not isinstance(per_pb, dict) or not any(
+            isinstance(s, dict)
+            and isinstance(s.get("trades"), int)
+            and not isinstance(s.get("trades"), bool)
+            and s["trades"] > 0 for s in per_pb.values()):
         print(f"no paper opens in {_md(path)}")
         return 1
     print(f"paper journal: {_md(path)}")
     print(f"{'playbook':<18}{'trades':>8}{'win%':>7}{'+R':>9}"
           f"{'avgR':>8}{'PF':>7}{'pnl':>12}")
     total = 0
-    for pb, s in sorted(per_pb.items()):
-        if s["trades"] == 0:
+    for pb, s in sorted(per_pb.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(s, dict) or not isinstance(
+                s.get("trades"), int) \
+                or isinstance(s.get("trades"), bool) \
+                or s["trades"] <= 0:
             continue
         total += s["trades"]
         # Guarded formatters shared with /report: pf=None

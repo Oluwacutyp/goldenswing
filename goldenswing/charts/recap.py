@@ -75,7 +75,9 @@ def _render_daily_recap_mpl(stats: dict) -> bytes:
     drawdown = _model["drawdown"]
     limit = _model["drawdown_limit"]
     halted = _model["halted"]
-    halt_reason = stats.get("halt_reason")[:256] \
+    halt_reason = " ".join(
+        "".join(ch if ch.isprintable() else " "
+                for ch in stats.get("halt_reason")).split())[:256] \
         if isinstance(stats.get("halt_reason"), str) else ""
     has_target = _model["target"] is not None
     month_pct = (_model["target"] or {}).get("pct")

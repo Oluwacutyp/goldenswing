@@ -314,6 +314,7 @@ def build_calibration_pairs(records: list[dict],
     base = build_pairs(records, horizon_h=horizon_h)
     shadows: dict[tuple[str, str], dict] = {}
     directions: dict[tuple[str, str], Any] = {}
+    seen_shadow: set = set()
     for row in records:
         key = (_word(row.get("ts") or row.get("judged_ts"), 64),
                _word(row.get("playbook")))
@@ -321,9 +322,13 @@ def build_calibration_pairs(records: list[dict],
             continue  # empty identity joins nothing
         if row.get("type") in ("judgment", "judgment_shadow"):
             shadows.setdefault(key, row)
+            seen_shadow.add(key)
         elif row.get("type") == "judgment_reconciliation" \
+                and key in seen_shadow \
                 and row.get("horizon_h") == horizon_h \
                 and not isinstance(row.get("horizon_h"), bool):
+            # A reconciliation before its judgment is lookahead
+            # (journal4c): it sets no direction/cell either.
             # First reconciliation wins, as in build_pairs:
             # a later copy must not flip the direction/cell.
             directions.setdefault(key, row.get("direction"))
@@ -372,6 +377,24 @@ def build_calibration_pairs(records: list[dict],
     return out
 
 
+def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
+    """One candidate identity (ts, playbook) counts once:
+    copies under forged situation ids manufactured effective
+    n and holdout wins (journal4c).  Empty-identity rows keep
+    their coverage rows, as in build_pairs."""
+    seen: set = set()
+    out: list[dict] = []
+    for pair in pairs:
+        ident = (_word(pair.get("ts"), 64),
+                 _word(pair.get("playbook")))
+        if ident[0] and ident[1]:
+            if ident in seen:
+                continue
+            seen.add(ident)
+        out.append(pair)
+    return out
+
+
 # ------------------------------------------------------------ measurement
 def _cell_stats(pairs: list[dict]) -> dict[str, Any]:
     """Episode-collapsed rates + shrinkage for one pair set."""
@@ -400,19 +423,24 @@ def _cell_stats(pairs: list[dict]) -> dict[str, Any]:
 def calibrate(pairs: list[dict]) -> dict[str, Any]:
     """The calibration body over a pair set (the caller adds
     type/bar/run_id).  Pure: same pairs in, same body out."""
-    pairs = [p for p in pairs if isinstance(p, dict)] \
-        if isinstance(pairs, (list, tuple)) else []
+    pairs = _dedupe_pairs(
+        [p for p in pairs if isinstance(p, dict)]
+        if isinstance(pairs, (list, tuple)) else [])
     # Outcome is derived from realized_r, never believed:
     # a forged outcome with no realized R classifies nothing.
-    classed = [p for p in pairs
+    # The cell is derived from structure/rel_dir, never
+    # believed (journal4c): a forged cell string pooled a
+    # pair into a victim cell it was never judged in.
+    classed = [{**p, "cell": cell_key(p.get("structure"),
+                                       p.get("rel_dir"))}
+               for p in pairs
                if p.get("outcome") in OUTCOMES
                and classify_outcome(p.get("realized_r"))
-               == p.get("outcome")
-               and _word(p.get("cell"), 256)]
+               == p.get("outcome")]
     cells: dict[str, Any] = {}
     by_cell: dict[str, list[dict]] = {}
     for pair in classed:
-        by_cell.setdefault(_word(pair["cell"], 256), []).append(pair)
+        by_cell.setdefault(pair["cell"], []).append(pair)
     for key in sorted(by_cell):
         cells[key] = _cell_stats(by_cell[key])
     sub_cells: dict[str, Any] = {}
@@ -425,7 +453,7 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
             if not value:
                 continue
             groups.setdefault(
-                f"{_word(pair['cell'], 256)}@{dim}="
+                f"{pair['cell']}@{dim}="
                 f"{_escape_key_part(value)}",
                 []).append(pair)
         for key in sorted(groups):
@@ -523,7 +551,9 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     from is built ONLY from pairs at or before the boundary.
     """
     classed = sorted(
-        (p for p in pairs
+        (p for p in _dedupe_pairs(
+            [q for q in pairs if isinstance(q, dict)]
+            if isinstance(pairs, (list, tuple)) else [])
          if isinstance(p, dict)
          and p.get("outcome") in OUTCOMES
          and classify_outcome(p.get("realized_r"))
@@ -547,7 +577,10 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
         mode="calibrated")
     stated_rows: list[tuple[dict, str]] = []
     measured_rows: list[tuple[dict, str]] = []
-    seen_episodes: set = set()
+    # Episodes already in the eval calibration cannot score
+    # the holdout (journal4c): their outcomes priced the
+    # measured side — leakage, not evidence.
+    seen_episodes: set = {episode_key(p) for p in eval_pairs}
     for pair in holdout:
         # One episode = one holdout observation: 30 copies of
         # one situation cannot manufacture a measured win.
@@ -611,11 +644,26 @@ def _cell_servable(cell) -> tuple:
         return None, None
     priors = _priors(cell.get("priors"))
     eff_n = _eff_n(cell.get("eff_n"))
-    if priors is None or not eff_n:
+    if priors is None or not eff_n or eff_n < 1 \
+            or eff_n != int(eff_n):
+        # eff_n is an episode count: fractional/near-zero
+        # evidence served extreme measured priors (journal4c).
         return None, eff_n
     if "n" in cell and cell.get("n") is not None:
         n = _eff_n(cell.get("n"))
-        if n is None or n < eff_n:
+        if n is None or n < eff_n or n != int(n):
+            return None, eff_n
+    # Shrinkage-possible (journal4c): with N0=100 the served
+    # prior for each outcome lies between the stated rate
+    # pulled toward 0 and toward 1 by eff_n/(eff_n+N0).  A
+    # 0.98 prior at eff_n=1 is forged, however clean its
+    # distribution shape.  Tolerance covers 6dp rounding.
+    denom = eff_n + PRIOR_STRENGTH_N0
+    for name in OUTCOMES:
+        lo = PRIOR_STRENGTH_N0 * STATED_PRIORS[name] / denom
+        hi = (eff_n + PRIOR_STRENGTH_N0
+              * STATED_PRIORS[name]) / denom
+        if not lo - 0.002 <= priors[name] <= hi + 0.002:
             return None, eff_n
     return priors, eff_n
 
@@ -833,22 +881,26 @@ def _fold(state: dict, records: list[dict]) -> None:
     state["pairs"] = [p for p in state["pairs"]
                       if isinstance(p, dict)]
     shadows = state["shadows"]
-    for row in records:
-        if row.get("type") not in ("judgment", "judgment_shadow"):
-            continue
-        if not _word(row.get("ts"), 64) \
-                or not _word(row.get("playbook")):
-            continue  # empty identity joins nothing
-        key = _fold_key(row.get("ts"), row.get("playbook"))
-        if key not in shadows:
-            try:
-                shadows[key] = copy.deepcopy(row)
-            except Exception:  # noqa: BLE001, S112 - uncopyable
-                continue
+    # Single pass in journal order (journal4c): a
+    # reconciliation joins only a shadow already carried or
+    # recorded BEFORE it in this window.  The old two-pass
+    # fold joined an outcome recorded before its judgment —
+    # lookahead the other joins now refuse too.
     done_keys = []
     known = {_fold_key(p.get("ts"), p.get("playbook"))
              for p in state["pairs"]}
     for row in records:
+        if row.get("type") in ("judgment", "judgment_shadow"):
+            if not _word(row.get("ts"), 64) \
+                    or not _word(row.get("playbook")):
+                continue  # empty identity joins nothing
+            key = _fold_key(row.get("ts"), row.get("playbook"))
+            if key not in shadows and key not in known:
+                try:
+                    shadows[key] = copy.deepcopy(row)
+                except Exception:  # noqa: BLE001, S112
+                    continue
+            continue
         if row.get("type") != "judgment_reconciliation":
             continue
         if row.get("horizon_h") != HORIZON_H or isinstance(
@@ -918,7 +970,10 @@ def cycle(state: dict, records: list[dict], *, now=None,
     # Any stated damage degrades the cycle: a string/float/
     # bool damaged count was ignored and the damaged window
     # folded as clean (judge4a).
-    if damaged_lines not in (0, None):
+    if damaged_lines not in (0, None, False) and not (
+            isinstance(damaged_lines, str)
+            and damaged_lines.strip().lower() in (
+                "", "false", "0", "no", "none")):
         dc = state.get("damaged_cycles")
         state["damaged_cycles"] = (dc if isinstance(dc, int)
                                    and not isinstance(dc, bool)

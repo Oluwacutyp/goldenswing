@@ -215,7 +215,8 @@ def build_pairs(records: list[dict],
                if isinstance(r, dict)] \
         if isinstance(records, (list, tuple)) else []
     outcomes: dict[tuple[str, str], dict] = {}
-    for row in records:
+    outcome_idx: dict[tuple[str, str], int] = {}
+    for idx, row in enumerate(records):
         if row.get("type") != "judgment_reconciliation":
             continue
         hz = row.get("horizon_h")
@@ -227,7 +228,9 @@ def build_pairs(records: list[dict],
             continue  # empty identity joins nothing
         # First outcome wins; a later differing reconciliation
         # under the same key never rewrites it.
-        outcomes.setdefault(key, row)
+        if key not in outcomes:
+            outcomes[key] = row
+            outcome_idx[key] = idx
     # Duplicate judgment keys: identical rows (evaluation
     # passes carried + raw) are one candidate; a materially
     # different later verdict under one key is the ambiguous
@@ -244,8 +247,8 @@ def build_pairs(records: list[dict],
                _word(row.get("playbook")))
         j = row.get("judgment")
         j = j if isinstance(j, dict) else {}
-        sig = (j.get("decision"), j.get("expected_r"),
-               j.get("confidence"), row.get("gate_result"),
+        sig = (j.get("decision"), _fin(j.get("expected_r")),
+               _fin(j.get("confidence")), row.get("gate_result"),
                row.get("gate_order_result"),
                row.get("gate_reason_code"))
         if key in seen_judged:
@@ -273,6 +276,12 @@ def build_pairs(records: list[dict],
                _word(row.get("playbook")))
         outcome = outcomes.get(key) \
             if key[0] and key[1] else None
+        if outcome is not None and outcome_idx[key] < idx:
+            # Lookahead join (journal4c): an outcome recorded
+            # BEFORE the judgment it grades cannot have been
+            # produced by it — the pair stays pending, exactly
+            # as the calibration fold already treated it.
+            outcome = None
         if idx in loser_idx:
             outcome = {"_ambiguous": True}
         # Exact bounded R only: "2", True, NaN/inf, 10**400
@@ -368,6 +377,19 @@ def _mean(values: list[float]) -> float | None:
 def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     pairs = [p for p in pairs if isinstance(p, dict)] \
         if isinstance(pairs, (list, tuple)) else []
+    # One candidate identity counts once (journal4c):
+    # duplicated pair rows manufactured bar-clearing n.
+    seen_ids: set = set()
+    unique: list[dict] = []
+    for pair in pairs:
+        ident = (_word(pair.get("ts"), 64),
+                 _word(pair.get("playbook")))
+        if ident[0] and ident[1]:
+            if ident in seen_ids:
+                continue
+            seen_ids.add(ident)
+        unique.append(pair)
+    pairs = unique
     done = [p for p in pairs
             if not p.get("r_excluded")
             and _fin(p.get("realized_r")) is not None

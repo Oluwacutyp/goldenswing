@@ -111,9 +111,9 @@ def _exact_int(value) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return value if abs(value) <= 10 ** 15 else None
     if isinstance(value, float) and math.isfinite(value) \
-            and value.is_integer():
+            and value.is_integer() and abs(value) <= 10 ** 15:
         return int(value)
     return None
 
@@ -121,6 +121,18 @@ def _exact_int(value) -> int | None:
 def _count(value) -> int:
     n = _exact_int(value)
     return max(0, n) if n is not None else 0
+
+
+def _count_or_none(value):
+    n = _exact_int(value)
+    return n if n is not None and 0 <= n <= 10 ** 12 else None
+
+
+def _line(value, cap=300) -> str:
+    text = "".join(
+        ch if ch.isprintable() and ch not in "\u2028\u2029"
+        else " " for ch in str(value))
+    return " ".join(text.split()).replace("#", "＃")[:cap]
 
 
 def _clean_situation(situation) -> dict | None:
@@ -197,8 +209,8 @@ def classify_gap(config: dict, situation: dict | None
         readiness = state.get("readiness")
         if readiness is not None and readiness != "ready":
             return CLASS_DELIBERATE_DATA, (
-                f"per_tf.{tf}.readiness is "
-                f"'{readiness}' in the latest situation — "
+                f"per_tf.{_line(tf, 64)}.readiness is "
+                f"'{_line(readiness, 64)}' in the latest situation — "
                 "the configuration's own timeframe cannot "
                 "currently be read")
         if any(m == tf or m.startswith(f"{tf}:")
@@ -246,6 +258,8 @@ def _snapshot(state: dict, *, situation: dict | None,
     counts = {CLASS_DELIBERATE_DATA: 0,
               CLASS_DELIBERATE_NEWS: 0, CLASS_UNWATCHED: 0}
     for key in sorted(episodes, key=str):
+        if not isinstance(key, str):
+            continue
         ep = _dict(episodes[key])
         if ep.get("status") != "open":
             continue
@@ -267,7 +281,7 @@ def _snapshot(state: dict, *, situation: dict | None,
                 "classification_basis"),
         })
     open_rows.sort(key=lambda row: (
-        -(row["age_hours"] or 0.0), row["config_key"]))
+        -(row["age_hours"] or 0.0), str(row["config_key"])))
     coverage = None
     situation = _clean_situation(situation)
     if situation is not None:
@@ -275,6 +289,14 @@ def _snapshot(state: dict, *, situation: dict | None,
         live = _clean_live(live)
         rows = []
         covered_n = 0
+        seen_keys = set()
+        deduped = []
+        for config in configs:   # same key twice: one config
+            if config["key"] in seen_keys:
+                continue
+            seen_keys.add(config["key"])
+            deduped.append(config)
+        configs = deduped
         for config in configs:
             covering = sorted({
                 str(sc.get("family") or "?")
@@ -343,7 +365,10 @@ def cycle(*, state: dict, records: list[dict], now=None,
         state["responses"] = {}
     situation = _clean_situation(situation)
     live = _clean_live(live)
-    if _count(damaged_lines):
+    damaged_n = _count_or_none(damaged_lines)
+    if damaged_n is None or damaged_n:
+        # Junk damage count is damage unknown: fail closed,
+        # fold nothing — never read a torn window as clean.
         state["damaged_cycles"] = _count(
             state.get("damaged_cycles")) + 1
         return None
@@ -360,7 +385,7 @@ def cycle(*, state: dict, records: list[dict], now=None,
         if not key:
             continue
         existing = episodes.get(key)
-        if existing is not None \
+        if isinstance(existing, dict) \
                 and existing.get("status") == "open":
             continue  # one open episode per configuration
         config = copy.deepcopy(_dict(row.get("configuration")))
@@ -391,7 +416,7 @@ def cycle(*, state: dict, records: list[dict], now=None,
         present = {config["key"]: config
                    for config in _configurations(situation)}
         for key, ep in list(episodes.items()):
-            if ep.get("status") != "open":
+            if not isinstance(ep, dict) or ep.get("status") != "open":
                 continue
             config = present.get(key)
             if config is None or _covered(config, live):
@@ -498,11 +523,20 @@ def render_lines(state: dict) -> list[str]:
     lines = []
     coverage = _dict(snap.get("coverage"))
     if coverage:
-        lines.append(
-            f"coverage (Pass 9): {coverage.get('covered')} "
-            f"of {coverage.get('configurations')} situation "
-            f"configurations covered by a live scenario · "
-            f"{coverage.get('uncovered')} uncovered")
+        cov = _count_or_none(coverage.get("covered"))
+        total = _count_or_none(coverage.get("configurations"))
+        unc = _count_or_none(coverage.get("uncovered"))
+        if cov is None or total is None or unc is None \
+                or cov > total or unc != total - cov:
+            lines.append(
+                "coverage (Pass 9): covered count unknown "
+                "(inconsistent coverage snapshot)")
+        else:
+            lines.append(
+                f"coverage (Pass 9): {cov} "
+                f"of {total} situation "
+                f"configurations covered by a live scenario · "
+                f"{unc} uncovered")
     else:
         lines.append(
             "coverage (Pass 9): no situation read on the "
@@ -517,27 +551,40 @@ def render_lines(state: dict) -> list[str]:
     _gaps = snap.get("open_gaps")
     gaps = [g for g in _gaps if isinstance(g, dict)] \
         if isinstance(_gaps, (list, tuple)) else []
+    by_class = [_count_or_none(counts.get(k)) for k in (
+        CLASS_UNWATCHED, CLASS_DELIBERATE_DATA,
+        CLASS_DELIBERATE_NEWS)]
+    closed_n = _count_or_none(snap.get("closed_total"))
+    episodes_n = _count_or_none(snap.get("episodes_total"))
+    if any(v is None for v in by_class) \
+            or sum(by_class) != len(gaps):
+        class_txt = "class counts unknown"
+    else:
+        class_txt = (f"{by_class[0]} unwatched, "
+                     f"{by_class[1]} deliberate data, "
+                     f"{by_class[2]} deliberate news")
+    if closed_n is None or episodes_n is None \
+            or closed_n > episodes_n:
+        closed_txt = "episodes closed so far: unknown"
+    else:
+        closed_txt = (f"episodes closed so far: "
+                      f"{closed_n} of {episodes_n}")
     lines.append(
-        f"  open gaps: {len(gaps)} "
-        f"({_count(counts.get(CLASS_UNWATCHED))} unwatched, "
-        f"{_count(counts.get(CLASS_DELIBERATE_DATA))} deliberate "
-        f"data, {_count(counts.get(CLASS_DELIBERATE_NEWS))} "
-        f"deliberate news) · episodes closed so far: "
-        f"{_count(snap.get('closed_total'))} of "
-        f"{_count(snap.get('episodes_total'))}")
+        f"  open gaps: {len(gaps)} ({class_txt}) · {closed_txt}")
     for gap in gaps:
         age = gap.get("age_hours")
         age_ok = isinstance(age, (int, float)) \
             and not isinstance(age, bool) \
-            and math.isfinite(age) and age >= 0
+            and math.isfinite(age) and 0 <= age <= 1e6
         age_txt = f"{age:.1f}h old" if age_ok \
             else "age unmeasured"
+        cls = gap.get("classification")
         lines.append(
-            f"  {gap.get('label')}: "
-            f"{_CLASS_PLAIN.get(gap.get('classification'), gap.get('classification'))}"
+            f"  {_line(gap.get('label') or 'gap', 200)}: "
+            f"{_CLASS_PLAIN.get(cls, 'unknown class')}"
             f" · {age_txt}")
         lines.append(
-            f"    {gap.get('classification_basis') or ''}")
+            f"    {_line(gap.get('classification_basis') or '')}")
         response = _dict(snap.get("gap_responses")).get(
             gap.get("config_key")
             if isinstance(gap.get("config_key"), str) else "")
@@ -552,11 +599,11 @@ def _response_line(response: dict) -> str:
     response = _dict(response)
     status = response.get("status")
     if status == _response.STATUS_STANDING_ASIDE:
-        return response.get("reason") or "standing aside"
+        return _line(response.get("reason") or "standing aside")
     if status == _response.STATUS_UNTEMPLATED:
-        return response.get("reason") or "no detector yet"
+        return _line(response.get("reason") or "no detector yet")
     detector = _dict(response.get("detector"))
-    key = detector.get("detector_key") or "detector"
+    key = _line(detector.get("detector_key") or "detector", 200)
     if status == _response.STATUS_PROPOSED:
         return (f"detector {key} proposed — evaluation "
                 "pending (no situation stream supplied)")
@@ -571,16 +618,18 @@ def _response_line(response: dict) -> str:
                 f"{_count(evaluation.get('excluded_no_reference'))} "
                 "no reference)")
     hit_rate = evaluation.get("hit_rate")
-    rate_txt = f"{hit_rate:.2f}" \
-        if isinstance(hit_rate, (int, float)) \
+    hits = _count_or_none(evaluation.get("hits"))
+    rate_ok = isinstance(hit_rate, (int, float)) \
         and not isinstance(hit_rate, bool) \
-        and math.isfinite(hit_rate) else "n/a"
+        and math.isfinite(hit_rate) and 0.0 <= hit_rate <= 1.0 \
+        and hits is not None and hits <= evaluated
+    rate_txt = f"{hit_rate:.2f}" if rate_ok else "n/a"
     def _atr(v):
         return f"{v:.2f}" if isinstance(v, (int, float)) \
             and not isinstance(v, bool) \
-            and math.isfinite(v) else "n/a"
+            and math.isfinite(v) and abs(v) <= 1e6 else "n/a"
     return (f"detector {key}: "
-            f"{_count(evaluation.get('hits'))}/{evaluated} "
+            f"{hits if hits is not None and hits <= evaluated else 'unknown'}/{evaluated} "
             f"hit (rate {rate_txt}) · mean "
             f"{_atr(evaluation.get('mean_favourable_atr'))} ATR "
             "favourable, "

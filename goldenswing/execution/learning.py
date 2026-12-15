@@ -20,6 +20,7 @@ is JSONL: one object per line, append-only, human-readable.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -63,9 +64,61 @@ def _identity_key(value) -> str | None:
     each other); anything else joins on its string form, so
     123 and "123" are one trade in every fold and an
     unhashable id from a corrupt line cannot crash the book."""
-    if value is None or (isinstance(value, str) and not value):
+    if value is None or isinstance(value, bool) or (
+            isinstance(value, str) and not value) or (
+            isinstance(value, float)
+            and not math.isfinite(value)):
+        # Bool/NaN/inf is no identity (journal4c): True joined
+        # True and every NaN id joined every other NaN id.
         return None
     return str(value)
+
+
+def _check_str_keys(value, _seen=None) -> None:
+    """JSON object keys are strings: {1: "a", "1": "b"} wrote
+    duplicate wire keys and read back as only one of them —
+    the returned record was not the persisted record
+    (journal4a, same rule as the deterministic journal)."""
+    if _seen is None:
+        _seen = set()
+    if id(value) in _seen:
+        return
+    if isinstance(value, dict):
+        _seen.add(id(value))
+        for key, sub in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    "journal record keys must be str, got "
+                    f"{type(key).__name__}")
+            _check_str_keys(sub, _seen)
+    elif isinstance(value, (list, tuple)):
+        _seen.add(id(value))
+        for sub in value:
+            _check_str_keys(sub, _seen)
+
+
+def _reject_constant(token):
+    raise ValueError(f"non-strict JSON constant {token!r}")
+
+
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _loads_record(raw: bytes):
+    """Strict record parse: bare NaN/Infinity tokens and
+    duplicate keys are corrupt lines, never records — lenient
+    json.loads read NaN back as poison and duplicate keys
+    last-wins, so a forged line could carry two r_net values
+    and every reader picked the second (journal4a)."""
+    return json.loads(raw.decode("utf-8-sig"),
+                      parse_constant=_reject_constant,
+                      object_pairs_hook=_no_duplicate_keys)
 
 
 class TradeBookFold:
@@ -360,6 +413,7 @@ class TradeJournal:
             raise TypeError(
                 f"journal record must be a dict, "
                 f"got {type(record).__name__}")
+        _check_str_keys(record)
         # The returned record is the persisted record:
         # non-finite values are null in both, never NaN in
         # memory beside null on disk.
@@ -391,15 +445,10 @@ class TradeJournal:
             return cached[1]
         prev = "0" * 16
         if size:
-            # Read only the tail: the last non-empty line.
-            with self.path.open("rb") as fh:
-                fh.seek(max(0, size - 262144))
-                tail = fh.read()
-            lines = [ln for ln in tail.splitlines() if ln.strip()]
-            if lines:
-                last = lines[-1].strip()
+            last = self._last_complete_line(size)
+            if last:
                 try:
-                    rec = json.loads(last.decode("utf-8-sig"))
+                    rec = _loads_record(last)
                 except (UnicodeDecodeError, ValueError):
                     rec = None
                 if isinstance(rec, dict) and isinstance(
@@ -409,6 +458,44 @@ class TradeJournal:
                     prev = hashlib.sha256(last).hexdigest()[:16]
         _CHAIN_TAILS[key] = (fingerprint, prev)
         return prev
+
+    def _last_complete_line(self, size: int) -> bytes:
+        """The last non-empty newline-terminated line, however
+        long, or b"" when there is none.
+
+        A fixed 256KB tail window read a longer final record
+        as a fragment and hashed the fragment as prev — the
+        next record forked the chain after every restart
+        (journal4a).  A torn final fragment (no newline) is
+        NOT a record: append_jsonl terminates it as one bad
+        line, so prev must come from the last complete line
+        before it, or the new record chains from the fragment
+        and verify counts two breaks for one tear."""
+        with self.path.open("rb") as fh:
+            def prev_newline(end: int) -> int:
+                pos = end
+                while pos > 0:
+                    take = min(65536, pos)
+                    pos -= take
+                    fh.seek(pos)
+                    idx = fh.read(take).rfind(b"\n")
+                    if idx != -1:
+                        return pos + idx
+                return -1
+
+            fh.seek(size - 1)
+            if fh.read(1) == b"\n":
+                end = size
+            else:
+                end = prev_newline(size) + 1  # drop torn fragment
+            while end > 0:
+                start = prev_newline(end - 1) + 1
+                fh.seek(start)
+                line = fh.read(end - start).strip()
+                if line:
+                    return line
+                end = start
+        return b""
 
     def _append_chained(self, record: dict) -> dict:
         prev = self._chain_prev()
@@ -459,7 +546,7 @@ class TradeJournal:
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line.decode("utf-8-sig"))
+                    rec = _loads_record(line)
                 except (UnicodeDecodeError, ValueError):
                     rec = None
                 if prev is None:
@@ -589,7 +676,7 @@ class TradeJournal:
                     if not line:
                         continue
                     try:
-                        rec = json.loads(line.decode("utf-8-sig"))
+                        rec = _loads_record(line)
                     except (UnicodeDecodeError, ValueError):
                         bad += 1
                         continue
@@ -656,53 +743,61 @@ class TradeJournal:
             size = self.path.stat().st_size
         except OSError:
             return []
-        # Read backwards in blocks until n newlines are found.
-        block = 65536
-        data = b""
-        pos = size
-        newlines = 0
+        # Walk lines backwards until n RECORDS are found:
+        # blank/bad trailing lines used to consume tail slots
+        # (last n lines, not last n records), and a complete
+        # final record with no trailing newline was dropped
+        # while iter_records yielded it (journal4a).  A torn
+        # fragment simply fails to parse and counts bad.
         try:
             fh = self.path.open("rb")
         except FileNotFoundError:
             return []
-        with fh:
-            while pos > 0 and newlines <= n:
-                take = min(block, pos)
-                pos -= take
-                fh.seek(pos)
-                chunk = fh.read(take)
-                data = chunk + data
-                newlines += chunk.count(b"\n")
-        lines = data.split(b"\n")
-        # The first element is a partial line (cut mid-record)
-        # unless we read from offset 0 — drop it; the tail is
-        # still complete (the last n full lines are intact).
-        if pos > 0:
-            lines = lines[1:]
-        # A torn final line (an append in progress, no trailing
-        # newline) is not a record — drop it like iter_records.
-        # A trailing newline's empty split element is not a
-        # record either: keeping it made lines[-n:] return
-        # n-1 records, always.
-        if lines:
-            lines = lines[:-1]
         out: list[dict] = []
         bad = 0
-        for raw in lines[-n:]:
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line.decode("utf-8-sig"))
-            except (UnicodeDecodeError, ValueError):
-                bad += 1
-                continue
-            if not isinstance(rec, dict):
-                bad += 1
-                continue
-            out.append(rec)
+        with fh:
+            for raw in self._lines_backward(fh, size):
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = _loads_record(line)
+                except (UnicodeDecodeError, ValueError):
+                    bad += 1
+                    continue
+                if not isinstance(rec, dict):
+                    bad += 1
+                    continue
+                out.append(rec)
+                if len(out) >= n:
+                    break
+        out.reverse()
         self.last_read_bad_lines = bad
         return out
+
+    @staticmethod
+    def _lines_backward(fh, size: int):
+        """Yield lines (no newline) last-to-first, one line in
+        memory at a time, reading backwards in blocks."""
+        pieces: list[bytes] = []
+        pos = size
+        while pos > 0:
+            take = min(65536, pos)
+            pos -= take
+            fh.seek(pos)
+            chunk = fh.read(take)
+            start = len(chunk)
+            while start > 0:
+                idx = chunk.rfind(b"\n", 0, start)
+                if idx == -1:
+                    pieces.append(chunk[:start])
+                    break
+                segment = chunk[idx + 1:start]
+                yield segment + b"".join(reversed(pieces))
+                pieces = []
+                start = idx
+        if pieces:
+            yield b"".join(reversed(pieces))
 
     # ------------------------------------------- incremental index
     @property
@@ -779,14 +874,20 @@ class TradeJournal:
             # two agree on append-ordered journals, and max-ts
             # stays right when they do not).
             cur = into["last_open"]
-            if cur is None or (rec.get("ts") or "") > (
-                    cur.get("ts") or ""):
+            # Only str ts compares: a numeric/dict ts from a
+            # corrupt line raised TypeError against the str
+            # incumbent and wedged the index not-ready forever
+            # (journal4a).  Non-str ts sorts as absent.
+            ts = rec.get("ts")
+            cur_ts = cur.get("ts") if cur is not None else None
+            if cur is None or (ts if isinstance(ts, str) else "") > (
+                    cur_ts if isinstance(cur_ts, str) else ""):
                 into["last_open"] = rec
         elif rtype == "evaluation" and rec.get("kind") in (
                 None, "playbook_eval"):
             name = rec.get("playbook")
-            if name:
-                into["latest_eval"][str(name)] = rec
+            if isinstance(name, str) and name:
+                into["latest_eval"][name] = rec
         for sub in list(self._index_subscribers):
             fn = getattr(sub, "index_record", None)
             if callable(fn):
@@ -825,7 +926,7 @@ class TradeJournal:
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line.decode("utf-8-sig"))
+                    rec = _loads_record(line)
                 except (UnicodeDecodeError, ValueError):
                     bad += 1
                     continue
@@ -852,7 +953,14 @@ class TradeJournal:
         not-ready and the caller falls back.
         """
         try:
-            deadline = time.monotonic() + max(0.0, wait_s)
+            # NaN wait_s made the deadline NaN and the wait
+            # loop never expired while another thread built
+            # (journal4a); degenerate waits are no wait.
+            if isinstance(wait_s, bool) or not isinstance(
+                    wait_s, (int, float)) \
+                    or not math.isfinite(wait_s):
+                wait_s = 0.0
+            deadline = time.monotonic() + max(0.0, float(wait_s))
             while True:
                 with self._index_lock:
                     if not self._index_building:
@@ -966,21 +1074,23 @@ class TradeJournal:
         return self._index_bad_lines
 
     def index_last_record(self) -> dict | None:
-        return self._index_last_record
+        return copy.deepcopy(self._index_last_record)
 
     def index_last_open(self) -> dict | None:
-        return self._index_last_open
+        return copy.deepcopy(self._index_last_open)
 
     def index_closed_trades(self) -> list[dict]:
         """Joined closed trades, in close order (callers sort
         by closed_ts when they need it — the full-scan helper
         sorts, and the index returns the same list)."""
-        return list(self._index_closed)
+        # Deep copies (journal4c): mutating a returned row
+        # rewrote the index every later reader served.
+        return copy.deepcopy(self._index_closed)
 
     def index_open_positions(self) -> list[dict]:
         """Opens with no matching close, in open order (closed
         opens are dropped from the index at close)."""
-        return list(self._index_opens.values())
+        return copy.deepcopy(list(self._index_opens.values()))
 
     def index_closed_total(self) -> int:
         return self._index_closed_total
@@ -990,11 +1100,11 @@ class TradeJournal:
 
     def index_opens(self) -> dict:
         """alert_id -> open record (every open, closed or not)."""
-        return dict(self._index_opens)
+        return copy.deepcopy(self._index_opens)
 
     def index_latest_evaluations(self) -> dict:
         """playbook -> newest evaluation record."""
-        return dict(self._index_latest_eval)
+        return copy.deepcopy(self._index_latest_eval)
 
     def performance(self) -> "PerformanceBook":
         return PerformanceBook(self.iter_records())
@@ -1035,6 +1145,11 @@ def _stats(rows: list[dict]) -> dict:
     }
 
 
+def _label(value, default: str = "unknown") -> str:
+    return value[:256] if isinstance(value, str) and value \
+        else default
+
+
 class PerformanceBook:
     """Closed trades joined from journal records, with aggregates."""
 
@@ -1052,17 +1167,20 @@ class PerformanceBook:
             if not isinstance(r, dict):
                 continue
             if r.get("type") == "skip":
-                self.skips.append(r)
+                self.skips.append(copy.deepcopy(r))
                 continue
             o = fold.add(r)
             if o is None:
                 continue
             self.rows.append({
                 "alert_id": r.get("alert_id"),
-                "phase": o.get("phase", "unknown"),
-                "playbook": o.get("playbook", "unknown"),
-                "mode": o.get("mode", "unknown"),
-                "source": o.get("source", "unknown"),
+                # Labels are words or honestly unknown: a
+                # list/dict label rode into rows and aggregate
+                # keys as its repr (journal4c).
+                "phase": _label(o.get("phase")),
+                "playbook": _label(o.get("playbook")),
+                "mode": _label(o.get("mode")),
+                "source": _label(o.get("source")),
                 "direction": (o.get("direction")
                               if o.get("direction") in (1, -1)
                               and not isinstance(
@@ -1071,7 +1189,7 @@ class PerformanceBook:
                 "score": _to_float(o.get("score")),
                 "r_net": r_or_none(r.get("r_net")),
                 "pnl_money": pnl_or_none(r.get("pnl_money")),
-                "reason": r.get("reason", ""),
+                "reason": _label(r.get("reason"), ""),
                 "hold_bars": _to_int(r.get("hold_bars")),
             })
         self.duplicate_opens = fold.duplicate_opens
@@ -1080,7 +1198,14 @@ class PerformanceBook:
     def aggregate(self) -> dict:
         groups: dict[str, list[dict]] = {}
         for row in self.rows:
-            key = f"{row['phase']} × {row['playbook']} × {row['mode']}"
+            # Escape the separator in each part: forged labels
+            # ("x × y"/"z" vs "x"/"y × z") pooled two cells
+            # into one aggregate key (journal4c).  Ordinary
+            # labels keep the historical key spelling.
+            parts = [str(row[k]).replace("%", "%25")
+                     .replace("×", "%D7")
+                     for k in ("phase", "playbook", "mode")]
+            key = " × ".join(parts)
             groups.setdefault(key, []).append(row)
         return {
             "overall": _stats(self.rows),
@@ -1098,40 +1223,49 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     forecaster retrain consumes.  Label = 1 when the trade made money,
     with the realised R kept alongside — ranking and sizing models
     want the R, classifiers want the label.  Returns rows written."""
-    # Materialize once: records may be a generator, and the
-    # book fold + open lookup must see the SAME records.
-    records = [r for r in records if isinstance(r, dict)]
-    book = PerformanceBook(records)
-    opens: dict = {}
-    for r in records:
-        if r.get("type") == "open":
-            key = _identity_key(r.get("alert_id"))
-            if key is not None:
-                opens.setdefault(key, r)
-    path = Path(path)
+    # One fold pass (journal4c): each graded close joins the
+    # open the fold actually paired it with.  The old global
+    # first-open lookup gave a reused id's second trade the
+    # FIRST trade's features and a close recorded before its
+    # open the FUTURE open's features — lookahead samples a
+    # retrain then learned from.  A close with no joined open
+    # has no features and exports no sample.
+    fold = TradeBookFold()
     lines = []
-    for row in book.rows:
-        if row["r_net"] is None:
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        o = fold.add(r)
+        if o is None or not o:
+            continue
+        r_net = r_or_none(r.get("r_net"))
+        if r_net is None:
             # Unknown outcome: no label exists.  Exporting it
             # as label 0 / r 0.0 fabricates a losing example
             # the retrain then learns from.
             continue
-        o = opens.get(_identity_key(row["alert_id"]), {})
         features = o.get("features")
         features = dict(features) if isinstance(features, dict) \
             else {}
         if not features:
-            features = {"score": row["score"],
-                        "direction": row["direction"],
-                        "phase": row["phase"],
-                        "playbook": row["playbook"],
-                        "mode": row["mode"]}
+            direction = o.get("direction")
+            features = {
+                "score": _to_float(o.get("score")),
+                "direction": (direction
+                              if direction in (1, -1)
+                              and not isinstance(direction, bool)
+                              else 0),
+                "phase": _label(o.get("phase")),
+                "playbook": _label(o.get("playbook")),
+                "mode": _label(o.get("mode"))}
         lines.append(json.dumps(sanitize_finite({
-            "alert_id": row["alert_id"], "features": features,
-            "label": 1 if row["r_net"] > 0 else 0,
-            "r_net": row["r_net"], "pnl_money": row["pnl_money"],
+            "alert_id": r.get("alert_id"), "features": features,
+            "label": 1 if r_net > 0 else 0,
+            "r_net": r_net,
+            "pnl_money": pnl_or_none(r.get("pnl_money")),
         }), allow_nan=False, default=str))
     # Atomic: a crash mid-export never leaves a torn file
     # where the previous complete export stood.
-    atomic_write_text(path, "".join(line + "\n" for line in lines))
+    atomic_write_text(Path(path),
+                      "".join(line + "\n" for line in lines))
     return len(lines)

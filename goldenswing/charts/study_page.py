@@ -938,11 +938,21 @@ def build_bento_model(stats: dict, *, kind: str,
         raise ValueError(f"unknown bento kind {kind!r}")
     if not isinstance(stats, dict):
         stats = {}
-    day = stats.get("day") if isinstance(stats.get("day"), str) \
-        else ""
+    def _line(v, cap=200):
+        if not isinstance(v, str):
+            return ""
+        text = "".join(
+            ch if ch.isprintable() and ch not in "\u2028\u2029"
+            else " " for ch in v)
+        return " ".join(text.split())[:cap]
+    day = _line(stats.get("day"), 64)
     pnl_raw = stats.get("pnl")
     pnl = _bento_fin(pnl_raw)
-    pnl_known = pnl is not None or pnl_raw is None
+    # Absent P&L is the real zero ONLY with no closes; with
+    # closes it is unknown money, never +0.00.
+    _trades_raw = _bento_count(stats.get("trades"))
+    pnl_known = pnl is not None or (
+        pnl_raw is None and not _trades_raw)
     if pnl is None:
         pnl = 0.0
     r_net = _bento_fin(stats.get("r_net"))
@@ -957,32 +967,37 @@ def build_bento_model(stats: dict, *, kind: str,
         win_rate = None
     if not trades:
         win_rate = None
+    # Fully decided book: the rate must match W/L counts.
+    if win_rate is not None and trades \
+            and wins + losses == trades \
+            and abs(win_rate - 100.0 * wins / trades) > 1.0:
+        win_rate = None
     open_positions = _bento_count(stats.get("open_positions"))
     equity = _bento_fin(stats.get("equity"))
     balance = _bento_fin(stats.get("balance"))
-    currency = stats.get("currency") \
-        if isinstance(stats.get("currency"), str) else ""
+    currency = _line(stats.get("currency"), 16)
     drawdown = _bento_fin(stats.get("drawdown_pct"))
-    if drawdown is not None and drawdown < 0:
+    if drawdown is not None and not 0.0 <= drawdown <= 1.0:
         drawdown = None
     limit = _bento_fin(stats.get("drawdown_limit"))
     if limit is None or not 0.0 < limit <= 1.0:
         limit = 0.15
     halted = stats.get("halted") is True
-    halt_reason = stats.get("halt_reason") \
-        if isinstance(stats.get("halt_reason"), str) else ""
+    halt_reason = _line(stats.get("halt_reason"), 200)
     target = _bento_fin(stats.get("monthly_target"))
     if target is not None and target <= 0:
         target = None
     month_pnl = _bento_fin(stats.get("month_pnl"))
     month_pct = _bento_fin(stats.get("month_pct"))
-    month_label = stats.get("month_label") \
-        if isinstance(stats.get("month_label"), str) else ""
+    month_label = _line(stats.get("month_label"), 32)
     if not pnl_known:
         pnl_sub = "P&L unavailable — journal read corrupt"
     elif trades:
         r_txt = f"{r_net:+.2f}R · " if r_net is not None else ""
         pnl_sub = f"{r_txt}{trades} closed · {wins}W / {losses}L"
+        _pnl_unk = _bento_count(stats.get("pnl_unknown")) or 0
+        if _pnl_unk:
+            pnl_sub += f" · {_pnl_unk} PnL unknown excluded"
     else:
         pnl_sub = "no closed trades — nothing realized"
     if currency:

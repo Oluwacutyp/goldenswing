@@ -25,7 +25,8 @@ def test_stats_junk_rows_and_pf_undefined():
     s = R._stats([None, "x", {"r_net": True, "pnl_money": True},
                   {"r_net": "2.5", "pnl_money": "10"}])
     assert s["trades"] == 2 and s["r_unknown"] == 2
-    assert s["pnl_unknown"] == 2 and s["total_pnl"] == 0.0
+    # journal4b: all-unknown PnL total is undefined, not $0
+    assert s["pnl_unknown"] == 2 and s["total_pnl"] is None
     assert s["pf"] is None  # no wins, no losses: undefined
     assert R._stats([_t(0.0, 0.0)])["pf"] is None
     assert R._stats([_t(1.0)])["pf"] == INF  # wins, no losses
@@ -190,8 +191,11 @@ def test_coverage_cycle_and_render_total():
                   "configuration": "junk",
                   "first_seen_ts": "2030-01-01T00:00:00+00:00"}],
         now="2026-12-12T00:00:00+00:00",
-        situation="junk", live="junk", damaged_lines="x")
+        situation="junk", live="junk", damaged_lines=0)
     assert out is not None
+    # journal4b: junk damage count fails closed, folds nothing
+    assert C.cycle(state=C.new_state(), records=[],
+                   damaged_lines="x") is None
     assert out["open_by_class"][C.CLASS_UNWATCHED] == 1
     assert out["open_gaps"][0]["age_hours"] is None
     lines = C.render_lines(state)

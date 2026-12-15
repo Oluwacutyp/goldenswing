@@ -129,9 +129,13 @@ def _repair_torn_tail(journal_path: str) -> None:
             idx = tail.rfind(b"\n")
             if idx != -1:
                 f.truncate(end - window + idx + 1)
+                f.flush()
+                os.fsync(f.fileno())
                 return
             end -= window
         f.truncate(0)  # no complete line anywhere
+        f.flush()
+        os.fsync(f.fileno())
 
 
 @contextmanager
@@ -154,7 +158,13 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     # relative and an absolute path must share ONE hold key —
     # two spellings made a nested same-thread transaction flock
     # against itself and deadlock (concurrency lane).
-    journal_path = os.path.abspath(journal_path)
+    # realpath, not abspath: a symlinked spelling of the same
+    # journal took a DIFFERENT lock file, so two writers
+    # derived duplicate seqs concurrently (journal4a).
+    # Device/ADS paths fail closed like every journal seam.
+    from goldenswing.state_io import validate_state_path
+    journal_path = os.path.realpath(str(validate_state_path(
+        journal_path, what="journal path")))
     lock_path = journal_path + ".lock"
     os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
     key = _key(lock_path)
@@ -252,9 +262,17 @@ def call_with_timeout(fn, timeout_s, *, label="call"):
     Python 3 appends the re-raise frame to the worker's original
     __traceback__, so the true origin is preserved, not masked.
     """
+    if not callable(fn):
+        raise TypeError("fn must be callable")
+    if isinstance(timeout_s, bool) or not isinstance(
+            timeout_s, (int, float)):
+        # ValueError is this API's documented contract.
+        raise ValueError(  # noqa: TRY004
+            f"timeout_s must be positive, got {timeout_s!r}")
     try:
         timeout_s = float(timeout_s)
-    except (TypeError, ValueError):
+    except OverflowError:
+        # float(10**400) crashed untyped (journal4a).
         raise ValueError(
             f"timeout_s must be positive, got {timeout_s!r}") from None
     if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -318,19 +336,47 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         raise TypeError(
             f"journal record must be a dict, "
             f"got {type(record).__name__}")
+
+    def check_keys(value, seen=None):
+        # {1: "a", "1": "b"} wrote duplicate wire keys and
+        # read back as one (journal4a).
+        if seen is None:
+            seen = set()
+        if id(value) in seen:
+            return
+        if isinstance(value, dict):
+            seen.add(id(value))
+            for key, sub in value.items():
+                if not isinstance(key, str):
+                    raise TypeError(
+                        "journal record keys must be str, got "
+                        f"{type(key).__name__}")
+                check_keys(sub, seen)
+        elif isinstance(value, (list, tuple)):
+            seen.add(id(value))
+            for sub in value:
+                check_keys(sub, seen)
+
+    check_keys(record)
+    from goldenswing.state_io import validate_state_path
+    journal_path = str(validate_state_path(
+        journal_path, what="journal path"))
     os.makedirs(os.path.dirname(os.path.abspath(journal_path)), exist_ok=True)
     with journal_transaction(journal_path):
         seq = _journal_length(journal_path) + 1
-        record["seq"] = seq
+        # Stamp a copy: the caller's record claimed a seq
+        # even when the write then failed (journal4a).
+        stamped = {**record, "seq": seq}
         with open(journal_path, "a", encoding="utf-8", errors="replace") as f:
             # Strict JSON like every other journal seam: a NaN
             # field wrote a bare NaN token strict readers reject,
             # losing the whole record (conc4a).
             from goldenswing.finite import sanitize_finite
-            f.write(json.dumps(sanitize_finite(record),
+            f.write(json.dumps(sanitize_finite(stamped),
                                allow_nan=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
+    record["seq"] = seq
     return seq
 
 
@@ -481,7 +527,29 @@ def run_tick_guarded(journal_path: str, tick_fn, *,
     and healed by the next tick — not an error, so this returns normally
     rather than raising.
     """
-    for attempt in range(max(1, retry_attempts)):
+    # Degenerate policy args crashed untyped inside range()/
+    # sleep() or alerted every tick (journal4a).
+    if not callable(tick_fn):
+        raise TypeError("tick_fn must be callable")
+    if isinstance(retry_attempts, bool) or not isinstance(
+            retry_attempts, int) or retry_attempts < 1:
+        raise ValueError(
+            f"retry_attempts must be an exact int >= 1, "
+            f"got {retry_attempts!r}")
+    if isinstance(retry_delay_s, bool) or not isinstance(
+            retry_delay_s, (int, float)) \
+            or not math.isfinite(retry_delay_s) \
+            or retry_delay_s < 0:
+        raise ValueError(
+            f"retry_delay_s must be finite >= 0, "
+            f"got {retry_delay_s!r}")
+    if isinstance(contention_alert_after, bool) or not isinstance(
+            contention_alert_after, int) \
+            or contention_alert_after < 1:
+        raise ValueError(
+            f"contention_alert_after must be an exact int >= 1, "
+            f"got {contention_alert_after!r}")
+    for attempt in range(retry_attempts):
         with journal_transaction(journal_path, blocking=False) as acquired:
             if acquired:
                 _reset_contention_streak(journal_path)

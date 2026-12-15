@@ -94,8 +94,21 @@ def _count(value) -> int:
     return 0
 
 
+def _valid_id(value) -> bool:
+    """0 is an identity, not absence (journal4c); bool and
+    empty string are no identity."""
+    return (isinstance(value, int)
+            and not isinstance(value, bool)) or (
+            isinstance(value, str) and bool(value))
+
+
 def _damaged(value) -> bool:
-    return value not in (None, False, 0, 0.0, "")
+    # A stated "false" is no damage; any other stated junk
+    # is damage (fail-closed, journal4c).
+    if isinstance(value, str):
+        return value.strip().lower() not in (
+            "", "false", "0", "no", "none")
+    return value not in (None, False, 0, 0.0)
 
 #: Journal record type for one grading snapshot.
 RECORD_TYPE = "book_grading"
@@ -220,10 +233,10 @@ def _fold_situations(state: dict, records: list[dict]
         situation = row.get("situation")
         if not isinstance(situation, dict):
             continue
-        sid = row.get("situation_id") \
-            or situation.get("situation_id")
-        if isinstance(sid, bool) \
-                or not isinstance(sid, (str, int)) or not sid:
+        sid = row.get("situation_id")
+        if sid is None:
+            sid = situation.get("situation_id")
+        if not _valid_id(sid):
             continue
         if str(sid) in situations:
             # A snapshot is immutable history: a duplicate id
@@ -257,8 +270,11 @@ def _fold_situations(state: dict, records: list[dict]
                             else None)
                     for field in ("htf", "ltf", "kind",
                                   "source")})
-        situations[str(sid)] = {"per_tf": per_tf,
-                                "relationships": rels}
+        snap_ts = row.get("ts")
+        situations[str(sid)] = {
+            "per_tf": per_tf, "relationships": rels,
+            "ts": snap_ts[:64] if isinstance(snap_ts, str)
+            and snap_ts else None}
     overflow = len(situations) - _SITUATION_CAP
     if overflow > 0:
         for key in list(situations)[:overflow]:
@@ -343,7 +359,11 @@ def _is_degenerate(scenario: dict) -> bool:
 
 
 def _grade_one(state: dict, scenario: dict) -> None:
-    family = str(scenario.get("family") or "?")
+    raw_family = scenario.get("family")
+    family = (raw_family[:256] if isinstance(raw_family, str)
+              and raw_family else
+              str(raw_family) if isinstance(raw_family, int)
+              and not isinstance(raw_family, bool) else "?")
     slot = _family_slot(state, family)
     totals = state["totals"]
     totals["closed_seen"] = _count(totals.get("closed_seen")) + 1
@@ -377,7 +397,16 @@ def _grade_one(state: dict, scenario: dict) -> None:
         slot["s1"]["none"] = _count(slot["s1"].get("none")) + 1
     # The situation pairing.
     sid = scenario.get("formed_situation_id")
-    snap = state["situations"].get(str(sid)) if sid else None
+    snap = state["situations"].get(str(sid)) \
+        if _valid_id(sid) else None
+    if isinstance(snap, dict) and isinstance(
+            snap.get("ts"), str) and isinstance(
+            scenario.get("closed_ts"), str) \
+            and snap["ts"] > scenario["closed_ts"]:
+        # A snapshot timestamped after the scenario closed
+        # cannot be the picture it was formed under
+        # (journal4c lookahead pairing): unpaired, no cell.
+        snap = None
     if snap is None:
         totals["unpaired"] = _count(totals.get("unpaired")) + 1
         slot["unpaired"] = _count(slot.get("unpaired")) + 1
@@ -422,9 +451,12 @@ def _row(slot: dict) -> dict:
         "graded": graded,
         "outcomes": outcomes,
         "invalidated": invalidated,
+        # Rate from the clamped invalidated count; an
+        # inconsistent distribution still never reads
+        # measured (status below, render re-derives).
         "survival_rate": (
             round((graded - invalidated) / graded, 4)
-            if graded and consistent else None),
+            if graded else None),
         "status": ("measured" if graded >= MIN_GRADED
                    and consistent else "insufficient_data"),
     }
@@ -528,23 +560,28 @@ def cycle(*, state: dict, records: list[dict],
         return None
     _fold_situations(state, records)
     folded_in = state.get("folded")
-    folded = {str(item) for item in folded_in
-              if isinstance(item, (str, int))
-              and not isinstance(item, bool)} \
-        if isinstance(folded_in, (list, tuple, set)) else set()
+    # Insertion order is the dedupe memory (journal4c): the
+    # old sorted() cap evicted by spelling, so a just-graded
+    # scenario whose id sorted early was forgotten instantly
+    # and re-graded on re-feed.  FIFO evicts the oldest.
+    folded_list: list[str] = []
+    folded: set = set()
+    for item in folded_in if isinstance(
+            folded_in, (list, tuple)) else []:
+        if _valid_id(item) and str(item) not in folded:
+            folded.add(str(item))
+            folded_list.append(str(item))
     scenarios = closed_scenarios if isinstance(
         closed_scenarios, (list, tuple)) else []
     for scenario in scenarios:
         if not isinstance(scenario, dict):
             continue
         sid = scenario.get("scenario_id")
-        if isinstance(sid, bool) \
-                or not isinstance(sid, (str, int)) or not sid \
-                or str(sid) in folded:
+        if not _valid_id(sid) or str(sid) in folded:
             continue
         folded.add(str(sid))
+        folded_list.append(str(sid))
         _grade_one(state, scenario)
-    folded_list = sorted(folded)
     state["folded"] = folded_list[-_FOLDED_CAP:]
     snap = snapshot(state)
     state["last_snapshot"] = copy.deepcopy(snap)
@@ -557,7 +594,8 @@ def cycle(*, state: dict, records: list[dict],
         "type": RECORD_TYPE,
         "bar": bar if isinstance(bar, str) else None,
         "run_id": run_id if isinstance(run_id, str) else None,
-        "window": window if isinstance(window, dict) else None,
+        "window": copy.deepcopy(window)
+        if isinstance(window, dict) else None,
         **copy.deepcopy(snap),
         "note": (
             "Book-vs-S1 paired grading: every closed "
@@ -592,7 +630,8 @@ def _pct(value) -> str:
         v = float(value)
     except (TypeError, ValueError):
         return "—"
-    return f"{v:.0%}" if math.isfinite(v) else "—"
+    return f"{v:.0%}" if math.isfinite(v) and 0.0 <= v <= 1.0 \
+        else "—"
 
 
 def render_lines(state: dict) -> list[str]:
@@ -637,7 +676,24 @@ def render_lines(state: dict) -> list[str]:
             outcomes_in, dict) else {}
         outcomes = {k: _count(outcomes_in.get(k)) for k in
                     ("invalidated", "filled", "expired")}
-        if row.get("status") == "measured":
+        # Measured is derived, never believed (journal4c): a
+        # forged snapshot dressed 1 graded close at 500%
+        # survival as measured.
+        outcomes_all = row.get("outcomes")
+        outcomes_all = outcomes_all if isinstance(
+            outcomes_all, dict) else {}
+        rate = row.get("survival_rate")
+        measured = (
+            row.get("status") == "measured"
+            and row.get("graded", 0) >= MIN_GRADED
+            and isinstance(rate, (int, float))
+            and not isinstance(rate, bool)
+            and math.isfinite(float(rate))
+            and 0.0 <= float(rate) <= 1.0
+            and sum(_count(outcomes_all.get(name))
+                    for name in KNOWN_OUTCOMES + ("other",))
+            == row.get("graded", 0))
+        if measured:
             head = (f"  {family}: survival "
                     f"{_pct(row.get('survival_rate'))} over "
                     f"{row.get('graded')} graded "
@@ -664,9 +720,14 @@ def render_lines(state: dict) -> list[str]:
         lines.append(head)
     cells = snap.get("cells")
     cells = cells if isinstance(cells, dict) else {}
-    measured_cells = [key for key, row in cells.items()
-                      if isinstance(row, dict)
-                      and row.get("status") == "measured"]
+    measured_cells = [
+        key for key, row in cells.items()
+        if isinstance(row, dict)
+        and row.get("status") == "measured"
+        and _count(row.get("graded")) >= MIN_GRADED
+        and isinstance(row.get("survival_rate"), (int, float))
+        and not isinstance(row.get("survival_rate"), bool)
+        and 0.0 <= float(row["survival_rate"]) <= 1.0]
 
     def _rate(row):
         value = row.get("survival_rate")

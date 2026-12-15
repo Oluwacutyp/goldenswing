@@ -35,6 +35,7 @@ for _stream in (_sys.stdout, _sys.stderr):
 
 import argparse
 import datetime as dt
+import json
 import os
 import re
 import sys
@@ -50,6 +51,40 @@ DROP_TYPES = {
 }
 TYPE_RE = re.compile(rb'"type":\s*"([^"]+)"')
 TS_RE = re.compile(rb'"ts":\s*"(\d{4}-\d{2}-\d{2})')
+
+
+def _is_droppable(line: bytes, cutoff: str) -> bool:
+    """Strict top-level check for a regex drop candidate."""
+    def reject_constant(token):
+        raise ValueError(token)
+
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(key)
+            obj[key] = value
+        return obj
+
+    try:
+        rec = json.loads(line.decode("utf-8-sig"),
+                         parse_constant=reject_constant,
+                         object_pairs_hook=no_duplicates)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(rec, dict):
+        return False
+    typ = rec.get("type")
+    ts = rec.get("ts")
+    if not isinstance(typ, str) or typ.encode() not in DROP_TYPES:
+        return False
+    if not isinstance(ts, str) or len(ts) < 10:
+        return False
+    try:
+        day = dt.date.fromisoformat(ts[:10]).isoformat()
+    except ValueError:
+        return False
+    return day < cutoff
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -94,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
         # date and would drop ALL bulky records.  Only a real
         # ISO calendar date is a cutoff.
         try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.cutoff):
+                raise ValueError("not YYYY-MM-DD")
             cutoff = dt.date.fromisoformat(args.cutoff).isoformat()
         except ValueError:
             print(f"--cutoff must be a real YYYY-MM-DD date, "
@@ -114,38 +151,59 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     next_report = 200_000_000
 
-    with open(src, "rb") as fin, open(dst, "xb") as fout:
-        for line in fin:
-            read += len(line)
-            head = line[:160]
-            m = TYPE_RE.search(head)
-            typ = m.group(1) if m else b"?"
-            drop = False
-            if typ in DROP_TYPES:
-                d = TS_RE.search(head)
-                # unparseable/invalid ts -> keep (never drop what
-                # we cannot date: "2020-99-99" sorts before the
-                # cutoff lexically but is not a date at all)
-                if d and d.group(1) < cutoff_b:
-                    try:
-                        dt.date.fromisoformat(d.group(1).decode())
-                    except ValueError:
-                        pass
-                    else:
-                        drop = True
-            if drop:
-                dropped_n += 1
-                dropped_b += len(line)
-                drop_by_type[typ.decode()] += len(line)
-            else:
-                fout.write(line)
-                kept_n += 1
-                kept_b += len(line)
-                keep_by_type[typ.decode()] += len(line)
-            if read >= next_report:
-                next_report += 200_000_000
-                print(f"  {read/1e6:,.0f}/{total/1e6:,.0f} MB read, "
-                      f"{time.monotonic()-t0:.0f}s")
+    try:
+        with open(src, "rb") as fin, open(dst, "xb") as fout:
+            for line in fin:
+                read += len(line)
+                head = line[:160]
+                m = TYPE_RE.search(head)
+                typ = m.group(1) if m else b"?"
+                drop = False
+                if typ in DROP_TYPES:
+                    d = TS_RE.search(head)
+                    # unparseable/invalid ts -> keep (never drop what
+                    # we cannot date: "2020-99-99" sorts before the
+                    # cutoff lexically but is not a date at all)
+                    if d and d.group(1) < cutoff_b:
+                        try:
+                            dt.date.fromisoformat(d.group(1).decode())
+                        except ValueError:
+                            pass
+                        else:
+                            # Regex head-match is only a candidate:
+                            # a NESTED "type":"book_judgment" before
+                            # the top-level "type":"open" dropped a
+                            # trade record (journal4a).  Verify the
+                            # top-level type/ts by strict parse
+                            # before dropping anything; unparseable
+                            # lines are kept.
+                            drop = _is_droppable(line, cutoff)
+                # Non-UTF8 type bytes crashed the counters
+                # (journal4a); the label is display-only.
+                label = typ.decode("utf-8", "replace")
+                if drop:
+                    dropped_n += 1
+                    dropped_b += len(line)
+                    drop_by_type[label] += len(line)
+                else:
+                    fout.write(line)
+                    kept_n += 1
+                    kept_b += len(line)
+                    keep_by_type[label] += len(line)
+                if read >= next_report:
+                    next_report += 200_000_000
+                    print(f"  {read/1e6:,.0f}/{total/1e6:,.0f} MB read, "
+                          f"{time.monotonic()-t0:.0f}s")
+            fout.flush()
+            os.fsync(fout.fileno())
+    except BaseException:
+        # A partial compact file must not stand as the result
+        # (and block every rerun as "already exists").
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise
 
     print(f"\ndone in {time.monotonic()-t0:.0f}s")
     print(f"kept    {kept_n:,} records  {kept_b/1e6:,.1f} MB -> {dst}")

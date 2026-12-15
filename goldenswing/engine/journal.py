@@ -153,6 +153,47 @@ def payload_hash(payload: dict) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def _parse_payload(raw: bytes) -> dict:
+    """A committed frame's payload, validated or CorruptionError.
+
+    CRC+chain are unkeyed: a forged frame can carry both, so
+    the payload shape is part of the chain's meaning.  The
+    loader trusted a stored ``payload_hash`` that lied about
+    ``data`` (a different payload then replayed under the
+    key) and blessed non-JSON payloads outright (journal4a).
+    Every frame this journal writes is
+    ``{"data": dict, "payload_hash": hash(data)[, key]}``."""
+    def reject_constant(token):
+        raise ValueError(f"non-strict JSON constant {token!r}")
+
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    try:
+        payload = json.loads(raw.decode("utf-8-sig"),
+                             parse_constant=reject_constant,
+                             object_pairs_hook=no_duplicates)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise CorruptionError(f"frame payload is not JSON: {exc}") \
+            from exc
+    if not isinstance(payload, dict) \
+            or not isinstance(payload.get("data"), dict):
+        raise CorruptionError("frame payload has no data dict")
+    if payload.get("payload_hash") != payload_hash(payload["data"]):
+        raise CorruptionError(
+            "frame payload_hash does not match its data")
+    key = payload.get("idempotency_key")
+    if key is not None and not (isinstance(key, str) and key):
+        raise CorruptionError(
+            "frame idempotency_key is not a non-empty str")
+    return payload
+
+
 def _crc(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
@@ -357,6 +398,7 @@ class DeterministicJournal:
                 # corruption, never a journal to build on.
                 raise CorruptionError(
                     f"fencing regression at seq {frame['seq']}")
+            _parse_payload(frame["payload"])  # shape is chain meaning
             frames.append(frame)
             prev_chain = frame["chain"]
             offset = nxt
@@ -382,12 +424,7 @@ class DeterministicJournal:
     def _rebuild_idempotency(self) -> None:
         self._idempotency = {}
         for frame in self._frames:
-            try:
-                payload = json.loads(frame["payload"].decode("utf-8-sig"))
-            except (ValueError, UnicodeDecodeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
+            payload = _parse_payload(frame["payload"])
             key = payload.get("idempotency_key")
             if isinstance(key, str) and key:
                 if key in self._idempotency:
@@ -398,13 +435,11 @@ class DeterministicJournal:
                     raise CorruptionError(
                         f"duplicate idempotency_key {key!r} "
                         f"at seq {frame['seq']}")
-                stored = payload.get("payload_hash")
                 self._idempotency[key] = {
-                    "payload_hash": stored if isinstance(stored, str)
-                    and stored else payload_hash(
-                        payload.get("data")
-                        if isinstance(payload.get("data"), dict)
-                        else {}),
+                    # _parse_payload already proved the stored
+                    # hash equals hash(data); never trust it
+                    # beyond that proof (journal4a).
+                    "payload_hash": payload["payload_hash"],
                     "seq": frame["seq"],
                     "payload": payload,
                 }
@@ -522,13 +557,18 @@ class DeterministicJournal:
                     continue
                 action, rec = self.check_idempotency(key, ph)
                 if action == "replay":
+                    # The COMMITTED frame's meta, not the new
+                    # proposal's fencing beside the head chain:
+                    # a replay naming seq 1 with the head chain
+                    # is a forged anchor point (journal4a).
+                    committed = self._frames[rec["seq"] - 1]
                     plan[idx] = {"seq": rec["seq"],
-                                 "epoch": item["epoch"],
-                                 "term": item["term"],
+                                 "epoch": committed["epoch"],
+                                 "term": committed["term"],
                                  "token_version":
-                                     item["token_version"],
-                                 "payload": b"",
-                                 "chain": self._head_chain,
+                                     committed["token_version"],
+                                 "payload": committed["payload"],
+                                 "chain": committed["chain"],
                                  "data": copy.deepcopy(sanitize_finite(item["data"])),
                                  "idempotency_key": key,
                                  "replayed": True}
@@ -702,20 +742,26 @@ class DeterministicJournal:
                                               prev_fencing)):
                     return False
                 prev_fencing = fencing
-                try:
-                    payload = json.loads(
-                        frame["payload"].decode("utf-8-sig"))
-                except (ValueError, UnicodeDecodeError):
-                    payload = None
-                if isinstance(payload, dict):
-                    key = payload.get("idempotency_key")
-                    if isinstance(key, str) and key:
-                        if key in seen_keys:
-                            return False
-                        seen_keys.add(key)
+                payload = _parse_payload(frame["payload"])
+                key = payload.get("idempotency_key")
+                if key:
+                    if key in seen_keys:
+                        return False
+                    seen_keys.add(key)
+                if frame["seq"] == self.head and self.head \
+                        and frame["chain"] != self._head_chain:
+                    return False  # diverged at this handle's head
                 prev = frame["chain"]
                 offset = nxt
                 expect_seq += 1
-            return offset == len(buf)
+            if offset != len(buf):
+                return False
+            # A valid PREFIX is still a rollback when this
+            # handle committed beyond it: truncation to an
+            # earlier chain verified clean (journal4a).
+            disk_head = expect_seq - 1
+            return disk_head >= self.head and not (
+                disk_head == self.head and self.head
+                and prev != self._head_chain)
         except (CorruptionError, OSError):
             return False
