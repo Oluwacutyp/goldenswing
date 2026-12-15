@@ -25,7 +25,7 @@ BASE = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)  # Monday
 class FakeMT5:
     TIMEFRAME_M5 = 5
     TIMEFRAME_M15 = 15
-    TIMEFRAME_H1 = 60
+    TIMEFRAME_H1 = 16385  # canonical MT5 const (feed4)
     COPY_TICKS_ALL = 0
 
     def __init__(self):

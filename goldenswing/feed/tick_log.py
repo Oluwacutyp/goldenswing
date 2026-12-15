@@ -41,12 +41,15 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import math
 import numbers
 import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
+
+_log = logging.getLogger(__name__)
 
 TICK_CSV_COLUMNS = ("symbol", "time", "bid", "ask", "tick_volume",
                     "real_volume", "spread")
@@ -87,7 +90,22 @@ MAX_VOLUME = 1e12
 
 
 def _spread_degenerate(bid: float, ask: float) -> bool:
-    return ask - bid > max(MAX_SPREAD_FRACTION * bid, 1.0)
+    # Floor capped at the bid (feed4a audit): bid 0.01 /
+    # ask 1.01 passed under a flat 1.0 floor.
+    return ask - bid > max(MAX_SPREAD_FRACTION * bid,
+                           min(1.0, bid))
+
+
+#: Tick-to-tick continuity (feed4a audit): a lone print
+#: jumping beyond this fraction from the last warehoused /
+#: normalized print is corrupt until a sustained cluster at
+#: the new level re-anchors.
+MAX_TICK_JUMP_FRACTION = 0.05
+JUMP_CONFIRM_PRINTS = 3
+#: A live logger never mints an ancient day file: stamps
+#: older than this are corrupt/replay junk, not warehouse
+#: rows (retention is 30d; a year is generous grace).
+MAX_TICK_AGE_DAYS = 366
 #: Ticks stamped before 2000 are corrupt (a 1970 print minted
 #: a 1970 day file); after 2100 likewise.
 MIN_TICK_YEAR = 2000
@@ -214,6 +232,8 @@ class TickLogger:
         self.dropped_divergent = 0
         self.dropped_future = 0
         self.dropped_corrupt = 0
+        self.dropped_duplicate = 0
+        self.dropped_ancient = 0
         # Per-day write state, seeded from the file on first open:
         # {"cols": the file's column layout, "key": last written
         # timestamp (aware datetime) or None, "bid": its bid}.
@@ -231,7 +251,10 @@ class TickLogger:
         but no valid row in the tail window is blocked (order
         cannot be judged — appending would guess)."""
         tail = {"cols": TICK_CSV_COLUMNS, "key": None, "bid": None,
-                "anchor_bid": None, "blocked": False}
+                "ask": None, "tick_volume": None,
+                "real_volume": None, "anchor_bid": None,
+                "jump_anchor": None, "jump_count": 0,
+                "blocked": False}
         try:
             if path.exists() and path.stat().st_size > 0:
                 # Bounded tail read: a full tick day is hundreds
@@ -306,12 +329,15 @@ class TickLogger:
                     if row is not None:
                         valid.append(row)
                 if valid:
-                    key, bid = valid[-1]
+                    key, bid, ask, tvol, rvol = valid[-1]
                     tail["key"] = key
                     tail["bid"] = bid
+                    tail["ask"] = ask
+                    tail["tick_volume"] = tvol
+                    tail["real_volume"] = rvol
                     # Anchor: FIRST bid at the seeded stamp.
                     tail["anchor_bid"] = next(
-                        b for k, b in valid if k == key)
+                        b for k, b, *_ in valid if k == key)
                 elif lines:
                     tail["blocked"] = True
         except OSError:
@@ -321,9 +347,11 @@ class TickLogger:
 
     def _valid_seed_row(self, line: str, cols, day: str,
                         now: datetime):
-        """(key, bid) when a stored row is a real tick of this
-        day/series, else None (junk, forged future, foreign
-        symbol, impossible prices)."""
+        """(key, bid, ask, tick_volume, real_volume) when a
+        stored row is a real tick of this day/series, else
+        None (junk, forged future, foreign symbol, impossible
+        prices, spread/volume inconsistent with the row —
+        feed4a audit)."""
         try:
             fields = next(csv.reader(io.StringIO(line)), [])
         except Exception:  # noqa: BLE001 — junk row absent
@@ -341,6 +369,9 @@ class TickLogger:
         try:
             bid = float(row.get("bid", ""))
             ask = float(row.get("ask", ""))
+            spread = float(row.get("spread", ""))
+            tvol = float(row.get("tick_volume", ""))
+            rvol = float(row.get("real_volume", ""))
         except (TypeError, ValueError):
             return None
         if not (math.isfinite(bid) and math.isfinite(ask)
@@ -348,7 +379,16 @@ class TickLogger:
                 and bid <= ask <= MAX_PRICE
                 and not _spread_degenerate(bid, ask)):
             return None
-        return key, bid
+        # Stored spread must be the row's own ask-bid (5dp
+        # rounding grace); volumes are whole counts.
+        if not math.isfinite(spread) or abs(
+                spread - (ask - bid)) > 1e-5:
+            return None
+        for vol in (tvol, rvol):
+            if not math.isfinite(vol) or not 0 <= vol <= MAX_VOLUME \
+                    or vol % 1 != 0:
+                return None
+        return key, bid, ask, tvol, rvol
 
     def _open_day(self, day: str) -> None:
         if self._day == day and self._fh is not None \
@@ -400,6 +440,13 @@ class TickLogger:
                     + timedelta(seconds=60):
                 self.dropped_future += 1
                 return False
+            if key0 < datetime.now(timezone.utc) - timedelta(
+                    days=MAX_TICK_AGE_DAYS):
+                # Ancient print minting an ancient day file
+                # (feed4a audit): the live warehouse never
+                # backfills years-old prints.
+                self.dropped_ancient += 1
+                return False
             day = key0.strftime("%Y%m%d")
             ts_txt = key0.isoformat()
 
@@ -421,10 +468,10 @@ class TickLogger:
                 # written verbatim into the warehouse.
                 self.dropped_corrupt += 1
                 return False
-            spread = _num("spread", ask - bid)
-            if spread is None or spread < 0 \
-                    or _spread_degenerate(bid, bid + spread):
-                spread = ask - bid
+            # Spread is recomputed, never trusted (feed4a
+            # audit): a supplied spread inconsistent with
+            # ask-bid was warehoused verbatim.
+            spread = ask - bid
             tick_symbol = tick.get("symbol")
             if tick_symbol is not None and tick_symbol != "" \
                     and not isinstance(tick_symbol, str):
@@ -442,10 +489,29 @@ class TickLogger:
             if tail.get("blocked"):
                 self.dropped_corrupt += 1
                 return False
+            def _vol(name):
+                # Fractional volume is absent volume (0):
+                # MT5 counts are whole (feed4a audit).
+                v = _num(name, 0)
+                if v is None or v < 0 or v > MAX_VOLUME \
+                        or v % 1 != 0:
+                    return 0
+                return int(v)
+            tvol = _vol("tick_volume")
+            rvol = _vol("real_volume")
             key = _tick_ts_key(ts, ts_txt)
             if key is not None and tail["key"] is not None:
                 if key < tail["key"]:
                     self.dropped_out_of_order += 1
+                    return False
+                if key == tail["key"] \
+                        and bid == tail.get("bid") \
+                        and ask == tail.get("ask") \
+                        and tvol == tail.get("tick_volume") \
+                        and rvol == tail.get("real_volume"):
+                    # Exact re-send (feed4a audit): one print,
+                    # one warehouse row.
+                    self.dropped_duplicate += 1
                     return False
                 if key == tail["key"] and tail["bid"] is not None:
                     # Anchor to FIRST bid at this stamp: bound
@@ -458,18 +524,37 @@ class TickLogger:
                     if abs(bid - anchor) > bound:
                         self.dropped_divergent += 1
                         return False
-            def _vol(name):
-                v = _num(name, 0)
-                if v is None or v < 0 or v > MAX_VOLUME:
-                    return 0
-                return int(v) if float(v).is_integer() else v
+                if tail.get("bid") is not None and abs(
+                        bid - tail["bid"]) \
+                        > MAX_TICK_JUMP_FRACTION * tail["bid"]:
+                    # Continuity (feed4a audit): a lone jump
+                    # print is not warehoused; a sustained
+                    # cluster at the new level re-anchors.
+                    jump_anchor = tail.get("jump_anchor")
+                    if jump_anchor is not None and abs(
+                            bid - jump_anchor) \
+                            <= MAX_TICK_JUMP_FRACTION \
+                            * jump_anchor:
+                        tail["jump_count"] = \
+                            tail.get("jump_count", 0) + 1
+                    else:
+                        tail["jump_anchor"] = bid
+                        tail["jump_count"] = 1
+                    if tail["jump_count"] < JUMP_CONFIRM_PRINTS:
+                        self.dropped_divergent += 1
+                        return False
+                    tail["jump_anchor"] = None
+                    tail["jump_count"] = 0
+                else:
+                    tail["jump_anchor"] = None
+                    tail["jump_count"] = 0
             values = {
                 "symbol": self.symbol,
                 "time": ts_txt,
                 "bid": f"{bid:.5f}",
                 "ask": f"{ask:.5f}",
-                "tick_volume": _vol("tick_volume"),
-                "real_volume": _vol("real_volume"),
+                "tick_volume": tvol,
+                "real_volume": rvol,
                 "spread": f"{spread:.5f}",
             }
             try:
@@ -487,6 +572,9 @@ class TickLogger:
                     tail["anchor_bid"] = bid
                 tail["key"] = key
                 tail["bid"] = bid
+                tail["ask"] = ask
+                tail["tick_volume"] = tvol
+                tail["real_volume"] = rvol
             self.rows += 1
             return True
         except Exception:
@@ -661,9 +749,13 @@ def normalize_tick_frame(df, symbol: str = ""):
     is labeled with ``symbol`` (the feed's own symbol when the
     caller passes it) — the same labeled shape the live
     warehouse writes.  Corrupt rows are absent: bool/str
-    numerics, absurd magnitudes, ancient/future stamps, and
-    divergent same-timestamp duplicates (the warehouse
-    integrity bound) never enter the export."""
+    numerics, absurd magnitudes, ancient/future stamps,
+    foreign-symbol rows (never relabeled — feed4a audit),
+    exact duplicates, lone jump prints, and divergent
+    same-timestamp duplicates (the warehouse integrity
+    bound) never enter the export.  An all-corrupt input
+    returns empty WITH a warning naming the row count, so
+    it is distinguishable from a genuinely empty frame."""
     import pandas as pd
 
     empty = pd.DataFrame(columns=list(TICK_CSV_COLUMNS))
@@ -679,14 +771,35 @@ def normalize_tick_frame(df, symbol: str = ""):
             else 0.0
     times = _tick_times(df["time"])
     now = pd.Timestamp.now(tz="UTC")
+    label = symbol.strip() if isinstance(symbol, str) else ""
+    spread_bound = work["bid"].clip(upper=1.0)
+    spread_bound = spread_bound.where(
+        spread_bound >= work["bid"] * MAX_SPREAD_FRACTION,
+        work["bid"] * MAX_SPREAD_FRACTION)
     ok = times.notna() \
         & (times >= pd.Timestamp(MIN_TICK_YEAR, 1, 1, tz="UTC")) \
         & (times <= now + pd.Timedelta(seconds=60)) \
         & (work["bid"] >= MIN_PRICE) \
         & (work["ask"] >= work["bid"]) \
         & (work["ask"] <= MAX_PRICE) \
-        & ((work["ask"] - work["bid"])
-           <= (work["bid"] * MAX_SPREAD_FRACTION).clip(lower=1.0))
+        & ((work["ask"] - work["bid"]) <= spread_bound)
+    if "symbol" in df.columns:
+        if label:
+            ok &= df["symbol"] == label
+        else:
+            # No caller label: keep only the first symbol's
+            # series and label it truthfully; a mixed frame
+            # never merges two instruments under one name.
+            present = [s for s in df["symbol"]
+                       if isinstance(s, str) and s.strip()]
+            if present:
+                label = present[0].strip()
+                ok &= df["symbol"] == label
+    if not bool(ok.any()):
+        _log.warning(
+            "normalize_tick_frame: all %d rows corrupt/foreign "
+            "(symbol %r) — empty export", len(df), label)
+        return empty
     work = work[ok]
     times = times[ok]
     order = times.argsort(kind="stable")
@@ -694,16 +807,49 @@ def normalize_tick_frame(df, symbol: str = ""):
     times = times.iloc[order].reset_index(drop=True)
     # Divergent same-timestamp duplicates: one series does not
     # jump $600 inside one stamp; anchor to the first print.
+    # Exact re-sends dedupe; lone jump prints are held until
+    # a sustained cluster re-anchors (feed4a audit).
+    def _vol_key(v):
+        return v if math.isfinite(v) and 0 <= v <= MAX_VOLUME \
+            and v % 1 == 0 else 0.0
     keep = []
+    seen = set()
     anchor_ts, anchor_bid = None, None
-    for i, (ts, bid) in enumerate(zip(times, work["bid"])):
+    last_bid = None
+    jump_anchor = None
+    pending: list[int] = []
+    rows = zip(times, work["bid"], work["ask"],
+               work["volume"], work["volume_real"])
+    for i, (ts, bid, ask, vol, rvol) in enumerate(rows):
+        exact = (ts, bid, ask, _vol_key(vol), _vol_key(rvol))
+        if exact in seen:
+            continue
+        seen.add(exact)
         if ts != anchor_ts:
             anchor_ts, anchor_bid = ts, bid
-            keep.append(i)
-        elif abs(bid - anchor_bid) <= max(
+        elif abs(bid - anchor_bid) > max(
                 DIVERGENT_DUPLICATE_FLOOR,
                 DIVERGENT_DUPLICATE_FRACTION * abs(anchor_bid)):
-            keep.append(i)
+            continue
+        if last_bid is not None and abs(bid - last_bid) \
+                > MAX_TICK_JUMP_FRACTION * last_bid:
+            if jump_anchor is not None and abs(
+                    bid - jump_anchor) \
+                    <= MAX_TICK_JUMP_FRACTION * jump_anchor:
+                pending.append(i)
+            else:
+                jump_anchor = bid
+                pending = [i]
+            if len(pending) >= JUMP_CONFIRM_PRINTS:
+                keep.extend(pending)
+                pending = []
+                jump_anchor = None
+                last_bid = bid
+            continue
+        pending = []
+        jump_anchor = None
+        keep.append(i)
+        last_bid = bid
     work = work.iloc[keep].reset_index(drop=True)
     times = times.iloc[keep].reset_index(drop=True)
     out = pd.DataFrame(index=range(len(work)))
@@ -716,7 +862,8 @@ def normalize_tick_frame(df, symbol: str = ""):
         v = work[col].to_numpy(dtype=float).copy()
         bad = ~(pd.Series(v).map(
             lambda x: bool(math.isfinite(x)
-                           and 0 <= x <= MAX_VOLUME)
+                           and 0 <= x <= MAX_VOLUME
+                           and x % 1 == 0)
         ).to_numpy(dtype=bool))
         v[bad] = 0
         return v
@@ -727,8 +874,7 @@ def normalize_tick_frame(df, symbol: str = ""):
     # assigned to an empty frame creates a zero-length column
     # that the Series assignments then NaN out.  Junk symbol
     # types label nothing, never str()-fabricated.
-    out["symbol"] = symbol.strip() if isinstance(symbol, str) \
-        else ""
+    out["symbol"] = label
     return out[list(TICK_CSV_COLUMNS)]
 
 
@@ -755,6 +901,11 @@ def export_tick_history(feed, start: datetime, end: datetime,
     start_utc, end_utc = _utc(start), _utc(end)
     if start_utc is None or end_utc is None or end_utc <= start_utc:
         raise ValueError("export_tick_history needs start < end")
+    if (end_utc - start_utc).total_seconds() > 31 * 86400:
+        # Bounded window (feed4a audit): chunk tick exports.
+        raise ValueError(
+            "export_tick_history window too large (>31d) — "
+            "chunk it")
     if feed is None or not callable(
             getattr(feed, "ticks_range", None)):
         raise ValueError(

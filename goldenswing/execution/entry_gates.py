@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from ..live.market_hours import trading_day
+from ..live.market_hours import _session_close, trading_day
 from ..reader.session_timeframes import session_of
 
 #: Session size multipliers (owner's session_multipliers mapped onto
@@ -352,16 +352,60 @@ def session_multiplier(
 
 def is_friday_close(now: datetime,
                     close_hour: int = DEFAULT_FRIDAY_CLOSE_HOUR) -> bool:
-    """Friday at/after ``close_hour`` America/New_York — no new
-    base entries.  Naive datetimes are UTC (repo convention)."""
+    """Late-session cutoff — no new base entries into a close
+    the position would have to hold over.  Naive datetimes are
+    UTC (repo convention).
+
+    The ordinary case is Friday at/after ``close_hour``
+    America/New_York (15:00 ET, two hours before the 17:00 ET
+    weekly close).  Holiday early closes consult the market
+    calendar's session close (``live.market_hours`` — feed4
+    lane): on an early-close day (Dec 24 14:00, July observed
+    13:00, Thanksgiving 15:00) the two-hour buffer runs from
+    that close, whatever the weekday; a no-session Friday
+    (Good Friday, Christmas) is closed all day; and the eve of
+    a no-session Friday (Good Friday eve, Dec 31 into a Friday
+    New Year) takes the Friday cutoff.  A degenerate clock
+    fails CLOSED (True) — base read it False and let entries
+    flow on garbage time."""
     try:
         from zoneinfo import ZoneInfo
+        if not isinstance(now, datetime):
+            return True
         ts = now if now.tzinfo is not None \
             else now.replace(tzinfo=timezone.utc)
         ts = ts.astimezone(ZoneInfo("America/New_York"))
-    except Exception:
-        return False
+    except Exception:  # noqa: BLE001 — degenerate clock, closed
+        return True
     hour = close_hour if isinstance(close_hour, int) \
         and not isinstance(close_hour, bool) \
         and 0 <= close_hour <= 23 else DEFAULT_FRIDAY_CLOSE_HOUR
-    return ts.weekday() == 4 and ts.hour >= hour
+    from datetime import time as _time, timedelta as _td
+    day = ts.date()
+    try:
+        session_close = _session_close(day)
+        tomorrow_close = _session_close(day + _td(days=1))
+    except Exception:  # noqa: BLE001 — calendar unreadable, closed
+        return True
+    if session_close is None:
+        # No session today: a weekday holiday (Good Friday /
+        # Christmas / New Year) is closed all day; a weekend
+        # is the market-open gate's business, not this one's.
+        return day.weekday() < 5
+    cutoff = None
+    if day.weekday() == 4:
+        cutoff = hour
+    if session_close < _time(17, 0):
+        # Early close: buffer two hours before THAT close
+        # (Dec 24: 12:00 ET; July observed: 11:00 ET), and
+        # never later than the configured Friday cutoff.
+        early = session_close.hour - 2
+        cutoff = min(hour, early) if cutoff is None \
+            else min(cutoff, early)
+    if tomorrow_close is None and (day + _td(days=1)).weekday() == 4:
+        # Eve of a no-session Friday: tonight's close is the
+        # weekly close in effect.
+        cutoff = hour if cutoff is None else min(cutoff, hour)
+    if cutoff is None:
+        return False
+    return ts.hour >= cutoff

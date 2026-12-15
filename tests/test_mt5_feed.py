@@ -137,7 +137,8 @@ def test_open_positions_empty_then_present():
 def test_poll_status():
     feed = _feed()
     feed.connect()
-    assert feed.poll_status()["ok"] is True
+    # feed4: connected but never fetched is not healthy evidence.
+    assert feed.poll_status()["ok"] is False
 
 
 def test_closed_bar_close_floor():

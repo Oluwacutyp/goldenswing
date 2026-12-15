@@ -132,7 +132,8 @@ def test_execution_state_never_raises_on_garbage():
     cal = NewsCalendar(fetcher=lambda u, t: [{"bad": "row"}],
                        clock=lambda: _utc(2026, 10, 15, 12, 0))
     st = cal.execution_state()
-    assert st.paused is False and st.regime == "NORMAL"
+    # feed4: garbage calendar is UNKNOWN/degraded, not known-quiet.
+    assert st.paused is False and st.regime == "UNKNOWN" and st.degraded
 
 
 # ------------------------------------------------------- runner wiring

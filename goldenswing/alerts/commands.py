@@ -532,11 +532,14 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
       not an OK feed.
     """
     fs = fs if isinstance(fs, dict) else {}
+    # Only a real True is ok (feed4c: ok="false"/1/missing read
+    # OK — a dead feed wearing a green line).
+    feed_ok = fs.get("ok") is True
     label = _single_line(label, 64) or "feed"
-    if tick_state == "closed_expected" and fs.get("ok"):
+    if tick_state == "closed_expected" and feed_ok:
         line = (f"{label}: OK ✅ (MT5 terminal connected) · market "
                 f"CLOSED — quotes paused, expected")
-    elif tick_state in ("stale", "no_ticks") and fs.get("ok"):
+    elif tick_state in ("stale", "no_ticks") and feed_ok:
         _age = _finite_float(tick_age_s)
         age = (f"{_age:.0f}s ago"
                if _age is not None and _age >= 0
@@ -546,7 +549,7 @@ def fmt_feed_line(fs: dict | None, last_bar_time, last_price,
         line = (f"{label}: STALE ⚠️ — terminal connected but ticks "
                 f"are stale (last tick {age}; {why} — see "
                 f"Health)")
-    elif fs.get("ok"):
+    elif feed_ok:
         line = f"{label}: OK ✅ (MT5 terminal connected)"
     else:
         reason = _single_line(fs.get("reason") or "no status yet", 300)
@@ -2510,10 +2513,12 @@ def _d1_coverage(ctx: CommandContext) -> tuple[int | None, bool]:
     feed_status; when it says the D1 feed is stale the backtest
     summary must say so too — never claim clean on stale D1 data.
     """
-    fs = ctx.feed_status or {}
+    fs = ctx.feed_status if isinstance(ctx.feed_status, dict) else {}
     if not fs:
         return None, False
-    stale = not bool(fs.get("ok", True))
+    # Missing/string ok is not ok (feed4c, same shape as
+    # fmt_feed_line): only a real True is a healthy feed.
+    stale = fs.get("ok") is not True
     return None, stale
 
 

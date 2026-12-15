@@ -344,23 +344,30 @@ def trading_day_ids(index) -> np.ndarray:
 
 def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
     """Instant (int64 ns UTC) a trading day completes: 17:00 ET
-    on its key date (the daily close; reopen is 18:00)."""
+    on its key date (the daily close; reopen is 18:00).
+
+    Keys are DATES: the calendar date as represented in the
+    index's own timezone names the trading day, whatever time
+    component rides along.  Base added 17h first and then, for
+    tz-aware keys, converted and added 17h AGAIN — an aware
+    key's close landed ~17h late (feed4 lane)."""
     if isinstance(keys, pd.Series):
         keys = pd.DatetimeIndex(keys)
     if not isinstance(keys, pd.DatetimeIndex):
         if keys is None or isinstance(keys, (str, bytes, int, float)):
             return np.empty(0, dtype=np.int64)
         try:
-            keys = pd.to_datetime(keys, errors="coerce")
+            keys = pd.to_datetime(keys, utc=True, errors="coerce")
         except (TypeError, ValueError):
             return np.empty(0, dtype=np.int64)
         if not isinstance(keys, pd.DatetimeIndex):
             return np.empty(0, dtype=np.int64)
-    close_wall = keys + pd.Timedelta(hours=17)
-    if close_wall.tz is not None:
-        # Already-aware keys: the wall date is the NY date.
-        close_wall = close_wall.tz_convert(NEW_YORK).tz_localize(None) \
-            + pd.Timedelta(hours=17)
+    # Normalize to the represented calendar date, drop any tz,
+    # then place 17:00 on that date's New York wall clock.
+    dates = keys.normalize()
+    if dates.tz is not None:
+        dates = dates.tz_localize(None)
+    close_wall = dates + pd.Timedelta(hours=17)
     return close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8
 
 

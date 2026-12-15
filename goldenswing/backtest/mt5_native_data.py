@@ -116,9 +116,18 @@ def _clean_numeric(series: pd.Series) -> pd.Series:
         return pd.Series(np.nan, index=series.index, dtype=float)
 
     def _one(v):
-        if isinstance(v, (bool, np.bool_, str, complex,
+        if isinstance(v, (bool, np.bool_, complex,
                           np.complexfloating)):
             return np.nan
+        if isinstance(v, str):
+            # feed4: one corrupt CSV cell ("True") turns the whole
+            # column object/str; numeric strings are real data,
+            # bool/junk strings are absent, never 1.0.
+            t = v.strip()
+            if not t or t.lower() in ("true", "false", "nan",
+                                      "inf", "-inf", "+inf"):
+                return np.nan
+            v = t
         try:
             return float(v)
         except (TypeError, ValueError, OverflowError):

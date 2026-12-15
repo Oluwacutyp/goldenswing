@@ -461,7 +461,29 @@ class IsolatedMT5Feed:
              "tfs": list(tfs) if tfs is not None else None}))
 
     def poll_status(self) -> dict:
-        return dict(self._call("feed.poll_status") or {})
+        """Feed status, fail-closed at the wire seam (feed4c):
+        a dead worker answering {} / junk / raising read as
+        missing-ok downstream and defaulted healthy.  Only a
+        real ``ok is True`` from the worker is ok; anything
+        else is an explicit not-ok with the reason named."""
+        try:
+            result = self._call("feed.poll_status")
+        except Exception as exc:  # noqa: BLE001 — status never raises
+            return {"ok": False,
+                    "reason": f"worker feed status unreadable: {exc}"}
+        if not isinstance(result, dict):
+            return {"ok": False,
+                    "reason": "worker feed status unreadable "
+                              f"({type(result).__name__})"}
+        status = dict(result)
+        if status.get("ok") is not True:
+            status["ok"] = False
+            if not isinstance(status.get("reason"), str) \
+                    or not status["reason"]:
+                status["reason"] = (
+                    "worker feed status missing ok "
+                    "(dead worker?)")
+        return status
 
     def tick(self) -> dict | None:
         return _tick_from_wire(self._call("feed.tick"))

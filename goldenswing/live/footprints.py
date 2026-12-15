@@ -67,7 +67,9 @@ momentum breakout, one composite number, no conflicting signals:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -496,33 +498,94 @@ def detect_cta(frame, *, direction: int, atr: float) -> dict:
     return out
 
 
+def _finite_positive(value) -> float | None:
+    """A real positive measurement, or None.  bool/str/NaN/inf
+    are absent (feed4 lane: NaN atr compared False everywhere
+    and read present, a string atr crashed, NaN volume passed
+    the >= 3x check by comparing False)."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) and out > 0 else None
+
+
 def detect_macro_news(frame, *, atr: float, news: bool = False,
                       news_ts=None) -> dict:
     """Central bank / macro footprint: >= 3 ATR in <= 1 bar on
-    >= 3x volume inside a high-impact news window."""
+    >= 3x volume inside a high-impact news window.
+
+    Fail-closed (feed4 lane): degenerate atr/volume, a news
+    flag that is not exactly True, or a naive/garbage ``news_ts``
+    all read present=False — a bad stamp never falls back to
+    scanning the whole frame for any spike to claim as macro."""
     out = {"present": False, "log": ""}
-    if not news or frame is None or len(frame) < 2 or atr <= 0:
+    atr_v = _finite_positive(atr)
+    if news is not True or atr_v is None or frame is None:
+        return out
+    try:
+        if len(frame) < 2 or not {"high", "low"} <= set(frame.columns):
+            return out
+    except Exception:  # noqa: BLE001 — degenerate frame is absent
         return out
     sub = frame
+    positions = np.arange(len(frame))
     if news_ts is not None:
+        # The stamp must be an aware datetime; naive/garbage is
+        # absent, never guessed and never whole-frame.
+        stamp = news_ts
+        if isinstance(stamp, pd.Timestamp):
+            if pd.isna(stamp):
+                return out
+            stamp = stamp.to_pydatetime()
+        if not isinstance(stamp, datetime) or stamp.tzinfo is None:
+            return out
         try:
-            sub = frame[frame.index >= pd.Timestamp(news_ts)]
-        except Exception:
-            pass
+            index = frame.index
+            if not isinstance(index, pd.DatetimeIndex) \
+                    or index.tz is None:
+                return out
+            # The macro bar sits in the print's neighbourhood:
+            # the bar containing the print (starts up to an hour
+            # before it on H1) through two hours after.  A stamp
+            # days before the frame claims nothing.
+            lo = pd.Timestamp(stamp - timedelta(hours=1))
+            hi = pd.Timestamp(stamp + timedelta(hours=2))
+            mask = np.asarray((index >= lo) & (index <= hi))
+            positions = np.flatnonzero(mask)
+            sub = frame.iloc[positions]
+        except Exception:  # noqa: BLE001 — bad stamp/index absent
+            return out
     if len(sub) == 0:
         return out
-    ranges = (sub["high"] - sub["low"]).to_numpy(dtype=float)
+    try:
+        ranges = (sub["high"] - sub["low"]).to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 — unreadable bars absent
+        return out
+    if len(ranges) == 0 or not np.all(np.isfinite(ranges)):
+        return out
     i = int(np.argmax(ranges))
-    if ranges[i] < NEWS_DISP_ATR * atr:
+    if ranges[i] < NEWS_DISP_ATR * atr_v:
         return out
-    mean_v = _mean_volume(frame, len(frame) - len(sub) + i)
+    mean_v = _mean_volume(frame, int(positions[i]))
     vol_ratio = None
-    if mean_v > 0 and "volume" in frame.columns:
-        vol_ratio = float(sub["volume"].iloc[i]) / mean_v
-    if vol_ratio is not None and vol_ratio < NEWS_VOLUME_MIN:
-        return out
+    if "volume" in frame.columns:
+        if not math.isfinite(mean_v) or mean_v <= 0:
+            return out
+        try:
+            spike_v = float(sub["volume"].iloc[i])
+        except (TypeError, ValueError, OverflowError):
+            return out
+        if not math.isfinite(spike_v):
+            return out
+        vol_ratio = spike_v / mean_v
+        if not math.isfinite(vol_ratio) \
+                or vol_ratio < NEWS_VOLUME_MIN:
+            return out
     out.update({"present": True, "bar_ts": str(sub.index[i]),
-                "range_atr": float(ranges[i]) / atr,
+                "range_atr": float(ranges[i]) / atr_v,
                 "volume_ratio": vol_ratio,
                 "log": (f"macro news displacement, central bank / "
                         "macro fund footprint, news — wider SL, "
@@ -536,6 +599,11 @@ def classify_footprint(frame, *, direction: int, atr: float,
     """Dominant footprint for the current bars (priority:
     macro news -> CTA -> distribution -> Judas -> accumulation
     -> retail trap).  Confluence, never a veto."""
+    if _finite_positive(atr) is None or frame is None:
+        # Degenerate atr crashed the downstream detectors
+        # (string) or compared False into a phantom read (NaN).
+        return {"footprint": "none", "route": "none",
+                "log": "no dominant footprint", "detail": {}}
     macro = detect_macro_news(frame, atr=atr, news=news,
                               news_ts=news_ts)
     if macro["present"]:

@@ -63,20 +63,33 @@ DEFAULT_LATENCY_WARN_SEC = 2.0
 DEFAULT_SLIPPAGE_WARN_ATR = 0.5
 #: Samples kept for mean/max (bounded memory).
 MAX_SAMPLES = 100
+#: A broker known-closed flag is refreshed by the runner every
+#: ~30s; unrefreshed past this it is a stuck flag, not a holiday
+#: (feed4c audit: it never expired against an open calendar and
+#: a stale tick read closed_expected forever).
+MARKET_FLAG_TTL_SEC = 180.0
+#: A tick arriving with a stamp this close to the wall clock is
+#: a LIVE-era tick: its staleness is judged on the wall clock
+#: even if the feed then freezes.  A stamp far from the wall is
+#: a replay/test clock, judged on the tick clock (the
+#: acceptance cycle drives historical ticks by design).
+LIVE_ERA_WINDOW_SEC = 48 * 3600.0
 
 
-def _threshold(value, default: float) -> float:
-    """A warn threshold must be finite and non-negative.  A NaN
-    threshold compares False against every sample — the breach
-    goes silent forever (fail-open); inf never breaches; a typo
-    must not crash startup.  Degenerate -> the default."""
-    if isinstance(value, bool):
+def _threshold(value, default: float, hi: float) -> float:
+    """A warn threshold must be finite, non-negative and sane.
+    A NaN threshold compares False against every sample — the
+    breach goes silent forever (fail-open); inf / 1e12 never
+    breaches; a huge int OverflowError'd float() (feed4c).
+    Degenerate -> the default.  Revalidated at USE (property
+    getters), so a mutated threshold cannot silence a breach."""
+    if isinstance(value, (bool, str)):
         return float(default)
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return float(default)
-    return v if math.isfinite(v) and v >= 0 else float(default)
+    return v if math.isfinite(v) and 0 <= v <= hi else float(default)
 
 
 def _aware(dt: datetime) -> datetime:
@@ -112,13 +125,17 @@ class HealthMonitor:
                  latency_warn_sec: float = DEFAULT_LATENCY_WARN_SEC,
                  slippage_warn_atr: float = DEFAULT_SLIPPAGE_WARN_ATR
                  ) -> None:
-        self.tick_stale_sec = _threshold(
-            tick_stale_sec, DEFAULT_TICK_STALE_SEC)
-        self.latency_warn_sec = _threshold(
-            latency_warn_sec, DEFAULT_LATENCY_WARN_SEC)
-        self.slippage_warn_atr = _threshold(
-            slippage_warn_atr, DEFAULT_SLIPPAGE_WARN_ATR)
+        self._tick_stale_sec = tick_stale_sec
+        self._latency_warn_sec = latency_warn_sec
+        self._slippage_warn_atr = slippage_warn_atr
         self._last_tick: datetime | None = None
+        # Arrival wall clock of the last accepted tick + whether
+        # that tick was live-era (stamp near the wall at arrival).
+        # A frozen live feed keeps its live-era latch, so the
+        # order gate judges it on the wall clock (feed4c); a
+        # replay tick far from the wall never latches.
+        self._last_tick_arrival: datetime | None = None
+        self._live_era = False
         # Latest future-stamped arrival (clock poison).  Kept
         # apart from _last_tick so it can neither read live
         # nor lock real ticks out via the regression guard;
@@ -127,10 +144,68 @@ class HealthMonitor:
         # Broker market state as last reported by the runner:
         # True = open, False = KNOWN closed, None = unknown.
         self._market_open: bool | None = None
+        self._market_open_at: datetime | None = None
         self._latencies: deque[float] = deque(maxlen=MAX_SAMPLES)
         self._slippages: deque[float] = deque(maxlen=MAX_SAMPLES)
         self.orders_placed = 0
         self.fills_recorded = 0
+
+    # Thresholds revalidate at use: a mutated inf/1e12/huge
+    # threshold silenced every breach (feed4c audit).
+    @property
+    def tick_stale_sec(self) -> float:
+        return _threshold(getattr(self, "_tick_stale_sec", None),
+                          DEFAULT_TICK_STALE_SEC, 86400.0)
+
+    @tick_stale_sec.setter
+    def tick_stale_sec(self, value) -> None:
+        self._tick_stale_sec = value
+
+    @property
+    def latency_warn_sec(self) -> float:
+        return _threshold(getattr(self, "_latency_warn_sec", None),
+                          DEFAULT_LATENCY_WARN_SEC, 3600.0)
+
+    @latency_warn_sec.setter
+    def latency_warn_sec(self, value) -> None:
+        self._latency_warn_sec = value
+
+    @property
+    def slippage_warn_atr(self) -> float:
+        return _threshold(getattr(self, "_slippage_warn_atr", None),
+                          DEFAULT_SLIPPAGE_WARN_ATR, 100.0)
+
+    @slippage_warn_atr.setter
+    def slippage_warn_atr(self, value) -> None:
+        self._slippage_warn_atr = value
+
+    @property
+    def live_era(self) -> bool:
+        """The last accepted tick arrived live-era (stamp near
+        the wall): staleness is a wall-clock question even if
+        the feed has since frozen."""
+        return getattr(self, "_live_era", False) is True
+
+    def _stamp(self, name: str) -> datetime | None:
+        """A stored stamp revalidated at use — a mutated junk
+        _last_tick crashed tick_state/describe (feed4c)."""
+        return _parse_stamp(getattr(self, name, None))
+
+    def _market_flag(self, now: datetime) -> bool | None:
+        """Broker flag, expired when unrefreshed past the TTL
+        against a reading at/after its note time.  A reading
+        BEFORE the note (historical/replay clock) cannot expire
+        a flag noted on the wall clock."""
+        flag = getattr(self, "_market_open", None)
+        if flag is not True and flag is not False:
+            return None
+        noted = _parse_stamp(getattr(self, "_market_open_at", None))
+        if noted is None:
+            return None  # unstampable flag: unknown, fail loud
+        if now >= noted and (
+                now - noted).total_seconds() > MARKET_FLAG_TTL_SEC:
+            return None
+        return flag
 
     # ------------------------------------------------------------ inputs
     def note_tick(self, tick_time) -> None:
@@ -146,17 +221,26 @@ class HealthMonitor:
         # A future arrival is still EVIDENCE: it is recorded as
         # poison so the state reads stale, not no_ticks/live —
         # silently dropping it hid the clock failure.
-        if (parsed - datetime.now(timezone.utc)).total_seconds() \
-                > self.tick_stale_sec:
-            if self._future_tick is None \
-                    or parsed > self._future_tick:
+        wall = datetime.now(timezone.utc)
+        if (parsed - wall).total_seconds() > self.tick_stale_sec:
+            future = self._stamp("_future_tick")
+            if future is None or parsed > future:
                 self._future_tick = parsed
             return
-        if self._last_tick is not None \
-                and parsed <= _aware(self._last_tick):
+        last = self._stamp("_last_tick")
+        if last is not None and parsed <= last:
             return
         self._last_tick = parsed
         self._future_tick = None
+        self._last_tick_arrival = wall
+        # Live-era latch: a stamp near the wall at arrival is a
+        # live feed (a freeze after this is wall-clock stale);
+        # a stamp far from the wall is a replay clock.  Once
+        # latched live, a later far-from-wall stamp does not
+        # unlatch — that IS the frozen/delayed feed shape.
+        if abs((wall - parsed).total_seconds()) \
+                <= LIVE_ERA_WINDOW_SEC:
+            self._live_era = True
 
     def note_market_open(self, is_open) -> None:
         """Record the broker's market state (True = open, False =
@@ -174,18 +258,25 @@ class HealthMonitor:
                 else None)
         elif isinstance(is_open, bool):
             self._market_open = is_open
-        elif isinstance(is_open, (int, float)) \
-                and math.isfinite(float(is_open)):
-            self._market_open = bool(is_open)
+        elif isinstance(is_open, (int, float)):
+            try:
+                finite = math.isfinite(float(is_open))
+            except (OverflowError, ValueError):
+                finite = False  # huge int: unknown, never a crash
+            self._market_open = bool(is_open) if finite else None
         else:
             self._market_open = None
+        self._market_open_at = datetime.now(timezone.utc)
 
     @property
     def market_open_state(self) -> bool | None:
-        return self._market_open
+        flag = getattr(self, "_market_open", None)
+        return flag if flag is True or flag is False else None
 
     def note_order(self, latency_sec: float) -> None:
-        self.orders_placed += 1
+        placed = getattr(self, "orders_placed", 0)
+        self.orders_placed = (placed + 1 if isinstance(placed, int)
+                              and not isinstance(placed, bool) else 1)
         # A NaN/inf sample poisons mean/max forever and the
         # breach comparison reads False — silence, not health.
         # Negative latency is a clock artifact, not a sample.
@@ -193,7 +284,7 @@ class HealthMonitor:
             return
         try:
             v = float(latency_sec)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
         if math.isfinite(v) and v >= 0:
             self._latencies.append(v)
@@ -205,7 +296,7 @@ class HealthMonitor:
             return
         try:
             slip, a = float(adverse_slip), float(atr)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
         if not math.isfinite(a) or a <= 0 \
                 or not math.isfinite(slip):
@@ -213,16 +304,18 @@ class HealthMonitor:
         ratio = slip / a
         if not math.isfinite(ratio):  # overflow: inf poisons stats
             return
-        self.fills_recorded += 1
+        fills = getattr(self, "fills_recorded", 0)
+        self.fills_recorded = (fills + 1 if isinstance(fills, int)
+                               and not isinstance(fills, bool) else 1)
         self._slippages.append(ratio)
 
     # ----------------------------------------------------------- readings
     def tick_age_sec(self, now: datetime | None = None) -> float | None:
-        if self._last_tick is None:
+        last = self._stamp("_last_tick")
+        if last is None:
             return None
         now = _now_or_wall(now)
-        return max(0.0, (now - _aware(self._last_tick))
-                   .total_seconds())
+        return max(0.0, (now - last).total_seconds())
 
     def calendar_disagreement(self, now: datetime | None = None) -> str | None:
         """Broker flag vs the engine's weekly calendar, when they differ.
@@ -235,11 +328,18 @@ class HealthMonitor:
         in :meth:`describe` so the difference is visible, not silent.
         """
         now = _now_or_wall(now)
-        if self._market_open is None:
+        raw = getattr(self, "_market_open", None)
+        if raw is not True and raw is not False:
             return None
-        if self._market_open and not xauusd_market_open(now):
+        flag = self._market_flag(now)
+        if flag is None:
+            # Unrefreshed past the TTL: a stuck flag, named as
+            # such — it no longer excuses a stale tick.
+            return ("broker market flag expired unrefreshed "
+                    f"(>{MARKET_FLAG_TTL_SEC:.0f}s) — treated unknown")
+        if flag and not xauusd_market_open(now):
             return "broker says open, calendar says weekly close"
-        if not self._market_open and xauusd_market_open(now):
+        if not flag and xauusd_market_open(now):
             return "broker says closed, calendar says open (possible holiday)"
         return None
 
@@ -264,11 +364,16 @@ class HealthMonitor:
         # Future-stamped tick (accepted within skew at arrival,
         # or poison recorded apart): age clamps to 0 and would
         # read live forever.  Clock skew is a feed failure.
-        for stamp in (self._last_tick, self._future_tick):
-            if stamp is not None and (_aware(stamp) - now) \
+        for stamp in (self._stamp("_last_tick"),
+                      self._stamp("_future_tick")):
+            if stamp is not None and (stamp - now) \
                     .total_seconds() > self.tick_stale_sec:
                 return "stale"
-        known_closed = (self._market_open is False
+        # Broker known-closed only while its flag is fresh
+        # (feed4c: unrefreshed vs an open calendar it expired
+        # into a permanent closed_expected).  The calendar's
+        # own weekly close needs no refresh.
+        known_closed = (self._market_flag(now) is False
                         or not xauusd_market_open(now))
         since_open = seconds_since_market_open(now)
         opening = (since_open is not None
@@ -283,14 +388,34 @@ class HealthMonitor:
             return "closed_expected"
         return "closed_expected" if known_closed else "stale"
 
+    def _samples(self, name: str, *, nonneg: bool) -> list:
+        # Revalidated at use: a mutated inf/huge sample poisoned
+        # mean/max and silenced the breach comparison.
+        raw = getattr(self, name, None)
+        out = []
+        try:
+            items = list(raw) if raw is not None else []
+        except TypeError:
+            return out
+        for v in items:
+            if isinstance(v, bool):
+                continue
+            try:
+                f = float(v)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(f) and (f >= 0 or not nonneg):
+                out.append(f)
+        return out
+
     def latency_stats(self) -> dict:
-        vals = list(self._latencies)
+        vals = self._samples("_latencies", nonneg=True)
         return {"n": len(vals),
                 "mean": sum(vals) / len(vals) if vals else None,
                 "max": max(vals) if vals else None}
 
     def slippage_stats(self) -> dict:
-        vals = list(self._slippages)
+        vals = self._samples("_slippages", nonneg=False)
         return {"n": len(vals),
                 "mean_atr": sum(vals) / len(vals) if vals else None,
                 "max_atr": max(vals) if vals else None}
@@ -317,9 +442,9 @@ class HealthMonitor:
         now = _now_or_wall(now)
         age = self.tick_age_sec(now)
         state = self.tick_state(now)
-        poisoned = self._future_tick is not None and (
-            self._future_tick - now).total_seconds() \
-            > self.tick_stale_sec
+        future = self._stamp("_future_tick")
+        poisoned = future is not None and (
+            future - now).total_seconds() > self.tick_stale_sec
         if state == "closed_expected":
             tick = (f"tick {age:.0f}s ago — market closed, quote "
                     f"pause expected (not a feed failure)"

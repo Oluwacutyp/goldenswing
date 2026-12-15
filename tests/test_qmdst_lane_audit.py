@@ -88,6 +88,6 @@ def test_friday_cutoff_two_hours_before_close_year_round():
         datetime(2026, 7, 10, 18, 59, tzinfo=timezone.utc)) is False
     assert is_friday_close(
         datetime(2026, 7, 10, 19, 0, tzinfo=timezone.utc)) is True
-    # Degenerate input never blocks.
-    assert is_friday_close(None) is False
-    assert is_friday_close("friday") is False
+    # feed4: degenerate clock fails closed.
+    assert is_friday_close(None) is True
+    assert is_friday_close("friday") is True

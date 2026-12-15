@@ -136,7 +136,7 @@ def test_bars_all_corrupt_is_failure():
     feed.cfg.max_fetch_retries = 1
     with pytest.raises(MT5Unavailable):
         feed.bars("H1", 10)
-    assert feed.poll_status()["ok"] is True  # not attempted via fetch_new_all
+    assert feed.poll_status()["ok"] is False  # feed4: no fetch evidence
 
 
 def test_poll_empty_not_fresh_and_no_crash(monkeypatch):

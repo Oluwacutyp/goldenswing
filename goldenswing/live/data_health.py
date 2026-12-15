@@ -52,10 +52,10 @@ def _close_or_none(value, now: datetime,
 
     Naive is UTC (the feed convention), ISO strings parse.
     NaT/None/garbage/ancient stamps are missing bars, never
-    fresh ones.  A close more than one bar-duration in the
-    future is corrupt (a forming bar's close is legitimately
-    < one duration ahead); treating it as fresh would mask a
-    real gap behind a poisoned cursor."""
+    fresh ones.  A close beyond a small clock skew in the
+    future is a forming/corrupt bar, not a closed one
+    (feed4c: +3h H4 / +12h D1 closes read fresh and masked a
+    missing bar behind a poisoned cursor)."""
     if value is None:
         return None
     try:
@@ -98,7 +98,11 @@ def _parse_now(value) -> datetime | None:
     except Exception:  # noqa: BLE001 — degenerate = absent
         return None
     wall = datetime.now(timezone.utc)
-    if ts.year < 2000 or ts > wall + timedelta(days=366):
+    # A reading's clock is never days ahead of the wall
+    # (feed4c: wall+365d with matching closes read fresh).
+    # Two weeks of slack keeps explicit near-future readings
+    # (holiday rehearsals) honest without admitting a fake era.
+    if ts.year < 2000 or ts > wall + timedelta(days=14):
         return None
     return ts
 
@@ -168,9 +172,9 @@ def check_data_health(latest_h4_close: datetime | None,
                 h4_gap_bars=0, d1_stale=True)
         now = parsed_now
     latest_h4_close = _close_or_none(
-        latest_h4_close, now, timedelta(hours=4))
+        latest_h4_close, now, timedelta(minutes=30))
     latest_d1_close = _close_or_none(
-        latest_d1_close, now, timedelta(days=1))
+        latest_d1_close, now, timedelta(minutes=30))
     # Calendar-closed is not a feed gap (2026-12-12 feed lane):
     # over the weekend / daily break no new H4/D1 bars exist, so
     # freshness is judged as of the last market close (17:00 ET),
@@ -188,12 +192,18 @@ def check_data_health(latest_h4_close: datetime | None,
 
     # --- H4: every completed 4h window must have its bar ---
     expected_h4 = _floor_4h(now)  # last completed window closed here
+    # Judge the older expected bar ALWAYS (feed4c): inside the
+    # tolerance window the newest bar may legitimately lag, but
+    # the bar before it is long overdue — tolerance masked a
+    # 30d gap 10 minutes past a boundary, and the weekend
+    # rewind masked a missing Friday all weekend.
+    overdue_h4 = (expected_h4 if now - expected_h4 >= H4_TOLERANCE
+                  else expected_h4 - timedelta(hours=4))
     h4_gap = 0
-    if now - expected_h4 >= H4_TOLERANCE:
-        # The expected bar is overdue: do we have it?
-        if latest_h4_close is None or latest_h4_close < expected_h4:
-            have = latest_h4_close or expected_h4 - timedelta(hours=4)
-            h4_gap = max(1, round((expected_h4 - have).total_seconds() / H4_SECONDS))
+    if latest_h4_close is None or latest_h4_close < overdue_h4:
+        have = latest_h4_close or overdue_h4 - timedelta(hours=4)
+        h4_gap = max(1, round(
+            (overdue_h4 - have).total_seconds() / H4_SECONDS))
 
     # --- D1: the last session's bar must exist within
     # tolerance of its 17:00 ET close.  The old 00:00Z

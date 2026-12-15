@@ -126,12 +126,12 @@ def test_date_only_string_is_absent_not_midnight():
     rows = [_row("CPI m/m", "2026-12-15"),
             _row("CPI m/m", "2026-12-15Z"),
             _row("GDP q/q", "2026-12-15T13:30:00+00:00"),
-            # Naive datetime still reads as UTC.
+            # feed4: naive event stamp reads as ET, never UTC.
             _row("Retail Sales m/m", "2026-12-15 14:30:00")]
     events = _clean_events(rows, NOW)
     assert [e.title for e in events] == ["GDP q/q",
                                          "Retail Sales m/m"]
-    assert events[1].time == datetime(2026, 12, 15, 14, 30,
+    assert events[1].time == datetime(2026, 12, 15, 19, 30,
                                        tzinfo=timezone.utc)
 
 

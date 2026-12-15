@@ -858,12 +858,41 @@ def news_pause(calendar, now) -> dict:
     """High-impact news pause: no NEW entries 15 min before to
     45 min after a high-impact event (management only in the
     window).  Delegates to the existing NewsCalendar — this is
-    the pattern-library surface for it."""
+    the pattern-library surface for it.
+
+    Fail-closed (feed4 lane): no calendar, a calendar that
+    raises, a garbage verdict, or an UNKNOWN/degraded calendar
+    all read paused=True — blindness about prints is never
+    read as a quiet tape on a pause surface.  Only a known
+    calendar outside its windows reads paused=False."""
     if calendar is None:
-        return {"paused": False, "detail": "no news calendar"}
+        return {"paused": True, "regime": "UNKNOWN",
+                "degraded": True,
+                "detail": "no news calendar — paused (fail-closed)"}
     try:
         ex = calendar.execution_state(now)
-        return {"paused": bool(ex.paused), "regime": ex.regime,
-                "detail": f"news {ex.regime}, paused={ex.paused}"}
-    except Exception as exc:
-        return {"paused": False, "detail": f"news check failed: {exc}"}
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        return {"paused": True, "regime": "UNKNOWN",
+                "degraded": True,
+                "detail": f"news check failed: {exc} "
+                          "— paused (fail-closed)"}
+    regime = getattr(ex, "regime", None)
+    degraded = getattr(ex, "degraded", False) is True
+    if getattr(ex, "paused", None) is True \
+            and regime in ("HIGH_VOL_NEWS", "EXTREME_NEWS"):
+        return {"paused": True, "regime": regime,
+                "degraded": degraded,
+                "detail": f"news {regime}, paused=True"}
+    if getattr(ex, "paused", None) is False \
+            and regime == "NORMAL" and not degraded:
+        return {"paused": False, "regime": regime,
+                "degraded": False,
+                "detail": "news NORMAL, paused=False"}
+    # UNKNOWN / STALE-degraded / garbage verdict: the calendar
+    # cannot prove the tape is quiet, so the pause holds.
+    return {"paused": True,
+            "regime": regime if isinstance(regime, str)
+            else "UNKNOWN",
+            "degraded": True,
+            "detail": f"news calendar {regime!r} degraded="
+                      f"{degraded} — paused (fail-closed)"}

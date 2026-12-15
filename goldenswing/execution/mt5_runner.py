@@ -10417,6 +10417,11 @@ class MT5Runner:
             # untrusted, so nothing may act on it.
             if self._regime_pause != "paused_complete":
                 self._maybe_friday_close(tick, stats)
+                # News blackout (feed4c): the pause gated
+                # placement only — a resting pending could fill
+                # inside the print.  Sweep pendings in the
+                # preprint/blackout window, friday-close shape.
+                self._maybe_news_blackout_pendings(tick, stats)
             # Tick CSV: exactly as seen, never breaks the loop.
             if self._tick_logger is not None:
                 try:
@@ -11942,6 +11947,85 @@ class MT5Runner:
         except Exception as exc:
             self.journal.log_note(
                 f"mt5 friday close failed (loop continues): {exc}")
+
+    def _maybe_news_blackout_pendings(self, tick: dict,
+                                      stats: dict) -> None:
+        """Cancel resting pendings into a news print (feed4c).
+
+        The news pause gated PLACEMENT only: a pending placed
+        before the window could fill inside the blackout at a
+        print-spiked price with a pre-print stop.  Mirroring
+        the Friday-close sweep: inside the pause window (any
+        high-impact print) or the extreme-print preprint lead,
+        every non-layer pending is cancelled (the setup
+        re-arms inside its validity window via
+        _cancel_pending, so it can re-place after the window
+        on a fresh evaluation).  Layer pendings are management
+        of a held position — the placement gate exempts them
+        and so does this sweep.  Never breaks the tick loop; a
+        dead calendar is named, never read as "no print"."""
+        if not getattr(self.cfg, "news_pause_enabled", False):
+            return
+        pendings = getattr(self, "_pending_orders", None) or {}
+        tickets = [t for t, state in list(pendings.items())
+                   if not getattr(state, "is_layer", False)]
+        if not tickets:
+            return
+        try:
+            now = self._staleness_now(_tick_now_utc(tick))
+            state = self.news.execution_state(now)
+            if getattr(state, "paused", None) is True:
+                reason = (f"news_blackout {state.regime} "
+                          f"{state.event_title or ''}").strip()
+            else:
+                nxt = None
+                finder = getattr(self.news, "next_extreme_event",
+                                 None) or self.news.next_event
+                nxt = finder(now)
+                if nxt is None:
+                    return
+                ev, mins = nxt
+                from ..live.news import _is_extreme as _extreme
+                try:
+                    lead = float(getattr(
+                        self.news, "PREPRINT_LEAD_MIN", 30.0))
+                except (TypeError, ValueError, OverflowError):
+                    lead = 30.0
+                if not 0.0 < lead <= 240.0:
+                    lead = 30.0
+                if not _extreme(ev.title) \
+                        or not 0.0 <= mins <= lead:
+                    return
+                reason = (f"news_preprint {ev.title} "
+                          f"(window opens in {mins:.0f}m)")
+        except Exception as exc:  # noqa: BLE001 — named, loop lives
+            self._swallow_note(
+                "news_pending_sweep",
+                "news blackout pending sweep (pendings left "
+                "resting into a possible print)", exc)
+            return
+        # A failing cancel retries at most once a minute per
+        # ticket+window, not once per tick (journal flood).
+        retry = getattr(self, "_news_pending_retry", None)
+        if not isinstance(retry, dict):
+            retry = self._news_pending_retry = {}
+        mono = time.monotonic()
+        cancelled = 0
+        for ticket in tickets:
+            last = retry.get(ticket)
+            if isinstance(last, tuple) and last[0] == reason \
+                    and mono - last[1] < 60.0:
+                continue
+            retry[ticket] = (reason, mono)
+            if self._cancel_pending(ticket, reason, stats):
+                cancelled += 1
+                retry.pop(ticket, None)
+        if cancelled:
+            stats["news_pending_cancelled"] = (
+                stats.get("news_pending_cancelled", 0) + cancelled)
+            self.journal.log_note(
+                f"mt5 news: {cancelled} resting pending(s) "
+                f"cancelled — {reason}; no fill inside the print")
 
     def _prune_tick_csvs(self) -> list[str]:
         """Bound the tick-CSV warehouse (rollover + startup hook).
@@ -15040,11 +15124,17 @@ class MT5Runner:
         healthy feed is a HOLD (see ``_refresh_live_setup``), never
         a feed error.  The two channels are never conflated.
         """
-        if not feed_status or feed_status.get("ok", True):
+        # Only a real True is healthy (feed4c: a missing ok
+        # defaulted True and ok="false" was truthy — a dead
+        # worker's {} status logged nothing).
+        if isinstance(feed_status, dict) \
+                and feed_status.get("ok") is True:
             return
+        reason = (feed_status.get("reason")
+                  if isinstance(feed_status, dict) else None)
         log_feed_error(
             _log, symbol=self.cfg.symbol,
-            reason=str(feed_status.get("reason") or "feed not ok"))
+            reason=str(reason or "feed status missing/not ok"))
 
     def startup_gate_line(self) -> str:
         """Startup-gate verdict for /status (verdict-first, plain
@@ -24988,30 +25078,64 @@ class MT5Runner:
         refusal) and would refuse the P2/P4 demo re-fires, which
         drive orders without noting health ticks.  The boundary is
         pinned by test_no_tick_yet_does_not_block_eligible_order.
-        ``now`` defaults to the tick clock (the last tick's own
-        time) and falls back to the wall clock — the same clock
-        the order path already reads.  A missing health monitor
-        cannot prove the feed healthy and refuses: the monitor is
-        created unconditionally in __init__, so this is a backstop,
-        never the live path.
+        ``now`` defaults to max(wall clock, tick clock) for a
+        LIVE-era feed (feed4c audit: judging staleness on the
+        stale tick's own clock read age 0 forever — a frozen
+        feed's order gate never refused).  A tick clock far
+        from the wall is a replay/test drive (the acceptance
+        cycle pins historical ticks by design) and is judged
+        on the tick clock; the health monitor's live-era latch
+        (a tick that ARRIVED near the wall) keeps a feed that
+        froze after arriving live on the wall clock however
+        long it stays frozen.  A missing health monitor cannot
+        prove the feed healthy and refuses: the monitor is
+        created unconditionally in __init__, so this is a
+        backstop, never the live path.
         """
         health = getattr(self, "_health", None)
         if health is None:
             return True, "feed degraded: no health monitor"
         if now is None:
-            now = _tick_now_utc(getattr(self, "_last_tick", None))
-        state = health.tick_state(now)
+            now = self._staleness_now(
+                _tick_now_utc(getattr(self, "_last_tick", None)))
+        try:
+            state = health.tick_state(now)
+        except Exception as exc:  # noqa: BLE001 — fail closed
+            return True, (f"feed degraded: health unreadable "
+                          f"({type(exc).__name__}: {exc})")
         if state == "stale":
-            age = health.tick_age_sec(now)
+            try:
+                age = health.tick_age_sec(now)
+            except Exception:  # noqa: BLE001 — age is display
+                age = None
             age_txt = (f"{age:.0f}s" if age is not None
                        else "unknown time")
+            try:
+                threshold = float(health.tick_stale_sec)
+            except (TypeError, ValueError, OverflowError):
+                threshold = 120.0
             return True, (
                 f"feed stale: no tick for {age_txt} "
-                f"(threshold {health.tick_stale_sec:.0f}s) while "
+                f"(threshold {threshold:.0f}s) while "
                 "the market is open or unknown")
         # "no_ticks" is startup, not a loss — see the docstring.
         # "live" / "closed_expected" are not feed failures.
         return False, ""
+
+    def _staleness_now(self, tick_now):
+        """The clock staleness is judged on (feed4c): the wall
+        clock for a live-era feed, the tick clock for a replay
+        drive far from the wall.  Shared by the feed gate and
+        the news-pending sweep so they read one clock."""
+        wall = datetime.now(timezone.utc)
+        if tick_now is None:
+            return wall
+        health = getattr(self, "_health", None)
+        if getattr(health, "live_era", False) is True:
+            return max(wall, tick_now)
+        if abs((wall - tick_now).total_seconds()) <= 48 * 3600:
+            return max(wall, tick_now)
+        return tick_now
 
     def _r_floor_extension_levels(self, pb, sig) -> list:
         """Real levels beyond the declared targets for the

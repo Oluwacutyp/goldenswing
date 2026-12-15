@@ -363,7 +363,15 @@ class PollingFeed:
                              self.cfg.interval))
             df = pd.concat([history, recent])
             df = df[~df.index.duplicated(keep="last")].sort_index()
-            self._note_success(df)
+            if len(recent) == 0:
+                # An empty fetch is a failed fetch (feed4c): it
+                # reset backoff and refreshed the success stamp
+                # while the feed delivered nothing.  History is
+                # still served; health says so honestly.
+                self._note_failure(
+                    "empty fetch on warm start (no bars delivered)")
+            else:
+                self._note_success(df)
         except Exception as exc:      # network down: history alone
             self._note_failure(str(exc))
             df = history
@@ -378,12 +386,18 @@ class PollingFeed:
             recent = drop_forming_bar(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
                              self.cfg.interval))
-            self._note_success(recent)
         except Exception as exc:
             self._note_failure(str(exc))
             return _empty_bars()
         if len(recent) == 0:
+            # Empty fetch = failure (feed4c): no success stamp
+            # refresh, backoff keeps growing.  (A non-empty
+            # fetch with nothing past the cursor is the normal
+            # no-new-bar poll and stays a success below.)
+            self._note_failure(
+                "empty fetch (no bars delivered)")
             return recent
+        self._note_success(recent)
         return recent[recent.index > cursor]
 
     def poll_status(self) -> dict:
@@ -398,8 +412,14 @@ class PollingFeed:
             return {"ok": False,
                     "reason": "last poll stamp unreadable/future"}
         idle = (now - last_ok) / 60.0
-        stale_poll = _fin(self.cfg.stale_poll_minutes, 30.0)
-        if idle > (stale_poll if stale_poll > 0 else 30.0):
+        # Re-capped at use (feed4c): a mutated 1e12 stale window
+        # was honoured and a dead feed read ok forever.  The
+        # caps are FeedConfig's own construction bounds.
+        stale_poll = _fin(getattr(self.cfg, "stale_poll_minutes",
+                                  None), 30.0)
+        if not 0 < stale_poll <= 10080.0:
+            stale_poll = 30.0
+        if idle > stale_poll:
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
                               f"(last error: {self._last_error})"}
@@ -412,13 +432,15 @@ class PollingFeed:
                     "reason": "newest bar stamp unreadable"}
         age_h = (datetime.now(timezone.utc)
                  - bar_ts.to_pydatetime()).total_seconds() / 3600.0
-        stale_bar = _fin(self.cfg.stale_bar_hours, 8.0)
-        stale_h = stale_bar if stale_bar and stale_bar > 0 else 8.0
+        stale_bar = _fin(getattr(self.cfg, "stale_bar_hours",
+                                 None), 8.0)
+        stale_h = stale_bar if 0 < stale_bar <= 8760.0 else 8.0
         # Weekend grace is bounded (data4b audit): an ancient
         # bar read fresh forever while the market was closed.
-        if self.cfg.weekend_grace is True and market_closed_now():
+        if getattr(self.cfg, "weekend_grace", None) is True \
+                and market_closed_now():
             stale_h = max(stale_h, 120.0)
-        if age_h < -1.0 or age_h > stale_h:
+        if age_h < -(60.0 / 3600.0) or age_h > stale_h:
             return {"ok": False,
                     "reason": f"newest closed bar is {age_h:.1f}h old"}
         return {"ok": True, "reason": None,
@@ -439,8 +461,12 @@ class PollingFeed:
                 self._last_bar_time = ts
 
     def _note_failure(self, error: str) -> None:
-        self._failures += 1
-        self._last_error = error
+        failures = getattr(self, "_failures", 0)
+        self._failures = (failures + 1
+                          if isinstance(failures, int)
+                          and not isinstance(failures, bool)
+                          and 0 <= failures < 10 ** 6 else 1)
+        self._last_error = str(error)
 
 
 # ---------------------------------------------------------- replay feed

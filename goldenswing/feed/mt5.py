@@ -61,18 +61,80 @@ TRADE_MODE_UNKNOWN = -1
 # are corrupt prints; unbounded exact ints (login/ticket/
 # magic 10**400) poisoned identity and order paths.
 _MAX_PRICE = 1e12
+#: Below the tick CSV's 5-decimal resolution a print is a
+#: zero/absurd quote (feed4a audit: bid 1e-12 served live).
+_MIN_PRICE = 1e-5
 _MAX_VOLUME = 1e15
-_MAX_SPREAD_POINTS = 1e9
+#: Spread is in points; 1e9 points is $1e6 on gold (point
+#: 0.001) — a corrupt print, not a bar (feed4a audit).
+_MAX_SPREAD_POINTS = 1e6
 _FUTURE_SKEW_S = 60.0
 #: Degenerate-spread bound (data4b audit): ask = 2x bid served
 #: as a live quote under the old spread <= bid bound.  A spread
-#: beyond 5% of bid (floored at 1 price unit for low-priced
-#: symbols) is a corrupt print, not a quote.
+#: beyond 5% of bid is a corrupt print, not a quote.  The
+#: low-price floor is capped at the bid itself (feed4a):
+#: bid 0.01 / ask 1.01 passed under a flat 1.0 floor, while a
+#: generic bid 1 / ask 2 quote stays legal.
 _MAX_SPREAD_FRACTION = 0.05
+#: Tick-to-tick / bar-to-bar continuity (feed4a audit): a
+#: single print jumping beyond this fraction from the last
+#: accepted print is corrupt until a sustained cluster at the
+#: new level re-anchors (real regime jumps confirm, lone
+#: 4000 -> 40000 -> 40 prints never deliver).
+_MAX_TICK_JUMP_FRACTION = 0.05
+_MAX_BAR_JUMP_FRACTION = 0.5
+_JUMP_CONFIRM_PRINTS = 3
+#: A tick older than this is ancient evidence, never a live
+#: print (weekend + holiday closures are days, not weeks).
+_MAX_TICK_AGE_S = 14 * 86400.0
+#: Range-window caps (feed4a audit): one terminal call never
+#: spans an unbounded window or returns an unbounded frame.
+#: Exporters already chunk monthly / daily; warmup deltas and
+#: gap backfills fit far inside these bounds.
+_MAX_RANGE_BARS = 50_000
+_MAX_TICKS_RANGE_S = 31 * 86400.0
+_MAX_TICKS_ROWS = 5_000_000
+#: Canonical MT5 timeframe constants (the terminal's own
+#: values).  A junk/duplicated const fetches the WRONG
+#: timeframe under the requested name (feed4a audit).
+_TF_CONSTS = {
+    "M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5, "M6": 6,
+    "M10": 10, "M12": 12, "M15": 15, "M20": 20, "M30": 30,
+    "H1": 16385, "H2": 16386, "H3": 16387, "H4": 16388,
+    "H6": 16390, "H8": 16392, "H12": 16396,
+    "D1": 16408, "W1": 32769, "MN1": 49153,
+}
+_TF_PERIOD_S = {
+    "M1": 60.0, "M2": 120.0, "M3": 180.0, "M4": 240.0,
+    "M5": 300.0, "M6": 360.0, "M10": 600.0, "M12": 720.0,
+    "M15": 900.0, "M20": 1200.0, "M30": 1800.0,
+    "H1": 3600.0, "H2": 7200.0, "H3": 10800.0, "H4": 14400.0,
+    "H6": 21600.0, "H8": 28800.0, "H12": 43200.0,
+    "D1": 86400.0, "W1": 604800.0, "MN1": 2592000.0,
+}
 
 
 def _spread_degenerate(bid: float, ask: float) -> bool:
-    return ask - bid > max(_MAX_SPREAD_FRACTION * bid, 1.0)
+    return ask - bid > max(_MAX_SPREAD_FRACTION * bid,
+                           min(1.0, bid))
+
+
+def _gold_symbol_name(name) -> bool:
+    """True for XAUUSD itself or a broker suffix variant
+    (``XAUUSDm``, ``XAUUSD.r``, ``XAUUSD.pro``, ``XAUUSD_i``).
+
+    A bare 3-letter tail is a currency cross (XAUUSDJPY /
+    XAUUSDEUR — gold priced in yen/euros, a different
+    instrument at a wildly different price), never a suffix;
+    whitespace tails are junk.  Known account-type words
+    (pro/raw/ecn/...) stay legal without a separator."""
+    if not isinstance(name, str):
+        return False
+    match = re.fullmatch(
+        r"XAUUSD(?:[._-][A-Za-z0-9]{1,6}|[A-Za-z]|"
+        r"(?:pro|raw|ecn|std|mini|micro|cent|vip|prem|prime))?",
+        name)
+    return match is not None
 _EPOCH_FLOOR_S = 946684800  # 2000-01-01 UTC
 
 
@@ -408,6 +470,23 @@ class MT5Feed:
         #: monotonic; an all-corrupt TF read poll_status ok.
         self._tf_attempted: set = set()
         self._tf_last_ok: dict = {}
+        #: TF -> last bar open seen on a successful fetch;
+        #: poll_status judges bar freshness from it, so a
+        #: success recorded once cannot read healthy forever
+        #: on ancient bars (feed4a audit).
+        self._tf_last_bar: dict = {}
+        #: TF -> warmup depth/spacing/freshness failure that
+        #: a routine refresh cannot clear (only a healthy
+        #: warmup can): short history served degraded is
+        #: named, never healthy.
+        self._warm_errors: dict = {}
+        #: Junk fetch roster (tfs=123/()) refusal: poll stays
+        #: not-ok until a valid roster fetch succeeds.
+        self._roster_error: str | None = None
+        #: True after shutdown(): terminal_info on a torn-down
+        #: terminal can still claim connected on fakes/real
+        #: IPC, so poll_status must not resurrect it.
+        self._shutdown = False
         #: TF -> cursor refusal reason (junk/future/int cursor
         #: read ok forever with empty frames; feed3 audit).
         self._cursor_errors: dict = {}
@@ -534,6 +613,7 @@ class MT5Feed:
                                 last_err = ident_err
                             else:
                                 self.connected = True
+                                self._shutdown = False
                                 self._calibrate_utc_offset()
                                 return True, msg
                         else:
@@ -684,10 +764,12 @@ class MT5Feed:
         """Find the broker's gold symbol from ``symbols_get()``.
 
         Preference: exact ``XAUUSD``, then ``XAUUSDm``, then any
-        other ``XAUUSD*`` variant (sorted, deterministic).  Returns
-        (symbol, note) — or (None, error) when no gold symbol exists,
-        with gold-like candidates listed so the owner can pass
-        ``--symbol`` explicitly.
+        other suffix variant (sorted, deterministic).  Gold
+        crosses (XAUUSDJPY/XAUUSDEUR) and whitespace junk are
+        NEVER chosen (feed4a audit): they are different
+        instruments.  Returns (symbol, note) — or (None, error)
+        when no gold symbol exists, with gold-like candidates
+        listed so the owner can pass ``--symbol`` explicitly.
         """
         try:
             symbols = mt5.symbols_get()
@@ -699,7 +781,7 @@ class MT5Feed:
                           "returned no symbols")
         names = [n for n in (_attr(s, "name") for s in symbols)
                  if isinstance(n, str)]
-        gold = [n for n in names if n.startswith("XAUUSD")]
+        gold = [n for n in names if _gold_symbol_name(n)]
         if not gold:
             like = [n for n in names
                     if "XAU" in n.upper() or "GOLD" in n.upper()]
@@ -889,6 +971,7 @@ class MT5Feed:
             # A raising shutdown left connected=True forever:
             # status claimed a live terminal after teardown.
             self.connected = False
+            self._shutdown = True
 
     def reconnect(self) -> tuple[bool, str]:
         """Re-establish a dropped terminal connection mid-run.
@@ -911,14 +994,29 @@ class MT5Feed:
 
     # --------------------------------------------------------------- bars
     def _tf_const(self, tf: str) -> int:
-        # Exact const only: True/1.5 int()-truncated to a WRONG
-        # timeframe, 10**400 passed through to the terminal.
-        if not isinstance(tf, str) or not tf.strip():
+        # Exact canonical const only: True/1.5 int()-truncated
+        # to a WRONG timeframe, 999 fetched an unknown clock,
+        # and H1 wearing M5's const (5) silently served M5
+        # bars as H1 (feed4a audit).  The const must be a real
+        # MT5 timeframe value and unique across the module's
+        # TIMEFRAME_* roster.  (Exact per-TF equality is not
+        # enforced: a const that is canonical for another TF
+        # but unique here still names one real clock, and the
+        # spacing floor in warm/fetch catches a mislabel.)
+        if not isinstance(tf, str) or tf not in _TF_CONSTS:
             raise MT5Unavailable(f"invalid timeframe {tf!r}")
         mt5 = self._lib()
         const = _exact_int(_attr(mt5, f"TIMEFRAME_{tf}"))
-        if const is None or not 0 < const <= 1_000_000:
-            raise MT5Unavailable(f"MT5 has no TIMEFRAME_{tf}")
+        if const is None or const not in _TF_CONSTS.values():
+            raise MT5Unavailable(
+                f"MT5 TIMEFRAME_{tf} junk const: "
+                f"{_attr(mt5, f'TIMEFRAME_{tf}')!r}")
+        for other in _TF_CONSTS:
+            if other != tf and _exact_int(
+                    _attr(mt5, f"TIMEFRAME_{other}")) == const:
+                raise MT5Unavailable(
+                    f"MT5 TIMEFRAME_{tf} const {const} duplicates "
+                    f"TIMEFRAME_{other} — wrong clock")
         return const
 
     def _to_utc_index(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -964,8 +1062,12 @@ class MT5Feed:
             df["spread"] = 0
         # time=inf raised raw OutOfBoundsDatetime; a 1900 bar
         # was accepted.  Sane epoch band or unavailable.
+        # Fractional epoch (feed4a): MT5 bar opens are whole
+        # seconds; a .5 stamp is an off-grid duplicate print
+        # that dedupe-by-open could not see.
         times = _numeric_series(df["time"])
-        df = df[(times > _EPOCH_FLOOR_S) & (times < 4102444800)]
+        df = df[(times > _EPOCH_FLOOR_S) & (times < 4102444800)
+                & (times % 1 == 0)]
         df = df.assign(time=times.loc[df.index])
         if len(df) == 0:
             return self._clean_bars(pd.DataFrame(
@@ -1016,6 +1118,11 @@ class MT5Feed:
             df[col] = _numeric_series(df[col])
         ohlc = df[["open", "high", "low", "close"]]
         now = pd.Timestamp.now(tz="UTC")
+        # Fractional-second opens are dropped at the raw
+        # rates seam (_frame); this shared floor stays
+        # stamp-shape agnostic for cache/generic frames, and
+        # the warm/fetch spacing floor catches off-grid
+        # duplicates in live series.
         ok = pd.Series(df.index.notna()
                        & (df.index >= pd.Timestamp(
                            _EPOCH_FLOOR_S, unit="s", tz="UTC"))
@@ -1023,24 +1130,127 @@ class MT5Feed:
                            seconds=_FUTURE_SKEW_S)),
                        index=df.index) \
             & ohlc.notna().all(axis=1) \
-            & (ohlc > 0).all(axis=1) \
+            & (ohlc >= _MIN_PRICE).all(axis=1) \
             & (ohlc <= _MAX_PRICE).all(axis=1) \
             & (df["high"] >= df[["open", "close"]].max(axis=1)) \
             & (df["low"] <= df[["open", "close"]].min(axis=1)) \
+            & (df["high"] <= df["low"] * (1.0 + _MAX_BAR_JUMP_FRACTION)
+               + 1.0) \
             & df["spread"].notna() & (df["spread"] >= 0) \
-            & (df["spread"] <= _MAX_SPREAD_POINTS)
-        # Corrupt/absurd volume is absent volume (0), never
-        # inf/1e308 flowing into volume organs.
+            & (df["spread"] <= _MAX_SPREAD_POINTS) \
+            & (df["spread"] % 1 == 0)
+        # Corrupt/absurd/fractional volume is absent volume
+        # (0), never inf/1e308/1.5 flowing into volume organs:
+        # MT5 tick/real volume are whole counts (feed4a).
         for col in ("volume", "real_volume"):
             bad = df[col].isna() | (df[col] < 0) \
-                | (df[col] > _MAX_VOLUME)
+                | (df[col] > _MAX_VOLUME) | (df[col] % 1 != 0)
             if bool(bad.any()):
                 df.loc[bad, col] = 0
         if not bool(ok.all()):
             _log.warning("MT5 frame: dropped %d corrupt bar(s)",
                          int((~ok).sum()))
             df = df[ok]
-        return df
+        if len(df) < 2:
+            return df
+        # Close continuity (feed4a): a lone bar closing 10x
+        # from its neighbours (4000 -> 40000 -> 40) is a
+        # corrupt print, not a market.  A sustained cluster
+        # at the new level (split / regime) re-anchors after
+        # _JUMP_CONFIRM_PRINTS consistent bars, which are
+        # then kept whole.
+        keep = []
+        anchor = None
+        pending: list[int] = []
+        closes = df["close"].tolist()
+        for i, close in enumerate(closes):
+            if anchor is None or abs(close - anchor) \
+                    <= _MAX_BAR_JUMP_FRACTION * anchor:
+                if pending:
+                    _log.warning(
+                        "MT5 frame: dropped %d jump bar(s)",
+                        len(pending))
+                    pending = []
+                keep.append(i)
+                anchor = close
+                continue
+            if pending and abs(close - closes[pending[0]]) \
+                    > _MAX_BAR_JUMP_FRACTION * closes[pending[0]]:
+                _log.warning("MT5 frame: dropped %d jump bar(s)",
+                             len(pending))
+                pending = []
+            pending.append(i)
+            if len(pending) >= _JUMP_CONFIRM_PRINTS:
+                keep.extend(pending)
+                anchor = close
+                pending = []
+        if pending:
+            _log.warning("MT5 frame: dropped %d jump bar(s)",
+                         len(pending))
+        return df.iloc[keep] if len(keep) < len(df) else df
+
+    def _freshness_allowance(self, tf: str,
+                             now: datetime) -> timedelta:
+        """How old the latest bar open may be and still be a
+        live fetch.  Market-closed spans (weekend/holiday,
+        via the engine's own calendar) extend the per-TF
+        staleness bound by the closure's length; a 60-day-old
+        latest bar fails under either state (feed4a audit)."""
+        # Two periods: the latest CLOSED bar opened up to two
+        # periods ago (MN1 at month-end, W1 late in the week);
+        # the forming bar is one period fresher than that.
+        period = timedelta(seconds=_TF_PERIOD_S.get(tf, 3600.0))
+        base = self._warm_stale_after(tf) + 2 * period
+        try:
+            from ..live.market_hours import (
+                last_market_close,
+                xauusd_market_open,
+            )
+            if not xauusd_market_open(now):
+                last_close = last_market_close(now)
+                if last_close is not None and last_close <= now:
+                    return (now - last_close) + base
+        except Exception:  # noqa: BLE001 - calendar abstains
+            _log.debug("market calendar read failed",
+                       exc_info=True)
+        return base
+
+    def _frame_shape_error(self, tf: str, frame,
+                           now: datetime) -> str | None:
+        """Freshness/spacing verdict for a live-fetched frame,
+        or None when it is a plausible current ``tf`` series.
+        Depth is judged by the caller (warm vs refresh floors
+        differ).  Wrong-TF spacing (M5 bars wearing H1) and a
+        stale latest bar are fail-closed, never served
+        healthy (feed4a audit)."""
+        if frame is None or len(frame) == 0:
+            return "no bars"
+        latest = frame.index[-1].to_pydatetime()
+        age = now - latest
+        if age > self._freshness_allowance(tf, now):
+            return f"stale latest bar {frame.index[-1]}"
+        if len(frame) >= 3 and tf in _TF_PERIOD_S:
+            diffs = frame.index.to_series().diff() \
+                .dt.total_seconds().dropna()
+            if tf == "MN1":
+                if bool(((diffs < 27 * 86400)
+                         | (diffs > 32 * 86400)).any()):
+                    return "MN1 spacing is not monthly"
+            else:
+                period = _TF_PERIOD_S[tf]
+                if float(diffs.median()) != period:
+                    return (f"spacing {float(diffs.median()):.0f}s "
+                            f"is not {tf} ({period:.0f}s)")
+                if bool((diffs < period - 1.0).any()):
+                    return f"sub-{tf} bar spacing (off-grid)"
+        return None
+
+    def _note_tf_ok(self, tf: str, frame) -> None:
+        self._tf_last_ok[tf] = time.monotonic()
+        if frame is not None and len(frame):
+            self._tf_last_bar[tf] = frame.index[-1]
+        self._tf_errors.pop(tf, None)
+        self._cursor_errors.pop(tf, None)
 
     def bars_for(self, symbol: str, tf: str, count: int, *,
                  warn_short: bool = True) -> pd.DataFrame:
@@ -1197,6 +1407,19 @@ class MT5Feed:
                 columns=["open", "high", "low", "close", "volume",
                          "real_volume", "spread"],
                 index=pd.DatetimeIndex([], tz="UTC"))
+        # Bounded window (feed4a audit): a decade of H1 in one
+        # call is an unbounded terminal/memory load; exporters
+        # chunk monthly, backfills chunk in fetch_new_all.
+        period_s = _TF_PERIOD_S.get(tf)
+        if period_s is None:
+            raise MT5Unavailable(f"invalid timeframe {tf!r}")
+        expected = (end - start).total_seconds() / period_s
+        if expected > _MAX_RANGE_BARS \
+                or (end - start).days > 50 * 366:
+            raise MT5Unavailable(
+                f"copy_rates_range({symbol} {tf}) window too "
+                f"large: ~{expected:.0f} bars > "
+                f"{_MAX_RANGE_BARS} cap — chunk the range")
         try:
             selected = mt5.symbol_select(symbol, True) is True
         except Exception as exc:
@@ -1238,6 +1461,12 @@ class MT5Feed:
                 columns=["open", "high", "low", "close", "volume",
                          "real_volume", "spread"],
                 index=pd.DatetimeIndex([], tz="UTC"))
+        if len(rates) > _MAX_RANGE_BARS + 2:
+            # Over-return cap (feed4a): refuse before building
+            # an unbounded frame from a corrupt terminal reply.
+            raise MT5Unavailable(
+                f"copy_rates_range({symbol} {tf}) over-return: "
+                f"{len(rates)} bars > {_MAX_RANGE_BARS} cap")
         frame = self._frame(rates)
         # The naive-datetime retry is read by the terminal in
         # SERVER time: without a window filter it leaks bars from
@@ -1250,7 +1479,16 @@ class MT5Feed:
             lo = lo.tz_localize("UTC")
         if hi.tzinfo is None:
             hi = hi.tz_localize("UTC")
-        return frame[(frame.index >= lo) & (frame.index < hi)]
+        frame = frame[(frame.index >= lo) & (frame.index < hi)]
+        if len(frame) > expected + 2:
+            # More distinct opens inside the window than the
+            # timeframe can hold: wrong-clock bars, not a
+            # denser truth (feed4a over-return).
+            raise MT5Unavailable(
+                f"copy_rates_range({symbol} {tf}) over-return: "
+                f"{len(frame)} bars in a ~{expected:.0f}-bar "
+                "window")
+        return frame
 
     def symbol_point_digits(self, symbol: str) -> tuple[float, int]:
         """Measured (point, digits) for ``symbol`` from symbol_info.
@@ -1263,7 +1501,8 @@ class MT5Feed:
         does not carry it.
         """
         mt5 = self._lib()
-        if not isinstance(symbol, str) or not symbol.strip():
+        if not isinstance(symbol, str) or not symbol.strip() \
+                or any(c.isspace() or ord(c) < 32 for c in symbol):
             raise MT5Unavailable(f"invalid symbol {symbol!r}")
         try:
             selected = mt5.symbol_select(symbol, True) is True
@@ -1287,6 +1526,14 @@ class MT5Feed:
             raise MT5Unavailable(
                 f"symbol_info({symbol}) corrupt point/digits: "
                 f"{_attr(info, 'point')!r}/{_attr(info, 'digits')!r}")
+        # Point/digits consistency (feed4a audit): by MT5's
+        # own definition point == 10^-digits; a mismatched
+        # pair (0.001 with digits=2) converts every spread
+        # in the export manifest by the wrong factor.
+        if abs(point * (10.0 ** digits) - 1.0) > 1e-6:
+            raise MT5Unavailable(
+                f"symbol_info({symbol}) point/digits mismatch: "
+                f"point={point!r} digits={digits!r}")
         return point, digits
 
     def warm_tfs(self) -> tuple[str, ...]:
@@ -1492,6 +1739,22 @@ class MT5Feed:
         except Exception:  # noqa: BLE001 - no key, cache refused
             return None
 
+    def _warm_verdict(self, tf: str, frame, want: int,
+                      now: datetime):
+        """(error, fatal) for a warmup frame (feed4a audit):
+        stale/wrong-spacing/near-empty warmups are fail-closed
+        (fatal); a merely short history is served degraded
+        with the error named, never healthy.  The depth floor
+        mirrors the warmup-cache floor."""
+        shape = self._frame_shape_error(tf, frame, now)
+        if shape is not None:
+            return f"warmup {shape}", True
+        floor = min(want, max(100, want // 2))
+        if len(frame) < floor:
+            return (f"short warmup depth {len(frame)}/{want}",
+                    len(frame) < min(20, want))
+        return None, False
+
     def warm_one(self, tf: str) -> pd.DataFrame:
         """One TF's warmup bars (closed-only), with the disk cache.
 
@@ -1503,11 +1766,15 @@ class MT5Feed:
         shape either way — closed bars only, newest last.
         """
         now = datetime.now(timezone.utc)
-        if not isinstance(tf, str) or not tf.strip():
-            return pd.DataFrame(
-                columns=["open", "high", "low", "close", "volume",
-                         "real_volume", "spread"],
-                index=pd.DatetimeIndex([], tz="UTC", name="_ts"))
+        empty = pd.DataFrame(
+            columns=["open", "high", "low", "close", "volume",
+                     "real_volume", "spread"],
+            index=pd.DatetimeIndex([], tz="UTC", name="_ts"))
+        if not isinstance(tf, str) or tf not in _TF_CONSTS:
+            if isinstance(tf, str) and tf.strip():
+                self._warm_errors[tf] = f"unknown timeframe {tf!r}"
+            return empty
+        self._tf_attempted.add(tf)
         _warm = self.cfg.warm_bars if isinstance(
             self.cfg.warm_bars, dict) else {}
         want = _exact_int(_warm.get(tf, 2000))
@@ -1539,7 +1806,7 @@ class MT5Feed:
                                 f"warmup merge {tf} hole "
                                 f"{float(gaps.max()):.0f}s")
                     if now - merged.index[-1].to_pydatetime() \
-                            > self._warm_stale_after(tf):
+                            > self._freshness_allowance(tf, now):
                         raise ValueError(
                             f"warmup merge {tf} stale last bar "
                             f"{merged.index[-1]}")
@@ -1550,15 +1817,24 @@ class MT5Feed:
                     # no longer has that history (other server /
                     # retention) — serving it silently warms the
                     # engine on a dead frame.  Full fetch instead.
-                    stale_after = self._warm_stale_after(tf)
                     if now - cached.index[-1].to_pydatetime() \
-                            > stale_after:
+                            > self._freshness_allowance(tf, now):
                         raise ValueError(
                             f"warmup cache {tf} stale: last bar "
                             f"{cached.index[-1]} and empty delta")
                     merged = cached
                 merged = merged.tail(want)
-                self._save_warmup_cache(tf, merged)
+                error, fatal = self._warm_verdict(
+                    tf, merged, want, now)
+                if fatal:
+                    raise ValueError(
+                        f"warmup cache {tf} refused: {error}")
+                if error is not None:
+                    self._warm_errors[tf] = error
+                else:
+                    self._warm_errors.pop(tf, None)
+                    self._save_warmup_cache(tf, merged)
+                self._note_tf_ok(tf, merged)
                 return merged
             except Exception:  # noqa: BLE001 - fall back to full fetch
                 _log.debug("warmup cache delta failed for %s", tf,
@@ -1576,22 +1852,41 @@ class MT5Feed:
             # recovery unreachable (2026-12-13 startup sim).
             # H1 empty still refuses startup in the runner.
             # A usable cache beats an empty frame.
-            stale_after = self._warm_stale_after(tf)
             fresh_cache = cached is not None and (
                 now - cached.index[-1].to_pydatetime()
-                <= stale_after)
+                <= self._freshness_allowance(tf, now))
+            self._warm_errors[tf] = f"warmup fetch failed: {exc}"
             _log.warning(
                 "MT5 warmup %s fetch failed (%s: %s) — %s",
                 tf, type(exc).__name__, exc,
                 "serving warmup cache" if fresh_cache
                 else "TF absent until first close recovers it")
             if fresh_cache:
-                return cached.tail(want)
-            return pd.DataFrame(
-                columns=["open", "high", "low", "close", "volume",
-                         "real_volume", "spread"],
-                index=pd.DatetimeIndex([], tz="UTC", name="_ts"))
-        self._save_warmup_cache(tf, frame)
+                served = cached.tail(want)
+                self._tf_last_bar[tf] = served.index[-1]
+                return served
+            return empty
+        error, fatal = self._warm_verdict(tf, frame, want, now)
+        if fatal:
+            # Stale / wrong-spacing / near-empty live warmup:
+            # fail closed, named in poll_status, never cached
+            # as truth (feed4a audit).
+            self._warm_errors[tf] = error
+            _log.warning("MT5 warmup %s refused: %s", tf, error)
+            if cached is not None and (
+                    now - cached.index[-1].to_pydatetime()
+                    <= self._freshness_allowance(tf, now)):
+                served = cached.tail(want)
+                self._tf_last_bar[tf] = served.index[-1]
+                return served
+            return empty
+        if error is not None:
+            self._warm_errors[tf] = error
+            _log.warning("MT5 warmup %s degraded: %s", tf, error)
+        else:
+            self._warm_errors.pop(tf, None)
+            self._save_warmup_cache(tf, frame)
+        self._note_tf_ok(tf, frame)
         return frame
 
     @staticmethod
@@ -1659,11 +1954,19 @@ class MT5Feed:
         out: dict[str, pd.DataFrame] = {}
         if tfs is not None:
             # tfs=123 TypeError'd; unhashable entries crashed
-            # the attempted set.  Junk roster = no TFs, named.
+            # the attempted set.  Junk/empty roster = no TFs
+            # refreshed and poll_status NOT ok until a valid
+            # roster fetch succeeds (feed4a audit: it read
+            # healthy forever).
             requested = _tf_tuple(tfs)
             if not requested:
+                self._roster_error = (
+                    f"junk/empty TF roster {tfs!r} — "
+                    "no TFs refreshed")
                 _log.warning("MT5 fetch_new_all junk tfs %r — "
                              "no TFs refreshed", tfs)
+                return {}
+            self._roster_error = None
         else:
             requested = self.warm_tfs()
         empty = pd.DataFrame(
@@ -1672,6 +1975,11 @@ class MT5Feed:
             index=pd.DatetimeIndex([], tz="UTC"))
         for tf in requested:
             self._tf_attempted.add(tf)
+            if tf not in _TF_CONSTS:
+                self._tf_errors[tf] = f"unknown timeframe {tf!r}"
+                self._tf_last_ok.pop(tf, None)
+                out[tf] = empty.copy()
+                continue
             # Cursor validated BEFORE any fetch: an int cursor
             # (0) fabricated epoch and backfilled 1970->now; a
             # future cursor matched nothing, status ok forever.
@@ -1710,6 +2018,21 @@ class MT5Feed:
                         "no fetch, no backfill", tf, raw_since)
                     out[tf] = empty.copy()
                     continue
+                # Ancient cursor (feed4a audit): backfilling
+                # decades in one unbounded range call is
+                # refused, named — a warm restart re-seeds
+                # the cursor honestly instead.
+                span_bars = (pd.Timestamp(now) - since) \
+                    .total_seconds() / _TF_PERIOD_S[tf]
+                if span_bars > _MAX_RANGE_BARS:
+                    self._cursor_errors[tf] = (
+                        f"ancient cursor {raw_since!r} beyond "
+                        f"backfill cap ({span_bars:.0f} bars)")
+                    _log.warning(
+                        "MT5 %s refresh cursor %r refused — "
+                        "beyond backfill cap", tf, raw_since)
+                    out[tf] = empty.copy()
+                    continue
             self._cursor_errors.pop(tf, None)
             try:
                 frame = self.bars(tf, 500, warn_short=False)
@@ -1726,17 +2049,64 @@ class MT5Feed:
                              "real_volume", "spread"],
                     index=pd.DatetimeIndex([], tz="UTC"))
                 continue
+            # Freshness/spacing floor (feed4a audit): stale or
+            # wrong-clock bars are fail-closed, never served
+            # as a healthy refresh.
+            shape = self._frame_shape_error(tf, frame, now)
+            if shape is not None:
+                self._tf_errors[tf] = f"refresh {shape}"
+                self._tf_last_ok.pop(tf, None)
+                out[tf] = empty.copy()
+                continue
+            # Depth floor: fewer than 3 bars cannot prove
+            # spacing; served, but named degraded, not healthy.
+            depth_error = None
+            if len(frame) < 3:
+                depth_error = (
+                    f"thin refresh depth {len(frame)} bar(s)")
             backfill_error = None
-            period = timedelta(minutes=float(
-                TF_MINUTES.get(tf, 60.0)))
+            period = timedelta(seconds=_TF_PERIOD_S[tf])
             if since is not None and len(frame) \
                     and frame.index[0] > since + period:
                 # Gap beyond the 500-bar cap (long outage / sleep):
                 # the refresh alone would silently drop every bar
-                # between cursor and window.  Backfill the range.
+                # between cursor and window.  Backfill the range
+                # in bounded chunks and PROVE it reaches the
+                # cursor: an empty/partial backfill silently
+                # dropped ~11 months and marked healthy (feed4a).
                 try:
-                    backfill = self.bars_range(
-                        tf, pd.Timestamp(since).to_pydatetime(), now)
+                    chunks = []
+                    chunk_start = pd.Timestamp(since) \
+                        .to_pydatetime()
+                    chunk_span = period * 10000
+                    while chunk_start < now:
+                        chunk_end = min(now,
+                                        chunk_start + chunk_span)
+                        chunks.append(self.bars_range(
+                            tf, chunk_start, chunk_end))
+                        chunk_start = chunk_end
+                    chunks = [c for c in chunks if len(c)]
+                    backfill = pd.concat(chunks) if chunks \
+                        else empty.copy()
+                    if len(backfill):
+                        backfill = backfill.sort_index()
+                        backfill = backfill[
+                            ~backfill.index.duplicated(keep="last")]
+                    hole_allow = max(timedelta(days=4),
+                                     3 * period)
+                    if len(backfill) == 0:
+                        backfill_error = (
+                            "gap backfill empty; bars since "
+                            "cursor are missing")
+                    elif backfill.index[0] > since + hole_allow:
+                        backfill_error = (
+                            "gap backfill partial; bars since "
+                            "cursor are missing")
+                    elif frame.index[0] - backfill.index[-1] \
+                            > hole_allow:
+                        backfill_error = (
+                            "gap backfill partial; hole before "
+                            "refresh window")
                     if len(backfill):
                         frame = pd.concat([backfill, frame])
                         frame = frame.sort_index()
@@ -1744,21 +2114,23 @@ class MT5Feed:
                             ~frame.index.duplicated(keep="last")]
                 except Exception:  # noqa: BLE001 - loud, not fatal
                     _log.warning(
-                        "MT5 %s gap backfill failed; %d bars since "
-                        "cursor may be missing", tf, 500,
-                        exc_info=True)
+                        "MT5 %s gap backfill failed; bars since "
+                        "cursor may be missing", tf, exc_info=True)
                     backfill_error = (
                         "gap backfill failed; bars since "
                         "cursor may be missing")
+            latest_frame = frame
             if since is not None:
                 frame = frame[frame.index > since]
             out[tf] = self._closed_only(frame, tf, now)
-            if backfill_error is not None:
-                self._tf_errors[tf] = backfill_error
+            error = backfill_error or depth_error
+            if error is not None:
+                self._tf_errors[tf] = error
                 self._tf_last_ok.pop(tf, None)
+                if len(latest_frame):
+                    self._tf_last_bar[tf] = latest_frame.index[-1]
             else:
-                self._tf_errors.pop(tf, None)
-                self._tf_last_ok[tf] = time.monotonic()
+                self._note_tf_ok(tf, latest_frame)
         return out
 
     @staticmethod
@@ -1784,8 +2156,7 @@ class MT5Feed:
                 index=pd.DatetimeIndex([], tz="UTC"))
         if len(frame) == 0:
             return frame
-        if not isinstance(tf, str) or (
-                tf != "MN1" and tf not in TF_MINUTES):
+        if not isinstance(tf, str) or tf not in _TF_PERIOD_S:
             _log.warning("closed_only unknown TF %r — empty", tf)
             return frame.iloc[0:0]
         try:
@@ -1806,32 +2177,69 @@ class MT5Feed:
         if tf == "MN1":
             return frame[
                 frame.index + pd.DateOffset(months=1) <= now_ts]
-        cutoff = now_ts - pd.Timedelta(minutes=TF_MINUTES[tf])
+        cutoff = now_ts - pd.Timedelta(seconds=_TF_PERIOD_S[tf])
         return frame[frame.index <= cutoff]
 
     def poll_status(self) -> dict:
+        """Healthy only on evidence (feed4a audit): terminal
+        connected, not shut down, no roster/cursor/refresh/
+        warmup error, and at least one TF fetched successfully
+        recently with a fresh latest bar.  Never-fetched,
+        post-shutdown, ancient-bar and month-old-success
+        states all read ok forever before."""
         try:
+            if getattr(self, "_shutdown", False):
+                return {"ok": False, "reason": "feed shut down"}
             mt5 = self._lib()
             info = mt5.terminal_info()
             if info is None or not _connected(info):
                 return {"ok": False, "reason": "terminal not connected"}
-            cursor_bad = getattr(self, "_cursor_errors", {})
-            if cursor_bad:
-                tf0 = min(cursor_bad)
+            if getattr(self, "_roster_error", None):
+                return {"ok": False, "reason": self._roster_error}
+            for errors in (getattr(self, "_cursor_errors", {}),
+                           getattr(self, "_tf_errors", {}),
+                           getattr(self, "_warm_errors", {})):
+                if errors:
+                    tf0 = min(errors)
+                    return {"ok": False,
+                            "reason": f"{tf0} {errors[tf0]}"}
+            last_ok = getattr(self, "_tf_last_ok", {})
+            if not last_ok:
                 return {"ok": False,
-                        "reason": f"{tf0} {cursor_bad[tf0]}"}
-            tf_errors = getattr(self, "_tf_errors", {})
-            if tf_errors:
-                tf0 = min(tf_errors)
-                return {"ok": False,
-                        "reason": f"{tf0} {tf_errors[tf0]}"}
+                        "reason": "no successful TF fetch yet"}
             dead = sorted(tf for tf in self._tf_attempted
                           if isinstance(tf, str)
-                          and tf not in self._tf_last_ok)
+                          and tf not in last_ok)
             if dead:
                 return {"ok": False,
                         "reason": f"TF refresh never succeeded: "
                                   f"{', '.join(dead)}"}
+            now_mono = time.monotonic()
+            now = datetime.now(timezone.utc)
+            for tf in sorted(last_ok):
+                stamp = _fin(last_ok[tf])
+                if stamp is None or now_mono - stamp > 7 * 86400.0:
+                    return {"ok": False,
+                            "reason": f"{tf} last successful "
+                                      "fetch is stale"}
+                last_bar = getattr(self, "_tf_last_bar", {}) \
+                    .get(tf)
+                if last_bar is not None:
+                    try:
+                        bar_dt = pd.Timestamp(last_bar) \
+                            .to_pydatetime()
+                    except Exception:  # noqa: BLE001
+                        return {"ok": False,
+                                "reason": f"{tf} last bar "
+                                          "unreadable"}
+                    if bar_dt.tzinfo is None:
+                        bar_dt = bar_dt.replace(
+                            tzinfo=timezone.utc)
+                    if now - bar_dt > self._freshness_allowance(
+                            tf, now):
+                        return {"ok": False,
+                                "reason": f"{tf} latest bar "
+                                          f"stale: {last_bar}"}
             return {"ok": True, "reason": None}
         except Exception as exc:
             return {"ok": False, "reason": f"MT5 poll failed: {exc}"}
@@ -1869,7 +2277,8 @@ class MT5Feed:
         # on air; the pump idles until a real quote prints.
         # inf passes bid>0 and NaN-only checks (feed lane
         # 2026-12-12) — finiteness is the real gate.
-        if not (bid > 0 and ask >= bid and ask <= _MAX_PRICE
+        if not (bid >= _MIN_PRICE and ask >= bid
+                and ask <= _MAX_PRICE
                 and not _spread_degenerate(bid, ask)):
             self._tick_warn(
                 "invalid",
@@ -1949,8 +2358,9 @@ class MT5Feed:
         def _vol(name):
             v = _fin(_attr(t, name, 0))
             return v if v is not None and 0 <= v <= _MAX_VOLUME \
-                else 0.0
-        return {"bid": bid, "ask": ask,
+                and v % 1 == 0 else 0.0
+        return {"symbol": self.cfg.symbol,
+                "bid": bid, "ask": ask,
                 "mid": bid + (ask - bid) / 2.0,
                 "spread": ask - bid, "time": ts,
                 "tick_volume": _vol("volume"),
@@ -1977,9 +2387,24 @@ class MT5Feed:
             end = end.replace(tzinfo=timezone.utc)
         if end <= start:
             return empty
+        if (end - start).total_seconds() > _MAX_TICKS_RANGE_S:
+            # Bounded window (feed4a audit): tick exporters
+            # chunk daily; a year of ticks in one call is an
+            # unbounded terminal/memory load.
+            raise MT5Unavailable(
+                "copy_ticks_range window too large: "
+                f"{(end - start).days}d > 31d cap — chunk it")
+        # COPY_TICKS_ALL is exactly 0 in MT5; a junk/other
+        # const fetches a different tick stream (INFO/TRADE
+        # only) under the ALL name (feed4a audit).  Absent
+        # attr on a fake defaults to the canonical 0.
+        copy_all = _attr(mt5, "COPY_TICKS_ALL", 0)
+        if _exact_int(copy_all) != 0:
+            raise MT5Unavailable(
+                f"COPY_TICKS_ALL junk const: {copy_all!r}")
         try:
             ticks = mt5.copy_ticks_range(self.cfg.symbol, start, end,
-                                         _attr(mt5, "COPY_TICKS_ALL", 0))
+                                         0)
         except Exception as exc:
             raise MT5Unavailable(
                 f"copy_ticks_range raised: {exc}") from exc
@@ -1991,6 +2416,10 @@ class MT5Feed:
                 f"{type(ticks).__name__}")
         if len(ticks) == 0:
             return empty
+        if len(ticks) > _MAX_TICKS_ROWS:
+            raise MT5Unavailable(
+                f"copy_ticks_range over-return: {len(ticks)} "
+                f"ticks > {_MAX_TICKS_ROWS} cap")
         try:
             df = pd.DataFrame(ticks)
         except Exception as exc:
@@ -2005,18 +2434,34 @@ class MT5Feed:
                 df[col] = _numeric_series(df[col])
         now_s = time.time()
         offset = _fin(getattr(self, "_utc_offset_seconds", 0.0)) or 0.0
+        spread_bound = df["bid"].clip(upper=1.0)
+        spread_bound = spread_bound.where(
+            spread_bound >= df["bid"] * _MAX_SPREAD_FRACTION,
+            df["bid"] * _MAX_SPREAD_FRACTION)
         ok = df["time"].notna() & df["bid"].notna() \
             & df["ask"].notna() \
             & (df["time"] > _EPOCH_FLOOR_S) \
             & (df["time"] - offset <= now_s + _FUTURE_SKEW_S) \
-            & (df["bid"] > 0) & (df["ask"] >= df["bid"]) \
+            & (df["bid"] >= _MIN_PRICE) \
+            & (df["ask"] >= df["bid"]) \
             & (df["ask"] <= _MAX_PRICE) \
-            & ((df["ask"] - df["bid"])
-               <= (df["bid"] * _MAX_SPREAD_FRACTION).clip(lower=1.0))
+            & ((df["ask"] - df["bid"]) <= spread_bound)
         for col in ("volume", "volume_real"):
             if col in df.columns:
                 ok &= df[col].notna() & (df[col] >= 0) \
-                    & (df[col] <= _MAX_VOLUME)
+                    & (df[col] <= _MAX_VOLUME) \
+                    & (df[col] % 1 == 0)
+        if "symbol" in df.columns:
+            # Foreign rows are absent, never relabeled as
+            # this feed's symbol (feed4a audit).
+            ok &= df["symbol"] == self.cfg.symbol
+        if not bool(ok.any()):
+            # All-corrupt/foreign is distinguishable from a
+            # genuinely empty window (feed4a audit): the
+            # terminal answered, and every row was junk.
+            raise MT5Unavailable(
+                "copy_ticks_range all rows corrupt/foreign "
+                f"({len(df)} rows, symbol {self.cfg.symbol})")
         df = df[ok].copy()
         df["time"] = pd.to_datetime(df["time"], unit="s", utc=True,
                                     errors="coerce")
@@ -2027,7 +2472,11 @@ class MT5Feed:
         # leaked to direct callers, the bars_range leak shape.
         lo = pd.Timestamp(start).tz_convert("UTC")
         hi = pd.Timestamp(end).tz_convert("UTC")
-        return df[(df["time"] >= lo) & (df["time"] < hi)]
+        df = df[(df["time"] >= lo) & (df["time"] < hi)]
+        # Exact re-sends dedupe (feed4a audit); same-second
+        # prints that differ in any field are distinct ticks.
+        return df.drop_duplicates(keep="first") \
+            .reset_index(drop=True)
 
     # ------------------------------------------------- account / positions
     def market_open(self) -> tuple[bool, str]:
@@ -2274,7 +2723,12 @@ class MT5Feed:
         minutes = TF_MINUTES[tf]
         return ts.floor(f"{int(minutes)}min")
 
-def _valid_tick(tick) -> bool:
+def _valid_tick(tick, expected_symbol=None) -> bool:
+    """Deliverable-tick floor (feed4a audit): bid/ask alone
+    are not enough — a NaN/inconsistent mid, negative or
+    mismatched spread, inf/fractional volume, junk/foreign
+    symbol, sub-resolution price, or ancient stamp each make
+    the print absent evidence, never a delivered tick."""
     if not isinstance(tick, dict):
         return False
     ts = tick.get("time")
@@ -2304,12 +2758,42 @@ def _valid_tick(tick) -> bool:
             stamp = ts.replace(tzinfo=timezone.utc).timestamp()
     except Exception:  # noqa: BLE001 - corrupt stamp absent
         return False
-    if stamp is None or stamp > time.time() + _FUTURE_SKEW_S:
+    now_s = time.time()
+    if stamp is None or stamp > now_s + _FUTURE_SKEW_S \
+            or stamp < now_s - _MAX_TICK_AGE_S:
         return False
     bid, ask = _fin(tick.get("bid")), _fin(tick.get("ask"))
-    return bid is not None and ask is not None \
-        and bid > 0 and ask >= bid and ask <= _MAX_PRICE \
-        and not _spread_degenerate(bid, ask)
+    if bid is None or ask is None or bid < _MIN_PRICE \
+            or ask < bid or ask > _MAX_PRICE \
+            or _spread_degenerate(bid, ask):
+        return False
+    if "mid" in tick and tick["mid"] is not None:
+        mid = _fin(tick["mid"])
+        if mid is None or not bid <= mid <= ask:
+            return False
+    if "spread" in tick and tick["spread"] is not None:
+        spread = _fin(tick["spread"])
+        if spread is None or spread < 0 or abs(
+                spread - (ask - bid)) > max(
+                    1e-9, 1e-9 * ask):
+            return False
+    for name in ("tick_volume", "real_volume", "volume",
+                 "volume_real"):
+        if name in tick and tick[name] is not None:
+            vol = _fin(tick[name])
+            if vol is None or not 0 <= vol <= _MAX_VOLUME \
+                    or vol % 1 != 0:
+                return False
+    if "symbol" in tick and tick["symbol"] is not None:
+        symbol = tick["symbol"]
+        if not isinstance(symbol, str) or not symbol.strip() \
+                or any(c.isspace() or ord(c) < 32
+                       for c in symbol):
+            return False
+        if expected_symbol is not None \
+                and symbol != expected_symbol:
+            return False
+    return True
 
 
 class TickPump:
@@ -2364,8 +2848,7 @@ class TickPump:
         self._market_open = market_open \
             if callable(market_open) else None
 
-    @staticmethod
-    def _sound_tick(tick) -> bool:
+    def _sound_tick(self, tick) -> bool:
         """A deliverable tick: dict, real datetime, finite
         positive bid/ask with ask >= bid.  Anything else is
         absent evidence — a junk tick (missing keys, string
@@ -2377,8 +2860,15 @@ class TickPump:
         # one seam — it also rejects pd.NaT (a datetime subclass
         # whose comparisons are False both ways, so the corrupt
         # print redelivered every spin) and keeps exact numeric
-        # epoch stamps legal (generic pump feeds).
-        return _valid_tick(tick)
+        # epoch stamps legal (generic pump feeds).  The
+        # feed's own symbol is the expected series: a foreign
+        # print is absent evidence (feed4a audit).
+        expected = getattr(getattr(self.feed, "cfg", None),
+                           "symbol", None)
+        return _valid_tick(
+            tick,
+            expected_symbol=expected
+            if isinstance(expected, str) and expected else None)
 
     @staticmethod
     def _tick_stamp(tick) -> float:
@@ -2488,6 +2978,11 @@ class TickPump:
         last_bid: float | None = None
         last_ask: float | None = None
         last_stamp: float | None = None
+        # Jump-cluster state (feed4a audit): prints beyond
+        # the continuity band from the last delivered bid
+        # are held until a sustained cluster re-anchors.
+        jump_anchor: float | None = None
+        jump_count = 0
         last_new_at = self._now()
         last_reconnect_at = None
 
@@ -2629,15 +3124,49 @@ class TickPump:
                 _maybe_reconnect()
                 self._sleep_safe()
                 continue
+            bid_now = _fin(tick.get("bid"))
+            if last_bid is not None and bid_now is not None \
+                    and abs(bid_now - last_bid) \
+                    > _MAX_TICK_JUMP_FRACTION * last_bid:
+                # Continuity (feed4a audit): 4000 -> 40000 ->
+                # 40 prints delivered and managed positions
+                # on air.  Hold jump prints; a sustained
+                # cluster at the new level re-anchors and
+                # delivers, a lone print never does.  Held
+                # prints neither advance the dedupe stamp
+                # nor reset the silence watchdog.
+                if jump_anchor is not None and abs(
+                        bid_now - jump_anchor) \
+                        <= _MAX_TICK_JUMP_FRACTION * jump_anchor:
+                    jump_count += 1
+                else:
+                    jump_anchor = bid_now
+                    jump_count = 1
+                if jump_count < _JUMP_CONFIRM_PRINTS:
+                    _report(ValueError(
+                        f"jump tick held: bid={bid_now} vs "
+                        f"last delivered {last_bid}"))
+                    idle_spins += 1
+                    self._idle(on_idle)
+                    _maybe_reconnect()
+                    self._sleep_safe()
+                    continue
+                jump_anchor = None
+                jump_count = 0
+            else:
+                jump_anchor = None
+                jump_count = 0
             advanced = last_stamp is None or stamp > last_stamp
-            last_bid = _fin(tick.get("bid"))
+            last_bid = bid_now
             last_ask = _fin(tick.get("ask"))
             last_stamp = stamp
             now_c = self._now()
-            if now_c is not None and advanced:
+            if now_c is not None and advanced \
+                    and stamp >= time.time() - 3600.0:
                 # Same-stamp quote changes (ancient tick
                 # alternating bid/ask) must not reset the
-                # silence watchdog forever.
+                # silence watchdog forever; neither may an
+                # advancing-but-stale stamp (feed4a audit).
                 last_new_at = now_c
             try:
                 on_tick(tick)

@@ -488,8 +488,9 @@ def test_mixed_tz_windows_and_raising_tick_property():
     out = feed.bars_range("H1", NOW - timedelta(days=1),
                           datetime(2030, 1, 1))  # naive end
     assert isinstance(out, pd.DataFrame)
-    out = feed.ticks_range(datetime(2020, 1, 1), NOW)
-    assert isinstance(out, pd.DataFrame)
+    # feed4: unbounded tick windows are refused named, not served.
+    with pytest.raises(MT5Unavailable):
+        feed.ticks_range(datetime(2020, 1, 1), NOW)
 
     class Evil:
         @property

@@ -51,12 +51,12 @@ def test_impact_whitespace_and_title_none_and_dupes():
 
 def test_naive_and_garbage_now_never_raise():
     cal = _cal([_ff("CPI", _utc(2026, 10, 15, 13, 30))])
-    # Naive reads as UTC (the tick-clock convention).
+    # Naive now reads as UTC (the tick-clock convention).
     st = cal.execution_state(datetime(2026, 10, 15, 13, 30))
     assert st.paused and st.regime == "EXTREME_NEWS"
     for bad in ("x", 123, object()):
         assert cal.execution_state(bad).regime in (
-            "NORMAL", "HIGH_VOL_NEWS", "EXTREME_NEWS")
+            "NORMAL", "HIGH_VOL_NEWS", "EXTREME_NEWS", "UNKNOWN")
     for bad_clock in (lambda: None, lambda: "x",
                       lambda: datetime(2026, 10, 15, 13, 30)):
         c = NewsCalendar(
@@ -64,7 +64,7 @@ def test_naive_and_garbage_now_never_raise():
                                       _utc(2026, 10, 15, 13, 30))],
             clock=bad_clock)
         assert c.execution_state().regime in (
-            "NORMAL", "HIGH_VOL_NEWS", "EXTREME_NEWS")
+            "NORMAL", "HIGH_VOL_NEWS", "EXTREME_NEWS", "UNKNOWN")
         assert c.next_event() is None or c.next_event()[1] is not None
         c.reaction_state()
 
@@ -148,12 +148,12 @@ def test_failed_fetch_retry_is_bounded():
     for _ in range(5):
         cal.execution_state()
     assert len(calls) == 1  # no per-tick network hammer
-    # retry_sec=0 recomputes fresh (the old behaviour, opt-in).
+    # feed4: retry_sec=0 is floored; no per-tick hammer opt-in.
     cal0 = NewsCalendar(fetcher=boom, clock=lambda: NOW,
                         retry_sec=0)
     cal0.events()
     cal0.events()
-    assert len(calls) == 3
+    assert len(calls) == 2
 
 
 def test_stale_calendar_refetched_not_served_forever():
