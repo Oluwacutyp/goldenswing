@@ -148,7 +148,7 @@ def test_evaluate_junk_identity_total():
     assert desk.evaluate(
         _prop(invalidation=123)).decision == "REJECT"
     assert desk.evaluate(
-        _prop(playbook=["x"])).decision == "PROPOSE"
+        _prop(playbook=["x"])).decision == "REJECT"  # judgment4: identity exact
     desk.close_active(["x"])
 
 

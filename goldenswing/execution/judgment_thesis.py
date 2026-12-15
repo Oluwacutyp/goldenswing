@@ -167,12 +167,18 @@ class ThesisStateStore:
     on the keeper (``ThesisKeeper._validate_state``)."""
 
     def __init__(self, path: str | Path):
+        if not isinstance(path, (str, Path)) or (
+                isinstance(path, str) and not path.strip()):
+            raise ThesisStateError(
+                f"thesis state path {path!r} is not a file path")
         self.path = Path(path)
 
     def exists(self) -> bool:
         return self.path.exists()
 
     def save(self, state: dict) -> None:
+        if not isinstance(state, dict):
+            raise ThesisStateError("thesis state is not a record")
         payload = dict(state)
         payload["saved_ts"] = time.time()
         try:
@@ -208,7 +214,8 @@ class ThesisStateStore:
             raise ThesisStateError(
                 f"thesis state kind is {state.get('kind')!r}, "
                 f"expected {STATE_KIND!r}")
-        if state.get("version") != STATE_VERSION:
+        if type(state.get("version")) is not int \
+                or state.get("version") != STATE_VERSION:
             raise ThesisStateError(
                 f"thesis state version is "
                 f"{state.get('version')!r}, expected "
@@ -231,15 +238,96 @@ class ThesisConfig:
     weaken_drop: float = DEFAULT_WEAKEN_DROP
     recover_band: float = DEFAULT_RECOVER_BAND
 
+    def __post_init__(self):
+        # A junk config never steers the keeper: NaN margins
+        # silently disabled thesis creation, negative margins
+        # created theses on noise (judgment4 slice C).
+        def _bad(name, v, lo, hi, *, open_lo=False):
+            f = _fin(v)
+            if f is None or f > hi or (f <= lo if open_lo else f < lo):
+                raise ValueError(
+                    f"thesis config {name} {v!r} is not in range")
+        _bad("ttl_hours", self.ttl_hours, 0.0, 24.0 * 366,
+             open_lo=True)
+        _bad("min_margin", self.min_margin, 0.0, 1.0)
+        _bad("switch_margin", self.switch_margin, 0.0, 1.0)
+        _bad("heartbeat_seconds", self.heartbeat_seconds, 0.0,
+             7 * 86400.0)
+        _bad("weaken_drop", self.weaken_drop, 0.0, 1.0)
+        _bad("recover_band", self.recover_band, 0.0, 1.0)
+        if _count(self.range_challenge_limit) is None:
+            raise ValueError(
+                "thesis config range_challenge_limit "
+                f"{self.range_challenge_limit!r} is not a count")
+
+
+# ------------------------------------------------------------ exact seams
+_PRICE_MAX = 1e15
+_EPOCH_MAX = 253402300799.0
+_COUNT_MAX = 1_000_000
+
+
+def _fin(v) -> float | None:
+    """Finite exact number or None (bool/str/huge-int absent)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _count(v) -> int | None:
+    """An exact nonnegative count or None: 2.9, -5, "5", True,
+    NaN and 10**400 are not candidate-flow counts."""
+    f = _fin(v)
+    if f is None or f < 0 or f > _COUNT_MAX or f != int(f):
+        return None
+    return int(f)
+
+
+def _prob(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and 0.0 <= f <= 1.0 else None
+
+
+def _price(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and 0 < f <= _PRICE_MAX else None
+
+
+def _epoch(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and 0 <= f <= _EPOCH_MAX else None
+
+
+def _direction(v) -> int:
+    f = _fin(v)
+    return int(f) if f in (1.0, -1.0) else 0
+
+
+def _word(v, limit: int = 128) -> str | None:
+    if not isinstance(v, str):
+        return None
+    s = v.replace("\x00", "").strip()
+    return s[:limit] if s else None
+
+
+def _name(v) -> str:
+    s = _word(v, 512)
+    return s if s is not None and all(
+        ord(c) >= 32 for c in s) else ""
+
 
 def _parse_regime_label(label) -> dict:
     out = {"direction": None, "structure": None,
            "volatility": None, "phase": None, "session": None}
-    if not label:
+    if not isinstance(label, str) or not label:
         return out
-    parts = str(label).split("/")
+    parts = label.replace("\x00", "")[:256].split("/")
     for key, part in zip(out, parts):
-        out[key] = part or None
+        out[key] = part.strip().lower() or None
     return out
 
 
@@ -261,18 +349,19 @@ def assess_market(*, context: dict | None,
        "qualified_long": n, "qualified_short": n}`` — the desk's
     own engines voting with their feet.  Absent inputs abstain.
     """
-    context = context or {}
-    flow = flow or {}
+    context = context if isinstance(context, dict) else {}
+    flow = flow if isinstance(flow, dict) else {}
     regime = _parse_regime_label(context.get("regime"))
     direction_word = regime.get("direction")
-    regime_dir = {"up": 1, "down": -1}.get(str(direction_word or ""))
-    structure = str(regime.get("structure") or "").lower()
-    phase = str(regime.get("phase") or "").lower()
-    volatility = str(regime.get("volatility") or "").lower()
-    posture = str(context.get("posture") or "").lower()
-    adr_state = str(context.get("adr_state") or "").lower()
-    adr_pct = context.get("adr_pct")
-    smt = str(context.get("smt") or "").lower()
+    regime_dir = {"up": 1, "down": -1}.get(direction_word or "")
+    structure = regime.get("structure") or ""
+    phase = regime.get("phase") or ""
+    volatility = regime.get("volatility") or ""
+    posture = (_word(context.get("posture")) or "").lower()
+    adr_state = (_word(context.get("adr_state")) or "").lower()
+    _adr = _fin(context.get("adr_pct"))
+    adr_pct = _adr if _adr is not None and 0 <= _adr <= 1000 else None
+    smt = (_word(context.get("smt")) or "").lower()
 
     scores = {name: 0.0 for name in SCENARIOS}
     why: dict[str, list[str]] = {name: [] for name in SCENARIOS}
@@ -312,7 +401,7 @@ def assess_market(*, context: dict | None,
         _fund(scores, why, "bullish", 0.4,
               "phase is accumulation")
     exhausted = adr_state == "exhausted" or (
-        isinstance(adr_pct, (int, float)) and adr_pct >= 90.0)
+        adr_pct is not None and adr_pct >= 90.0)
     if exhausted:
         evidence_lines += 1
         _fund(scores, why, "reversal", 0.6,
@@ -337,10 +426,15 @@ def assess_market(*, context: dict | None,
         _fund(scores, why, "range", 0.3,
               f"posture is {posture}")
 
-    ev_long = int(flow.get("evaluated_long") or 0)
-    ev_short = int(flow.get("evaluated_short") or 0)
-    q_long = int(flow.get("qualified_long") or 0)
-    q_short = int(flow.get("qualified_short") or 0)
+    # Exact nonnegative counts only: "5" voted, 2.9 truncated,
+    # -10 skewed, NaN crashed int(), 10**400 voted bullish.
+    counts = {k: (_count(flow.get(k)) or 0) for k in (
+        "evaluated_long", "evaluated_short",
+        "qualified_long", "qualified_short")}
+    ev_long = counts["evaluated_long"]
+    ev_short = counts["evaluated_short"]
+    q_long = counts["qualified_long"]
+    q_short = counts["qualified_short"]
     total_ev = ev_long + ev_short
     if total_ev >= 3:
         evidence_lines += 1
@@ -369,15 +463,16 @@ def assess_market(*, context: dict | None,
     runner_up = ranked[1]
     margin = probs[winner] - probs[runner_up]
 
-    if winner in ("bullish", "continuation"):
-        win_dir = regime_dir if regime_dir else (
-            1 if winner == "bullish" else 0)
-        if winner == "bullish" and not regime_dir:
-            win_dir = 1
+    # Winner direction is consistent with the winner by
+    # construction: a bullish winner is long even when the
+    # regime word pointed down (flow overruled it) — the old
+    # code stamped direction=-1 on a bullish thesis.
+    if winner == "bullish":
+        win_dir = 1
     elif winner == "bearish":
-        win_dir = regime_dir if regime_dir else -1
-        if not regime_dir:
-            win_dir = -1
+        win_dir = -1
+    elif winner == "continuation":
+        win_dir = regime_dir or 0
     elif winner == "reversal":
         win_dir = -regime_dir if regime_dir else 0
     else:
@@ -399,13 +494,13 @@ def assess_market(*, context: dict | None,
         "analytical_confidence": round(confidence, 4),
         "evidence_quality": round(quality, 4),
         "inputs": {
-            "regime": context.get("regime"),
-            "posture": context.get("posture"),
-            "day_type": context.get("day_type"),
+            "regime": _word(context.get("regime"), 256),
+            "posture": _word(context.get("posture")),
+            "day_type": _word(context.get("day_type")),
             "adr_pct": adr_pct,
-            "adr_state": context.get("adr_state"),
-            "smt": context.get("smt"),
-            "flow": dict(flow),
+            "adr_state": _word(context.get("adr_state")),
+            "smt": _word(context.get("smt")),
+            "flow": counts,
         },
     }
 
@@ -458,12 +553,19 @@ def _invalidation_for(winner: str, win_dir: int) -> list[dict]:
 def _triggers_fired(thesis: dict, assessment: dict) -> list[str]:
     """Which of the thesis's invalidation triggers the new
     assessment's inputs satisfy."""
-    inputs = assessment.get("inputs") or {}
+    if not isinstance(thesis, dict) or not isinstance(assessment, dict):
+        return []
+    inputs = assessment.get("inputs")
+    inputs = inputs if isinstance(inputs, dict) else {}
     regime = _parse_regime_label(inputs.get("regime"))
-    direction_word = str(regime.get("direction") or "")
-    structure = str(regime.get("structure") or "").lower()
+    direction_word = regime.get("direction") or ""
+    structure = regime.get("structure") or ""
     fired = []
-    for cond in thesis.get("invalidation") or []:
+    conds = thesis.get("invalidation")
+    for cond in conds if isinstance(conds, list) else []:
+        if not isinstance(cond, dict) \
+                or not isinstance(cond.get("text"), str):
+            continue
         trig = cond.get("trigger")
         if trig == "regime_direction_down" \
                 and direction_word == "down":
@@ -481,7 +583,7 @@ def _triggers_fired(thesis: dict, assessment: dict) -> list[str]:
                 and structure in ("breakout", "clean_trend", "trend"):
             fired.append(cond["text"])
         elif trig == "trend_reasserts":
-            orig = thesis.get("against_direction") or 0
+            orig = _direction(thesis.get("against_direction"))
             if orig and direction_word == ("up" if orig > 0
                                            else "down") \
                     and structure in ("clean_trend", "breakout",
@@ -516,36 +618,67 @@ _ENTRY_CONDITIONS = {
 }
 
 
+def _candidate_geometry(cand) -> tuple | None:
+    """(entry, stop, targets) for a sound candidate, else
+    None: exact direction, positive bounded prices, stop on
+    the loss side, every target ahead — a wrong-side or
+    huge-int candidate never seeds a plan or a child."""
+    if not isinstance(cand, dict):
+        return None
+    direction = _direction(cand.get("direction"))
+    entry, stop = _price(cand.get("entry")), _price(cand.get("stop"))
+    if direction == 0 or entry is None or stop is None:
+        return None
+    if (entry - stop) * direction <= 0:
+        return None
+    raw = cand.get("targets")
+    targets = []
+    if raw is not None:
+        if not isinstance(raw, (list, tuple)) or len(raw) > 16:
+            return None
+        for t in raw:
+            tp = _price(t)
+            if tp is None or (tp - entry) * direction <= 0:
+                return None
+            targets.append(tp)
+    return entry, stop, targets
+
+
 def build_plan(*, assessment: dict, candidate: dict | None,
                playbook: str = "") -> dict:
     """The actionable plan for a directional thesis.  Prices and
     method come from the freshest ALIGNED candidate when the desk
     has one; without one the plan is scenario-only and says so —
     levels are never invented."""
+    assessment = assessment if isinstance(assessment, dict) else {}
     winner = assessment.get("winner")
-    direction = int(assessment.get("direction") or 0)
+    direction = _direction(assessment.get("direction"))
+    conds = assessment.get("invalidation")
     plan: dict = {
         "direction": direction,
         "entry_conditions": list(
             _ENTRY_CONDITIONS.get(winner or "", [])),
-        "invalidation": [c["text"] for c in
-                         assessment.get("invalidation") or []],
+        "invalidation": [c["text"][:256] for c in
+                         conds if isinstance(conds, list)
+                         and isinstance(c, dict)
+                         and isinstance(c.get("text"), str)],
         "entry": None, "invalidation_price": None, "target": None,
         "execution_method": "per playbook intent",
         "management_horizon": "standard_v1",
         "playbook": "",
         "basis": "scenario only — no aligned candidate this cycle",
     }
-    cand = candidate or {}
-    if cand and int(cand.get("direction") or 0) == direction \
-            and direction != 0:
-        plan["entry"] = cand.get("entry")
-        plan["invalidation_price"] = cand.get("stop")
-        targets = cand.get("targets") or []
+    cand = candidate if isinstance(candidate, dict) else {}
+    geo = _candidate_geometry(cand)
+    if geo is not None and _direction(cand.get("direction")) \
+            == direction and direction != 0:
+        entry, stop, targets = geo
+        plan["entry"] = entry
+        plan["invalidation_price"] = stop
         plan["target"] = targets[0] if targets else None
-        plan["playbook"] = playbook or str(
-            cand.get("playbook") or "")
-        intent = str(cand.get("intent") or "")
+        plan["playbook"] = _name(playbook) or _name(
+            cand.get("playbook"))
+        intent = cand.get("intent")
         if intent in ("market", "limit"):
             plan["execution_method"] = intent
         if plan["playbook"] == "qm_m5":
@@ -559,8 +692,16 @@ def build_plan(*, assessment: dict, candidate: dict | None,
 
 def _scenario_probs(assessment: dict) -> dict:
     """Scenario name -> probability from one assessment."""
-    return {s.get("name"): float(s.get("p") or 0.0)
-            for s in assessment.get("scenarios") or []}
+    if not isinstance(assessment, dict):
+        return {}
+    rows = assessment.get("scenarios")
+    out = {}
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("name") in SCENARIOS:
+            p = _prob(row.get("p"))
+            if p is not None:
+                out[row["name"]] = p
+    return out
 
 
 def _standing_snapshot(assessment: dict) -> dict:
@@ -572,6 +713,59 @@ def _standing_snapshot(assessment: dict) -> dict:
             "winner": assessment.get("winner"),
             "margin": assessment.get("margin"),
             "regime": inputs.get("regime")}
+
+
+_TRIGGERS = ("regime_direction_down", "regime_direction_up",
+             "structure_reversal_against", "structure_range",
+             "structure_breakout", "trend_reasserts")
+
+
+def _valid_assessment(a) -> bool:
+    """A forged assessment never moves the keeper: winner in
+    vocabulary, direction consistent with it, scenario
+    probabilities a real distribution whose argmax/margin
+    match the stated winner, invalidation/inputs shaped.
+    assess_market's own output (4dp-rounded) passes."""
+    if not isinstance(a, dict):
+        return False
+    winner = a.get("winner")
+    if winner not in SCENARIOS:
+        return False
+    direction = a.get("direction")
+    if isinstance(direction, bool) or direction not in (1, -1, 0):
+        return False
+    expect = {"bullish": (1,), "bearish": (-1,), "range": (0,),
+              "continuation": (1, -1, 0), "reversal": (1, -1, 0)}
+    if direction not in expect[winner]:
+        return False
+    probs = _scenario_probs(a)
+    rows = a.get("scenarios")
+    if not isinstance(rows, list) or len(rows) != len(SCENARIOS) \
+            or set(probs) != set(SCENARIOS):
+        return False
+    if abs(sum(probs.values()) - 1.0) > 0.01:
+        return False
+    ranked = sorted(probs.values(), reverse=True)
+    if probs[winner] < ranked[0] - 0.001:
+        return False
+    winner_p, margin = _prob(a.get("winner_p")), _prob(a.get("margin"))
+    if winner_p is None or margin is None:
+        return False
+    if abs(winner_p - probs[winner]) > 0.001:
+        return False
+    if abs(margin - (ranked[0] - ranked[1])) > 0.002:
+        return False
+    for key in ("analytical_confidence", "evidence_quality"):
+        if a.get(key) is not None and _prob(a.get(key)) is None:
+            return False
+    conds = a.get("invalidation")
+    if not isinstance(conds, list) or len(conds) > 16 or any(
+            not isinstance(c, dict)
+            or not isinstance(c.get("text"), str)
+            or not c["text"].strip() or len(c["text"]) > 512
+            or c.get("trigger") not in _TRIGGERS for c in conds):
+        return False
+    return isinstance(a.get("inputs"), dict)
 
 
 @dataclass
@@ -625,80 +819,163 @@ class ThesisKeeper:
     @staticmethod
     def _validate_state(state: dict) -> None:
         """Refuse a snapshot that cannot reconstruct the keeper
-        EXACTLY.  Every check names its gap — a torn or partial
-        state is a loud ThesisStateError, never a silent fresh
-        keeper pretending there were no theses."""
+        EXACTLY.  Every check names its gap — a torn, partial
+        or FORGED state (direction flipped against its
+        scenario, NaN timestamps, junk children/plan, peak_p
+        of 5) is a loud ThesisStateError, never a silent
+        keeper trading on invented records."""
 
         def gap(msg: str) -> None:
             raise ThesisStateError(f"thesis state invalid: {msg}")
 
+        if not isinstance(state, dict):
+            gap("state is not a record")
         seq = state.get("seq")
-        if not isinstance(seq, int) or isinstance(seq, bool) \
-                or seq < 0:
-            gap(f"'seq' is not a non-negative int (got {seq!r})")
-        active = state.get("active")
-        if active is not None:
-            if not isinstance(active, dict):
-                gap("'active' is not a thesis record")
+        if _count(seq) is None:
+            gap(f"'seq' is not a bounded count (got {seq!r})")
+
+        def check_child(child, parent_id, parent_dir, where):
+            if not isinstance(child, dict):
+                gap(f"{where} is not a record")
+            if child.get("thesis_id") != parent_id:
+                gap(f"{where} does not carry its parent link")
+            if not _name(child.get("playbook")):
+                gap(f"{where} playbook is unreadable")
+            if _direction(child.get("direction")) != parent_dir \
+                    or parent_dir == 0:
+                gap(f"{where} direction disagrees with its thesis")
+            if _candidate_geometry(child) is None:
+                gap(f"{where} geometry is unreadable")
+            if _epoch(child.get("registered_ts")) is None:
+                gap(f"{where} registered_ts is unreadable")
+
+        def check_thesis(t, where, statuses):
+            if not isinstance(t, dict):
+                gap(f"{where} is not a thesis record")
             for key in ("id", "created_ts", "updated_ts",
                         "scenario", "direction", "status",
                         "version", "state", "invalidation",
                         "plan", "children", "revisions",
                         "standing"):
-                if key not in active:
-                    gap(f"active thesis missing '{key}'")
-            if active.get("status") != "active":
-                gap(f"active thesis status is "
-                    f"{active.get('status')!r}, not 'active'")
-            if active.get("scenario") not in SCENARIOS:
-                gap(f"active thesis scenario is "
-                    f"{active.get('scenario')!r}")
-            if active.get("state") not in ("intact", "weakened"):
-                gap(f"active thesis state is "
-                    f"{active.get('state')!r}")
-            version = active.get("version")
-            if not isinstance(version, int) or version < 1:
-                gap(f"active thesis version is {version!r}")
-            if not isinstance(active.get("children"), list):
-                gap("active thesis 'children' is not a list")
-            for i, child in enumerate(
-                    active.get("children") or []):
-                if not isinstance(child, dict) \
-                        or child.get("thesis_id") \
-                        != active.get("id"):
-                    gap(f"active thesis child #{i} does not "
-                        f"carry its parent link")
-            if not isinstance(active.get("revisions"), list):
-                gap("active thesis 'revisions' is not a list")
+                if key not in t:
+                    gap(f"{where} missing '{key}'")
+            tid = t.get("id")
+            if not isinstance(tid, str) or not tid.startswith(
+                    "thesis-") or _count(
+                    int(tid[7:]) if tid[7:].isdigit() else None) is None:
+                gap(f"{where} id is unreadable")
+            if t.get("status") not in statuses:
+                gap(f"{where} status is {t.get('status')!r}")
+            scenario = t.get("scenario")
+            if scenario not in DIRECTIONAL:
+                gap(f"{where} scenario is {scenario!r}")
+            direction = t.get("direction")
+            expect = {"bullish": (1,), "bearish": (-1,),
+                      "continuation": (1, -1), "reversal": (1, -1)}
+            if isinstance(direction, bool) \
+                    or direction not in expect[scenario]:
+                gap(f"{where} direction {direction!r} disagrees "
+                    f"with scenario {scenario!r}")
+            created, updated = (_epoch(t.get("created_ts")),
+                                _epoch(t.get("updated_ts")))
+            if created is None or updated is None or updated < created:
+                gap(f"{where} timestamps are unreadable")
+            if t.get("state") not in ("intact", "weakened"):
+                gap(f"{where} state is {t.get('state')!r}")
+            if _count(t.get("version")) is None \
+                    or t["version"] < 1:
+                gap(f"{where} version is {t.get('version')!r}")
+            for key in ("winner_p", "peak_p", "standing_p",
+                        "conviction"):
+                if t.get(key) is not None \
+                        and _prob(t.get(key)) is None:
+                    gap(f"{where} {key} is not a probability")
+            conds = t.get("invalidation")
+            if not isinstance(conds, list) or len(conds) > 16 or any(
+                    not isinstance(c, dict)
+                    or not isinstance(c.get("text"), str)
+                    or c.get("trigger") not in _TRIGGERS
+                    for c in conds):
+                gap(f"{where} invalidation is unreadable")
+            plan = t.get("plan")
+            if not isinstance(plan, dict) \
+                    or _direction(plan.get("direction")) != direction:
+                gap(f"{where} plan is unreadable")
+            for key in ("entry", "invalidation_price", "target"):
+                if plan.get(key) is not None \
+                        and _price(plan.get(key)) is None:
+                    gap(f"{where} plan {key} is not a price")
+            if plan.get("entry") is not None:
+                stop = plan.get("invalidation_price")
+                if stop is None or (plan["entry"] - stop) \
+                        * direction <= 0:
+                    gap(f"{where} plan stop is on the wrong side")
+                if plan.get("target") is not None and (
+                        plan["target"] - plan["entry"]) \
+                        * direction <= 0:
+                    gap(f"{where} plan target is behind entry")
+            children = t.get("children")
+            if not isinstance(children, list) or len(children) > 10000:
+                gap(f"{where} 'children' is not a bounded list")
+            for i, child in enumerate(children):
+                check_child(child, tid, direction,
+                            f"{where} child #{i}")
+            revisions = t.get("revisions")
+            if not isinstance(revisions, list) or any(
+                    not isinstance(r, dict) for r in revisions):
+                gap(f"{where} 'revisions' is not a list of records")
+            standing = t.get("standing")
+            if not isinstance(standing, dict):
+                gap(f"{where} 'standing' is not a record")
+            scen = standing.get("scenarios")
+            if scen is not None and (not isinstance(scen, dict)
+                    or any(k not in SCENARIOS or _prob(v) is None
+                           for k, v in scen.items())):
+                gap(f"{where} standing scenarios are unreadable")
+            if t.get("supersedes") is not None and not _name(
+                    t.get("supersedes")):
+                gap(f"{where} supersedes is unreadable")
+            if t.get("against_direction") is not None and t.get(
+                    "against_direction") not in (1, -1, 0):
+                gap(f"{where} against_direction is unreadable")
+            return tid
+
+        active = state.get("active")
+        if active is not None:
+            check_thesis(active, "active thesis", ("active",))
         history = state.get("history")
-        if not isinstance(history, list):
-            gap("'history' is not a list")
-        for i, thesis in enumerate(history or []):
-            if not isinstance(thesis, dict) \
-                    or not thesis.get("id"):
-                gap(f"history thesis #{i} has no id")
-            if thesis.get("status") not in \
-                    CLOSED_THESIS_STATUSES:
-                gap(f"history thesis #{i} status is "
-                    f"{thesis.get('status')!r}, not a closed "
-                    f"status")
-        if not isinstance(state.get("last_emit"), (int, float)):
-            gap("'last_emit' is not a timestamp")
-        challenges = state.get("range_challenges")
-        if not isinstance(challenges, int) or challenges < 0:
-            gap(f"'range_challenges' is {challenges!r}")
+        if not isinstance(history, list) or len(history) > 100000:
+            gap("'history' is not a bounded list")
+        for i, thesis in enumerate(history):
+            check_thesis(thesis, f"history thesis #{i}",
+                         CLOSED_THESIS_STATUSES)
+            if _epoch(thesis.get("closed_ts")) is None:
+                gap(f"history thesis #{i} closed_ts is unreadable")
+        if _epoch(state.get("last_emit")) is None:
+            gap("'last_emit' is not an epoch timestamp")
+        if _count(state.get("range_challenges")) is None:
+            gap(f"'range_challenges' is "
+                f"{state.get('range_challenges')!r}")
         orphans = state.get("last_orphans")
-        if not isinstance(orphans, list) \
-                or any(not isinstance(o, dict) for o in orphans):
-            gap("'last_orphans' is not a list of records")
+        if not isinstance(orphans, list) or len(orphans) > 10000:
+            gap("'last_orphans' is not a bounded list")
         close = state.get("orphan_close")
         if not isinstance(close, dict):
             gap("'orphan_close' is not a record")
-        if orphans and not close.get("thesis_id"):
-            gap("orphaned children are recorded without their "
-                "close record (orphan_close.thesis_id)")
+        if orphans or close:
+            if not _name(close.get("thesis_id")):
+                gap("orphan_close.thesis_id is unreadable")
+            if close.get("status") not in CLOSED_THESIS_STATUSES:
+                gap("orphan_close.status is unreadable")
+            if _epoch(close.get("ts")) is None:
+                gap("orphan_close.ts is unreadable")
+            for i, orphan in enumerate(orphans):
+                check_child(orphan, close.get("thesis_id"),
+                            _direction(orphan.get("direction"))
+                            if isinstance(orphan, dict) else 0,
+                            f"orphan #{i}")
         pending = state.get("pending_supersedes")
-        if pending is not None and not isinstance(pending, str):
+        if pending is not None and not _name(pending):
             gap(f"'pending_supersedes' is {pending!r}")
 
     def restore(self, state: dict) -> dict:
@@ -873,23 +1150,22 @@ class ThesisKeeper:
         breaks the premise; for a long, at/below.  No plan price
         (scenario-only thesis) -> no price term, exactly as
         before."""
-        if price is None or self.active is None:
+        if self.active is None or not isinstance(self.active, dict):
             return None
-        plan = self.active.get("plan") or {}
-        level = plan.get("invalidation_price")
-        direction = int(self.active.get("direction") or 0)
-        if level is None or direction == 0:
-            return None
-        try:
-            px = float(price)
-            lv = float(level)
-        except (TypeError, ValueError):
+        plan = self.active.get("plan")
+        plan = plan if isinstance(plan, dict) else {}
+        # Finite positive bounded price AND level only: inf,
+        # -1, 0, "4200", True and 10**400 all invalidated (or
+        # crashed) a live thesis as a "price fact".
+        px, lv = _price(price), _price(plan.get("invalidation_price"))
+        direction = _direction(self.active.get("direction"))
+        if px is None or lv is None or direction == 0:
             return None
         if (direction < 0 and px >= lv) \
                 or (direction > 0 and px <= lv):
             return (f"price {px:.2f} crossed the thesis "
                     f"invalidation price {lv:.2f} "
-                    f"(plan: {plan.get('basis') or 'scenario'})")
+                    f"(plan: {_word(plan.get('basis')) or 'scenario'})")
         return None
 
     def _register_child(self, candidate: dict | None,
@@ -899,25 +1175,34 @@ class ThesisKeeper:
         same setup refreshes its registration silently.  A
         counter-thesis or directionless candidate is never a
         child (weighed by the desk, not parented)."""
-        if self.active is None or not candidate:
+        if not isinstance(self.active, dict) \
+                or not isinstance(candidate, dict) \
+                or _epoch(ts) is None:
             return None, False
-        direction = int(candidate.get("direction") or 0)
-        if direction == 0 \
-                or direction != int(self.active["direction"]):
+        direction = _direction(candidate.get("direction"))
+        geo = _candidate_geometry(candidate)
+        if geo is None or direction == 0 \
+                or direction != _direction(
+                    self.active.get("direction")):
             return None, False
-        name = playbook or str(candidate.get("playbook") or "")
-        entry = candidate.get("entry")
-        stop = candidate.get("stop")
-        for child in self.active["children"]:
-            if child["playbook"] == name \
-                    and child["direction"] == direction \
-                    and child.get("entry") == entry \
-                    and child.get("stop") == stop:
+        name = _name(playbook) or _name(candidate.get("playbook"))
+        if not name:
+            return None, False
+        entry, stop, targets = geo
+        children = self.active.get("children")
+        if not isinstance(children, list):
+            return None, False
+        for child in children:
+            if isinstance(child, dict) \
+                    and child.get("playbook") == name \
+                    and _direction(child.get("direction")) == direction \
+                    and _price(child.get("entry")) == entry \
+                    and _price(child.get("stop")) == stop:
                 child["registered_ts"] = ts
                 return child, False
         child = {"playbook": name, "direction": direction,
                  "entry": entry, "stop": stop,
-                 "targets": list(candidate.get("targets") or []),
+                 "targets": targets,
                  "registered_ts": ts,
                  "thesis_id": self.active["id"],
                  "thesis_version": self.active["version"]}
@@ -956,15 +1241,20 @@ class ThesisKeeper:
         ``_register_child`` dedupes on (playbook, direction,
         entry, stop).  Returns {"thesis_id", "thesis_version"}
         or None.  Read-only: this never registers anything."""
-        if self.active is None:
+        if not isinstance(self.active, dict):
             return None
-        name = playbook
-        for child in self.active.get("children") or []:
-            if child.get("playbook") == name \
-                    and int(child.get("direction") or 0) \
-                    == int(direction or 0) \
-                    and child.get("entry") == entry \
-                    and child.get("stop") == stop:
+        name = _name(playbook)
+        direction = _direction(direction)
+        entry, stop = _price(entry), _price(stop)
+        if not name or direction == 0 or entry is None or stop is None:
+            return None
+        children = self.active.get("children")
+        for child in children if isinstance(children, list) else []:
+            if isinstance(child, dict) \
+                    and child.get("playbook") == name \
+                    and _direction(child.get("direction")) == direction \
+                    and _price(child.get("entry")) == entry \
+                    and _price(child.get("stop")) == stop:
                 return {"thesis_id": self.active["id"],
                         "thesis_version": self.active["version"]}
         return None
@@ -1051,7 +1341,7 @@ class ThesisKeeper:
         probs = _scenario_probs(assessment)
         scenario = thesis["scenario"]
         p_now = float(probs.get(scenario) or 0.0)
-        peak = float(thesis.get("peak_p") or 0.0)
+        peak = _prob(thesis.get("peak_p")) or 0.0
         if thesis.get("state") == "intact" \
                 and peak - p_now >= cfg.weaken_drop:
             facts = [
@@ -1075,8 +1365,8 @@ class ThesisKeeper:
             if old_regime != new_regime:
                 facts.append(f"regime read changed: "
                              f"{old_regime} -> {new_regime}")
-            thesis["version"] = int(thesis.get("version")
-                                     or 1) + 1
+            thesis["version"] = (_count(thesis.get("version"))
+                                  or 1) + 1
             thesis["state"] = "weakened"
             evidence = {
                 "p_before": thesis.get("standing_p"),
@@ -1120,23 +1410,26 @@ class ThesisKeeper:
     @staticmethod
     def _match_child(children: list[dict], playbook: str,
                      direction: int, entry, atr) -> dict | None:
-        if entry is None:
+        level = _price(entry)
+        if level is None or not isinstance(children, list):
             return None
-        try:
-            level = float(entry)
-        except (TypeError, ValueError):
-            return None
-        tol = CHILD_MATCH_ATR_FRACTION * float(atr or 0.0)
+        # Finite positive bounded ATR only: inf ATR matched
+        # ANY entry as a registered child; junk ATR is a
+        # zero tolerance (exact level), never a widening.
+        atr_f = _price(atr)
+        tol = CHILD_MATCH_ATR_FRACTION * atr_f if atr_f else 0.0
+        playbook = _name(playbook)
         for child in children:
-            if int(child.get("direction") or 0) != direction:
+            if not isinstance(child, dict) \
+                    or _direction(child.get("direction")) != direction:
                 continue
             if playbook and child.get("playbook") \
                     and child["playbook"] != playbook:
                 continue
-            child_entry = child.get("entry")
+            child_entry = _price(child.get("entry"))
             if child_entry is None:
                 continue
-            if abs(float(child_entry) - level) <= tol:
+            if abs(child_entry - level) <= tol:
                 return child
         return None
 
@@ -1161,8 +1454,8 @@ class ThesisKeeper:
         - ``independent``: never parented by a thesis — the
           lifecycle abstains; the desk's own path decides.
         """
-        direction = int(direction or 0)
-        if self.active is not None and direction:
+        direction = _direction(direction)
+        if isinstance(self.active, dict) and direction:
             child = self._match_child(
                 self.active.get("children") or [], playbook,
                 direction, entry, atr)
@@ -1173,10 +1466,14 @@ class ThesisKeeper:
                         "state": self.active.get("state"),
                         "registered": True,
                         "child": child}
-        close = self._orphan_close
+        close = self._orphan_close \
+            if isinstance(self._orphan_close, dict) else {}
+        close_ts = _epoch(close.get("ts"))
         if direction and close and self._last_orphans:
-            if ts is None or ts - float(close.get("ts") or 0.0) \
-                    <= ORPHAN_WINDOW_SECONDS:
+            if ts is None or (_epoch(ts) is not None
+                              and close_ts is not None
+                              and 0 <= ts - close_ts
+                              <= ORPHAN_WINDOW_SECONDS):
                 child = self._match_child(
                     self._last_orphans, playbook, direction,
                     entry, atr)
@@ -1186,9 +1483,9 @@ class ThesisKeeper:
                             "close_status": close.get("status"),
                             "close_reason": close.get("reason"),
                             "child": child}
-        if self.active is not None and direction \
-                and direction == int(self.active.get("direction")
-                                     or 0):
+        if isinstance(self.active, dict) and direction \
+                and direction == _direction(
+                    self.active.get("direction")):
             return {"verdict": "child",
                     "thesis_id": self.active["id"],
                     "version": self.active.get("version"),
@@ -1206,14 +1503,25 @@ class ThesisKeeper:
         store is attached — created, weakened, invalidated and
         maintained are all state changes, and a restart must
         find the latest of them, not the last graceful exit."""
-        if not isinstance(assessment, dict):
-            return []
+        if not _valid_assessment(assessment):
+            return []  # forged assessment: no mutation at all
         try:
-            ts = float(ts)
-        except (TypeError, ValueError):
+            ThesisConfig(
+                ttl_hours=self.config.ttl_hours,
+                min_margin=self.config.min_margin,
+                switch_margin=self.config.switch_margin,
+                range_challenge_limit=(
+                    self.config.range_challenge_limit),
+                heartbeat_seconds=self.config.heartbeat_seconds,
+                weaken_drop=self.config.weaken_drop,
+                recover_band=self.config.recover_band)
+        except (ValueError, AttributeError):
+            return []  # forged config: keeper does not move
+        ts_f = _epoch(ts)
+        if ts_f is None:
             return []
-        if not math.isfinite(ts):
-            return []
+        ts = ts_f
+        playbook = _name(playbook)
         events = self._update_cycle(
             assessment, ts=ts, candidate=candidate,
             playbook=playbook, price=price)
@@ -1233,8 +1541,10 @@ class ThesisKeeper:
             # Owner 2026-12-12: no horizon TTL.  Age is recorded
             # evidence; the thesis dies on invalidation facts or
             # validity conviction collapse (below), never hours.
+            _created = _epoch(self.active.get("created_ts"))
             self.active["age_h"] = round(
-                (ts - float(self.active["created_ts"])) / 3600.0, 2)
+                (ts - _created) / 3600.0, 2) \
+                if _created is not None and ts >= _created else 0.0
             fired = _triggers_fired(self.active, assessment)
             price_fact = self._price_fact(price)
             if price_fact:
@@ -1291,7 +1601,7 @@ class ThesisKeeper:
                 self._adopt(events, candidate, playbook, ts)
                 return events
             elif winner in DIRECTIONAL and margin >= cfg.min_margin:
-                active_p = float(self.active.get("winner_p") or 0.0)
+                active_p = _prob(self.active.get("winner_p")) or 0.0
                 if float(assessment.get("winner_p") or 0.0) \
                         >= active_p + cfg.switch_margin:
                     old = self.active
@@ -1315,6 +1625,7 @@ class ThesisKeeper:
                 return events
 
         if self.active is None and winner in DIRECTIONAL \
+                and _direction(assessment.get("direction")) != 0 \
                 and margin >= cfg.min_margin:
             thesis = self._new_thesis(assessment, ts, candidate,
                                       playbook)

@@ -67,6 +67,24 @@ from urllib.parse import urlparse
 needs_brain = True
 
 DEFAULT_TIMEOUT_S = 15.0
+MAX_TIMEOUT_S = 600.0
+#: A drafted explanation is one or two plain sentences; a
+#: reply beyond these bounds is not an explanation.
+MAX_REPLY_BYTES = 65536
+MAX_EXPLANATION_CHARS = 2000
+
+
+def _clean_timeout(value) -> float:
+    """The timeout actually used, re-validated at call time:
+    a provider mutated past construction (huge, NaN, string)
+    drafts with the default, never hangs the verdict path."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return DEFAULT_TIMEOUT_S
+    out = float(value)
+    if not math.isfinite(out) or not 0 < out <= MAX_TIMEOUT_S:
+        return DEFAULT_TIMEOUT_S
+    return out
 _GROQ_URL = "https://api.groq.com/openai/v1"
 
 
@@ -84,13 +102,7 @@ class BrainJudgmentProvider:
             _val = getattr(self, _attr)
             setattr(self, _attr, _val.strip()
                     if isinstance(_val, str) else "")
-        _t = self.timeout_s
-        if isinstance(_t, bool) or not isinstance(
-                _t, (int, float)) or not math.isfinite(
-                float(_t)) or not 0 < float(_t) <= 600:
-            self.timeout_s = DEFAULT_TIMEOUT_S
-        else:
-            self.timeout_s = float(_t)
+        self.timeout_s = _clean_timeout(self.timeout_s)
 
     @classmethod
     def from_env(cls, environ=None) -> BrainJudgmentProvider | None:
@@ -131,9 +143,7 @@ class BrainJudgmentProvider:
             timeout_s = DEFAULT_TIMEOUT_S
         # NaN/inf/negative timeout = a hung or instant-fail
         # drafting call; the default stands.
-        if not math.isfinite(timeout_s) \
-                or not 0 < timeout_s <= 600:
-            timeout_s = DEFAULT_TIMEOUT_S
+        timeout_s = _clean_timeout(timeout_s)
         return cls(url=url, api_key=api_key, model=model,
                    timeout_s=timeout_s)
 
@@ -171,50 +181,98 @@ def _draft_explanation(structure: dict, verdict: dict,
     """The brain's drafted explanation of the decided
     verdict, validated.  None = no explanation (unavailable,
     unreachable, unparseable, or incoherent) — the caller
-    keeps the code verdict's own reason."""
-    body = {
-        "model": provider.model,
-        "messages": [
-            {"role": "system", "content": _PROMPT},
-            {"role": "user", "content": json.dumps({
-                "structure": structure,
-                "candidate": {
-                    "direction": candidate.get("direction"),
-                    "entry": candidate.get("entry"),
-                    "stop": candidate.get("stop"),
-                    "targets": candidate.get("targets"),
-                    "asymmetry_score": candidate.get(
-                        "asymmetry_score"),
-                },
-                "verdict": {
-                    "decision": verdict.get("decision"),
-                    "direction": verdict.get("direction"),
-                    "reason": verdict.get("reason"),
-                }}, default=str)},
-        ],
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-    }
+    keeps the code verdict's own reason.  Every degenerate
+    shape — non-dict inputs, a circular structure, a
+    non-dict reply, a huge body — is None, never a crash
+    into the verdict path."""
+    if not isinstance(structure, dict) \
+            or not isinstance(verdict, dict) \
+            or not isinstance(candidate, dict):
+        return None
+    if not isinstance(provider, BrainJudgmentProvider) \
+            or not provider.available():
+        return None
+    try:
+        body = {
+            "model": provider.model,
+            "messages": [
+                {"role": "system", "content": _PROMPT},
+                {"role": "user", "content": json.dumps({
+                    "structure": structure,
+                    "candidate": {
+                        "direction": candidate.get("direction"),
+                        "entry": candidate.get("entry"),
+                        "stop": candidate.get("stop"),
+                        "targets": candidate.get("targets"),
+                        "asymmetry_score": candidate.get(
+                            "asymmetry_score"),
+                    },
+                    "verdict": {
+                        "decision": verdict.get("decision"),
+                        "direction": verdict.get("direction"),
+                        "reason": verdict.get("reason"),
+                    }}, default=str)},
+            ],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
+        encoded = json.dumps(body).encode("utf-8")
+    except (TypeError, ValueError, RecursionError,
+            OverflowError):
+        # Circular / unserializable evidence: no drafting,
+        # the code reason stands.
+        return None
+    if len(encoded) > MAX_REPLY_BYTES * 16:
+        return None
     request = urllib.request.Request(
         provider.url.rstrip("/") + "/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
+        data=encoded,
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {provider.api_key}"},
         method="POST")
     try:
         with urllib.request.urlopen(
-                request, timeout=provider.timeout_s) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+                request,
+                timeout=_clean_timeout(
+                    provider.timeout_s)) as response:
+            try:
+                raw = response.read(MAX_REPLY_BYTES + 1)
+            except TypeError:
+                raw = response.read()
     except (urllib.error.URLError, urllib.error.HTTPError,
-            TimeoutError, OSError, ValueError, KeyError):
+            TimeoutError, OSError, ValueError, KeyError,
+            AttributeError):
+        return None
+    if not isinstance(raw, (bytes, bytearray)) \
+            or len(raw) > MAX_REPLY_BYTES:
         return None
     try:
-        content = payload["choices"][0]["message"]["content"]
+        payload = json.loads(bytes(raw).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices \
+            or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if not isinstance(content, str) \
+            or len(content) > MAX_REPLY_BYTES:
+        return None
+    try:
         reply = json.loads(content)
-    except (KeyError, IndexError, TypeError, ValueError):
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(reply, dict):
         return None
     explanation = reply.get("explanation")
-    if not isinstance(explanation, str) or not explanation.strip():
+    if not isinstance(explanation, str) \
+            or not explanation.strip() \
+            or len(explanation) > MAX_EXPLANATION_CHARS:
         return None
     return explanation.strip()
 
@@ -227,7 +285,12 @@ def draft_judgment_explanation(structure: dict, verdict: dict,
     verdict.  The brain explains; it never decides.  None =
     no explanation drafted — the caller keeps the code
     verdict's own reason."""
-    if provider is None or not provider.available():
+    if provider is None:
         return None
-    return _draft_explanation(structure, verdict, candidate,
-                              provider)
+    try:
+        return _draft_explanation(structure, verdict,
+                                  candidate, provider)
+    except Exception:  # noqa: BLE001 - drafting must never
+        # crash the verdict path; no explanation is the
+        # honest degradation.
+        return None

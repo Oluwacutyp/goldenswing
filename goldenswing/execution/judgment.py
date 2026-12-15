@@ -118,6 +118,13 @@ except Exception:  # noqa: BLE001 - organ unavailable in a bare import
 #: verdict — confidence decides nothing.
 CONFIDENCE_UNCALIBRATED_CAP = 0.75
 
+#: Expected-R cap (judgment4 audit): the geometric payoff is
+#: recorded evidence, and a degenerate stop distance (or a
+#: fabricated room) must not journal an astronomical or
+#: non-finite R that poisons every mean it touches.  The
+#: recorded value caps here and the basis names the cap.
+EXPECTED_R_CAP = 20.0
+
 
 def _f(value, default=None):
     if isinstance(value, bool):
@@ -131,6 +138,18 @@ def _f(value, default=None):
     # NaN/inf is absent, never a measurement: a NaN entry
     # passed trade-existence (``not nan`` is False) and took.
     return out if math.isfinite(out) else default
+
+
+def _exact_f(value):
+    """A real measured number: exact int/float, never bool,
+    never a numeric string, finite — else absent.  For the
+    fields that vote or denominate R (confluence score,
+    room_r), coercion fabricates evidence."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
 
 
 def _direction(value) -> int:
@@ -232,20 +251,56 @@ _CONTEXT_READ_NAMES = ("tf_agreement", "htf_bias",
                        *CENSUS_READ_NAMES)
 
 
-def _tf_agreement_votes(tf_agreement) -> bool:
-    """Whether the TF agreement votes: at least one of the
-    structure timeframes (D1/H4/H1) measured a bias.  A majority
-    computed from the lower TFs alone, with the HTFs all absent,
-    is not a structure read — it does not vote, and the verdict
-    says so instead of claiming a structure direction."""
-    if not isinstance(tf_agreement, dict):
+def _tf_agreement_votes(tf_agreement, majority: int,
+                        direction: int) -> bool:
+    """Whether the TF agreement votes its majority: at least
+    one structure timeframe (D1/H4/H1) must sit on the
+    MAJORITY side.  ``agree`` lists the TFs agreeing with
+    the candidate and ``conflict`` those against it, so the
+    majority side is ``agree`` when the majority is the
+    candidate's direction and ``conflict`` when it is not.
+    A structure TF on the other side — in conflict with the
+    majority — never funds the majority's vote, a TF listed
+    on both sides is no measurement, and a majority computed
+    from the lower TFs alone is not a structure read."""
+    if not isinstance(tf_agreement, dict) \
+            or not majority or not direction:
         return False
-    voted = set()
-    for key in ("agree", "conflict"):
+
+    def _side(key):
         vals = tf_agreement.get(key)
-        if isinstance(vals, (list, tuple, set)):
-            voted |= {v for v in vals if isinstance(v, str)}
-    return any(tf in voted for tf in _STRUCTURE_TFS)
+        if not isinstance(vals, (list, tuple, set)):
+            return set()
+        return {v for v in vals if isinstance(v, str)}
+
+    agree, conflict = _side("agree"), _side("conflict")
+    majority_side = agree if majority == direction else conflict
+    other_side = conflict if majority == direction else agree
+    return any(tf in majority_side and tf not in other_side
+               for tf in _STRUCTURE_TFS)
+
+
+def _confluence_votes(confluence, direction: int) -> int:
+    """The confluence direction that may vote, or 0.  A vote
+    needs its funding score >= 2, finite and exact-typed:
+    the reader's ``score`` for a vote with the candidate,
+    the snapshot's ``against`` count for a vote against it
+    (its ``score`` counts pieces FOR the candidate, so an
+    against vote is never funded by that number).  A
+    direction with a thin, absent, or degenerate score is a
+    note, not a vote."""
+    conf_dir = _direction(_dict(confluence).get("direction"))
+    if not conf_dir:
+        return 0
+    if direction and conf_dir == -direction:
+        against = _dict(confluence).get("against")
+        funding = (len([a for a in against
+                        if isinstance(a, str) and a])
+                   if isinstance(against, (list, tuple))
+                   else 0)
+        return conf_dir if funding >= 2 else 0
+    score = _exact_f(_dict(confluence).get("score"))
+    return conf_dir if score is not None and score >= 2 else 0
 
 
 # ------------------------------------------------------------ the measurement
@@ -399,7 +454,7 @@ class DecisionStructure:
             "asymmetry_total": self.asymmetry_total,
             "asymmetry_floor": self.asymmetry_floor,
             "asymmetry_flipped": self.asymmetry_flipped,
-            "room_r": self.room_r,
+            "room_r": _exact_f(self.room_r),
             "session": self.session,
             "adr_pct": self.adr_pct,
             "entry_level": self.entry_level,
@@ -505,8 +560,9 @@ def measure_decision_structure(*, candidate: dict,
                 and direction and (t - entry) * direction > 0:
             target_level = t
             break
-    if target_level is None:
-        target_level = _f(inferred.get("room_r"))
+    # No target ahead: target_level stays absent.  room_r is
+    # an R multiple, never a price level — reading it as one
+    # journaled |2.0 - 3900| / stop as a short's expected_r.
 
     score_total = _f(inferred.get("score_total"))
     if score_total is None:
@@ -574,7 +630,7 @@ def measure_decision_structure(*, candidate: dict,
         anchor=anchor,
         asymmetry_total=score_total, asymmetry_floor=floor,
         asymmetry_flipped=inferred.get("score_flipped") is True,
-        room_r=_f(inferred.get("room_r")),
+        room_r=_exact_f(inferred.get("room_r")),
         session=observed.get("session_bucket")
         or context.get("session"),
         adr_pct=_f(context.get("adr_pct")),
@@ -734,7 +790,8 @@ def measure_decision_structure(*, candidate: dict,
     structure.tf_agreement = dict(tf_agreement)
     structure.confluence = dict(confluence)
     majority = _direction(tf_agreement.get("majority"))
-    if majority and _tf_agreement_votes(tf_agreement):
+    if majority and _tf_agreement_votes(
+            tf_agreement, majority, direction):
         reads.append(("tf_agreement", majority,
                       str(tf_agreement.get("note") or
                           "TF majority agrees")))
@@ -743,7 +800,7 @@ def measure_decision_structure(*, candidate: dict,
     # structure for the journal, but no read joins `reads` —
     # the verdict cannot claim a structure direction from
     # lower TFs alone.
-    conf_dir = _direction(confluence.get("direction"))
+    conf_dir = _confluence_votes(confluence, direction)
     if conf_dir:
         reads.append(("confluence", conf_dir,
                       str(confluence.get("note") or
@@ -871,7 +928,7 @@ def verdict_from_structure(structure: DecisionStructure,
         "asymmetry_total": structure.asymmetry_total,
         "asymmetry_floor": structure.asymmetry_floor,
         "asymmetry_flipped": structure.asymmetry_flipped,
-        "room_r": structure.room_r,
+        "room_r": _exact_f(structure.room_r),
     }
     if structure.situation:
         # Recorded in the picture, never a vote: the situation
@@ -986,7 +1043,8 @@ def verdict_from_structure(structure: DecisionStructure,
     _tf_majority = _direction(_tf_ag.get("majority"))
     _tf_no_vote_htf = (
         bool(_tf_majority)
-        and not _tf_agreement_votes(_tf_ag))
+        and not _tf_agreement_votes(
+            _tf_ag, _tf_majority, direction))
     _tf_htf_note = (
         " — TF agreement did not vote: D1/H4/H1 all absent "
         "(no measured bias), so there is no structure read"
@@ -1043,22 +1101,33 @@ def verdict_from_structure(structure: DecisionStructure,
     expected_r_basis = ("absent — no target or room measured; "
                         "not a calibrated expectation")
     _target = _f(structure.target_level)
-    _room = _f(structure.room_r)
+    _room = _exact_f(structure.room_r)
+    _raw_r = None
     if _target is not None and _target > 0 and stop_dist \
             and (_target - entry) * direction > 0:
-        expected_r = round(
-            abs(_target - entry) / stop_dist, 4)
+        _raw_r = abs(_target - entry) / stop_dist
         expected_r_basis = ("geometric — first structural target "
                             "over stop; not a calibrated "
                             "expectation of realized R (no "
                             "out-of-sample realized-R calibration "
                             "exists yet)")
     elif _room is not None and _room > 0:
-        expected_r = round(_room, 4)
+        _raw_r = _room
         expected_r_basis = ("geometric — journey room; not a "
                             "calibrated expectation of realized R "
                             "(no out-of-sample realized-R "
                             "calibration exists yet)")
+    if _raw_r is not None:
+        # Finite and capped: an overflowing or degenerate
+        # geometry records the cap, named — never inf/NaN
+        # into the journal's R statistics.
+        if not math.isfinite(_raw_r) \
+                or _raw_r > EXPECTED_R_CAP:
+            expected_r = EXPECTED_R_CAP
+            expected_r_basis += (
+                f"; capped at {EXPECTED_R_CAP:.0f}R")
+        else:
+            expected_r = round(_raw_r, 4)
 
     reaction_for = [r for r in counted_reads
                     if r[0] in ("displacement", "acceptance",

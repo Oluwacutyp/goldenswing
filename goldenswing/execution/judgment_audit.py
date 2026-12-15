@@ -17,6 +17,8 @@ measures the judgment core, it never steers it.
 """
 from __future__ import annotations
 
+import math
+
 #: Forward horizons (hours) at which a shadow judgment is reconciled.
 HORIZONS_H: tuple[int, ...] = (1, 4)
 
@@ -50,24 +52,47 @@ MIN_STOP_DIST_PRICE_FRAC = 0.0001
 MIN_STOP_DIST_ATR_FRAC = 0.02
 
 
+def _exact_f(value):
+    """A real measured number: exact int/float, never bool,
+    never a numeric string, finite — else None.  Coercion
+    here fabricated outcomes (True was a price, "3900" a
+    measurement, NaN a hit/miss by comparison accident)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _exact_count(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
 def degenerate_stop(entry: float, stop: float,
                     atr: float | None = None) -> str | None:
     """The floor a stop distance breaches — ``"price_frac"`` or
     ``"atr_frac"`` — or None when the geometry can carry an R.
     ``atr`` is optional: journal-side consumers that no longer
-    have the bar's ATR apply the price floor alone."""
-    try:
-        entry_f = float(entry)
-        dist = abs(entry_f - float(stop))
-    except (TypeError, ValueError):
-        return None
-    if entry_f > 0 and dist < MIN_STOP_DIST_PRICE_FRAC * entry_f:
+    have the bar's ATR apply the price floor alone (atr 0 is
+    the runner's absent shape).  Invalid geometry returns
+    ``"invalid_geometry"``: fail closed, so the record never
+    enters an R statistic on numbers that are not numbers."""
+    entry_f = _exact_f(entry)
+    stop_f = _exact_f(stop)
+    if entry_f is None or stop_f is None \
+            or entry_f <= 0 or stop_f <= 0:
+        return "invalid_geometry"
+    dist = abs(entry_f - stop_f)
+    if not math.isfinite(dist):
+        return "invalid_geometry"
+    if dist < MIN_STOP_DIST_PRICE_FRAC * entry_f:
         return "price_frac"
-    if atr:
-        try:
-            atr_f = float(atr)
-        except (TypeError, ValueError):
-            atr_f = 0.0
+    if atr is not None:
+        atr_f = _exact_f(atr)
+        if atr_f is None or atr_f < 0:
+            return "invalid_geometry"
         if atr_f > 0 and dist < MIN_STOP_DIST_ATR_FRAC * atr_f:
             return "atr_frac"
     return None
@@ -79,21 +104,54 @@ def forward_outcome(direction: int, entry_price: float,
 
     ``hit`` is directional only (price moved the judged way); the
     magnitudes ride along so a hit by a whisker and a hit by a
-    session move are never averaged into the same story."""
-    move = (float(exit_price) - float(entry_price)) * int(direction)
+    session move are never averaged into the same story.
+    Degenerate inputs are NO outcome (hit/move None), never a
+    fabricated miss; a degenerate ATR only absents move_atr."""
+    direction_ok = (not isinstance(direction, bool)
+                    and isinstance(direction, (int, float))
+                    and direction in (1, -1))
+    entry_f = _exact_f(entry_price)
+    exit_f = _exact_f(exit_price)
+    if not direction_ok or entry_f is None or exit_f is None \
+            or entry_f <= 0 or exit_f <= 0:
+        return {"move": None, "move_atr": None, "hit": None}
+    move = (exit_f - entry_f) * int(direction)
+    if not math.isfinite(move):
+        return {"move": None, "move_atr": None, "hit": None}
+    atr_f = _exact_f(atr)
     return {
         "move": round(move, 5),
-        "move_atr": (round(move / atr, 4)
-                     if atr and atr > 0 else None),
+        "move_atr": (round(move / atr_f, 4)
+                     if atr_f is not None and atr_f > 0
+                     and math.isfinite(move / atr_f) else None),
         "hit": move > 0,
     }
 
 
 def band_for(confidence: float) -> str:
+    """The calibration band, or ``"invalid"`` — a degenerate
+    confidence (NaN/inf/bool/string/out of [0, 1]) is never
+    bucketed as certainty ("1.00+") by comparison accident."""
+    conf = _exact_f(confidence)
+    if conf is None or not 0.0 <= conf <= 1.0:
+        return "invalid"
     for lo, hi in CONFIDENCE_BANDS:
-        if lo <= confidence < hi:
+        if lo <= conf < hi:
             return f"{lo:.2f}-{hi:.2f}"
-    return "1.00+"
+    return "invalid"
+
+
+def _slot_ok(slot) -> bool:
+    if not isinstance(slot, dict):
+        return False
+    n = _exact_count(slot.get("n"))
+    hits = _exact_count(slot.get("hits"))
+    expected_n = _exact_count(slot.get("expected_n"))
+    return (n is not None and hits is not None
+            and expected_n is not None
+            and hits <= n and expected_n <= n
+            and _exact_f(slot.get("sum_expected_r")) is not None
+            and _exact_f(slot.get("sum_realized_r")) is not None)
 
 
 def calibration_add(buckets: dict, *, confidence: float,
@@ -104,32 +162,59 @@ def calibration_add(buckets: dict, *, confidence: float,
     realized_r is the forward move expressed in R of the judged
     trade's own stop distance (the runner computes it; a judgment
     without geometry reconciles direction-only and is counted in a
-    separate tally by the caller, never silently dropped)."""
-    band = band_for(float(confidence))
-    slot = buckets.setdefault(band, {
-        "n": 0, "hits": 0, "sum_expected_r": 0.0,
-        "sum_realized_r": 0.0, "expected_n": 0})
+    separate tally by the caller, never silently dropped).
+    Degenerate confidence/realized_r folds NOTHING (fail
+    closed — one NaN used to poison the bucket's sums
+    forever); a degenerate expected_r is absent expected,
+    never poison; a fold that would overflow a sum to
+    non-finite is refused whole."""
+    if not isinstance(buckets, dict):
+        return buckets
+    band = band_for(confidence)
+    realized = _exact_f(realized_r)
+    if band == "invalid" or realized is None:
+        return buckets
+    expected = _exact_f(expected_r)
+    slot = buckets.get(band)
+    if slot is None:
+        slot = {"n": 0, "hits": 0, "sum_expected_r": 0.0,
+                "sum_realized_r": 0.0, "expected_n": 0}
+    elif not _slot_ok(slot):
+        return buckets
+    new_realized = slot["sum_realized_r"] + realized
+    new_expected = (slot["sum_expected_r"] + expected
+                    if expected is not None
+                    else slot["sum_expected_r"])
+    if not math.isfinite(new_realized) \
+            or not math.isfinite(new_expected):
+        return buckets
+    slot = dict(slot)
     slot["n"] += 1
-    if realized_r > 0:
+    if realized > 0:
         slot["hits"] += 1
-    slot["sum_realized_r"] = round(
-        slot["sum_realized_r"] + float(realized_r), 4)
-    if expected_r is not None:
+    slot["sum_realized_r"] = round(new_realized, 4)
+    if expected is not None:
         slot["expected_n"] += 1
-        slot["sum_expected_r"] = round(
-            slot["sum_expected_r"] + float(expected_r), 4)
+        slot["sum_expected_r"] = round(new_expected, 4)
+    buckets[band] = slot
     return buckets
 
 
 def calibration_view(buckets: dict) -> dict:
     """The readable form: per band, count, hit rate, and the gap
-    between what the core expected and what it got."""
+    between what the core expected and what it got.  Corrupt
+    or unknown-band slots are skipped, never averaged in."""
     out = {}
+    if not isinstance(buckets, dict):
+        return out
+    known = {f"{lo:.2f}-{hi:.2f}" for lo, hi in CONFIDENCE_BANDS}
     for band, slot in sorted(buckets.items()):
-        n = int(slot.get("n") or 0)
+        if band not in known or not _slot_ok(slot):
+            continue
+        n = slot["n"]
         if not n:
             continue
-        en = int(slot.get("expected_n") or 0)
+        en = slot["expected_n"]
         out[band] = {
             "n": n,
             "hit_rate": round(slot["hits"] / n, 4),
@@ -147,15 +232,25 @@ def missed_opportunity(*, bar_open: float, bar_close: float,
     Returns the audit record body, or None when the bar was quiet
     or the desk did evaluate something during it (an abstention
     after evaluation is a decision; no evaluation at all is the
-    failure this detector exists for)."""
-    if evaluated or not atr or atr <= 0:
+    failure this detector exists for).  Degenerate inputs —
+    including a non-bool ``evaluated`` — are no record: the
+    detector never claims a miss on numbers that are not
+    numbers."""
+    if evaluated is not False:
         return None
-    move = float(bar_close) - float(bar_open)
-    if abs(move) < MISSED_MOVE_ATR * atr:
+    open_f = _exact_f(bar_open)
+    close_f = _exact_f(bar_close)
+    atr_f = _exact_f(atr)
+    if open_f is None or close_f is None or atr_f is None \
+            or open_f <= 0 or close_f <= 0 or atr_f <= 0:
+        return None
+    move = close_f - open_f
+    if not math.isfinite(move) \
+            or abs(move) < MISSED_MOVE_ATR * atr_f:
         return None
     return {
         "direction": 1 if move > 0 else -1,
         "move": round(move, 5),
-        "move_atr": round(abs(move) / atr, 4),
+        "move_atr": round(abs(move) / atr_f, 4),
         "reason_code": "audit.no_evaluation_on_material_bar",
     }

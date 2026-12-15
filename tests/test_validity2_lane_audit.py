@@ -27,7 +27,10 @@ def test_negative_atr_fabricates_no_support():
     ev = _names({"direction": 1, "level": 100.0,
                  "invalidation": 95.0, "price": 90.0,
                  "atr": -2.0, "zone": (98.0, 102.0)})
-    assert ev == {}
+    # Scale reads abstain; the close-through-invalidation
+    # fact needs no ATR and must not be suppressed by it.
+    assert set(ev) == {"invalidation_breach"}
+    assert ev["invalidation_breach"].force == -4.0
 
 
 def test_direction_exactly_pm1():

@@ -105,6 +105,7 @@ import math
 from datetime import timedelta
 from typing import Any
 
+from .judgment_audit import degenerate_stop
 from .judgment_validation import BAR_MIN_HOLDOUT, build_pairs, gate_class
 
 #: Record types this module journals.
@@ -163,24 +164,68 @@ VERDICT_MEASURED_WINS = "measured_wins"
 VERDICT_FIXED_HOLDS = "fixed_holds"
 VERDICT_INSUFFICIENT = "insufficient_data"
 
+# ------------------------------------------------------------ exact seams
+_R_MAX = 1e6
+
+
+def _fin(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _prob(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and 0.0 <= f <= 1.0 else None
+
+
+def _priors(v) -> dict | None:
+    """A validated probability distribution over OUTCOMES, or
+    None: {continuation: 5, reversal: -1, chop: NaN} and
+    {0.9, 0.9, 0.9} were served as "measured priors"."""
+    if not isinstance(v, dict):
+        return None
+    out = {}
+    for name in OUTCOMES:
+        p = _prob(v.get(name))
+        if p is None:
+            return None
+        out[name] = p
+    if abs(sum(out.values()) - 1.0) > 0.01:
+        return None
+    return out
+
+
+def _word(v, limit: int = 256) -> str:
+    return v.replace("\x00", "").strip()[:limit] \
+        if isinstance(v, str) else ""
+
+
+def _eff_n(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and 0 <= f <= 1e6 else None
+
 
 # ------------------------------------------------------------ derivations
 def rel_direction(regime_direction, direction) -> str:
     """The pair's direction axis from two journaled facts:
     the judgment record's market direction word and the
     candidate's signed direction."""
-    word = {"up": 1, "down": -1}.get(
-        str(regime_direction or "").lower())
-    sign = direction if (isinstance(direction, (int, float))
-                         and not isinstance(direction, bool)
-                         and direction in (1, -1)) else 0
+    word = {"up": 1, "down": -1}.get(_word(regime_direction, 16).lower())
+    _d = _fin(direction)
+    sign = int(_d) if _d in (1.0, -1.0) else 0
     if word is None or sign not in (1, -1):
         return "no_bias"
     return "with_bias" if sign == word else "against_bias"
 
 
 def cell_key(structure, rel_dir) -> str:
-    return f"{structure or 'unknown'}|{rel_dir or 'no_bias'}"
+    return (f"{_word(structure, 128) or 'unknown'}|"
+            f"{_word(rel_dir, 64) or 'no_bias'}")
 
 
 def classify_outcome(realized_r) -> str | None:
@@ -192,8 +237,8 @@ def classify_outcome(realized_r) -> str | None:
     if isinstance(realized_r, bool) or not isinstance(
             realized_r, (int, float)):
         return None
-    r = float(realized_r)
-    if not math.isfinite(r):
+    r = _fin(realized_r)
+    if r is None or abs(r) > _R_MAX:
         return None
     if r >= OUTCOME_BAND_R:
         return "continuation"
@@ -205,10 +250,13 @@ def classify_outcome(realized_r) -> str | None:
 def episode_key(pair: dict) -> str:
     """The correlation key (§A3.2): one market episode = one
     effective observation."""
+    if not isinstance(pair, dict):
+        return "hour:"
     sit = pair.get("situation_id")
-    if sit:
-        return f"sit:{sit}"
-    return f"hour:{str(pair.get('ts') or '')[:13]}"
+    if isinstance(sit, (str, int)) and not isinstance(sit, bool) \
+            and _word(str(sit), 128):
+        return f"sit:{_word(str(sit), 128)}"
+    return f"hour:{_word(pair.get('ts'), 64)[:13]}"
 
 
 # ------------------------------------------------------------ pairs
@@ -225,14 +273,14 @@ def build_calibration_pairs(records: list[dict],
     candidate direction onto each pair by the same
     (ts, playbook) key, and derives the cell + outcome class.
     """
-    records = [r for r in (records or [])
-               if isinstance(r, dict)]
+    records = [r for r in records if isinstance(r, dict)] \
+        if isinstance(records, (list, tuple)) else []
     base = build_pairs(records, horizon_h=horizon_h)
     shadows: dict[tuple[str, str], dict] = {}
     directions: dict[tuple[str, str], Any] = {}
     for row in records:
-        key = (str(row.get("ts") or row.get("judged_ts") or ""),
-               str(row.get("playbook") or ""))
+        key = (_word(row.get("ts") or row.get("judged_ts"), 64),
+               _word(row.get("playbook")))
         if row.get("type") in ("judgment", "judgment_shadow"):
             shadows.setdefault(key, row)
         elif row.get("type") == "judgment_reconciliation" \
@@ -249,16 +297,20 @@ def build_calibration_pairs(records: list[dict],
         market = judgment.get("market_state")
         if not isinstance(market, dict):
             market = {}
-        direction = directions.get(key)
-        structure = str(market.get("structure") or "unknown")
+        _dir = _fin(directions.get(key))
+        direction = int(_dir) if _dir in (1.0, -1.0) else None
+        structure = _word(market.get("structure"), 128) or "unknown"
         rel = rel_direction(market.get("regime_direction"),
                             direction)
         scenarios = {}
         raw_scen = judgment.get("scenarios")
         for scen in raw_scen if isinstance(
                 raw_scen, (list, tuple)) else []:
-            if isinstance(scen, dict) and scen.get("name"):
-                scenarios[str(scen["name"])] = scen.get("p")
+            if isinstance(scen, dict) \
+                    and scen.get("name") in OUTCOMES:
+                _p = _prob(scen.get("p"))
+                if _p is not None:
+                    scenarios[scen["name"]] = _p
         out.append({
             **pair,
             "direction": direction,
@@ -273,7 +325,12 @@ def build_calibration_pairs(records: list[dict],
             "shadow_only": (
                 judgment.get("mode") == "shadow"
                 or judgment.get("authority") == "shadow_declared"),
-            "situation_id": shadow.get("situation_id"),
+            "situation_id": (shadow.get("situation_id")
+                             if isinstance(shadow.get("situation_id"),
+                                           (str, int))
+                             and not isinstance(
+                                 shadow.get("situation_id"), bool)
+                             else None),
             "scenarios": scenarios,
         })
     return out
@@ -307,13 +364,15 @@ def _cell_stats(pairs: list[dict]) -> dict[str, Any]:
 def calibrate(pairs: list[dict]) -> dict[str, Any]:
     """The calibration body over a pair set (the caller adds
     type/bar/run_id).  Pure: same pairs in, same body out."""
-    pairs = [p for p in (pairs or []) if isinstance(p, dict)]
+    pairs = [p for p in pairs if isinstance(p, dict)] \
+        if isinstance(pairs, (list, tuple)) else []
     classed = [p for p in pairs
-               if p.get("outcome") in OUTCOMES and p.get("cell")]
+               if p.get("outcome") in OUTCOMES
+               and _word(p.get("cell"), 256)]
     cells: dict[str, Any] = {}
     by_cell: dict[str, list[dict]] = {}
     for pair in classed:
-        by_cell.setdefault(str(pair["cell"]), []).append(pair)
+        by_cell.setdefault(_word(pair["cell"], 256), []).append(pair)
     for key in sorted(by_cell):
         cells[key] = _cell_stats(by_cell[key])
     sub_cells: dict[str, Any] = {}
@@ -322,11 +381,12 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     for dim, field in dims.items():
         groups: dict[str, list[dict]] = {}
         for pair in classed:
-            value = pair.get(field)
-            if value is None or value == "":
+            value = _word(pair.get(field), 128)
+            if not value:
                 continue
             groups.setdefault(
-                f"{pair['cell']}@{dim}={value}", []).append(pair)
+                f"{_word(pair['cell'], 256)}@{dim}={value}",
+                []).append(pair)
         for key in sorted(groups):
             stats = _cell_stats(groups[key])
             stats["cleared"] = stats["eff_n"] >= SUBCELL_EFF_N_FLOOR
@@ -335,7 +395,9 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     universe = {
         "n_judged": len(pairs),
         "n_with_outcome": sum(
-            1 for p in pairs if p.get("realized_r") is not None),
+            1 for p in pairs
+            if _fin(p.get("realized_r")) is not None
+            and abs(float(p["realized_r"])) <= _R_MAX),
         "n_classed": len(classed),
         "n_unclassed": len(pairs) - len(classed),
         "verdict_take": sum(
@@ -376,21 +438,19 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
 def _rebase(scenarios: dict, priors: dict) -> dict | None:
     """Measured-prior probabilities for the identical evidence
     whose stated-prior probabilities were journaled."""
-    weights = {}
-    for name in OUTCOMES:
-        p = scenarios.get(name)
-        if p is None:
-            return None
-        try:
-            p = float(p)
-        except (TypeError, ValueError):
-            return None
-        weights[name] = float(priors[name]) * (
-            p / STATED_PRIORS[name])
-    total = sum(weights.values())
-    if total <= 0:
+    # Both sides are validated probability distributions:
+    # NaN/inf/negative/string/bool/huge inputs previously
+    # rebased to NaN probabilities or crashed.
+    scen, pri = _priors(scenarios), _priors(priors)
+    if scen is None or pri is None:
         return None
-    return {name: w / total for name, w in weights.items()}
+    weights = {name: pri[name] * (scen[name] / STATED_PRIORS[name])
+               for name in OUTCOMES}
+    total = sum(weights.values())
+    if not math.isfinite(total) or total <= 0:
+        return None
+    out = {name: w / total for name, w in weights.items()}
+    return out if _priors(out) is not None else None
 
 
 def _scores(rows: list[tuple[dict, str]]) -> dict[str, Any]:
@@ -398,12 +458,17 @@ def _scores(rows: list[tuple[dict, str]]) -> dict[str, Any]:
         return {"n": 0, "log_loss": None, "brier": None}
     log_loss = 0.0
     brier = 0.0
+    n = 0
     for probs, outcome in rows:
+        if _priors(probs) is None or outcome not in OUTCOMES:
+            continue
+        n += 1
         log_loss += -math.log(max(probs[outcome], 1e-9))
         brier += sum(
             (probs[name] - (1.0 if name == outcome else 0.0)) ** 2
             for name in OUTCOMES)
-    n = len(rows)
+    if not n:
+        return {"n": 0, "log_loss": None, "brier": None}
     return {"n": n, "log_loss": round(log_loss / n, 6),
             "brier": round(brier / n, 6)}
 
@@ -417,19 +482,19 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     from is built ONLY from pairs at or before the boundary.
     """
     classed = sorted(
-        (p for p in (pairs or [])
+        (p for p in pairs
          if isinstance(p, dict)
          and p.get("outcome") in OUTCOMES
-         and isinstance(p.get("scenarios"), dict)
-         and p.get("scenarios")),
-        key=lambda p: str(p.get("ts") or ""))
+         and _priors(p.get("scenarios")) is not None),
+        key=lambda p: _word(p.get("ts"), 64)) \
+        if isinstance(pairs, (list, tuple)) else []
     split = int(len(classed) * (1.0 - 0.30))
     if split:
-        boundary = str(classed[split - 1].get("ts") or "")
+        boundary = _word(classed[split - 1].get("ts"), 64)
         eval_pairs = [p for p in classed
-                      if str(p.get("ts") or "") <= boundary]
+                      if _word(p.get("ts"), 64) <= boundary]
         holdout = [p for p in classed
-                   if str(p.get("ts") or "") > boundary]
+                   if _word(p.get("ts"), 64) > boundary]
     else:
         eval_pairs, holdout = [], list(classed)
     calibration = calibrate(eval_pairs)
@@ -440,25 +505,21 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     stated_rows: list[tuple[dict, str]] = []
     measured_rows: list[tuple[dict, str]] = []
     for pair in holdout:
-        scen = {name: pair["scenarios"].get(name)
-                for name in OUTCOMES}
-        if any(v is None for v in scen.values()):
+        scen = _priors(pair.get("scenarios"))
+        if scen is None:
             continue
-        stated_probs = {name: float(scen[name]) for name in OUTCOMES}
-        total = sum(stated_probs.values())
-        if total <= 0:
-            continue
+        total = sum(scen.values())
         stated_probs = {name: v / total
-                        for name, v in stated_probs.items()}
+                        for name, v in scen.items()}
         resolved = provider.for_cell(
-            pair["structure"], pair["rel_dir"],
+            pair.get("structure"), pair.get("rel_dir"),
             playbook=pair.get("playbook"),
             intended_tf=pair.get("intended_tf"),
             volatility=pair.get("volatility"))
         measured_probs = _rebase(scen, resolved)
         if measured_probs is None:
             continue
-        outcome = str(pair["outcome"])
+        outcome = pair["outcome"]
         stated_rows.append((stated_probs, outcome))
         measured_rows.append((measured_probs, outcome))
     stated = _scores(stated_rows)
@@ -510,13 +571,21 @@ class PriorsProvider:
         self._calibration = calibration if isinstance(
             calibration, dict) else {}
         self._verdict = verdict if isinstance(verdict, dict) else {}
-        self._mode = str(mode or "stated")
-        self._version = version
+        self._mode = mode if mode in ("stated", "calibrated") \
+            else "stated"
+        self._version = version if isinstance(
+            version, (str, int)) and not isinstance(
+            version, bool) else None
 
     @property
     def in_force(self) -> str:
+        cells = self._calibration.get("cells")
         if self._mode == "calibrated" \
-                and self._calibration.get("cells") \
+                and isinstance(cells, dict) and any(
+                    isinstance(c, dict)
+                    and _priors(c.get("priors")) is not None
+                    and _eff_n(c.get("eff_n")) is not None
+                    for c in cells.values()) \
                 and self._verdict.get("verdict") \
                 == VERDICT_MEASURED_WINS:
             return "measured"
@@ -524,29 +593,46 @@ class PriorsProvider:
 
     def for_cell(self, structure, rel_dir, *, playbook=None,
                  intended_tf=None, volatility=None) -> dict:
+        # Only VALIDATED measured priors are ever served: a
+        # forged calibration (priors summing to 2.7, NaN chop,
+        # cleared=True under the eff-n floor, junk shapes)
+        # resolves to the stated constants, fail-closed.
         base_key = cell_key(structure, rel_dir)
-        cells = self._calibration.get("cells") or {}
-        base = cells.get(base_key) or {}
+        cells = self._calibration.get("cells")
+        cells = cells if isinstance(cells, dict) else {}
+        base = cells.get(base_key)
+        base = base if isinstance(base, dict) else {}
+        base_priors = _priors(base.get("priors"))
+        base_n = _eff_n(base.get("eff_n"))
         if self.in_force == "measured":
-            subs = self._calibration.get("sub_cells") or {}
+            subs = self._calibration.get("sub_cells")
+            subs = subs if isinstance(subs, dict) else {}
             for dim, value in (("family", playbook),
                                ("tf", intended_tf),
                                ("regime", volatility)):
-                if value is None or value == "":
+                value = _word(value, 128)
+                if not value:
                     continue
                 sub = subs.get(f"{base_key}@{dim}={value}")
-                if sub and sub.get("cleared"):
-                    return {**sub["priors"], "source": "measured",
-                            "version": self._version,
-                            "cell": f"{base_key}@{dim}={value}",
-                            "n": sub["eff_n"]}
-            if base:
-                return {**base["priors"], "source": "measured",
+                if not isinstance(sub, dict) \
+                        or sub.get("cleared") is not True:
+                    continue
+                sub_priors = _priors(sub.get("priors"))
+                sub_n = _eff_n(sub.get("eff_n"))
+                if sub_priors is None or sub_n is None \
+                        or sub_n < SUBCELL_EFF_N_FLOOR:
+                    continue
+                return {**sub_priors, "source": "measured",
+                        "version": self._version,
+                        "cell": f"{base_key}@{dim}={value}",
+                        "n": sub_n}
+            if base_priors is not None and base_n is not None:
+                return {**base_priors, "source": "measured",
                         "version": self._version, "cell": base_key,
-                        "n": base["eff_n"]}
+                        "n": base_n}
         return {**STATED_PRIORS, "source": "stated",
                 "version": "stated", "cell": base_key,
-                "n": float(base.get("eff_n") or 0.0)}
+                "n": base_n or 0.0}
 
 
 # ------------------------------------------------------------ standing state
@@ -577,21 +663,47 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
     market = judgment.get("market_state")
     if not isinstance(market, dict):
         market = {}
-    realized = recon.get("realized_r")
-    if recon.get("r_excluded"):
+    # Same degenerate-R guard as build_pairs: junk/absurd R
+    # and an unverifiable move/entry exclude the pair here
+    # too — the fold path never bypasses the guard.
+    raw_r = recon.get("realized_r")
+    realized = _fin(raw_r)
+    r_excluded = recon.get("r_excluded") \
+        if isinstance(recon.get("r_excluded"), str) else None
+    if raw_r is not None and (realized is None
+                              or abs(realized) > _R_MAX):
+        realized, r_excluded = None, "unreadable_r"
+    if realized is not None and not r_excluded:
+        move, entry_f = _fin(recon.get("move")), _fin(
+            recon.get("entry"))
+        if move is None or abs(move) > 1e15 or entry_f is None \
+                or not 0 < entry_f <= 1e15:
+            realized = None
+            r_excluded = "degenerate_stop_unverifiable"
+        elif realized != 0 and degenerate_stop(
+                entry_f, entry_f - abs(move) / abs(realized)) \
+                is not None:
+            realized, r_excluded = None, "degenerate_stop"
+        elif realized == 0 and move != 0:
+            realized = None
+            r_excluded = "degenerate_stop_unverifiable"
+    if r_excluded:
         realized = None
-    direction = recon.get("direction")
-    structure = str(market.get("structure") or "unknown")
+    _dir = _fin(recon.get("direction"))
+    direction = int(_dir) if _dir in (1.0, -1.0) else None
+    structure = _word(market.get("structure"), 128) or "unknown"
     rel = rel_direction(market.get("regime_direction"), direction)
     scenarios = {}
     raw_scen = judgment.get("scenarios")
     for scen in raw_scen if isinstance(
             raw_scen, (list, tuple)) else []:
-        if isinstance(scen, dict) and scen.get("name"):
-            scenarios[str(scen["name"])] = scen.get("p")
+        if isinstance(scen, dict) and scen.get("name") in OUTCOMES:
+            _p = _prob(scen.get("p"))
+            if _p is not None:
+                scenarios[scen["name"]] = _p
     return {
-        "ts": str(shadow.get("ts") or ""),
-        "playbook": str(shadow.get("playbook") or ""),
+        "ts": _word(shadow.get("ts"), 64),
+        "playbook": _word(shadow.get("playbook")),
         "intended_tf": shadow.get("intended_tf"),
         "direction": direction,
         "structure": structure,
@@ -604,7 +716,7 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
         "confidence": judgment.get("confidence"),
         "gate": gate_class(shadow),
         "realized_r": realized,
-        "r_excluded": recon.get("r_excluded"),
+        "r_excluded": r_excluded,
         "hit": recon.get("hit"),
         "outcome": classify_outcome(realized),
         "mode": judgment.get("mode"),
@@ -613,14 +725,19 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
             judgment.get("mode") == "shadow"
             or judgment.get("authority")
             == "shadow_declared"),
-        "situation_id": shadow.get("situation_id"),
+        "situation_id": (shadow.get("situation_id")
+                         if isinstance(shadow.get("situation_id"),
+                                       (str, int))
+                         and not isinstance(
+                             shadow.get("situation_id"), bool)
+                         else None),
         "scenarios": scenarios,
     }
 
 
 def _fold(state: dict, records: list[dict]) -> None:
-    records = [r for r in (records or [])
-               if isinstance(r, dict)]
+    records = [r for r in records if isinstance(r, dict)] \
+        if isinstance(records, (list, tuple)) else []
     if not isinstance(state.get("shadows"), dict):
         state["shadows"] = {}
     if not isinstance(state.get("pairs"), list):
@@ -631,11 +748,12 @@ def _fold(state: dict, records: list[dict]) -> None:
     for row in records:
         if row.get("type") not in ("judgment", "judgment_shadow"):
             continue
-        key = f"{row.get('ts') or ''}|{row.get('playbook') or ''}"
+        key = (f"{_word(row.get('ts'), 64)}|"
+               f"{_word(row.get('playbook'))}")
         if key not in shadows:
             shadows[key] = row
     done_keys = []
-    known = {f"{p.get('ts') or ''}|{p.get('playbook') or ''}"
+    known = {f"{_word(p.get('ts'), 64)}|{_word(p.get('playbook'))}"
              for p in state["pairs"]}
     for row in records:
         if row.get("type") != "judgment_reconciliation":
@@ -643,7 +761,8 @@ def _fold(state: dict, records: list[dict]) -> None:
         if row.get("horizon_h") != HORIZON_H or isinstance(
                 row.get("horizon_h"), bool):
             continue
-        key = f"{row.get('judged_ts') or ''}|{row.get('playbook') or ''}"
+        key = (f"{_word(row.get('judged_ts'), 64)}|"
+               f"{_word(row.get('playbook'))}")
         if key in known:
             continue
         shadow = shadows.get(key)
@@ -672,7 +791,7 @@ def _prune(state: dict, now) -> None:
         return
     state["pairs"] = [
         p for p in state["pairs"]
-        if str(p.get("ts") or "")[:10] >= cutoff]
+        if _word(p.get("ts"), 64)[:10] >= cutoff]
     try:
         stale = str(now - timedelta(
             hours=_SHADOW_STALE_HOURS))[:13]
@@ -680,7 +799,8 @@ def _prune(state: dict, now) -> None:
         return
     state["shadows"] = {
         key: row for key, row in state["shadows"].items()
-        if str(row.get("ts") or "")[:13] >= stale}
+        if isinstance(row, dict)
+        and _word(row.get("ts"), 64)[:13] >= stale}
 
 
 def cycle(state: dict, records: list[dict], *, now=None,
@@ -694,6 +814,9 @@ def cycle(state: dict, records: list[dict], *, now=None,
     journals both: those records are the deployment markers
     stating the measurement window has opened.  A damaged
     window degrades the cycle (counted, nothing folded)."""
+    if not isinstance(state, dict):
+        return []  # forged standing state: journal nothing
+    records = records if isinstance(records, (list, tuple)) else []
     for key, value in new_state().items():
         state.setdefault(key, value)
     if isinstance(damaged_lines, int) and not isinstance(
@@ -748,13 +871,16 @@ def cycle(state: dict, records: list[dict], *, now=None,
 
 def provider_from_state(state: dict, *, mode: str) -> PriorsProvider:
     """The live provider over the standing state."""
+    if not isinstance(state, dict):
+        return PriorsProvider(mode=mode)
     calibration = None
     last = state.get("last_calibration")
     if isinstance(last, dict):
         calibration = last
     return PriorsProvider(
         calibration=calibration,
-        verdict=state.get("last_verdict") or {},
+        verdict=state.get("last_verdict")
+        if isinstance(state.get("last_verdict"), dict) else {},
         mode=mode,
         version=(last or {}).get("version"))
 

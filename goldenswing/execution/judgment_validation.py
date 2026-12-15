@@ -78,16 +78,57 @@ BAR_CALIBRATION_MIN_N = 10
 
 HOLDOUT_FRAC = 0.30
 
+# ------------------------------------------------------------ exact seams
+_R_MAX = 1e6
+_PRICE_MAX = 1e15
+
+
+def _fin(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _horizon(v) -> int | None:
+    f = _fin(v)
+    if f is None or f < 1 or f > 8760 or f != int(f):
+        return None
+    return int(f)
+
+
+def _bounded_r(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and abs(f) <= _R_MAX else None
+
+
+def _prob01(v) -> float | None:
+    f = _fin(v)
+    return f if f is not None and 0.0 <= f <= 1.0 else None
+
+
+def _word(v, limit: int = 256) -> str:
+    return v.replace("\x00", "")[:limit] if isinstance(v, str) else ""
+
 
 def read_journal(path: str | Path) -> tuple[list[dict], int]:
     """Tolerant JSONL read: returns (records, malformed_count).
     A torn final line (the runner was mid-append at a crash) is
     counted, never fatal — the journal is evidence, and evidence
     with a torn edge still testifies."""
+    if not isinstance(path, (str, Path)) or (
+            isinstance(path, str) and not path.strip()):
+        raise ValueError(f"journal path {path!r} is not a file path")
     records: list[dict] = []
     malformed = 0
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     for line in text.splitlines():
+        if len(line) > 1_000_000:
+            malformed += 1
+            continue
         line = line.strip()
         if not line:
             continue
@@ -110,7 +151,7 @@ def _category_of(shadow: dict) -> int | None:
     if isinstance(code, bool):
         return None
     if isinstance(code, int):
-        return code
+        return code if 1 <= code <= 10 else None
     if isinstance(code, str) and code:
         return _CODE_TO_CATEGORY.get(code)
     return None
@@ -120,7 +161,7 @@ def gate_class(shadow: dict) -> str:
     """What the gate stack actually did with this candidate."""
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
-    order = str(shadow.get("gate_order_result") or "")
+    order = _word(shadow.get("gate_order_result"), 64)
     if order in ORDERED_RESULTS:
         return GATE_EXECUTED
     category = _category_of(shadow)
@@ -136,7 +177,7 @@ def gate_class(shadow: dict) -> str:
         return GATE_EXECUTED
     if category is not None:
         return GATE_REFUSED_WEIGHED
-    result = str(shadow.get("gate_result") or "").lower()
+    result = _word(shadow.get("gate_result"), 64).lower()
     if result in ("accepted", "promoted", "executed", "filled"):
         return GATE_EXECUTED
     if result:
@@ -163,12 +204,12 @@ def build_pairs(records: list[dict],
     excluded count beside them.  The +226R record in the
     2026-11-05 evidence pack (a ~$0.135 stop) is the shape this
     exists for."""
-    if isinstance(horizon_h, bool) or not isinstance(
-            horizon_h, (int, float)) or not math.isfinite(horizon_h) or horizon_h <= 0 \
-            or int(horizon_h) != horizon_h:
+    horizon_h = _horizon(horizon_h)
+    if horizon_h is None:
         return []
-    records = [r for r in (records or [])
-               if isinstance(r, dict)]
+    records = [r for r in records
+               if isinstance(r, dict)] \
+        if isinstance(records, (list, tuple)) else []
     outcomes: dict[tuple[str, str], dict] = {}
     for row in records:
         if row.get("type") != "judgment_reconciliation":
@@ -176,8 +217,8 @@ def build_pairs(records: list[dict],
         hz = row.get("horizon_h")
         if isinstance(hz, bool) or hz != horizon_h:
             continue
-        key = (str(row.get("judged_ts") or ""),
-               str(row.get("playbook") or ""))
+        key = (_word(row.get("judged_ts"), 64),
+               _word(row.get("playbook")))
         outcomes[key] = row
     pairs: list[dict] = []
     for row in records:
@@ -186,44 +227,50 @@ def build_pairs(records: list[dict],
         judgment = row.get("judgment")
         if not isinstance(judgment, dict):
             judgment = {}
-        key = (str(row.get("ts") or ""),
-               str(row.get("playbook") or ""))
+        key = (_word(row.get("ts"), 64),
+               _word(row.get("playbook")))
         outcome = outcomes.get(key)
-        realized_r = outcome.get("realized_r") if outcome \
-            else None
-        if isinstance(realized_r, bool):
-            realized_r = None
-        elif realized_r is not None:
-            try:
-                realized_r = float(realized_r)
-            except (TypeError, ValueError):
-                realized_r = None
-            else:
-                if not math.isfinite(realized_r):
-                    realized_r = None
+        # Exact bounded R only: "2", True, NaN/inf, 10**400
+        # (OverflowError) and 1e308 are excluded outcomes,
+        # never statistics and never crashes.
+        raw_r = outcome.get("realized_r") if outcome else None
+        realized_r = _fin(raw_r)
         r_excluded = None
         implied_stop = None
-        if outcome is not None and realized_r not in (None, 0):
-            try:
-                implied_stop = abs(float(outcome.get("move"))) \
-                    / abs(float(realized_r))
-                entry_f = float(outcome.get("entry"))
-            except (TypeError, ValueError, ZeroDivisionError):
-                implied_stop = None
-                entry_f = None
-            if implied_stop is not None and entry_f is not None \
-                    and degenerate_stop(
-                        entry_f,
-                        entry_f - implied_stop) is not None:
-                r_excluded = "degenerate_stop"
+        if outcome is not None and raw_r is not None and (
+                realized_r is None or abs(realized_r) > _R_MAX):
+            r_excluded = "unreadable_r"
+            realized_r = None
+        if outcome is not None and realized_r is not None:
+            # The degenerate-R guard must be VERIFIABLE: an
+            # omitted/NaN/string move or entry previously
+            # waved a +226R pair straight into the means.
+            move = _fin(outcome.get("move"))
+            entry_f = _fin(outcome.get("entry"))
+            if move is None or abs(move) > _PRICE_MAX \
+                    or entry_f is None \
+                    or not 0 < entry_f <= _PRICE_MAX:
+                r_excluded = "degenerate_stop_unverifiable"
                 realized_r = None
+            elif realized_r != 0:
+                implied_stop = abs(move) / abs(realized_r)
+                if not math.isfinite(implied_stop) \
+                        or degenerate_stop(
+                            entry_f,
+                            entry_f - implied_stop) is not None:
+                    r_excluded = "degenerate_stop"
+                    realized_r = None
+            elif move != 0:
+                r_excluded = "degenerate_stop_unverifiable"
+                realized_r = None
+                implied_stop = None
         pairs.append({
-            "ts": str(row.get("ts") or ""),
-            "playbook": str(row.get("playbook") or ""),
+            "ts": _word(row.get("ts"), 64),
+            "playbook": _word(row.get("playbook")),
             "intended_tf": row.get("intended_tf"),
             "judgment_decision": judgment.get("decision"),
-            "expected_r": judgment.get("expected_r"),
-            "confidence": judgment.get("confidence"),
+            "expected_r": _bounded_r(judgment.get("expected_r")),
+            "confidence": _prob01(judgment.get("confidence")),
             "reason_category": judgment.get("reason_category"),
             "gate": gate_class(row),
             "gate_reason_code": row.get("gate_reason_code"),
@@ -240,17 +287,21 @@ def build_pairs(records: list[dict],
 
 
 def _mean(values: list[float]) -> float | None:
-    if not values:
+    vals = [f for v in values if (f := _fin(v)) is not None
+            and abs(f) <= _R_MAX]
+    if not vals or len(vals) != len(values):
         return None
-    return round(sum(values) / len(values), 4)
+    total = sum(vals)
+    return round(total / len(vals), 4) \
+        if math.isfinite(total) else None
 
 
 def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
-    pairs = [p for p in (pairs or []) if isinstance(p, dict)]
+    pairs = [p for p in pairs if isinstance(p, dict)] \
+        if isinstance(pairs, (list, tuple)) else []
     done = [p for p in pairs
-            if isinstance(p.get("realized_r"), (int, float))
-            and not isinstance(p.get("realized_r"), bool)
-            and math.isfinite(float(p["realized_r"]))]
+            if _fin(p.get("realized_r")) is not None
+            and abs(float(p["realized_r"])) <= _R_MAX]
     excluded = [p for p in pairs if p.get("r_excluded")]
     takes = [p for p in done if p.get("judgment_decision") == "take"]
     abstains = [p for p in done
@@ -272,12 +323,13 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
 
     buckets: dict[str, Any] = {}
     for p in done:
-        conf = p.get("confidence")
+        conf = _fin(p.get("confidence"))
+        exp_r = _fin(p.get("expected_r"))
         calibration_add(
-            buckets, confidence=(float(conf) if isinstance(
-                conf, (int, float)) and not isinstance(conf, bool)
-                and math.isfinite(float(conf)) else 0.0),
-            expected_r=p.get("expected_r"),
+            buckets, confidence=(conf if conf is not None
+                                 and 0.0 <= conf <= 1.0 else 0.0),
+            expected_r=(exp_r if exp_r is not None
+                        and abs(exp_r) <= _R_MAX else None),
             realized_r=float(p["realized_r"]))
     hard = [p for p in done if p.get("gate") == GATE_REFUSED_HARD]
     return {
@@ -334,7 +386,14 @@ def _bar(ok: bool | None) -> str:
 def validate(records: list[dict], *, horizon_h: int = 4,
              malformed: int = 0) -> dict[str, Any]:
     """The full chronological comparison + acceptance verdict."""
-    pairs = build_pairs(records, horizon_h=horizon_h)
+    records = records if isinstance(records, (list, tuple)) else []
+    horizon_h = _horizon(horizon_h) or 0
+    malformed_f = _fin(malformed)
+    malformed = int(malformed_f) if malformed_f is not None \
+        and 0 <= malformed_f <= 10 ** 9 \
+        and malformed_f == int(malformed_f) else 0
+    pairs = build_pairs(records, horizon_h=horizon_h) \
+        if horizon_h else []
     done = [p for p in pairs if p["realized_r"] is not None]
     split = int(len(done) * (1.0 - HOLDOUT_FRAC))
     # Segment membership follows judged-time order of the
@@ -365,9 +424,10 @@ def validate(records: list[dict], *, horizon_h: int = 4,
     cal_gaps = [
         abs(float(b["mean_expected_r"]) - float(b["mean_realized_r"]))
         for b in (evaluation["calibration"] or {}).values()
-        if b.get("n", 0) >= BAR_CALIBRATION_MIN_N
-        and b.get("mean_expected_r") is not None
-        and b.get("mean_realized_r") is not None]
+        if isinstance(b, dict)
+        and (_fin(b.get("n")) or 0) >= BAR_CALIBRATION_MIN_N
+        and _fin(b.get("mean_expected_r")) is not None
+        and _fin(b.get("mean_realized_r")) is not None]
     bars = {
         "coverage": _bar(
             evaluation["with_outcome"] >= BAR_MIN_PAIRS
@@ -399,7 +459,7 @@ def validate(records: list[dict], *, horizon_h: int = 4,
     else:
         verdict = "not_ready"
     return {
-        "horizon_h": int(horizon_h),
+        "horizon_h": horizon_h,
         "journal_records": len(records),
         "malformed_lines": malformed,
         "pairs_total": len(pairs),
@@ -441,15 +501,35 @@ def compare_priors(records: list[dict], *,
 
 
 def _r(value: Any) -> str:
-    return "—" if value is None else f"{float(value):+.2f}R"
+    f = _fin(value)
+    return "—" if f is None or abs(f) > _R_MAX else f"{f:+.2f}R"
 
 
 def render_markdown(result: dict[str, Any]) -> str:
     """Plain language first (the owner's rule), tables after."""
-    ev = result["evaluation"]
-    ho = result["holdout"]
-    ej, hj = ev["judgment"], ho["judgment"]
-    cells = ev["cells"]
+    # A junk result renders as insufficient data, never a crash
+    # and never a fabricated verdict.
+    try:
+        ev, ho = result["evaluation"], result["holdout"]
+        ej, hj = ev["judgment"], ho["judgment"]
+        cells = ev["cells"]
+        assert result["verdict"] in (
+            "ready_for_owner_decision", "not_ready",
+            "insufficient_data")
+        assert all(isinstance(x, dict) for x in (ev, ho, ej, hj, cells))
+        assert all(isinstance(cells[k], dict) for k in (
+            "take_refused_weighed", "abstain_executed"))
+        assert isinstance(ev["gates"], dict) \
+            and isinstance(ev["hard_refusals"], dict) \
+            and isinstance(result["bars"], dict)
+        for v in (result["pairs_total"], result["horizon_h"],
+                  result["malformed_lines"]):
+            assert _fin(v) is not None and 0 <= v <= 10 ** 9
+    except (KeyError, TypeError, AssertionError):
+        return ("# Judgment Core — S4 acceptance report\n\n"
+                "There is not enough judged history yet to call "
+                "this — insufficient data (the validation result "
+                "was unreadable).")
     verdict_line = {
         "ready_for_owner_decision": (
             "The judgment core's decisions beat the gate stack's "

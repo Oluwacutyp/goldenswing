@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import bisect
 import functools
+import hashlib
 import json
 import math
 import threading
@@ -110,12 +111,48 @@ def _count(v) -> int | None:
     return int(f)
 
 
+_IDENTITY_MAX = 512
+
+
+def _identity(v) -> str | None:
+    """A playbook's IDENTITY, separate from its display label:
+    the full stripped name keys the active set, conflict and
+    cap accounting, so two names sharing a 128-char label
+    prefix never collide into one slot.  Non-str / empty /
+    NUL-or-control-bearing / overlong names have no identity
+    (judgment4 slice C: 123, "", None and ["x"] all proposed
+    under a fabricated label; a 200-char pair overwrote each
+    other's active slot and dodged conflict + cap)."""
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    if not s or len(s) > _IDENTITY_MAX or any(
+            ord(c) < 32 or ord(c) == 127 for c in s):
+        return None
+    return s
+
+
 def _label(v, default: str = "unknown") -> str:
-    """A bounded label: flood keys / megabyte names never enter
-    aggregates, journals or notifications verbatim."""
-    s = v if isinstance(v, str) else str(v)
-    s = s.strip()
-    return s[:_LABEL_MAX] if s else default
+    """A bounded display label: flood keys / megabyte names
+    never enter aggregates, journals or notifications
+    verbatim.  Non-strings are absent (str(10**5000) raises
+    past Python's int-string limit; an object's __str__ is
+    not evidence).  A truncated label carries a hash of the
+    full name so distinct long names stay distinct in
+    aggregates instead of merging under one prefix."""
+    if isinstance(v, bool):
+        return default
+    if isinstance(v, int) and abs(v) < 10 ** 18:
+        v = str(v)
+    if not isinstance(v, str):
+        return default
+    s = v.strip(" \t\r\n\x00")
+    if not s:
+        return default
+    if len(s) <= _LABEL_MAX:
+        return s
+    digest = hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()
+    return s[:_LABEL_MAX - 17] + "~" + digest[:16]
 
 
 def _session(v) -> str:
@@ -322,8 +359,29 @@ class DeskProposal:
         Non-finite geometry compared False against every floor, so
         a NaN proposal classified LOW and proposed (desk lane
         2026-12-12) — degeneracy is a HARD rejection, recorded."""
+        if _identity(self.playbook) is None:
+            return "playbook identity is not a bounded name"
         if _fin(self.direction) not in (1.0, -1.0):
             return f"direction {self.direction!r} is not +/-1"
+        # Magnitude sanity: corrupt score/asymmetry/invalidation
+        # level / confluence shape is unreadable evidence, never
+        # a clean LOW (score is never a risk input, but a NaN /
+        # 1e308 score means the proposal record itself is junk).
+        for name in ("score", "asym_score"):
+            v = getattr(self, name)
+            if v is not None:
+                f = _fin(v)
+                if f is None or abs(f) > _R_MAX:
+                    return f"{name} is not a bounded finite number"
+        if self.invalidation_level not in (0, 0.0) \
+                and _pos(self.invalidation_level) is None:
+            return "invalidation_level is not a finite positive price"
+        if not isinstance(self.confluence_pieces, (list, tuple)) \
+                or len(self.confluence_pieces) > 256 or any(
+                    not isinstance(x, str) or len(x) > 4096
+                    or "\x00" in x
+                    for x in self.confluence_pieces):
+            return "confluence_pieces is not a bounded name list"
         for name in ("entry", "stop", "tp1", "tp2", "tp3"):
             v = getattr(self, name)
             if v is not None and _pos(v) is None:
@@ -388,7 +446,9 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
         high.append("htf_disagrees")
     if proposal.is_first_test is not True:
         high.append("retest")
-    _zone = proposal.opposing_zone.upper() \
+    # Canonical zone: padding/NULs never demote RED to
+    # "unknown" MEDIUM (" RED " and "RED\x00" both did).
+    _zone = proposal.opposing_zone.replace("\x00", "").strip().upper() \
         if isinstance(proposal.opposing_zone, str) else ""
     if _zone == "RED":
         high.append("opposing_red")
@@ -435,10 +495,12 @@ def size_for_trade(*, balance: float, risk_pct: float,
     sizing is standard (Turtle 1% per 1N — Part D #9).
     Returns 0.0 for a degenerate stop.
     """
-    vals = [_fin(v) for v in (balance, risk_pct, entry, stop)]
-    if any(v is None for v in vals):
-        return 0.0
-    balance, risk_pct, entry, stop = vals
+    vals = [_fin(v) for v in (balance, risk_pct)]
+    prices = [_pos(v) for v in (entry, stop)]
+    if any(v is None for v in vals + prices):
+        return 0.0  # entry/stop are positive bounded prices
+    balance, risk_pct = vals
+    entry, stop = prices
     dist = abs(entry - stop)
     if not math.isfinite(dist) or dist <= 0 or balance <= 0 \
             or balance > _PRICE_MAX or risk_pct <= 0 or risk_pct > 1:
@@ -743,7 +805,9 @@ class OpportunityLedger:
             self._unknown_outcomes += 1
             return
         self._closed += 1
-        self._sum_r += outcome.r
+        # Magnitude sanity: the running sum never goes inf.
+        if abs(self._sum_r + outcome.r) <= 1e12:
+            self._sum_r += outcome.r
         if outcome.result == "win":
             self._wins += 1
         for split, key in (("risk_class", outcome.risk_class),
@@ -809,7 +873,7 @@ class OpportunityLedger:
                  or (tp1_px - entry_px) * direction > 0)
             and (tp1_px is None or proposal.tp1_r() > 0))
         persisted = {
-            "playbook": _label(proposal.playbook),
+            "playbook": _label(_identity(proposal.playbook)),
             "session": _session(proposal.session)}
         if geometry_ok:
             persisted.update({
@@ -835,7 +899,7 @@ class OpportunityLedger:
     def record_outcome(self, playbook: str, risk_class: str,
                        r: float,
                        session: str = "unknown") -> TradeOutcome:
-        playbook = _label(playbook)
+        playbook = _label(_identity(playbook))
         risk_class = risk_class if risk_class in RISK_CLASSES \
             else RISK_HIGH
         # A corrupt/absurd R (junk, bool, NaN/inf, 10**400, 1e308
@@ -1197,7 +1261,11 @@ class ConsolidatedDesk:
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
-        _name = _label(proposal.playbook)
+        # Identity (active/conflict/cap key) is separate from
+        # the display label; a proposal with no identity is
+        # degenerate-rejected below before it can take a slot.
+        _key = _identity(proposal.playbook)
+        _name = _label(_key if _key is not None else proposal.playbook)
         # Score-bin calibrated conviction (P2, 2026-12-11): what
         # win rate this playbook's history actually delivered in
         # the candidate's AsymmetryScore bin.  Computed once, it
@@ -1254,19 +1322,6 @@ class ConsolidatedDesk:
                 risk_reasons=list(risk.factors))
         except Exception:
             assessment = None
-        if assessment is None \
-                and proposal.lower_tf_measured is True \
-                and proposal.lower_tf_confirmed is not True \
-                and not proposal.degenerate_reason():
-            decision = DeskDecision(
-                "HOLD",
-                "waiting for lower-TF confirmation at the zone "
-                "(assessment unreadable — held fail-closed)",
-                risk, proposal, ledger=self.ledger,
-                conviction=conviction)
-            self.ledger.record(proposal, "HOLD", decision.reason,
-                               risk.risk_class)
-            return decision
         # HARD rejections only (never the risk class — a HIGH-risk
         # trade is proposed, never deleted).
         _degenerate = proposal.degenerate_reason()
@@ -1288,14 +1343,39 @@ class ConsolidatedDesk:
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
+        # Junk lower-TF flags hold: only exact bools say whether
+        # the lower TFs were measured/confirmed — "false", 1,
+        # None proposed as "unmeasured" degraded fallback.
+        if not isinstance(proposal.lower_tf_measured, bool) \
+                or not isinstance(proposal.lower_tf_confirmed, bool):
+            decision = DeskDecision(
+                "HOLD",
+                "lower-TF measurement unreadable — held fail-closed",
+                risk, proposal, ledger=self.ledger,
+                conviction=conviction)
+            self.ledger.record(proposal, "HOLD", decision.reason,
+                               risk.risk_class)
+            return decision
+        # A junk/unreadable assessment holds, never proposes:
+        # an exception or an entry_decision outside the
+        # contract vocabulary is not a "ready".
+        if assessment is None or getattr(
+                assessment, "entry_decision", None) not in (
+                "ready", "wait_for_confirmation"):
+            decision = DeskDecision(
+                "HOLD",
+                "opportunity assessment unreadable — held fail-closed",
+                risk, proposal, ledger=self.ledger,
+                conviction=conviction)
+            self.ledger.record(proposal, "HOLD", decision.reason,
+                               risk.risk_class)
+            return decision
         # The unified assessment's entry decision: a "wait" holds
         # the proposal (the setup waits for confirmation — it is
         # recorded, not deleted, and re-evaluated when the next
         # proposal arrives).  Only when the lower TFs were actually
         # measured; an unmeasured assessment returns "ready".
-        if (assessment is not None
-                and assessment.entry_decision
-                == "wait_for_confirmation"):
+        if assessment.entry_decision == "wait_for_confirmation":
             decision = DeskDecision(
                 "HOLD",
                 "waiting for lower-TF confirmation at the zone",
@@ -1313,7 +1393,7 @@ class ConsolidatedDesk:
         # checked against it).
         _supersede: list[str] = []
         for name, active in list(self._active.items()):
-            if name == _name:
+            if name == _key:
                 continue
             if not self._overlaps(proposal, active):
                 continue
@@ -1326,7 +1406,7 @@ class ConsolidatedDesk:
                     # duplicate is absorbed (recorded, not traded).
                     decision = DeskDecision(
                         "ABSORBED",
-                        f"same-direction overlap with {name} "
+                        f"same-direction overlap with {_label(name)} "
                         f"({active_risk.risk_class} stands over "
                         f"{risk.risk_class})",
                         risk, proposal, ledger=self.ledger,
@@ -1340,7 +1420,7 @@ class ConsolidatedDesk:
             if _mine > _theirs:
                 decision = DeskDecision(
                     "CONFLICT_LOST",
-                    f"opposite-direction conflict with {name} "
+                    f"opposite-direction conflict with {_label(name)} "
                     f"({active_risk.risk_class} beats "
                     f"{risk.risk_class})",
                     risk, proposal, ledger=self.ledger,
@@ -1352,7 +1432,7 @@ class ConsolidatedDesk:
             if _mine == _theirs:
                 decision = DeskDecision(
                     "HOLD",
-                    f"opposite-direction conflict with {name} at "
+                    f"opposite-direction conflict with {_label(name)} at "
                     f"equal risk ({risk.risk_class}) — held for review",
                     risk, proposal, ledger=self.ledger,
                     conviction=conviction)
@@ -1368,7 +1448,7 @@ class ConsolidatedDesk:
         # conflict resolution so a better newcomer superseding
         # an active is not cap-rejected for the slot it frees.
         _active_n = len([n for n in self._active
-                         if n != _name]) - len(_supersede)
+                         if n != _key]) - len(_supersede)
         if max(proposal.open_positions, _active_n) >= MAX_POSITIONS:
             decision = DeskDecision(
                 "REJECT",
@@ -1383,7 +1463,7 @@ class ConsolidatedDesk:
             # leave the active set (their ledger entries stand).
             self._active.pop(_old, None)
         # Proposed: record it active for future conflict checks.
-        self._active[_name] = proposal
+        self._active[_key] = proposal
         decision = DeskDecision("PROPOSE", risk.reason, risk, proposal,
                               ledger=self.ledger,
                               assessment=assessment,
@@ -1397,7 +1477,9 @@ class ConsolidatedDesk:
         """A proposed trade closed (or was cancelled): it leaves
         the active set so later proposals are not conflicted
         against a dead trade."""
-        self._active.pop(_label(playbook), None)
+        key = _identity(playbook)
+        if key is not None:
+            self._active.pop(key, None)
 
 
 def _risk_rank(risk_class: str) -> int:
@@ -1552,13 +1634,24 @@ SETUP_STATES = ("READY", "WAIT_FOR_CONFIRMATION", "WAIT_FOR_RECLAIM",
 
 def _sound_bar(bar) -> bool:
     """A bar the setup lifecycle may judge: dict with finite
-    positive low/high/close, high >= low.  Junk raised KeyError/
-    ValueError into on_bar; an inf high booked a target."""
-    return (isinstance(bar, dict)
-            and _pos(bar.get("low")) is not None
-            and _pos(bar.get("high")) is not None
-            and _pos(bar.get("close")) is not None
-            and bar["high"] >= bar["low"])
+    positive low/high/close, high >= low, and the close (and
+    open, when carried) INSIDE [low, high].  Junk raised
+    KeyError/ValueError into on_bar; an inf high booked a
+    target; a close outside the bar's own range is an
+    impossible bar — no evidence, never an invalidation."""
+    if not isinstance(bar, dict):
+        return False
+    low, high, close = (_pos(bar.get("low")), _pos(bar.get("high")),
+                        _pos(bar.get("close")))
+    if low is None or high is None or close is None or high < low:
+        return False
+    if not low <= close <= high:
+        return False
+    if bar.get("open") is not None:
+        open_px = _pos(bar.get("open"))
+        if open_px is None or not low <= open_px <= high:
+            return False
+    return True
 
 
 class SetupLifecycle:
@@ -1615,6 +1708,9 @@ class SetupLifecycle:
         _payoff = (float(target) - float(entry)) * d / _risk
         if not math.isfinite(_payoff) or _payoff > _R_MAX:
             raise ValueError("setup payoff R is unreadable")
+        if _identity(setup_id) is None \
+                or _identity(playbook) is None:
+            raise ValueError("setup identity is not a bounded name")
         self.setup_id = _label(setup_id)
         self.playbook = _label(playbook)
         self.direction = int(direction)
@@ -1747,6 +1843,14 @@ class SetupLifecycle:
             stop = sweep + buffer
         if _pos(stop) is None or \
                 (entry - stop) * self.direction <= 0:
+            return None
+        # The reclaim entry must still have the target AHEAD:
+        # a reclaim close at/past the old target manufactured
+        # a candidate whose payoff was already behind it.
+        risk = (entry - stop) * self.direction
+        payoff = (self.target - entry) * self.direction / risk
+        if payoff <= 0 or not math.isfinite(payoff) \
+                or payoff > _R_MAX:
             return None
         return {
             "setup_id": f"{self.setup_id}-reclaim",

@@ -151,7 +151,7 @@ def test_lower_tf_false_string_holds():
     assert dec.decision == "HOLD"
     dec = ConsolidatedDesk().evaluate(_prop(
         lower_tf_measured="false", lower_tf_confirmed=False))
-    assert dec.decision == "PROPOSE"  # unmeasured: degraded fallback
+    assert dec.decision == "HOLD"  # judgment4: junk measured flag fails closed
 
 
 @pytest.mark.parametrize("kw", [

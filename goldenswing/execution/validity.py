@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from itertools import islice
 
 #: Conviction below this = the setup is dead.  Doctrine, not a
 #: fit: at 0.35 the evidence says the setup is roughly twice as
@@ -101,6 +102,19 @@ LEARN_LR = 0.03
 #: clamp so one corrupt reading cannot pin conviction forever.
 FORCE_MAX = 10.0
 
+#: Log-odds cap.  At the old +/-20 a forged/persisted state
+#: sat at conviction ~1.0 and a breach (force -4, value -1)
+#: could not collapse it in one bar — the overwhelming fact
+#: was arithmetically outvoted by stale certainty.  At 3.0
+#: (conviction ~0.95, the prior ceiling) a breach bar lands
+#: at 0.55*3 - 4 - 0.45 = -2.8: dead, same bar, always.
+LOG_ODDS_MAX = 3.0
+
+_MAX_EVIDENCE = 10000
+_MAX_BARS = 10000
+_MAX_NAME = 128
+_MAX_DETAIL = 500
+
 
 def _fin(v):
     """Finite real or None.  Bool/string/None are not readings
@@ -122,18 +136,58 @@ def _pos(v):
     return f if f is not None and 0 < f <= 1e15 else None
 
 
+def _canonical_name(v) -> str:
+    """One producer, one name: case/whitespace/separator
+    variants are the same voice (" Age " argued with a
+    learned weight; "Structure" + " structure " voted
+    twice).  Junk/overlong names are the single "unknown"
+    voice, never a fresh identity per forgery."""
+    if type(v) is not str:
+        return "unknown"
+    name = "_".join(
+        v.strip().lower().replace("-", " ").split())
+    if not name or len(name) > _MAX_NAME:
+        return "unknown"
+    return name
+
+
+def _weight_key(k):
+    """Canonical weight-dict key or None: non-str/empty/
+    overlong keys are dropped, never folded into the
+    "unknown" producer's weight."""
+    if type(k) is not str:
+        return None
+    name = _canonical_name(k)
+    if name == "unknown" and k.strip().lower() != "unknown":
+        return None
+    return name
+
+
+def _detail(v) -> str:
+    return v[:_MAX_DETAIL] if type(v) is str else ""
+
+
 def _evidence_items(evidence) -> list:
     """Evidence as a bounded list.  A generator is a real
     snapshot shape — silently dropping it kept a setup alive
     through a force-kill reading (census3).  Strings/dicts
-    are not evidence; the cap bounds a runaway iterable."""
+    are not evidence.  Consumption itself is bounded (the
+    old ``list(evidence)[:10000]`` drained an endless stream
+    before slicing), and a stream that dies mid-snapshot
+    keeps the readings it already yielded — a yielded
+    breach fact is not un-yielded by the crash after it."""
     if isinstance(evidence, (str, bytes, dict)) \
             or evidence is None:
         return []
+    out = []
     try:
-        return list(evidence)[:10000]
-    except TypeError:
-        return []
+        for item in evidence:
+            out.append(item)
+            if len(out) >= _MAX_EVIDENCE:
+                break
+    except Exception:  # noqa: BLE001 — broken stream: keep
+        return out      # what it yielded, never crash
+    return out
 
 
 def _dir(v):
@@ -149,16 +203,35 @@ def _count(v):
 
 
 def _atr(ctx):
-    """ATR scale: absent/zero keeps the historical 1.0 unit;
-    present-but-corrupt (NaN/inf/negative/bool/string) is
-    absent evidence — negative ATR fabricated +8 force."""
-    raw = ctx.get("atr")
-    if raw is None:
-        return 1.0
-    f = _fin(raw)
-    if f is None or f < 0:
-        return None
-    return f or 1.0
+    """ATR scale, or None: absent/zero/corrupt ATR abstains
+    every scale read.  The historical 1.0-unit fallback
+    fabricated readings in invented units (a missing ATR
+    read bias/structure/distance as if ATR were $1), and
+    negative ATR fabricated +8 force.  Facts that need no
+    scale (a close through invalidation) do not consult
+    this — corrupt ATR must never suppress them."""
+    return _pos(ctx.get("atr"))
+
+
+def _scaled(num: float, atr: float) -> float:
+    """``num`` in ATR units, bounded finite: a subnormal ATR
+    overflowed ratios to inf/nan in values and journal
+    details.  Saturation at 1e6 ATRs is past every graded
+    cap downstream, so no reading changes meaning."""
+    try:
+        ratio = num / atr
+    except (ZeroDivisionError, OverflowError):
+        ratio = math.inf if num > 0 else -math.inf \
+            if num < 0 else 0.0
+    if math.isnan(ratio):
+        return 0.0
+    return max(-1e6, min(1e6, ratio))
+
+
+def _prior(v) -> float:
+    p = _fin(v)
+    return (min(0.95, max(0.05, p))
+            if p is not None and 0.0 < p < 1.0 else 0.6)
 
 
 def _sigmoid(x: float) -> float:
@@ -194,32 +267,64 @@ class Evidence:
     def __post_init__(self) -> None:
         # Fast path: already-sound reading (the live shape) —
         # identical outcome to the validation below.
-        if (type(self.name) is str and self.name
+        if (type(self.name) is str
+                and self.name == _canonical_name(self.name)
                 and type(self.detail) is str
+                and len(self.detail) <= _MAX_DETAIL
                 and type(self.value) is float
                 and -1.0 <= self.value <= 1.0
                 and type(self.force) is float
-                and -FORCE_MAX <= self.force <= FORCE_MAX):
+                and -FORCE_MAX <= self.force <= FORCE_MAX
+                and not (self.name == "age"
+                         and (self.value or self.force))):
             return
         # A corrupt reading is no reading: neutral, never
         # support (True/NaN silently yielded +1.0) and never
-        # a kill (junk force).  Name/detail are journal text.
-        object.__setattr__(
-            self, "name",
-            self.name if isinstance(self.name, str) and self.name
-            else "unknown")
-        object.__setattr__(
-            self, "detail",
-            self.detail if isinstance(self.detail, str) else "")
+        # a kill (junk force).  The name is canonical, and
+        # age argues with value/force exactly zero however
+        # it is spelled or forged.
+        name = _canonical_name(self.name)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "detail", _detail(self.detail))
         v = _fin(self.value)
-        object.__setattr__(
-            self, "value",
-            max(-1.0, min(1.0, v)) if v is not None else 0.0)
         f = _fin(self.force)
         object.__setattr__(
+            self, "value",
+            0.0 if name == "age" else
+            max(-1.0, min(1.0, v)) if v is not None else 0.0)
+        object.__setattr__(
             self, "force",
+            0.0 if name == "age" else
             max(-FORCE_MAX, min(FORCE_MAX, f))
             if f is not None else 0.0)
+
+
+def _sound_evidence(ev) -> Evidence:
+    """Revalidate an Evidence at the judging boundary: the
+    frozen dataclass can be forged after construction
+    (``object.__setattr__`` NaN value / inf force pinned
+    conviction at the cap), and a subclass can lie through
+    properties.  A sound reading passes through identical
+    (identity preserved); anything else is rebuilt from its
+    stored fields through the validating constructor."""
+    if type(ev) is Evidence \
+            and type(ev.name) is str \
+            and ev.name == _canonical_name(ev.name) \
+            and type(ev.detail) is str \
+            and len(ev.detail) <= _MAX_DETAIL \
+            and type(ev.value) is float \
+            and -1.0 <= ev.value <= 1.0 \
+            and type(ev.force) is float \
+            and -FORCE_MAX <= ev.force <= FORCE_MAX \
+            and not (ev.name == "age" and (ev.value or ev.force)):
+        return ev
+    try:
+        fields = ev.__dict__
+        return Evidence(fields.get("name"), fields.get("value"),
+                        fields.get("detail"),
+                        fields.get("force"))
+    except Exception:  # noqa: BLE001 — unreadable = neutral
+        return Evidence("unknown", 0.0)
 
 
 #: Starting weights: research priors, replaced by learned
@@ -255,16 +360,35 @@ class EvidenceWeights:
     def __post_init__(self) -> None:
         if not isinstance(self.weights, dict):
             self.weights = dict(DEFAULT_WEIGHTS)
+        else:
+            # Canonical keys, bounded, first voice wins: a
+            # persisted "Structure" must be structure's weight,
+            # not a second producer's.
+            canon: dict[str, object] = {}
+            for k, v in islice(self.weights.items(), 1000):
+                name = _weight_key(k)
+                if name is not None:
+                    canon.setdefault(name, v)
+            self.weights = canon
         if _count(self.outcomes) is None:
             self.outcomes = 0
 
     def weight(self, name: str) -> float:
+        name = _canonical_name(name)
         if name == "age":
             return 0.0  # time never argues, whatever persisted
-        if not isinstance(name, str) or not isinstance(
-                self.weights, dict):
+        if not isinstance(self.weights, dict):
             return 1.0
-        raw = self.weights.get(name, 1.0)
+        if name in self.weights:
+            raw = self.weights[name]
+        else:
+            # Forged in after construction under a variant
+            # spelling: still the same producer's weight.
+            raw = 1.0
+            for k, v in islice(self.weights.items(), 1000):
+                if _weight_key(k) == name:
+                    raw = v
+                    break
         if type(raw) is float and math.isfinite(raw):
             return max(WEIGHT_MIN, min(WEIGHT_MAX, raw))
         w = _fin(raw)
@@ -303,16 +427,16 @@ class EvidenceWeights:
         items = _evidence_items(evidence)
         if not items:
             return {}
+        if not isinstance(self.weights, dict):
+            self.weights = dict(DEFAULT_WEIGHTS)
         by_name: dict[str, list[float]] = {}
-        for ev in items:
-            name = getattr(ev, "name", None)
-            if not isinstance(name, str) or name == "age":
+        for item in items:
+            if not isinstance(item, Evidence):
+                continue  # duck-typed junk teaches nothing
+            ev = _sound_evidence(item)
+            if ev.name == "age":
                 continue  # time never learns a voice
-            value = _fin(getattr(ev, "value", None))
-            if value is None:
-                continue
-            by_name.setdefault(name, []).append(
-                max(-1.0, min(1.0, value)))
+            by_name.setdefault(ev.name, []).append(ev.value)
         if not by_name:
             return {}  # nothing learnable: no outcome counted
         deltas: dict[str, float] = {}
@@ -330,11 +454,14 @@ class EvidenceWeights:
         # Persist only clamped finite weights: a poisoned
         # in-memory dict must not write NaN/extremes to disk
         # for the next restart to inherit.
-        return {
-            "weights": {k: self.weight(k)
-                        for k in self.weights
-                        if isinstance(k, str) and k},
-            "outcomes": _count(self.outcomes) or 0}
+        weights: dict[str, float] = {}
+        if isinstance(self.weights, dict):
+            for k in islice(self.weights, 1000):
+                name = _weight_key(k)
+                if name is not None:
+                    weights.setdefault(name, self.weight(name))
+        return {"weights": weights,
+                "outcomes": _count(self.outcomes) or 0}
 
     @classmethod
     def from_dict(cls, d: dict | None) -> EvidenceWeights:
@@ -349,21 +476,22 @@ class EvidenceWeights:
         w = dict(DEFAULT_WEIGHTS)
         raw = d.get("weights")
         if isinstance(raw, dict):
-            for k, v in list(raw.items())[:1000]:
-                if not isinstance(k, str) or not k \
-                        or len(k) > 128:
+            seen = set()
+            for k, v in islice(raw.items(), 1000):
+                name = _weight_key(k)
+                if name is None:
                     continue
+                if name in seen:
+                    continue  # one producer, one voice
+                seen.add(name)
                 fv = _fin(v)
                 if fv is None:
                     continue  # keep default; NaN is not dominance
-                w[k] = (0.0 if k == "age" else
-                             max(WEIGHT_MIN,
-                                 min(WEIGHT_MAX, fv)))
-        outcomes = d.get("outcomes")
-        if isinstance(outcomes, bool) or not isinstance(
-                outcomes, int) or outcomes < 0:
-            outcomes = 0
-        return cls(weights=w, outcomes=outcomes)
+                w[name] = (0.0 if name == "age" else
+                           max(WEIGHT_MIN,
+                               min(WEIGHT_MAX, fv)))
+        return cls(weights=w,
+                   outcomes=_count(d.get("outcomes")) or 0)
 
 @dataclass
 class ValidityState:
@@ -383,28 +511,36 @@ class ValidityState:
     history: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        prior = _fin(self.prior)
-        self.prior = (min(0.95, max(0.05, prior))
-                      if prior is not None and 0.0 < prior < 1.0
-                      else 0.6)
+        self.prior = _prior(self.prior)
         lo = _fin(self.log_odds)
-        self.log_odds = (max(-20.0, min(20.0, lo))
-                         if lo is not None
-                         else _logit(self.prior))
+        self.log_odds = (
+            max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, lo))
+            if lo is not None else _logit(self.prior))
         if _count(self.bars_judged) is None:
             self.bars_judged = 0
-        if not isinstance(self.last_evidence, list):
-            self.last_evidence = []
-        if not isinstance(self.last_movers, list):
-            self.last_movers = []
-        if not isinstance(self.history, list):
-            self.history = []
+        self.last_evidence = (
+            self.last_evidence[:_MAX_EVIDENCE]
+            if isinstance(self.last_evidence, list) else [])
+        self.last_movers = (
+            self.last_movers[:_MAX_EVIDENCE]
+            if isinstance(self.last_movers, list) else [])
+        self.history = (self.history[-200:]
+                        if isinstance(self.history, list)
+                        else [])
+
+    def _log_odds(self) -> float:
+        """Current log-odds, revalidated: forged/persisted
+        extremes are capped so a breach can always collapse
+        the state, and a corrupt value falls back to the
+        (sanitized) prior, never to a parsed string."""
+        lo = _fin(self.log_odds)
+        return (max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, lo))
+                if lo is not None
+                else _logit(_prior(self.prior)))
 
     @property
     def conviction(self) -> float:
-        lo = _fin(self.log_odds)
-        return _sigmoid(max(-20.0, min(20.0, lo))
-                        if lo is not None else _logit(self.prior))
+        return _sigmoid(self._log_odds())
 
     @property
     def alive(self) -> bool:
@@ -416,18 +552,23 @@ class ValidityState:
         start at a plain 0.6 — placed, therefore believed, but
         not strongly."""
         s = _fin(score)
-        if s is None or s <= 0:
+        # Out of the 0-100 contract is corrupt, not strong:
+        # a huge score fabricated the maximum prior.
+        if s is None or not 0.0 < s <= 100.0:
             return cls()
         return cls(prior=min(0.9, max(0.4, s / 100.0)))
 
     def to_dict(self) -> dict:
         return {
-            "prior": round(self.prior, 4),
+            "prior": round(_prior(self.prior), 4),
             "conviction": round(self.conviction, 4),
-            "log_odds": round(_fin(self.log_odds) or 0.0, 4),
+            "log_odds": round(self._log_odds(), 4),
             "bars_judged": _count(self.bars_judged) or 0,
             "alive": bool(self.alive),
-            "movers": list(self.last_movers),
+            "movers": (list(islice(self.last_movers,
+                                    _MAX_EVIDENCE))
+                       if isinstance(self.last_movers,
+                                     (list, tuple)) else []),
         }
 
 
@@ -446,17 +587,25 @@ class Verdict:
         # Alive is derived, never asserted over a corrupt
         # conviction (NaN + alive=True journaled a keep).
         self.alive = self.conviction >= KILL_CONVICTION
-        if not isinstance(self.movers, (list, tuple)):
-            self.movers = []
-        if not isinstance(self.evidence, (list, tuple)):
-            self.evidence = []
-        if not isinstance(self.detail, str):
+        self.movers = (list(islice(self.movers, _MAX_EVIDENCE))
+                       if isinstance(self.movers,
+                                     (list, tuple)) else [])
+        self.evidence = (
+            list(islice(self.evidence, _MAX_EVIDENCE))
+            if isinstance(self.evidence, (list, tuple)) else [])
+        if type(self.detail) is not str:
             self.detail = ""
+
+    def _conviction(self) -> float:
+        conv = _fin(self.conviction)
+        return max(0.0, min(1.0, conv)) if conv is not None \
+            else 0.0
 
     def _sound_movers(self) -> list:
         out = []
-        for m in self.movers if isinstance(
-                self.movers, (list, tuple)) else []:
+        movers = self.movers if isinstance(
+            self.movers, (list, tuple)) else []
+        for m in islice(movers, _MAX_EVIDENCE):
             if not isinstance(m, dict):
                 continue
             # Fast path: mover already in sound shape (the
@@ -465,27 +614,27 @@ class Verdict:
             _c = m.get("contribution")
             _v = m.get("value")
             _w = m.get("weight")
-            if (type(_c) is float and math.isfinite(_c)
-                    and type(_v) is float and math.isfinite(_v)
-                    and type(_w) is float and math.isfinite(_w)
-                    and _w != 0.0
+            if (type(_c) is float and -44.0 <= _c <= 44.0
+                    and type(_v) is float and -1.0 <= _v <= 1.0
+                    and type(_w) is float and 0.0 < _w <= 4.0
                     and type(m.get("name")) is str
-                    and type(m.get("detail")) is str):
+                    and m["name"] == _canonical_name(m["name"])
+                    and type(m.get("detail")) is str
+                    and len(m["detail"]) <= _MAX_DETAIL):
                 out.append(m)
                 continue
             contrib = _fin(m.get("contribution"))
             value = _fin(m.get("value"))
             if contrib is None or value is None:
                 continue
-            out.append({**m, "contribution": contrib,
-                        "value": value,
-                        "name": m.get("name")
-                        if isinstance(m.get("name"), str)
-                        else "unknown",
-                        "weight": _fin(m.get("weight")) or 0.0,
-                        "detail": m.get("detail")
-                        if isinstance(m.get("detail"), str)
-                        else ""})
+            weight = _fin(m.get("weight"))
+            out.append({
+                "contribution": max(-44.0, min(44.0, contrib)),
+                "value": max(-1.0, min(1.0, value)),
+                "name": _canonical_name(m.get("name")),
+                "weight": (max(0.0, min(4.0, weight))
+                           if weight is not None else 0.0),
+                "detail": _detail(m.get("detail"))})
         return out
 
     def kill_detail(self) -> str:
@@ -498,7 +647,7 @@ class Verdict:
             + (f" — {m['detail']}" if m["detail"] else "")
             for m in neg[:4])
         return (f"conviction collapsed to "
-                f"{self.conviction:.2f} (< {KILL_CONVICTION}): "
+                f"{self._conviction():.2f} (< {KILL_CONVICTION}): "
                 f"{bits or 'no single mover — sustained drift'}")
 
     def keep_detail(self) -> str:
@@ -508,7 +657,7 @@ class Verdict:
         bits = "; ".join(
             f"{m['name']} {m['value']:+.2f}"
             for m in pos[:3])
-        return (f"conviction {self.conviction:.2f} holds"
+        return (f"conviction {self._conviction():.2f} holds"
                 + (f" on {bits}" if bits else " (neutral context)"))
 
     def weakest(self) -> str:
@@ -537,8 +686,13 @@ def rejudge(state: ValidityState, evidence: list,
     if not isinstance(state, ValidityState):
         state = ValidityState()
     by_name: dict[str, list] = {}
-    for ev in _evidence_items(evidence):
-        if isinstance(ev, Evidence):
+    for item in _evidence_items(evidence):
+        if isinstance(item, Evidence):
+            # Revalidate at the boundary: a forged reading
+            # (NaN value, inf force, variant-spelled age)
+            # argues as the neutral/canonical reading it
+            # sanitizes to, never as forged.
+            ev = _sound_evidence(item)
             by_name.setdefault(ev.name, []).append(ev)
     # Value averages (one voice); force takes the strongest
     # reading — averaging diluted a breach force-kill with a
@@ -571,10 +725,9 @@ def rejudge(state: ValidityState, evidence: list,
             "detail": ev.detail})
     accum = (weighted / math.sqrt(total_w)
              if total_w > 0 else 0.0)
-    lo = _fin(state.log_odds)
-    state.log_odds = max(-20.0, min(20.0, (
-        DECAY * (lo if lo is not None else _logit(state.prior))
-        + GAIN * accum + force)))
+    state.prior = _prior(state.prior)
+    state.log_odds = max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, (
+        DECAY * state._log_odds() + GAIN * accum + force)))
     state.bars_judged = (_count(state.bars_judged) or 0) + 1
     state.last_evidence = list(evidence)
     movers.sort(key=lambda m: -abs(m["contribution"]))
@@ -587,13 +740,13 @@ def rejudge(state: ValidityState, evidence: list,
                       else verdict.kill_detail())
     if not isinstance(state.history, list):
         state.history = []
+    elif len(state.history) > 199:
+        state.history = state.history[-199:]
     state.history.append({
         "bars_judged": state.bars_judged,
         "conviction": round(conv, 4),
         "alive": verdict.alive,
         "top_mover": movers[0]["name"] if movers else None})
-    if len(state.history) > 200:
-        state.history = state.history[-200:]
     return verdict
 
 
@@ -642,9 +795,10 @@ def gather_evidence(ctx: dict) -> list:
             # a crashed read is not evidence against the setup
             ev = None
         if isinstance(ev, Evidence):
-            out.append(ev)
+            out.append(_sound_evidence(ev))
     extra = ctx.get("extra")
-    out.extend(e for e in _evidence_items(extra)
+    out.extend(_sound_evidence(e)
+               for e in _evidence_items(extra)
                if isinstance(e, Evidence))
     return out
 
@@ -652,22 +806,118 @@ def gather_evidence(ctx: dict) -> list:
 def _arr(frame: dict, key: str):
     """Sound price array or absent: one corrupt bar (NaN/inf/
     negative/bool/string) voids the read — an inf close read
-    as full bias support, a NaN high as neutral structure."""
+    as full bias support, a NaN high as neutral structure.
+    Consumption is bounded and a stream that dies or runs
+    past the cap is absent, never a stale truncated series
+    read as current bars."""
     v = frame.get(key) if isinstance(frame, dict) else None
-    if v is None or isinstance(v, (str, bytes, dict)):
+    if v is None or isinstance(
+            v, (str, bytes, dict, set, frozenset)):
         return None
     try:
-        vals = [_pos(x) for x in v]
-    except TypeError:
+        raw = list(islice(iter(v), _MAX_BARS + 1))
+    except Exception:  # noqa: BLE001 — broken stream = absent
         return None
-    if not vals or any(x is None for x in vals):
+    if not raw or len(raw) > _MAX_BARS:
         return None
+    vals = []
+    for x in raw:
+        # Fast path for the live shape (plain floats);
+        # anything else takes the full _pos validation.
+        if type(x) is float:
+            if not 0.0 < x <= 1e15:
+                return None
+            vals.append(x)
+        elif type(x) is int:
+            if not 0 < x <= 10 ** 15:
+                return None
+            vals.append(float(x))
+        else:
+            v = _pos(x)
+            if v is None:
+                return None
+            vals.append(v)
     return vals
+
+
+def _frame_arrays(frame):
+    """Validated OHLC arrays for one frame, or None.
+
+    Present fields must be sound, one length, and describe
+    bars that can exist: low <= open/close <= high.  An
+    impossible bar (close above its high, high below its
+    low) is a corrupt feed splice — every producer reading
+    that frame abstains rather than grading fiction.  A
+    frame carrying only some fields validates those fields
+    against each other.  ``{}`` = no frame supplied."""
+    if frame is None:
+        return {}
+    if not isinstance(frame, dict):
+        return None
+    arrays = {}
+    for key in ("open", "high", "low", "close"):
+        if frame.get(key) is None:
+            continue
+        arr = _arr(frame, key)
+        if arr is None:
+            return None
+        arrays[key] = arr
+    if not arrays:
+        return {}
+    if len({len(a) for a in arrays.values()}) != 1:
+        return None
+    highs, lows = arrays.get("high"), arrays.get("low")
+    for i in range(len(next(iter(arrays.values())))):
+        lo = lows[i] if lows else None
+        hi = highs[i] if highs else None
+        if lo is not None and hi is not None and lo > hi:
+            return None
+        for key in ("open", "close"):
+            v = arrays[key][i] if key in arrays else None
+            if v is not None and ((lo is not None and v < lo)
+                                  or (hi is not None
+                                      and v > hi)):
+                return None
+    return arrays
 
 
 def _frames(ctx: dict) -> dict:
     f = ctx.get("frames")
     return f if isinstance(f, dict) else {}
+
+
+def _entry_tf(ctx: dict) -> str:
+    tf = ctx.get("entry_tf")
+    if type(tf) is str and tf.strip():
+        return tf.strip().upper()
+    return "H1"
+
+
+def _entry_arrays(ctx: dict, *, fallback: bool):
+    """Entry-clock frame arrays: ``{}`` absent, ``None``
+    present-but-impossible (abstain, never silently read a
+    different clock instead)."""
+    frames = _frames(ctx)
+    frame = frames.get(_entry_tf(ctx))
+    if not frame and fallback:
+        frame = frames.get("H1")
+    return _frame_arrays(frame)
+
+
+def _kind(ctx: dict):
+    """Pending kind, canonical: absent reads as limit (the
+    resting-order default); a present kind that is not
+    limit/stop abstains the displacement read instead of
+    silently grading it as a limit (the sign flips)."""
+    if "kind" not in ctx:
+        return "limit"
+    kind = ctx.get("kind")
+    if kind is None or kind == "":
+        return "limit"
+    if type(kind) is not str:
+        return None
+    kind = kind.strip().lower()
+    return kind if kind in ("limit", "stop") else None
 
 
 def _ema(vals: list, n: int) -> float | None:
@@ -686,7 +936,8 @@ def _bias_alignment(ctx: dict):
     price vs EMA200 and EMA50-vs-EMA200 on D1/H4/H1."""
     frames = _frames(ctx)
     d = _dir(ctx.get("direction"))
-    if d is None:
+    atr = _atr(ctx)
+    if d is None or atr is None:
         return None
     # HTF only: entry-TF bias deteriorates precisely as price
     # pulls back into a resting limit — that deterioration is
@@ -694,18 +945,18 @@ def _bias_alignment(ctx: dict):
     # lives on D1/H4.
     reads = []
     for tf, w in (("D1", 1.0), ("H4", 0.8)):
-        closes = _arr(frames.get(tf) or {}, "close")
+        arrays = _frame_arrays(frames.get(tf))
+        closes = arrays.get("close") if arrays else None
         if not closes or len(closes) < 30:
             continue
         e50 = _ema(closes, 50)
         e200 = _ema(closes, 200)
         if e50 is None or e200 is None:
             continue
-        atr = _atr(ctx)
-        if atr is None:
-            return None
-        pos = max(-1.0, min(1.0, (closes[-1] - e200) / (2.0 * atr)))
-        trend = max(-1.0, min(1.0, (e50 - e200) / (2.0 * atr)))
+        pos = max(-1.0, min(
+            1.0, _scaled(closes[-1] - e200, atr) / 2.0))
+        trend = max(-1.0, min(
+            1.0, _scaled(e50 - e200, atr) / 2.0))
         reads.append((w, d * (0.6 * pos + 0.4 * trend), tf))
     if not reads:
         return None
@@ -723,12 +974,14 @@ def _structure(ctx: dict):
     the pullback that fills a resting limit, not evidence the
     thesis died."""
     frames = _frames(ctx)
-    tf = "H4" if frames.get("H4") else str(
-        ctx.get("entry_tf") or "H1")
-    frame = frames.get(tf) or frames.get("H1") or {}
-    highs, lows = _arr(frame, "high"), _arr(frame, "low")
-    if not highs or not lows or len(highs) < 40 \
-            or len(highs) != len(lows):
+    if frames.get("H4"):
+        tf, arrays = "H4", _frame_arrays(frames.get("H4"))
+    else:
+        tf = _entry_tf(ctx)
+        arrays = _entry_arrays(ctx, fallback=True)
+    highs = arrays.get("high") if arrays else None
+    lows = arrays.get("low") if arrays else None
+    if not highs or not lows or len(highs) < 40:
         return None
     d = _dir(ctx.get("direction"))
     if d is None:
@@ -744,8 +997,8 @@ def _structure(ctx: dict):
     atr = _atr(ctx)
     if atr is None:
         return None
-    high_prog = (hh[2] - hh[0]) / (2.0 * atr)
-    low_prog = (ll[2] - ll[0]) / (2.0 * atr)
+    high_prog = _scaled(hh[2] - hh[0], atr) / 2.0
+    low_prog = _scaled(ll[2] - ll[0], atr) / 2.0
     val = max(-1.0, min(1.0, d * 0.5 * (high_prog + low_prog)))
     return Evidence(
         "structure", val,
@@ -764,25 +1017,26 @@ def _opposing_displacement(ctx: dict):
     direction is the trigger forming; against it, the breakout
     is failing.  ``kind`` in ctx selects the reading; absent
     kind reads as limit (the resting-order default)."""
-    frames = _frames(ctx)
-    tf = str(ctx.get("entry_tf") or "H1")
-    frame = frames.get(tf) or frames.get("H1") or {}
-    o, c = _arr(frame, "open"), _arr(frame, "close")
-    if not o or not c or len(c) < 6 or len(o) != len(c):
+    tf = _entry_tf(ctx)
+    arrays = _entry_arrays(ctx, fallback=True)
+    o = arrays.get("open") if arrays else None
+    c = arrays.get("close") if arrays else None
+    if not o or not c or len(c) < 6:
         return None
     d = _dir(ctx.get("direction"))
-    if d is None:
-        return None
     atr = _atr(ctx)
-    if atr is None:
+    kind = _kind(ctx)
+    if d is None or atr is None or kind is None:
         return None
-    bodies = [(c[i] - o[i]) / atr for i in range(len(c) - 5, len(c))]
+    bodies = [_scaled(c[i] - o[i], atr)
+              for i in range(len(c) - 5, len(c))]
     # Signed displacement in the setup's direction, recent
     # bars weighted heavier; opposing displacement is negative.
     wsum = sum(1.0 + 0.5 * i for i in range(len(bodies)))
     disp = sum(b * (1.0 + 0.5 * i)
                for i, b in enumerate(bodies)) / wsum
-    if str(ctx.get("kind") or "limit") == "stop":
+    disp = max(-10.0, min(10.0, disp))
+    if kind == "stop":
         val = max(-1.0, min(1.0, d * disp))
     else:
         # Toward the level = against direction for a limit.
@@ -790,7 +1044,7 @@ def _opposing_displacement(ctx: dict):
     return Evidence(
         "opposing_displacement", val,
         f"last-5 {tf} bodies net {disp:+.2f} ATR "
-        f"({ctx.get('kind') or 'limit'} reading)")
+        f"({kind} reading)")
 
 
 @register_producer
@@ -805,22 +1059,34 @@ def _invalidation_breach(ctx: dict):
     d = _dir(ctx.get("direction"))
     if d is None:
         return None
-    atr = _atr(ctx)
-    if atr is None:
-        return None
     level = _pos(ctx.get("level"))
     if level is not None and (level - inv) * d <= 0:
         return None  # invalidation not on the loss side
     through = (inv - price) * d  # >0 = breached
+    if through > 0:
+        # A close through invalidation is a fact, not a
+        # scale read: corrupt/absent ATR must not suppress
+        # it (it did — the setup stayed alive through its
+        # own invalidation whenever ATR was junk).
+        return Evidence(
+            "invalidation_breach", -1.0,
+            f"close {price:.2f} through invalidation "
+            f"{inv:.2f}",
+            force=-4.0)
+    # Not breached: the wick/intact reads are ATR-graded,
+    # so absent/corrupt ATR abstains them.
+    atr = _atr(ctx)
+    if atr is None:
+        return None
     if through <= 0:
         # Traded through intraday but closed back: the
         # invalidation was touched by the market — strong
         # evidence against, mitigated by the close-back.
-        frames = _frames(ctx)
-        frame = frames.get(str(ctx.get("entry_tf") or "H1")) \
-            or {}
-        lows = _arr(frame, "low")
-        highs = _arr(frame, "high")
+        arrays = _entry_arrays(ctx, fallback=False)
+        if arrays is None:
+            return None  # impossible bars: no wick read
+        lows = arrays.get("low")
+        highs = arrays.get("high")
         extreme = (lows[-1] if d > 0 and lows else
                    highs[-1] if d < 0 and highs else None)
         if extreme is not None and \
@@ -830,7 +1096,7 @@ def _invalidation_breach(ctx: dict):
             # sweep reclaim, NOT a breach — only a CLOSE
             # beyond invalidates.  Graded mild evidence by
             # depth, never a force kill.
-            depth = (inv - extreme) * d / atr
+            depth = _scaled((inv - extreme) * d, atr)
             return Evidence(
                 "invalidation_breach",
                 -min(0.35, 0.1 + depth),
@@ -841,16 +1107,11 @@ def _invalidation_breach(ctx: dict):
         # Intact is neutral, not support: evidence is centered
         # so a quiet context holds conviction at the prior
         # instead of inflating it every bar.
-        dist = -through / atr
+        dist = _scaled(-through, atr)
         return Evidence(
             "invalidation_breach", 0.0,
             f"invalidation {inv:.2f} intact "
             f"({dist:.1f} ATR away)")
-    return Evidence(
-        "invalidation_breach", -1.0,
-        f"close {price:.2f} through invalidation "
-        f"{inv:.2f}",
-        force=-4.0)
 
 
 @register_producer
@@ -878,7 +1139,7 @@ def _level_integrity(ctx: dict):
         # Graded by depth: a close a hair beyond the far
         # edge is weak evidence, not a force kill — force
         # scales with penetration in ATRs.
-        depth = through / atr
+        depth = _scaled(through, atr)
         val = -min(1.0, 0.1 + depth)
         return Evidence(
             "level_integrity", val,
@@ -925,16 +1186,16 @@ def _distance_approach(ctx: dict):
     atr = _atr(ctx)
     if atr is None:
         return None
-    dist = abs(price - level) / atr
-    frames = _frames(ctx)
-    tf = str(ctx.get("entry_tf") or "H1")
-    closes = _arr(frames.get(tf) or frames.get("H1") or {},
-                  "close")
+    dist = _scaled(abs(price - level), atr)
+    arrays = _entry_arrays(ctx, fallback=True)
+    if arrays is None:
+        return None  # impossible bars: no approach read
+    closes = arrays.get("close")
     approach = 0.0
     if closes and len(closes) >= 6:
         # Movement toward the level over recent bars, in ATR.
-        toward = (abs(closes[-6] - level)
-                  - abs(closes[-1] - level)) / atr
+        toward = _scaled(abs(closes[-6] - level)
+                         - abs(closes[-1] - level), atr)
         approach = max(-1.0, min(1.0, toward))
     target = _pos(ctx.get("target"))
     consumed = 0.0
@@ -991,6 +1252,7 @@ def _volatility(ctx: dict):
     move = _fin(ctx.get("recent_move_atr", 0.0))
     if move is None:
         return None
+    move = max(-100.0, min(100.0, move))  # bounded scale read
     d = _dir(ctx.get("direction"))
     if d is None:
         return None
@@ -1012,15 +1274,19 @@ def _rescore(ctx: dict):
     if "current_score" not in ctx:
         return None
     cur = ctx.get("current_score")
-    floor = _fin(ctx.get("score_floor", 0.0))
-    if floor is None or floor < 0:
-        return None
     if cur is None:
+        # Gone is a fact, not a scale read: a corrupt floor
+        # must not suppress it.
         return Evidence(
             "rescore", -0.7,
             "playbook no longer emits this setup at this level")
     cur = _fin(cur)
-    if cur is None or cur < 0:
+    floor = _fin(ctx.get("score_floor", 0.0))
+    # Scores live on the 0-100 contract: out-of-range cur
+    # fabricated full support, an out-of-range floor full
+    # opposition.  Either corrupt = abstain.
+    if cur is None or not 0.0 <= cur <= 100.0 \
+            or floor is None or not 0.0 <= floor <= 100.0:
         return None
     if floor > 0:
         val = max(-1.0, min(1.0, (cur - floor) / max(floor, 1.0)
@@ -1078,13 +1344,16 @@ def _candle_patterns(ctx: dict):
     measured weights (live/candle_evidence.py): earners argue
     for, inverts argue against, noise is absent.  Never a
     gate — one weighted read among the producers."""
-    frames = _frames(ctx)
-    tf = str(ctx.get("entry_tf") or "")
-    frame = frames.get(tf) or {}
-    o, h = _arr(frame, "open"), _arr(frame, "high")
-    low, c = _arr(frame, "low"), _arr(frame, "close")
-    if not o or not h or not low or not c or len(c) < 6 \
-            or not (len(o) == len(h) == len(low) == len(c)):
+    if type(ctx.get("entry_tf")) is not str \
+            or not ctx["entry_tf"].strip():
+        return None  # per-TF weights: no clock, no read
+    tf = _entry_tf(ctx)
+    arrays = _entry_arrays(ctx, fallback=False)
+    if not arrays:
+        return None
+    o, h = arrays.get("open"), arrays.get("high")
+    low, c = arrays.get("low"), arrays.get("close")
+    if not o or not h or not low or not c or len(c) < 6:
         return None
     try:
         from ..live.candle_evidence import candle_value

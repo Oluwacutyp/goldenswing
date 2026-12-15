@@ -96,6 +96,37 @@ def _score(expectancy: float) -> float:
         SCORE_MIN, SCORE_MAX, 50.0)
 
 
+def _bounded(v, lo: float, hi: float) -> float | None:
+    """Exact int/float in [lo, hi], else None.  A huge int
+    is refused by range comparison, never float()-converted
+    (10**400 raised OverflowError); bool/str/subclass
+    readings are not measurements."""
+    if type(v) is int:
+        return float(v) if lo <= v <= hi else None
+    if type(v) is float and math.isfinite(v) \
+            and lo <= v <= hi:
+        return v
+    return None
+
+
+def _count(v) -> int | None:
+    return v if type(v) is int and 0 <= v <= 10 ** 9 else None
+
+
+def _cell_row(row):
+    """Validated (n, win_rate, expectancy) or None: a forged
+    calibration row (bool/huge n, NaN win) is absent, never
+    returned as a measurement."""
+    if not isinstance(row, (list, tuple)) or len(row) != 3:
+        return None
+    n = _count(row[0])
+    win = _bounded(row[1], 0.0, 1.0)
+    exp = _bounded(row[2], -1e6, 1e6)
+    if n is None or win is None or exp is None:
+        return None
+    return n, win, exp
+
+
 #: Measured order_block cells.  Each entry: (n, win_rate, expectancy).
 #: Joint (session, regime) cells first; session marginals and the
 #: playbook overall follow for the fallback chain.
@@ -142,24 +173,34 @@ def conviction_for(playbook: str, session: str,
     when the playbook has no measurement — the caller must render
     "unmeasured", never a placeholder score.
     """
-    if not isinstance(playbook, str):
+    # Exact types: str(session)/str(regime) coercion turned
+    # 123/None/object() into cell keys and fell back to the
+    # overall measurement as if a real cell had been asked.
+    if type(playbook) is not str or type(session) is not str \
+            or type(regime) is not str:
+        return None
+    if not isinstance(CALIBRATION, dict):
         return None
     entry = CALIBRATION.get(playbook)
-    if entry is None:
+    if not isinstance(entry, (list, tuple)) or len(entry) != 3:
         return None
     cells, session_marg, overall = entry
-    cell = (str(session), str(regime))
-    n, win, exp = cells.get(cell, (0, 0.0, 0.0))
-    if n >= MIN_CELL_N:
-        return {"score": _score(exp), "n": n, "win_rate": win,
-                "expectancy": exp, "source": "measured",
-                "cell": cell}
-    n, win, exp = session_marg.get(str(session), (0, 0.0, 0.0))
-    if n >= MIN_CELL_N:
-        return {"score": _score(exp), "n": n, "win_rate": win,
-                "expectancy": exp, "source": "session",
-                "cell": cell}
-    n, win, exp = overall
+    if not isinstance(cells, dict) \
+            or not isinstance(session_marg, dict):
+        return None
+    cell = (session, regime)
+    for source, row in (("measured", cells.get(cell)),
+                        ("session", session_marg.get(session))):
+        parsed = _cell_row(row)
+        if parsed is not None and parsed[0] >= MIN_CELL_N:
+            n, win, exp = parsed
+            return {"score": _score(exp), "n": n,
+                    "win_rate": win, "expectancy": exp,
+                    "source": source, "cell": cell}
+    parsed = _cell_row(overall)
+    if parsed is None:
+        return None
+    n, win, exp = parsed
     return {"score": _score(exp), "n": n, "win_rate": win,
             "expectancy": exp, "source": "overall", "cell": cell}
 
@@ -398,24 +439,64 @@ class ConvictionResult:
     n: int
     status: str
 
+    def __post_init__(self) -> None:
+        # Validate at construction: a directly-built result
+        # carried NaN conviction / inf multiplier / huge-int
+        # score into journals as if measured.  Corrupt fields
+        # sanitize to neutral (never an extreme), finite
+        # out-of-range fields clamp to the contract.
+        playbook = self.playbook.strip() \
+            if type(self.playbook) is str else ""
+        object.__setattr__(
+            self, "playbook",
+            playbook[:128] if playbook else "unknown")
+        for field_name, lo, hi, neutral in (
+                ("score", 0.0, 100.0, 0.0),
+                ("conviction", 0.0, 1.0, 0.0),
+                ("multiplier", 0.0, 10.0, 1.0)):
+            raw = getattr(self, field_name)
+            value = _bounded(raw, lo, hi)
+            if value is None:
+                finite = _bounded(raw, -1e6, 1e6)
+                value = (max(lo, min(hi, finite))
+                         if finite is not None else neutral)
+            object.__setattr__(self, field_name, value)
+        object.__setattr__(
+            self, "bin_label",
+            self.bin_label if type(self.bin_label) is str
+            and self.bin_label in (
+                "Q1", "Q2", "Q3", "Q4", "unmeasured")
+            else "unmeasured")
+        n = _count(self.n)
+        object.__setattr__(self, "n", n if n is not None else 0)
+        status = self.status.strip() \
+            if type(self.status) is str else ""
+        object.__setattr__(
+            self, "status",
+            status[:500] if status else "unmeasured")
+
     def as_dict(self) -> dict:
         from ..finite import sanitize_finite
+        # Revalidate from stored fields: a result forged
+        # after construction must not journal junk either.
+        try:
+            f = self.__dict__
+            sound = ConvictionResult(
+                f.get("playbook"), f.get("score"),
+                f.get("conviction"), f.get("multiplier"),
+                f.get("bin_label"), f.get("n"), f.get("status"))
+        except Exception:  # noqa: BLE001 — unreadable = neutral
+            sound = ConvictionResult(
+                "unknown", 0.0, 0.0, 1.0, "unmeasured", 0,
+                "unmeasured")
         return sanitize_finite({
-            "playbook": self.playbook,
-            "score": round(self.score, 3)
-            if isinstance(self.score, (int, float))
-            and not isinstance(self.score, bool) else self.score,
-            "conviction": round(self.conviction, 4)
-            if isinstance(self.conviction, (int, float))
-            and not isinstance(self.conviction, bool)
-            else self.conviction,
-            "multiplier": round(self.multiplier, 4)
-            if isinstance(self.multiplier, (int, float))
-            and not isinstance(self.multiplier, bool)
-            else self.multiplier,
-            "bin": self.bin_label,
-            "n": self.n,
-            "status": self.status,
+            "playbook": sound.playbook,
+            "score": round(sound.score, 3),
+            "conviction": round(sound.conviction, 4),
+            "multiplier": round(sound.multiplier, 4),
+            "bin": sound.bin_label,
+            "n": sound.n,
+            "status": sound.status,
         })
 
 
@@ -424,6 +505,39 @@ def _score_bin_label(score: float, edges: list[float]) -> str:
     while b < 3 and score >= edges[b]:
         b += 1
     return f"Q{b + 1}"
+
+
+def _measured_row(table, score: float):
+    """Validated (label, n, conv, mult, status, overall_win)
+    for a measured table, or None: a forged/corrupt table
+    (bad edges, NaN bin conviction, bool n) is no measured
+    table, never a crash or a fabricated calibration."""
+    if not isinstance(table, dict):
+        return None
+    edges = table.get("edges")
+    if not isinstance(edges, (list, tuple)) or len(edges) != 3:
+        return None
+    edges = [_bounded(e, 0.0, 100.0) for e in edges]
+    if any(e is None for e in edges) \
+            or not edges[0] < edges[1] < edges[2]:
+        return None
+    bins = table.get("bins")
+    if not isinstance(bins, dict):
+        return None
+    label = _score_bin_label(score, edges)
+    row = bins.get(label)
+    if not isinstance(row, dict):
+        return None
+    n = _count(row.get("n"))
+    conv = _bounded(row.get("conv"), 0.0, 1.0)
+    mult = _bounded(row.get("mult"), 0.0, 10.0)
+    status = row.get("status")
+    overall_win = _bounded(table.get("overall_win"), 0.0, 1.0)
+    if n is None or conv is None or mult is None \
+            or overall_win is None \
+            or type(status) is not str or not status.strip():
+        return None
+    return label, n, conv, mult, status.strip(), overall_win
 
 
 def calibrated_conviction(playbook: str, score: float | None, *,
@@ -443,52 +557,59 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     """
     if score is None:
         return None
+    # Exact types: a non-str playbook was str()-coerced into
+    # a fake identity ("123", "['x']") with a passthrough
+    # conviction attached.
+    if type(playbook) is not str:
+        return None
     # A corrupt score is no score: NaN binned Q1 with NaN (fixed)
     # or measured (calibrated) conviction, inf binned Q4, and
     # out-of-range scores broke the [0, 1] conviction contract
     # (-20 -> -0.2, 150 -> 1.5).  Absent, like None — the caller
-    # attaches nothing.
-    if isinstance(score, (bool, str, bytes)):
+    # attaches nothing.  A huge int is refused by range, never
+    # float()-converted (OverflowError crashed the caller).
+    score = _bounded(score, 0.0, 100.0)
+    if score is None:
         return None
-    try:
-        score = float(score)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(score) or not 0.0 <= score <= 100.0:
-        return None
-    table = MEASURED_TABLES.get(str(playbook))
-    if table is None:
+    calibrated = type(mode) is str and mode == "calibrated"
+    table = MEASURED_TABLES.get(playbook) \
+        if isinstance(MEASURED_TABLES, dict) else None
+    parsed = _measured_row(table, score)
+    if parsed is None:
         return ConvictionResult(
-            playbook=str(playbook), score=score,
+            playbook=playbook, score=score,
             conviction=score / 100.0, multiplier=1.0,
             bin_label="unmeasured", n=0,
             status="fixed — no measured table for this playbook")
-    label = _score_bin_label(score, table["edges"])
-    bin_row = table["bins"][label]
-    if mode != "calibrated" or not table.get("gate_passed"):
-        if mode == "calibrated" and not table.get("gate_passed"):
-            why = str(table.get("gate", {}).get(
-                "verdict", "holdout gate FAIL"))
-            status = f"fixed — measured table held: {why}"
+    label, n, conv, mult, row_status, overall_win = parsed
+    # The gate is exactly True or the measured table does
+    # not go live: a forged truthy 1/"true" applied it.
+    gate_passed = table.get("gate_passed") is True
+    if not calibrated or not gate_passed:
+        if calibrated and not gate_passed:
+            gate = table.get("gate")
+            why = gate.get("verdict") \
+                if isinstance(gate, dict) else None
+            if type(why) is not str or not why.strip():
+                why = "holdout gate FAIL"
+            status = f"fixed — measured table held: {why.strip()}"
         else:
             status = ("fixed — uncalibrated passthrough "
                       "(conviction = score/100)")
         return ConvictionResult(
-            playbook=str(playbook), score=score,
+            playbook=playbook, score=score,
             conviction=score / 100.0, multiplier=1.0,
-            bin_label=label, n=int(bin_row["n"]), status=status)
+            bin_label=label, n=n, status=status)
     # Calibrated mode, gate passed: the measured bin value — with
     # the small-n rule still applied (n < 20 -> overall win rate).
-    if int(bin_row["n"]) < CONVICTION_MIN_BIN_N:
+    if n < CONVICTION_MIN_BIN_N:
         return ConvictionResult(
-            playbook=str(playbook), score=score,
-            conviction=float(table["overall_win"]), multiplier=1.0,
-            bin_label=label, n=int(bin_row["n"]),
-            status=f"uncalibrated — bin {label} n={bin_row['n']} < "
+            playbook=playbook, score=score,
+            conviction=overall_win, multiplier=1.0,
+            bin_label=label, n=n,
+            status=f"uncalibrated — bin {label} n={n} < "
                    f"{CONVICTION_MIN_BIN_N}")
     return ConvictionResult(
-        playbook=str(playbook), score=score,
-        conviction=float(bin_row["conv"]),
-        multiplier=float(bin_row["mult"]),
-        bin_label=label, n=int(bin_row["n"]),
-        status=str(bin_row["status"]))
+        playbook=playbook, score=score,
+        conviction=conv, multiplier=mult,
+        bin_label=label, n=n, status=row_status)

@@ -50,6 +50,7 @@ state — same inputs, same records out.
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass
 
 #: Two scenarios whose S1 expected_r values sit within this
@@ -85,29 +86,101 @@ class BookJudgmentConfig:
     pair_epsilon: float = PAIR_EPSILON
     coverage_window: int = COVERAGE_WINDOW_CYCLES
 
+    def __post_init__(self) -> None:
+        # Validated (judgment4 audit): a NaN/inf/bool/string
+        # bar compares False against everything, so every
+        # winner "clears" it.  A degenerate field falls back
+        # to the stated default — the desk's bar, never a
+        # silently absent one.
+        clean = _validated_fields(
+            self.min_expected_r, self.min_confidence,
+            self.pair_epsilon, self.coverage_window)
+        for name, value in clean.items():
+            object.__setattr__(self, name, value)
+
+
+def _exact_f(value):
+    """Exact int/float, never bool/string, finite — else None."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _validated_fields(min_expected_r, min_confidence,
+                      pair_epsilon, coverage_window) -> dict:
+    er = _exact_f(min_expected_r)
+    conf = _exact_f(min_confidence)
+    eps = _exact_f(pair_epsilon)
+    window = coverage_window
+    return {
+        "min_expected_r": er if er is not None else 0.05,
+        "min_confidence": (conf if conf is not None
+                           and 0.0 <= conf <= 1.0 else 0.15),
+        "pair_epsilon": (eps if eps is not None and eps >= 0
+                         else PAIR_EPSILON),
+        "coverage_window": (window if isinstance(window, int)
+                            and not isinstance(window, bool)
+                            and window >= 1
+                            else COVERAGE_WINDOW_CYCLES),
+    }
+
+
+def _clean_cfg(cfg) -> BookJudgmentConfig:
+    """The config the judgment actually reads: re-validated
+    at use, so a duck-typed or mutated config with NaN bars
+    cannot take.  Anything unreadable is the stated default."""
+    if cfg is None:
+        return BookJudgmentConfig()
+    return BookJudgmentConfig(**_validated_fields(
+        getattr(cfg, "min_expected_r", None),
+        getattr(cfg, "min_confidence", None),
+        getattr(cfg, "pair_epsilon", None),
+        getattr(cfg, "coverage_window", None)))
+
 
 # ------------------------------------------------------------ inputs
 
 def _s1_view(scenario: dict) -> dict | None:
     """The scenario's S1 verdict, in the fields the book
     judges with — or None when the scenario was never
-    S1-evaluated (absent stays absent)."""
+    S1-evaluated (absent stays absent).  Numbers are exact:
+    NaN/inf/bool/string expected_r or confidence is absent
+    evidence, never coerced — a NaN expected_r compared
+    False against every bar and won pairs."""
+    if not isinstance(scenario, dict):
+        return None
     s1 = scenario.get("s1")
     if not isinstance(s1, dict):
         return None
-    try:
-        expected_r = s1.get("expected_r")
-        confidence = s1.get("confidence")
-        return {
-            "expected_r": (float(expected_r)
-                           if expected_r is not None else None),
-            "confidence": (float(confidence)
-                           if confidence is not None else None),
-            "decision": s1.get("decision"),
-            "reason": s1.get("reason"),
-        }
-    except (TypeError, ValueError):
-        return None
+    confidence = _exact_f(s1.get("confidence"))
+    if confidence is not None \
+            and not 0.0 <= confidence <= 1.0:
+        confidence = None
+    return {
+        "expected_r": _exact_f(s1.get("expected_r")),
+        "confidence": confidence,
+        "decision": s1.get("decision"),
+        "reason": s1.get("reason"),
+    }
+
+
+def _bars_failed(view: dict, cfg: BookJudgmentConfig) -> list:
+    """The stated bars this S1 view fails — absent numbers
+    fail, they never pass by comparing False."""
+    failed = []
+    if view["expected_r"] is None \
+            or view["expected_r"] < cfg.min_expected_r:
+        failed.append(
+            f"expected_r {view['expected_r']} "
+            f"< {cfg.min_expected_r:+.2f}R")
+    if view["confidence"] is None \
+            or view["confidence"] < cfg.min_confidence:
+        failed.append(
+            f"confidence {view['confidence']} "
+            f"< {cfg.min_confidence:.2f}")
+    return failed
 
 
 def _side_of(scenario: dict) -> str:
@@ -163,6 +236,7 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
     closest.  The loser of a taken pair is capped at MONITOR
     with reason ``competing_pair_lost`` — marked, never
     silently dropped."""
+    cfg = _clean_cfg(cfg)
     va, vb = _s1_view(a), _s1_view(b)
     a_id, b_id = a["scenario_id"], b["scenario_id"]
     shared = sorted(set(a.get("evidence_groups") or [])
@@ -210,8 +284,8 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
             f"{eb:+.2f}R (Δ {abs(ea - eb):.2f}R, pair epsilon "
             f"{cfg.pair_epsilon:.2f}R)")
         reasons.append(
-            f"confidence: {a_id} {va['confidence']:.2f} vs "
-            f"{b_id} {vb['confidence']:.2f}")
+            f"confidence: {a_id} {va['confidence']} vs "
+            f"{b_id} {vb['confidence']}")
         if abs(ea - eb) <= cfg.pair_epsilon:
             verdict = "abstain"
             verdicts = {a_id: "abstain", b_id: "abstain"}
@@ -226,15 +300,14 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
             w_id, l_id = winner["scenario_id"], \
                 loser["scenario_id"]
             closest_id = w_id
-            failed = []
-            if w_view["expected_r"] < cfg.min_expected_r:
+            failed = _bars_failed(w_view, cfg)
+            if w_view["decision"] != "take":
+                # The winner's own S1 verdict is respected:
+                # winning the pair never overrides an S1
+                # abstention on the winner itself.
                 failed.append(
-                    f"expected_r {w_view['expected_r']:+.2f}R "
-                    f"< {cfg.min_expected_r:+.2f}R")
-            if w_view["confidence"] < cfg.min_confidence:
-                failed.append(
-                    f"confidence {w_view['confidence']:.2f} "
-                    f"< {cfg.min_confidence:.2f}")
+                    f"S1 decision {w_view['decision']!r} "
+                    f"is not take")
             if failed:
                 verdict = "abstain"
                 verdicts = {a_id: "abstain", b_id: "abstain"}
@@ -281,6 +354,7 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
     when S1 took it (the bars were cleared inside S1's own
     evaluation, against these same thresholds), ABSTAIN
     otherwise, with S1's reason carried verbatim."""
+    cfg = _clean_cfg(cfg)
     sid = scenario["scenario_id"]
     view = _s1_view(scenario)
     reasons: list[str] = []
@@ -297,7 +371,8 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
         reasons.append(
             "no S1 verdict on record — this scenario was "
             "never S1-evaluated; absent stays absent")
-    elif view["decision"] == "take":
+    elif view["decision"] == "take" \
+            and not _bars_failed(view, cfg):
         verdict = "take"
         closest_id = sid
         if view.get("reason"):
@@ -305,6 +380,19 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
         reasons.append(
             f"triggered and standing alone; clears the book's "
             f"bars ({_bars_text(cfg)}) on its own S1 verdict")
+    elif view["decision"] == "take":
+        # S1 said take, but its own numbers do not clear the
+        # stated bars (or are absent/degenerate): the bars
+        # are enforced here, never assumed cleared upstream.
+        verdict = "abstain"
+        closest_id = sid
+        if view.get("reason"):
+            reasons.append(f"S1: {view['reason']}")
+        reasons.append(
+            "triggered and standing alone; S1 took it but "
+            "its numbers do not clear the book's bars ("
+            + "; ".join(_bars_failed(view, cfg))
+            + ") — abstain with it named closest")
     else:
         verdict = "abstain"
         closest_id = sid
@@ -448,6 +536,7 @@ class CoverageTracker:
         gap records fired this cycle and the strongest ACTIVE
         gap (fired, still persisting) for the book summary —
         or None when no gap is active."""
+        cfg = _clean_cfg(cfg)
         configs = configurations_of(situation)
         present: dict[str, dict] = {}
         for config in configs:
@@ -526,7 +615,7 @@ def evaluate_book(book, *, ts, situation_id=None,
     own summary record (``scenario_book``), so the cycle's
     outcome counts and its strongest gap are part of the
     book's per-H1 account, not a side channel."""
-    cfg = cfg or BookJudgmentConfig()
+    cfg = _clean_cfg(cfg)
     live = book.live()
     by_id = {sc["scenario_id"]: sc for sc in live}
     records: list[dict] = []

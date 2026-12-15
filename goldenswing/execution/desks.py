@@ -288,7 +288,8 @@ class DeskStats:
         self.n += 1
         if f > 0:
             self.wins += 1
-        self.sum_r += f
+        if abs(self.sum_r + f) <= 1e12:  # sum never goes inf
+            self.sum_r += f
 
 
 class DeskState:
@@ -307,17 +308,31 @@ class DeskState:
     def record_close(self, r: float, now: float) -> None:
         f, t = _fin(r), _fin(now)
         if f is None or abs(f) > _R_MAX:
-            return
+            return  # junk R is absent, never a stat or a cooldown
         self.stats.record_close(f)
-        if f < 0 and t is not None and abs(t) <= 253402300799:
-            self._cooldown_until = t + 3 * _TRIGGER_SECS[self.desk]
+        if f < 0:
+            if t is None or not 0 <= t <= 253402300799:
+                # A loss on an unreadable clock cools down
+                # fail-closed: its start cannot be proven, so
+                # no finite clock can prove it over.
+                self._cooldown_until = math.inf
+            else:
+                # Monotonic: an older loss never shortens a
+                # standing cooldown.
+                until = t + 3 * _TRIGGER_SECS[self.desk]
+                if self._cooldown_until is None \
+                        or until > self._cooldown_until:
+                    self._cooldown_until = until
 
     def in_cooldown(self, now: float) -> bool:
+        t = _fin(now)
+        # An unreadable/out-of-epoch clock never approves
+        # trading and never clears a standing cooldown.
+        if t is None or not 0 <= t <= 253402300799:
+            return True
         if self._cooldown_until is None:
             return False
-        t = _fin(now)
-        # An unreadable clock never clears a standing cooldown.
-        return t is None or t < self._cooldown_until
+        return t < self._cooldown_until
 
 
 @dataclass
@@ -752,6 +767,8 @@ def manage_positions(positions, *, anchor_side, now,
     anchor = _fin(anchor_side)
     anchor_side = int(anchor) if anchor in (1.0, -1.0) else 0
     now_f = _fin(now)
+    if now_f is None or not 0 <= now_f <= 253402300799:
+        return []  # unreadable clock: no fabricated closes
     seen_tickets: set = set()
     for pos in positions if isinstance(
             positions, (list, tuple)) else ():
@@ -760,17 +777,27 @@ def manage_positions(positions, *, anchor_side, now,
         desk = pos.get("desk")
         direction = _fin(pos.get("dir"))
         opened = _fin(pos.get("opened"))
-        ticket = pos.get("ticket")
-        # A missing/unhashable ticket crashed the pass; a
-        # duplicate ticket double-closed; a future opened time
-        # anchor-flip-closed a position that does not exist yet.
+        # Canonical ticket: a positive bounded int, or its
+        # digit-string form ("1" / " 001 " IS ticket 1) — the
+        # same position in two shapes never double-closes,
+        # and junk tickets (float/bool/negative/huge) are
+        # corrupt rows.  Epoch bounds on opened/now alike.
+        raw_ticket = pos.get("ticket")
+        if isinstance(raw_ticket, str) \
+                and raw_ticket.strip().isdigit() \
+                and len(raw_ticket.strip()) <= 18:
+            ticket = int(raw_ticket.strip())
+        elif isinstance(raw_ticket, int) \
+                and not isinstance(raw_ticket, bool):
+            ticket = raw_ticket
+        else:
+            ticket = None
         if not isinstance(desk, str) \
                 or desk not in _DESK_MAX_HOLD_SECS \
                 or direction not in (1.0, -1.0) \
-                or opened is None or now_f is None \
-                or isinstance(ticket, bool) \
-                or not isinstance(ticket, (int, str)) \
-                or (isinstance(ticket, str) and not ticket.strip()) \
+                or opened is None \
+                or not 0 <= opened <= 253402300799 \
+                or ticket is None or not 0 < ticket <= 10 ** 18 \
                 or ticket in seen_tickets:
             continue  # corrupt row: never fabricate a close
         seen_tickets.add(ticket)
