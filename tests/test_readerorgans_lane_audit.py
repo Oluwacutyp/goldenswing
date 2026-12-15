@@ -33,11 +33,8 @@ def test_negative_and_inverted_prices_fabricate_nothing():
                              low=lambda x: -x["high"],
                              close=lambda x: -x["close"]),
               frame().assign(high=lambda x: x["low"] - 5)):
-        last = MarketReader().read(d)[-1]
-        assert last.trend == "range" and last.bias == 0
-        assert last.active_fvgs == [] and last.pools_above == []
-        assert last.momentum == 0.0 and last.ema_stack == 0
-        assert np.isnan(last.close)
+        # reader4: zero valid bars is absent data, not neutral states
+        assert MarketReader().read(d) == []
 
 
 def test_zero_close_does_not_flip_trend_or_ema_stack():
@@ -72,9 +69,7 @@ def test_absent_frame_columns_clock():
 
 def test_string_prices_absent_not_crash():
     d = frame().assign(close=["x"] * 60)
-    states = MarketReader().read(d)
-    assert len(states) == 60
-    assert all(s.trend == "range" for s in states)
+    assert MarketReader().read(d) == []
 
 
 @pytest.mark.parametrize("cfg", [

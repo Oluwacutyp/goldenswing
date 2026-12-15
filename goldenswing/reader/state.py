@@ -94,7 +94,19 @@ class FairValueGap:
 
     @property
     def midpoint(self) -> float:
-        return 0.5 * (self.top + self.bottom)
+        # Halve before adding: 0.5*(top+bottom) overflows to inf
+        # for finite bounds near float max.  Junk bounds are
+        # absent (NaN), never a crash.
+        import math
+
+        if isinstance(self.top, bool) \
+                or isinstance(self.bottom, bool) \
+                or not isinstance(self.top, (int, float)) \
+                or not isinstance(self.bottom, (int, float)) \
+                or not math.isfinite(self.top) \
+                or not math.isfinite(self.bottom):
+            return float("nan")
+        return 0.5 * self.top + 0.5 * self.bottom
 
 
 @dataclass(slots=True)
@@ -197,66 +209,51 @@ class MarketState:
     # Phase 2 in that case.
     features: object = None
 
-    def nearest_fvg(self, direction: int) -> FairValueGap | None:
-        """Nearest active FVG in ``direction`` whose zone is at/near price.
-
-        Degenerate direction / close / zone is absent — None,
-        never a NaN-distance match."""
+    def _nearest_zone(self, items, direction):
+        """Nearest ACTIVE zone in ``direction``; mitigated zones
+        and junk entries (missing/bool/non-finite bounds, missing
+        mitigation state) are absent, never a match or a crash."""
         import math
 
-        if direction not in (1, -1) or isinstance(direction, bool):
+        if isinstance(direction, bool) or direction not in (1, -1):
             return None
         if isinstance(self.close, bool) or not (
                 isinstance(self.close, (int, float))
                 and math.isfinite(self.close)):
             return None
-        best: FairValueGap | None = None
+        best = None
         best_dist = float("inf")
-        for g in self.active_fvgs or []:
-            if getattr(g, "direction", None) != direction:
+        for g in items or []:
+            d = getattr(g, "direction", None)
+            if isinstance(d, bool) or d != direction:
                 continue
-            if not (isinstance(g.top, (int, float))
-                    and isinstance(g.bottom, (int, float))
-                    and math.isfinite(g.top)
-                    and math.isfinite(g.bottom)
-                    and g.top >= g.bottom):
+            if getattr(g, "mitigated_at", "junk") is not None:
                 continue
-            if self.close > g.top:
-                dist = self.close - g.top
-            elif self.close < g.bottom:
-                dist = g.bottom - self.close
+            top = getattr(g, "top", None)
+            bottom = getattr(g, "bottom", None)
+            if isinstance(top, bool) or isinstance(bottom, bool) \
+                    or not isinstance(top, (int, float)) \
+                    or not isinstance(bottom, (int, float)) \
+                    or not math.isfinite(top) \
+                    or not math.isfinite(bottom) \
+                    or top < bottom:
+                continue
+            if self.close > top:
+                dist = self.close - top
+            elif self.close < bottom:
+                dist = bottom - self.close
             else:
                 dist = 0.0
             if dist < best_dist:
                 best, best_dist = g, dist
         return best
 
-    def nearest_ob(self, direction: int) -> OrderBlock | None:
-        import math
+    def nearest_fvg(self, direction: int) -> FairValueGap | None:
+        """Nearest active FVG in ``direction`` whose zone is at/near price.
 
-        if direction not in (1, -1) or isinstance(direction, bool):
-            return None
-        if isinstance(self.close, bool) or not (
-                isinstance(self.close, (int, float))
-                and math.isfinite(self.close)):
-            return None
-        best: OrderBlock | None = None
-        best_dist = float("inf")
-        for ob in self.active_obs or []:
-            if getattr(ob, "direction", None) != direction:
-                continue
-            if not (isinstance(ob.top, (int, float))
-                    and isinstance(ob.bottom, (int, float))
-                    and math.isfinite(ob.top)
-                    and math.isfinite(ob.bottom)
-                    and ob.top >= ob.bottom):
-                continue
-            if self.close > ob.top:
-                dist = self.close - ob.top
-            elif self.close < ob.bottom:
-                dist = ob.bottom - self.close
-            else:
-                dist = 0.0
-            if dist < best_dist:
-                best, best_dist = ob, dist
-        return best
+        Degenerate direction / close / zone is absent — None,
+        never a NaN-distance match."""
+        return self._nearest_zone(self.active_fvgs, direction)
+
+    def nearest_ob(self, direction: int) -> OrderBlock | None:
+        return self._nearest_zone(self.active_obs, direction)

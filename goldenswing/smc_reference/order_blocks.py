@@ -37,6 +37,13 @@ import numpy.typing as npt
 
 from .fvg import detect_fvg
 from .structure import detect_structure
+from .swings import (
+    bool_param,
+    clean_ohlc,
+    exact_param_int,
+    finite_param,
+    validate_tie,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,11 +82,6 @@ class OrderBlockResult:
     breaker_index: npt.NDArray[np.int64]
 
 
-def _to_float64(arr: npt.ArrayLike) -> npt.NDArray[np.float64]:
-    a = np.asarray(arr, dtype=np.float64)
-    if a.ndim != 1:
-        raise ValueError(f"Expected 1-D array, got shape {a.shape}")
-    return a
 
 
 def _find_last_opposing_candle_vectorized(
@@ -161,7 +163,7 @@ def detect_order_blocks(
     window_size: int = 2,
     compute_mitigation: bool = False,
     zone_mode: str = "full",
-    tie: str = "all",
+    tie: str = "first",
     break_mode: str = "close",
 ) -> OrderBlockResult:
     """Detect Order Blocks — fully vectorized.
@@ -204,22 +206,26 @@ def detect_order_blocks(
         >>> close = np.array([10.2, 10.3, 10.0, 12.2, 12.8])
         >>> res = detect_order_blocks(open_, high, low, close)
     """
-    o = _to_float64(open_)
-    h = _to_float64(high)
-    lo = _to_float64(low)
-    cl = _to_float64(close)
-
-    n = o.shape[0]
-    if not (h.shape[0] == n and lo.shape[0] == n and cl.shape[0] == n):
-        raise ValueError(f"open, high, low, close must have same length: {o.shape[0]}, {h.shape[0]}, {lo.shape[0]}, {cl.shape[0]}")
-    if lookback < 1:
-        raise ValueError(f"lookback must be >= 1, got {lookback}")
+    lookback = exact_param_int(lookback, "lookback", 1)
+    window_size = exact_param_int(window_size, "window_size", 1)
+    min_fvg_size = finite_param(min_fvg_size, "min_fvg_size",
+                                allow_none=True)
+    min_fvg_size_pct = finite_param(min_fvg_size_pct,
+                                    "min_fvg_size_pct",
+                                    allow_none=True)
+    use_fvg = bool_param(use_fvg, "use_fvg")
+    use_bos = bool_param(use_bos, "use_bos")
+    compute_mitigation = bool_param(compute_mitigation,
+                                    "compute_mitigation")
     if zone_mode not in ("full", "body", "mean_threshold"):
-        raise ValueError(f"zone_mode must be 'full','body','mean_threshold', got {zone_mode}")
-    if tie not in ("all", "first", "strict"):
-        raise ValueError(f"tie must be 'all','first','strict', got {tie}")
+        raise ValueError(f"zone_mode must be 'full','body','mean_threshold', got {zone_mode!r}")
+    tie = validate_tie(tie)
     if break_mode not in ("close", "wick", "both"):
-        raise ValueError(f"break_mode must be 'close','wick','both', got {break_mode}")
+        raise ValueError(f"break_mode must be 'close','wick','both', got {break_mode!r}")
+    cleaned = clean_ohlc(open=open_, high=high, low=low, close=close)
+    o, h = cleaned["open"], cleaned["high"]
+    lo, cl = cleaned["low"], cleaned["close"]
+    n = o.shape[0]
 
     bullish_ob = np.zeros(n, dtype=bool)
     bearish_ob = np.zeros(n, dtype=bool)

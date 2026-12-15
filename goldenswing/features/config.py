@@ -147,20 +147,30 @@ class FeatureConfig:
                 lv = v.strip().lower()
                 v = True if lv in _TRUE else False if lv in _FALSE \
                     else defaults[name]
-            setattr(self, name, bool(v))
+            # Exact bool or a known string spelling only: 2, None
+            # and junk objects read truthy/falsy by accident.
+            setattr(self, name,
+                    v if isinstance(v, bool) else defaults[name])
 
         def _int(name, lo):
-            try:
-                v = int(getattr(self, name))
-            except (TypeError, ValueError, OverflowError):
+            # Exact int only: True, "20", 20.9 and 1e308 (an int
+            # with 309 digits) all coerced into counts upstream.
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) \
+                    or abs(v) > 10 ** 7:
                 v = defaults[name]
             setattr(self, name, max(lo, v))
 
         def _float(name, lo=None, hi=None):
-            try:
-                v = float(getattr(self, name))
-            except (TypeError, ValueError):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
                 v = float(defaults[name])
+            else:
+                try:
+                    v = float(v)
+                except (TypeError, ValueError, OverflowError):
+                    # 10**400 raised OverflowError out of __post_init__.
+                    v = float(defaults[name])
             if not math.isfinite(v):
                 v = float(defaults[name])
             if lo is not None:

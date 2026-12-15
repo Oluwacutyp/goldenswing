@@ -182,10 +182,10 @@ def _swing_markers(state, view, start: int) -> list:
         for p in sorted(pts, key=lambda q: q.index):
             if kind == "high":
                 lab = "H" if prev is None else \
-                    ("HH" if p.price > prev else "LH")
+                    ("HH" if p.price > prev else "EH" if p.price == prev else "LH")
             else:
                 lab = "L" if prev is None else \
-                    ("HL" if p.price > prev else "LL")
+                    ("HL" if p.price > prev else "EL" if p.price == prev else "LL")
             prev = p.price
             pos = p.index - start
             if 0 <= pos < len(times):

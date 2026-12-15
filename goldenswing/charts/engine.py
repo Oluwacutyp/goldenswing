@@ -262,9 +262,9 @@ def _swing_labels(points, kind: str) -> list[tuple[int, float, str]]:
         if prev is None:
             lab = "H" if kind == "high" else "L"
         elif kind == "high":
-            lab = "HH" if price > prev else "LH"
+            lab = "HH" if price > prev else "EH" if price == prev else "LH"
         else:
-            lab = "HL" if price > prev else "LL"
+            lab = "HL" if price > prev else "EL" if price == prev else "LL"
         out.append((p.index, price, lab))
         prev = price
     return out

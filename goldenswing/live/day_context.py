@@ -97,25 +97,43 @@ def trading_day_keys(index) -> list:
 
 def _clock_ok(frame) -> bool:
     idx = getattr(frame, "index", None)
-    return isinstance(idx, pd.DatetimeIndex) and not idx.hasnans \
-        and idx.is_monotonic_increasing
+    return isinstance(idx, pd.DatetimeIndex) and not idx.hasnans
 
 
 def _sound(frame):
     """Frame with corrupt bars absent (non-finite / non-positive /
-    inverted OHLC dropped); clean frames unchanged.  None when
-    the clock is not a clock or columns are unreadable."""
+    geometrically impossible OHLC dropped), in clock order with
+    duplicate timestamps deduped keep-last; clean frames
+    unchanged.  None when the clock is not a clock or columns
+    are unreadable/junk-typed (bool/string prices never coerce).
+    An unsorted frame is sorted, not read positionally — the
+    day's open/IB/prior levels are clock facts."""
     if frame is None or not _clock_ok(frame):
         return None
-    try:
-        o, h, l, c = (frame[k].to_numpy(dtype=float)
-                      for k in ("open", "high", "low", "close"))
-    except Exception:  # noqa: BLE001 — unreadable frame is absent
+    if frame.columns.duplicated().any():
         return None
+    cols = []
+    for k in ("open", "high", "low", "close"):
+        if k not in frame.columns:
+            return None
+        arr = np.asarray(frame[k])
+        if arr.dtype.kind not in "fiu":
+            return None
+        cols.append(arr.astype(float))
+    o, h, l, c = cols
     sound = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
              & np.isfinite(c) & (o > 0) & (h > 0) & (l > 0)
-             & (c > 0) & (h >= l))
-    return frame[sound] if not sound.all() else frame
+             & (c > 0) & (h >= np.maximum(o, c))
+             & (l <= np.minimum(o, c)))
+    if not sound.all():
+        frame = frame[sound]
+    idx = frame.index
+    if not idx.is_monotonic_increasing:
+        frame = frame.sort_index(kind="stable")
+        idx = frame.index
+    if not idx.is_unique:
+        frame = frame[~idx.duplicated(keep="last")]
+    return frame
 
 
 def group_days(h1: pd.DataFrame) -> dict:
@@ -155,7 +173,10 @@ def _day_levels(day: pd.DataFrame) -> dict:
         "close": float(day["close"].iloc[-1]),
         "vah": _pos(vp.get("vah")), "val": _pos(vp.get("val")),
         "poc": _pos(vp.get("poc")),
-        "range": float(day["high"].max() - day["low"].min()),
+        "range": (float(day["high"].max() - day["low"].min())
+                  if math.isfinite(
+                      float(day["high"].max() - day["low"].min()))
+                  else 0.0),
         "bars": int(len(day)),
     }
 
@@ -364,6 +385,7 @@ def _gap_state(h1: pd.DataFrame, atr_h1: float) -> tuple:
     open.  Returns (size_atr, direction, state)."""
     h1 = _sound(h1)
     if h1 is None or len(h1) < 10 \
+            or isinstance(atr_h1, bool) \
             or not isinstance(atr_h1, (int, float, np.floating)) \
             or not math.isfinite(float(atr_h1)) or atr_h1 <= 0:
         return 0.0, 0, "none"

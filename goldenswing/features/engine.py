@@ -26,6 +26,55 @@ from .state import (BollingerState, DivergenceState, FeatureSet, FibState,
                     TrendlinesState, VolumeState, ZonesState)
 
 
+def _aligned(df, states):
+    """(df, states) in chronological, duplicate-free order.
+
+    The reader sorts/dedupes its frame and returns states in
+    clock order; featurizing the caller's UNSORTED frame
+    positionally against those states paired every bar with
+    another bar's ATR/structure — supply/demand zones were
+    fabricated (or real ones lost) by position, not price.
+    Sort both sides by the same clock (stable, duplicates
+    keep-last — the feed convention) so bar t, state t and
+    FeatureSet t are one instant.  Already-aligned input is
+    returned untouched."""
+    if not isinstance(df, pd.DataFrame) \
+            or not isinstance(df.index, pd.DatetimeIndex) \
+            or len(states) != len(df) or df.index.hasnans:
+        return df, states
+    idx = df.index
+    if idx.is_monotonic_increasing and idx.is_unique:
+        return df, states
+    order = sorted(range(len(df)), key=lambda i: idx[i])
+    keep = [i for k, i in enumerate(order)
+            if k + 1 == len(order) or idx[order[k + 1]] != idx[i]]
+    df = df.iloc[keep]
+    # States carry their own timestamp: align by instant, not
+    # by the caller's position (reader states are clock-ordered
+    # even when the frame handed back is not).  Positional
+    # pairing is only the fallback for states without a usable
+    # clock matching the frame's instants.
+    def _ns(ts):
+        t = pd.Timestamp(ts)
+        if pd.isna(t):
+            return None
+        if t.tzinfo is None:
+            t = t.tz_localize("UTC")
+        return t.tz_convert("UTC").value
+
+    try:
+        by_ns = {}
+        for st in states:
+            ns = _ns(st.timestamp)
+            if ns is None:
+                raise ValueError("undated state")
+            by_ns[ns] = st
+        aligned = [by_ns[_ns(ts)] for ts in df.index]
+    except Exception:  # noqa: BLE001 — positional fallback
+        aligned = [states[i] for i in keep]
+    return df, aligned
+
+
 class FeatureEngine:
     def __init__(self, config: FeatureConfig | None = None):
         self.cfg = config or FeatureConfig()
@@ -39,9 +88,10 @@ class FeatureEngine:
     def compute(self, df: pd.DataFrame, states: list[MarketState],
                 peers: dict | None = None) -> list[FeatureSet]:
         cfg = self.cfg
-        n = len(df)
-        if len(states) != n:
+        if len(states) != len(df):
             raise ValueError("states must align 1:1 with df bars")
+        df, states = _aligned(df, states)
+        n = len(df)
 
         # Each family is timed into self.last_family_seconds so the
         # startup path can name the slow step (2026-12-08: silent
@@ -130,6 +180,7 @@ class FeatureEngine:
     def attach(self, df: pd.DataFrame, states: list[MarketState],
                peers: dict | None = None) -> list[MarketState]:
         """Compute features and write them onto the states in place."""
+        df, states = _aligned(df, states)
         for s, fs in zip(states, self.compute(df, states, peers)):
             s.features = fs
         return states
@@ -146,10 +197,21 @@ def read_and_featurize(df: pd.DataFrame, peers: dict | None = None,
     (2026-12-08: the startup path prints the slowest families so a
     slow featurization names itself instead of looking like a hang).
     Callers that pass nothing are unaffected."""
-    if not isinstance(df.index, pd.DatetimeIndex):
+    if not isinstance(df, pd.DataFrame) \
+            or not isinstance(df.index, pd.DatetimeIndex):
         # Undated frame is absent data (reader returns [] for a
         # RangeIndex but raises on a string index) — fail closed.
         return []
+    if df.index.hasnans:
+        return []
+    # Align first: the reader returns states in clock order
+    # (sorted, duplicates keep-last); featurizing the raw
+    # unsorted/duplicate frame positionally against them
+    # fabricated zones from mismatched bars.
+    if not df.index.is_monotonic_increasing:
+        df = df.sort_index(kind="stable")
+    if not df.index.is_unique:
+        df = df[~df.index.duplicated(keep="last")]
     states = MarketReader().read(df)
     engine = FeatureEngine(feature_config)
     if len(states) != len(df):

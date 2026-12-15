@@ -716,7 +716,7 @@ class ContextStudy:
                 continue
             if isinstance(bar, int) and not isinstance(bar, bool) \
                     and 0 <= bar < 10 ** 9 and _price(price) \
-                    and lab in ("H", "L", "HH", "LH", "HL", "LL"):
+                    and lab in ("H", "L", "HH", "LH", "HL", "LL", "EH", "EL"):
                 swings.append((bar, _price(price), lab))
         swings.sort(key=lambda x: x[0])
         object.__setattr__(self, "swings", tuple(swings[-500:]))
@@ -993,9 +993,9 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
             if prev is None:
                 lab = "H" if kind == "high" else "L"
             elif kind == "high":
-                lab = "HH" if _price(p.price) > prev else "LH"
+                lab = "HH" if _price(p.price) > prev else "EH" if _price(p.price) == prev else "LH"
             else:
-                lab = "HL" if _price(p.price) > prev else "LL"
+                lab = "HL" if _price(p.price) > prev else "EL" if _price(p.price) == prev else "LL"
             out.append((int(p.index), _price(p.price), lab))
             prev = _price(p.price)
         return out

@@ -115,9 +115,15 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
     on the same histogram.  A degenerate histogram reads
     absent (None levels), never an arbitrary bin."""
     absent = {"poc": None, "vah": None, "val": None}
+    if isinstance(va_pct, bool):
+        return absent
+    centers_raw, bin_vol_raw = np.asarray(centers), np.asarray(bin_vol)
+    if centers_raw.dtype.kind not in "fiu" \
+            or bin_vol_raw.dtype.kind not in "fiu":
+        return absent
     try:
-        centers = np.asarray(centers, dtype=float)
-        bin_vol = np.asarray(bin_vol, dtype=float)
+        centers = centers_raw.astype(float)
+        bin_vol = bin_vol_raw.astype(float)
         va_pct = float(va_pct)
     except (TypeError, ValueError):
         return absent
@@ -174,12 +180,10 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
     with an HVN run on both sides — its ``below_hvn`` /
     ``above_hvn`` are those shelves' prices (the
     traversal's near and far nodes)."""
-    try:
-        centers = np.asarray(centers, dtype=float)
-        bin_vol = np.asarray(bin_vol, dtype=float)
-        edges = np.asarray(edges, dtype=float)
-    except (TypeError, ValueError):
+    raw = [np.asarray(v) for v in (centers, bin_vol, edges)]
+    if any(a.dtype.kind not in "fiu" for a in raw):
         return {"hvns": [], "lvns": []}
+    centers, bin_vol, edges = (a.astype(float) for a in raw)
     if centers.ndim != 1 or bin_vol.ndim != 1 \
             or edges.ndim != 1 or len(bin_vol) == 0 \
             or len(centers) != len(bin_vol) \
@@ -363,7 +367,9 @@ class DevelopingSeries:
         self._cols = None
         if frame is not None and {"high", "low", "volume"} \
                 .issubset(frame.columns) \
-                and not frame.columns.duplicated().any():
+                and not frame.columns.duplicated().any() \
+                and all(frame[c].dtype.kind in "fiu"
+                        for c in ("high", "low", "volume")):
             try:
                 cols = frame[["high", "low", "volume"]] \
                     .to_numpy(dtype=float)
@@ -397,7 +403,7 @@ class DevelopingSeries:
         self._cache[j] = state
         return state
 
-    def _compute(self, j: int) -> dict:
+    def _compute(self, j: int, _migration: bool = True) -> dict:
         frame = self.frame
         if not isinstance(j, (int, np.integer)) \
                 or isinstance(j, bool) or j < 0 or j >= self.n:
@@ -537,8 +543,17 @@ class DevelopingSeries:
         # Migration vs the SAME DAY's previous bar (a day's
         # first measurable state has no predecessor — the
         # migration block is absent, never zero-filled).
-        if pos and pos[0] < j:
-            prev = self.at(j - 1)
+        # ITERATIVE, never recursive: at(j) used to call
+        # at(j-1) -> at(j-2) -> ... — RecursionError on a long
+        # day/undated frame and O(n^2) re-profiling on a cold
+        # read.  Migration needs only the previous bar's
+        # levels, so compute that one state directly (its own
+        # migration block is not read here); a cached previous
+        # state (the sequential scan) is reused as before.
+        if _migration and pos and pos[0] < j:
+            prev = self._cache.get(j - 1)
+            if prev is None:
+                prev = self._compute(j - 1, _migration=False)
             if prev.get("status") == "ok" \
                     and prev.get("day_key") == day_key:
                 deltas = {
@@ -558,7 +573,9 @@ def developing_state(frame: pd.DataFrame | None,
                      j: int) -> dict:
     """One-shot causal read (builds a series; scans that
     read many bars hold a DevelopingSeries instead)."""
-    if frame is None or j < 0 or j >= len(frame):
+    if frame is None or isinstance(j, bool) \
+            or not isinstance(j, (int, np.integer)) \
+            or j < 0 or j >= len(frame):
         return {"status": "no frame", "day_key": None,
                 "bars": 0, "poc": None, "vah": None,
                 "val": None, "bin_width": None,
@@ -570,8 +587,9 @@ def developing_state(frame: pd.DataFrame | None,
 def current_developing(frame: pd.DataFrame | None) -> dict:
     """The developing state at the frame's last bar — the
     situation block's read (the day so far, as it stands)."""
-    if frame is None or not len(frame):
-        return developing_state(frame, -1)
+    if not isinstance(frame, pd.DataFrame) or not len(frame):
+        return developing_state(
+            frame if isinstance(frame, pd.DataFrame) else None, -1)
     return developing_state(frame, len(frame) - 1)
 
 
@@ -600,6 +618,9 @@ def migrated_toward(state: dict, ref: dict | None,
     band = MIGRATION_DEADBAND_BINS * bin_width
     edge = "vah" if direction > 0 else "val"
     for key in ("poc", edge):
+        if isinstance(state.get(key), bool) \
+                or isinstance(ref.get(key), bool):
+            continue
         try:
             now = float(state.get(key))
             was = float(ref.get(key))

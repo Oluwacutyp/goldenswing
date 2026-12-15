@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import math
+import operator
 import warnings
 from dataclasses import dataclass
 
@@ -40,18 +42,153 @@ class SwingResult:
     window_size: int
 
 
-def _to_float64(arr: npt.ArrayLike) -> npt.NDArray[np.float64]:
-    a = np.asarray(arr, dtype=np.float64)
+
+
+# ------------------------------------------------------- input validation
+# GS adaptation (reader4 slice C): corrupt bar = absent, never
+# evidence — the contract every other GS reader honours.  Upstream
+# coerced string/bool prices into bars, let an inf high mint a swing
+# (and a BOS level), a negative low mint a swing low, and an
+# impossible bar (high < low, close outside [low, high]) mint
+# structure.  Here a non-finite, non-positive, string/bool/complex
+# or geometrically impossible bar is NaN in every array, so no
+# detector can claim anything from it; junk parameters are a named
+# ValueError, never a TypeError/OverflowError crash or a coercion.
+def clean_price_array(arr, name: str) -> npt.NDArray[np.float64]:
+    """One price array, corrupt entries mapped to NaN.
+
+    Only a real int/float dtype is a measurement.  An object array
+    is read elementwise (exact int/float only — ``"5"``, ``True``
+    and ``Decimal`` are not prices); any other dtype (bool, str,
+    complex, datetime) is wholly absent."""
+    try:
+        a = np.asarray(arr)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a 1-D price array") from exc
     if a.ndim != 1:
-        raise ValueError(f"Expected 1-D array, got shape {a.shape}")
-    return a
+        raise ValueError(f"{name}: expected 1-D array, got shape {a.shape}")
+    if a.dtype.kind in "fiu":
+        out = a.astype(np.float64)
+    elif a.dtype.kind == "O":
+        out = np.full(a.shape[0], np.nan, dtype=np.float64)
+        for i, v in enumerate(a):
+            if isinstance(v, bool) or not isinstance(
+                    v, (int, float, np.integer, np.floating)):
+                continue
+            try:
+                out[i] = float(v)
+            except (OverflowError, ValueError):
+                continue
+    else:
+        return np.full(a.shape[0], np.nan, dtype=np.float64)
+    out[~np.isfinite(out) | (out <= 0)] = np.nan
+    return out
+
+
+def clean_ohlc(**arrays) -> dict:
+    """Cleaned OHLC arrays; impossible prints are absent.
+
+    ``high < low`` voids both extremes; ``open``/``close`` outside
+    ``[low, high]`` voids only itself.  Lengths must agree."""
+    out = {k: clean_price_array(v, k) for k, v in arrays.items()}
+    lengths = {len(v) for v in out.values()}
+    if len(lengths) > 1:
+        raise ValueError(
+            f"OHLC arrays must have same length: "
+            f"{ {k: len(v) for k, v in out.items()} }")
+    if not out:
+        return out
+    # Per-array absence, with pair geometry: high < low voids
+    # both extremes (neither print can be trusted), while an
+    # open/close outside [low, high] voids only itself — the
+    # extremes remain evidence, the impossible close mints no
+    # BOS/sweep/zone claim.  (Frame-level GS readers drop the
+    # whole bar; this array-level yardstick keeps each series'
+    # own sound prints, as upstream's separate-array API implies.)
+    if "high" in out and "low" in out:
+        pair_bad = np.isfinite(out["high"]) & np.isfinite(out["low"]) \
+            & (out["high"] < out["low"])
+        if pair_bad.any():
+            out["high"] = np.where(pair_bad, np.nan, out["high"])
+            out["low"] = np.where(pair_bad, np.nan, out["low"])
+        for k in ("open", "close"):
+            if k in out:
+                bad = np.isfinite(out[k]) & (
+                    ~np.isfinite(out["high"])
+                    | ~np.isfinite(out["low"])
+                    | (out[k] > out["high"])
+                    | (out[k] < out["low"]))
+                if bad.any():
+                    out[k] = np.where(bad, np.nan, out[k])
+    return out
+
+
+def exact_param_int(v, name: str, lo: int,
+                    hi: int = 10 ** 6) -> int:
+    """Exact bounded int parameter, else a named ValueError.
+    Bool/str/float (2.5, and 2.0) are not counts."""
+    if isinstance(v, bool):
+        raise ValueError(f"{name} must be an exact int, got {v!r}")  # noqa: TRY004 - named refusal
+    try:
+        n = operator.index(v)
+    except TypeError:
+        raise ValueError(f"{name} must be an exact int, got {v!r}") \
+            from None
+    if not lo <= n <= hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {n}")
+    return n
+
+
+def finite_param(v, name: str, *, allow_none: bool = False):
+    """Finite non-negative float parameter (or None when allowed).
+    NaN/inf thresholds silently disabled or universalised a
+    detector; string/bool thresholds coerced."""
+    if v is None and allow_none:
+        return None
+    if isinstance(v, bool) or not isinstance(
+            v, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite number, got {v!r}")  # noqa: TRY004 - named refusal
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        raise ValueError(f"{name} must be finite, got {v!r}") from None
+    if not math.isfinite(f) or f < 0:
+        raise ValueError(f"{name} must be finite and >= 0, got {v!r}")
+    return f
+
+
+def bool_param(v, name: str) -> bool:
+    """Exact bool parameter: ``"false"`` is not True."""
+    if not isinstance(v, bool):
+        raise ValueError(f"{name} must be a bool, got {v!r}")  # noqa: TRY004 - named refusal
+    return v
+
+
+def clean_mask(v, name: str, n: int) -> npt.NDArray[np.bool_]:
+    """Injected swing mask: a real bool array of length ``n``.
+    ``[0, 1]`` / ``["x", ""]`` coerced to swings upstream."""
+    try:
+        a = np.asarray(v)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a bool mask") from exc
+    if a.ndim != 1 or a.dtype.kind != "b" or a.shape[0] != n:
+        raise ValueError(
+            f"{name} must be a bool array of length {n}, "
+            f"got shape {a.shape} dtype {a.dtype}")
+    return a.copy()
+
+
+def validate_tie(tie) -> str:
+    if tie not in ("all", "first", "strict"):
+        raise ValueError(f"tie must be 'all','first','strict', got {tie!r}")
+    return tie
 
 
 def detect_swings(
     high: npt.ArrayLike,
     low: npt.ArrayLike,
     window_size: int = 2,
-    tie: str = "all",
+    tie: str = "first",
 ) -> SwingResult:
     """Detect fractal swing highs and lows — fully vectorized.
 
@@ -69,10 +206,12 @@ def detect_swings(
 
     Tie/plateau semantics (``tie``):
 
-    - ``"all"`` (legacy, default in 0.3.x): ``==`` only. Every bar where
-      ``High[i]==max`` is a swing. Flat windows (all equal) produce swings
-      on every non-edge bar and a bar can be both high and low.
-    - ``"first"`` (recommended, default in 0.4.0): one deterministic
+    - ``"all"`` (legacy): every bar where ``High[i]==max`` is a swing,
+      provided the window has prominence (some bar strictly lower;
+      mirror for lows).  A completely flat window produces zero
+      swings in every mode — upstream ``"all"`` fabricated a swing
+      high AND low on every bar of a flat frame.
+    - ``"first"`` (default): one deterministic
       representative per equal-price plateau with prominence. Requires
       ``High[i]==max`` **and** ``min(window) < High[i]`` (at least one
       strictly lower) and ``High[i] != High[i-1]`` (first of plateau).
@@ -107,15 +246,10 @@ def detect_swings(
         >>> res.swing_high
         array([False,  True, False,  True, False])
     """
-    h = _to_float64(high)
-    lo = _to_float64(low)
-
-    if h.shape[0] != lo.shape[0]:
-        raise ValueError(f"high and low must have same length: {h.shape[0]} vs {lo.shape[0]}")
-    if window_size < 1:
-        raise ValueError(f"window_size must be >= 1, got {window_size}")
-    if tie not in ("all", "first", "strict"):
-        raise ValueError(f"tie must be 'all','first','strict', got {tie}")
+    window_size = exact_param_int(window_size, "window_size", 1)
+    tie = validate_tie(tie)
+    cleaned = clean_ohlc(high=high, low=low)
+    h, lo = cleaned["high"], cleaned["low"]
 
     n = h.shape[0]
     swing_high = np.zeros(n, dtype=bool)
@@ -174,8 +308,11 @@ def detect_swings(
     low_is_min = center_low == low_min
 
     if tie == "all":
-        high_swing_window = high_is_max & high_valid
-        low_swing_window = low_is_min & low_valid
+        # Prominence, as in "first": a flat window is not a swing.
+        high_swing_window = high_is_max & high_valid \
+            & (high_min < center_high)
+        low_swing_window = low_is_min & low_valid \
+            & (low_max > center_low)
     elif tie == "first":
         # Prominence: need at least one strictly lower/higher in window
         high_prom = high_min < center_high
@@ -199,9 +336,8 @@ def detect_swings(
         low_count_min = np.sum(low_windows == low_min[:, None], axis=1)
         high_swing_window = high_is_max & high_valid & (high_count_max == 1)
         low_swing_window = low_is_min & low_valid & (low_count_min == 1)
-    else:
-        high_swing_window = high_is_max & high_valid  # fallback
-        low_swing_window = low_is_min & low_valid
+    else:  # unreachable: validate_tie above
+        raise ValueError(f"tie must be 'all','first','strict', got {tie!r}")
 
     # Map back to original indices: window index i -> original index i+window_size
     swing_high[window_size : n - window_size] = high_swing_window
@@ -229,15 +365,15 @@ def resolve_confirm_lag(confirm_lag: int | None, window_size: int, injected: boo
     (the caller is assumed to pass masks that are already causal, or to set
     ``confirm_lag`` explicitly).
     """
+    window_size = exact_param_int(window_size, "window_size", 1)
     if confirm_lag is None:
         return 0 if injected else window_size
-    if confirm_lag < 0:
-        raise ValueError(f"confirm_lag must be >= 0, got {confirm_lag}")
-    return int(confirm_lag)
+    return exact_param_int(confirm_lag, "confirm_lag", 0)
 
 
 def shift_forward(arr: npt.NDArray[np.float64], k: int) -> npt.NDArray[np.float64]:
     """Shift ``arr`` right by ``k`` bars, filling the head with NaN."""
+    k = exact_param_int(k, "shift", 0, hi=10 ** 9)
     n = arr.shape[0]
     out = np.full(n, np.nan, dtype=np.float64)
     if k < n:

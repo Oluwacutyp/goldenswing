@@ -211,8 +211,10 @@ def swing_points(frame, *, left: int = 2, right: int = 2
 
 
 def label_swings(points) -> list[dict]:
-    """HH/LH for highs, HL/LL for lows, vs the previous swing of
-    the same kind — the same rule as ``engine._swing_labels``."""
+    """HH/EH/LH for highs, HL/EL/LL for lows, vs the previous
+    swing of the same kind.  An equal swing is EH/EL — labelling
+    it LH/LL claimed a lower extreme that never printed (the
+    equal-highs pool is the liquidity fact, not a downtrend)."""
     out = []
     prev: dict[str, float] = {}
     raw = points if isinstance(points, (list, tuple)) else ()
@@ -227,9 +229,13 @@ def label_swings(points) -> list[dict]:
         if kind not in prev:
             lab = "H" if kind == "high" else "L"
         elif kind == "high":
-            lab = "HH" if _fin(p.price) > prev[kind] else "LH"
+            price = _fin(p.price)
+            lab = "HH" if price > prev[kind] else \
+                "EH" if price == prev[kind] else "LH"
         else:
-            lab = "HL" if _fin(p.price) > prev[kind] else "LL"
+            price = _fin(p.price)
+            lab = "HL" if price > prev[kind] else \
+                "EL" if price == prev[kind] else "LL"
         out.append({"bar": int(p.index), "ts": _iso(p.ts),
                     "price": _fin(p.price), "kind": kind,
                     "label": lab})

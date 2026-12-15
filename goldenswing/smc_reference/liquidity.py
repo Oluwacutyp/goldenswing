@@ -14,7 +14,14 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
-from .swings import resolve_confirm_lag
+from .swings import (
+    clean_mask,
+    clean_ohlc,
+    exact_param_int,
+    finite_param,
+    resolve_confirm_lag,
+    validate_tie,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +49,6 @@ class LiquidityResult:
     sweep_level: npt.NDArray[np.float64]
 
 
-def _to_f(a: npt.ArrayLike) -> npt.NDArray[np.float64]:
-    arr = np.asarray(a, dtype=np.float64)
-    if arr.ndim != 1:
-        raise ValueError(f"Expected 1-D, got {arr.shape}")
-    return arr
 
 
 def detect_liquidity(
@@ -57,7 +59,7 @@ def detect_liquidity(
     equal_threshold: float = 0.001,
     sweep_lookback: int = 20,
     window_size: int = 2,
-    tie: str = "all",
+    tie: str = "first",
     swing_high: npt.NDArray[np.bool_] | None = None,
     swing_low: npt.NDArray[np.bool_] | None = None,
     confirm_lag: int | None = None,
@@ -84,19 +86,22 @@ def detect_liquidity(
     Returns:
         LiquidityResult
     """
-    h = _to_f(high); lo = _to_f(low); cl = _to_f(close)
-    n = h.shape[0]
-    if not (lo.shape[0]==n and cl.shape[0]==n):
-        raise ValueError("high, low, close must same length")
-    if tie not in ("all", "first", "strict"):
-        raise ValueError(f"tie must be 'all','first','strict', got {tie}")
+    equal_threshold = finite_param(equal_threshold, "equal_threshold")
+    sweep_lookback = exact_param_int(sweep_lookback, "sweep_lookback", 1)
+    window_size = exact_param_int(window_size, "window_size", 1)
+    tie = validate_tie(tie)
+    resolve_confirm_lag(confirm_lag, window_size,
+                        injected=swing_high is not None)
     if (swing_high is None) ^ (swing_low is None):
         raise ValueError("Either both swing_high and swing_low must be provided or neither")
+    cleaned = clean_ohlc(high=high, low=low, close=close)
+    h, lo, cl = cleaned["high"], cleaned["low"], cleaned["close"]
+    n = h.shape[0]
     if swing_high is not None and swing_low is not None:
-        sh_arr = np.asarray(swing_high, dtype=bool)
-        sl_arr = np.asarray(swing_low, dtype=bool)
-        if sh_arr.shape[0] != n or sl_arr.shape[0] != n:
-            raise ValueError("swing_high/swing_low must match input length")
+        sh_arr = clean_mask(swing_high, "swing_high", n) \
+            & np.isfinite(h)
+        sl_arr = clean_mask(swing_low, "swing_low", n) \
+            & np.isfinite(lo)
         # Injected swings take precedence; window_size and tie irrelevant to swing generation
         _swing_high_inj = sh_arr
         _swing_low_inj = sl_arr
@@ -194,8 +199,11 @@ def detect_liquidity(
         # valid where no nan in window
         h_valid = ~np.isnan(h_windows).any(axis=1)
         l_valid = ~np.isnan(l_windows).any(axis=1)
-        h_max = np.nanmax(h_windows, axis=1)  # len n-lb+1
-        l_min = np.nanmin(l_windows, axis=1)
+        with np.errstate(invalid="ignore"):
+            h_max = np.max(np.where(np.isnan(h_windows), -np.inf,
+                                    h_windows), axis=1)
+            l_min = np.min(np.where(np.isnan(l_windows), np.inf,
+                                    l_windows), axis=1)
         # Align: for i = lb .. n-1, level = h_max[i-lb]
         idx = np.arange(sweep_lookback, n)
         # High sweep: high[i] > h_max[i-lb] and close[i] < h_max[i-lb]

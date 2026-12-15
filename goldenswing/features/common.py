@@ -28,9 +28,16 @@ def _column(df: pd.DataFrame, name: str) -> np.ndarray:
     n = len(df)
     if name not in df.columns:
         return np.full(n, np.nan)
+    series = df[name]
+    if getattr(series, "dtype", None) is not None \
+            and series.dtype.kind not in "fiu":
+        # String/bool/object prices are corrupt reads, not numbers
+        # to coerce into bars that never traded ("5" -> 5.0,
+        # True -> 1.0 minted evidence upstream of every family).
+        return np.full(n, np.nan)
     try:
-        return pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=float)
-    except (TypeError, ValueError):
+        return pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    except (TypeError, ValueError, OverflowError):
         return np.full(n, np.nan)
 
 
@@ -76,19 +83,27 @@ def cleaned_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def finite_positive(x) -> bool:
+    """Exact finite positive measurement: bool/str/Decimal are
+    not prices, and a huge int is absent, not an OverflowError."""
+    if isinstance(x, bool) or not isinstance(
+            x, (int, float, np.integer, np.floating)):
+        return False
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return math.isfinite(v) and v > 0
 
 
 def _window(window) -> int | None:
-    try:
-        w = int(window)
-    except (TypeError, ValueError, OverflowError):
+    if isinstance(window, bool):
         return None
-    return w if w >= 1 else None
+    try:
+        import operator
+        w = operator.index(window)
+    except TypeError:
+        return None
+    return w if 1 <= w <= 10 ** 7 else None
 
 
 def rolling_mean(values: np.ndarray, window: int) -> np.ndarray:

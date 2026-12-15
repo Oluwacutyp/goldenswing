@@ -5,6 +5,33 @@ import numpy as np
 import pandas as pd
 
 
+def _price_value(v) -> float:
+    """One object-dtype price: real numbers and numeric strings
+    parse; bool/complex/bytes/date/timedelta junk is absent —
+    float()/to_numeric would fabricate 1.0 from True, discard a
+    complex imaginary part, and parse b"2600" as a price."""
+    import datetime as _dt
+
+    if isinstance(v, (bool, np.bool_, complex, np.complexfloating,
+                       bytes, bytearray, _dt.date, _dt.timedelta)):
+        return float("nan")
+    try:
+        return float(v)
+    except (TypeError, ValueError, OverflowError):
+        return float("nan")
+
+
+def coerce_price_array(col: pd.Series) -> np.ndarray:
+    """Column as float array with object-junk rejected (above)."""
+    if col.dtype.kind == "O":
+        return np.array([_price_value(v) for v in col], dtype=float)
+    try:
+        return pd.to_numeric(col, errors="coerce") \
+            .to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return np.full(len(col), np.nan)
+
+
 def _column(df, name: str) -> pd.Series:
     """One column as float; missing/non-numeric is absent (all-NaN),
     never a crash in the live path."""
@@ -18,7 +45,8 @@ def _column(df, name: str) -> pd.Series:
     # complex discards its imaginary part, timedelta -> seconds).
     if not isinstance(col, pd.Series) or col.dtype.kind in "bcmM":
         return pd.Series(np.nan, index=df.index, dtype=float)
-    return pd.to_numeric(col, errors="coerce").astype(float)
+    return pd.Series(coerce_price_array(col), index=df.index,
+                     dtype=float)
 
 
 def _period(period, default: int) -> int:

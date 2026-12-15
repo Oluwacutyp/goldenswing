@@ -14,7 +14,12 @@ are recorded with their bar so a state never "knows" a future outcome.
 """
 from __future__ import annotations
 
+import bisect
+import datetime as _datetime
 import math
+import numbers
+from collections import deque
+from copy import copy as _copy_obj
 from dataclasses import dataclass, replace
 from operator import attrgetter
 
@@ -60,6 +65,57 @@ def _swing_flags(arr, n, kind):
             ok &= v <= arr[n + k:len(arr) - n + k]
     flags[n:-n] = ok
     return flags
+
+
+# Magnitude seam (reader-4a): a geometrically valid bar can still
+# be off the frame's scale — a unit/scale corruption print at 1e6
+# or 0.001 inside a 2600 gold frame minted BOS/FVG/pool and
+# poisoned (or, at 1.6e308, overflow-killed) ATR.  A bar is
+# ABSENT when its whole [low, high] span leaves a generous 5x
+# band around the rolling median of the last 100 ACCEPTED closes
+# (causal: prior bars only; rejected bars never enter the
+# reference, so one poison print cannot drag the scale).  5x is
+# far past any real gold move — a sustained +30% repricing gap
+# and a gradual multi-x drift both pass, the median adapting as
+# accepted closes arrive — while unit errors (x1000, /1e6) die.
+# Bootstrap: scale is unknowable before 5 accepted bars, so the
+# first bars are judged only by the absolute overflow guard
+# (no real instrument prints beyond 1e12 or below 1e-12; those
+# magnitudes overflow ATR arithmetic) and the intra-bar span
+# (high > 5x low in one bar is a corrupt wick, not a market).
+_SCALE_RATIO = 5.0
+_SCALE_WINDOW = 100
+_SCALE_MIN_PRIOR = 5
+_ABS_PRICE_MAX = 1e12
+_ABS_PRICE_MIN = 1e-12
+
+
+def _scale_ok(high, low, close, geom_ok):
+    """Accepted-bar mask: geometry + magnitude seam (above)."""
+    ok = geom_ok & (high <= _ABS_PRICE_MAX) \
+        & (low >= _ABS_PRICE_MIN)
+    with np.errstate(over="ignore", invalid="ignore"):
+        ok &= high <= _SCALE_RATIO * low
+    ok = ok.copy()
+    window: deque = deque()
+    ordered: list = []  # sorted window closes, median is O(1)
+    for t in range(len(close)):
+        if not ok[t]:
+            continue
+        if len(ordered) >= _SCALE_MIN_PRIOR:
+            m = len(ordered) // 2
+            ref = ordered[m] if len(ordered) % 2 else \
+                0.5 * ordered[m - 1] + 0.5 * ordered[m]
+            if high[t] > _SCALE_RATIO * ref \
+                    or low[t] < ref / _SCALE_RATIO:
+                ok[t] = False
+                continue
+        c = float(close[t])
+        window.append(c)
+        bisect.insort(ordered, c)
+        if len(window) > _SCALE_WINDOW:
+            del ordered[bisect.bisect_left(ordered, window.popleft())]
+    return ok
 
 
 def _latest_active(items, n):
@@ -118,14 +174,19 @@ class ReaderConfig:
             # the reader); caps sit far past any real frame.
             return min(iv, hi) if iv >= lo else default
 
-        def _float(v, default, lo):
+        def _float(v, default, lo, hi=None, exclusive=False):
             if isinstance(v, bool):
                 return default
             try:
                 fv = float(v)
             except (TypeError, ValueError, OverflowError):
                 return default
-            return fv if math.isfinite(fv) and fv >= lo else default
+            if not math.isfinite(fv) \
+                    or (fv <= lo if exclusive else fv < lo):
+                return default
+            # Cap: an unbounded merge tolerance fused every pool
+            # on the frame into one level.
+            return min(fv, hi) if hi is not None else fv
 
         return replace(
             self,
@@ -133,14 +194,21 @@ class ReaderConfig:
             atr_period=_int(self.atr_period, d.atr_period, 1, 100_000),
             atr_pct_window=_int(self.atr_pct_window, d.atr_pct_window, 1, 1_000_000),
             range_lookback=_int(self.range_lookback, d.range_lookback, 1, 1_000_000),
+            # Zero displacement thresholds are degenerate, not
+            # "everything counts": disp_body_atr=0 made every bar
+            # a displacement candle, displacement_min=0 minted an
+            # order block on every break.  Zero -> default.
             displacement_min=_float(self.displacement_min,
-                                    d.displacement_min, 0.0),
+                                    d.displacement_min, 0.0,
+                                    exclusive=True),
             ob_search=_int(self.ob_search, d.ob_search, 0, 100_000),
             pool_merge_tol_atr=_float(self.pool_merge_tol_atr,
-                                      d.pool_merge_tol_atr, 0.0),
+                                      d.pool_merge_tol_atr, 0.0,
+                                      hi=2.0),
             max_level_age=_int(self.max_level_age, d.max_level_age, 0),
             max_pool_age=_int(self.max_pool_age, d.max_pool_age, 0),
-            disp_body_atr=_float(self.disp_body_atr, d.disp_body_atr, 0.0),
+            disp_body_atr=_float(self.disp_body_atr, d.disp_body_atr,
+                                 0.0, exclusive=True),
             daily_fractal_n=_int(self.daily_fractal_n, d.daily_fractal_n, 1, 1000),
             daily_ema_period=_int(self.daily_ema_period,
                                   d.daily_ema_period, 1, 100_000),
@@ -190,12 +258,41 @@ class MarketReader:
             # Duplicate OHLC column is ambiguous — absent,
             # never a crash in _col / a guessed series.
             return []
+        def _col(frame, name):
+            s = frame[name]
+            # Numeric dtypes convert identically without the
+            # to_numeric scan (perf3); anything else coerces.
+            if isinstance(s, pd.Series) and s.dtype.kind in "bcmM":
+                # bool/complex/timedelta/datetime prices are
+                # absent — coercion fabricated 1.0 / real part /
+                # seconds as prices.
+                return np.full(len(frame), np.nan)
+            if isinstance(s, pd.Series) \
+                    and s.dtype.kind in "fiu":
+                return s.to_numpy(dtype=float)
+            # Object dtype: elementwise — bool/complex/bytes junk
+            # is absent, numeric strings still parse.
+            return indicators.coerce_price_array(s)
+
+        def _valid_mask(frame):
+            o, h, lo, c = (_col(frame, "open"), _col(frame, "high"),
+                           _col(frame, "low"), _col(frame, "close"))
+            return _scale_ok(h, lo, c, valid_ohlc(o, h, lo, c))
+
         index = df.index
         if isinstance(index, pd.DatetimeIndex):
             index_utc = (index.tz_convert("UTC") if index.tz is not None
                          else index.tz_localize("UTC"))
         elif index.dtype == object:
-            # object index of datetimes (e.g. CSV round-trip)
+            # Object index of datetimes / timestamp strings (e.g.
+            # CSV round-trip) is a clock; ints/floats read as
+            # epoch-ns invented a 1970 clock, and bare dates have
+            # no intraday instant — both absent, never fabricated.
+            for v in index:
+                if isinstance(v, (numbers.Number, bytes, bytearray)) \
+                        or (isinstance(v, _datetime.date)
+                            and not isinstance(v, _datetime.datetime)):
+                    return []
             index_utc = pd.to_datetime(index, utc=True, errors="coerce")
         else:  # numeric / RangeIndex: no clock, no read
             return []
@@ -221,11 +318,20 @@ class MarketReader:
             df.index = index_utc.rename(None)
             df = df.assign(_ts=index_utc) \
                 .sort_values("_ts", kind="stable")
-            # Duplicate timestamps: keep the last read of the
-            # bar (feed convention); two states at one instant
-            # would let the second "know" the first at the
-            # same close.
-            df = df[~df["_ts"].duplicated(keep="last")]
+            # Duplicate timestamps: keep the last VALID read of
+            # the bar (feed convention); a corrupt last copy
+            # (NaN / off-scale) must not erase the valid bar.
+            # Two states at one instant would let the second
+            # "know" the first at the same close.  All copies
+            # corrupt keeps the last (an absent bar).
+            _valid = _valid_mask(df).tolist()
+            _chosen: dict = {}
+            for _pos, _ts in enumerate(df["_ts"]):
+                _prev = _chosen.get(_ts)
+                if _valid[_pos] or _prev is None \
+                        or not _valid[_prev]:
+                    _chosen[_ts] = _pos
+            df = df.iloc[sorted(_chosen.values())]
             index_utc = pd.DatetimeIndex(df["_ts"])
             df = df.drop(columns=["_ts"])
             df.index = index_utc
@@ -233,37 +339,31 @@ class MarketReader:
         if n_bars == 0:
             return []
 
-        def _col(name):
-            s = df[name]
-            # Numeric dtypes convert identically without the
-            # to_numeric scan (perf3); anything else coerces.
-            if isinstance(s, pd.Series) and s.dtype.kind in "bcmM":
-                # bool/complex/timedelta/datetime prices are
-                # absent — coercion fabricated 1.0 / real part /
-                # seconds as prices.
-                return np.full(len(df), np.nan)
-            if isinstance(s, pd.Series) \
-                    and s.dtype.kind in "fiu":
-                return s.to_numpy(dtype=float)
-            return pd.to_numeric(s, errors="coerce") \
-                .to_numpy(dtype=float)
-
-        open_, high, low, close = (_col("open"), _col("high"),
-                                   _col("low"), _col("close"))
+        open_, high, low, close = (_col(df, "open"), _col(df, "high"),
+                                   _col(df, "low"), _col(df, "close"))
         # Corrupt-bar seam: a non-finite / non-positive /
-        # geometrically impossible bar is ABSENT (all-NaN), never
-        # evidence — an inf high minted an inf swing/pool/range,
-        # negative prices flipped trend and minted FVGs, a zero
-        # close dragged the EMA stack.  Clean frames identical.
-        ok = valid_ohlc(open_, high, low, close)
+        # geometrically impossible / off-scale bar is ABSENT
+        # (all-NaN), never evidence — an inf high minted an inf
+        # swing/pool/range, negative prices flipped trend and
+        # minted FVGs, a zero close dragged the EMA stack, a
+        # 1e6 print minted BOS.  Clean frames identical.  A
+        # frame with no valid bar at all is absent data — [],
+        # never a page of fabricated range states.
+        ok = _scale_ok(high, low, close,
+                       valid_ohlc(open_, high, low, close))
+        if not ok.any():
+            return []
         if not ok.all():
             open_ = np.where(ok, open_, np.nan)
             high = np.where(ok, high, np.nan)
             low = np.where(ok, low, np.nan)
             close = np.where(ok, close, np.nan)
-            df = pd.DataFrame(
-                {"open": open_, "high": high, "low": low, "close": close},
-                index=index_utc)
+        # Daily snapshots ALWAYS read the rebuilt float frame:
+        # string prices that parsed valid in the arrays would
+        # otherwise groupby-max lexicographically ("999" > "2600").
+        df = pd.DataFrame(
+            {"open": open_, "high": high, "low": low, "close": close},
+            index=index_utc)
 
         # ATR/body from the extracted arrays (perf3): the
         # canonical atr_series on the identical coerced
@@ -280,6 +380,19 @@ class MarketReader:
             np.isfinite(atr_arr) & (atr_arr > 0), atr_arr, np.nan)
         atr_pct = indicators.rolling_percentile(atr_for_pct,
                                                 cfg.atr_pct_window)
+        # Percentile of a handful of samples is fabrication (the
+        # first finite ATR read 100th percentile, "expanded"):
+        # neutral 50 until the trailing window holds enough
+        # finite ATR samples — 30, or the full window when the
+        # configured window is smaller.
+        _need = min(cfg.atr_pct_window, 30)
+        if _need > 1:
+            _finite_cum = np.concatenate(
+                ([0], np.cumsum(np.isfinite(atr_for_pct))))
+            _starts = np.maximum(
+                0, np.arange(n_bars) - cfg.atr_pct_window + 1)
+            _samples = _finite_cum[1:] - _finite_cum[_starts]
+            atr_pct = np.where(_samples >= _need, atr_pct, 50.0)
         _a = np.where(np.isfinite(atr_arr) & (atr_arr > 0),
                       atr_arr, np.nan)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -321,6 +434,10 @@ class MarketReader:
         atr_pct_list = atr_pct.tolist()
         br_list = br.tolist()
         ok_list = ok.tolist()
+        # EMA stack is absent (0) until 50 valid closes seed the
+        # EMA50 leg — the ewm seed made a 2-bar-old frame read a
+        # full bullish stack.
+        valid_count_list = np.cumsum(ok).tolist()
         ema9_list = ema9.tolist()
         ema21_list = ema21.tolist()
         ema50_list = ema50.tolist()
@@ -631,7 +748,8 @@ class MarketReader:
                     bear_disp_fvg_age=(t - last_bear_disp_fvg) if last_bear_disp_fvg is not None else None,
                     daily_trend=d_trend, daily_bias=d_bias,
                     daily_swing_high=d_sh, daily_swing_low=d_sl,
-                    ema_stack=(1 if ema9_list[t] > ema21_list[t] > ema50_list[t] else
+                    ema_stack=(0 if valid_count_list[t] < 50 else
+                               1 if ema9_list[t] > ema21_list[t] > ema50_list[t] else
                                -1 if ema9_list[t] < ema21_list[t] < ema50_list[t] else 0),
                     flips=flips, cfg=cfg, _range=_range,
                 )
@@ -661,6 +779,14 @@ class MarketReader:
             return {}
         cfg = cfg.sanitized() if isinstance(cfg, ReaderConfig) \
             else ReaderConfig()
+        # Float frame always: string prices groupby-max
+        # lexicographically ("999" > "2600"); object junk is
+        # absent.  read() already passes floats — this keeps
+        # direct callers honest too.
+        df = pd.DataFrame(
+            {c: indicators._column(df, c)
+             for c in ("open", "high", "low", "close")},
+            index=df.index)
         # Last VALID close of the day: a corrupt final bar (NaN
         # after the seam) must not erase the day's close / EMA
         # tilt.  max/min already skip NaN; all-corrupt day = NaN.
@@ -803,9 +929,14 @@ class MarketReader:
         # perf10: sorted()[:6] is exactly nsmallest(6) /
         # nlargest(6) (documented equivalence, stable ties)
         # and measurably faster at pool-candidate sizes.
-        above = sorted(_above_c, key=_POOL_PRICE)[:6]
-        below = sorted(_below_c, key=_POOL_PRICE,
-                       reverse=True)[:6]
+        # Snapshot copies: pools/FVGs/OBs/flips are mutable
+        # running structures — a later sweep/mitigation/merge
+        # must not rewrite an earlier state's lists (aliasing
+        # made history claim swept pools were already swept).
+        above = [_copy_obj(p) for p in
+                 sorted(_above_c, key=_POOL_PRICE)[:6]]
+        below = [_copy_obj(p) for p in
+                 sorted(_below_c, key=_POOL_PRICE, reverse=True)[:6]]
 
         # dealing range from confirmed swings inside the lookback;
         # read() passes its monotonic-deque fronts as _range (a
@@ -856,8 +987,10 @@ class MarketReader:
             pools_below=below,
             last_sweep=last_sweep,
             sweep_age=(t - last_sweep.index) if last_sweep else None,
-            active_fvgs=_latest_active(fvgs, 8),
-            active_obs=_latest_active(obs, 8),
+            active_fvgs=[_copy_obj(g)
+                         for g in _latest_active(fvgs, 8)],
+            active_obs=[_copy_obj(o)
+                        for o in _latest_active(obs, 8)],
             range_high=r_hi,
             range_low=r_lo,
             eq_position=eq,
@@ -878,7 +1011,8 @@ class MarketReader:
             daily_swing_high=daily_swing_high,
             daily_swing_low=daily_swing_low,
             ema_stack=ema_stack,
-            active_flips=[fl for fl in (flips or []) if fl.active],
+            active_flips=[_copy_obj(fl) for fl in (flips or [])
+                          if fl.active],
             session=session,
             killzone=killzone,
             session_high=sess_hi,

@@ -127,14 +127,21 @@ class _Builder:
                 if kind not in ("high", "low") \
                         or not finite_positive(sp.price):
                     continue
-                try:
-                    idx_i, conf_i = int(sp.index), int(sp.confirmed_at)
-                except (TypeError, ValueError, OverflowError):
+                # Exact int stamps only: int("30"), int(True) and
+                # int(30.9) all coerced junk into an anchor.
+                if type(sp.index) is not int \
+                        or type(sp.confirmed_at) is not int:
                     continue
+                idx_i, conf_i = sp.index, sp.confirmed_at
                 key = (kind, idx_i)
                 # Anchor must exist by now: a future anchor with a
                 # past confirmation stamp is lookahead, absent.
-                if idx_i < 0 or conf_i < idx_i:
+                # An anchor at/past the frame end (idx >= len(df))
+                # is a bar that does not exist, whatever the
+                # state's clock claims.
+                if idx_i < 0 or conf_i < idx_i \
+                        or idx_i >= len(self.close) \
+                        or conf_i >= len(self.close):
                     continue
                 if key not in seen and conf_i <= s.index \
                         and idx_i <= s.index:

@@ -29,6 +29,7 @@ import os
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 TF_MINUTES = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60, "M30": 30,
@@ -214,20 +215,26 @@ def sound_bars(frame) -> pd.DataFrame:
                 out[c], errors="coerce").astype("float64")
     except (TypeError, ValueError, OverflowError):
         return frame.iloc[0:0].copy()
-    ok = out[cols].notna().all(axis=1)
+    # Vectorized finite/geometry mask (reader4 slice C): the
+    # per-element .map(math.isfinite) passes were the hot spot on
+    # long M1 frames.  Identical predicate: finite positive OHLC,
+    # high >= low, open/close inside, finite non-negative volume.
+    vals = {c: out[c].to_numpy(dtype="float64") for c in keep}
+    ok = np.ones(len(out), dtype=bool)
     for c in cols:
-        ok &= out[c].map(math.isfinite) & (out[c] > 0)
-    ok &= out["high"] >= out["low"]
-    ok &= out["open"].between(out["low"], out["high"])
-    ok &= out["close"].between(out["low"], out["high"])
-    if "volume" in out.columns:
-        ok &= out["volume"].map(
-            lambda v: math.isfinite(v) and v >= 0)
+        ok &= np.isfinite(vals[c]) & (vals[c] > 0)
+    ok &= vals["high"] >= vals["low"]
+    ok &= (vals["open"] >= vals["low"]) & (vals["open"] <= vals["high"])
+    ok &= (vals["close"] >= vals["low"]) \
+        & (vals["close"] <= vals["high"])
+    if "volume" in vals:
+        ok &= np.isfinite(vals["volume"]) & (vals["volume"] >= 0)
     out = out[ok]
     for c in ("real_volume", "spread"):
-        if c in out.columns and not out[c].map(
-                lambda v: math.isfinite(v) and v >= 0).all():
-            out = out.drop(columns=[c])
+        if c in out.columns:
+            v = vals[c][ok]
+            if not (np.isfinite(v) & (v >= 0)).all():
+                out = out.drop(columns=[c])
     return out
 
 

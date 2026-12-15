@@ -29,6 +29,8 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
+from .swings import bool_param, clean_ohlc, finite_param
+
 _HAS_NUMBA = importlib.util.find_spec("numba") is not None
 if _HAS_NUMBA:
     import numba as nb  # type: ignore[import-untyped]
@@ -190,12 +192,6 @@ class FVGResult:
     inverted: npt.NDArray[np.bool_]
 
 
-def _to_float64(arr: npt.ArrayLike) -> npt.NDArray[np.float64]:
-    """Coerce array-like to 1-D float64 ndarray."""
-    a = np.asarray(arr, dtype=np.float64)
-    if a.ndim != 1:
-        raise ValueError(f"Expected 1-D array, got shape {a.shape}")
-    return a
 
 
 def _compute_mitigation_vectorized(
@@ -255,11 +251,13 @@ def _compute_mitigation_vectorized(
     # Use numba-free vectorized accumulate: iterate reversed with numpy ufunc.accumulate
     # We can compute via: np.minimum.accumulate(low[::-1])[::-1]
     if n > 0:
-        rev_cummin_low[:n] = np.minimum.accumulate(low[::-1])[::-1]
+        rev_cummin_low[:n] = np.minimum.accumulate(
+            np.where(np.isnan(low), np.inf, low)[::-1])[::-1]
     rev_cummax_high = np.empty(n + 1, dtype=np.float64)
     rev_cummax_high[n] = -np.inf
     if n > 0:
-        rev_cummax_high[:n] = np.maximum.accumulate(high[::-1])[::-1]
+        rev_cummax_high[:n] = np.maximum.accumulate(
+            np.where(np.isnan(high), -np.inf, high)[::-1])[::-1]
 
     bullish_indices = np.where(bullish_mask)[0]
     bearish_indices = np.where(bearish_mask)[0]
@@ -322,19 +320,23 @@ def _compute_threshold_mitigation(
     rev_cummin_low = np.empty(n + 1, dtype=np.float64)
     rev_cummin_low[n] = np.inf
     if n > 0:
-        rev_cummin_low[:n] = np.minimum.accumulate(low[::-1])[::-1]
+        rev_cummin_low[:n] = np.minimum.accumulate(
+            np.where(np.isnan(low), np.inf, low)[::-1])[::-1]
     rev_cummax_high = np.empty(n + 1, dtype=np.float64)
     rev_cummax_high[n] = -np.inf
     if n > 0:
-        rev_cummax_high[:n] = np.maximum.accumulate(high[::-1])[::-1]
+        rev_cummax_high[:n] = np.maximum.accumulate(
+            np.where(np.isnan(high), -np.inf, high)[::-1])[::-1]
     rev_cummin_close = np.empty(n + 1, dtype=np.float64)
     rev_cummin_close[n] = np.inf
     if n > 0:
-        rev_cummin_close[:n] = np.minimum.accumulate(close[::-1])[::-1]
+        rev_cummin_close[:n] = np.minimum.accumulate(
+            np.where(np.isnan(close), np.inf, close)[::-1])[::-1]
     rev_cummax_close = np.empty(n + 1, dtype=np.float64)
     rev_cummax_close[n] = -np.inf
     if n > 0:
-        rev_cummax_close[:n] = np.maximum.accumulate(close[::-1])[::-1]
+        rev_cummax_close[:n] = np.maximum.accumulate(
+            np.where(np.isnan(close), -np.inf, close)[::-1])[::-1]
     bull_idx = np.where(bullish)[0]
     bear_idx = np.where(bearish)[0]
     # flag
@@ -426,15 +428,19 @@ def detect_fvg(
         >>> res.bullish
         array([False, False, False, False,  True])
     """
-    h = _to_float64(high)
-    lo = _to_float64(low)
-
-    if h.shape[0] != lo.shape[0]:
-        raise ValueError(f"high and low must have same length: {h.shape[0]} vs {lo.shape[0]}")
-    if min_gap_size is not None and min_gap_size < 0:
-        raise ValueError("min_gap_size must be non-negative")
-    if min_gap_size_pct is not None and min_gap_size_pct < 0:
-        raise ValueError("min_gap_size_pct must be non-negative")
+    min_gap_size = finite_param(min_gap_size, "min_gap_size",
+                                allow_none=True)
+    min_gap_size_pct = finite_param(min_gap_size_pct,
+                                    "min_gap_size_pct",
+                                    allow_none=True)
+    compute_mitigation = bool_param(compute_mitigation,
+                                    "compute_mitigation")
+    arrays = {"high": high, "low": low}
+    if close is not None:
+        arrays["close"] = close
+    cleaned = clean_ohlc(**arrays)
+    h, lo = cleaned["high"], cleaned["low"]
+    cl_clean = cleaned.get("close")
 
     n = h.shape[0]
 
@@ -479,8 +485,13 @@ def detect_fvg(
 
     # NaN-aware: any NaN in the triplet invalidates the gap at i
     # low[i] > high[i-2]  (need valid values)
-    valid_bull = ~(np.isnan(low_current) | np.isnan(high_shift2))
-    valid_bear = ~(np.isnan(high_current) | np.isnan(low_shift2))
+    # All three bars of the triplet must be sound: a corrupt
+    # middle bar used to mint a gap between its neighbours.
+    mid_sound = np.isfinite(h[1:-1]) & np.isfinite(lo[1:-1])
+    valid_bull = ~(np.isnan(low_current) | np.isnan(high_shift2)) \
+        & mid_sound
+    valid_bear = ~(np.isnan(high_current) | np.isnan(low_shift2)) \
+        & mid_sound
 
     raw_bullish = np.zeros(n, dtype=bool)
     raw_bearish = np.zeros(n, dtype=bool)
@@ -580,7 +591,7 @@ def detect_fvg(
         inverted = np.zeros(n, dtype=bool)
         bull_idx = np.where(bullish)[0].astype(np.int64)
         bear_idx = np.where(bearish)[0].astype(np.int64)
-        cl_arr = np.full(n, np.nan, dtype=np.float64) if close is None else _to_float64(close)
+        cl_arr = np.full(n, np.nan, dtype=np.float64) if close is None else cl_clean
         if _HAS_NUMBA and n > 0 and (bull_idx.size > 0 or bear_idx.size > 0):
             # Numba single scan for all thresholds (mit, CE50, full, inverted) — O(n + g*avg_dist) with early break
             if bull_idx.size > 0:

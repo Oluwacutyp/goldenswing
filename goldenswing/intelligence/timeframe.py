@@ -24,6 +24,7 @@ import pandas as pd
 
 from .data import (
     NINE_TFS,
+    TF_MINUTES,
     closed_bars,
     exact_int,
     finite_number,
@@ -124,51 +125,95 @@ class TimeframeState:
                 f"ATR {self.atr:.2f}, {len(self.swings)} swings")
 
 
-def _atr(frame: pd.DataFrame, n: int = 14) -> float:
+def _atr(frame: pd.DataFrame, n: int = 14, _clean: bool = False,
+         dropped=None) -> float:
     n = exact_int(n, 1, 10000)
-    frame = sound_bars(frame)
+    if not _clean:
+        frame = sound_bars(frame)
     if not len(frame) or n is None:
         return 0.0
     high, low, close = frame["high"], frame["low"], frame["close"]
     prev = close.shift(1)
     tr = pd.concat([(high - low).abs(), (high - prev).abs(),
                     (low - prev).abs()], axis=1).max(axis=1)
+    if dropped is not None and len(dropped):
+        # A corrupt bar dropped between prev and this bar: the
+        # prev close is not this bar's predecessor, so the true
+        # range is the bar's own range, never a jump across the
+        # compressed gap.
+        idx = frame.index.asi8
+        d = dropped.asi8
+        spans = np.searchsorted(d, idx, side="left") \
+            > np.searchsorted(d, np.r_[idx[:1], idx[:-1]],
+                              side="right")
+        spans[0] = False
+        if spans.any():
+            tr = tr.copy()
+            tr.iloc[spans] = (high - low).abs().iloc[spans]
     val = float(tr.tail(n).mean())
     return val if math.isfinite(val) else 0.0
 
 
 def _swings(frame: pd.DataFrame, window: int = 3,
-            limit: int = 8) -> list[dict]:
+            limit: int = 8, _clean: bool = False,
+            dropped=None) -> list[dict]:
     """Pivot swings: a bar whose high (low) is strictly beyond
     every other bar ``window`` either side.  Strictness matters:
     a flat frame has no swings, not both sides at one price.
-    Exact bar time + price; junk window/limit = absent."""
+    Exact bar time + price; junk window/limit = absent.
+
+    Vectorized (reader4 slice C): the per-bar pandas concat loop
+    cost ~10s on an 8000-bar M1 frame.  Strictly beyond every
+    other bar in the window == the unique window extremum at the
+    centre, so sliding-window max/min + extremum count is exact
+    parity, ties included.  A window spanning a dropped corrupt
+    bar (``dropped`` timestamps) mints nothing: dropping the bar
+    must not compress its neighbours into adjacency."""
     window = exact_int(window, 1, 1000)
     limit = exact_int(limit, 1, 1000)
-    frame = sound_bars(frame)
-    if window is None or limit is None or not len(frame):
+    if not _clean:
+        frame = sound_bars(frame)
+    if window is None or limit is None or len(frame) < 2 * window + 1:
         return []
-    highs, lows = frame["high"], frame["low"]
+    from numpy.lib.stride_tricks import sliding_window_view
+    highs = frame["high"].to_numpy(dtype=float)
+    lows = frame["low"].to_numpy(dtype=float)
+    width = 2 * window + 1
+    hw = sliding_window_view(highs, width)
+    lw = sliding_window_view(lows, width)
+    h_max = hw.max(axis=1)
+    l_min = lw.min(axis=1)
+    centre_h = highs[window:-window]
+    centre_l = lows[window:-window]
+    is_high = (centre_h == h_max) \
+        & ((hw == h_max[:, None]).sum(axis=1) == 1)
+    is_low = (centre_l == l_min) \
+        & ((lw == l_min[:, None]).sum(axis=1) == 1)
+    if dropped is not None and len(dropped):
+        idx = frame.index.asi8
+        d = dropped.asi8
+        left = idx[:len(idx) - 2 * window]
+        right = idx[2 * window:]
+        spans = np.searchsorted(d, right, side="right") \
+            > np.searchsorted(d, left, side="left")
+        is_high &= ~spans
+        is_low &= ~spans
     out: list[dict] = []
-    for i in range(window, len(frame) - window):
-        h = highs.iloc[i]
-        l = lows.iloc[i]
-        others_h = pd.concat([highs.iloc[i - window:i],
-                              highs.iloc[i + 1:i + window + 1]])
-        others_l = pd.concat([lows.iloc[i - window:i],
-                              lows.iloc[i + 1:i + window + 1]])
-        if h > others_h.max():
-            out.append({"ts": frame.index[i], "price": float(h),
-                        "kind": "high"})
-        if l < others_l.min():
-            out.append({"ts": frame.index[i], "price": float(l),
-                        "kind": "low"})
+    for j in np.where(is_high | is_low)[0]:
+        i = int(j) + window
+        if is_high[j]:
+            out.append({"ts": frame.index[i],
+                        "price": float(highs[i]), "kind": "high"})
+        if is_low[j]:
+            out.append({"ts": frame.index[i],
+                        "price": float(lows[i]), "kind": "low"})
     # Most recent first, cap the count.
     out.sort(key=lambda s: s["ts"], reverse=True)
     return out[:limit]
 
 
-def _structure(frame: pd.DataFrame, swings: list[dict]) -> str:
+def _structure(frame: pd.DataFrame, swings: list[dict],
+               _clean: bool = False) -> str:
     """Structure from the timeframe's OWN swings: rising swing highs
     + rising swing lows = uptrend; falling = downtrend; else range
     or unclear."""
@@ -193,11 +238,12 @@ def _structure(frame: pd.DataFrame, swings: list[dict]) -> str:
             return "downtrend"
         return "range"
     # Fall back to the slope of recent closes.
-    frame = sound_bars(frame)
+    if not _clean:
+        frame = sound_bars(frame)
     closes = frame["close"].tail(20) if len(frame) else frame.get("close", [])
     if len(closes) >= 10:
         slope = float(np.polyfit(np.arange(len(closes)), closes, 1)[0])
-        atr = _atr(frame)
+        atr = _atr(frame, _clean=_clean)
         if not math.isfinite(slope) or atr <= 0:
             return "unclear"
         if slope > 0.15 * atr:
@@ -207,9 +253,11 @@ def _structure(frame: pd.DataFrame, swings: list[dict]) -> str:
     return "unclear"
 
 
-def _regime(frame: pd.DataFrame, atr: float, structure: str) -> str:
+def _regime(frame: pd.DataFrame, atr: float, structure: str,
+            _clean: bool = False) -> str:
     """Regime from the timeframe's OWN volatility + displacement."""
-    frame = sound_bars(frame)
+    if not _clean:
+        frame = sound_bars(frame)
     atr_f = finite_number(atr)
     if not len(frame) or atr_f is None or atr_f <= 0 \
             or structure not in STRUCTURES:
@@ -244,6 +292,38 @@ def _levels(swings: list[dict]) -> list[dict]:
     return levels
 
 
+def _dropped_closed(raw, frame: pd.DataFrame, timeframe: str,
+                    as_of: pd.Timestamp):
+    """Timestamps of closed bars ``sound_bars`` dropped as corrupt,
+    plus how many fell in the last 64 closed bars.
+
+    A dropped corrupt bar compresses time: its neighbours become
+    adjacent in every window.  That read is a ``gap``, never
+    dressed as ``ok`` — but only when the drop is inside the
+    recent analysis window; an ancient corrupt bar does not
+    poison a clean recent read.  Genuinely missing rows are NOT
+    counted: a spacing gap is indistinguishable from the daily
+    break / weekend closure without a market calendar."""
+    empty = pd.DatetimeIndex([], tz="UTC")
+    if not isinstance(raw, pd.DataFrame) or not len(raw) \
+            or not isinstance(raw.index, pd.DatetimeIndex) \
+            or raw.index.tz is None \
+            or not raw.index.is_monotonic_increasing \
+            or raw.index.has_duplicates or raw.index.isna().any():
+        return empty, 0
+    try:
+        index = raw.index.tz_convert("UTC")
+    except Exception:  # noqa: BLE001 — unconvertible clock absent
+        return empty, 0
+    closed_idx = index[index + pd.Timedelta(
+        minutes=TF_MINUTES[timeframe]) <= as_of]
+    if not len(closed_idx):
+        return empty, 0
+    dropped = closed_idx.difference(frame.index)
+    recent_start = closed_idx[-min(64, len(closed_idx))]
+    return dropped, int((dropped >= recent_start).sum())
+
+
 def get_timeframe_snapshot(
         symbol: str, timeframe: str, as_of: pd.Timestamp,
         frames: dict[str, pd.DataFrame] | None = None,
@@ -272,25 +352,33 @@ def get_timeframe_snapshot(
             source=SOURCE_BY_TF[timeframe],
             provenance="no sound closed bars at or before as_of")
     last_ts = frame.index[-1]
-    atr = _atr(frame)
-    swings = _swings(frame)
-    structure = _structure(frame, swings)
-    regime = _regime(frame, atr, structure)
+    dropped, corrupt_recent = _dropped_closed(
+        raw, frame, timeframe, as_of)
+    # sound_bars runs once (inside closed_bars): every reader
+    # below works on the already-sound frame.
+    atr = _atr(frame, _clean=True, dropped=dropped)
+    swings = _swings(frame, _clean=True, dropped=dropped)
+    structure = _structure(frame, swings, _clean=True)
+    regime = _regime(frame, atr, structure, _clean=True)
     # Stale is reported, never dressed as ok: a 2020 frame read at
     # a 2026 as_of is a stale read (relationships then claim
     # nothing from it), however clean its bars are.
     stale = is_stale(last_ts, timeframe, as_of)
+    gap = corrupt_recent > 0
     provenance = (f"atr14, pivot-window 3, structure from own swings; "
                   f"bars {len(frame)}, source {SOURCE_BY_TF[timeframe]}"
                   + (f"; STALE last bar {last_ts} vs as_of {as_of}"
-                     if stale else ""))
+                     if stale else "")
+                  + (f"; GAP {corrupt_recent} corrupt bar(s) dropped "
+                     f"in last 64 closed bars, time compressed"
+                     if gap else ""))
     return TimeframeState(
         symbol=symbol, timeframe=timeframe, as_of=as_of,
         last_close_ts=last_ts, last_close=float(frame["close"].iloc[-1]),
         structure=structure, regime=regime, atr=atr,
         swings=tuple(swings), levels=tuple(_levels(swings)),
         n_bars=len(frame),
-        data_quality="stale" if stale else "ok",
+        data_quality="stale" if stale else "gap" if gap else "ok",
         source=SOURCE_BY_TF[timeframe], provenance=provenance)
 
 

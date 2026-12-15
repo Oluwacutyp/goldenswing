@@ -21,6 +21,15 @@ adaptations:
   numba path required a close beyond the far edge. Here IFVG always
   means close-through; no closes, no IFVG claim.
 * Docstring module paths renamed.
+* Input validation (reader4 slice C): corrupt bar = absent, never
+  evidence.  Non-finite / non-positive / string / bool / impossible
+  OHLC is NaN in every detector (an inf high minted a swing and a
+  BOS level upstream); junk parameters and non-bool injected masks
+  are a named ``ValueError``; flat windows fabricate no swings in
+  any tie mode (``tie="all"`` gained the prominence requirement);
+  the default tie is ``"first"``; a NaN bar no longer re-arms a
+  broken structure level.  Detector definitions on sound bars are
+  unchanged.
 
 Detector logic is otherwise byte-faithful, so
 :mod:`goldenswing.smc_reference.crosscheck` measures GS's detectors

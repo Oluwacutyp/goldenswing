@@ -55,7 +55,9 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
     out: list[ZonesState] = []
 
     for t in range(n):
-        atr_ok = finite_positive(states[t].atr)
+        # A bool ATR is junk, not a 1.0 ruler.
+        atr_ok = finite_positive(states[t].atr) \
+            and not isinstance(states[t].atr, bool)
         atr_t = states[t].atr if atr_ok else float("nan")
 
         # ---- update live zones with bar t ------------------------------
@@ -87,7 +89,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
             d = 1 if body > 0 else -1
             base: list[int] = []
             j = t - 1
-            while j >= 0 and len(base) < cfg.sd_base_max_bars:
+            while j >= 0 and len(base) < cfg.sd_base_max_bars \
+                    and a["valid"][j]:
                 # Warm-up bars carry no Wilder ATR yet; judge the
                 # base against the departure bar's ATR (the ruler
                 # that qualified the departure), never 1e-9 —
@@ -95,6 +98,7 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                 # could form in the first ATR window.
                 # > 1e-9 excludes the reader's warm-up ATR sentinel
                 b_atr = states[j].atr if finite_positive(states[j].atr) \
+                    and not isinstance(states[j].atr, bool) \
                     and states[j].atr > 1e-9 else atr_t
                 if abs(close[j] - open_[j]) <= cfg.sd_base_body_atr * b_atr:
                     base.append(j)
@@ -109,8 +113,11 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                 approach_ok = True
                 ref = base[-1] - cfg.sd_pre_bars   # oldest base bar - pre
                 if ref >= 0:
-                    approach_ok = (close[ref] > base_hi) if d == 1 \
-                        else (close[ref] < base_lo)
+                    # A corrupt approach bar is no evidence the
+                    # base was approached from the far side.
+                    approach_ok = bool(a["valid"][ref]) and (
+                        (close[ref] > base_hi) if d == 1
+                        else (close[ref] < base_lo))
                 overlap = any(
                     z.direction == d
                     and min(z.top, base_hi) - max(z.bottom, base_lo)

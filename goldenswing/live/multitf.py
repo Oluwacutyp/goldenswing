@@ -173,26 +173,79 @@ def get_preset(name: str) -> TimeframeConfig:
 
 
 # ------------------------------------------------------------- indicators
+def _ohlc_arrays(bars):
+    """(open, high, low, close, valid) float arrays, or None.
+
+    ``valid`` is the geometry mask: finite, positive, and
+    high >= max(open, close) >= min(open, close) >= low.  A
+    geometrically impossible bar (inverted, inf, close outside
+    its own range) is absent data — geometry-blind reads turned
+    one such bar into a giant ATR and a giant zone.  Bool/string
+    columns are junk types, never coerced prices."""
+    if not isinstance(bars, pd.DataFrame) or len(bars) == 0:
+        return None
+    cols = []
+    for name in ("open", "high", "low", "close"):
+        if name not in bars.columns \
+                or bars.columns.duplicated().any():
+            return None
+        arr = np.asarray(bars[name])
+        if arr.dtype.kind not in "fiu":
+            return None
+        cols.append(arr.astype(float))
+    open_, high, low, close = cols
+    valid = (np.isfinite(open_) & np.isfinite(high)
+             & np.isfinite(low) & np.isfinite(close)
+             & (open_ > 0) & (high > 0) & (low > 0) & (close > 0)
+             & (high >= np.maximum(open_, close))
+             & (low <= np.minimum(open_, close)))
+    # Close-geometry only (high >= close >= low): the shape /
+    # last-close reads judge the close against its range; the
+    # strict mask above (open included) governs ATR.
+    valid_close = (np.isfinite(high) & np.isfinite(low)
+                   & np.isfinite(close) & (high > 0)
+                   & (low > 0) & (close > 0)
+                   & (high >= close) & (low <= close))
+    return open_, high, low, close, valid, valid_close
+
+
 def atr14(bars: pd.DataFrame, period: int = 14) -> float:
     """Wilder's ATR (textbook seeding) at the last bar.
 
     Canonical: ``goldenswing.live.atr.atr_series``.  Returns 0.0 when
     the frame is too short to measure.  ATR is CONTEXT only — it
-    sizes gates and buffers, never triggers.
-    """
-    if len(bars) < 2:
+    sizes gates and buffers, never triggers.  Corrupt bars are
+    masked absent on BOTH paths: the short-frame mean-TR form
+    previously read an inf/inverted bar straight into an
+    inf/giant ATR (and a giant zone band downstream)."""
+    if isinstance(period, bool) \
+            or not isinstance(period, (int, np.integer)) \
+            or period < 1:
         return 0.0
-    high = bars["high"].to_numpy(dtype=float)
-    low = bars["low"].to_numpy(dtype=float)
-    close = bars["close"].to_numpy(dtype=float)
+    got = _ohlc_arrays(bars)
+    if got is None or len(bars) < 2:
+        return 0.0
+    _open, high, low, close, _strict, valid = got
+    # ATR reads high/low/close only: mask on close-geometry
+    # (inverted/inf/close-outside), the terms that can mint a
+    # giant true range.  Open is not an ATR input.
+    if not valid.all():
+        high = np.where(valid, high, np.nan)
+        low = np.where(valid, low, np.nan)
+        close = np.where(valid, close, np.nan)
     if len(close) < period:
         prev_close = np.concatenate([[close[0]], close[:-1]])
         tr = np.maximum(high - low,
                         np.maximum(np.abs(high - prev_close),
                                    np.abs(low - prev_close)))
-        return float(np.mean(tr))
+        # A true range needs this bar AND the previous close
+        # geometrically sound; corrupt neighbours are absent.
+        sound = valid & np.concatenate([[valid[0]], valid[:-1]])
+        tr = tr[sound & np.isfinite(tr)]
+        return float(np.mean(tr)) if len(tr) else 0.0
     from .atr import atr_series as _canonical_atr_series
-    return float(_canonical_atr_series(high, low, close, period)[-1])
+    out = float(_canonical_atr_series(high, low, close, period)[-1])
+    return out if np.isfinite(out) and out > 0 else 0.0
 
 
 def _as_float(value, bars: pd.DataFrame | None = None) -> float:
@@ -202,12 +255,17 @@ def _as_float(value, bars: pd.DataFrame | None = None) -> float:
         if bars is None:
             return 0.0
         return atr14(bars)
+    if isinstance(value, bool):
+        return 0.0
     if isinstance(value, (pd.Series, np.ndarray, list, tuple)):
-        arr = np.asarray(value, dtype=float)
-        if arr.size == 0:
+        arr = np.asarray(value)
+        if arr.size == 0 or arr.dtype.kind not in "fiu":
             return 0.0
-        return float(arr[-1])
-    return float(value)
+        return float(arr.astype(float)[-1])
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 # ------------------------------------------------------------------ swings
@@ -222,10 +280,17 @@ def find_swings(high, low, n: int) -> tuple[list[tuple[int, float]],
     a swing: no lookahead, by construction.  Vectorised (rolling
     max/min on both sides); ties are never swings.
     """
-    if n < 1:
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
+            or n < 1:
         raise ValueError(f"swing_n must be >= 1 (got {n})")
-    h = np.asarray(high, dtype=float)
-    lo = np.asarray(low, dtype=float)
+    h_raw, lo_raw = np.asarray(high), np.asarray(low)
+    if h_raw.dtype.kind not in "fiu" \
+            or lo_raw.dtype.kind not in "fiu":
+        return [], []
+    h = h_raw.astype(float)
+    lo = lo_raw.astype(float)
+    if h.ndim != 1 or lo.ndim != 1:
+        return [], []
     m = len(h)
     if m != len(lo) or m < 2 * n + 1:
         return [], []
@@ -248,7 +313,12 @@ def find_swings(high, low, n: int) -> tuple[list[tuple[int, float]],
         # positive price and every bar in the confirmation window
         # finite (a rolling agg skips NaN/inf neighbours, which
         # would otherwise confirm a swing on corrupt evidence).
-        finite = (np.isfinite(s) & (s > 0)).astype(np.int64)
+        # Geometry: a bar whose high sits below its low is
+        # corrupt on BOTH series — its "swing high" below its
+        # own low minted a level nobody traded.
+        finite = (np.isfinite(s) & (s > 0)
+                  & np.isfinite(h) & np.isfinite(lo)
+                  & (h >= lo)).astype(np.int64)
         prefix = np.concatenate(([0], np.cumsum(finite)))
         centres = np.arange(n, m - n)
         mask &= (prefix[centres + n + 1]
@@ -268,6 +338,11 @@ def _last_bar_shape(bars: pd.DataFrame, atr_v: float) -> dict:
     ``body_mult`` is inf when the 20-bar average body is zero and
     this bar has a body, 0.0 when neither has one.
     """
+    got = _ohlc_arrays(bars)
+    if got is None or not got[5][-1]:
+        return {"body": 0.0, "range": 0.0, "wick": 0.0,
+                "body_wick": 0.0, "avg_body": 0.0, "body_mult": 0.0,
+                "body_atr": 0.0, "body_range": 0.0}
     last = bars.iloc[-1]
     ohlc = [float(last[k]) for k in ("open", "high", "low", "close")]
     if not all(np.isfinite(v) and v > 0 for v in ohlc):
@@ -278,9 +353,10 @@ def _last_bar_shape(bars: pd.DataFrame, atr_v: float) -> dict:
     body = abs(float(last["close"]) - float(last["open"]))
     rng = float(last["high"]) - float(last["low"])
     wick = max(rng - body, 0.0)
-    prior = bars.iloc[:-1]
-    bodies = (prior["close"] - prior["open"]).abs()
-    avg_body = float(bodies.tail(20).mean()) if len(bodies) else 0.0
+    _o, _h, _l, _c, _strict, _valid = got
+    bodies = np.abs(_c[:-1] - _o[:-1])
+    bodies = bodies[_valid[:-1]][-20:]
+    avg_body = float(np.mean(bodies)) if len(bodies) else 0.0
     if avg_body > 0:
         body_mult = body / avg_body
     elif body > 0:
@@ -329,7 +405,12 @@ def fib_levels_from_range(high: float, low: float) -> list:
     levels on every TF.  Returns [(fraction, price)] in fraction
     order.  A flat range yields [] (no levels to draw).
     """
-    if high is None or low is None:
+    if high is None or low is None \
+            or isinstance(high, bool) or isinstance(low, bool):
+        return []
+    try:
+        high, low = float(high), float(low)
+    except (TypeError, ValueError):
         return []
     if not (np.isfinite(high) and np.isfinite(low)) or low <= 0:
         return []
@@ -400,18 +481,24 @@ def preset_for_frame(frame: pd.DataFrame) -> TimeframeConfig:
 def _level(value) -> float | None:
     """A swing level: scalar -> itself; list of (idx, price) pairs or
     prices -> the LAST entry (most recent)."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (list, tuple)):
         if not value:
             return None
         last = value[-1]
-        if isinstance(last, (list, tuple)):
-            value = float(last[-1])
-        else:
-            value = float(last)
+        try:
+            if isinstance(last, (list, tuple)):
+                value = float(last[-1])
+            else:
+                value = float(last)
+        except (TypeError, ValueError, IndexError):
+            return None
     else:
-        value = float(value)
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
     # A corrupt level is no level: inf/NaN/non-positive never
     # anchors a break (or an invalidation downstream).
     return value if np.isfinite(value) and value > 0 else None
@@ -640,7 +727,11 @@ def evaluate_bias_detail(bias_bars: pd.DataFrame, *, swing_n: int = 3,
         return {"bias": 0, "detail": "no bars",
                 "base_bias": 0, "overturn": 0, "overturn_kind": None,
                 "base_detail": "no bars"}
-    highs, lows = find_swings(bias_bars["high"], bias_bars["low"], swing_n)
+    try:
+        highs, lows = find_swings(bias_bars["high"],
+                                  bias_bars["low"], swing_n)
+    except Exception:  # noqa: BLE001 — unreadable frame, no bias
+        highs, lows = [], []
     if len(highs) < 2 or len(lows) < 2:
         return {"bias": 0, "detail": "fewer than 2 swings per side",
                 "base_bias": 0, "overturn": 0, "overturn_kind": None,
@@ -793,10 +884,22 @@ def check_vetoes(multitf_bars: dict[str, pd.DataFrame],
 
 
 # ------------------------------------------------------------------ zones
-def _zone(kind: str, level: float, index: int, atr: float) -> dict:
+def _zone(kind: str, level: float, index: int, atr: float) -> dict | None:
+    if isinstance(level, bool) or isinstance(atr, bool):
+        return None
+    try:
+        level, atr = float(level), float(atr)
+    except (TypeError, ValueError):
+        return None
     half = 0.5 * atr
-    return {"kind": kind, "level": float(level),
-            "top": float(level + half), "bottom": float(level - half),
+    top, bottom = level + half, level - half
+    if not (np.isfinite(level) and level > 0
+            and np.isfinite(atr) and atr > 0
+            and np.isfinite(top) and np.isfinite(bottom)
+            and bottom > 0):
+        return None
+    return {"kind": kind, "level": level,
+            "top": top, "bottom": bottom,
             "index": int(index)}
 
 
@@ -811,19 +914,26 @@ def zones_by_side(zone_bars: pd.DataFrame, *,
     no confirmed swing (or ATR is unmeasurable).
     """
     atr = atr14(zone_bars)
-    highs, lows = find_swings(zone_bars["high"], zone_bars["low"], swing_n)
+    try:
+        highs, lows = find_swings(zone_bars["high"],
+                                  zone_bars["low"], swing_n)
+    except Exception:  # noqa: BLE001 — unreadable frame, no zones
+        return {"support": None, "resistance": None, "nearest": None}
     support = _zone("support", lows[-1][1], lows[-1][0], atr) \
         if lows and atr > 0 else None
     resistance = _zone("resistance", highs[-1][1], highs[-1][0], atr) \
         if highs and atr > 0 else None
     nearest = None
-    if support is not None and resistance is not None:
-        last_close = float(zone_bars["close"].iloc[-1])
+    got = _ohlc_arrays(zone_bars)
+    last_close = float(got[3][-1]) if got is not None \
+        and got[5][-1] else float("nan")
+    if support is not None and resistance is not None \
+            and np.isfinite(last_close):
         nearest = support if abs(support["level"] - last_close) <= \
             abs(resistance["level"] - last_close) else resistance
-    elif support is not None:
+    elif support is not None and resistance is None:
         nearest = support
-    elif resistance is not None:
+    elif resistance is not None and support is None:
         nearest = resistance
     return {"support": support, "resistance": resistance, "nearest": nearest}
 
@@ -858,11 +968,12 @@ def poi_for_direction(zone_bars: pd.DataFrame, direction: int, *,
     if direction == 0:
         return None
     atr = atr14(zone_bars)
-    if atr <= 0 or not len(zone_bars):
+    got = _ohlc_arrays(zone_bars)
+    if atr <= 0 or got is None or not got[5][-1]:
         return None
     highs, lows = find_swings(zone_bars["high"], zone_bars["low"],
                               swing_n)
-    last_close = float(zone_bars["close"].iloc[-1])
+    last_close = float(got[3][-1])
     if direction < 0:
         for idx, level in reversed(highs):
             if float(level) >= last_close:

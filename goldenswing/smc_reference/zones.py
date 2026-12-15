@@ -19,7 +19,16 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
-from .swings import detect_swings, resolve_confirm_lag, shift_forward
+from .swings import (
+    clean_mask,
+    clean_ohlc,
+    detect_swings,
+    exact_param_int,
+    finite_param,
+    resolve_confirm_lag,
+    shift_forward,
+    validate_tie,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,11 +62,6 @@ class ZoneResult:
     in_ote: npt.NDArray[np.bool_]
 
 
-def _to_f(a: npt.ArrayLike) -> npt.NDArray[np.float64]:
-    arr = np.asarray(a, dtype=np.float64)
-    if arr.ndim != 1:
-        raise ValueError(f"Expected 1-D, got {arr.shape}")
-    return arr
 
 
 def _ffill_last_swing(mask: npt.NDArray[np.bool_], price: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -76,7 +80,7 @@ def detect_zones(
     close: npt.ArrayLike,
     window_size: int = 2,
     eq_threshold: float = 0.02,
-    tie: str = "all",
+    tie: str = "first",
     swing_high: npt.NDArray[np.bool_] | None = None,
     swing_low: npt.NDArray[np.bool_] | None = None,
     confirm_lag: int | None = None,
@@ -100,21 +104,21 @@ def detect_zones(
     Returns:
         ZoneResult
     """
-    h = _to_f(high); lo = _to_f(low); cl = _to_f(close)
-    n = h.shape[0]
-    if not (lo.shape[0]==n and cl.shape[0]==n):
-        raise ValueError("high, low, close must same length")
-    if window_size < 1:
-        raise ValueError("window_size >=1")
-    if tie not in ("all", "first", "strict"):
-        raise ValueError(f"tie must be 'all','first','strict', got {tie}")
+    window_size = exact_param_int(window_size, "window_size", 1)
+    eq_threshold = finite_param(eq_threshold, "eq_threshold")
+    tie = validate_tie(tie)
+    resolve_confirm_lag(confirm_lag, window_size,
+                        injected=swing_high is not None)
     if (swing_high is None) ^ (swing_low is None):
         raise ValueError("Either both swing_high and swing_low must be provided or neither")
+    cleaned = clean_ohlc(high=high, low=low, close=close)
+    h, lo, cl = cleaned["high"], cleaned["low"], cleaned["close"]
+    n = h.shape[0]
     if swing_high is not None and swing_low is not None:
-        sh_inj = np.asarray(swing_high, dtype=bool)
-        sl_inj = np.asarray(swing_low, dtype=bool)
-        if sh_inj.shape[0] != n or sl_inj.shape[0] != n:
-            raise ValueError("swing_high/swing_low must match input length")
+        sh_inj = clean_mask(swing_high, "swing_high", n) \
+            & np.isfinite(h)
+        sl_inj = clean_mask(swing_low, "swing_low", n) \
+            & np.isfinite(lo)
     else:
         sh_inj = None
         sl_inj = None
@@ -132,7 +136,7 @@ def detect_zones(
     shift = max(1, resolve_confirm_lag(confirm_lag, window_size, injected=sh_inj is not None))
     rh = shift_forward(sh, shift)
     rl = shift_forward(sl, shift)
-    valid = ~np.isnan(rh) & ~np.isnan(rl) & ~np.isnan(cl) & (rh > rl)
+    valid = np.isfinite(rh) & np.isfinite(rl) & np.isfinite(cl) & (rh > rl)
     eq = np.full(n, np.nan, dtype=np.float64)
     eq[valid] = (rh[valid] + rl[valid]) / 2.0
     # range size for threshold

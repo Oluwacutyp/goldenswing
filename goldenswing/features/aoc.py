@@ -99,8 +99,33 @@ _FAMILY_TUPLES = tuple(
     for mask in range(256))
 
 
+def _pos_num(x) -> bool:
+    """Finite positive real, never bool/string: a junk level is
+    absent, and isfinite("4000") must not crash the harvest."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) \
+        and math.isfinite(x) and x > 0
+
+
+def _member_ok(m) -> bool:
+    """A cluster member with a real price and POSITIVE weight
+    and recency: a negative-weight member subtracted from the
+    concentration score and dragged the centre — it is not
+    evidence of concentration at all."""
+    try:
+        return _pos_num(m.price) and _pos_num(m.weight) \
+            and _pos_num(m.recency)
+    except AttributeError:
+        return False
+
+
 def _recency(age: int, half_life: float) -> float:
     # half_life 0 crashed, negative made recency explode past 1
+    if isinstance(half_life, bool) or isinstance(age, bool):
+        return 0.5
+    try:
+        half_life = float(half_life)
+    except (TypeError, ValueError):
+        return 0.5
     if not math.isfinite(half_life) or half_life <= 0:
         return 0.5
     try:
@@ -164,22 +189,22 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
                     tmpl = tpl[oid]
                 except KeyError:
                     strength = pool.strength
-                    strength = strength if isfinite(strength) else 1
+                    strength = strength if _pos_num(strength) else 1
                     price = pool.price
                     weight = _POOL_W + _POOL_STRENGTH_W * max(
                         1, strength)
                     tmpl = (float(price), weight,
                             pool.created_at) if (
-                        isfinite(price) and price > 0
+                        _pos_num(price)
                         and isfinite(weight) and weight >= 0) else None
                     tpl[oid] = tmpl
             else:
                 strength = pool.strength
-                strength = strength if isfinite(strength) else 1
+                strength = strength if _pos_num(strength) else 1
                 price = pool.price
                 weight = _POOL_W + _POOL_STRENGTH_W * max(1, strength)
                 tmpl = (float(price), weight, pool.created_at) if (
-                    isfinite(price) and price > 0
+                    _pos_num(price)
                     and isfinite(weight) and weight >= 0) else None
             if tmpl is None:
                 continue
@@ -225,20 +250,24 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             try:
                 tmpl = tpl[oid]
             except KeyError:
-                price = 0.5 * (z.top + z.bottom)
+                price = z.bottom + 0.5 * (z.top - z.bottom) \
+                    if _pos_num(z.top) and _pos_num(z.bottom) \
+                    and z.top >= z.bottom else float("nan")
                 tmpl = (float(price),
                         _ZONE_FRESH_W if z.freshness == "fresh"
                         else _ZONE_TESTED_W,
                         z.created_at) if (
-                    isfinite(price) and price > 0) else None
+                    _pos_num(price)) else None
                 tpl[oid] = tmpl
         else:
-            price = 0.5 * (z.top + z.bottom)
+            price = z.bottom + 0.5 * (z.top - z.bottom) \
+                if _pos_num(z.top) and _pos_num(z.bottom) \
+                and z.top >= z.bottom else float("nan")
             tmpl = (float(price),
                     _ZONE_FRESH_W if z.freshness == "fresh"
                     else _ZONE_TESTED_W,
                     z.created_at) if (
-                isfinite(price) and price > 0) else None
+                _pos_num(price)) else None
         if tmpl is None:
             continue
         price, weight, created_at = tmpl
@@ -284,14 +313,18 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             try:
                 tmpl = tpl[oid]
             except KeyError:
-                price = 0.5 * (ob.top + ob.bottom)
+                price = ob.bottom + 0.5 * (ob.top - ob.bottom) \
+                    if _pos_num(ob.top) and _pos_num(ob.bottom) \
+                    and ob.top >= ob.bottom else float("nan")
                 tmpl = (float(price), _OB_W, ob.created_at) if (
-                    isfinite(price) and price > 0) else None
+                    _pos_num(price)) else None
                 tpl[oid] = tmpl
         else:
-            price = 0.5 * (ob.top + ob.bottom)
+            price = ob.bottom + 0.5 * (ob.top - ob.bottom) \
+                if _pos_num(ob.top) and _pos_num(ob.bottom) \
+                and ob.top >= ob.bottom else float("nan")
             tmpl = (float(price), _OB_W, ob.created_at) if (
-                isfinite(price) and price > 0) else None
+                _pos_num(price)) else None
         if tmpl is None:
             continue
         price, weight, created_at = tmpl
@@ -337,12 +370,12 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
             except KeyError:
                 price = g.midpoint
                 tmpl = (float(price), _FVG_W, g.created_at) if (
-                    isfinite(price) and price > 0) else None
+                    _pos_num(price)) else None
                 tpl[oid] = tmpl
         else:
             price = g.midpoint
             tmpl = (float(price), _FVG_W, g.created_at) if (
-                isfinite(price) and price > 0) else None
+                _pos_num(price)) else None
         if tmpl is None:
             continue
         price, weight, created_at = tmpl
@@ -402,8 +435,15 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         if tmpl is None:
             continue
         anchor_price, slope, anchor_index, weight, created_at = tmpl
+        if not _pos_num(anchor_price) \
+                or not isinstance(slope, (int, float)) \
+                or isinstance(slope, bool) \
+                or not isfinite(slope) \
+                or not isinstance(anchor_index, (int, float)) \
+                or isinstance(anchor_index, bool):
+            continue
         price = anchor_price + slope * (t - anchor_index)
-        if not (isfinite(price) and price > 0):
+        if not (_pos_num(price)):
             continue
         price = float(price)
         if rec_list is not None and type(created_at) is int:
@@ -450,25 +490,25 @@ def _harvest_tuples(s, fs, cfg: FeatureConfig, t: int,
         hit = fib_cache.get(id(levels))
         if hit is None:
             fib_prices = [float(price) for _frac, price in levels
-                          if isfinite(price) and price > 0]
+                          if _pos_num(price)]
             fib_cache[id(levels)] = (levels, fib_prices)
         else:
             fib_prices = hit[1]
     if fib_prices is None:
         fib_prices = [float(price) for _frac, price in levels
-                      if isfinite(price) and price > 0]
+                      if _pos_num(price)]
     for price in fib_prices:
         append((price, seq, _FIB_W, 1.0, "fib", bit)); seq += 1
 
     # daily swings (today's agreed pivots) and the dealing-range EQ
     bit = _BIT_DAILY
     for price in (s.daily_swing_high, s.daily_swing_low):
-        if price is not None and isfinite(price) and price > 0:
+        if price is not None and _pos_num(price):
             append((float(price), seq, _DAILY_W, 1.0,
                     "daily", bit)); seq += 1
     if isfinite(s.range_high) and isfinite(s.range_low):
         price = 0.5 * (s.range_high + s.range_low)
-        if isfinite(price) and price > 0:
+        if _pos_num(price):
             append((float(price), seq, _EQ_W, 1.0, "eq",
                     _BIT_EQ)); seq += 1
 
@@ -499,10 +539,9 @@ def cluster(levels: list[AOCMember], tol: float,
     """Greedy price-ordered clustering: a level joins the open cluster
     when it sits within ``tol`` of the last member, unless that would
     push the cluster wider than ``max_span``."""
-    isfinite = math.isfinite
-    levels = [m for m in levels
-              if isfinite(m.price) and m.price > 0
-              and isfinite(m.weight) and isfinite(m.recency)]
+    if levels is None:
+        return []
+    levels = [m for m in levels if _member_ok(m)]
     return _cluster_valid(levels, tol, max_span)
 
 
@@ -511,6 +550,12 @@ def _cluster_valid(levels, tol, max_span):
     # members are already finite/positive by construction,
     # so the compute loop skips cluster()'s re-validation
     # filter; tol/max_span are still checked here.
+    if isinstance(tol, bool) or isinstance(max_span, bool):
+        return []
+    try:
+        tol, max_span = float(tol), float(max_span)
+    except (TypeError, ValueError):
+        return []
     if not (math.isfinite(tol) and tol >= 0
             and math.isfinite(max_span) and max_span >= 0):
         return []
@@ -528,6 +573,12 @@ def _cluster_tuples(levels, tol, max_span):
     """_cluster_valid over harvest tuples (perf5): plain tuple
     sort is the stable price sort (seq breaks ties in harvest
     order); first/last price tracked, no attribute reads."""
+    if isinstance(tol, bool) or isinstance(max_span, bool):
+        return []
+    try:
+        tol, max_span = float(tol), float(max_span)
+    except (TypeError, ValueError):
+        return []
     if not (math.isfinite(tol) and tol >= 0
             and math.isfinite(max_span) and max_span >= 0):
         return []
@@ -551,7 +602,17 @@ def _cluster_tuples(levels, tol, max_span):
 
 def _zone_of(members: list[AOCMember],
              fams: tuple | None = None,
-             _sorted: bool = False) -> AOCZone:
+             _sorted: bool = False) -> AOCZone | None:
+    # Empty / all-junk membership is absent, never a crash and
+    # never a zone scored by negative weights.
+    raw = list(members or [])
+    members = [m for m in raw if _member_ok(m)]
+    if not members:
+        return None
+    if len(members) != len(raw):
+        fams = None  # excluded members take their family with them
+    if _sorted:
+        members = sorted(members, key=_PRICE_OF)
     # sum() over list comps (perf3): CPython's float sum is
     # Neumaier-compensated — a hand += loop rounds
     # differently in the last ulp, so the sums stay sum().
@@ -588,6 +649,11 @@ def compute(df, states, cfg: FeatureConfig,
     tpl_caches: dict = {}
     family_tuples = _FAMILY_TUPLES
     min_families = cfg.aoc_min_families
+    if isinstance(min_families, bool) \
+            or not isinstance(min_families, (int, float)) \
+            or not math.isfinite(min_families) \
+            or min_families < 1:
+        min_families = 2
     tol_atr = cfg.aoc_tol_atr
     max_zones = cfg.aoc_max_zones
     isfinite = math.isfinite

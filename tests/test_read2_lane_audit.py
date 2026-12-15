@@ -31,7 +31,7 @@ def test_bool_complex_timedelta_prices_absent():
     for bad in (True, np.array([3701 + 999j] * 60),
                 pd.to_timedelta([3701] * 60, unit="s")):
         states = MarketReader().read(_frame().assign(close=bad))
-        assert states
+        assert states == []  # reader4: no valid bar, no states
         # corrupt close is absent: never the fabricated 1.0/3701
         assert all(not np.isfinite(s.close) or s.close != 3701.0
                    for s in states)

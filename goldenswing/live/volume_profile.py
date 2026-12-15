@@ -38,6 +38,35 @@ def _valid_bins(bins) -> bool:
         and NODES <= int(bins) <= 10000
 
 
+def _numeric_array(values):
+    """Float array for a price/volume column, or None for junk
+    types: bool/string/object columns are absent data, never
+    coerced (True read as volume 1, "100" as a traded price)."""
+    arr = np.asarray(values)
+    if arr.dtype.kind not in "fiu":
+        return None
+    return arr.astype(float)
+
+
+def _ordered_frame(frame):
+    """Chronological, duplicate-free frame (keep-last, the feed
+    convention): an unsorted frame's positional tail is its
+    OLDEST bars, so a windowed profile read history as current;
+    duplicate timestamps double-counted one bar's volume.
+    None when the clock carries NaT (no honest order)."""
+    idx = frame.index
+    if not isinstance(idx, pd.DatetimeIndex):
+        return frame
+    if idx.hasnans:
+        return None
+    if not idx.is_monotonic_increasing:
+        frame = frame.sort_index(kind="stable")
+        idx = frame.index
+    if not idx.is_unique:
+        frame = frame[~idx.duplicated(keep="last")]
+    return frame
+
+
 def _valid_va_pct(va_pct) -> bool:
     try:
         v = float(va_pct)
@@ -70,11 +99,15 @@ def profile_histogram(frame, *, bins: int = PROFILE_BINS):
     if not {"high", "low", "volume"}.issubset(frame.columns) \
             or frame.columns.duplicated().any():
         return None, "missing columns"
-    try:
-        cols = frame[["high", "low", "volume"]] \
-            .to_numpy(dtype=float)
-        high, low, volume = cols[:, 0], cols[:, 1], cols[:, 2]
-    except (TypeError, ValueError):
+    frame = _ordered_frame(frame)
+    if frame is None:
+        return None, "corrupt bars"
+    if len(frame) < MIN_BARS:
+        return None, "insufficient bars"
+    high = _numeric_array(frame["high"])
+    low = _numeric_array(frame["low"])
+    volume = _numeric_array(frame["volume"])
+    if high is None or low is None or volume is None:
         return None, "corrupt bars"
     return profile_histogram_arrays(high, low, volume,
                                     bins=bins)
@@ -103,9 +136,12 @@ def profile_histogram_arrays(high, low, volume, *,
         return None, "corrupt bars"
     if n < MIN_BARS:
         return None, "insufficient bars"
-    if getattr(high, "ndim", None) != 1 \
-            or getattr(low, "ndim", None) != 1 \
-            or getattr(volume, "ndim", None) != 1:
+    high = _numeric_array(high)
+    low = _numeric_array(low)
+    volume = _numeric_array(volume)
+    if high is None or low is None or volume is None \
+            or high.ndim != 1 or low.ndim != 1 \
+            or volume.ndim != 1:
         return None, "corrupt bars"
     finite_prices = bool(np.isfinite(high).all()
                          and np.isfinite(low).all())
@@ -120,8 +156,26 @@ def profile_histogram_arrays(high, low, volume, *,
     if hi <= lo:
         return None, "flat range"
     bins = int(bins)
-    edges = np.linspace(lo, hi, bins + 1)
-    centers = (edges[:-1] + edges[1:]) / 2
+    if hi <= 8e307:
+        # Original construction, bit-identical at every
+        # tradeable magnitude (perf2 parity pin).
+        edges = np.linspace(lo, hi, bins + 1)
+        centers = (edges[:-1] + edges[1:]) / 2
+    else:
+        # Overflow-safe construction: (edge[i] + edge[i+1]) / 2
+        # is inf at huge prices (poc=inf, status ok); build
+        # edges from lo + span * frac and centers as edge +
+        # half-width.  A span too fine to resolve at this
+        # magnitude (edges not strictly increasing) is a flat
+        # range, honestly absent.
+        edges = lo + (hi - lo) * np.linspace(0.0, 1.0, bins + 1)
+        edges[0], edges[-1] = lo, hi
+        if not np.isfinite(edges).all() \
+                or not (np.diff(edges) > 0).all():
+            return None, "flat range"
+        centers = edges[:-1] + np.diff(edges) / 2
+        if not np.isfinite(centers).all():
+            return None, "flat range"
     # Touched bins are a contiguous run of the sorted
     # centers: searchsorted bounds instead of a np.where
     # scan per bar.  Accumulation in a Python list (perf3 —
@@ -143,7 +197,7 @@ def profile_histogram_arrays(high, low, volume, *,
             for k in range(a, b + 1):
                 bin_vol_list[k] += share
         else:
-            mid = (low_list[i] + high_list[i]) / 2.0
+            mid = low_list[i] + (high_list[i] - low_list[i]) / 2.0
             # Nearest center, ties to the lower index —
             # argmin's exact choice, from the two
             # candidates around the insertion point.
@@ -159,8 +213,10 @@ def profile_histogram_arrays(high, low, volume, *,
             bin_vol_list[idx] += vol_list[i]
     bin_vol = np.asarray(bin_vol_list, dtype=float)
     total = float(bin_vol.sum())
-    if not math.isfinite(total) or total <= 0 \
+    if not math.isfinite(total) \
             or not np.isfinite(bin_vol).all():
+        return None, "corrupt volume"
+    if total <= 0:
         return None, "no volume"
     return (centers, bin_vol, edges), "ok"
 
@@ -189,6 +245,9 @@ def volume_profile(frame: pd.DataFrame | None, *,
         return {**empty, "status": "invalid window"}
     if not isinstance(frame, pd.DataFrame):
         return {**empty, "status": "no frame"}
+    frame = _ordered_frame(frame)
+    if frame is None:
+        return {**empty, "status": "corrupt bars"}
     if len(frame) < MIN_BARS:
         return {**empty, "status": "insufficient bars"}
     if window is not None and len(frame) > int(window):
@@ -229,6 +288,8 @@ def near_level(price: float, levels, *, tolerance: float) -> bool:
     never pips (the old bot's pip tolerance is wrong for gold).
     Degenerate price/tolerance/levels read False, never raise,
     and an infinite tolerance is not a match-everything pass."""
+    if isinstance(price, bool) or isinstance(tolerance, bool):
+        return False
     try:
         price = float(price)
         tolerance = float(tolerance)
@@ -244,6 +305,8 @@ def near_level(price: float, levels, *, tolerance: float) -> bool:
     except TypeError:
         return False
     for lvl in iterator:
+        if isinstance(lvl, bool):
+            continue
         try:
             lvl = float(lvl)
         except (TypeError, ValueError):
