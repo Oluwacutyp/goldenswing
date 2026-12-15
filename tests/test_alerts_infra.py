@@ -205,21 +205,33 @@ def test_handler_context_carries_no_sizing_dial():
 
 def test_risk_reset_requires_reason_and_journals(tmp_path):
     import subprocess
+    import sys
+    from pathlib import Path
+    # Repo root from this file, never a hardcoded checkout path:
+    # the old ~/workspace/goldenswing cwd does not exist in lane
+    # trees / CI, so the subprocess died before the script ran.
+    repo = Path(__file__).resolve().parents[1]
     state = tmp_path / "risk.json"
     journal = tmp_path / "j.jsonl"
-    state.write_text(json.dumps({"halted": True, "halt_reason": "test halt"}))
+    # A real latched halt carries its causes: a causeless
+    # {"halted": true} is a legacy peak-era shape that
+    # RiskGuards voids at load, so the script would (rightly)
+    # report nothing to reset and never journal.
+    state.write_text(json.dumps(
+        {"halted": True, "halt_reason": "test halt",
+         "halt_causes": ["consecutive_losses"]}))
     r = subprocess.run(
-        ["python3", "scripts/risk_reset.py", "--reason", "tail event",
+        [sys.executable, "scripts/risk_reset.py", "--reason", "tail event",
          "--state", str(state), "--journal", str(journal)],
-        cwd="/home/hatch/workspace/goldenswing", capture_output=True,
+        cwd=repo, capture_output=True,
         text=True)
     assert r.returncode == 0, r.stderr
     assert json.loads(state.read_text())["halted"] is False
     assert "tail event" in journal.read_text()
     # second run: nothing latched -> no-op
     r = subprocess.run(
-        ["python3", "scripts/risk_reset.py", "--reason", "x",
+        [sys.executable, "scripts/risk_reset.py", "--reason", "x",
          "--state", str(state), "--journal", str(journal)],
-        cwd="/home/hatch/workspace/goldenswing", capture_output=True,
+        cwd=repo, capture_output=True,
         text=True)
     assert r.returncode == 0 and "nothing to reset" in r.stdout

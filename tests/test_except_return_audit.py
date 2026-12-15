@@ -219,7 +219,12 @@ def test_except_return_census():
     # reasoned/surfacing asserted below.
     # 168 on df0982f (battery14): +1 net ending handler from
     # lanes since battery13, reasoned/surfacing asserted below.
-    assert len(ending) == 168
+    # 170 on 802aa6c (battery30, census red on pristine): +2 net
+    # ending handlers since battery14 = one reasoned single-
+    # statement (64 -> 65) + one surfacing multi-statement
+    # (90 -> 91); bare-raise (7) and break (0) unchanged, and
+    # the reason/surface assertions below verify every one.
+    assert len(ending) == 170
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -248,7 +253,9 @@ def test_except_return_census():
     # below).
     # 64 on df0982f (battery14): the net ending handler above
     # is single-statement, reasoned in place (asserted below).
-    assert len(single) == 64
+    # 65 on 802aa6c (battery30): one of the two net ending
+    # handlers above is single-statement, reasoned in place.
+    assert len(single) == 65
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -268,7 +275,9 @@ def test_except_return_census():
     # added since battery2, token-asserted below.
     # 90 on 55a2933 (battery8): one net surfacing multi handler
     # since 52d5872, token-asserted below.
-    assert len(multi) == 90
+    # 91 on 802aa6c (battery30): the other net ending handler
+    # above is multi-statement, token-asserted below.
+    assert len(multi) == 91
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

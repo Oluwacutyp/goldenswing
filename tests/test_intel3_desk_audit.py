@@ -304,7 +304,9 @@ def test_bundle_stats_strict_json(tmp_path):
         stats={"pnl": float("nan"), "equity": INF, "trades": "7",
                "win_rate": 500, "currency": ["USD"],
                "halted": "false"})
-    assert family["stats"]["halted"] is False
+    # halted="false" is not a bool: unknown reads None, never a
+    # fabricated False (scripts4a doctrine, pinned there too).
+    assert family["stats"]["halted"] is None
     assert family["stats"]["pnl"] is None
     assert family["stats"]["trades"] is None
     with zipfile.ZipFile(zp) as zf:

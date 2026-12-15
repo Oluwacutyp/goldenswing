@@ -24,6 +24,7 @@ rate-limited notice on the owner channel (the stranger still gets NO
 direct reply — dispatch itself stays silent).
 """
 import os
+import time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -205,9 +206,13 @@ def test_pump_survives_raising_tick_handler():
     and keeps delivering later ticks."""
     errors = []
     seen = []
+    # Now-relative stamps: _valid_tick rejects prints older than
+    # _MAX_TICK_AGE_S (14d), so a hardcoded epoch goes unsound and
+    # the pump idles 10001 spins instead of delivering (battery30).
+    base = int(time.time()) - 10
 
     def _on_tick(tick):
-        if tick["time"] == 1767225601:
+        if tick["time"] == base + 1:
             raise RuntimeError("boom in tick handling")
         seen.append(tick)
 
@@ -217,13 +222,13 @@ def test_pump_survives_raising_tick_handler():
 
         def tick(self):
             self._n += 1
-            return {"time": 1767225600 + self._n, "bid": 2000.0, "ask": 2000.30,
+            return {"time": base + self._n, "bid": 2000.0, "ask": 2000.30,
                     "mid": 2000.15}
 
     pump = TickPump(_Feed(), interval=0.001)
     pump.run(_on_tick, max_ticks=2, on_error=errors.append)
     assert [str(e) for e in errors] == ["boom in tick handling"]
-    assert [t["time"] for t in seen] == [1767225602, 1767225603]
+    assert [t["time"] for t in seen] == [base + 2, base + 3]
 
 
 def test_pump_survives_raising_feed_tick():
@@ -233,6 +238,7 @@ def test_pump_survives_raising_feed_tick():
     delivering ticks when the feed recovers."""
     errors = []
     seen = []
+    base = int(time.time()) - 10  # see handler test: stale epoch = unsound
 
     class _FlakyFeed:
         cfg = SimpleNamespace(tick_interval=0.001)
@@ -242,13 +248,13 @@ def test_pump_survives_raising_feed_tick():
             self._n += 1
             if self._n <= 2:
                 raise RuntimeError("terminal read failed")
-            return {"time": 1767225600 + self._n, "bid": 2000.0, "ask": 2000.30,
+            return {"time": base + self._n, "bid": 2000.0, "ask": 2000.30,
                     "mid": 2000.15}
 
     pump = TickPump(_FlakyFeed(), interval=0.001)
     pump.run(seen.append, max_ticks=1, on_error=errors.append)
     assert len(errors) == 2
-    assert [t["time"] for t in seen] == [1767225603]
+    assert [t["time"] for t in seen] == [base + 3]
 
 
 def test_tick_error_alerts_owner_after_threshold(tmp_path):

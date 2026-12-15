@@ -66,7 +66,13 @@ def _png(width=2, height=3):
                 + struct.pack(">I", zlib.crc32(kind + data)
                               & 0xFFFFFFFF))
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    # Real IDAT: the desk validator (scripts4) rightly refuses a
+    # header-only shell — a card must carry image data.  RGB8
+    # scanlines: filter byte + 3 bytes/pixel, zlib-compressed.
+    raw = b"".join(b"\x00" + b"\x00" * (width * 3)
+                   for _ in range(height))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw))
             + chunk(b"IEND", b""))
 
 

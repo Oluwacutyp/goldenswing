@@ -242,7 +242,11 @@ def test_real_structural_asia_absence():
     # Killzone opens every session now (asia/london/overlap/
     # newyork drives, session lane 2026-12-12) — Asia is its
     # busiest cell, off-hours stays structurally empty.
-    assert kz["asia"]["candidates"] == 82
+    # Asia 82 -> 80 (battery30): the export's exact duplicate
+    # month-boundary bars minted 2 phantom candidates and the
+    # duplicated clock zeroed sweep/auction outcomes in the
+    # harness; load_export_frames now dedupes keep-last.
+    assert kz["asia"]["candidates"] == 80
     assert kz["london"]["candidates"] == 30
     assert kz["overlap"]["candidates"] == 55
     assert kz["newyork"]["candidates"] == 22

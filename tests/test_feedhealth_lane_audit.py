@@ -22,12 +22,16 @@ NAN = float("nan")
 
 
 def test_future_tick_only_is_stale_not_no_ticks():
+    # Wall-relative: note_tick judges futurity against the wall
+    # clock, so a fixed BASE+1d stopped being future once the
+    # wall passed it (time bomb, battery30).
+    now = datetime.now(timezone.utc)
     h = HealthMonitor()
-    h.note_tick(BASE + timedelta(days=1))
-    assert h.tick_state(BASE) == "stale"
-    assert "tick_stale" in h.breaches(BASE)
-    assert h.tick_age_sec(BASE) is None  # never accepted as a tick
-    assert "clock poison" in h.describe(BASE)
+    h.note_tick(now + timedelta(days=1))
+    assert h.tick_state(now) == "stale"
+    assert "tick_stale" in h.breaches(now)
+    assert h.tick_age_sec(now) is None  # never accepted as a tick
+    assert "clock poison" in h.describe(now)
 
 
 def test_future_poison_cleared_by_next_sane_tick():

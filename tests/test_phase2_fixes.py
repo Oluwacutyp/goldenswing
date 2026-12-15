@@ -323,6 +323,32 @@ def test_new_bar_signal_is_a_new_instance_and_routes(tmp_path):
     assert key2 != key1
 
 
+def test_friday_close_holiday_reopen_evening_is_next_session():
+    """Battery30 root cause of the test above: frame2's tick is
+    Jan 2 02:42 UTC = Jan 1 21:42 ET — after the New Year 18:00
+    ET reopen, i.e. Friday's session.  is_friday_close judged
+    the ET calendar date (no session Jan 1) and refused the
+    whole reopened evening.  Reopen evenings (Jan 1 / Christmas
+    Mon-Thu, Thanksgiving) are the next session; no-reopen
+    eves stay refused."""
+    from datetime import datetime, timezone
+
+    from goldenswing.execution.entry_gates import is_friday_close
+    z = timezone.utc
+    # Before the reopen the holiday is still closed.
+    assert is_friday_close(datetime(2026, 1, 1, 17, 0, tzinfo=z))
+    # Jan 1 21:42 ET / Dec 25 2025 (Thu) 21:00 ET / Thanksgiving
+    # 2026-11-26 18:30 ET: reopened, next session.
+    assert not is_friday_close(datetime(2026, 1, 2, 2, 42, tzinfo=z))
+    assert not is_friday_close(
+        datetime(2025, 12, 26, 2, 0, tzinfo=z))
+    assert not is_friday_close(
+        datetime(2026, 11, 26, 23, 30, tzinfo=z))
+    # No-reopen eves: Dec 24 21:00 ET, Good Friday eve 21:00 ET.
+    assert is_friday_close(datetime(2026, 12, 25, 2, 0, tzinfo=z))
+    assert is_friday_close(datetime(2026, 4, 3, 1, 0, tzinfo=z))
+
+
 def test_order_path_backstop_stamp_is_hard_refusal(
         tmp_path):
     """AUDIT 2026-12-08 REPLACES survey 4.3 on this path: the

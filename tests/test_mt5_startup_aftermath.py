@@ -247,7 +247,12 @@ def test_tick_pump_idle_hook_fires_on_duplicate_ticks():
     """Same stale tick forever (market closed, MT5 repeats the last
     tick): deduped by the pump, but the idle hook must still fire."""
     calls = []
-    stale = {"time": 1767225600, "bid": 2000.0, "ask": 2000.30, "mid": 2000.15}
+    # Stale = the last print repeated across a closure (an hour
+    # old), NOT ancient: _valid_tick rightly refuses stamps
+    # older than _MAX_TICK_AGE_S (14d) as absent evidence, so a
+    # fixed 2026-01-01 epoch rotted into a junk tick.
+    stale = {"time": int(time.time()) - 3600, "bid": 2000.0,
+             "ask": 2000.30, "mid": 2000.15}
 
     class _StaleFeed:
         cfg = SimpleNamespace(tick_interval=0.001)

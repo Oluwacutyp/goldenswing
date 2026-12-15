@@ -315,6 +315,11 @@ class HealthMonitor:
         if last is None:
             return None
         now = _now_or_wall(now)
+        if (last - now).total_seconds() > self.tick_stale_sec:
+            # A tick far ahead of the reading clock has no age:
+            # clamping to 0.0 claimed a fresh tick (age 0) for
+            # clock poison / a reading before the tick.
+            return None
         return max(0.0, (now - last).total_seconds())
 
     def calendar_disagreement(self, now: datetime | None = None) -> str | None:

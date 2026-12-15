@@ -1162,7 +1162,13 @@ def test_start_and_menu_show_persistent_keyboard(tmp_path):
 
 def test_menu_buttons_route_to_handlers(tmp_path):
     runner = _runner(tmp_path)
+    # Mirror the live ctx (mt5_runner._command_context): without
+    # journal_path/reports_dir, Harvest fell back to cwd/data and
+    # packed whatever the checkout happened to hold — and now
+    # rightly refuses an empty bundle when it holds nothing.
     ctx = CommandContext(journal=runner.journal, mt5_control=runner,
+                         journal_path=tmp_path / "mt5_journal.jsonl",
+                         reports_dir=tmp_path / "reports",
                          pending_orders=[])
     router = mt5_router(OWNER)
     cases = {
@@ -1183,9 +1189,12 @@ def test_menu_buttons_route_to_handlers(tmp_path):
     assert runner._confirm_tokens
     res, _ = router.dispatch(_update("Resume"), ctx)
     assert res.reply_markup is not None and "Confirm" in res.text
-    # Harvest button runs the same handler as /harvest.
+    # Harvest button runs the same handler as /harvest.  A real
+    # journal file must exist to pack: an empty bundle is now a
+    # named refusal, never a success-shaped ZIP.
+    (tmp_path / "mt5_journal.jsonl").touch(exist_ok=True)
     res, _ = router.dispatch(_update("Harvest"), ctx)
-    assert res.document is not None
+    assert res.document is not None, res.text
 
 
 def test_menu_buttons_owner_only(tmp_path):

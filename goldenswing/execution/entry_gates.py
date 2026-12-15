@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from ..live.market_hours import _session_close, trading_day
+from ..live.market_hours import _holiday_closed, _session_close, trading_day
 from ..reader.session_timeframes import session_of
 
 #: Session size multipliers (owner's session_multipliers mapped onto
@@ -365,9 +365,13 @@ def is_friday_close(now: datetime,
     that close, whatever the weekday; a no-session Friday
     (Good Friday, Christmas) is closed all day; and the eve of
     a no-session Friday (Good Friday eve, Dec 31 into a Friday
-    New Year) takes the Friday cutoff.  A degenerate clock
-    fails CLOSED (True) — base read it False and let entries
-    flow on garbage time."""
+    New Year) takes the Friday cutoff.  But the 18:00 ET reopen
+    on a Mon-Thu holiday (New Year / Christmas) or Thanksgiving
+    starts the NEXT session — entries then are not holding over
+    that close, so the calendar-date cutoff must not refuse the
+    whole reopened evening (battery30: Jan 1 21:42 ET refused).
+    A degenerate clock fails CLOSED (True) — base read it False
+    and let entries flow on garbage time."""
     try:
         from zoneinfo import ZoneInfo
         if not isinstance(now, datetime):
@@ -387,6 +391,17 @@ def is_friday_close(now: datetime,
         tomorrow_close = _session_close(day + _td(days=1))
     except Exception:  # noqa: BLE001 — calendar unreadable, closed
         return True
+    if ts.weekday() < 4 and ts.time() >= _time(18, 0) \
+            and not _holiday_closed(ts) \
+            and (session_close is None
+                 or session_close < _time(17, 0)):
+        # 18:00 ET reopen after a Mon-Thu no-session / early-
+        # close holiday (Jan 1, Dec 25, Thanksgiving): this is
+        # the NEXT session's open, not a hold over today's
+        # close.  No-reopen eves (Dec 24, July observed, Good
+        # Friday eve, Dec 31) stay _holiday_closed and refuse;
+        # Friday evening is the weekend, never a reopen.
+        return False
     if session_close is None:
         # No session today: a weekday holiday (Good Friday /
         # Christmas / New Year) is closed all day; a weekend

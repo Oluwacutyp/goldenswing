@@ -1340,7 +1340,15 @@ def build_signal_web_page(model) -> str:
 
 
 def load_export_frames(export_dir) -> dict:
-    """TF -> closed bars from a gs-mt5-export directory."""
+    """TF -> closed bars from a gs-mt5-export directory.
+
+    The export stitches monthly chunks and repeats the
+    month-boundary bar verbatim (exact duplicate rows, one
+    stamp): one instant is one bar, so duplicates keep the
+    last read and the clock is sorted — a duplicated clock
+    otherwise reads as corrupt downstream (the backtest
+    harness refuses it, zeroing every candidate outcome)
+    and double-counts the boundary bar in scans."""
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H4", "D1"):
         path = Path(export_dir) / f"mt5-{tf}-20251201-20261211.csv"
@@ -1348,8 +1356,10 @@ def load_export_frames(export_dir) -> dict:
             path = next(Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
         if path is None:
             continue
-        frames[tf] = pd.read_csv(path, parse_dates=["time"],
-                                  index_col="time")
+        frame = pd.read_csv(path, parse_dates=["time"],
+                            index_col="time")
+        frames[tf] = frame[
+            ~frame.index.duplicated(keep="last")].sort_index()
     return frames
 
 
