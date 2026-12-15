@@ -65,7 +65,7 @@ class _Ranks:
         return 90.0 if word == "up" else 10.0
 
 
-_BOOK = {"horizons": {"24": {"up": {"base_rate": 0.3, "bands": [
+_BOOK = {"horizons": {"24": {"up": {"base_rate": 0.3, "n": 100, "bands": [
     {"band": "80-90", "n": 30, "rate": 0.6, "lift": 2.0}]}}}}
 
 

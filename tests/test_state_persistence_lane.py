@@ -227,12 +227,13 @@ def test_forecast_save_is_strict_json(tmp_path):
 
 def test_calibration_book_poisoned_slots_dropped():
     book = CalibrationBook(
-        {"dir": {"1|up|80-90": {"n": "x", "hits": 1},
-                 "1|dn|80-90": {"n": 4, "sum_rank": 340.0,
+        {"dir": {"12|up|80-90": {"n": "x", "hits": 1},
+                 "12|dn|80-90": {"n": 4, "sum_rank": 340.0,
                                  "hits": 3}},
+         "base_dir": {"12|dn": {"n": 10, "hits": 5}},
          "mag": "oops"})
     view = book.view()
-    assert view["horizons"]["1"]["dn"]["bands"][0]["n"] == 4
+    assert view["horizons"]["12"]["dn"]["bands"][0]["n"] == 4
 
 
 # ------------------------------------------------------------ validity

@@ -119,7 +119,7 @@ def _trusted_book():
     bands = [{"band": "80-90", "n": 15, "rate": 0.40},
              {"band": "90+", "n": 10, "rate": 0.50}]
     return {"horizons": {"24": {"up": {
-        "base_rate": 0.28, "bands": bands}}}}
+        "base_rate": 0.28, "n": 100, "bands": bands}}}}
 
 
 def test_vote_blocked_until_fresh_gate_passes():

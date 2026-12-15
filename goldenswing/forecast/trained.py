@@ -1312,8 +1312,11 @@ class TrainedOutlook:
                 direction = "DOWN"
             else:
                 direction = "NEUTRAL"
-            eff_dir = direction.lower() \
-                if direction in ("UP", "DOWN") else "up"
+            # Canonical side vocabulary is up/dn (barriers.side,
+            # validation) — "down" made _trained_fields_ok
+            # reject every DOWN graduated substitution.
+            eff_dir = {"UP": "up", "DOWN": "dn"}.get(direction,
+                                                     "up")
             exc = {side: max(0.0, exc_raw[side])
                    for side in ("up", "dn")}
             fav_src = exc["up"] if eff_dir == "up" else exc["dn"]
