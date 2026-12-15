@@ -226,7 +226,10 @@ def test_except_return_census():
     # the reason/surface assertions below verify every one.
     # 172 on d9875de (battery31): +2 net ending handlers,
     # reason/surface assertions below verify every one.
-    assert len(ending) == 172
+    # 174 on 3452dd0 (battery32): +2 net ending handlers, both
+    # single-statement reasoned (asserted below); multi (91)
+    # and bare-raise (7) unchanged.
+    assert len(ending) == 174
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -257,7 +260,9 @@ def test_except_return_census():
     # is single-statement, reasoned in place (asserted below).
     # 65 on 802aa6c (battery30): one of the two net ending
     # handlers above is single-statement, reasoned in place.
-    assert len(single) == 65
+    # 67 on 3452dd0 (battery32): both net ending handlers are
+    # single-statement, reasoned in place (asserted below).
+    assert len(single) == 67
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

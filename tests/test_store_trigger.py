@@ -55,7 +55,7 @@ def _store_setup(runner, *, playbook="inversion", direction=1,
         invalidation = (zone[0] - live["buf"] if direction > 0
                         else zone[1] + live["buf"])
     setup = TrackedSetup(
-        setup_id=setup_id, parent_setup_id="", playbook=playbook,
+        setup_id=setup_id, parent_setup_id=setup_id, playbook=playbook,
         route="h1_roster", direction=direction,
         entry_zone=[float(zone[0]), float(zone[1])],
         entry_ref=float((zone[0] + zone[1]) / 2),
@@ -93,7 +93,7 @@ def _armed(runner, setup_id):
 
 def test_translator_long_uses_bottom_edge_for_buf():
     setup = TrackedSetup(
-        setup_id="x", parent_setup_id="", playbook="inversion",
+        setup_id="x", parent_setup_id="x", playbook="inversion",
         route="h1_roster", direction=1,
         entry_zone=[1990.0, 1995.0], entry_ref=1992.0,
         invalidation=1988.0, trigger_tf="M15")
@@ -120,7 +120,7 @@ def test_translator_long_uses_bottom_edge_for_buf():
 
 def test_translator_short_uses_top_edge_and_measured_bias():
     setup = TrackedSetup(
-        setup_id="x", parent_setup_id="", playbook="inversion",
+        setup_id="x", parent_setup_id="x", playbook="inversion",
         route="h1_roster", direction=-1,
         entry_zone=[1990.0, 1995.0], entry_ref=1992.0,
         invalidation=1998.0, trigger_tf="H1",
@@ -150,7 +150,7 @@ def test_translator_no_live_setup_records_no_bias():
     # fell back to the direction, and the judgment's htf_bias
     # read then voted for the candidate out of nothing.
     setup = TrackedSetup(
-        setup_id="x", parent_setup_id="", playbook="inversion",
+        setup_id="x", parent_setup_id="x", playbook="inversion",
         route="h1_roster", direction=-1,
         entry_zone=[1990.0, 1995.0], entry_ref=1992.0,
         invalidation=1998.0, trigger_tf="M15")
@@ -168,7 +168,7 @@ def test_translator_flat_bias_is_measured_not_absent():
     # vote on its own — the translator must not turn it into
     # None, and must never turn it into the direction).
     setup = TrackedSetup(
-        setup_id="x", parent_setup_id="", playbook="inversion",
+        setup_id="x", parent_setup_id="x", playbook="inversion",
         route="h1_roster", direction=1,
         entry_zone=[1990.0, 1995.0], entry_ref=1992.0,
         invalidation=1988.0, trigger_tf="M15")
@@ -353,8 +353,11 @@ def test_second_setup_rejected_by_first_fire_does_not_fire(tmp_path):
     runner.feed = _breaker_feed()
     runner._refresh_bars(_tick("2026-10-14 08:45", 2000.5), {})
     assert len(fired) == 1
-    assert first.last_fired_bar is not None
-    assert second.last_fired_bar is None
+    # Store reads are copies now: re-read for fired state.
+    assert runner._setup_store.get(
+        first.setup_id).last_fired_bar is not None
+    assert runner._setup_store.get(
+        second.setup_id).last_fired_bar is None
 
 
 def test_two_armed_setups_both_fire_when_neither_rejected(tmp_path):
@@ -368,5 +371,7 @@ def test_two_armed_setups_both_fire_when_neither_rejected(tmp_path):
     runner.feed = _breaker_feed()
     runner._refresh_bars(_tick("2026-10-14 08:45", 2000.5), {})
     assert len(fired) == 2
-    assert first.last_fired_bar is not None
-    assert second.last_fired_bar is not None
+    assert runner._setup_store.get(
+        first.setup_id).last_fired_bar is not None
+    assert runner._setup_store.get(
+        second.setup_id).last_fired_bar is not None

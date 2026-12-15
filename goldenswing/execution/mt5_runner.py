@@ -8734,6 +8734,10 @@ class MT5Runner:
             setup.setup_id, stage, ts=str(self._evaluation_now()),
             detail=detail, **kw)
         if ev is not None:
+            # Store owns a copy; sync the caller's object so
+            # records built from it (scan lifecycle_stage) do
+            # not report the pre-transition stage.
+            setup.stage = stage
             self._journal_setup_event(setup, stage, detail)
             # PASS 2 — the book mirrors the accepted transition
             # (the store owns it; the book never originates one).
@@ -24227,7 +24231,7 @@ class MT5Runner:
             try:
                 out = float(value)
             except (TypeError, ValueError, OverflowError):
-                return None
+                return None  # junk price: absent, gate refuses
             return out if math.isfinite(out) and out > 0 else None
         # A PRESENT but junk mid refuses — falling back to a
         # stale signal entry would measure profit at a price
@@ -27460,7 +27464,7 @@ class MT5Runner:
             try:
                 out = float(value)
             except (TypeError, ValueError, OverflowError):
-                return None
+                return None  # junk volume: absent, NaN downstream
             return out if math.isfinite(out) else None
         _pos_vol = getattr(pos, "volume", None)
         if _pos_vol is None:

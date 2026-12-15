@@ -62,8 +62,9 @@ from goldenswing.execution.judgment_thesis import (
 )
 from test_p3_trader import _FakeScore, _StubPB, _frame, _runner, _sig
 
-EPISODE_SETUP_ID = ("order_block:2026-11-04 05:00:00+00:00:"
-                    "-1:3972.51")
+# Order4c length-prefixed instance_key (level 3972.506 full precision)
+EPISODE_SETUP_ID = ("11:order_block|25:2026-11-04 05:00:00+00:00|"
+                    "-1|0x1.f0903126e978dp+11")
 
 
 # ------------------------------------------------------------ helpers

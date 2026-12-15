@@ -206,7 +206,8 @@ def test_provenance_five_timestamps_truthful(tmp_path):
     assert (pd.Timestamp(prov["pattern_formation_ts"])
             < pd.Timestamp(prov["pattern_touch_ts"])
             < pd.Timestamp(prov["evaluated_bar_ts"]))
-    assert prov["instance_key"].startswith("qm_m5:")
+    # Order4c length-prefixed key: "<len>:<playbook>|<len>:<ts>|..."
+    assert prov["instance_key"].startswith("5:qm_m5|")
     assert "−1" not in prov["instance_key"]
 
 

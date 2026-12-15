@@ -40,14 +40,24 @@ def test_book_grading_total_on_junk():
     bg._fold_situations(bg.new_state(), ["x", {
         "type": "situation", "kind": "situation_snapshot",
         "situation_id": "a", "situation": "junk"}])
+    # Junk damaged_lines ("false" string) is a damaged window:
+    # counted, nothing folded, no journal record.
+    damaged_state = bg.new_state()
+    assert bg.cycle(state=damaged_state, records=[],
+                    closed_scenarios=["x"],
+                    damaged_lines="false") is None
+    assert damaged_state["damaged_cycles"] == 1
     rec = bg.cycle(state=bg.new_state(), records=[],
-                   closed_scenarios=["x"], damaged_lines="false")
+                   closed_scenarios=["x"], damaged_lines=0)
     assert rec["totals"]["graded"] == 0
     assert bg.snapshot({"families": {"f": "junk"},
                         "cells": {"c": None},
                         "totals": "x"})["families"]["f"]["graded"] == 0
     row = bg._row({"graded": 25, "outcomes": {"invalidated": 30}})
-    assert row["survival_rate"] == 0.0
+    # Inconsistent distribution (30 invalidated > 25 graded)
+    # is corrupt state: survival absent, never dressed measured.
+    assert row["survival_rate"] is None
+    assert row["status"] == "insufficient_data"
     assert bg._row({"graded": -5, "outcomes": {}})["graded"] == 0
 
 

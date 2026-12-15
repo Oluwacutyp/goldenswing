@@ -1353,8 +1353,14 @@ class TrainedOutlook:
                     f"rows; live book n={live_n}")
                 if tview.get("ece") is not None:
                     basis += f", ECE {tview['ece']}"
+                # Stated n is the calibration evidence behind
+                # the probabilities (out-of-fold rows the
+                # isotonic fit saw), not the live book count —
+                # live_n=0 with no book view made _probs_ok
+                # reject every graduated substitution.
                 fields["probabilities"] = {
-                    "state": "calibrated", "n": live_n,
+                    "state": "calibrated",
+                    "n": int(entry.get("oof_n") or 0) or live_n,
                     "up": probs["up"], "dn": probs["dn"],
                     "neutral": probs["neutral"],
                     "large_up": large.get("up"),

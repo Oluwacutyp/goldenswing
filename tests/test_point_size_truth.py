@@ -74,13 +74,17 @@ class _BrokerInfo:
     fallback default — a passing read can then only have come
     from the broker."""
 
-    def __init__(self, point=0.001, digits=3):
+    def __init__(self, point=0.001, digits=3, tick_size=0.001,
+                 tick_value=0.1):
         self._point = point
         self._digits = digits
+        self._tick_size = tick_size
+        self._tick_value = tick_value
 
     def symbol_info(self, symbol):
         return SimpleNamespace(
-            trade_tick_value=0.1, trade_tick_size=0.001,
+            trade_tick_value=self._tick_value,
+            trade_tick_size=self._tick_size,
             volume_min=0.01, volume_max=50.0, volume_step=0.01,
             digits=self._digits, point=self._point, filling_mode=3,
             trade_stops_level=240, trade_freeze_level=0)
@@ -98,8 +102,11 @@ def test_live_spec_point_and_digits_come_from_broker_symbol_info():
     # directions: a (hypothetical) 2-digit broker quote is honored
     # as-is — symbol_info is the source of truth, the corrected
     # gold_spec default is only the no-broker fallback.
+    # A coherent 2-digit broker: tick_size scales with point
+    # (tick below point is impossible and rightly corrupt).
     other = MT5Executor(
-        mt5_module=_BrokerInfo(point=0.01, digits=2)
+        mt5_module=_BrokerInfo(point=0.01, digits=2,
+                               tick_size=0.01, tick_value=1.0)
     ).symbol_spec("XAUUSD")
     assert other.point == 0.01 and other.digits == 2
 
