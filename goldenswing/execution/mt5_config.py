@@ -100,11 +100,14 @@ def _clean_monthly_target(value) -> float | None:
 
 
 def _clean_bool(raw, default: bool) -> bool:
-    """Persisted bool: real bools and hand-edited true/false
-    words count; anything else is the caller's fail-closed
-    default (paused -> True, filter -> True)."""
+    """Persisted bool: real bools, hand-edited true/false
+    words and exact 0/1 ints count; anything else is the
+    caller's fail-closed default (paused -> True, filter ->
+    True).  2 / 0.0 / "junk" are not bools."""
     if isinstance(raw, bool):
         return raw
+    if type(raw) is int and raw in (0, 1):
+        return bool(raw)
     if isinstance(raw, str):
         low = raw.strip().lower()
         if low in ("on", "true", "1", "yes"):
@@ -112,6 +115,27 @@ def _clean_bool(raw, default: bool) -> bool:
         if low in ("off", "false", "0", "no"):
             return False
     return default
+
+
+def _clean_int(raw, lo: int, hi: int) -> int | None:
+    """Persisted whole number in [lo, hi] or None.  Bools,
+    non-integral floats, NaN/inf, unicode digits and underscore
+    spellings are corrupt, never coerced; hand-edited ASCII
+    strings ("02", "-0", " 1 ") are the number they spell."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not re.fullmatch(r"[+-]?[0-9]{1,10}", text):
+            return None
+        raw = int(text)
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            return None
+        raw = int(raw)
+    if not isinstance(raw, int) or not lo <= raw <= hi:
+        return None
+    return raw
 
 
 def config_problems(values) -> list[str]:
@@ -132,6 +156,25 @@ def config_problems(values) -> list[str]:
         problems.append(
             "disabled_playbooks is not a list — kill-switch "
             "entries could not be read")
+    # Unhonoured scalar shapes are journaled too: a junk
+    # max_layers silently reading as the default 3 LOOSENS the
+    # layer cap the file tried to set, and a junk filter value
+    # silently reading ON must be a visible fact.
+    if "manipulation_filter" in values and _clean_bool(
+            values["manipulation_filter"], None) is None:
+        problems.append(
+            f"manipulation_filter="
+            f"{values['manipulation_filter']!r} unparseable — "
+            "filter stays ON (fail closed)")
+    for key, lo, hi in (("max_layers", MAX_LAYERS_MIN,
+                         MAX_LAYERS_MAX),
+                        ("pending_expiry_bars", PENDING_EXPIRY_MIN,
+                         PENDING_EXPIRY_MAX)):
+        if key in values and _clean_int(
+                values[key], lo, hi) is None:
+            problems.append(
+                f"{key}={values[key]!r} unparseable/out of "
+                f"range — default {defaults()[key]} stands")
     return problems
 
 
@@ -144,22 +187,11 @@ def _clean(values: dict) -> dict:
         out["paused"] = True
         return out
     for key in ("max_layers", "pending_expiry_bars"):
-        raw = values.get(key)
-        if isinstance(raw, bool):
-            continue
-        if isinstance(raw, float) and not raw.is_integer():
-            continue  # 2.9 layers is a corrupt value, not 2
-        try:
-            val = int(raw)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if isinstance(raw, str) and raw.strip() not in (
-                str(val), f"+{val}"):
-            continue
         lo, hi = ((MAX_LAYERS_MIN, MAX_LAYERS_MAX)
                   if key == "max_layers"
                   else (PENDING_EXPIRY_MIN, PENDING_EXPIRY_MAX))
-        if lo <= val <= hi:
+        val = _clean_int(values.get(key), lo, hi)
+        if val is not None:
             out[key] = val
     out["manipulation_filter"] = _clean_bool(
         values.get("manipulation_filter"), True)
@@ -169,8 +201,8 @@ def _clean(values: dict) -> dict:
     out["paused"] = (_clean_bool(values["paused"], True)
                      if "paused" in values else False)
     out["disabled_playbooks"] = sorted(
-        {n for n in _disabled_entries(values)
-         if n in ALL_PLAYBOOK_NAMES})
+        {n.strip().lower() for n in _disabled_entries(values)
+         if n.strip().lower() in ALL_PLAYBOOK_NAMES})
     return out
 
 
@@ -207,7 +239,10 @@ def unknown_disabled_names(values) -> list[str]:
         return []
     unknown = []
     for n in entries:
-        if isinstance(n, str) and n in ALL_PLAYBOOK_NAMES:
+        # Whitespace/case hand-edits are honoured by _clean, so
+        # they are not "unknown" here either.
+        if isinstance(n, str) and n.strip().lower() \
+                in ALL_PLAYBOOK_NAMES:
             continue
         try:
             unknown.append(str(n))
@@ -317,14 +352,20 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
 
 
 def describe_change(change: dict) -> str:
-    """Human-readable form of a parsed change (parsed values only)."""
+    """Human-readable form of a parsed change.  Never raises:
+    a junk change dict renders as junk, it does not crash the
+    reply path that was reporting it."""
+    if not isinstance(change, dict):
+        return f"change = {change!r}"
     if change.get("field") == "playbook":
-        return (f"playbook.{change['name']} = "
-                f"{'on' if change['value'] else 'off'}")
+        return (f"playbook.{change.get('name')} = "
+                f"{'on' if change.get('value') else 'off'}")
     if change.get("field") == "monthly_target":
         if change.get("value") is None:
             return "monthly_target = off (target line hidden)"
-        val = float(change["value"])
+        val = _clean_monthly_target(change.get("value"))
+        if val is None:
+            return "monthly_target = ? (unparseable)"
         return f"monthly_target = {val:,.2f}"
     return f"{change.get('field')} = {change.get('value')}"
 
@@ -347,6 +388,13 @@ class LiveConfigStore:
             return defaults()
         try:
             raw_bytes = self.path.read_bytes()
+            if len(raw_bytes) > 1_000_000:
+                # The real config is a few hundred bytes; a
+                # megabyte-plus file is corrupt/hostile, and
+                # parsing it is a startup memory sink.
+                raise ValueError(
+                    f"config file is {len(raw_bytes)} bytes "
+                    "(> 1MB cap)")
             # A PowerShell/Notepad-edited config is UTF-16 or
             # UTF-8-BOM: a bare utf-8 read raised
             # UnicodeDecodeError out of load() (startup crash)
@@ -359,8 +407,39 @@ class LiveConfigStore:
             else:
                 text = raw_bytes.decode("utf-8-sig",
                                         errors="replace")
-            values = json.loads(text)
-        except (OSError, json.JSONDecodeError) as exc:
+            duplicates: list[str] = []
+
+            def _pairs(pairs):
+                obj = {}
+                for k, v in pairs:
+                    if k in obj:
+                        duplicates.append(k)
+                    obj[k] = v
+                return obj
+
+            def _constant(name):
+                # Bare NaN/Infinity are not JSON; json.loads
+                # accepts them by default and a NaN target
+                # silently read as unset while paused=false
+                # rode through.  Strict: corrupt file.
+                raise ValueError(f"non-JSON constant {name}")
+
+            values = json.loads(
+                text, object_pairs_hook=_pairs,
+                parse_constant=_constant)
+            if duplicates:
+                # {"paused": true, "paused": false} — last-wins
+                # silently unpaused and re-loosened max_layers.
+                # A duplicated key is a corrupt shape: fail
+                # closed on paused defaults, journaled.
+                raise ValueError(
+                    "duplicate config key(s): "
+                    + ", ".join(sorted(set(duplicates))))
+        except (OSError, ValueError, RecursionError) as exc:
+            # ValueError covers JSONDecodeError AND the int
+            # digit-limit crash on a 5000-digit number (a plain
+            # ValueError that used to escape load() and kill
+            # startup); RecursionError covers deep nesting.
             self.load_error = (
                 f"persisted config unreadable ({exc}) — engine "
                 "starts PAUSED with defaults (fail closed)")
@@ -392,26 +471,42 @@ class LiveConfigStore:
         Sizing truth (owner ruling 2026-10-23): dynamic risk
         sizing is the sole path — the snapshot reports the
         configured risk rule (``risk_pct``), never a lot count."""
-        _raw_disabled = getattr(cfg, "disabled_playbooks", ()) or ()
-        if isinstance(_raw_disabled, str):
-            _raw_disabled = (_raw_disabled,)
-        try:
-            disabled = {n for n in _raw_disabled
-                        if isinstance(n, str)}
-        except TypeError:
-            disabled = set()
-        return {
-            "sizing_mode": "risk",
-            "risk_pct": getattr(cfg, "risk_pct", None),
-            "max_layers": getattr(cfg, "layer_max_layers", 3),
+        # The cfg object is not trusted either: a junk-typed
+        # field ("false" string, NaN target, inf risk) must
+        # render cleaned, never as a truthy string / NaN line.
+        # _clean is the one cleaner — snapshot goes through it.
+        _layers = getattr(cfg, "layer_max_layers", None)
+        if _layers is None:
+            _layers = getattr(cfg, "max_layers", 3)
+        cleaned = _clean({
+            "max_layers": _layers,
             "manipulation_filter": getattr(
                 cfg, "manipulation_filter", True),
             "pending_expiry_bars": getattr(
                 cfg, "pending_expiry_bars", 4),
             "monthly_target": getattr(cfg, "monthly_target", None),
-            "disabled_playbooks": sorted(
-                n for n in disabled if n in ALL_PLAYBOOK_NAMES),
-            "paused": bool(getattr(cfg, "paused", False)),
+            "disabled_playbooks": getattr(
+                cfg, "disabled_playbooks", ()) or (),
+            # Absent paused = False; present-but-junk fails
+            # closed inside _clean (paused True).
+            **({"paused": cfg.paused}
+               if hasattr(cfg, "paused") else {}),
+        })
+        _risk = getattr(cfg, "risk_pct", None)
+        if isinstance(_risk, bool) or not isinstance(
+                _risk, (int, float)) \
+                or not math.isfinite(float(_risk)):
+            _risk = None
+        disabled = set(cleaned["disabled_playbooks"])
+        return {
+            "sizing_mode": "risk",
+            "risk_pct": _risk,
+            "max_layers": cleaned["max_layers"],
+            "manipulation_filter": cleaned["manipulation_filter"],
+            "pending_expiry_bars": cleaned["pending_expiry_bars"],
+            "monthly_target": cleaned["monthly_target"],
+            "disabled_playbooks": cleaned["disabled_playbooks"],
+            "paused": cleaned["paused"],
             "playbooks": {name: name not in disabled
                           for name in ALL_PLAYBOOK_NAMES},
         }

@@ -36,8 +36,11 @@ import contextlib as _contextlib
 import os as _os
 import sys as _sys
 
-_os.environ.setdefault("PYTHONUTF8", "1")
-_os.environ.setdefault("PYTHONIOENCODING", "utf-8:replace")
+# Force, not setdefault: a preset PYTHONUTF8=0 /
+# PYTHONIOENCODING=cp1252:strict in the session re-armed the
+# emoji crash in this process and any child inheriting it.
+_os.environ["PYTHONUTF8"] = "1"
+_os.environ["PYTHONIOENCODING"] = "utf-8:replace"
 for _stream in (_sys.stdout, _sys.stderr):
     with _contextlib.suppress(Exception):
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -100,6 +103,18 @@ _SUPERVISOR_RAPID_SECONDS = 120.0
 _ENGINE_CODE_VERSION_CACHE: str | None = None
 
 
+def _unquote_env_value(text: str) -> str:
+    """Strip one pair of matching surrounding quotes: a
+    PowerShell ``$env:GS_SYMBOL='"XAUUSDm"'`` export carries the
+    quotes into the value, and the quoted name matches no
+    broker symbol / login / chat."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] \
+            and text[0] in ("\"", "'"):
+        return text[1:-1].strip()
+    return text
+
+
 def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     """CLI/env -> (symbol, explicit).
 
@@ -109,14 +124,36 @@ def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     # Blank/whitespace is NOT explicit: a whitespace --symbol or
     # GS_SYMBOL used to ride through as an explicit symbol named
     # "   ", blocking auto-detect and naming no broker symbol.
-    cli = args_symbol.strip() if isinstance(args_symbol, str) else ""
+    # Charset junk ("XAU USD", "%GS_SYMBOL%", a NUL, a 100-char
+    # blob) is not a broker symbol either — same treatment:
+    # default + auto-detect, never an explicit name that can
+    # only fail (or crash the MT5 call on the NUL).  Broker
+    # suffix shapes (XAUUSDm, XAUUSD.r, XAUUSD#) stay explicit.
+    cli = (_unquote_env_value(args_symbol)
+           if isinstance(args_symbol, str) else "")
     env_raw = environ.get("GS_SYMBOL") if hasattr(environ, "get") else None
-    env = env_raw.strip() if isinstance(env_raw, str) else ""
-    if cli:
-        return cli, True
-    if env:
-        return env, True
+    env = (_unquote_env_value(env_raw)
+           if isinstance(env_raw, str) else "")
+    for candidate in (cli, env):
+        if candidate and re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._\-#+!]{0,31}", candidate):
+            return candidate, True
     return "XAUUSD", False
+
+
+def _parse_mt5_login(raw) -> int | None:
+    """GS_MT5_LOGIN -> account login or None (attach to the
+    terminal's logged-in account).  ASCII digits only, capped:
+    int() also accepts unicode digits, "1_000" and "+123"
+    spellings, and a huge digit string raised on int()'s limit
+    — none of those is a login the owner typed."""
+    if not isinstance(raw, str):
+        return None
+    text = _unquote_env_value(raw)
+    if not re.fullmatch(r"[0-9]{1,15}", text):
+        return None
+    login = int(text)
+    return login if login > 0 else None
 
 
 def _engine_code_version() -> str:
@@ -180,6 +217,13 @@ def _load_dotenv() -> int:
         raw_bytes = env_path.read_bytes()
     except OSError:
         return 0
+    if len(raw_bytes) > 1_000_000:
+        # A real .env is a handful of lines; a megabyte-plus
+        # file is corrupt and parsing it is a startup sink.
+        print(f"MT5 startup: .env at {env_path} is "
+              f"{len(raw_bytes)} bytes (> 1MB cap) — not loaded",
+              flush=True)
+        return 0
     # Encoding, by BOM: utf-8-sig (Notepad UTF-8 BOM — a bare utf-8
     # read leaves "\ufeff" on the first key, failing the prefix
     # check silently), UTF-16 (PowerShell Out-File/Set-Content
@@ -215,7 +259,7 @@ def _load_dotenv() -> int:
         line = raw.strip().lstrip("\ufeff").strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        if line.startswith(("export ", "export\t")):
+        if re.match(r"export[ \t]", line, re.IGNORECASE):
             line = line[len("export"):].strip()
         key, _, val = line.partition("=")
         key = key.strip()
@@ -223,7 +267,18 @@ def _load_dotenv() -> int:
         # junk keys nothing can read back, and a NUL anywhere
         # in the value raised ValueError out of os.environ
         # assignment — a startup crash on a corrupt .env.
-        if not re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", key):
+        # Case is normalized (Windows env names are
+        # case-insensitive; a hand-edited gs_telegram_chat_id
+        # silently loaded nothing on the Linux read side).
+        if not re.fullmatch(r"(?i)(?:GS|MT5)_[A-Z0-9_]+", key):
+            continue
+        key = key.upper()
+        if key in ("GS_MT5_DETACHED", "GS_MT5_SUPERVISOR_PID"):
+            # Internal fate keys, set by the supervisor spawn
+            # itself: a .env copy would suppress --detach or
+            # spoof the supervisor pid.  Never loadable.
+            print(f"MT5 startup: .env {key} is an internal "
+                  "supervisor key — line skipped", flush=True)
             continue
         if "\x00" in val:
             print(f"MT5 startup: .env {key} contains a NUL "
@@ -247,7 +302,8 @@ def _load_dotenv() -> int:
         # a stale $env:GS_X="" must not shadow the .env.  A key
         # this load already set may be overwritten by a later
         # duplicate line (last wins, the usual dotenv rule).
-        if os.environ.get(key) and key not in loaded_keys:
+        if (os.environ.get(key) or "").strip() \
+                and key not in loaded_keys:
             continue
         val = val.strip()
         if val[:1] in ("\"", "'"):
@@ -275,6 +331,36 @@ def _load_dotenv() -> int:
         else:
             # Unquoted inline comment: "value # note".
             val = val.split(" #", 1)[0].strip()
+        if not val.strip() and key in loaded_keys \
+                and (os.environ.get(key) or "").strip():
+            # A later blank duplicate must not wipe the value
+            # an earlier line loaded (a trailing
+            # GS_TELEGRAM_BOT_TOKEN= silently unconfigured
+            # Telegram).  A single blank line still loads —
+            # blank is how an owner disables a default.
+            print(f"MT5 startup: .env {key} blank duplicate "
+                  "— earlier value kept", flush=True)
+            continue
+        if len(val) > 8192:
+            print(f"MT5 startup: .env {key} value is "
+                  f"{len(val)} chars (> 8192 cap) — line "
+                  "skipped", flush=True)
+            continue
+        if not key.endswith(("PASSWORD", "TOKEN", "SECRET")) \
+                and re.fullmatch(
+                    r"%[A-Za-z0-9_]+%|\$\{[A-Za-z0-9_]+\}"
+                    r"|\$[A-Za-z_][A-Za-z0-9_]*", val.strip()):
+            # %VAR%/${VAR} is never expanded here (expansion
+            # would let one line smuggle another var's secret
+            # into a chat id / login / symbol); a bare
+            # expansion-shaped value is a mistaken expectation,
+            # not a value — skip it loudly instead of loading
+            # the literal junk.  Secret-shaped keys are exempt:
+            # a password may legitimately contain %...%.
+            print(f"MT5 startup: .env {key} looks like a "
+                  "variable expansion, which .env does not do "
+                  "— line skipped", flush=True)
+            continue
         os.environ[key] = val
         loaded_keys.add(key)
     loaded = len(loaded_keys)
@@ -287,8 +373,10 @@ def _load_dotenv() -> int:
 def _missing_telegram_vars(environ=None) -> list[str]:
     """Which Telegram vars are absent from the process environment."""
     env = os.environ if environ is None else environ
+    # Whitespace-only is missing: it built a sender that could
+    # never authenticate while this check said "configured".
     return [v for v in ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID")
-            if not env.get(v)]
+            if not str(env.get(v) or "").strip()]
 
 
 def _telegram_not_configured_text(*, dotenv_path: Path,
@@ -3513,26 +3601,30 @@ def _run_engine(argv: list[str]) -> int:
     # engine child into a restart loop — attach to the logged-in
     # terminal (login=None) and say so.
     _login_raw = (os.environ.get("GS_MT5_LOGIN") or "").strip()
-    try:
-        login = int(_login_raw) if _login_raw else None
-        if login is not None and login <= 0:
-            raise ValueError("login must be positive")
-    except ValueError:
+    login = _parse_mt5_login(_login_raw)
+    if _login_raw and login is None:
         print(f"MT5 startup: GS_MT5_LOGIN={_login_raw!r} is not a "
               "valid account login — attaching to the terminal's "
               "logged-in account instead", flush=True)
-        login = None
     # Explicit symbol = passed on the command line OR set via GS_SYMBOL.
     # Only a non-explicit (default) symbol gets auto-detect fallback.
     symbol, symbol_explicit = _resolve_symbol(args.symbol, os.environ)
-    terminal_path = args.terminal_path \
-        or os.environ.get("MT5_TERMINAL_PATH") or None
+    # Blank/whitespace env is unset, never a path/server/
+    # password made of spaces (initialize(path="   ") fails
+    # where bare initialize() would attach).  A non-blank
+    # password is passed EXACTLY — its spaces may be real.
+    terminal_path = ((args.terminal_path or "").strip()
+                     or (os.environ.get("MT5_TERMINAL_PATH")
+                         or "").strip() or None)
+    _password = os.environ.get("GS_MT5_PASSWORD")
     feed_cfg = MT5FeedConfig(
         symbol=symbol,
         symbol_explicit=symbol_explicit,
         login=login,
-        password=os.environ.get("GS_MT5_PASSWORD"),
-        server=os.environ.get("GS_MT5_SERVER"),
+        password=(_password if _password and _password.strip()
+                  else None),
+        server=((os.environ.get("GS_MT5_SERVER") or "").strip()
+                or None),
         terminal_path=terminal_path,
         tick_interval=args.tick_interval)
     cfg = MT5RunnerConfig.from_env(
@@ -3554,7 +3646,7 @@ def _run_engine(argv: list[str]) -> int:
     feed_cfg.tick_interval = cfg.tick_interval
 
     senders = []
-    if os.environ.get("GS_TELEGRAM_CHAT_ID"):
+    if (os.environ.get("GS_TELEGRAM_CHAT_ID") or "").strip():
         from goldenswing.alerts.telegram import TelegramSender
         senders = [TelegramSender.from_env()]
     if not senders:

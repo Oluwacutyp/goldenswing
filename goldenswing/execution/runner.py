@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +58,7 @@ from .manager import ExitStepper
 from .mt5 import MT5Executor, MT5Unavailable
 from .paper import CloseRecord, PaperExecutor
 from .risk import RiskConfig, RiskGuards, gold_spec
+from ..state_io import validate_state_path
 
 _ENV_TRUE_WORDS = ("1", "true", "yes", "on")
 _ENV_FALSE_WORDS = ("0", "false", "no", "off")
@@ -103,6 +105,159 @@ def _valid_score(value) -> float | None:
 def _score_floor(value, default: float = 60.0) -> float:
     f = _valid_score(value)
     return f if f is not None else default
+
+
+def _finite_float(value) -> float | None:
+    """Finite float or None — never bool/str, and never the
+    OverflowError math.isfinite(10**400) / float(10**400)
+    raises at startup (config4c)."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return None
+    try:
+        f = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+
+
+def _symbol_shape(value) -> str | None:
+    """A broker symbol token (XAUUSD, XAUUSDm, XAU_USD,
+    XAUUSD.r) or None: slash/colon/control/space/500-char junk
+    is a corrupt value that fetches nothing — or a different
+    instrument — while reading configured (config4c)."""
+    if not isinstance(value, str):
+        return None
+    sym = value.strip()
+    if not _SYMBOL_RE.match(sym) or ".." in sym \
+            or sym.endswith("."):
+        return None
+    return sym
+
+
+def _pinned_absolute(path) -> Path:
+    """Pin a relative path absolute at config time (config4c)
+    without mangling a Windows-drive/UNC shape on a POSIX
+    host (Path.absolute() would prepend the cwd to C:\\...)."""
+    text = str(path)
+    if re.match(r"^[A-Za-z]:[\\/]", text) \
+            or text.startswith("\\\\"):
+        return Path(text)
+    return Path(text).absolute()
+
+
+def _name_set(value) -> set:
+    """Playbook-name set (config4c): a bare string is ONE name,
+    never its characters (execute_playbooks="fvg_midline" used
+    to match no playbook and paper-trade nothing, silently);
+    junk entries drop, None is empty."""
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        return {value.strip()} if value.strip() else set()
+    try:
+        items = list(value)
+    except TypeError:
+        return set()
+    return {n.strip() for n in items
+            if isinstance(n, str) and n.strip()}
+
+
+def _poll_commands_flag(value, default: bool = True) -> bool:
+    """Word-aware loop flag (config4c): poll_commands="false"
+    is truthy and used to compete for the shared getUpdates
+    poller the caller explicitly stood down from.  Real bools
+    and true/false words mean themselves; junk is the default."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in _ENV_TRUE_WORDS:
+            return True
+        if low in _ENV_FALSE_WORDS:
+            return False
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    return default
+
+
+def _loop_poll_interval(value, default: float = 30.0) -> float:
+    """Feed poll sleep (config4c): replay feeds legitimately
+    poll at 0, but a negative/NaN/inf/string interval crashed
+    time.sleep or busy-looped the paper loop."""
+    f = _finite_float(value)
+    if f is None or f < 0 or f > 3600.0:
+        return default
+    return f
+
+
+def _live_loop_args(poll_seconds, bars_count,
+                    max_iterations) -> tuple[float, int, int | None]:
+    """Live-loop args, sanitized before connect (config4c):
+    poll_seconds<=0 busy-looped against the terminal,
+    bars_count<=101 can never clear the closed-bars>100 gate
+    (a loop that runs forever trading nothing), and a junk
+    max_iterations crashed the comparison or never stopped —
+    that one refuses named instead of guessing a stop."""
+    poll = _finite_float(poll_seconds)
+    if poll is None or not 0 < poll <= 3600.0:
+        poll = 20.0
+    bars = _exact_int(bars_count)
+    if bars is None or not 101 <= bars <= 200_000:
+        bars = 1500
+    if max_iterations is not None:
+        iters = _exact_int(max_iterations)
+        if iters is None or iters < 1:
+            raise ValueError(
+                f"max_iterations must be a positive exact int "
+                f"or None, got {max_iterations!r}")
+        max_iterations = iters
+    return poll, bars, max_iterations
+
+
+def _checked_max_count(value, name: str) -> int | None:
+    """A loop cap: None (run forever, explicit) or a positive
+    exact int; junk/0/negative/bool/float refuses named before
+    any side effect instead of hanging or silently doing
+    nothing (config4c)."""
+    if value is None:
+        return None
+    n = _exact_int(value)
+    if n is None or n < 1:
+        raise ValueError(
+            f"{name} must be a positive exact int or None, "
+            f"got {value!r}")
+    return n
+
+
+def _checked_senders(senders) -> list | None:
+    """Sender list or None (defaults): a bare string used to
+    iterate as one sender per character (config4c)."""
+    if senders is None:
+        return None
+    if not isinstance(senders, (list, tuple)):
+        raise TypeError(
+            f"senders must be a list of senders, got "
+            f"{type(senders).__name__}")
+    return list(senders)
+
+
+def _connect_msg(result) -> str:
+    """MT5 connect result, exact (config4c): ("false", msg)
+    and (1, msg) are truthy and used to read as connected;
+    a non-pair crashed the unpack unnamed.  Only (True, msg)
+    connects."""
+    if isinstance(result, (tuple, list)) and len(result) == 2 \
+            and result[0] is True:
+        return result[1] if isinstance(result[1], str) \
+            else str(result[1])
+    detail = result[1] if isinstance(result, (tuple, list)) \
+        and len(result) == 2 else result
+    raise MT5Unavailable(
+        f"MT5 connect failed: {detail!r}")
 
 
 def _signal_ok(signal, *, bar_t: int | None = None,
@@ -281,20 +436,22 @@ class RunnerConfig:
         (same shape as MT5RunnerConfig.validate): a NaN risk_pct
         sizes NaN orders, a negative paper balance fabricates a
         book, min_score outside [0, 100] admits everything or
-        nothing.  Direct construction in tests/research is not
-        rewritten — only from_env and the entrypoint mains call
-        this."""
+        nothing.  Runs on direct construction (__post_init__)
+        and again when a runner takes the config, so neither
+        direct construction nor post-construction mutation
+        bypasses it (config4c)."""
         def _num(name, default, lo, hi, *, lo_exclusive=False):
             val = getattr(self, name)
-            ok = (isinstance(val, (int, float))
-                  and not isinstance(val, bool)
-                  and math.isfinite(val) and val <= hi
-                  and (val > lo if lo_exclusive else val >= lo))
+            f = _finite_float(val)  # huge int: no OverflowError
+            ok = (f is not None and f <= hi
+                  and (f > lo if lo_exclusive else f >= lo))
             if not ok:
                 print(f"RunnerConfig: {name}={val!r} outside "
                       f"{'(' if lo_exclusive else '['}{lo}, {hi}] "
                       f"— default {default} stands", flush=True)
                 setattr(self, name, default)
+            else:
+                setattr(self, name, f)
         _num("risk_pct", 0.01, 0.0, 0.10)
         _num("paper_balance", 10_000.0, 0.0, 1e12, lo_exclusive=True)
         _num("min_score", 60.0, 0.0, 100.0)
@@ -334,21 +491,21 @@ class RunnerConfig:
                 print(f"RunnerConfig: {_attr}={_val!r} invalid "
                       f"— default {_default} stands", flush=True)
                 setattr(self, _attr, _default)
-        _inst = self.instrument.strip() \
-            if isinstance(self.instrument, str) else ""
-        if not _inst or any(c.isspace() or ord(c) < 32
-                            for c in _inst):
+        _inst = _symbol_shape(self.instrument)
+        if _inst is None:
             print(f"RunnerConfig: instrument="
                   f"{self.instrument!r} invalid — XAUUSD stands",
                   flush=True)
             self.instrument = "XAUUSD"
         else:
             self.instrument = _inst
-        if not isinstance(self.mode, str) \
-                or not self.mode.strip():
-            self.mode = "swing"
-        else:
-            self.mode = self.mode.strip()
+        # Mode is printed on every alert: a control-char /
+        # whitespace / oversized token is corrupt, not a mode.
+        _mode = self.mode.strip() \
+            if isinstance(self.mode, str) else ""
+        self.mode = _mode if re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", _mode) \
+            else "swing"
         if self.chart_style not in (
                 "classic", "heikin_ashi", "line", "blueprint",
                 "signal"):
@@ -356,27 +513,78 @@ class RunnerConfig:
                   f"{self.chart_style!r} invalid — signal stands",
                   flush=True)
             self.chart_style = "signal"
-        for _attr, _default in (
-                ("journal_path", DATA_DIR / "trade_journal.jsonl"),
-                ("risk_state_path", DATA_DIR / "risk_state.json"),
-                ("kill_switch_path", DATA_DIR / "KILL"),
-                ("state_dir", DATA_DIR / "live_state")):
+        for _attr, _default, _is_dir in (
+                ("journal_path", DATA_DIR / "trade_journal.jsonl",
+                 False),
+                ("risk_state_path", DATA_DIR / "risk_state.json",
+                 False),
+                ("kill_switch_path", DATA_DIR / "KILL", False),
+                ("state_dir", DATA_DIR / "live_state", True)):
             _val = getattr(self, _attr)
-            if isinstance(_val, (str, os.PathLike)) \
-                    and str(_val).strip():
-                setattr(self, _attr, Path(_val))
-            else:
+            try:
+                if isinstance(_val, (bytes, bytearray)) \
+                        or not isinstance(
+                            _val, (str, os.PathLike)):
+                    raise TypeError("not a path")
+                # Reserved-device / ADS / drive-relative shapes
+                # (config4c): a NUL kill switch can never be
+                # seen, a CON journal writes to the console.
+                # Relative paths pin absolute NOW so a later
+                # cwd change cannot move the journal / hide
+                # the kill switch.
+                setattr(self, _attr, _pinned_absolute(
+                    validate_state_path(
+                        _val, what=f"RunnerConfig {_attr}",
+                        allow_dir=_is_dir)))
+            except (ValueError, TypeError):
                 print(f"RunnerConfig: {_attr}={_val!r} invalid "
                       f"— default {_default} stands", flush=True)
-                setattr(self, _attr, _default)
+                setattr(self, _attr, _pinned_absolute(_default))
         _bundle = self.forecast_bundle_path
         if _bundle is not None:
-            if isinstance(_bundle, (str, os.PathLike)) \
-                    and str(_bundle).strip():
-                self.forecast_bundle_path = Path(_bundle)
-            else:
+            try:
+                if isinstance(_bundle, (bytes, bytearray)) \
+                        or not isinstance(
+                            _bundle, (str, os.PathLike)):
+                    raise TypeError("not a path")
+                self.forecast_bundle_path = _pinned_absolute(
+                    validate_state_path(
+                        _bundle,
+                        what="RunnerConfig forecast_bundle_path"))
+            except (ValueError, TypeError):
                 self.forecast_bundle_path = None
+        # Nested risk book (config4c): RiskConfig alone allows
+        # loosening past the owner invariants (99 positions,
+        # 99% drawdown, 999-loss streak) and a mutated field
+        # (NaN drawdown) compared False at the halt.  Clamp to
+        # the invariants here; the documented explicit disables
+        # (0 = off for drawdown / streak / total-risk, the
+        # Exness paper loop) and tighter caps stand.
+        if not isinstance(self.risk, RiskConfig):
+            print(f"RunnerConfig: risk={self.risk!r} invalid "
+                  f"— default risk book stands", flush=True)
+            self.risk = RiskConfig()
+        _risk = self.risk
+        _pos = _exact_int(_risk.max_positions)
+        _risk.max_positions = _pos if _pos is not None \
+            and 1 <= _pos <= 3 else 3
+        _dd = _finite_float(_risk.max_drawdown_pct)
+        _risk.max_drawdown_pct = _dd if _dd is not None \
+            and (_dd == 0.0 or 0.0 < _dd <= 0.15) else 0.15
+        _streak = _exact_int(_risk.max_consecutive_losses)
+        _risk.max_consecutive_losses = _streak \
+            if _streak is not None and 0 <= _streak <= 6 else 6
+        _total = _finite_float(_risk.max_total_risk_pct)
+        _risk.max_total_risk_pct = _total if _total is not None \
+            and (_total == 0.0 or 0.0 < _total <= 0.03) else 0.03
+        if not isinstance(_risk.require_stops, bool):
+            _low = _risk.require_stops.strip().lower() \
+                if isinstance(_risk.require_stops, str) else ""
+            _risk.require_stops = _low not in _ENV_FALSE_WORDS
         return self
+
+    def __post_init__(self) -> None:
+        self.validate()
 
     @classmethod
     def from_env(cls, **overrides) -> "RunnerConfig":
@@ -440,7 +648,32 @@ class LiveRunner:
                  senders: list | None = None,
                  playbooks: list | None = None,
                  paper_executor: Executor | None = None):
-        self.cfg = config or RunnerConfig()
+        # Junk constructor args refuse named BEFORE any side
+        # effect (config4c): config="junk" crashed on
+        # .journal_path, config=0/False silently defaulted,
+        # senders="sender" iterated per character, and a
+        # mutated config (auto_execute="yes", risk_pct=5)
+        # bypassed validate() entirely.
+        if config is not None \
+                and not isinstance(config, RunnerConfig):
+            raise TypeError(
+                f"config must be a RunnerConfig or None, got "
+                f"{type(config).__name__}")
+        senders = _checked_senders(senders)
+        if playbooks is not None \
+                and not isinstance(playbooks, (list, tuple)):
+            raise TypeError(
+                f"playbooks must be a list or None, got "
+                f"{type(playbooks).__name__}")
+        for _name, _obj in (("detector", detector),
+                            ("paper_executor", paper_executor)):
+            if _obj is not None and isinstance(
+                    _obj, (str, bytes, bool, int, float)):
+                raise TypeError(
+                    f"{_name} must be an object or None, got "
+                    f"{type(_obj).__name__}")
+        self.cfg = config if config is not None else RunnerConfig()
+        self.cfg.validate()
         self.spec = gold_spec()
         self.journal = TradeJournal(self.cfg.journal_path)
         self.guards = RiskGuards(self.cfg.risk_state_path, self.cfg.risk,
@@ -485,7 +718,8 @@ class LiveRunner:
         self._last_bar_time = None
         self._last_price: float | None = None
         # Phase 10: the confluence engine is the default path.
-        self._playbooks = playbooks  # lazy: built on first use
+        self._playbooks = list(playbooks) \
+            if playbooks is not None else None  # lazy build
         self._engine = None          # lazy: built on first use
 
     def _get_playbooks(self) -> list:
@@ -717,6 +951,18 @@ class LiveRunner:
         legacy Combo-A detector path is available via
         ``use_confluence=False`` (fallback flag, not the default).
         """
+        max_bars = _checked_max_count(max_bars, "max_bars")
+        if df is not None and not isinstance(df, pd.DataFrame):
+            raise TypeError(
+                f"df must be a DataFrame or None, got "
+                f"{type(df).__name__}")
+        if peers is not None and not isinstance(peers, dict):
+            raise TypeError(
+                f"peers must be a dict or None, got "
+                f"{type(peers).__name__}")
+        if df is not None and len(df) == 0:
+            raise ValueError("df is empty — no bars to run")
+        self.cfg.validate()
         if not self.cfg.use_confluence:
             return self._run_bars_legacy(df, max_bars=max_bars,
                                          peers=peers)
@@ -846,6 +1092,21 @@ class LiveRunner:
         from ..features.engine import read_and_featurize
         from ..playbooks.base import EngineContext
 
+        # Junk loop args sanitized/refused before side effects
+        # (config4c): max_bars="junk" crashed the comparison,
+        # execute_playbooks="fvg_midline" iterated characters,
+        # min_score=NaN admitted every signal, poll_commands=
+        # "false" polled, signal_gap_bars junk crashed the bar.
+        max_bars = _checked_max_count(max_bars, "max_bars")
+        if peers is not None and not isinstance(peers, dict):
+            raise TypeError(
+                f"peers must be a dict or None, got "
+                f"{type(peers).__name__}")
+        poll_commands = _poll_commands_flag(poll_commands)
+        _gap = _exact_int(signal_gap_bars)
+        signal_gap_bars = _gap if _gap is not None \
+            and 0 <= _gap <= 10000 else 0
+        self.cfg.validate()
         self._build_handler(self.paper)
         if peers is None:
             peers = load_peers()
@@ -853,12 +1114,16 @@ class LiveRunner:
         prev_risk_mode = engine.risk_mode
         engine.risk_mode = "enforce"   # paper loop: risk decisions are real
         playbooks = [pb for pb in self._get_playbooks() if pb.live]
-        exec_set = set(execute_playbooks)
-        score_floor = self.cfg.min_score if min_score is None else min_score
+        exec_set = _name_set(execute_playbooks)
+        score_floor = _score_floor(
+            self.cfg.min_score if min_score is None else min_score,
+            default=_score_floor(self.cfg.min_score))
 
         df = feed.warm_start()
-        if len(df) == 0:
-            raise RuntimeError("paper loop: feed warm start returned no bars")
+        if not isinstance(df, pd.DataFrame) or len(df) == 0:
+            raise RuntimeError(
+                "paper loop: feed warm start returned no bars "
+                f"({type(df).__name__})")
         # Multi-TF stack (the hierarchy): full history per TF from the
         # feed, plus the latest QM M5 touch.  Legacy single-TF feeds
         # keep stack=None (ungated, loud — see _paper_loop_bar).
@@ -871,6 +1136,10 @@ class LiveRunner:
             self.journal.log_note(
                 "paper loop: multi-TF stack live "
                 f"({', '.join(f'{tf}:{len(stack.frames.get(tf, []))}' for tf in stack.frames)})")
+            if not isinstance(df, pd.DataFrame) or len(df) == 0:
+                raise RuntimeError(
+                    "paper loop: feed warm start returned no "
+                    "H1 bars in the multi-TF stack")
         # Fast-forward: rebuild each playbook's streaming state over
         # history.  Signals for past bars are discarded — the loop only
         # trades the latest close from here on.
@@ -908,19 +1177,35 @@ class LiveRunner:
                             f"{rejected}")
                 else:
                     new = feed.fetch_new(since=last_time)
-                self._feed_status = feed.poll_status()
+                if not isinstance(new, pd.DataFrame):
+                    # Junk fetch is a stale feed, named — never
+                    # len(None) crashing the loop unnamed, and
+                    # never bars invented from junk (config4c).
+                    self.journal.log_note(
+                        "paper loop: feed fetch_new returned "
+                        f"{type(new).__name__}, not bars — "
+                        "treating as stale")
+                    new = df.iloc[0:0]
+                _status = feed.poll_status()
+                self._feed_status = _status if isinstance(
+                    _status, dict) else {
+                    "ok": False,
+                    "reason": f"poll_status returned "
+                              f"{type(_status).__name__}"}
                 if len(new) == 0:
                     status = self._feed_status
-                    if not status.get("ok", True):
+                    if status.get("ok") is not True:
                         stats["stale_polls"] += 1
                         self.journal.log_note(
                             "paper loop: feed stale: "
                             f"{status.get('reason')}")
-                    _time.sleep(feed.poll_interval)
+                    _time.sleep(_loop_poll_interval(
+                        getattr(feed, "poll_interval", None)))
                     continue
                 fresh = new.index[new.index > last_time]
                 if len(fresh) == 0:
-                    _time.sleep(feed.poll_interval)
+                    _time.sleep(_loop_poll_interval(
+                        getattr(feed, "poll_interval", None)))
                     continue
                 df = pd.concat([df, new.loc[fresh]]).sort_index()
                 years = (df.index[-1] - df.index[0]).total_seconds() \
@@ -1018,15 +1303,37 @@ class LiveRunner:
         two cron ticks overlapping): both would process the same bars
         and double-trade.  Pick one.
         """
-        import os as _os
         from pathlib import Path as _Path
 
         from ..backtest.data import load_peers
         from ..features.engine import read_and_featurize
         from .state_store import StateStore
 
-        store_path = _Path(state_store_path) if state_store_path \
-            else _Path(self.cfg.journal_path).parent / "paper_state"
+        # Same junk-arg floors as run_paper_loop (config4c).
+        if peers is not None and not isinstance(peers, dict):
+            raise TypeError(
+                f"peers must be a dict or None, got "
+                f"{type(peers).__name__}")
+        poll_commands = _poll_commands_flag(poll_commands)
+        _gap = _exact_int(signal_gap_bars)
+        signal_gap_bars = _gap if _gap is not None \
+            and 0 <= _gap <= 10000 else 0
+        self.cfg.validate()
+        if state_store_path is not None:
+            if isinstance(state_store_path, (bytes, bytearray)) \
+                    or not isinstance(
+                        state_store_path, (str, os.PathLike)) \
+                    or not str(state_store_path).strip():
+                raise TypeError(
+                    "state_store_path must be a path or None, "
+                    f"got {state_store_path!r}")
+            store_path = _pinned_absolute(validate_state_path(
+                state_store_path,
+                what="paper --once state_store_path",
+                allow_dir=True))
+        else:
+            store_path = _Path(self.cfg.journal_path).parent \
+                / "paper_state"
         store = StateStore(store_path)
 
         self._build_handler(self.paper)
@@ -1036,8 +1343,10 @@ class LiveRunner:
         prev_risk_mode = engine.risk_mode
         engine.risk_mode = "enforce"   # paper loop: risk decisions are real
         playbooks = [pb for pb in self._get_playbooks() if pb.live]
-        exec_set = set(execute_playbooks)
-        score_floor = self.cfg.min_score if min_score is None else min_score
+        exec_set = _name_set(execute_playbooks)
+        score_floor = _score_floor(
+            self.cfg.min_score if min_score is None else min_score,
+            default=_score_floor(self.cfg.min_score))
 
         stats = {"bars": 0, "signals": 0, "alerts": 0, "executed": 0,
                  "shadow": 0, "gated": 0, "stale_polls": 0,
@@ -1062,6 +1371,14 @@ class LiveRunner:
             if store.load_error:
                 self.journal.log_note(f"paper --once: {store.load_error}")
                 buffered, meta = None, {}
+            if buffered is not None and not isinstance(
+                    buffered, pd.DataFrame):
+                self.journal.log_note(
+                    "paper --once: buffered bars unreadable "
+                    f"({type(buffered).__name__}) — cold start")
+                buffered = None
+            if not isinstance(meta, dict):
+                meta = {}
 
             last_sig_bar: dict[str, int] = {}
             if buffered is None or len(buffered) == 0:
@@ -1073,9 +1390,11 @@ class LiveRunner:
                     qm_touch = self._advance_qm(stack.frames.get("M5"))
                 else:
                     df = feed.warm_start()
-                if df is None or len(df) == 0:
+                if not isinstance(df, pd.DataFrame) \
+                        or len(df) == 0:
                     raise RuntimeError(
-                        "paper --once: feed warm start returned no bars")
+                        "paper --once: feed warm start returned "
+                        f"no bars ({type(df).__name__})")
                 states = read_and_featurize(df, peers)
                 for pb in playbooks:
                     for t2 in range(len(df)):
@@ -1130,8 +1449,19 @@ class LiveRunner:
                             f"{rejected}")
                 else:
                     new = feed.fetch_new(since=buf_end)
-                self._feed_status = feed.poll_status()
-                if not self._feed_status.get("ok", True):
+                if not isinstance(new, pd.DataFrame):
+                    self.journal.log_note(
+                        "paper --once: feed fetch_new returned "
+                        f"{type(new).__name__}, not bars — "
+                        "treating as stale")
+                    new = buffered.iloc[0:0]
+                _status = feed.poll_status()
+                self._feed_status = _status if isinstance(
+                    _status, dict) else {
+                    "ok": False,
+                    "reason": f"poll_status returned "
+                              f"{type(_status).__name__}"}
+                if self._feed_status.get("ok") is not True:
                     stats["stale_polls"] += 1
                     self.journal.log_note(
                         "paper --once: feed stale: "
@@ -1433,6 +1763,10 @@ class LiveRunner:
         (with feed watchdog + warm-resume state).  The legacy Combo-A
         detector path is available via ``use_confluence=False``.
         """
+        poll_seconds, bars_count, max_iterations = \
+            _live_loop_args(poll_seconds, bars_count,
+                            max_iterations)
+        self.cfg.validate()
         if not self.cfg.use_confluence:
             return self._run_live_legacy(poll_seconds=poll_seconds,
                                          bars_count=bars_count,
@@ -1452,14 +1786,16 @@ class LiveRunner:
         from ..features.engine import read_and_featurize
         from ..playbooks.base import EngineContext
 
+        poll_seconds, bars_count, max_iterations = \
+            _live_loop_args(poll_seconds, bars_count,
+                            max_iterations)
+        self.cfg.validate()
         mt5 = MT5Executor(mt5_module=self.cfg.mt5_module)
-        ok, msg = mt5.connect(
+        msg = _connect_msg(mt5.connect(
             path=os.environ.get("GS_MT5_PATH"),
             login=mt5_login_from_env(),
             password=os.environ.get("GS_MT5_PASSWORD"),
-            server=os.environ.get("GS_MT5_SERVER"))
-        if not ok:
-            raise MT5Unavailable(msg)
+            server=os.environ.get("GS_MT5_SERVER")))
         self.journal.log_note(f"live runner connected: {msg}")
         self._build_handler(mt5)
 
@@ -1484,7 +1820,12 @@ class LiveRunner:
         if store.load_error:
             self.journal.log_note(f"state store: {store.load_error}")
         buffered = store.load_bars()
+        if buffered is not None and not isinstance(
+                buffered, pd.DataFrame):
+            buffered = None
         meta = store.load_meta()
+        if not isinstance(meta, dict):
+            meta = {}
         last_bar_time = None
         # position-lifecycle narration (fills/partials/stops/closes)
         notifier = PositionNotifier(self._telegram_sender())
@@ -1515,7 +1856,12 @@ class LiveRunner:
                 self._poll_telegram()
                 watchdog.beat()
 
-                conn_ok, conn_msg = mt5.ping()
+                _ping = mt5.ping()
+                conn_ok = isinstance(_ping, (tuple, list)) \
+                    and len(_ping) == 2 and _ping[0] is True
+                conn_msg = _ping[1] if isinstance(
+                    _ping, (tuple, list)) and len(_ping) == 2 \
+                    else f"ping returned {_ping!r}"
                 if not conn_ok:
                     watchdog._alert(f"MT5 TERMINAL LOST: {conn_msg} - "
                                     f"entries halted until reconnect")
@@ -1525,6 +1871,18 @@ class LiveRunner:
                     continue
 
                 fresh = mt5.copy_rates_h1(self.cfg.instrument, bars_count)
+                if not isinstance(fresh, pd.DataFrame) \
+                        or len(fresh) == 0:
+                    # Junk/empty bars: entries halt this
+                    # iteration, named — never closed.index[-1]
+                    # crashing or junk trading (config4c).
+                    self.journal.log_note(
+                        "live loop: copy_rates_h1 returned "
+                        f"{type(fresh).__name__} with no bars — "
+                        "entries halted this iteration")
+                    if max_iterations is None:
+                        time.sleep(poll_seconds)
+                    continue
                 if buffered is not None and len(buffered):
                     new = fresh[fresh.index > buffered.index[-1]]
                     df = pd.concat([buffered, new]).tail(store.buffer_bars)
@@ -1533,7 +1891,7 @@ class LiveRunner:
                     df = fresh  # cold start: full fetch
                 buffered = df
                 closed = df.iloc[:-1]  # drop the forming bar
-                bar_time = closed.index[-1]
+                bar_time = closed.index[-1] if len(closed) else None
                 if bar_time == last_bar_time or len(closed) <= 100:
                     if max_iterations is None:
                         time.sleep(poll_seconds)
@@ -1694,14 +2052,16 @@ class LiveRunner:
                          bars_count: int = 1500,
                          max_iterations: int | None = None) -> None:
         """The pre-Phase-10 live loop (Combo-A detector, no watchdog)."""
+        poll_seconds, bars_count, max_iterations = \
+            _live_loop_args(poll_seconds, bars_count,
+                            max_iterations)
+        self.cfg.validate()
         mt5 = MT5Executor(mt5_module=self.cfg.mt5_module)
-        ok, msg = mt5.connect(
+        msg = _connect_msg(mt5.connect(
             path=os.environ.get("GS_MT5_PATH"),
             login=mt5_login_from_env(),
             password=os.environ.get("GS_MT5_PASSWORD"),
-            server=os.environ.get("GS_MT5_SERVER"))
-        if not ok:
-            raise MT5Unavailable(msg)
+            server=os.environ.get("GS_MT5_SERVER")))
         self.journal.log_note(f"live runner connected: {msg}")
         self._build_handler(mt5)
         manager = _LiveManager(self, mt5)
@@ -1713,8 +2073,16 @@ class LiveRunner:
             iteration += 1
             self._poll_telegram()
             df = mt5.copy_rates_h1(self.cfg.instrument, bars_count)
+            if not isinstance(df, pd.DataFrame) or len(df) == 0:
+                self.journal.log_note(
+                    "live loop (legacy): copy_rates_h1 returned "
+                    f"{type(df).__name__} with no bars — "
+                    "entries halted this iteration")
+                if max_iterations is None:
+                    time.sleep(poll_seconds)
+                continue
             closed = df.iloc[:-1]                    # drop the forming bar
-            bar_time = closed.index[-1]
+            bar_time = closed.index[-1] if len(closed) else None
             if bar_time != last_bar_time and len(closed) > 100:
                 last_bar_time = bar_time
                 t = len(closed) - 1

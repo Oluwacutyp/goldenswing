@@ -35,12 +35,14 @@ would launder it — while journal appends continue untouched.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ..live.anchor import (AnchorPublisher, AnchorStore, ThresholdSigner,
                            leaf_hash)
+from ..state_io import validate_state_path
 from .journal import (DeterministicJournal, FencedAuthority,
                       IdempotencyConflict, payload_hash)
 from .reconciliation import Reconciler
@@ -52,9 +54,63 @@ from .snapshot import SnapshotStore
 #: bounded unanchored tail; begin_live/snapshot anchor the rest.
 ANCHOR_EPOCH_FRAMES = 128
 
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _pinned_absolute(path) -> Path:
+    """Pin a relative path absolute at config time (config4c)
+    without mangling a Windows-drive/UNC shape on a POSIX
+    host (Path.absolute() would prepend the cwd to C:\\...)."""
+    text = str(path)
+    if re.match(r"^[A-Za-z]:[\\/]", text) \
+            or text.startswith("\\\\"):
+        return Path(text)
+    return Path(text).absolute()
+
+
+def _exact_int_in(value, name: str, lo: int, hi: int) -> int:
+    """Exact-int constructor arg in [lo, hi] (config4c): bool /
+    float / str / NaN coercions read as authority the caller never
+    exactly granted (cluster_size=True was single-node quorum,
+    anchor_epoch_frames=2.9 truncated), and a huge int is a
+    quorum/epoch that can never complete."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"{name} must be an exact int, got "
+            f"{type(value).__name__}")
+    if not lo <= value <= hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], "
+                         f"got {value}")
+    return value
+
+
+def _checked_data_dir(data_dir) -> Path:
+    """Deterministic data dir, refused BEFORE any side effect
+    (config4c): \"\" resolved to the cwd and journaled there, a
+    reserved/ADS name writes to a device / alternate stream on
+    the MT5 box, bytes/int crashed unnamed inside Path().  A
+    relative dir is pinned absolute at construction so a later
+    cwd change cannot move the journal."""
+    if isinstance(data_dir, (bytes, bytearray)) \
+            or not isinstance(data_dir, (str, os.PathLike)):
+        raise TypeError(
+            f"data_dir must be a path, got "
+            f"{type(data_dir).__name__}")
+    if not str(data_dir).strip():
+        raise ValueError("data_dir is empty")
+    checked = validate_state_path(
+        data_dir, what="deterministic data_dir", allow_dir=True)
+    return _pinned_absolute(checked)
+
 
 def load_or_create_secret(path: str | Path) -> bytes:
-    path = Path(path)
+    if isinstance(path, (bytes, bytearray)) \
+            or not isinstance(path, (str, os.PathLike)):
+        raise TypeError(
+            f"secret path must be a path, got "
+            f"{type(path).__name__}")
+    path = _pinned_absolute(validate_state_path(
+        path, what="engine secret path"))
     env = os.environ.get("GS_ENGINE_SECRET", "")
     # A whitespace-only env secret is no secret: fencing with
     # b"   " is fencing with a public value.  Surrounding
@@ -62,6 +118,14 @@ def load_or_create_secret(path: str | Path) -> bytes:
     # same secret fence identically.
     if env and env.strip():
         return env.strip().encode("utf-8")
+    if path.is_symlink():
+        # Writing/chmodding through a symlink truncates and
+        # re-modes whatever it points at (config4c scratch
+        # probe); a dangling link also hides the secret from
+        # the path the operator inspects.  Refuse named.
+        raise OSError(
+            f"engine secret path {path} is a symlink — "
+            f"refusing to read or write the secret through it")
     path.parent.mkdir(parents=True, exist_ok=True)
     for _attempt in range(50):
         try:
@@ -121,7 +185,33 @@ class DeterministicRuntime:
                  epoch: int = 1, term: int = 1, cluster_size: int = 1,
                  secret: bytes | None = None,
                  anchor_epoch_frames: int = ANCHOR_EPOCH_FRAMES):
-        self.data_dir = Path(data_dir)
+        # EVERY constructor arg is validated before the first
+        # side effect (config4c): junk authority used to leave
+        # a created dir + secret behind, cluster_size<=1
+        # committed without quorum, and a whitespace/short
+        # explicit secret fenced with a public value.
+        self.data_dir = _checked_data_dir(data_dir)
+        if not isinstance(node_id, str) \
+                or not _NODE_ID_RE.match(node_id):
+            raise ValueError(
+                f"node_id must be a 1-64 char token "
+                f"[A-Za-z0-9._-], got {node_id!r}")
+        epoch = _exact_int_in(epoch, "epoch", 1, 2 ** 63 - 1)
+        term = _exact_int_in(term, "term", 1, 2 ** 63 - 1)
+        cluster_size = _exact_int_in(
+            cluster_size, "cluster_size", 1, 100)
+        anchor_epoch_frames = _exact_int_in(
+            anchor_epoch_frames, "anchor_epoch_frames",
+            1, 1_000_000)
+        if secret is not None:
+            if isinstance(secret, bytearray):
+                secret = bytes(secret)
+            if not isinstance(secret, bytes) \
+                    or len(secret.strip()) < 16:
+                raise ValueError(
+                    "secret must be bytes of at least 16 "
+                    "non-whitespace bytes")
+            secret = secret.strip()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.node_id = node_id
         self.secret = secret if secret is not None else \
@@ -144,7 +234,7 @@ class DeterministicRuntime:
         #: leader/reconciler state behind) — see _append.
         self._bookkeeping_error: str | None = None
         # ------------------------------------------------ anchoring
-        self.anchor_epoch_frames = max(1, int(anchor_epoch_frames))
+        self.anchor_epoch_frames = anchor_epoch_frames
         self.anchor_store = AnchorStore(
             str(self.data_dir / "anchors.jsonl"),
             signer=ThresholdSigner(seed=b"gs-anchor|" + self.secret))
@@ -271,6 +361,7 @@ class DeterministicRuntime:
         watermark stays where it was so the next call retries the
         same frames — trading and the journal are unaffected.
         """
+        force = force is True  # "false" is truthy (config4c)
         if self._anchor_halted:
             return 0
         if self.journal.head < self._anchored_through:
@@ -410,6 +501,12 @@ class DeterministicRuntime:
 
     def reconcile(self, broker_query=None) -> dict:
         """RECONCILING: reconcile unresolved outbox via broker truth."""
+        if broker_query is not None and not callable(broker_query):
+            # A junk query with an empty outbox used to complete
+            # reconciliation and go LIVE on no broker truth.
+            raise TypeError(
+                f"broker_query must be callable or None, got "
+                f"{type(broker_query).__name__}")
         if broker_query is not None:
             outcomes = self.reconciler.reconcile_all(broker_query)
         else:
@@ -431,6 +528,10 @@ class DeterministicRuntime:
         Idempotent once LIVE: a second call appends no second
         reconciliation_complete frame and does not demote the
         phase back through REPLAY."""
+        if broker_query is not None and not callable(broker_query):
+            raise TypeError(
+                f"broker_query must be callable or None, got "
+                f"{type(broker_query).__name__}")
         if self.phase == "LIVE":
             return {"phase": "LIVE", "replayed_frames": self._replayed,
                     "head": self.journal.head,
@@ -454,6 +555,16 @@ class DeterministicRuntime:
         completes) is REFUSED — nothing journaled, nothing queued
         in the reconciler — rather than committed into a journal
         whose unresolved outbox has not been reconciled yet."""
+        if not isinstance(key, str) or not key.strip() \
+                or not isinstance(data, dict):
+            # Junk identity/payload (config4c): an empty/None/
+            # int key or a non-dict payload journaled a frame
+            # no reconciler could ever match to an order.
+            return {"action": "refused", "key": key,
+                    "phase": self.phase,
+                    "reason": "intent key must be a non-empty "
+                              "string and data a dict — intent "
+                              "not journaled"}
         if self.phase != "LIVE":
             return {"action": "refused", "key": key,
                     "phase": self.phase,
@@ -497,6 +608,12 @@ class DeterministicRuntime:
         A post-commit bookkeeping failure returns the meta WITH a
         ``bookkeeping_error`` key — the frame is durable, which is
         a different fact from rejection and must not read as one."""
+        if not isinstance(kind, str) or not kind.strip() \
+                or not isinstance(data, dict) \
+                or (idempotency_key is not None
+                    and (not isinstance(idempotency_key, str)
+                         or not idempotency_key.strip())):
+            return None  # junk frame shape: rejected, named upstream
         try:
             return self._append({"type": kind, "data": data},
                                 idempotency_key=idempotency_key)
@@ -504,7 +621,8 @@ class DeterministicRuntime:
             return None
 
     def mark_unconfirmed(self, key: str) -> None:
-        self.reconciler.mark_unconfirmed(key)
+        if isinstance(key, str) and key.strip():
+            self.reconciler.mark_unconfirmed(key)
 
     def snapshot(self) -> dict:
         """Write a snapshot of head state (pages = one JSON page).

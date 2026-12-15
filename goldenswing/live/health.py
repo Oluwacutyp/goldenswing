@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from datetime import date as _date
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -101,7 +102,15 @@ def _parse_stamp(value) -> datetime | None:
     """datetime / Timestamp / ISO string -> aware UTC, else None.
     Bool/numeric/garbage/NaT/ancient stamps are absent, never
     epoch-guessed (numeric 0 parses as 1970 in pandas)."""
-    if value is None or isinstance(value, bool):
+    if value is None \
+            or isinstance(value, (bool, int, float, complex)):
+        # Numeric epoch-ns parsed as a live tick (config4b):
+        # a stamp is a datetime/Timestamp/ISO string, never a
+        # bare number whose unit is a guess.
+        return None
+    if isinstance(value, _date) and not isinstance(value, datetime):
+        return None  # date-only: midnight is a guess
+    if isinstance(value, str) and ":" not in value:
         return None
     try:
         ts = pd.Timestamp(value)
@@ -116,8 +125,15 @@ def _parse_stamp(value) -> datetime | None:
 def _now_or_wall(value) -> datetime:
     """A reading's ``now``: degenerate (garbage/NaT/numeric)
     falls back to the wall clock — health describe/state on
-    the /status path must never crash on a junk clock."""
-    return _parse_stamp(value) or datetime.now(timezone.utc)
+    the /status path must never crash on a junk clock.  A
+    far-future ``now`` (year 9999) is junk too: it judged a
+    live tick 251 billion seconds old (config4b)."""
+    parsed = _parse_stamp(value)
+    wall = datetime.now(timezone.utc)
+    if parsed is None or parsed.year > 2100 \
+            or (parsed - wall).total_seconds() > 14 * 86400:
+        return wall
+    return parsed
 
 
 class HealthMonitor:
@@ -280,19 +296,23 @@ class HealthMonitor:
         # A NaN/inf sample poisons mean/max forever and the
         # breach comparison reads False — silence, not health.
         # Negative latency is a clock artifact, not a sample.
-        if isinstance(latency_sec, bool):
-            return
+        if isinstance(latency_sec, (bool, str)):
+            return  # exact numerics only; "999" is unreadable
         try:
             v = float(latency_sec)
         except (TypeError, ValueError, OverflowError):
             return
         if math.isfinite(v) and v >= 0:
-            self._latencies.append(v)
+            # Clamp, never drop: 1e308 poisoned mean to inf and
+            # describe printed a 300-digit latency (config4b);
+            # the breach itself must survive the clamp.
+            self._latencies.append(min(v, 3600.0))
 
     def note_fill(self, adverse_slip: float, atr: float) -> None:
         """Adverse slippage in price units + the ATR it is measured
         against.  ATR <= 0 -> the sample is dropped (no ratio)."""
-        if isinstance(adverse_slip, bool) or isinstance(atr, bool):
+        if isinstance(adverse_slip, (bool, str)) \
+                or isinstance(atr, (bool, str)):
             return
         try:
             slip, a = float(adverse_slip), float(atr)
@@ -304,6 +324,8 @@ class HealthMonitor:
         ratio = slip / a
         if not math.isfinite(ratio):  # overflow: inf poisons stats
             return
+        ratio = max(-1000.0, min(ratio, 1000.0))  # clamp: mean
+        # must stay finite while the breach survives (config4b)
         fills = getattr(self, "fills_recorded", 0)
         self.fills_recorded = (fills + 1 if isinstance(fills, int)
                                and not isinstance(fills, bool) else 1)
@@ -398,19 +420,20 @@ class HealthMonitor:
         # mean/max and silenced the breach comparison.
         raw = getattr(self, name, None)
         out = []
-        try:
-            items = list(raw) if raw is not None else []
-        except TypeError:
+        # A mutated string container iterated by character and
+        # fabricated samples ("9999" -> four 9s, config4b).
+        if not isinstance(raw, (list, tuple, set, frozenset, deque)):
             return out
-        for v in items:
-            if isinstance(v, bool):
+        cap = 3600.0 if nonneg else 1000.0
+        for v in list(raw)[:10000]:
+            if isinstance(v, (bool, str)):
                 continue
             try:
                 f = float(v)
             except (TypeError, ValueError, OverflowError):
                 continue
             if math.isfinite(f) and (f >= 0 or not nonneg):
-                out.append(f)
+                out.append(max(-cap, min(f, cap)))
         return out
 
     def latency_stats(self) -> dict:

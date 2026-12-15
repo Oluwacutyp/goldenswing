@@ -59,6 +59,7 @@ import hashlib
 import json
 import os
 import math
+import re
 import secrets
 import subprocess
 from typing import ClassVar
@@ -562,6 +563,112 @@ def _is_proven_demo(acct) -> bool:
     return type(mode) is int and mode == TRADE_MODE_DEMO
 
 
+def _finite_float(value) -> float | None:
+    """Finite float or None — never bool/str, and never the
+    OverflowError float(10**400) raises in validate()
+    (config4c: a huge-int config crashed startup)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    try:
+        f = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+
+
+def _symbol_shape(value) -> str | None:
+    """A broker symbol token (XAUUSD, XAUUSDm, XAU_USD,
+    XAUUSD.r) or None: slash/colon/control/500-char junk
+    fetches nothing — or a different instrument — while
+    reading configured (config4c)."""
+    if not isinstance(value, str):
+        return None
+    sym = value.strip()
+    if not _SYMBOL_RE.match(sym) or ".." in sym \
+            or sym.endswith("."):
+        return None
+    return sym
+
+
+def _pinned_absolute(path) -> Path:
+    """Pin a relative path absolute at config time (config4c)
+    without mangling a Windows-drive/UNC shape on a POSIX
+    host (Path.absolute() would prepend the cwd to C:\\...)."""
+    text = str(path)
+    if re.match(r"^[A-Za-z]:[\\/]", text) \
+            or text.startswith("\\\\"):
+        return Path(text)
+    return Path(text).absolute()
+
+
+def _connect_msg(result, label: str) -> str:
+    """Feed/executor connect result, exact (config4c):
+    ("false", msg) and (1, msg) are truthy and used to read
+    as connected; a non-pair crashed the unpack unnamed.
+    Only (True, msg) connects."""
+    if isinstance(result, (tuple, list)) and len(result) == 2 \
+            and result[0] is True:
+        return result[1] if isinstance(result[1], str) \
+            else str(result[1])
+    detail = result[1] if isinstance(result, (tuple, list)) \
+        and len(result) == 2 else result
+    raise RuntimeError(
+        f"MT5 runner: {label} connect failed: {detail!r}")
+
+
+#: Canonical MT5 timeframes (the terminal's own roster, as in
+#: feed/mt5.py _TF_CONSTS): anything else fetches the wrong
+#: clock under the requested name or crashes warmup.
+_WARM_TFS = frozenset({
+    "M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15",
+    "M20", "M30", "H1", "H2", "H3", "H4", "H6", "H8", "H12",
+    "D1", "W1", "MN1"})
+
+
+def _sanitize_warm_tfs(value) -> tuple[str, ...]:
+    """Warmup TF roster (config4c): a bare string is ONE
+    timeframe, never its characters; junk/lowercase/duplicate
+    entries drop instead of fetching a wrong clock or
+    crashing the warm loop."""
+    if isinstance(value, str):
+        value = (value,) if value.strip() else ()
+    try:
+        items = list(value)
+    except TypeError:
+        return ()
+    return tuple(dict.fromkeys(
+        t.strip() for t in items
+        if isinstance(t, str) and t.strip() in _WARM_TFS))
+
+
+def _checked_senders(senders) -> list:
+    """Sender list (config4c): a bare string used to iterate
+    as one sender per character."""
+    if senders is None:
+        return []
+    if not isinstance(senders, (list, tuple)):
+        raise TypeError(
+            f"senders must be a list of senders, got "
+            f"{type(senders).__name__}")
+    return list(senders)
+
+
+def _kill_switch_present(path) -> bool:
+    """Kill switch on disk (config4c): Path.exists() follows
+    symlinks, so a DANGLING KILL symlink read as absent and
+    the engine started past the owner's stop.  The link
+    itself is the switch."""
+    try:
+        p = Path(path)
+        return p.exists() or p.is_symlink()
+    except Exception:  # noqa: BLE001 - unreadable = present
+        return True
+
+
 _ENV_TRUE = ("1", "true", "yes", "on")
 _ENV_FALSE = ("0", "false", "no", "off")
 
@@ -628,9 +735,12 @@ def _valid_ladder_split(split) -> bool:
         if any(isinstance(x, bool) for x in split):
             return False
         vals = [float(x) for x in split]
-    except (TypeError, ValueError):  # non-numeric rung: invalid split
+    except (TypeError, ValueError, OverflowError):
+        # non-numeric / huge-int rung: invalid split (config4c)
         return False
-    return (bool(vals)
+    # Length cap (config4c): ladder_rungs caps at 10, so a
+    # 50-rung split is corrupt config, not a ladder.
+    return (1 <= len(vals) <= 10
             and all(math.isfinite(v) and v > 0 for v in vals)
             and sum(vals) <= 1.0 + 1e-9)
 
@@ -672,7 +782,7 @@ def _session_multipliers_from_env() -> dict:
                 raise ValueError(f"{key}={value!r} outside [0, 3]")
             out[str(key)] = val
         return out
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         # Operator-set config silently ignored is a swallow: the
         # defaults stand, but the bad value is named in the log.
         _log.warning("GS_SESSION_MULTIPLIERS unparseable (%s) "
@@ -1510,18 +1620,15 @@ class MT5RunnerConfig:
         log line; allow_live is literal-True only."""
         def _num(attr, default, lo, hi, *, lo_exclusive=False):
             val = getattr(self, attr)
-            ok = (isinstance(val, (int, float))
-                  and not isinstance(val, bool)
-                  and math.isfinite(float(val))
-                  and float(val) <= hi
-                  and (float(val) > lo if lo_exclusive
-                       else float(val) >= lo))
+            f = _finite_float(val)  # huge int: no OverflowError
+            ok = (f is not None and f <= hi
+                  and (f > lo if lo_exclusive else f >= lo))
             if not ok:
                 _log.warning("config %s=%r invalid — default %s "
                              "stands", attr, val, default)
                 setattr(self, attr, default)
             else:
-                setattr(self, attr, float(val))
+                setattr(self, attr, f)
 
         def _int(attr, default, lo, hi):
             val = getattr(self, attr)
@@ -1578,9 +1685,10 @@ class MT5RunnerConfig:
             val = getattr(self, attr)
             if val is None:
                 if default is not None:
-                    setattr(self, attr, default)
+                    setattr(self, attr, _pinned_absolute(default))
                 return
             if isinstance(val, (str, os.PathLike)) \
+                    and not isinstance(val, (bytes, bytearray)) \
                     and str(val).strip():
                 # A reserved-device / ADS / trailing-dot /
                 # drive-relative journal or state path would
@@ -1588,31 +1696,46 @@ class MT5RunnerConfig:
                 # different file than the supervisor watches:
                 # fail closed at config time, named, instead
                 # of trading with a journal that goes nowhere.
-                setattr(self, attr, validate_state_path(
-                    val, what=f"config {attr}",
-                    allow_dir=allow_dir))
+                # CORE paths (journal/risk/kill) refuse named;
+                # OPTIONAL paths (deterministic/charts/thesis/
+                # hot-scalp) fall back to unset instead of
+                # crashing startup into a restart loop over an
+                # auxiliary store (config4c).  Relative paths
+                # pin absolute now so a later cwd change
+                # cannot move the journal / hide the kill
+                # switch.
+                try:
+                    setattr(self, attr, _pinned_absolute(
+                        validate_state_path(
+                            val, what=f"config {attr}",
+                            allow_dir=allow_dir)))
+                except ValueError:
+                    if default is not None:
+                        raise
+                    _log.warning(
+                        "config %s=%r invalid — unset stands",
+                        attr, val)
+                    setattr(self, attr, None)
                 return
             _log.warning("config %s=%r invalid — default %s "
                          "stands", attr, val, default)
-            setattr(self, attr, default)
+            setattr(self, attr, _pinned_absolute(default)
+                    if default is not None else None)
 
         self.allow_live = self.allow_live is True
-        # Symbol: a broker token, never whitespace/control junk
-        # (a NUL or space inside can only be a corrupt value).
-        _sym = self.symbol.strip() \
-            if isinstance(self.symbol, str) else ""
-        if not _sym or any(c.isspace() or ord(c) < 32
-                           for c in _sym):
+        # Symbol: a broker token (config4c) — slash/colon/
+        # control/oversized junk fetches nothing or a
+        # different instrument while reading configured.
+        _sym = _symbol_shape(self.symbol)
+        if _sym is None:
             if self.symbol != "XAUUSD":
                 _log.warning("config symbol=%r invalid — "
                              "XAUUSD stands", self.symbol)
             self.symbol = "XAUUSD"
         else:
             self.symbol = _sym
-        _dxy = self.dxy_symbol.strip() \
-            if isinstance(self.dxy_symbol, str) else ""
-        self.dxy_symbol = _dxy if _dxy and not any(
-            c.isspace() or ord(c) < 32 for c in _dxy) else "DXYm"
+        self.dxy_symbol = _symbol_shape(self.dxy_symbol) \
+            or "DXYm"
         for _attr in (
                 "resting_limit_enabled", "use_deterministic_engine",
                 "funnel_enabled", "situation_enabled",
@@ -1695,47 +1818,55 @@ class MT5RunnerConfig:
         # ACTIVE and the order path refuses a non-"risk"
         # sizing mode — normalizing either here would silently
         # widen authority / enable orders a junk value refused.
+        # Terminal host is a bind address (config4c):
+        # whitespace/control/oversized junk is corrupt config
+        # that would crash or mis-bind the terminal server.
         _host = self.terminal_host.strip() \
             if isinstance(self.terminal_host, str) else ""
-        self.terminal_host = _host or "127.0.0.1"
+        self.terminal_host = _host if re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$", _host) \
+            and ".." not in _host else "127.0.0.1"
         self.dashboard_token = (
             self.dashboard_token.strip()
             if isinstance(self.dashboard_token, str) else "")
         if self.monthly_target is not None:
-            _mt = self.monthly_target
-            if isinstance(_mt, bool) or not isinstance(
-                    _mt, (int, float)) \
-                    or not math.isfinite(float(_mt)) \
-                    or not 0 < float(_mt) <= 1e12:
+            _mt = _finite_float(self.monthly_target)
+            if _mt is None or not 0 < _mt <= 1e12:
                 _log.warning("config monthly_target=%r invalid "
-                             "— unset stands", _mt)
+                             "— unset stands", self.monthly_target)
                 self.monthly_target = None
             else:
-                self.monthly_target = float(_mt)
+                self.monthly_target = _mt
         # Direct-construction maps get the env maps' floors:
         # a NaN session multiplier sized NaN, a negative
         # time-exit timed out on the first close.
         _sm = self.session_multipliers
-        if not isinstance(_sm, dict) or any(
-                isinstance(v, bool)
-                or not isinstance(v, (int, float))
-                or not math.isfinite(float(v))
-                or not 0.0 <= float(v) <= 3.0
-                for v in _sm.values()):
+        # Empty map (config4c): {} passed any() and then
+        # KeyError'd on the first session lookup.  A valid
+        # partial map merges over the defaults, exactly like
+        # the env map; junk/huge values fail to defaults.
+        if not isinstance(_sm, dict) or not _sm or any(
+                not isinstance(k, str) or not k.strip()
+                or _finite_float(v) is None
+                or not 0.0 <= _finite_float(v) <= 3.0
+                for k, v in _sm.items()):
             _log.warning("config session_multipliers=%r "
                          "invalid — defaults stand", _sm)
             self.session_multipliers = dict(
                 DEFAULT_SESSION_MULTIPLIERS)
         else:
             self.session_multipliers = {
-                str(k): float(v) for k, v in _sm.items()}
+                **DEFAULT_SESSION_MULTIPLIERS,
+                **{k.strip(): _finite_float(v)
+                   for k, v in _sm.items()}}
         _te = self.time_exit_bars
         if _te is not None and (
                 not isinstance(_te, dict) or not _te or any(
-                    isinstance(v, bool)
+                    not isinstance(k, str) or not k.strip()
+                    or isinstance(v, bool)
                     or not isinstance(v, int)
                     or not 1 <= v <= 10000
-                    for v in _te.values())):
+                    for k, v in _te.items())):
             _log.warning("config time_exit_bars=%r invalid — "
                          "defaults stand", _te)
             self.time_exit_bars = dict(DEFAULT_TIME_EXIT_BARS)
@@ -1750,10 +1881,25 @@ class MT5RunnerConfig:
         _path("deterministic_dir", None, allow_dir=True)
         _path("charts_dir", None, allow_dir=True)
         _path("hot_scalp_db_path", None)
-        if self.terminal_path is not None and not (
-                isinstance(self.terminal_path, str)
-                and self.terminal_path.strip()):
-            self.terminal_path = None
+        if self.terminal_path is not None:
+            # Reserved/ADS/control exe path (config4c):
+            # "CON.exe" pins initialize() to a device name.
+            # Optional: unset stands, never a startup crash.
+            if not isinstance(self.terminal_path, str) \
+                    or not self.terminal_path.strip():
+                self.terminal_path = None
+            else:
+                try:
+                    validate_state_path(
+                        self.terminal_path.strip(),
+                        what="config terminal_path")
+                    self.terminal_path = \
+                        self.terminal_path.strip()
+                except ValueError:
+                    _log.warning(
+                        "config terminal_path=%r invalid — "
+                        "unset stands", self.terminal_path)
+                    self.terminal_path = None
         split = self.ladder_split
         if not _valid_ladder_split(split):
             _log.warning("config ladder_split=%r invalid — "
@@ -1763,6 +1909,13 @@ class MT5RunnerConfig:
             self.ladder_split = tuple(float(x) for x in split)
         if self.score_decay_floor is not None:
             _num("score_decay_floor", 60.0, 0.0, 1000.0)
+        if self.hot_scalp_db_path is None:
+            # Re-derive beside the (validated) journal on
+            # every validate, not only __post_init__: a
+            # mutated junk path falls back here instead of
+            # leaving the sleeve storeless (config4c).
+            self.hot_scalp_db_path = \
+                self.journal_path.parent / "hot_scalp_setups.db"
 
     def __post_init__(self) -> None:
         self.validate()
@@ -2851,10 +3004,34 @@ class MT5Runner:
                  tick_manager: TickManager | None = None,
                  news_calendar: NewsCalendar | None = None,
                  entry_gate: EntryGate | None = None) -> None:
-        self.cfg = config or MT5RunnerConfig()
+        # Junk constructor args refuse named BEFORE any side
+        # effect (config4c): config="junk" crashed on
+        # .journal_path, config=0/False silently defaulted,
+        # senders="sender" iterated per character, and a
+        # mutated config (allow_live="yes" — the demo-gate
+        # bypass shape, max_positions=99, tick_interval=0)
+        # bypassed validate() entirely.
+        if config is not None \
+                and not isinstance(config, MT5RunnerConfig):
+            raise TypeError(
+                f"config must be an MT5RunnerConfig or None, "
+                f"got {type(config).__name__}")
+        for _name, _obj in (
+                ("feed", feed), ("executor", executor),
+                ("tick_manager", tick_manager),
+                ("news_calendar", news_calendar),
+                ("entry_gate", entry_gate)):
+            if _obj is not None and isinstance(
+                    _obj, (str, bytes, bool, int, float)):
+                raise TypeError(
+                    f"{_name} must be an object or None, got "
+                    f"{type(_obj).__name__}")
+        self.cfg = config if config is not None \
+            else MT5RunnerConfig()
+        self.cfg.validate()
         self.feed = feed
         self.executor = executor
-        self.senders = senders or []
+        self.senders = _checked_senders(senders)
         # Telegram failure visibility: a stuck sender must never be
         # silent (journal-only) and must never flood the console —
         # _note_tg_failure prints each distinct failure at most once
@@ -9581,8 +9758,40 @@ class MT5Runner:
             meta = self.deterministic.journal_event(
                 kind, data, idempotency_key=idempotency_key)
             self._journal_anchor_failure()
+            if not isinstance(meta, dict):
+                # A REJECTED deterministic frame (journal_event
+                # returns None on fencing/idempotency refusal)
+                # used to vanish silently while status read
+                # healthy (config4c): name it in the journal
+                # and on _det_error / deterministic_status.
+                self._det_error = (
+                    f"deterministic journal rejected frame "
+                    f"kind={kind!r} (journal_event returned "
+                    f"{meta!r})")
+                try:
+                    self.journal.log_note(
+                        f"mt5: {self._det_error}")
+                except Exception as exc:  # noqa: BLE001
+                    self._swallow_note(
+                        'det_journal_note',
+                        'deterministic-journal rejection note '
+                        '(journal write itself failed)', exc)
+                return None
+            if meta.get("bookkeeping_error"):
+                self._det_error = str(meta["bookkeeping_error"])
+                try:
+                    self.journal.log_note(
+                        f"mt5: deterministic journal: "
+                        f"{self._det_error}")
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            else:
+                self._det_error = None
             return meta
         except Exception as exc:  # noqa: BLE001 - dual-write is best-effort
+            self._det_error = (
+                f"deterministic journal failed: "
+                f"{type(exc).__name__}: {exc}")
             try:
                 self.journal.log_note(f"mt5: deterministic journal failed: {exc}")
             except Exception as exc:
@@ -9607,6 +9816,14 @@ class MT5Runner:
                 'journal anchor status read '
                 '(anchoring failure unreported)', exc)
             return
+        if not isinstance(anchor, dict):
+            self._swallow_note(
+                'anchor_status',
+                'journal anchor status read (anchoring '
+                'failure unreported)',
+                TypeError(f"anchor_status returned "
+                          f"{type(anchor).__name__}"))
+            return
         error = anchor.get("error") or anchor.get("publish_error")
         if error and error != self._anchor_error_journaled:
             self._anchor_error_journaled = error
@@ -9622,7 +9839,23 @@ class MT5Runner:
     def deterministic_status(self) -> dict:
         if self.deterministic is None:
             return {"enabled": False, "error": self._det_error}
-        return {"enabled": True, **self.deterministic.status()}
+        try:
+            status = self.deterministic.status()
+        except Exception as exc:  # noqa: BLE001 - named, not healthy
+            return {"enabled": True,
+                    "error": self._det_error or (
+                        f"deterministic status unreadable: "
+                        f"{type(exc).__name__}: {exc}")}
+        if not isinstance(status, dict):
+            return {"enabled": True,
+                    "error": self._det_error or (
+                        f"deterministic status returned "
+                        f"{type(status).__name__}")}
+        # A recorded rejection/failure outranks a status dict
+        # that reads healthy (config4c).
+        if self._det_error and not status.get("error"):
+            status = {**status, "error": self._det_error}
+        return {"enabled": True, **status}
 
     def _get_engine(self) -> ConfluenceEngine:
         if self._engine is None:
@@ -9635,6 +9868,20 @@ class MT5Runner:
     # --------------------------------------------------------------- loop
     def run(self, *, max_ticks: int | None = None) -> dict:
         """Run the tick pump until stopped / capped.  Returns stats."""
+        # Junk cap / mutated config refused BEFORE any side
+        # effect (config4c): max_ticks="junk"/-1/True/1.5/NaN
+        # ran the pump forever (the probe hung), and a config
+        # mutated after construction (allow_live="yes",
+        # tick_interval=0) bypassed validate() at the demo
+        # gate and the sleep.
+        if max_ticks is not None and (
+                isinstance(max_ticks, bool)
+                or not isinstance(max_ticks, int)
+                or max_ticks < 1):
+            raise ValueError(
+                f"max_ticks must be a positive exact int or "
+                f"None, got {max_ticks!r}")
+        self.cfg.validate()
         # The code version is run()'s first console line, before
         # history, before anything the screenshot
         # could miss (2026-12-07 round 3: the box ran stale code
@@ -9784,39 +10031,68 @@ class MT5Runner:
             self._tg_warmup_step_paged = False
             print("MT5 startup: connecting to MT5 feed…", flush=True)
             _connect_t0 = time.perf_counter()
-            ok, msg = feed.connect()
+            try:
+                # Exact result (config4c): ("false", msg) is
+                # truthy and used to read as connected.
+                msg = _connect_msg(feed.connect(), "feed")
+            except RuntimeError as exc:
+                self._tg_warmup_step = None
+                self._tg_warmup_step_since = None
+                # Feed failure on the FEED_ERROR channel (ERROR), before
+                # raising — a connect failure is a feed problem, and it
+                # must never be mistaken for a flat-bias HOLD.
+                log_feed_error(_log, symbol=self.cfg.symbol,
+                               reason=str(exc))
+                raise
             print(f"MT5 startup: feed connected in "
                   f"{time.perf_counter() - _connect_t0:.1f}s",
                   flush=True)
             self._tg_warmup_step = None
             self._tg_warmup_step_since = None
-            if not ok:
-                # Feed failure on the FEED_ERROR channel (ERROR), before
-                # raising — a connect failure is a feed problem, and it
-                # must never be mistaken for a flat-bias HOLD.
-                log_feed_error(_log, symbol=self.cfg.symbol, reason=msg)
-                raise RuntimeError(f"MT5 runner: feed connect failed: {msg}")
             feed_msg = msg  # executor.connect() below reuses `msg`
             # The feed is the source of truth for the broker's gold symbol:
             # auto-detect may have resolved XAUUSD -> XAUUSDm.  Orders,
             # positions, and specs below must use the resolved symbol, so
             # adopt it when the feed was not explicitly configured (an
             # explicit feed symbol already matches the runner's).
-            if not feed.cfg.symbol_explicit \
-                    and feed.cfg.symbol != self.cfg.symbol:
-                self.cfg.symbol = feed.cfg.symbol
+            _feed_cfg = getattr(feed, "cfg", None)
+            _adopted = _symbol_shape(
+                getattr(_feed_cfg, "symbol", None))
+            if getattr(_feed_cfg, "symbol_explicit", None) \
+                    is not True \
+                    and _adopted is not None \
+                    and _adopted != self.cfg.symbol:
+                self.cfg.symbol = _adopted
+            elif getattr(_feed_cfg, "symbol_explicit", None) \
+                    is not True \
+                    and getattr(_feed_cfg, "symbol", None) \
+                    != self.cfg.symbol:
+                # Junk adopted symbol (config4c): keep the
+                # validated config symbol, named — never
+                # trade a corrupt token.
+                self.journal.log_note(
+                    "mt5 startup: feed symbol "
+                    f"{getattr(_feed_cfg, 'symbol', None)!r} "
+                    "is not a broker token — keeping "
+                    f"{self.cfg.symbol}")
             acct = feed.account_state()
             # Demo gate fails CLOSED (config lane): only a proven
             # demo account (trade_mode=0) trades without explicit
             # allow_live — real (2), contest (1) and unknown /
-            # unreadable (-1, missing) all refuse.
+            # unreadable (-1, missing) all refuse.  A junk
+            # account shape (None/str) refuses NAMED, never an
+            # AttributeError masking the refusal (config4c);
+            # allow_live is literal-True only.
             if not _is_proven_demo(acct) \
-                    and not self.cfg.allow_live:
+                    and self.cfg.allow_live is not True:
+                _mode = acct.get("trade_mode") \
+                    if isinstance(acct, dict) else None
                 raise RuntimeError(
-                    "MT5 runner: refusing to trade a non-demo MT5 "
-                    f"account (trade_mode={acct.get('trade_mode')!r}) "
+                    "MT5 runner: refusing to trade a non-demo / "
+                    "unreadable MT5 account "
+                    f"(trade_mode={_mode!r}) "
                     "without allow_live=True — demo only.")
-            if Path(self.cfg.kill_switch_path).exists():
+            if _kill_switch_present(self.cfg.kill_switch_path):
                 raise RuntimeError(
                     f"MT5 runner: kill switch present at "
                     f"{self.cfg.kill_switch_path} — refusing to start.")
@@ -9838,14 +10114,19 @@ class MT5Runner:
             self._tg_warmup_step_paged = False
             print("MT5 startup: connecting to MT5 executor…", flush=True)
             _exec_t0 = time.perf_counter()
-            ok, msg = executor.connect(path=self.cfg.terminal_path)
+            try:
+                msg = _connect_msg(
+                    executor.connect(path=self.cfg.terminal_path),
+                    "executor")
+            except RuntimeError:
+                self._tg_warmup_step = None
+                self._tg_warmup_step_since = None
+                raise
             print(f"MT5 startup: executor connected in "
                   f"{time.perf_counter() - _exec_t0:.1f}s",
                   flush=True)
             self._tg_warmup_step = None
             self._tg_warmup_step_since = None
-            if not ok:
-                raise RuntimeError(f"MT5 runner: executor connect failed: {msg}")
 
             # The feed/executor are live from here: pin them on the
             # runner now (not after the zones, as before) so a
@@ -9884,8 +10165,12 @@ class MT5Runner:
             # reader.  M1 is still NOT a hierarchy leg — the leg
             # roster (STACK_TFS) is unchanged.
             if hasattr(feed, "cfg") and hasattr(feed.cfg, "auxiliary_tfs"):
-                _aux = tuple(getattr(feed.cfg, "auxiliary_tfs", ()) or ())
-                feed.cfg.auxiliary_tfs = tuple(dict.fromkeys(_aux + ("M1",)))
+                # Sanitized (config4c): auxiliary_tfs="H1"
+                # iterated as TFs 'H' and '1'.
+                _aux = _sanitize_warm_tfs(
+                    getattr(feed.cfg, "auxiliary_tfs", ()))
+                feed.cfg.auxiliary_tfs = tuple(
+                    dict.fromkeys(_aux + ("M1",)))
             # Per-TF streaming warmup (2026-12-10 warmup fix): the
             # old black box — feed.warm_start_all() fetching all nine
             # TFs into one dict, then TimeframeStack.from_frames
@@ -9910,7 +10195,10 @@ class MT5Runner:
                                exc_info=True)
             self._stack = TimeframeStack()
             _warm_t0 = time.perf_counter()
-            self._expected_tfs = tuple(feed.warm_tfs())
+            # Junk TF roster sanitized (config4c); an all-junk
+            # roster leaves no H1 and refuses named below.
+            self._expected_tfs = _sanitize_warm_tfs(
+                feed.warm_tfs())
             for _tf in self._expected_tfs:
                 self._tg_warmup_step = f"fetching {_tf}"
                 self._tg_warmup_step_since = time.monotonic()
@@ -9920,7 +10208,18 @@ class MT5Runner:
                     f"MT5 engine: fetching {_tf} history…")
                 _tf_t0 = time.perf_counter()
                 _frame = feed.warm_one(_tf)
-                _accepted, _rejected = self._stack.append(_tf, _frame)
+                if isinstance(_frame, pd.DataFrame):
+                    _accepted, _rejected = self._stack.append(
+                        _tf, _frame)
+                else:
+                    # Junk warm frame (config4c): stack.append
+                    # crashed on "junk-frame"; the TF is EMPTY,
+                    # named — never "ready (0 bars)".
+                    _accepted, _rejected = 0, 0
+                    self.journal.log_note(
+                        f"mt5 warm start: {_tf} warm_one "
+                        f"returned {type(_frame).__name__}, "
+                        "not bars")
                 if not _accepted:
                     # Empty warm fetch: the TF is NOT in the stack.
                     # Loud, because every route on this clock is
@@ -9931,12 +10230,13 @@ class MT5Runner:
                         f"routes on the {_tf} clock are down until "
                         "the first close recovers the frame")
                     self._send_startup_progress(
-                        f"MT5 engine: WARNING {_tf} history empty "
+                        f"MT5 engine: WARNING {_tf} history EMPTY "
                         "— recovering on first close")
-                _tf_s = time.perf_counter() - _tf_t0
-                self._send_startup_progress(
-                    f"MT5 engine: {_tf} history ready "
-                    f"({_accepted} bars, {_tf_s:.1f}s)")
+                else:
+                    _tf_s = time.perf_counter() - _tf_t0
+                    self._send_startup_progress(
+                        f"MT5 engine: {_tf} history ready "
+                        f"({_accepted} bars, {_tf_s:.1f}s)")
                 self._tg_warmup_step = None
                 self._tg_warmup_step_since = None
             self._send_startup_progress(
@@ -10455,7 +10755,8 @@ class MT5Runner:
     def _on_tick(self, stats: dict):
         """TickPump callback: log, manage, reconcile, refresh, poll."""
         def _handle(tick: dict) -> None:
-            if self._stopped or Path(self.cfg.kill_switch_path).exists():
+            if self._stopped or _kill_switch_present(
+                    self.cfg.kill_switch_path):
                 raise StopIteration
             # Junk tick = absent evidence, counted as a tick
             # error by the guard, never managed on: a missing/

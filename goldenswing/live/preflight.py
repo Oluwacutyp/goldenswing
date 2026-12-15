@@ -25,7 +25,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 
@@ -54,8 +54,17 @@ def _finite(value) -> float | None:
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
-    v = float(value)
+    try:
+        v = float(value)
+    except (OverflowError, ValueError):
+        return None  # 10**400 equity crashed the check (config4b)
     return v if math.isfinite(v) else None
+
+
+def _count_text(value) -> str:
+    """A count for display, bounded: formatting 10**5000 raised
+    past Python's int-string limit and the check read "broke"."""
+    return str(value) if -10**12 < value < 10**12 else "huge"
 
 
 def _flag(value) -> bool | None:
@@ -71,16 +80,19 @@ def _materialize(value, cap: int = 10000) -> list | None:
     and dicts are not sequences here."""
     if isinstance(value, (str, bytes, dict)):
         return None
-    if isinstance(value, (list, tuple, set, frozenset)):
-        items = list(value)
-        return items if len(items) <= cap else None
-    if hasattr(value, "__next__") and hasattr(value, "__iter__"):
-        items = []
-        for item in value:
-            items.append(item)
-            if len(items) > cap:
-                return None
-        return items
+    try:
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items = list(value)
+            return items if len(items) <= cap else None
+        if hasattr(value, "__next__") and hasattr(value, "__iter__"):
+            items = []
+            for item in value:
+                items.append(item)
+                if len(items) > cap:
+                    return None
+            return items
+    except Exception:  # noqa: BLE001 — a raising generator is
+        return None     # unreadable input, never a crashed render
     return None
 
 
@@ -116,7 +128,8 @@ def _tf_checks(snap: dict) -> list[Check]:
         return [Check("timeframes", FAIL,
                       "expected TF list EMPTY — no warm clock "
                       "can be proven")]
-    if len(set(expected)) != len(expected):
+    if len({tf.strip().upper() for tf in expected}) != len(expected):
+        # "M5" + " m5 " is one clock counted twice (config4b).
         return [Check("timeframes", FAIL,
                       "expected TF list carries duplicates — "
                       "warm clocks double-counted")]
@@ -238,6 +251,25 @@ def _risk_checks(snap: dict) -> list[Check]:
                            f"(limit {limit:.0%}) or at the "
                            f"trading-day roll")
         return [Check("risk halt", FAIL, detail)]
+    # Current drawdown past the limit with no halt latched is
+    # the streak-at-cap inconsistency in equity form: the guard
+    # should have latched and did not (config4b: day start 100,
+    # equity 50, limit 15% read PASS).  Only judged when every
+    # input is present and sane; absent fields prove nothing.
+    _start = _finite(risk.get("day_start_balance"))
+    _equity = _finite(risk.get("equity"))
+    _limit = _finite(risk.get("max_drawdown_pct"))
+    if _limit is not None and not 0 <= _limit <= 1:
+        return [Check("risk halt", WARN,
+                      "max_drawdown_pct unreadable/corrupt — "
+                      "halt proximity unproven")]
+    if _start and _start > 0 and _equity is not None \
+            and _limit and (_start - _equity) / _start >= _limit:
+        return [Check(
+            "risk halt", FAIL,
+            f"drawdown {(_start - _equity) / _start:.1%} at/over "
+            f"the {_limit:.0%} limit but no halt latched — "
+            "guard state inconsistent")]
     if halted is None and "halted" in risk:
         return [Check("risk halt", WARN,
                       "halt flag unreadable — halt state unproven")]
@@ -245,20 +277,20 @@ def _risk_checks(snap: dict) -> list[Check]:
     cap = _exact_int(risk.get("max_consecutive_losses"))
     if streak is not None and streak < 0:
         streak = None
-    if cap is not None and cap < 1:
-        # A cap of 0 disables the consecutive-loss guard while
-        # reading as "not halted" PASS.
+    if cap is not None and (cap < 1 or cap > 1000):
+        # A cap of 0 (or 10**9) disables the consecutive-loss
+        # guard while reading as "not halted" PASS.
         return [Check("risk halt", FAIL,
-                      f"max_consecutive_losses={cap} — loss "
-                      "guard disabled/corrupt, halt can never "
-                      "latch on streak")]
+                      f"max_consecutive_losses={_count_text(cap)} "
+                      "— loss guard disabled/corrupt, halt can "
+                      "never latch on streak")]
     if streak is None or cap is None:
         return [Check("risk halt", WARN,
                       "loss streak/cap unreadable — halt "
                       "proximity unproven")]
     if cap and streak >= cap:
         return [Check("risk halt", FAIL,
-                      f"consecutive losses {streak}/{cap} at/over "
+                      f"consecutive losses {_count_text(streak)}/{cap} at/over "
                       "the cap but no halt latched — guard state "
                       "inconsistent")]
     if cap and streak >= cap - 1:
@@ -304,6 +336,18 @@ def _mirror_checks(snap: dict) -> list[Check]:
                       "predicate ok but alert recipients carry "
                       "blank entries — mirror delivery unproven")]
     recipients = [r.strip() for r in recipients]
+    # A recipient that is not a Telegram chat id ("not-a-chat",
+    # "0", "+123") can never receive the mirror — delivery was
+    # PASS on junk (config4b).  Duplicates double-send.
+    if any(not re.fullmatch(r"-?[1-9]\d{0,18}", r)
+           for r in recipients):
+        return [Check("mirror scoping", WARN,
+                      "predicate ok but alert recipients are not "
+                      "valid chat ids — mirror delivery unproven")]
+    if len(set(recipients)) != len(recipients):
+        return [Check("mirror scoping", WARN,
+                      "predicate ok but alert recipients carry "
+                      "duplicates — mirror would double-send")]
     return [Check("mirror scoping", PASS,
                   f"signals/lifecycle only → {', '.join(recipients)}; "
                   "recipient must /start the bot once or Telegram "
@@ -342,9 +386,13 @@ def _telegram_checks(snap: dict) -> list[Check]:
 def _parse_stamp(value) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
+    text = value.strip()
+    if ":" not in text:
+        return None  # date-only: midnight is a guess
     try:
         ts = datetime.fromisoformat(
-            value.strip().replace("Z", "+00:00"))
+            text[:-1] + "+00:00" if text.endswith(("Z", "z"))
+            else text)
     except ValueError:
         return None
     if ts.tzinfo is None:
@@ -365,6 +413,13 @@ def _autostart_checks(snap: dict) -> list[Check]:
     if auto.get("applicable") is False:
         return [Check("autostart", WARN,
                       "not a Windows box — tasks n/a here")]
+    if not isinstance(auto.get("opted_out"), bool) \
+            or not isinstance(auto.get("applicable"), bool):
+        # "false"/1/None flags read PASS: an unknown opt-out or
+        # applicability is never read in the passing direction.
+        return [Check("autostart", WARN,
+                      "autostart opted_out/applicable flags "
+                      "unreadable — survival unproven")]
     if auto.get("log_present") is not True:
         return [Check("autostart", FAIL,
                       "no autostart journal — self-install never ran "
@@ -390,6 +445,14 @@ def _autostart_checks(snap: dict) -> list[Check]:
         return [Check("autostart", FAIL,
                       f"autostart journal last line reports "
                       f"failure: {last[:120]}")]
+    if not re.search(r"goldenswing|watchdog|task|tick|alive|"
+                     r"present|installed|register|spawn|"
+                     r"supervisor", last, re.IGNORECASE):
+        # A fresh line about nothing ("hello world") is not a
+        # watchdog tick — content must name the survival proof.
+        return [Check("autostart", FAIL,
+                      "autostart journal last line names no "
+                      f"watchdog/task proof: {last[:120]}")]
     # The watchdog journals every 5-minute tick; a journal whose
     # last line is old means the tasks are gone/disabled even
     # though the file exists — presence alone is not survival.
@@ -398,6 +461,14 @@ def _autostart_checks(snap: dict) -> list[Check]:
     if snap.get("now_iso") is not None:
         now = _parse_stamp(snap.get("now_iso"))
         stamp = _parse_stamp(last.split(" ", 1)[0])
+        wall = datetime.now(timezone.utc)
+        if now is not None and (now.year > 2100
+                                or now > wall + timedelta(days=14)):
+            now = None  # forged future clock pair read PASS
+        if stamp is not None and (stamp.year > 2100
+                                  or stamp > wall
+                                  + timedelta(days=14)):
+            stamp = None
         if now is None or stamp is None:
             return [Check("autostart", WARN,
                           "autostart journal freshness unproven — "
@@ -431,7 +502,8 @@ def _export_fx_checks(snap: dict) -> list[Check]:
                       "symbol count unreadable")]
     if symbols > 100_000:
         return [Check("export_fx", FAIL,
-                      f"/export_fx symbol count corrupt: {symbols}")]
+                      "/export_fx symbol count corrupt: "
+                      f"{_count_text(symbols)}")]
     if symbols < 1:
         return [Check("export_fx", FAIL,
                       "/export_fx registered but exports "
@@ -452,8 +524,10 @@ def _registry_checks(snap: dict) -> list[Check]:
     if total <= 0 or total > 100_000 or executing < 0 \
             or executing > total:
         return [Check("registry", FAIL,
-                      f"registry counts corrupt: {executing}/{total} "
-                      "executing — roster truth unproven")]
+                      "registry counts corrupt: "
+                      f"{_count_text(executing)}/"
+                      f"{_count_text(total)} executing — roster "
+                      "truth unproven")]
     if executing == 0:
         return [Check("registry", FAIL,
                       f"0/{total} playbooks executing — engine "
@@ -509,6 +583,23 @@ def _account_checks(snap: dict) -> list[Check]:
                          "incomplete"))
     elif equity <= 0:
         out.append(Check("account", FAIL, f"equity {equity}"))
+    elif equity > 1e12:
+        out.append(Check("account", WARN,
+                      "equity corrupt/huge — account read "
+                      "unproven"))
+    for key in ("balance", "margin_free", "free_margin"):
+        if key not in acct or acct.get(key) is None:
+            continue
+        val = _finite(acct.get(key))
+        if val is None or abs(val) > 1e12:
+            out.append(Check("account", WARN,
+                             f"{key} unreadable — account read "
+                             "incomplete"))
+        elif val < 0:
+            out.append(Check(
+                "account", FAIL if key != "balance" else WARN,
+                f"{key} {val:.2f} — account read inconsistent "
+                "with a healthy demo"))
     if not out:
         out.append(Check("account", PASS,
                          f"demo, equity {equity}"))
@@ -543,11 +634,20 @@ def run_preflight(snap: dict) -> list[Check]:
     return checks
 
 
-def _clean_text(value) -> str:
+def _clean_text(value, cap: int = 300) -> str:
     """One line, no forged rows: embedded newlines/control in a
-    name/detail/version must not inject fake verdict lines."""
-    text = value if isinstance(value, str) else str(value)
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    name/detail/version must not inject fake verdict lines.
+    Unicode line/paragraph separators and bidi overrides forge
+    rows just as well (config4b); length is capped so a huge
+    detail cannot push the report past Telegram's limit."""
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:  # noqa: BLE001 — evil __str__
+        return "?"
+    text = re.sub(
+        r"[\x00-\x1f\x7f\u0085\u2028\u2029\u202a-\u202e"
+        r"\u2066-\u2069\u200b-\u200f\ufeff]+", " ", text).strip()
+    return text[:cap]
 
 
 def render_preflight(checks, *, code_version: str = "") -> str:
@@ -555,14 +655,28 @@ def render_preflight(checks, *, code_version: str = "") -> str:
     materialized = _materialize(checks)
     if materialized is not None:
         for c in materialized:
-            name = getattr(c, "name", None)
-            status = getattr(c, "status", None)
-            detail = getattr(c, "detail", "")
+            try:
+                name = getattr(c, "name", None)
+                status = getattr(c, "status", None)
+                detail = getattr(c, "detail", "")
+            except Exception:  # noqa: BLE001 — raising property
+                rows.append(Check("?", FAIL,
+                                  "check row unreadable"))
+                continue
             rows.append(Check(
-                _clean_text(name) if isinstance(name, str)
-                and _clean_text(name) else "?",
-                status if status in (PASS, WARN, FAIL) else FAIL,
+                _clean_text(name, 80) if isinstance(name, str)
+                and _clean_text(name, 80) else "?",
+                # Exact str only: an object whose __eq__ claims
+                # "PASS" forged a green headline (config4b).
+                status if type(status) is str
+                and status in (PASS, WARN, FAIL) else FAIL,
                 _clean_text(detail)))
+    if len(rows) > 100:
+        # The real preflight emits ~10 rows; hundreds of forged
+        # PASS rows are a corrupt report, not a green one.
+        rows = rows[:100] + [Check(
+            "preflight", FAIL,
+            "check count corrupt (>100 rows) — report unproven")]
     if not rows:
         rows = [Check("preflight", FAIL,
                       "no checks ran — startup state unproven")]
@@ -574,13 +688,19 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                "🟢 PREFLIGHT PASSED")
     lines = [(f"{verdict} — {len(passes)} pass, {len(warns)} warn, "
               f"{len(fails)} fail")]
-    if isinstance(code_version, str) and _clean_text(code_version):
-        lines.append(f"code: {_clean_text(code_version)}")
-    for c in fails + warns:
+    if isinstance(code_version, str) \
+            and _clean_text(code_version, 80):
+        lines.append(f"code: {_clean_text(code_version, 80)}")
+    shown = (fails + warns)[:20]
+    for c in shown:
         lines.append(f"{'🔴' if c.status == FAIL else '🟡'} "
                      f"{c.name}: {c.detail}")
+    if len(fails) + len(warns) > len(shown):
+        lines.append(f"…and {len(fails) + len(warns) - len(shown)}"
+                     " more warn/fail rows")
     if passes:
-        lines.append("✅ " + " · ".join(
+        line = "✅ " + " · ".join(
             f"{c.name} ({c.detail})" if c.detail else c.name
-            for c in passes))
-    return "\n".join(lines)
+            for c in passes)
+        lines.append(line[:1000])
+    return "\n".join(lines)[:3900]

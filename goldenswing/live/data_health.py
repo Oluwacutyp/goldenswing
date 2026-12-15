@@ -376,6 +376,10 @@ class GapTracker:
     def _load(self) -> dict:
         if os.path.exists(self.state_path):
             try:
+                if not os.path.isfile(self.state_path) \
+                        or os.path.getsize(self.state_path) \
+                        > 1_000_000:
+                    raise OSError("gap state not a sane file")
                 with open(self.state_path, encoding="utf-8-sig") as f:
                     raw = json.load(f)
             except (json.JSONDecodeError, ValueError, OSError):
@@ -387,8 +391,16 @@ class GapTracker:
             # evidence, start clean — never crash the cycle,
             # never silently trust nonsense shapes.
             try:
-                from ..state_io import quarantine
-                quarantine(self.state_path)
+                if os.path.isfile(self.state_path) and \
+                        os.path.getsize(self.state_path) <= 1_000_000:
+                    from ..state_io import quarantine
+                    quarantine(self.state_path)
+                else:
+                    # Never move a directory / huge file that
+                    # happens to sit at the sidecar path.
+                    self.state_error = (
+                        "gap state path is not a sane file — "
+                        "left in place, tracking in memory")
             except Exception as exc:  # noqa: BLE001
                 self.state_error = f"quarantine failed: {exc}"
         return {"open_gap": None}
@@ -459,6 +471,10 @@ class GapTracker:
             reason = str(_field("reason", "") or "health unknown")
         except Exception:  # noqa: BLE001 — evil __str__
             reason = "health unknown"
+        # One bounded line: a huge/newline reason forged rows
+        # in the operator alert and bloated the gap log.
+        reason = " ".join(reason.split())[:300] \
+            or "health unknown"
         gap_bars = _gap_bars(_field("h4_gap_bars", 0))
 
         if healthy:
@@ -513,6 +529,13 @@ class GapTracker:
             started = now
             open_gap["started_at"] = now_iso
         duration = max(timedelta(0), now - started)
+        if open_gap["alerted"] and duration \
+                < MAX_STALE_WITH_POSITIONS:
+            # No legitimate escalation fires before the 24h
+            # holding threshold; a persisted alerted=True on a
+            # young gap is forged/corrupt and would silence
+            # the escalation forever (config4b).
+            open_gap["alerted"] = False
         # CURRENT heat decides: a position opened during the
         # gap engages the 24h holding threshold (heat frozen
         # at gap start never did, and the +49h alert claimed
