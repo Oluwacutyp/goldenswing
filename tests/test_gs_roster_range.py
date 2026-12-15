@@ -149,15 +149,16 @@ def test_attainable_r_refuses_sub_floor_and_passes_above():
 # ------------------------------------------------------------ unit: mutual exclusion
 def _double_fire_rows():
     """Bar 10 fires BOTH sweep_reclaim (short) and QM (short) pre-fix:
-    head at 6 (4215), pullback low 4140 at 7 (neckline), retest high
+    head at 6 (4215), pullback low 4160 at 7 (neckline), retest high
     4208 at 9 which is ALSO the sweep bar (wick beyond 4200, close
-    back inside), trigger close 4135 at 10 through the neckline."""
+    back inside), trigger close 4155 at 10 through the neckline
+    (still above the 4150 mid target)."""
     rows = _flat(6)
     rows += [(4210.0, 4215.0, 4205.0, 4212.0),   # 6 head beyond edge
-             (4155.0, 4160.0, 4140.0, 4150.0),   # 7 pullback (neckline 4140)
+             (4175.0, 4180.0, 4160.0, 4170.0),   # 7 pullback (neckline 4160)
              (4195.0, 4200.0, 4180.0, 4196.0),   # 8 retest candidate
              (4199.0, 4208.0, 4190.0, 4195.0),   # 9 retest high + sweep bar
-             (4145.0, 4146.0, 4130.0, 4135.0)]   # 10 trigger / confirm
+             (4158.0, 4159.0, 4152.0, 4155.0)]   # 10 trigger / confirm
     return rows
 
 
@@ -180,10 +181,10 @@ def test_qm_still_fires_without_a_sweep_on_the_same_bar():
     still fires (retest bar 8 at 4208, bar 9 a plain inside bar)."""
     rows = _flat(6)
     rows += [(4210.0, 4215.0, 4205.0, 4212.0),   # 6 head
-             (4155.0, 4160.0, 4140.0, 4150.0),   # 7 pullback
+             (4175.0, 4180.0, 4160.0, 4170.0),   # 7 pullback
              (4195.0, 4208.0, 4180.0, 4196.0),   # 8 retest high 4208
              (4199.0, 4200.5, 4190.0, 4195.0),   # 9 inside, NOT a sweep
-             (4145.0, 4146.0, 4130.0, 4135.0)]   # 10 trigger
+             (4158.0, 4159.0, 4152.0, 4155.0)]   # 10 trigger
     o, h, l, c = _arr(rows)
     ts = pd.Timestamp("2026-01-01", tz="UTC")
     qm = RangeQMPlaybook()._detect_at(o, h, l, c, 10, _rng(), ts)
@@ -429,10 +430,12 @@ def test_ab_qm_range_exit_rejected_and_not_restored():
     default = _arm(_cands(RangeQMPlaybook, df, h4f), mid)
     assert default["full"]["total_r"] == pytest.approx(
         control["full"]["total_r"], abs=1e-9)
-    # After the range exit, QM cannot clear PF 1.10 on both halves on
-    # its live (v2 control) arm — the H2 fix is the open work, and
-    # the playbook stays LIVE (no-shadow owner order 2026-12-10).
-    assert control["h2"]["pf"] < 1.10
+    # intel4b geometry seam refuses target-already-passed QM
+    # triggers; the live (v2 control) arm now clears PF 1.10
+    # on both halves (H2 1.14), and the playbook stays LIVE
+    # (no-shadow owner order 2026-12-10).
+    assert control["h1"]["pf"] >= 1.10
+    assert control["h2"]["pf"] >= 1.10
     assert RangeQMPlaybook.live is True
 
 

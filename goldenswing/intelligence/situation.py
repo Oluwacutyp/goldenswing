@@ -29,6 +29,7 @@ from .data import (
     closed_bars,
     feed_snapshot_id,
     finite_number,
+    grid_defects,
     is_stale,
     to_utc,
     valid_tf,
@@ -66,6 +67,12 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
             continue
         if is_stale(frame.index[-1], tf, as_of):
             per_tf[tf] = {**absent, "data_quality": "stale"}
+            continue
+        if len(frame) < 30 or grid_defects(frame, tf):
+            # Too few bars for an ATR14 baseline / structure
+            # read (or bars off this clock's grid): absent,
+            # never an "ok" read with a fabricated atr_state.
+            per_tf[tf] = {**absent, "data_quality": "gap"}
             continue
         try:
             series = atr_series(frame).dropna()

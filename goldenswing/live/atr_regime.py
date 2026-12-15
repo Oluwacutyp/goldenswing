@@ -60,10 +60,11 @@ IN-TRADE (already open, ATR jumps):
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
-from ..finite import finite_or
 from .atr import atr_series as _wilder_atr_series
 
 NORMAL_MAX = 1.25
@@ -79,6 +80,19 @@ TIME_STOP_MIN_H1 = 3
 EARLY_BREAKEVEN_R = 0.5
 
 
+def _num(value) -> float | None:
+    """Finite float or None; bool/np.bool_/string is not an ATR
+    read (finite_or parsed "5" and np.True_ as measurements)."""
+    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)) \
+            or value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def wilder_atr_series(frame) -> pd.Series:
     """Per-bar Wilder ATR(14) series — the ONE ruler for the regime
     baseline (re-calibrated 2026-12-11, see
@@ -91,11 +105,27 @@ def wilder_atr_series(frame) -> pd.Series:
     working exactly as before.
     """
     if frame is None or len(frame) < 2 or not all(
-            col in frame for col in ("high", "low", "close")):
+            col in frame for col in ("high", "low", "close")) \
+            or frame.columns.duplicated().any() \
+            or any(frame[col].dtype.kind not in "fiu"
+                   for col in ("high", "low", "close")):
+        # String/bool columns coerced under dtype=float and a
+        # duplicate column crashed the seam; both are absent.
         return pd.Series(dtype=float)
     h = frame["high"].to_numpy(dtype=float)
     l = frame["low"].to_numpy(dtype=float)
     c = frame["close"].to_numpy(dtype=float)
+    # Impossible bars (non-finite/non-positive/high<low/close
+    # outside) carry no ATR: NaN them so they cannot mint a
+    # baseline. Wilder recursion over NaN stays NaN-honest via
+    # atr_series' own finite handling; dropna() then excludes.
+    sound = (np.isfinite(h) & np.isfinite(l) & np.isfinite(c)
+             & (h > 0) & (l > 0) & (c > 0) & (h >= l)
+             & (c >= l) & (c <= h))
+    if not sound.all():
+        h = np.where(sound, h, np.nan)
+        l = np.where(sound, l, np.nan)
+        c = np.where(sound, c, np.nan)
     out = _wilder_atr_series(h, l, c)
     out[:ATR_PERIOD - 1] = np.nan
     return pd.Series(out, index=frame.index)
@@ -113,10 +143,8 @@ def atr_regime(current_atr: float, baseline: float) -> dict:
     """Volatility regime from current vs baseline ATR."""
     # Corrupt (bool/negative/non-finite) ATR is ABSENT, never a
     # fabricated NORMAL with loosened thresholds off a fake read.
-    current_atr = finite_or(current_atr, 0.0) \
-        if not isinstance(current_atr, bool) else 0.0
-    baseline = finite_or(baseline, 0.0) \
-        if not isinstance(baseline, bool) else 0.0
+    current_atr = _num(current_atr) or 0.0
+    baseline = _num(baseline) or 0.0
     current_atr = max(current_atr, 0.0)
     baseline = max(baseline, 0.0)
     if baseline <= 0 or current_atr <= 0:
@@ -143,7 +171,10 @@ def scaled_thresholds(regime: str) -> dict:
     """HIGH/EXTREME demand more: displacement 1.75x, volume
     2.0x, M5 fast path.  NORMAL/ELEVATED keep 1.5x / 1.5x /
     M15."""
-    high = regime in ("HIGH", "EXTREME")
+    # Unknown regime is not NORMAL: junk read the loosest
+    # thresholds (1.5/1.5/no fast path). Unmeasured volatility
+    # demands the HIGH bar until it proves otherwise.
+    high = regime not in ("NORMAL", "ELEVATED")
     return {"disp_min_atr": DISP_MIN_HIGH if high
             else DISP_MIN_NORMAL,
             "volume_spike_min": VOLUME_SPIKE_HIGH if high
@@ -155,13 +186,12 @@ def scaled_time_stop(baseline_h1: int, ratio: float) -> int:
     """Time-stop = baseline / ratio, clamped: never below 3
     H1, never above baseline.  8 / 1.67 -> 5, 12 / 1.67 ->
     7, 6 / 1.67 -> 4."""
-    if isinstance(baseline_h1, bool) \
-            or not isinstance(baseline_h1, (int, float)):
+    if _num(baseline_h1) is None:
         return 0
-    baseline_h1 = int(finite_or(baseline_h1, 0))
+    baseline_h1 = int(_num(baseline_h1))
     # Non-finite ratio is unmeasured: no scaling (contract).
-    ratio = finite_or(ratio, 1.0) \
-        if not isinstance(ratio, bool) else 1.0
+    ratio = _num(ratio)
+    ratio = ratio if ratio is not None else 1.0
     if baseline_h1 <= 0:
         return 0
     if ratio <= 1.0:
@@ -181,18 +211,11 @@ def remaining_time_stop(elapsed_h1: int, new_total_h1: int) -> int:
     # default is itself non-finite and collapses to 0.0, which
     # handed back the full stop (battery13).  Corrupt elapsed
     # means the stop is treated as already passed.
-    import math
-    if isinstance(elapsed_h1, bool) \
-            or not isinstance(elapsed_h1, (int, float)):
+    elapsed_v = _num(elapsed_h1)
+    if elapsed_v is None:
         return 0
-    try:
-        elapsed_h1 = float(elapsed_h1)
-    except OverflowError:
-        return 0
-    if not math.isfinite(elapsed_h1):
-        return 0
-    new_total_h1 = finite_or(new_total_h1, 0) \
-        if not isinstance(new_total_h1, bool) else 0
+    elapsed_h1 = elapsed_v
+    new_total_h1 = _num(new_total_h1) or 0
     elapsed_h1 = max(elapsed_h1, 0.0)
     if new_total_h1 <= 0:
         return 0
@@ -215,21 +238,28 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     - Early breakeven: HIGH + >= +0.5R -> breakeven now.
     Returns the adjusted plan dict (never mutates input).
     """
-    ratio = finite_or(ratio, 1.0) \
-        if not isinstance(ratio, bool) else 1.0
-    current_r = finite_or(current_r, 0.0) \
-        if not isinstance(current_r, bool) else 0.0
-    elapsed_h1 = max(0, int(finite_or(elapsed_h1, 0))) \
-        if not isinstance(elapsed_h1, bool) else 0
-    out = dict(plan)
-    out["sl_locked"] = True
-    out["sl"] = entry_sl
+    ratio_v = _num(ratio)
+    ratio = ratio_v if ratio_v is not None else 1.0
+    current_r = _num(current_r) or 0.0
+    elapsed_h1 = max(0, int(_num(elapsed_h1) or 0))
+    out = dict(plan) if isinstance(plan, dict) else {}
+    sl_v = _num(entry_sl)
+    if sl_v is not None and sl_v > 0:
+        out["sl_locked"] = True
+        out["sl"] = sl_v
+    else:
+        # A NaN/junk entry SL locked as sl=nan: downstream
+        # comparisons against NaN are all False, so the stop
+        # silently never fired. Unmeasured SL is absent and
+        # named, never locked.
+        out["sl_locked"] = False
+        out.pop("sl", None)
     regime = "HIGH" if ratio > ELEVATED_MAX else (
         "ELEVATED" if ratio >= NORMAL_MAX else "NORMAL")
     notes = []
     if ratio > 1.0:
         new_total = scaled_time_stop(
-            int(finite_or(plan.get("time_stop_h1", 12), 12)), ratio)
+            int(_num(out.get("time_stop_h1")) or 12), ratio)
         out["time_stop_h1"] = new_total
         remaining = remaining_time_stop(elapsed_h1, new_total)
         out["time_stop_remaining_h1"] = remaining
@@ -246,6 +276,8 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
         out["trail_step_atr"] = 0.25
         out["trail_tf"] = "M5"
         notes.append("trailing tightened: 0.25 ATR, M5 structure")
+    if not out["sl_locked"]:
+        notes.append("entry SL unmeasured — not locked")
     out["in_trade_atr_log"] = ("ATR jumped in-trade, SL locked, "
                                "never widens"
                                + ("; " + "; ".join(notes)

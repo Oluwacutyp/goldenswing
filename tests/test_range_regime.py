@@ -202,9 +202,9 @@ def test_range_sweep_reclaim_fires():
 def test_range_qm_fires():
     rng, h1 = _range_def()
     rows = [(4190.0, 4220.0, 4185.0, 4195.0),   # head beyond high
-            (4145.0, 4150.0, 4130.0, 4140.0),  # pullback low 4130
+            (4175.0, 4180.0, 4160.0, 4170.0),  # pullback low 4160
             (4188.0, 4198.0, 4180.0, 4190.0),  # failed retest 4198
-            (4128.0, 4130.0, 4120.0, 4125.0)]  # break < neckline
+            (4158.0, 4159.0, 4152.0, 4155.0)]  # break < neckline
     df = _append_bars(h1, rows)
     pb = RangeQMPlaybook()
     pb.set_h4_frame(_h4_of(df))

@@ -49,8 +49,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ._guard import _numeric_array, label_array, pos_int, prob_array
 from ._guard import count as _count
-from ._guard import label_array, pos_int, prob_array
 from ._guard import unit as _unit
 from .governance import GATE_SET_VERSION, GATES, evaluate_gates
 
@@ -73,27 +73,74 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     """Causal regime labels at each decision bar. Trend: close
     vs its EMA200 (span 200, past bars only). Vol: ATR/close
     above its trailing-500-bar median (expanding until 500).
-    A future bar cannot move a past label — pinned by test."""
-    close = pd.Series(close, dtype=float)
-    atr = pd.Series(atr, dtype=float).reindex(close.index)
+    A future bar cannot move a past label — pinned by test.
+
+    Unknown is its own label, never a fabricated read: trend
+    0 (not up), vol -1 (not calm 0). String/bool series
+    coerced under dtype=float ("4000"->4000, True->1.0) and
+    minted trend=1/vol=0; a NaN ATR read vol=calm. EMA200
+    needs its 200 bars before it states a trend."""
+    def _series(value, index):
+        if isinstance(value, pd.Series) \
+                and value.dtype.kind in "fiu":
+            return value.astype(float).reindex(index)
+        return pd.Series(np.nan, index=index, dtype=float)
+
+    if isinstance(close, pd.Series):
+        index = close.index
+    else:
+        index = pd.RangeIndex(len(close)) \
+            if hasattr(close, "__len__") else pd.RangeIndex(0)
+    close = _series(close, index)
+    atr = _series(atr, index)
     # Corrupt bars are absent, never a fabricated downtrend /
     # calm-vol read: non-finite or non-positive close/ATR rows
-    # carry the unknown label 0 in both regimes, and do not
+    # carry the unknown label in both regimes, and do not
     # poison the EMA/median for later bars.
     sound = np.isfinite(close) & (close > 0)
     clean_close = close.where(sound)
     ema = clean_close.ewm(span=200, adjust=False,
-                          ignore_na=True).mean()
+                          ignore_na=True, min_periods=200).mean()
     trend = np.where(sound & np.isfinite(ema),
                      np.where(close >= ema, 1, -1), 0)
     atr_pct = (atr.where(np.isfinite(atr) & (atr > 0))
                / clean_close)
     median = atr_pct.rolling(500, min_periods=50).median()
     vol = np.where(np.isfinite(atr_pct) & np.isfinite(median),
-                   np.where(atr_pct > median, 1, 0), 0)
+                   np.where(atr_pct > median, 1, 0), -1)
     return pd.DataFrame(
-        {"trend": pd.Series(trend, index=close.index),
-         "vol": pd.Series(vol, index=close.index)})
+        {"trend": pd.Series(trend, index=index),
+         "vol": pd.Series(vol, index=index)})
+
+
+def _clean_regimes(regimes, index) -> pd.DataFrame:
+    """Regime labels as exact vocab or unknown.
+
+    trend in {-1, 0, 1} (0 unknown), vol in {-1, 0, 1}
+    (-1 unknown). Anything else — "banana", 99, bool/string
+    columns, a misaligned frame — is unknown, and unknown
+    rows neither train a matched variant nor get scored by
+    one (they abstain): matched-on-junk was expanding_all
+    wearing a regime costume."""
+    unknown = pd.DataFrame(
+        {"trend": np.zeros(len(index), dtype=int),
+         "vol": np.full(len(index), -1, dtype=int)}, index=index)
+    if regimes is None:
+        return unknown
+    if not isinstance(regimes, pd.DataFrame) \
+            or regimes.columns.duplicated().any() \
+            or not {"trend", "vol"} <= set(regimes.columns) \
+            or len(regimes) != len(index) \
+            or not regimes.index.equals(index):
+        return unknown
+    out = unknown.copy()
+    for col, vocab in (("trend", (-1, 0, 1)), ("vol", (-1, 0, 1))):
+        if regimes[col].dtype.kind not in "fiu":
+            continue
+        vals = regimes[col].to_numpy(dtype=float)
+        ok = np.isfinite(vals) & np.isin(vals, vocab)
+        out[col] = np.where(ok, vals, unknown[col]).astype(int)
+    return out
 
 
 # ------------------------------------------------------------ blocks
@@ -514,6 +561,15 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     """Prequential cumulative verdict over complete fresh
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
     returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
+    if not isinstance(X, pd.DataFrame) \
+            or X.columns.duplicated().any() \
+            or any(X[c].dtype.kind not in "fiu" for c in X.columns) \
+            or not isinstance(X.index, pd.DatetimeIndex) \
+            or X.index.hasnans or X.index.duplicated().any() \
+            or not X.index.is_monotonic_increasing:
+        raise ValueError(
+            "evaluate_fresh: X is not a clean numeric frame "
+            "on a chronological index")
     times = pd.DatetimeIndex(X.index)
     yu = label_array(y_up)
     yd = label_array(y_dn)
@@ -522,10 +578,17 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
             "evaluate_fresh: labels do not align with X")
     known = np.isfinite(yu) & np.isfinite(yd)
     blocks = plan_blocks(times, known, fresh_start, block_bars)
-    if regimes is None:
-        regimes = pd.DataFrame(
-            {"trend": np.ones(len(X), dtype=int),
-             "vol": np.zeros(len(X), dtype=int)}, index=X.index)
+    # No regimes supplied = regimes UNKNOWN (trend 0 / vol -1),
+    # never fabricated trend=up/vol=calm for every row: the
+    # matched variants then abstain instead of re-grading
+    # expanding_all under three more names.
+    regimes = _clean_regimes(regimes, X.index)
+    atr_arr = _numeric_array(atr_row)
+    spread_arr = _numeric_array(spread_row)
+    if len(atr_arr) != len(X):
+        atr_arr = np.full(len(X), np.nan)
+    if len(spread_arr) != len(X):
+        spread_arr = np.full(len(X), np.nan)
     if fit_predict is None:
         fit_predict = _default_fit_predict(X, y_up, y_dn)
     Xv = X.to_numpy(dtype=float)
@@ -548,6 +611,13 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                           keys.drop_duplicates().iterrows()]
             for rows in groups:
                 if not len(rows):
+                    continue
+                if any(regimes[col].iloc[rows[0]]
+                       == (0 if col == "trend" else -1)
+                       for col in spec["match"]):
+                    # Unknown regime: a matched variant states
+                    # nothing on these rows.
+                    abstained += len(rows)
                     continue
                 train = base.copy()
                 for col in spec["match"]:
@@ -590,8 +660,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
             if len(graded) else graded
         variants[spec["name"]] = _verdict(
             spec["name"], scored, yu, yd, p_up, p_dn, p_cal,
-            np.asarray(atr_row, dtype=float),
-            np.asarray(spread_row, dtype=float), abstained,
+            atr_arr, spread_arr, abstained,
             fit_failures)
     live_variant = select_live(variants)
     return {
@@ -610,7 +679,17 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
              atr_row, spread_row, abstained,
              fit_failures=0) -> dict:
     if not len(scored):
-        verdict = evaluate_gates(system=f"forecast-fresh-{name}")
+        # Explicit zero measurements: the unmeasured shape
+        # lacked n_refused etc., so consumers reading the
+        # measured dict crashed on an abstaining variant.
+        verdict = evaluate_gates(
+            system=f"forecast-fresh-{name}",
+            oos={"n_holdout": 0, "auc_up": None, "auc_dn": None,
+                 "horizon": HORIZON},
+            calibration={"n": 0, "ece": None},
+            friction={"n_signals": 0, "n_refused": 0,
+                      "hit_rate": None},
+            stability={"chunks": [], "pooled_auc": None})
         return {"n_scored": 0, "abstained": abstained,
                 "fit_failures": fit_failures,
                 "auc_up": None, "auc_dn": None, "ece_up": None,
@@ -714,10 +793,13 @@ def evaluate_frames(frames: dict, now=None) -> dict:
     atr_row = atr.reindex(X.index).to_numpy(dtype=float)
     # Unknown spread stays NaN (refused at the friction gate),
     # never 0 = fabricated zero friction.
-    spread_row = (pd.to_numeric(
-        h1_close["spread"].reindex(X.index), errors="coerce")
-        .to_numpy(dtype=float) * 0.001) \
-        if "spread" in h1_close else np.full(len(X), np.nan)
+    spread_col = h1_close["spread"].reindex(X.index) \
+        if "spread" in h1_close \
+        and not h1_close.columns.duplicated().any() else None
+    spread_row = (spread_col.to_numpy(dtype=float) * 0.001) \
+        if spread_col is not None \
+        and spread_col.dtype.kind in "fiu" \
+        else np.full(len(X), np.nan)
     regimes = regime_labels(
         h1_close["close"].reindex(X.index),
         atr.reindex(X.index))

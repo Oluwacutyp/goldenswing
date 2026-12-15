@@ -47,9 +47,14 @@ _INF = float("inf")  # recent ATR < this x longer ATR = compressed
 
 
 def _fin_pos(value) -> float | None:
+    # Bool/string is not a price (float(True)=1.0,
+    # float("4200")=4200.0 fabricated levels from junk).
+    if isinstance(value, (bool, str, bytes, bytearray)) \
+            or type(value).__name__ == "bool_":
+        return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) and out > 0 else None
 
@@ -1060,12 +1065,34 @@ class BoundaryTracker:
         cursors resume from the persisted last-processed closes,
         so ``update()`` skips already-counted bars.
         """
-        def _counter(value):
+        def _counter(value, cap):
+            # Bounded: a direct junk state object restored
+            # lock/confirm/cooldown = 10**18 (the file path is
+            # validated in regime_state.validate_payload; this
+            # seam must not trust its caller either).
             return value if isinstance(value, int) \
-                and not isinstance(value, bool) and value >= 0 \
-                else 0
+                and not isinstance(value, bool) \
+                and 0 <= value <= cap else 0
+
+        def _stamp(value):
+            if not value or isinstance(value, (bool, int, float)):
+                return None
+            try:
+                ts = pd.Timestamp(value)
+            except Exception:
+                return None
+            if pd.isna(ts):
+                return None
+            aware = ts if ts.tzinfo is not None \
+                else ts.tz_localize("UTC")
+            now = pd.Timestamp.now(tz="UTC")
+            if aware < pd.Timestamp("2000-01-01", tz="UTC") \
+                    or aware > now + pd.Timedelta(days=1):
+                return None  # forged clock: no cursor
+            return ts
+
         self.lock_remaining = _counter(
-            getattr(state, "lock_remaining_h1", 0))
+            getattr(state, "lock_remaining_h1", 0), 24)
         direction = getattr(state, "breakout_direction", 0)
         self.breakout_direction = direction \
             if direction in (1, -1) \
@@ -1089,7 +1116,7 @@ class BoundaryTracker:
         if self.breakout_edge in EDGE_SIDES:
             self.edge[self.breakout_edge]["beyond_closes"] = \
                 _counter(getattr(
-                    state, "breakout_confirm_count", 0))
+                    state, "breakout_confirm_count", 0), 2)
             if self.regime == "breakout_trend":
                 self.edge[self.breakout_edge]["state"] = \
                     "awaiting_retest"
@@ -1097,7 +1124,7 @@ class BoundaryTracker:
         if isinstance(cooldowns, dict):
             for key, val in cooldowns.items():
                 if key in EDGE_SIDES:
-                    self.cooldown_remaining[key] = _counter(val)
+                    self.cooldown_remaining[key] = _counter(val, 24)
         pending = getattr(state, "sweep_pending", None)
         for entry in pending if isinstance(pending, (list, tuple)) \
                 else []:
@@ -1110,43 +1137,23 @@ class BoundaryTracker:
             st = self.edge[side]
             st["wick_price"] = wick
             st["wick_age_m15"] = _counter(
-                entry.get("wick_age_m15"))
+                entry.get("wick_age_m15"), 96)
             st["reclaim_bars"] = _counter(
-                entry.get("reclaim_bars_confirmed"))
+                entry.get("reclaim_bars_confirmed"), 96)
             confirmed = entry.get("confirmed") is True
             st["state"] = "sweep_confirmed" if confirmed \
                 else "wick"
             if confirmed:
                 self.sweep_confirmed.add(side)
-            if entry.get("wick_ts"):
-                try:
-                    st["wick_ts"] = pd.Timestamp(entry["wick_ts"])
-                except Exception:
-                    st["wick_ts"] = None
-        if getattr(state, "last_processed_bar_close", None):
-            try:
-                self.last_h1_ts = pd.Timestamp(
-                    getattr(state, "last_processed_bar_close"))  # noqa: B009
-            except Exception:
-                self.last_h1_ts = None
-        if getattr(state, "last_processed_m15_close", None):
-            try:
-                self.last_m15_ts = pd.Timestamp(
-                    getattr(state, "last_processed_m15_close"))  # noqa: B009
-            except Exception:
-                self.last_m15_ts = None
-        if getattr(state, "breakout_first_close_time", None):
-            try:
-                self.breakout_first_close_ts = pd.Timestamp(
-                    getattr(state, "breakout_first_close_time"))  # noqa: B009
-            except Exception:
-                self.breakout_first_close_ts = None
-        if getattr(state, "regime_since_ts", None):
-            try:
-                self.regime_since_ts = pd.Timestamp(
-                    getattr(state, "regime_since_ts"))  # noqa: B009
-            except Exception:
-                self.regime_since_ts = None
+            st["wick_ts"] = _stamp(entry.get("wick_ts"))
+        self.last_h1_ts = _stamp(
+            getattr(state, "last_processed_bar_close", None))
+        self.last_m15_ts = _stamp(
+            getattr(state, "last_processed_m15_close", None))
+        self.breakout_first_close_ts = _stamp(
+            getattr(state, "breakout_first_close_time", None))
+        self.regime_since_ts = _stamp(
+            getattr(state, "regime_since_ts", None))
 
     # ------------------------------------------------------------ feeding
     def update(self, h1, m15) -> list[BoundaryEvent]:

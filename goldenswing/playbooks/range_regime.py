@@ -45,9 +45,12 @@ same_bar`` / ``test_meanrev_stands_down_when_sweep_fires_same_bar``.
   edge, 50/50, no runner — the mid is the trade, not a partial.
 - ``range_qm``: QM head beyond the edge, pullback inside, failed
   retest (lower high / higher low), close through the neckline.
-  Trade to mid.  DEMOTED Wave-3 (live=False): v2 control PF 1.15
-  full, H1 1.21 / H2 1.09 on the recorded window — cannot clear
-  PF 1.10 on both halves; the range exit is worse on H2.
+  Trade to mid.  Wave-3 v2 control PF 1.15 full, H1 1.21 /
+  H2 1.09 included target-already-passed signals (trigger close
+  beyond mid); with the intel4b geometry seam refusing those,
+  the recorded window re-measures PF 1.28 full, H1 1.42 /
+  H2 1.14 — clears PF 1.10 on both halves. The range exit is
+  still worse on H2.
 - ``range_mean_reversion``: rejection wick INSIDE the edge band
   (touched the band, never exceeded the level) + close back
   inside.  Trade to mid.  DEMOTED Wave-3 (live=False): v2 control
@@ -86,11 +89,32 @@ _INF = float("inf")
 
 
 def _fin_pos(value) -> float | None:
+    # Bool/np.bool_/string is not a price or an ATR.
+    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
+        return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) and out > 0 else None
+
+
+def _fin_nonneg(value) -> float | None:
+    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) and out >= 0 else None
+
+
+def _direction(value) -> int | None:
+    if isinstance(value, (bool, np.bool_)) \
+            or not isinstance(value, (int, np.integer)) \
+            or int(value) not in (1, -1):
+        return None
+    return int(value)
 
 
 def _range_sound(rd) -> bool:
@@ -105,20 +129,34 @@ def _range_sound(rd) -> bool:
 def _arrays(df):
     """OHLC arrays with corrupt bars absent (all-NaN).
 
-    A corrupt bar (non-finite / non-positive / high<low)
-    must neither mint a sweep head, a wick ratio, a
-    breakout close nor a QM neckline — NaN comparisons
-    are false everywhere downstream, so absence is the
-    honest reading.  Clean bars pass byte-identical.
-    """
-    opens = df["open"].to_numpy(dtype=float)
-    highs = df["high"].to_numpy(dtype=float)
-    lows = df["low"].to_numpy(dtype=float)
-    closes = df["close"].to_numpy(dtype=float)
+    A corrupt bar (non-finite / non-positive / high<low /
+    body outside the range) must neither mint a sweep head, a
+    wick ratio, a breakout close nor a QM neckline — NaN
+    comparisons are false everywhere downstream, so absence
+    is the honest reading.  Clean bars pass byte-identical.
+
+    Bool/string columns coerced under dtype=float and a
+    close above the high minted signals from impossible
+    bars; both read absent now."""
+    try:
+        if df.columns.duplicated().any() or any(
+                df[c].dtype.kind not in "fiu"
+                for c in ("open", "high", "low", "close")):
+            n = len(df)
+            return tuple(np.full(n, np.nan) for _ in range(4))
+        opens = df["open"].to_numpy(dtype=float)
+        highs = df["high"].to_numpy(dtype=float)
+        lows = df["low"].to_numpy(dtype=float)
+        closes = df["close"].to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 — absent bars
+        return tuple(np.full(0, np.nan) for _ in range(4))
     sound = (np.isfinite(opens) & np.isfinite(highs)
              & np.isfinite(lows) & np.isfinite(closes)
              & (opens > 0) & (highs > 0) & (lows > 0)
-             & (closes > 0) & (highs >= lows))
+             & (closes > 0) & (highs >= lows)
+             & (closes >= lows) & (closes <= highs)
+             & (opens >= lows - 0.01 * closes)
+             & (opens <= highs + 0.01 * closes))
     if not sound.all():
         opens = np.where(sound, opens, np.nan)
         highs = np.where(sound, highs, np.nan)
@@ -134,9 +172,11 @@ def _wick_ratio(o: float, h: float, l: float, c: float,
     A corrupt bar reads 0.0 — an inf high must not mint
     an inf rejection ratio.
     """
-    if direction not in (1, -1) or isinstance(direction, bool):
+    if _direction(direction) is None:
         return 0.0
-    if any(_fin_pos(v) is None for v in (o, h, l, c)) or h < l:
+    if any(_fin_pos(v) is None for v in (o, h, l, c)) or h < l \
+            or not l <= c <= h \
+            or not l - 0.01 * c <= o <= h + 0.01 * c:
         return 0.0
     body = abs(c - o)
     wick = (h - max(o, c)) if direction < 0 else (min(o, c) - l)
@@ -160,7 +200,8 @@ def attainable_r_to_target(*, entry_fill: float, stop: float,
     measured-and-rejected, not live).  ``R_FLOOR`` is the hot-scalp
     conservative fallback, not a Paul/Nina number.
     """
-    if direction not in (1, -1) or isinstance(direction, bool):
+    direction = _direction(direction)
+    if direction is None:
         return 0.0
     entry = _fin_pos(entry_fill)
     stop_v = _fin_pos(stop)
@@ -186,12 +227,19 @@ def compression_score(*, width_atr: float, displacement_atr: float,
     uncalibrated, same status as the other three range scores, and
     must not be presented as measured.  Cap 78.0, the family cap.
     """
+    raw = (width_atr, displacement_atr, confirm_body_atr)
+    if any(isinstance(v, (bool, np.bool_, str, bytes, bytearray))
+           or _fin_nonneg(v) is None
+           and not (isinstance(v, float) and math.isinf(v))
+           for v in raw):
+        # NaN/string/bool inputs read the base 60.0 — exactly
+        # the runner's min_score floor. Unmeasured is 0.
+        # (+inf keeps the pinned degenerate read: term 0.)
+        return 0.0
+
     def _term(value):
-        try:
-            out = float(value)
-        except (TypeError, ValueError):
-            return 0.0
-        return max(0.0, out) if math.isfinite(out) else 0.0
+        v = _fin_nonneg(value)
+        return v if v is not None else 0.0
     width_part = min(5.0, 5.0 * _term(width_atr) / 6.0)
     disp_part = min(10.0, 10.0 * _term(displacement_atr))
     body_part = min(5.0, 5.0 * _term(confirm_body_atr))
@@ -210,8 +258,9 @@ def _breakout_absorption(o, h, l, c, v, t: int, level: float,
     (score None): a displacement-only number is not the same read.
     """
     a = _fin_pos(atr_value) or 0.0
-    if direction not in (1, -1) or isinstance(direction, bool) \
-            or isinstance(t, bool) or not isinstance(t, int) \
+    if _direction(direction) is None \
+            or isinstance(t, (bool, np.bool_)) \
+            or not isinstance(t, (int, np.integer)) \
             or t < 0 or _fin_pos(level) is None:
         return {"volume_ratio": None, "rejection_atr": 0.0,
                 "body_atr": 0.0, "score": None,
@@ -283,24 +332,22 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     and same stop-first ordering as v2; only the exit shape changes.
     """
     t = getattr(sig, "index", None)
-    d = getattr(sig, "direction", None)
-    if isinstance(t, bool) or not isinstance(t, int) or t < 0 \
-            or d not in (1, -1) or isinstance(d, bool) \
+    d = _direction(getattr(sig, "direction", None))
+    if isinstance(t, (bool, np.bool_)) \
+            or not isinstance(t, (int, np.integer)) or t < 0 \
+            or d is None \
             or _fin_pos(getattr(sig, "invalidation", None)) is None \
             or _fin_pos(tp2_price) is None \
             or (tp1_price is not None
                 and _fin_pos(tp1_price) is None):
         return None
-    try:
-        frac1 = float(frac1)
-    except (TypeError, ValueError):
+    t = int(t)
+    frac1 = _fin_nonneg(frac1)
+    if frac1 is None or not 0.0 < frac1 < 1.0:
         return None
-    if not math.isfinite(frac1) or not 0.0 < frac1 < 1.0:
-        return None
-    atr_v = getattr(sig, "atr", 0.0)
-    if atr_v is None or (isinstance(atr_v, float)
-                         and not math.isfinite(atr_v)) \
-            or (isinstance(atr_v, (int, float)) and atr_v < 0):
+    # atr="5" crashed on `sig.atr > 0`; atr=True read 1.0.
+    atr_v = _fin_nonneg(getattr(sig, "atr", None))
+    if atr_v is None:
         return None
     try:
         n = len(df)
@@ -312,8 +359,8 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     entry = _fin_pos(open_[t + 1])
     if entry is None:
         return None
-    stop0 = sig.invalidation - d * STOP_BUFFER_ATR * sig.atr \
-        if sig.atr > 0 else sig.invalidation
+    stop0 = sig.invalidation - d * STOP_BUFFER_ATR * atr_v \
+        if atr_v > 0 else sig.invalidation
     risk = (entry - stop0) * d
     if risk <= 0:
         return None
@@ -324,7 +371,8 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
     tp2 = _fin_pos(tp2_price)
     if tp1 is None or tp2 is None:
         return None
-    if (tp1 - entry) * d <= 0 or (tp2 - entry) * d <= 0:
+    if (tp1 - entry) * d <= 0 or (tp2 - entry) * d <= 0 \
+            or (tp2 - tp1) * d < 0:
         return None
     last = min(t + HORIZON, n - 1)
     r_banked = 0.0
@@ -417,21 +465,41 @@ def _to_signal(*, index, timestamp, direction, score, kind, factors,
                context: dict) -> GoldenSignal | None:
     # Central seam: no signal with a corrupt entry,
     # invalidation, target, atr or score ever leaves
-    # the range family, whatever a detector read.
-    if direction not in (1, -1) or isinstance(direction, bool) \
-            or _fin_pos(entry_ref) is None \
-            or _fin_pos(invalidation) is None \
-            or _fin_pos(atr) is None \
-            or not targets \
-            or any(_fin_pos(t) is None for t in targets) \
-            or not math.isfinite(float(score)):
+    # the range family, whatever a detector read. Geometry is
+    # part of the seam: a long with invalidation ABOVE entry
+    # and targets below minted a signal whose stop/target
+    # sides were inverted; score=999 and np.bool_/string
+    # fields passed float() coercion.
+    direction = _direction(direction)
+    score_v = _fin_nonneg(score)
+    entry_v = _fin_pos(entry_ref)
+    inval_v = _fin_pos(invalidation)
+    atr_v = _fin_pos(atr)
+    if direction is None or score_v is None or score_v > 100.0 \
+            or entry_v is None or inval_v is None or atr_v is None \
+            or isinstance(index, (bool, np.bool_)) \
+            or not isinstance(index, (int, np.integer)) or index < 0 \
+            or not isinstance(kind, str) or not kind \
+            or not isinstance(factors, (list, tuple)) \
+            or not all(isinstance(f, str) for f in factors) \
+            or not isinstance(context, dict) \
+            or not isinstance(targets, (list, tuple)) or not targets:
+        return None
+    target_vals = [_fin_pos(t) for t in targets]
+    if any(t is None for t in target_vals):
+        return None
+    if (inval_v - entry_v) * direction >= 0 or any(
+            (t - entry_v) * direction <= 0 for t in target_vals) \
+            or any((target_vals[i + 1] - target_vals[i])
+                   * direction < 0
+                   for i in range(len(target_vals) - 1)):
         return None
     sig = GoldenSignal(
-        index=index, timestamp=timestamp, direction=direction,
-        score=float(score), kind=kind, factors=list(factors),
-        entry_zone=(float(entry_ref), float(entry_ref)),
-        entry_ref=float(entry_ref), invalidation=float(invalidation),
-        targets=[float(t) for t in targets], atr=float(atr))
+        index=int(index), timestamp=timestamp, direction=direction,
+        score=score_v, kind=kind, factors=list(factors),
+        entry_zone=(entry_v, entry_v),
+        entry_ref=entry_v, invalidation=inval_v,
+        targets=target_vals, atr=atr_v)
     sig.live_context = dict(context)
     return sig
 
@@ -781,10 +849,12 @@ class RangeQMPlaybook(_RangeBase):
         "Quasimodo at a range edge: head beyond the edge, pullback "
         "inside, failed retest, close through the neckline. Trade "
         "to mid; stop beyond the head. "
-        "WAVE-3 VERDICT: v2 control PF 1.15 full, H1 1.21 / H2 1.09 "
-        "on the recorded window; cannot clear PF 1.10 on both "
-        "halves, and the range exit is worse on H2 — the H2 fix "
-        "is the open work, and the playbook is LIVE (no-shadow "
+        "WAVE-3 VERDICT re-measured intel4b (geometry seam "
+        "refuses target-already-passed triggers): v2 control "
+        "PF 1.28 full, H1 1.42 / H2 1.14 on the recorded "
+        "window — clears PF 1.10 on both halves; the range "
+        "exit is still worse on H2, and the playbook is LIVE "
+        "(no-shadow "
         "owner order 2026-12-10). The QM stands down when a sweep "
         "fires on the same bar (§13d mutual-exclusion fix)."
     )

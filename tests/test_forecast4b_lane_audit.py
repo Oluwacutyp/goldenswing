@@ -102,7 +102,7 @@ def _view(base, bands, n=100):
 
 
 def test_trust_state_forged_precision_and_pool_subset():
-    bands = [{"band": "90+", "n": 25, "rate": 0.5}]
+    bands = [{"band": "90+", "n": 24, "rate": 0.5}]
     # base_rate finer than the view's 4dp rounding: forged.
     assert trust_for(_view(0.00001, bands), 24, "up") \
         == "unproven"

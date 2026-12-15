@@ -60,14 +60,22 @@ def _exact_f(value):
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
     return out if math.isfinite(out) else None
+
+
+#: R magnitudes beyond this are corruption, not outcomes
+#: (validation's own _R_MAX): 1e308 poisoned every mean.
+_R_MAX = 1e6
 
 
 def _exact_count(value):
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if value >= 0 else None
+    return value if 0 <= value <= 10_000_000 else None
 
 
 def degenerate_stop(entry: float, stop: float,
@@ -147,11 +155,20 @@ def _slot_ok(slot) -> bool:
     n = _exact_count(slot.get("n"))
     hits = _exact_count(slot.get("hits"))
     expected_n = _exact_count(slot.get("expected_n"))
-    return (n is not None and hits is not None
-            and expected_n is not None
-            and hits <= n and expected_n <= n
-            and _exact_f(slot.get("sum_expected_r")) is not None
-            and _exact_f(slot.get("sum_realized_r")) is not None)
+    sum_exp = _exact_f(slot.get("sum_expected_r"))
+    sum_real = _exact_f(slot.get("sum_realized_r"))
+    if n is None or hits is None or expected_n is None \
+            or hits > n or expected_n > n \
+            or sum_exp is None or sum_real is None:
+        return False
+    # Impossible slots: sums bounded by count x R cap, and
+    # hit count agrees with the realized sum's sign (all
+    # hits => positive sum; no hits => non-positive).
+    if abs(sum_real) > n * _R_MAX \
+            or abs(sum_exp) > expected_n * _R_MAX:
+        return False
+    return not (n and ((hits == n and sum_real <= 0)
+                       or (hits == 0 and sum_real > 0)))
 
 
 def calibration_add(buckets: dict, *, confidence: float,
@@ -172,9 +189,12 @@ def calibration_add(buckets: dict, *, confidence: float,
         return buckets
     band = band_for(confidence)
     realized = _exact_f(realized_r)
-    if band == "invalid" or realized is None:
+    if band == "invalid" or realized is None \
+            or abs(realized) > _R_MAX:
         return buckets
     expected = _exact_f(expected_r)
+    if expected is not None and abs(expected) > _R_MAX:
+        expected = None
     slot = buckets.get(band)
     if slot is None:
         slot = {"n": 0, "hits": 0, "sum_expected_r": 0.0,
@@ -208,7 +228,10 @@ def calibration_view(buckets: dict) -> dict:
     if not isinstance(buckets, dict):
         return out
     known = {f"{lo:.2f}-{hi:.2f}" for lo, hi in CONFIDENCE_BANDS}
-    for band, slot in sorted(buckets.items()):
+    for band, slot in sorted(
+            buckets.items(),
+            key=lambda kv: kv[0] if isinstance(kv[0], str)
+            else ""):
         if band not in known or not _slot_ok(slot):
             continue
         n = slot["n"]
@@ -248,9 +271,12 @@ def missed_opportunity(*, bar_open: float, bar_close: float,
     if not math.isfinite(move) \
             or abs(move) < MISSED_MOVE_ATR * atr_f:
         return None
+    move_atr = abs(move) / atr_f
+    if not math.isfinite(move_atr):
+        return None
     return {
         "direction": 1 if move > 0 else -1,
         "move": round(move, 5),
-        "move_atr": round(abs(move) / atr_f, 4),
+        "move_atr": round(move_atr, 4),
         "reason_code": "audit.no_evaluation_on_material_bar",
     }

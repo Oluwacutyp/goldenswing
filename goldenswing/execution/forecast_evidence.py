@@ -39,6 +39,7 @@ weather, not evidence.
 """
 from __future__ import annotations
 
+import copy
 import math
 import re
 from typing import Any
@@ -74,8 +75,26 @@ def _f(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(
             value, (int, float)):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
     return out if math.isfinite(out) else None
+
+
+def _count(value: Any) -> int | None:
+    """Bounded exact count (huge int is absent, not a crash)."""
+    f = _f(value)
+    if f is None or f != int(f) or not 0 < f <= 10_000_000:
+        return None
+    return int(f)
+
+
+def _hits_possible(rate: float, n: int) -> bool:
+    """rate is printed at 4dp: rate*n must sit within rounding
+    of an integer hit count (0.135*20=2.7 hits is forged)."""
+    hits = rate * n
+    return abs(hits - round(hits)) <= n * 0.00005 + 1e-9
 
 
 def _rank(value: Any) -> float | None:
@@ -136,12 +155,12 @@ def trust_state(book_view: dict | None, horizon: int,
     side = entry.get(direction_word) \
         if isinstance(entry, dict) else None
     side = side if isinstance(side, dict) else {}
-    base_n_v = side.get("n")
-    base_n = int(base_n_v) if isinstance(base_n_v, (int, float)) \
-        and not isinstance(base_n_v, bool) \
-        and float(base_n_v).is_integer() and base_n_v > 0 else None
+    base_n = _count(side.get("n"))
     base_rate = _rounded4(side.get("base_rate")) \
         if base_n is not None else None
+    if base_rate is not None \
+            and not _hits_possible(base_rate, base_n):
+        base_rate = None
     state["base_rate"] = base_rate
     n_pool = 0
     hits_pool = 0.0
@@ -152,10 +171,10 @@ def trust_state(book_view: dict | None, horizon: int,
                 or band.get("band") not in TRUST_BANDS \
                 or band.get("band") in seen_bands:
             continue
-        n_v, rate_v = band.get("n"), _rounded4(band.get("rate"))
-        if isinstance(n_v, bool) or not isinstance(
-                n_v, (int, float)) or not float(n_v).is_integer() \
-                or n_v <= 0 or rate_v is None:
+        n_v, rate_v = _count(band.get("n")), \
+            _rounded4(band.get("rate"))
+        if n_v is None or rate_v is None \
+                or not _hits_possible(rate_v, n_v):
             continue
         mean_rank = band.get("mean_rank")
         if mean_rank is not None:
@@ -171,7 +190,7 @@ def trust_state(book_view: dict | None, horizon: int,
                     or abs(lift_f - rate_v / base_rate) > 0.01:
                 continue
         seen_bands.add(band["band"])
-        n = int(n_v)
+        n = n_v
         n_pool += n
         hits_pool += rate_v * n
         state["bands"].append({
@@ -181,6 +200,14 @@ def trust_state(book_view: dict | None, horizon: int,
     state["n_pool"] = n_pool
     if base_rate is None or not base_rate or not n_pool \
             or base_n is None or n_pool > base_n:
+        return state
+    # The pooled bands are a SUBSET of the base: their hits
+    # cannot exceed base hits, nor their misses base misses
+    # (20 base @0.1 = 2 hits; a 20-band @0.5 claims 10).
+    base_hits = base_rate * base_n
+    tol = (base_n + n_pool) * 0.00005 + 1e-6
+    if hits_pool > base_hits + tol \
+            or (n_pool - hits_pool) > (base_n - base_hits) + tol:
         return state
     state["pool_rate"] = round(hits_pool / n_pool, 4)
     lift = (hits_pool / n_pool) / base_rate
@@ -219,8 +246,12 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
     lines: list[str] = []
     if not isinstance(horizons, dict):
         return []
-    for key in sorted((k for k in horizons if str(k).isdigit()),
-                      key=lambda k: int(k)):
+    for key in sorted(
+            (k for k in horizons
+             if isinstance(k, str) and len(k) <= 4
+             and k.isdigit()
+             and int(k) in REGISTERED_HORIZONS),
+            key=lambda k: int(k)):
         for word in ("up", "dn"):
             st = trust_state(book_view, int(key), word)
             entry = horizons.get(key)
@@ -280,6 +311,7 @@ def forecast_block(*, ranks: Any, direction: int,
     # fabricated a candidate direction; a junk ranks object
     # crashed the judgment path instead of stating absence.
     if ranks is None or isinstance(direction, bool) \
+            or not isinstance(direction, int) \
             or direction not in (1, -1) \
             or isinstance(horizon, bool) \
             or not isinstance(horizon, int) \
@@ -345,18 +377,24 @@ def merge_into_evidence(evidence: dict | None,
     or text do not agree with each other — the text merged
     into evidence must be exactly the text forecast_block
     would have written for those ranks."""
-    evidence = dict(evidence) if isinstance(evidence, dict) else {}
+    try:
+        evidence = copy.deepcopy(evidence) \
+            if isinstance(evidence, dict) else {}
+    except Exception:  # noqa: BLE001 - uncopyable evidence
+        evidence = {}
     if not isinstance(block, dict) \
             or block.get("group") != GROUP \
             or block.get("weighed") is not True \
             or block.get("trust") != "trusted" \
             or block.get("fresh") is not True \
             or block.get("fresh_gate") != "live" \
-            or not isinstance(block.get("fresh_gate_variant"), str) \
-            or not block["fresh_gate_variant"] \
+            or block.get("fresh_gate_variant") not in (
+                "expanding_all", "trend_matched",
+                "vol_matched", "trend_vol_matched") \
             or block.get("stance") not in (
                 "supporting", "contradictory") \
             or isinstance(block.get("horizon"), bool) \
+            or not isinstance(block.get("horizon"), int) \
             or block.get("horizon") not in HORIZON_BY_TF.values() \
             or not isinstance(block.get("bar_time"), str) \
             or not block["bar_time"] \
@@ -375,6 +413,7 @@ def merge_into_evidence(evidence: dict | None,
     pressure = _rank(block.get("move_pressure"))
     lean = _f(block.get("lean"))
     if not stance_ok or pressure != max(dir_rank, opp_rank) \
+            or (block["stance"] == "supporting") != (dir_rank > opp_rank) \
             or lean is None \
             or abs(lean - round(dir_rank - opp_rank, 2)) > 1e-9:
         return evidence

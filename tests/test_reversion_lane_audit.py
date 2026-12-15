@@ -151,9 +151,11 @@ def test_range_helpers_degenerate():
     assert compression_score(
         width_atr=INF, displacement_atr=INF,
         confirm_body_atr=INF) == 60.0
+    # NaN inputs are unmeasured: 0, not the base 60.0 that
+    # equals the runner's min_score floor (intel4b).
     assert compression_score(
         width_atr=NAN, displacement_atr=NAN,
-        confirm_body_atr=NAN) == 60.0
+        confirm_body_atr=NAN) == 0.0
 
 
 def test_range_def_from_dict_degenerate_raises():

@@ -33,6 +33,7 @@ import pandas as pd
 
 from ..charts.safe_json import dumps_strict
 from .charts import (
+    ChartSpec,
     Overlay,
     build_chart_spec,
     copy_library,
@@ -77,8 +78,9 @@ class Thesis:
     def __post_init__(self):
         for name in ("formed", "triggered", "confirms",
                      "invalidates"):
-            if not isinstance(getattr(self, name), str):
-                raise ValueError(f"thesis {name} must be text")  # noqa: TRY004 - named refusal, not TypeError
+            v = getattr(self, name)
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"thesis {name} must be non-empty text")
 
     def as_dict(self) -> dict:
         Thesis(self.formed, self.triggered, self.confirms,
@@ -107,11 +109,67 @@ class Bundle:
     # of them); empty when the bundle was built without results.
     setups: list = field(default_factory=list)
 
+    def __post_init__(self):
+        self._validate()
+        # Copy: caller mutation must not rewrite the record.
+        self.setups = copy.deepcopy(self.setups)
+        self.as_of = to_utc(self.as_of)
+
+    def _validate(self) -> None:
+        """Every field is the type it claims — junk symbol /
+        snapshot id / strategy version / states / relationships
+        is refused by name, never serialized into the record.
+        Re-run by run_record: post-construction forgery too."""
+        for name in ("symbol", "feed_snapshot_id",
+                     "strategy_version"):
+            v = getattr(self, name)
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"bundle {name} must be non-empty text")
+        to_utc(self.as_of)
+        if not isinstance(self.charts, dict) or not isinstance(
+                self.states, dict) or not isinstance(
+                self.frames, dict):
+            raise ValueError("bundle charts/states/frames must be dicts")  # noqa: TRY004 - named refusal, not TypeError
+        for tf, spec in self.charts.items():
+            if not valid_tf(tf) or not isinstance(spec, ChartSpec) \
+                    or spec.timeframe != tf:
+                raise ValueError(f"bundle chart {tf!r} mismatched")
+        if not isinstance(self.thesis, Thesis):
+            raise ValueError("bundle thesis must be a Thesis")  # noqa: TRY004 - named refusal, not TypeError
+        self.thesis.as_dict()
+        if not isinstance(self.role_map, TimeframeRoleMap):
+            raise ValueError("bundle role_map malformed")  # noqa: TRY004 - named refusal, not TypeError
+        TimeframeRoleMap(**self.role_map.as_dict())
+        validate_setup(self.setup)
+        if not callable(getattr(self.relationships, "as_dict",
+                                None)) or not isinstance(
+                self.relationships.as_dict(), dict):
+            raise ValueError("bundle relationships malformed")  # noqa: TRY004 - named refusal, not TypeError
+        for tf, st in self.states.items():
+            if not valid_tf(tf) or not isinstance(
+                    st, TimeframeState) or st.timeframe != tf:
+                raise ValueError(f"bundle state {tf!r} mismatched")
+            # Re-validate forged numeric/clock fields.
+            TimeframeState(
+                symbol=st.symbol, timeframe=st.timeframe,
+                as_of=st.as_of, last_close_ts=st.last_close_ts,
+                last_close=st.last_close, structure=st.structure,
+                regime=st.regime, atr=st.atr, swings=st.swings,
+                levels=st.levels, n_bars=st.n_bars,
+                data_quality=st.data_quality, source=st.source,
+                provenance=st.provenance)
+        if not isinstance(self.outcome, SimulatedOutcome):
+            raise ValueError("bundle outcome malformed")  # noqa: TRY004 - named refusal, not TypeError
+        self.outcome.as_dict()
+        if not isinstance(self.setups, list) or not all(
+                isinstance(x, dict) for x in self.setups):
+            raise ValueError("bundle setups must be a list of dicts")
+        if not isinstance(self.out_dir, str):
+            raise ValueError("bundle out_dir must be text")  # noqa: TRY004 - named refusal, not TypeError
+
     def run_record(self) -> dict:
         """The whole run, reproducible from data source + as_of."""
-        if not isinstance(self.states, dict) \
-                or not isinstance(self.charts, dict):
-            raise ValueError("bundle states/charts must be dicts")  # noqa: TRY004 - named refusal, not TypeError
+        self._validate()
         return {
             "symbol": self.symbol,
             "as_of": to_utc(self.as_of).isoformat(),
@@ -142,7 +200,7 @@ class Bundle:
             "simulated_outcome": self.outcome.as_dict(),
             "charts": {tf: spec.image_path
                        for tf, spec in self.charts.items()},
-            "setups": list(self.setups),
+            "setups": copy.deepcopy(self.setups),
             "n_setups": len(self.setups),
         }
 
@@ -194,8 +252,8 @@ def _find_qm_setup(m5_frame: pd.DataFrame, as_of: pd.Timestamp) -> Setup:
             raise ValueError(f"QM signal price {v!r} not finite")
         return f
     # The bundle's established map, from the one source of truth
-    # (intelligence.playbooks.role_map_for) — the migration's qm_m5
-    # map is the same object, so the two cannot drift.
+    # (intelligence.playbooks.role_map_for) — an equal copy of
+    # the migration's qm_m5 map, so the two cannot drift.
     role_map = role_map_for("qm_m5")
     setup = Setup(
         setup_id=(f"qm_m5-{touch_ts.strftime('%Y%m%d-%H%M')}-"

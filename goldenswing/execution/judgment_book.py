@@ -104,7 +104,10 @@ def _exact_f(value):
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
     return out if math.isfinite(out) else None
 
 
@@ -115,14 +118,18 @@ def _validated_fields(min_expected_r, min_confidence,
     eps = _exact_f(pair_epsilon)
     window = coverage_window
     return {
-        "min_expected_r": er if er is not None else 0.05,
+        # A negative bar takes negative-EV winners; the desk's
+        # bar is a floor at/above zero (intel4c).
+        "min_expected_r": (er if er is not None
+                           and 0.0 <= er <= 20.0 else 0.05),
         "min_confidence": (conf if conf is not None
                            and 0.0 <= conf <= 1.0 else 0.15),
-        "pair_epsilon": (eps if eps is not None and eps >= 0
+        "pair_epsilon": (eps if eps is not None
+                         and 0.0 <= eps <= 20.0
                          else PAIR_EPSILON),
         "coverage_window": (window if isinstance(window, int)
                             and not isinstance(window, bool)
-                            and window >= 1
+                            and 1 <= window <= 10000
                             else COVERAGE_WINDOW_CYCLES),
     }
 
@@ -158,8 +165,11 @@ def _s1_view(scenario: dict) -> dict | None:
     if confidence is not None \
             and not 0.0 <= confidence <= 1.0:
         confidence = None
+    expected = _exact_f(s1.get("expected_r"))
+    if expected is not None and abs(expected) > 20.0:
+        expected = None  # beyond the geometry cap: forged
     return {
-        "expected_r": _exact_f(s1.get("expected_r")),
+        "expected_r": expected,
         "confidence": confidence,
         "decision": s1.get("decision"),
         "reason": s1.get("reason"),
@@ -188,10 +198,42 @@ def _side_of(scenario: dict) -> str:
     rule the book's scorer uses (the thesis scenario name for
     the mirrored thesis; bullish / bearish / range by
     direction)."""
-    return scenario.get("thesis_scenario") or (
-        "bullish" if int(scenario.get("direction") or 0) > 0
-        else "bearish" if int(scenario.get("direction") or 0) < 0
-        else "range")
+    if not isinstance(scenario, dict):
+        return "range"
+    named = scenario.get("thesis_scenario")
+    if named in ("bullish", "bearish", "range", "reversal",
+                 "continuation"):
+        return named
+    d = _exact_f(scenario.get("direction"))
+    return ("bullish" if d == 1.0 else
+            "bearish" if d == -1.0 else "range")
+
+
+def _groups_of(scenario) -> list:
+    """Evidence groups: a list/tuple of names only — a bare
+    string is not its characters, unhashables are dropped."""
+    raw = scenario.get("evidence_groups") \
+        if isinstance(scenario, dict) else None
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out = []
+    for g in raw:
+        if isinstance(g, str) and g.strip() \
+                and g.strip() not in out:
+            out.append(g.strip()[:128])
+    return out
+
+
+def _standing_of(scenario) -> dict:
+    st = scenario.get("standing") \
+        if isinstance(scenario, dict) else None
+    return st if isinstance(st, dict) else {}
+
+
+def _sid_of(scenario):
+    sid = scenario.get("scenario_id") \
+        if isinstance(scenario, dict) else None
+    return sid if isinstance(sid, str) and sid.strip() else None
 
 
 def _inputs_block(scenario: dict) -> dict:
@@ -199,10 +241,11 @@ def _inputs_block(scenario: dict) -> dict:
     record so the verdict is reconstructable from the journal
     alone (the version judged is named: a scenario revised
     after the judgment never rewrites what was judged)."""
+    scenario = scenario if isinstance(scenario, dict) else {}
     view = _s1_view(scenario)
-    standing = scenario.get("standing") or {}
+    standing = _standing_of(scenario)
     return {
-        "scenario_id": scenario.get("scenario_id"),
+        "scenario_id": _sid_of(scenario),
         "family": scenario.get("family"),
         "version": scenario.get("version"),
         "state": scenario.get("state"),
@@ -213,8 +256,7 @@ def _inputs_block(scenario: dict) -> dict:
         "assessor_side": _side_of(scenario),
         "assessor_p": standing.get("p"),
         "standing_state": standing.get("state"),
-        "evidence_groups": list(
-            scenario.get("evidence_groups") or []),
+        "evidence_groups": _groups_of(scenario),
     }
 
 
@@ -237,10 +279,11 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
     with reason ``competing_pair_lost`` — marked, never
     silently dropped."""
     cfg = _clean_cfg(cfg)
+    a = a if isinstance(a, dict) else {}
+    b = b if isinstance(b, dict) else {}
     va, vb = _s1_view(a), _s1_view(b)
-    a_id, b_id = a["scenario_id"], b["scenario_id"]
-    shared = sorted(set(a.get("evidence_groups") or [])
-                    & set(b.get("evidence_groups") or []))
+    a_id, b_id = _sid_of(a), _sid_of(b)
+    shared = sorted(set(_groups_of(a)) & set(_groups_of(b)))
     reasons: list[str] = []
     if shared:
         reasons.append(
@@ -252,16 +295,24 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
     take_id = None
     closest_id = None
     for sc in (a, b):
-        standing = sc.get("standing") or {}
+        standing = _standing_of(sc)
         if standing.get("state") in ("weakened",
                                      "invalidated"):
             reasons.append(
-                f"assessor standing: {sc['scenario_id']} "
+                f"assessor standing: {_sid_of(sc)} "
                 f"{standing['state']} (p "
                 f"{standing.get('p')}, peak "
                 f"{standing.get('peak_p')}) — the assessor's "
                 f"own read of this scenario's thesis")
-    if va is None or vb is None:
+    if a_id is None or b_id is None or a_id == b_id:
+        # Self-pair / unreadable identity: one scenario cannot
+        # compete with itself and take.
+        verdict = "abstain"
+        verdicts = {x: "abstain"
+                    for x in (a_id, b_id) if x is not None}
+        reasons.append(
+            "pair identity unreadable or self-pair — abstain")
+    elif va is None or vb is None:
         missing = [sid for sid, v in ((a_id, va), (b_id, vb))
                    if v is None]
         verdict = "abstain"
@@ -297,8 +348,7 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
         else:
             winner, loser = (a, b) if ea > eb else (b, a)
             w_view = va if winner is a else vb
-            w_id, l_id = winner["scenario_id"], \
-                loser["scenario_id"]
+            w_id, l_id = _sid_of(winner), _sid_of(loser)
             closest_id = w_id
             failed = _bars_failed(w_view, cfg)
             if w_view["decision"] != "take":
@@ -355,10 +405,11 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
     evaluation, against these same thresholds), ABSTAIN
     otherwise, with S1's reason carried verbatim."""
     cfg = _clean_cfg(cfg)
-    sid = scenario["scenario_id"]
+    scenario = scenario if isinstance(scenario, dict) else {}
+    sid = _sid_of(scenario)
     view = _s1_view(scenario)
     reasons: list[str] = []
-    standing = scenario.get("standing") or {}
+    standing = _standing_of(scenario)
     if standing.get("state") in ("weakened", "invalidated"):
         reasons.append(
             f"assessor standing: {sid} {standing['state']} "
@@ -366,7 +417,10 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
             f"{standing.get('peak_p')}) — the assessor's own "
             f"read of this scenario's thesis")
     closest_id = None
-    if view is None:
+    if sid is None:
+        verdict = "abstain"
+        reasons.append("scenario identity unreadable — abstain")
+    elif view is None:
         verdict = "abstain"
         reasons.append(
             "no S1 verdict on record — this scenario was "
@@ -434,32 +488,44 @@ def configurations_of(situation: dict) -> list[dict]:
     read; ``independent`` is the absence of a relationship —
     there is nothing to propose INTO it)."""
     out: list[dict] = []
-    per_tf = (situation or {}).get("per_tf") or {}
+    situation = situation if isinstance(situation, dict) else {}
+    per_tf = situation.get("per_tf")
+    per_tf = per_tf if isinstance(per_tf, dict) else {}
     for tf in _TF_ORDER:
         state = per_tf.get(tf)
-        if not state or state.get("readiness") != "ready":
+        if not isinstance(state, dict) \
+                or state.get("readiness") != "ready":
             continue
-        bias = state.get("bias")
-        if bias is None:
+        bias_f = _exact_f(state.get("bias"))
+        if bias_f not in (-1.0, 0.0, 1.0):
             continue
+        bias = int(bias_f)
         phase = state.get("structure_phase")
+        if not isinstance(phase, str) or not phase.strip() \
+                or len(phase) > 64:
+            continue
+        phase = phase.strip()
         out.append({
-            "key": f"tf:{tf}:bias={int(bias):+d}"
-                   f":phase={phase}",
+            "key": f"tf:{tf}:bias={bias:+d}:phase={phase}",
             "kind": "tf",
-            "tf": tf, "bias": int(bias), "phase": phase,
+            "tf": tf, "bias": bias, "phase": phase,
             "label": f"{tf} measured state: bias "
-                     f"{int(bias):+d}, structure phase "
-                     f"{phase}"})
+                     f"{bias:+d}, structure phase {phase}"})
     seen_pairs = set()
-    for rel in (situation or {}).get("relationships") or []:
+    rels = situation.get("relationships")
+    for rel in rels if isinstance(rels, (list, tuple)) else []:
+        if not isinstance(rel, dict):
+            continue
         if rel.get("source") not in (None, "engine"):
             continue
         kind = rel.get("kind")
-        if not kind or kind == "independent":
+        if not isinstance(kind, str) or not kind.strip() \
+                or kind == "independent" or len(kind) > 64:
             continue
         pair = (rel.get("htf"), rel.get("ltf"))
-        if pair in seen_pairs or None in pair:
+        if pair[0] not in _TF_ORDER or pair[1] not in _TF_ORDER:
+            continue
+        if pair in seen_pairs:
             continue
         seen_pairs.add(pair)
         out.append({
@@ -480,21 +546,29 @@ def configuration_covered(config: dict, live: list[dict]
     proposal into a range); for a relationship, a scenario
     whose clocks trade across the pair (formed on the slower
     TF, entered/triggered on the faster)."""
-    for scenario in live:
-        clocks = scenario.get("clocks") or {}
-        if config["kind"] == "tf":
-            if config["tf"] not in (clocks.get("formation_tf"),
-                                    clocks.get("trigger_tf")):
+    if not isinstance(config, dict):
+        return False
+    for scenario in live if isinstance(
+            live, (list, tuple)) else []:
+        if not isinstance(scenario, dict):
+            continue
+        clocks = scenario.get("clocks")
+        clocks = clocks if isinstance(clocks, dict) else {}
+        if config.get("kind") == "tf":
+            if config.get("tf") not in (
+                    clocks.get("formation_tf"),
+                    clocks.get("trigger_tf")):
                 continue
-            if config["bias"] == 0 or int(
-                    scenario.get("direction") or 0) \
-                    == config["bias"]:
+            d = _exact_f(scenario.get("direction"))
+            if config.get("bias") == 0 or (
+                    d in (1.0, -1.0)
+                    and int(d) == config.get("bias")):
                 return True
         else:
-            if clocks.get("formation_tf") != config["htf"]:
+            if clocks.get("formation_tf") != config.get("htf"):
                 continue
-            if config["ltf"] in (clocks.get("entry_tf"),
-                                 clocks.get("trigger_tf")):
+            if config.get("ltf") in (clocks.get("entry_tf"),
+                                     clocks.get("trigger_tf")):
                 return True
     return False
 
@@ -616,33 +690,69 @@ def evaluate_book(book, *, ts, situation_id=None,
     outcome counts and its strongest gap are part of the
     book's per-H1 account, not a side channel."""
     cfg = _clean_cfg(cfg)
-    live = book.live()
-    by_id = {sc["scenario_id"]: sc for sc in live}
+    try:
+        live_raw = book.live()
+    except Exception:  # noqa: BLE001 - unreadable book
+        live_raw = []
+    live = [sc for sc in live_raw
+            if isinstance(sc, dict)] \
+        if isinstance(live_raw, (list, tuple)) else []
+    by_id: dict = {}
+    dup_ids: set = set()
+    for sc in live:
+        sid = _sid_of(sc)
+        if sid is None:
+            continue
+        if sid in by_id:
+            dup_ids.add(sid)
+        else:
+            by_id[sid] = sc
+    for sid in dup_ids:
+        by_id.pop(sid, None)  # ambiguous identity: unjudgeable
     records: list[dict] = []
     counts = {"pairs": 0, "pairs_taken": 0, "pairs_abstained": 0,
               "lone_triggered": 0, "lone_taken": 0,
               "lone_abstained": 0}
     paired_ids: set[str] = set()
-    for key in sorted(book.relationships):
-        rel = book.relationships[key]
-        if rel.get("kind") != "competing":
+    seen_pairs: set = set()
+    rels = getattr(book, "relationships", None)
+    rels = rels if isinstance(rels, dict) else {}
+    for key in sorted(rels, key=lambda k: str(k)):
+        rel = rels[key]
+        if not isinstance(rel, dict) \
+                or rel.get("kind") != "competing":
             continue
-        a = by_id.get(rel.get("a"))
-        b = by_id.get(rel.get("b"))
+        a = by_id.get(rel.get("a")) \
+            if isinstance(rel.get("a"), str) else None
+        b = by_id.get(rel.get("b")) \
+            if isinstance(rel.get("b"), str) else None
         if a is None or b is None:
+            # Ambiguous/missing partner: the surviving side
+            # was in a competing pair — never lone-taken.
+            for side in (rel.get("a"), rel.get("b")):
+                if isinstance(side, str):
+                    paired_ids.add(side)
             continue
-        paired_ids.update((a["scenario_id"], b["scenario_id"]))
+        pair_key = frozenset((_sid_of(a), _sid_of(b)))
+        if len(pair_key) < 2 or pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        paired_ids.update((_sid_of(a), _sid_of(b)))
         record = judge_pair(a, b, ts=ts,
                             situation_id=situation_id, cfg=cfg)
         records.append(record)
         counts["pairs"] += 1
         counts["pairs_taken" if record["verdict"] == "take"
                else "pairs_abstained"] += 1
+    seen_lone: set = set()
     for scenario in live:
         if scenario.get("state") != "triggered":
             continue
-        if scenario["scenario_id"] in paired_ids:
+        sid = _sid_of(scenario)
+        if sid is None or sid in paired_ids or sid in dup_ids \
+                or sid in seen_lone:
             continue
+        seen_lone.add(sid)
         record = judge_lone_triggered(
             scenario, ts=ts, situation_id=situation_id, cfg=cfg)
         records.append(record)

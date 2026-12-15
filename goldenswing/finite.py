@@ -19,7 +19,8 @@ def _safe_float(x) -> float | None:
     preprint_action through here (feed3 lane).  A bool is never
     a measurement (the cache-ts doctrine) and bytes never parse;
     a numeric string from config/JSON still does."""
-    if isinstance(x, (bool, bytes)):
+    if isinstance(x, (bool, bytes)) \
+            or type(x).__name__ == "bool_":
         return None
     try:
         v = float(x)

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from .data import exact_int, finite_number, to_utc
+from .data import MAX_PRICE, exact_int, finite_number, to_utc
 from .roles import TimeframeRoleMap
 
 LIFECYCLE = (
@@ -50,10 +50,12 @@ def _validate_geometry(direction, entry, stop, targets):
     if d not in (1, -1):
         raise ValueError("setup direction must be exactly +1/-1")
     e, st = finite_number(entry), finite_number(stop)
-    if e is None or e <= 0:
-        raise ValueError("setup entry must be finite positive")
-    if st is None or st <= 0:
-        raise ValueError("setup stop must be finite positive")
+    if e is None or not 0 < e <= MAX_PRICE:
+        raise ValueError("setup entry must be finite positive, "
+                         "within magnitude cap")
+    if st is None or not 0 < st <= MAX_PRICE:
+        raise ValueError("setup stop must be finite positive, "
+                         "within magnitude cap")
     if (st - e) * d >= 0:
         raise ValueError("setup stop must sit on the loss side")
     if not isinstance(targets, (list, tuple)):
@@ -61,7 +63,8 @@ def _validate_geometry(direction, entry, stop, targets):
     ts = []
     for t in targets:
         ft = finite_number(t)
-        if ft is None or ft <= 0 or (ft - e) * d <= 0:
+        if ft is None or not 0 < ft <= MAX_PRICE \
+                or (ft - e) * d <= 0:
             raise ValueError(
                 "setup targets must be finite, positive, ahead")
         ts.append(ft)
@@ -139,6 +142,10 @@ class Setup:
                 f"got {self.state!r}")
         if not isinstance(self.history, list):
             raise ValueError("setup history must be a list")  # noqa: TRY004 - named refusal, not TypeError
+        # Copy: caller mutating the list/dicts it passed must
+        # not rewrite the setup's auditable lifecycle.
+        self.history = [dict(h) if isinstance(h, dict) else h
+                        for h in self.history]
         (self.direction, self.entry, self.stop,
          self.targets) = _validate_geometry(
             self.direction, self.entry, self.stop, self.targets)

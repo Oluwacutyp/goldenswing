@@ -268,6 +268,29 @@ def _phase_of(short_bars: pd.DataFrame, swept: bool, displaced: bool,
 def route_for_regime(direction: str, structure: str, volatility: str,
                      phase: str, session: str) -> tuple[str, bool, str]:
     """Return (route, tradeable, reason).  Pure function, no I/O."""
+    # 0. Unknown vocabulary is not a regime: junk axes
+    # ("sideways"/"banana"/"mars") routed TREND_PULLBACK
+    # tradeable because only exact sit-out labels matched.
+    if direction not in ("up", "down", "flat") \
+            or structure not in ("clean_trend", "range",
+                                 "compression", "breakout",
+                                 "reversal", "choppy", "unclear") \
+            or volatility not in ("low", "normal", "high",
+                                  "spike", "unclear") \
+            or phase not in ("accumulation", "manipulation",
+                             "distribution", "transition",
+                             "unclear") \
+            or session not in ("asia", "london", "ny", "overlap",
+                               "offhours", "unknown"):
+        return "SIT_OUT", False, "unknown regime vocabulary"
+    # Unclear volatility/phase/session is "I don't know" on an
+    # axis routing depends on — never "healthy vol".
+    if volatility == "unclear":
+        return "SIT_OUT", False, "volatility unclear"
+    if phase == "unclear":
+        return "SIT_OUT", False, "phase unclear"
+    if session == "unknown":
+        return "SIT_OUT", False, "session unknown"
     # 1. Unclear structure always sits out.
     if structure == "unclear":
         return "SIT_OUT", False, "structure unclear"
@@ -292,6 +315,8 @@ def route_for_regime(direction: str, structure: str, volatility: str,
         return "TREND_PULLBACK", True, "clean trend + healthy vol"
     # 6. Range: sweep / rejection at edges.
     if structure == "range":
+        if direction != "flat":
+            return "SIT_OUT", False, "range with a direction"
         if phase == "accumulation":
             return "SIT_OUT", False, "range + accumulation — wait for sweep"
         if phase == "manipulation":
@@ -301,11 +326,15 @@ def route_for_regime(direction: str, structure: str, volatility: str,
         return "RANGE_EDGES", True, "range edges"
     # 7. Breakout: breakout + retest core, only after expansion.
     if structure == "breakout":
+        if direction == "flat":
+            return "SIT_OUT", False, "breakout without direction"
         if volatility == "low":
             return "SIT_OUT", False, "breakout + low vol — false break likely"
         return "BREAKOUT_RETEST", True, "breakout + expansion — wait retest"
     # 8. Reversal: sweep + displacement + retracement, counter prior move.
     if structure == "reversal":
+        if direction == "flat":
+            return "SIT_OUT", False, "reversal without direction"
         if phase == "manipulation":
             return "SIT_OUT", False, "reversal + manipulation — wait displacement"
         return "SWEEP_DISPLACEMENT_RETRACEMENT", True, "reversal after displacement"
@@ -321,13 +350,38 @@ def _bars_sound(bars) -> bool:
     geometrically possible — corrupt bars measured a confident
     label (NaN closes: range conf 0.65; negative/inverted:
     compression 0.75).  Corrupt evidence is no evidence:
-    unclear, confidence 0."""
+    unclear, confidence 0.
+
+    The frame itself must be readable as a time series:
+    duplicate OHLC columns crashed the seam, bool/string
+    columns coerced (open=True read as 1.0), a reversed or
+    same-timestamp or RangeIndex frame classified a confident
+    trend off bars in no order, and year-2200 bars were
+    tradeable.  Index: DatetimeIndex, strictly increasing, no
+    NaT, last bar not in the future (1d clock skew)."""
     try:
+        if bars.columns.duplicated().any():
+            return False
+        for col in ("open", "high", "low", "close"):
+            if bars[col].dtype.kind not in "fiu":
+                return False
+        idx = bars.index
+        if not isinstance(idx, pd.DatetimeIndex) or idx.hasnans \
+                or not idx.is_monotonic_increasing \
+                or idx.duplicated().any():
+            return False
+        last = idx[-1]
+        aware = last if last.tzinfo is not None \
+            else last.tz_localize("UTC")
+        if aware < pd.Timestamp("2000-01-01", tz="UTC") \
+                or aware > pd.Timestamp.now(tz="UTC") \
+                + pd.Timedelta(days=1):
+            return False
         o = bars["open"].to_numpy(dtype=float)
         h = bars["high"].to_numpy(dtype=float)
         l = bars["low"].to_numpy(dtype=float)
         c = bars["close"].to_numpy(dtype=float)
-    except (KeyError, TypeError, ValueError):
+    except Exception:  # noqa: BLE001 — absent evidence
         return False
     return bool(
         np.all(np.isfinite(o)) and np.all(np.isfinite(h))
@@ -335,7 +389,12 @@ def _bars_sound(bars) -> bool:
         and np.all(o > 0) and np.all(h > 0)
         and np.all(l > 0) and np.all(c > 0)
         and np.all(h >= l) and np.all(h >= c)
-        and np.all(l <= c))
+        and np.all(l <= c)
+        # Open outside the range by >1% of price is corrupt
+        # (open=high+500 classified tradeable); a small
+        # excursion is resampling/synthetic-bar shape.
+        and np.all(o <= h + 0.01 * c)
+        and np.all(o >= l - 0.01 * c))
 
 
 def classify_regime(bars: pd.DataFrame) -> Regime:

@@ -23,11 +23,13 @@ import numpy as np
 import pandas as pd
 
 from .data import (
+    MAX_PRICE,
     NINE_TFS,
     TF_MINUTES,
     closed_bars,
     exact_int,
     finite_number,
+    grid_defects,
     is_stale,
     sound_bars,
     to_utc,
@@ -85,7 +87,7 @@ class TimeframeState:
         if self.regime not in REGIMES:
             raise ValueError(f"unknown regime {self.regime!r}")
         atr = finite_number(self.atr)
-        if atr is None or atr < 0:
+        if atr is None or not 0 <= atr <= MAX_PRICE:
             raise ValueError("state atr must be finite, >= 0")
         object.__setattr__(self, "atr", atr)
         if self.data_quality not in ("ok", "stale", "missing", "gap"):
@@ -93,9 +95,9 @@ class TimeframeState:
                 f"unknown data_quality {self.data_quality!r}")
         lc = finite_number(self.last_close)
         if self.data_quality == "missing":
-            if lc is not None and lc <= 0:
+            if lc is not None and not 0 < lc <= MAX_PRICE:
                 raise ValueError("state last_close must be positive")
-        elif lc is None or lc <= 0:
+        elif lc is None or not 0 < lc <= MAX_PRICE:
             raise ValueError("state last_close must be finite positive")
         if lc is not None:
             object.__setattr__(self, "last_close", lc)
@@ -111,10 +113,13 @@ class TimeframeState:
                         or item.get("kind") not in kinds:
                     raise ValueError(f"state {name} entry malformed")
                 price = finite_number(item.get("price"))
-                if price is None or price <= 0:
+                if price is None or not 0 < price <= MAX_PRICE:
                     raise ValueError(f"state {name} price malformed")
                 to_utc(item.get("ts"))
-            object.__setattr__(self, name, tuple(v))
+            # Copy each dict: caller mutation must not rewrite
+            # the frozen state's swings/levels after the fact.
+            object.__setattr__(self, name, tuple(
+                dict(item) for item in v))
         for name in ("source", "provenance"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"state {name} must be text")  # noqa: TRY004 - named refusal, not TypeError
@@ -364,14 +369,20 @@ def get_timeframe_snapshot(
     # a 2026 as_of is a stale read (relationships then claim
     # nothing from it), however clean its bars are.
     stale = is_stale(last_ts, timeframe, as_of)
-    gap = corrupt_recent > 0
+    # Off-grid / overlapping bars are not bars of this clock
+    # (M5 at :03, 1-minute bars filed as M5): a gap read,
+    # never ok.
+    defects = grid_defects(frame, timeframe)
+    gap = corrupt_recent > 0 or defects > 0
     provenance = (f"atr14, pivot-window 3, structure from own swings; "
                   f"bars {len(frame)}, source {SOURCE_BY_TF[timeframe]}"
                   + (f"; STALE last bar {last_ts} vs as_of {as_of}"
                      if stale else "")
                   + (f"; GAP {corrupt_recent} corrupt bar(s) dropped "
                      f"in last 64 closed bars, time compressed"
-                     if gap else ""))
+                     if corrupt_recent else "")
+                  + (f"; GAP {defects} off-grid/overlapping bar(s) "
+                     f"for {timeframe}" if defects else ""))
     return TimeframeState(
         symbol=symbol, timeframe=timeframe, as_of=as_of,
         last_close_ts=last_ts, last_close=float(frame["close"].iloc[-1]),

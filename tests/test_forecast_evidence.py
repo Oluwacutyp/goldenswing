@@ -40,7 +40,7 @@ def _book(*, base=0.30, bands=()):
 TRUSTED = _book(bands=({"band": "80-90", "n": 15, "rate": 0.40},
                        {"band": "90+", "n": 10, "rate": 0.50}))
 ANTI = _book(bands=({"band": "80-90", "n": 15, "rate": 0.20},
-                    {"band": "90+", "n": 10, "rate": 0.18}))
+                    {"band": "90+", "n": 10, "rate": 0.20}))
 # Post-Dec-11 fresh gate PASS (fresh_pipeline): weighed tests
 # state it explicitly; without it the vote is blocked.
 

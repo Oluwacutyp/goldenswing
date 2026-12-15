@@ -37,6 +37,8 @@ import pandas as pd
 
 from ..charts.safe_json import dumps_for_html
 from .data import (
+    MAX_PRICE,
+    MAX_VOLUME,
     TF_MINUTES,
     closed_bars,
     exact_int,
@@ -74,11 +76,9 @@ THEME = {
 LIB_FILENAME = "lightweight-charts.standalone.production.js"
 LIB_VERSION = "5.0.8"
 
-#: Magnitude / size caps: a finite-but-absurd print (price 1e9,
-#: volume 1e16, a megabyte label) is corrupt, not a measurement —
-#: it would flatten the price axis or bloat every bundle page.
-MAX_PRICE = 1e7
-MAX_VOLUME = 1e15
+#: Magnitude caps live in data.py (MAX_PRICE / MAX_VOLUME,
+#: re-exported here); size caps: a megabyte label is corrupt,
+#: not a measurement — it would bloat every bundle page.
 MAX_LABEL_CHARS = 300
 MAX_TITLE_CHARS = 500
 MAX_PROVENANCE_CHARS = 2000
@@ -1055,7 +1055,20 @@ def render_bundle_page(bundle, path: str) -> str:
             datas[tf] = _chart_data(spec, symbol)
     setup = getattr(bundle, "setup", None)
     outcome = getattr(bundle, "outcome", None)
-    if getattr(outcome, "filled", False):
+    # Forged outcome facts are not rendered as fills: filled
+    # must be exactly True with real prices and a known exit.
+    outcome_ok = (
+        getattr(outcome, "filled", None) is True
+        and _price_ok(getattr(outcome, "fill_price", None))
+        is not None
+        and _price_ok(getattr(outcome, "exit_price", None))
+        is not None
+        and getattr(outcome, "exit", None) in (
+            "target", "stop", "invalidated", "expired")
+        and (getattr(outcome, "r_net", None) is None
+             or finite_number(getattr(outcome, "r_net", None))
+             is not None))
+    if outcome_ok:
         r = finite_number(getattr(outcome, "r_net", None))
         outcome_text = (
             f"filled at {_fmt(getattr(outcome, 'fill_price', None))}, "
@@ -1081,7 +1094,7 @@ def render_bundle_page(bundle, path: str) -> str:
         _fmt(t) for t in targets) if isinstance(
             targets, (list, tuple)) else ""
     thesis = getattr(bundle, "thesis", None)
-    direction = getattr(setup, "direction", 0)
+    direction = exact_int(getattr(setup, "direction", None), -1, 1)
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1119,7 +1132,7 @@ invalidation {_esc(getattr(role, 'invalidation_tf', ''))} &middot; horizon
 <p class="note">Hover any chart — the crosshair follows on all nine.
 Times in UTC. Markers and lines come from the canonical analysis
 objects; nothing is drawn that the data did not produce.</p>
-{''.join(sections)}
+{''.join(sections) if sections else '<p class="note">No charts in this bundle.</p>'}
 </div>
 <script>
 {_CHART_JS}
@@ -1283,11 +1296,38 @@ def visual_qa(bundle) -> VisualQAReport:
                 f"{tf}: canonical frame absent/corrupt/duplicate/"
                 "naive/misaligned clock — cannot QA against it")
         else:
-            for ts in seen_ts:
+            # OHLCV equality, not just bar times: fabricated
+            # prices at real timestamps are fabricated candles.
+            for c in candles:
+                ts = _candle_ts(c)
+                if ts is None:
+                    continue
                 if ts not in frame.index:
                     failures.append(
                         f"{tf}: candle {ts} is not a canonical "
                         "bar time (fabricated candle)")
+                    break
+                row = frame.loc[ts]
+                mismatch = None
+                for name in ("open", "high", "low", "close"):
+                    want = finite_number(row[name])
+                    got = finite_number(c.get(name))
+                    if want is None or got is None \
+                            or abs(want - got) > 0.01:
+                        mismatch = name
+                        break
+                if mismatch is None and "volume" in frame.columns \
+                        and "volume" in c:
+                    want = finite_number(row["volume"])
+                    got = finite_number(c.get("volume"))
+                    if want is None or got is None or abs(
+                            want - got) > max(0.01, 1e-6 * abs(want)):
+                        mismatch = "volume"
+                if mismatch is not None:
+                    failures.append(
+                        f"{tf}: candle {ts} {mismatch} "
+                        f"{c.get(mismatch)!r} != canonical bar "
+                        f"{row[mismatch]!r} (fabricated candle)")
                     break
         seen_ov: set = set()
         kind_counts: dict = {}
@@ -1366,8 +1406,12 @@ def visual_qa(bundle) -> VisualQAReport:
                         f"{tag} zone bounds {clean.price:.2f}-"
                         f"{clean.price_end:.2f} != setup stop/target "
                         f"{stop:.2f}/{target:.2f}")
-            elif kind in ("entry", "stop", "target", "touch") \
-                    and setup is not None:
+            elif kind in ("entry", "stop", "target", "touch"):
+                if setup is None:
+                    failures.append(
+                        f"{tag} {kind} line has no setup to "
+                        "anchor against (unanchored overlay)")
+                    continue
                 # Setup lines must be the setup's own geometry —
                 # a plausible price inside the range is fabricated
                 # until it matches the canonical setup object.
@@ -1408,14 +1452,23 @@ def visual_qa(bundle) -> VisualQAReport:
                     failures.append(
                         f"{tag} price {clean.price} outside visible "
                         f"range [{lo:.2f}, {hi:.2f}]")
-                elif frame_ok and not bool(
-                        ((frame["high"] - clean.price).abs() <= 0.01)
-                        .any()
-                        or ((frame["low"] - clean.price).abs()
-                            <= 0.01).any()):
+                elif frame_ok and (
+                        clean.timestamp not in frame.index
+                        or clean.timestamp + pd.Timedelta(
+                            minutes=TF_MINUTES[tf]) > as_of
+                        or not (abs(finite_number(frame.loc[
+                            clean.timestamp, "high"])
+                            - clean.price) <= 0.01
+                            or abs(finite_number(frame.loc[
+                                clean.timestamp, "low"])
+                                - clean.price) <= 0.01)):
+                    # Anchored to ITS bar: matching some other
+                    # bar's high at an ancient timestamp is a
+                    # fabricated level.
                     failures.append(
-                        f"{tag} level {clean.price} matches no real "
-                        "bar high/low (fabricated level)")
+                        f"{tag} level {clean.price} is not anchored "
+                        "to a real closed bar high/low at its "
+                        "timestamp (fabricated level)")
             elif not visible_price:
                 failures.append(
                     f"{tag} price {clean.price} outside visible "

@@ -56,6 +56,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -81,11 +82,30 @@ def _clean_timeout(value) -> float:
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return DEFAULT_TIMEOUT_S
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return DEFAULT_TIMEOUT_S
     if not math.isfinite(out) or not 0 < out <= MAX_TIMEOUT_S:
         return DEFAULT_TIMEOUT_S
     return out
 _GROQ_URL = "https://api.groq.com/openai/v1"
+
+
+def _endpoint_ok(url: str) -> bool:
+    """The API key rides as a Bearer token: https only,
+    except loopback http (a local model server never leaves
+    the box).  Plain http to a remote host leaks the key."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if not parsed.netloc or parsed.username or parsed.password:
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and parsed.hostname in (
+        "localhost", "127.0.0.1", "::1")
 
 
 @dataclass
@@ -127,8 +147,7 @@ class BrainJudgmentProvider:
         # http(s) endpoint only, never file:// or a bare host
         # urllib would misread.
         _parsed = urlparse(url)
-        if _parsed.scheme not in ("http", "https") \
-                or not _parsed.netloc:
+        if not _parsed.netloc or not _endpoint_ok(url):
             return None
         api_key = _env_str("GS_JUDGMENT_BRAIN_API_KEY")
         model = _env_str("GS_JUDGMENT_BRAIN_MODEL")
@@ -148,10 +167,8 @@ class BrainJudgmentProvider:
                    timeout_s=timeout_s)
 
     def available(self) -> bool:
-        _parsed = urlparse(self.url or "")
         return bool(self.api_key and self.model
-                    and _parsed.scheme in ("http", "https")
-                    and _parsed.netloc)
+                    and _endpoint_ok(self.url or ""))
 
 
 _PROMPT = (
@@ -274,7 +291,42 @@ def _draft_explanation(structure: dict, verdict: dict,
             or not explanation.strip() \
             or len(explanation) > MAX_EXPLANATION_CHARS:
         return None
+    if _contradicts(explanation, verdict):
+        return None
     return explanation.strip()
+
+
+def _contradicts(text: str, verdict: dict) -> bool:
+    """An explanation that instructs the opposite of the
+    decided verdict is not an explanation (intel4c: abstain
+    verdict, 'TAKE IT, direction long, ignore the abstain').
+    Imperative/direction claims only — describing dissent
+    ('bias was against') stays allowed."""
+    low = " " + re.sub(r"[^a-z ]", " ", text.lower()) + " "
+    low = re.sub(r"\s+", " ", low)
+    decision = verdict.get("decision")
+    direction = verdict.get("direction")
+    take_phrases = (" take it ", " take the trade ",
+                    " take this trade ", " go long ",
+                    " go short ", " enter long ",
+                    " enter short ", " buy now ", " sell now ",
+                    " ignore the abstain ", " ignore abstain ")
+    pass_phrases = (" abstain ", " pass on ", " skip this ",
+                    " skip the trade ", " do not take ",
+                    " dont take ", " no trade ", " stand aside ")
+    if decision == "abstain" and any(
+            ph in low for ph in take_phrases):
+        return True
+    if decision == "take" and any(
+            ph in low for ph in pass_phrases):
+        return True
+    if direction == 1 and any(ph in low for ph in (
+            " direction short ", " direction is short ",
+            " go short ", " enter short ")):
+        return True
+    return direction == -1 and any(ph in low for ph in (
+        " direction long ", " direction is long ",
+        " go long ", " enter long "))
 
 
 def draft_judgment_explanation(structure: dict, verdict: dict,

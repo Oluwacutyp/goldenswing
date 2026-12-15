@@ -59,14 +59,14 @@ def state(tf="M5", quality="ok", swings=(), levels=()):
 
 def candle(ts=TS0, **kw):
     base = {"ts": ts if isinstance(ts, str) else ts.isoformat(),
-            "open": 4000.0, "high": 4010.0,
-            "low": 3990.0, "close": 4005.0, "volume": 1.0}
+            "open": 4000.0, "high": 4001.0,
+            "low": 3999.0, "close": 4000.2, "volume": 10.0}
     base.update(kw)
     return base
 
 
 def ov(kind="entry", **kw):
-    base = {"kind": kind, "timestamp": TS0, "price": 4005.0,
+    base = {"kind": kind, "timestamp": TS0, "price": 4000.5,
             "label": "e", "source": "s", "price_end": None}
     base.update(kw)
     return SimpleNamespace(**base)
@@ -193,7 +193,7 @@ def test_bundle_tf_mismatch_render_and_qa():
 
 
 def test_qa_fabricated_and_invisible_annotations_fail():
-    setup = SimpleNamespace(entry=4005.0, stop=3995.0,
+    setup = SimpleNamespace(entry=4000.5, stop=3995.0,
                             targets=[4020.0], formed_ts=TS0)
     assert qa([ov()], setup=setup).passed
     # Fabricated entry/stop/target/touch vs the setup's own geometry.

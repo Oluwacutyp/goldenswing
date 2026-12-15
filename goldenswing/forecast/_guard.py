@@ -18,7 +18,7 @@ import numpy as np
 
 def fin(value: Any) -> float | None:
     """Finite float or None. Bool/str/None/non-finite = absent."""
-    if isinstance(value, bool) or value is None \
+    if isinstance(value, (bool, np.bool_)) or value is None \
             or isinstance(value, (str, bytes, bytearray)):
         return None
     try:
@@ -42,7 +42,7 @@ def rank100(value: Any) -> float | None:
 
 def pos_int(value: Any) -> int | None:
     """Exact positive int (bool/float/str refused), else None."""
-    if isinstance(value, bool) or not isinstance(
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
             value, (int, np.integer)):
         return None
     v = int(value)
@@ -52,7 +52,7 @@ def pos_int(value: Any) -> int | None:
 def count(value: Any) -> int | None:
     """Exact non-negative count. A float count (50.5 rows) or a
     bool is not a count; an integral float from JSON (50.0) is."""
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         return None
     if isinstance(value, (int, np.integer)):
         v = int(value)
@@ -65,7 +65,7 @@ def count(value: Any) -> int | None:
 
 def label01(value: Any) -> int | None:
     """A binary label exactly 0/1 (bool refused), else absent."""
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         return None
     v = fin(value)
     if v is None or v not in (0.0, 1.0):
@@ -126,11 +126,16 @@ def sound_bar_mask(open_, high, low, close) -> np.ndarray:
     """Geometrically possible bars: finite, positive,
     high >= low. Body-inside-range is NOT required: label and
     outcome geometry reads high/low/close, and resampled bars
-    can carry an open outside the traded range after a gap."""
-    o = np.asarray(open_, dtype=float)
-    h = np.asarray(high, dtype=float)
-    lo = np.asarray(low, dtype=float)
-    c = np.asarray(close, dtype=float)
+    can carry an open outside the traded range after a gap.
+
+    Bool/string elements are absent, never coerced
+    (``np.asarray(dtype=float)`` read True->1.0 and
+    "4000"->4000.0, minting sound bars from junk)."""
+    cols = [_numeric_array(v) for v in (open_, high, low, close)]
+    n = max((len(c) for c in cols), default=0)
+    if any(c.ndim != 1 or len(c) != n for c in cols):
+        return np.zeros(n, dtype=bool)
+    o, h, lo, c = cols
     # Close outside [low, high] is geometrically impossible
     # (open may gap outside after resampling; close cannot) —
     # such a bar minted label wins/outcomes from corrupt data.
@@ -197,7 +202,8 @@ def stamps_sane(trained_through, trained_at) -> str | None:
     parsed = {}
     for key, value in (("trained_through", trained_through),
                        ("trained_at", trained_at)):
-        if isinstance(value, (bool, int, float)):
+        if isinstance(value, (bool, np.bool_, int, float,
+                              np.integer, np.floating)):
             return f"{key} is not a timestamp"
         try:
             stamp = _pd.Timestamp(value)
@@ -208,6 +214,10 @@ def stamps_sane(trained_through, trained_at) -> str | None:
         if stamp.tzinfo is None:
             stamp = stamp.tz_localize("UTC")
         parsed[key] = stamp
+    floor = _pd.Timestamp("2000-01-01", tz="UTC")
+    for key in ("trained_through", "trained_at"):
+        if parsed[key] < floor:
+            return f"{key} is implausibly ancient"
     now = _pd.Timestamp(_dt.datetime.now(_dt.timezone.utc))
     skew = _pd.Timedelta(days=1)
     if parsed["trained_at"] > now + skew:

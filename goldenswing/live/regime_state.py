@@ -32,8 +32,10 @@ start, save on every TF-close refresh).
 """
 from __future__ import annotations
 
+import datetime as _dt
 import hashlib
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -90,9 +92,9 @@ class RegimeState:
             "regime": self.regime,
             "regime_since_ts": self.regime_since_ts,
             "regime_since_bar": self.regime_since_bar,
-            "lock_remaining_h1": int(self.lock_remaining_h1),
-            "breakout_confirm_count": int(self.breakout_confirm_count),
-            "breakout_direction": int(self.breakout_direction),
+            "lock_remaining_h1": self.lock_remaining_h1,
+            "breakout_confirm_count": self.breakout_confirm_count,
+            "breakout_direction": self.breakout_direction,
             "breakout_edge": self.breakout_edge,
             "breakout_first_close_time":
                 self.breakout_first_close_time,
@@ -110,30 +112,171 @@ class RegimeState:
 
     @classmethod
     def from_payload(cls, d: dict) -> "RegimeState":
+        reason = validate_payload(d)
+        if reason:
+            raise ValueError(reason)
         return cls(
-            regime=str(d.get("regime", "hold")),
-            regime_since_ts=d.get("regime_since_ts"),
-            regime_since_bar=d.get("regime_since_bar"),
-            lock_remaining_h1=int(d.get("lock_remaining_h1", 0)),
-            breakout_confirm_count=int(
-                d.get("breakout_confirm_count", 0)),
-            breakout_direction=int(d.get("breakout_direction", 0)),
-            breakout_edge=d.get("breakout_edge"),
-            breakout_first_close_time=d.get(
-                "breakout_first_close_time"),
-            sweep_pending=list(d.get("sweep_pending") or []),
-            cooldown_remaining_h1=dict(
-                d.get("cooldown_remaining_h1") or {}),
-            last_range_high=d.get("last_range_high"),
-            last_range_low=d.get("last_range_low"),
-            last_range_mid=d.get("last_range_mid"),
-            last_range_atr=d.get("last_range_atr"),
-            last_processed_bar_close=d.get("last_processed_bar_close"),
-            last_processed_m15_close=d.get(
-                "last_processed_m15_close"),
-            saved_at=d.get("saved_at"),
+            regime=d["regime"],
+            regime_since_ts=d["regime_since_ts"],
+            regime_since_bar=d["regime_since_bar"],
+            lock_remaining_h1=d["lock_remaining_h1"],
+            breakout_confirm_count=d["breakout_confirm_count"],
+            breakout_direction=d["breakout_direction"],
+            breakout_edge=d["breakout_edge"],
+            breakout_first_close_time=d[
+                "breakout_first_close_time"],
+            sweep_pending=list(d["sweep_pending"]),
+            cooldown_remaining_h1=dict(d["cooldown_remaining_h1"]),
+            last_range_high=d["last_range_high"],
+            last_range_low=d["last_range_low"],
+            last_range_mid=d["last_range_mid"],
+            last_range_atr=d["last_range_atr"],
+            last_processed_bar_close=d["last_processed_bar_close"],
+            last_processed_m15_close=d["last_processed_m15_close"],
+            saved_at=d["saved_at"],
             checksum=str(d.get("checksum", "")),
         )
+
+
+# ------------------------------------------------------------ validation
+# A checksum proves the file was written by *something* that knew
+# the format — it does not prove the counters are possible. A
+# forged/torn payload with a recomputed checksum restored
+# lock=10**18, confirm=10**18, a year-2999 bar cursor (every real
+# bar then skipped as already-counted) and direction=True. The
+# payload is therefore validated against what the producer
+# (BoundaryTracker / runner) can actually emit: vocab, exact
+# types, counter bounds, range geometry, sane timestamps.
+# Anything else is corrupt -> conservative rebuild, never counts
+# fabricated from an impossible file.
+_REGIMES = ("trend", "range", "breakout_trend", "hold")
+_EDGES = ("high", "low")
+# Producer bounds (live/range.py): lock REGIME_LOCK_H1=4,
+# cooldown COOLDOWN_H1=2, confirm 0/1/2 closes, sweep wick
+# expiry SWEEP_WICK_EXPIRY_M15=12. Caps carry headroom for
+# tuning, not orders of magnitude.
+_MAX_LOCK_H1 = 24
+_MAX_COOLDOWN_H1 = 24
+_MAX_CONFIRM = 2
+_MAX_SWEEP_BARS_M15 = 96
+_PAYLOAD_KEYS = {
+    "version", "regime", "regime_since_ts", "regime_since_bar",
+    "lock_remaining_h1", "breakout_confirm_count",
+    "breakout_direction", "breakout_edge",
+    "breakout_first_close_time", "sweep_pending",
+    "cooldown_remaining_h1", "last_range_high", "last_range_low",
+    "last_range_mid", "last_range_atr",
+    "last_processed_bar_close", "last_processed_m15_close",
+    "saved_at",
+}
+_SWEEP_KEYS = {"edge", "wick_price", "wick_ts", "wick_age_m15",
+               "reclaim_bars_confirmed", "confirmed"}
+
+
+def _exact_int(value, lo: int, hi: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and lo <= value <= hi
+
+
+def _pos_num(value) -> bool:
+    return isinstance(value, (int, float)) \
+        and not isinstance(value, bool) \
+        and math.isfinite(float(value)) and float(value) > 0
+
+
+def _stamp_ok(value) -> bool:
+    """None, or a parseable timestamp in [2000, now + 1d]."""
+    if value is None:
+        return True
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        stamp = _dt.datetime.fromisoformat(
+            value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=_dt.timezone.utc)
+    floor = _dt.datetime(2000, 1, 1, tzinfo=_dt.timezone.utc)
+    ceil = _dt.datetime.now(_dt.timezone.utc) \
+        + _dt.timedelta(days=1)
+    return floor <= stamp <= ceil
+
+
+def validate_payload(d) -> str | None:
+    """Reason string when a payload is impossible, else None."""
+    if not isinstance(d, dict):
+        return "regime state is not a JSON object"
+    keys = set(d) - {"checksum"}
+    if keys != _PAYLOAD_KEYS:
+        return (f"regime state keys {sorted(keys)} != "
+                f"expected payload keys")
+    if not _exact_int(d["version"], STATE_VERSION, STATE_VERSION):
+        return f"regime state version {d['version']!r} invalid"
+    if d["regime"] not in _REGIMES:
+        return f"regime state regime {d['regime']!r} unknown"
+    if not _exact_int(d["lock_remaining_h1"], 0, _MAX_LOCK_H1):
+        return "regime state lock_remaining_h1 out of bounds"
+    if not _exact_int(d["breakout_confirm_count"], 0, _MAX_CONFIRM):
+        return "regime state breakout_confirm_count out of bounds"
+    if not _exact_int(d["breakout_direction"], -1, 1):
+        return "regime state breakout_direction invalid"
+    if d["breakout_edge"] is not None \
+            and d["breakout_edge"] not in _EDGES:
+        return "regime state breakout_edge unknown"
+    if d["breakout_confirm_count"] > 0 \
+            and d["breakout_edge"] is None:
+        return "regime state confirm count without an edge"
+    # breakout_trend with direction 0 / no edge is a real
+    # producer shape: the runner persists the setup regime
+    # with a default state when no tracker exists.
+    cooldowns = d["cooldown_remaining_h1"]
+    if not isinstance(cooldowns, dict) or any(
+            k not in _EDGES
+            or not _exact_int(v, 0, _MAX_COOLDOWN_H1)
+            for k, v in cooldowns.items()):
+        return "regime state cooldown_remaining_h1 invalid"
+    pending = d["sweep_pending"]
+    if not isinstance(pending, list) or len(pending) > len(_EDGES):
+        return "regime state sweep_pending invalid"
+    seen_edges = set()
+    for entry in pending:
+        if not isinstance(entry, dict) \
+                or not set(entry) <= _SWEEP_KEYS \
+                or entry.get("edge") not in _EDGES \
+                or entry["edge"] in seen_edges \
+                or not _pos_num(entry.get("wick_price")) \
+                or not isinstance(entry.get("confirmed", False),
+                                  bool) \
+                or not _exact_int(
+                    entry.get("wick_age_m15", 0), 0,
+                    _MAX_SWEEP_BARS_M15) \
+                or not _exact_int(
+                    entry.get("reclaim_bars_confirmed", 0), 0,
+                    _MAX_SWEEP_BARS_M15) \
+                or not _stamp_ok(entry.get("wick_ts")):
+            return "regime state sweep_pending entry invalid"
+        seen_edges.add(entry["edge"])
+    range_vals = [d[k] for k in ("last_range_high", "last_range_low",
+                                 "last_range_mid", "last_range_atr")]
+    if any(v is not None for v in range_vals):
+        if not all(_pos_num(v) for v in range_vals):
+            return "regime state last range invalid"
+        high, low, mid, _atr = (float(v) for v in range_vals)
+        if not high > low or not low <= mid <= high:
+            return "regime state last range geometry impossible"
+    for key in ("regime_since_ts", "regime_since_bar",
+                "breakout_first_close_time",
+                "last_processed_bar_close",
+                "last_processed_m15_close"):
+        if not _stamp_ok(d[key]):
+            return f"regime state {key} timestamp insane"
+    # saved_at is bookkeeping (the runner writes a time-of-day);
+    # type-check only, never a clock the counts depend on.
+    if d["saved_at"] is not None \
+            and not isinstance(d["saved_at"], str):
+        return "regime state saved_at invalid"
+    return None
 
 
 def checksum_of(payload: dict) -> str:
@@ -159,6 +302,9 @@ def save_regime_state(path: str | Path, state: RegimeState,
     if saved_at is not None:
         state.saved_at = saved_at
     payload = state.payload()
+    reason = validate_payload(payload)
+    if reason:
+        raise ValueError(f"refusing to persist: {reason}")
     payload["checksum"] = checksum_of(payload)
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -199,7 +345,8 @@ def load_regime_state(path: str | Path
         return None, "corrupt", f"regime state unreadable: {exc}"
     if not isinstance(data, dict):
         return None, "corrupt", "regime state is not a JSON object"
-    if data.get("version") != STATE_VERSION:
+    if not _exact_int(data.get("version"),
+                      STATE_VERSION, STATE_VERSION):
         return None, "corrupt", (
             f"regime state version {data.get('version')!r} != "
             f"expected {STATE_VERSION} — rebuild")
@@ -209,6 +356,9 @@ def load_regime_state(path: str | Path
         return None, "corrupt", (
             "regime state checksum mismatch — torn or tampered "
             "file, rebuilding")
+    reason = validate_payload(data)
+    if reason:
+        return None, "corrupt", f"{reason} — rebuild"
     try:
         return RegimeState.from_payload(data), "ok", \
             "regime state verified"

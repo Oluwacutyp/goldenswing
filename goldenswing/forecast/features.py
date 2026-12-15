@@ -52,11 +52,16 @@ def detector_opinions(states: list[MarketState],
     for t, s in enumerate(states):
         sig = det.evaluate(s)
         if sig is not None:
-            sc = _fin(getattr(sig, "score", None))
-            score[t] = sc if sc is not None else 0.0
-            direction[t] = sig.direction \
-                if sig.direction in (1, -1) else 0
-            is_sweep[t] = 1.0 if sig.kind == "sweep_reversal" else 0.0
+            # Bool direction (True in (1, -1)) read as +1 with a
+            # sweep flag; an unbounded score passed through.
+            # Corrupt opinion = no opinion.
+            d = _dir(getattr(sig, "direction", None))
+            sc = _clip_fin(getattr(sig, "score", None), 0.0, 100.0)
+            if d != 0.0 and np.isfinite(sc):
+                score[t] = sc
+                direction[t] = int(d)
+                is_sweep[t] = 1.0 \
+                    if sig.kind == "sweep_reversal" else 0.0
     return pd.DataFrame({"det_score": score, "det_dir": direction,
                          "det_sweep": is_sweep})
 
@@ -128,6 +133,19 @@ def _nearest_dist_atr(state: MarketState, direction: int, which: str,
     return min(best / atr_v, cap)
 
 
+def _nearest_pool(pools, close_v, side):
+    """Nearest pool actually ON its named side: a "pool above"
+    priced below close read -6 ATR (saturated wrong-side
+    distance), and [0] trusted list order over price."""
+    if close_v is None or not pools:
+        return None
+    prices = [_fin(getattr(pl, "price", None)) for pl in pools]
+    valid = [v for v in prices if v is not None and (
+        v > close_v if side > 0 else v < close_v)]
+    return (min(valid) if side > 0 else max(valid)) \
+        if valid else None
+
+
 def build_feature_frame(states: list[MarketState],
                         opinions: pd.DataFrame | None = None,
                         *, as_of=None
@@ -160,7 +178,10 @@ def build_feature_frame(states: list[MarketState],
         r: dict[str, float] = {}
 
         # ---- reader: structure / trend
-        r["bias"] = _fin(s.bias) if _fin(s.bias) is not None else np.nan
+        # bias/daily_bias are exactly -1/0/+1 (reader/state);
+        # 10**9 passed through as a feature magnitude.
+        r["bias"] = _dir(s.bias) if _fin(s.bias) in (-1.0, 0.0, 1.0) \
+            else 0.0
         r["trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.trend, 0.0)
         r["struct_age"] = _age(s.structure_event_age, 150.0)
         ev = s.last_structure_event
@@ -174,18 +195,15 @@ def build_feature_frame(states: list[MarketState],
         r["sweep_age"] = _age(s.sweep_age, 50.0)
         r["sweep_dir"] = _dir(s.last_sweep.direction) if s.last_sweep else 0.0
         close_v = _fin(s.close)
-        above = _fin(s.pools_above[0].price) \
-            if s.pools_above else None
-        below = _fin(s.pools_below[0].price) \
-            if s.pools_below else None
+
+        above = _nearest_pool(s.pools_above, close_v, 1)
+        below = _nearest_pool(s.pools_below, close_v, -1)
         r["pool_above_atr"] = (
-            float(np.clip((above - close_v) / atr, -6.0, 6.0))
-            if above is not None and close_v is not None
-            and atr == atr else 6.0)
+            float(np.clip((above - close_v) / atr, 0.0, 6.0))
+            if above is not None and atr == atr else 6.0)
         r["pool_below_atr"] = (
-            float(np.clip((close_v - below) / atr, -6.0, 6.0))
-            if below is not None and close_v is not None
-            and atr == atr else 6.0)
+            float(np.clip((close_v - below) / atr, 0.0, 6.0))
+            if below is not None and atr == atr else 6.0)
 
         # ---- reader: displacement
         r["bull_disp_3"] = _clip_fin(s.bull_disp_3, 0.0, 3.0)
@@ -215,7 +233,8 @@ def build_feature_frame(states: list[MarketState],
         r["body_ratio"] = _clip_fin(s.body_ratio, -2.0, 2.0)
 
         # ---- reader: higher timeframe + sessions
-        r["daily_bias"] = _fin(s.daily_bias) if _fin(s.daily_bias) is not None else np.nan
+        r["daily_bias"] = _dir(s.daily_bias) \
+            if _fin(s.daily_bias) in (-1.0, 0.0, 1.0) else 0.0
         r["daily_trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.daily_trend, 0.0)
         for sess in _SESSIONS:
             r[f"sess_{sess}"] = 1.0 if s.session == sess else 0.0

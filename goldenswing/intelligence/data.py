@@ -43,6 +43,11 @@ SLICE_TFS = NINE_TFS
 # timeframe in the slice — it is its own context).
 ABOVE_TF = {"H4": "D1", "H2": "H4", "H1": "H2", "M30": "H1",
             "M15": "M30", "M5": "M15", "M3": "M5", "M1": "M3"}
+# Magnitude caps (shared with charts): a finite-but-absurd print
+# (gold at 1e308) is corrupt, not a measurement — downstream
+# arithmetic on it overflows into fabricated R/ATR values.
+MAX_PRICE = 1e7
+MAX_VOLUME = 1e15
 
 
 def default_m1_dir() -> Path:
@@ -68,7 +73,8 @@ def finite_number(v) -> float | None:
     """``v`` as a finite float, or None.  Exact types only: bool,
     Decimal/str/complex are not measurements, and a huge int is
     absent rather than an OverflowError from math.isfinite."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, (bool, np.bool_)) or not isinstance(
+            v, (int, float, np.integer, np.floating)):
         return None
     try:
         f = float(v)
@@ -81,7 +87,7 @@ def exact_int(v, lo: int, hi: int) -> int | None:
     """``v`` as an exact integer in [lo, hi], or None.  Floats
     (1.9, 0.5), bool, Decimal and huge ints are absent — never
     truncated/wrapped into a count."""
-    if isinstance(v, bool):
+    if isinstance(v, (bool, np.bool_)):
         return None
     try:
         n = operator.index(v)
@@ -117,11 +123,15 @@ def to_utc(ts) -> pd.Timestamp:
     if pd.isna(ts) or not 2000 <= ts.year <= 2100:
         raise ValueError(f"unusable timestamp {ts!r}")
     try:
-        if ts.tzinfo is None:
-            return ts.tz_localize("UTC")
-        return ts.tz_convert("UTC")
+        out = (ts.tz_localize("UTC") if ts.tzinfo is None
+               else ts.tz_convert("UTC"))
     except Exception as e:
         raise ValueError(f"unusable timestamp {ts!r}") from e
+    if not 2000 <= out.year <= 2100:
+        # Offset conversion rolled the instant out of band
+        # (2100-12-31T23:00-14:00 is 2101 in UTC).
+        raise ValueError(f"unusable timestamp {ts!r}")
+    return out
 
 
 def is_stale(last_ts, tf, as_of) -> bool:
@@ -138,6 +148,23 @@ def is_stale(last_ts, tf, as_of) -> bool:
         return True  # a future last bar is absent, never fresh
     age = as_of - (last + pd.Timedelta(minutes=TF_MINUTES[tf]))
     return age > pd.Timedelta(minutes=3 * TF_MINUTES[tf])
+
+
+def grid_defects(frame, tf) -> int:
+    """Off-grid + overlapping bars in a sound frame for ``tf``:
+    a bar opening off its timeframe grid, or closer than one
+    bar duration to its predecessor (1-minute bars filed as
+    M5), is not a bar of that clock.  0 = clean clock."""
+    if not valid_tf(tf) or not isinstance(frame, pd.DataFrame) \
+            or not len(frame) \
+            or not isinstance(frame.index, pd.DatetimeIndex):
+        return 0
+    step = TF_MINUTES[tf] * 60
+    epoch = frame.index.to_numpy(dtype="datetime64[s]").astype("int64")
+    defects = int((epoch % step != 0).sum())
+    if len(epoch) > 1:
+        defects += int((np.diff(epoch) < step).sum())
+    return defects
 
 
 def closed_bars(frame, tf, as_of) -> pd.DataFrame:
@@ -222,18 +249,21 @@ def sound_bars(frame) -> pd.DataFrame:
     vals = {c: out[c].to_numpy(dtype="float64") for c in keep}
     ok = np.ones(len(out), dtype=bool)
     for c in cols:
-        ok &= np.isfinite(vals[c]) & (vals[c] > 0)
+        ok &= np.isfinite(vals[c]) & (vals[c] > 0) \
+            & (vals[c] <= MAX_PRICE)
     ok &= vals["high"] >= vals["low"]
     ok &= (vals["open"] >= vals["low"]) & (vals["open"] <= vals["high"])
     ok &= (vals["close"] >= vals["low"]) \
         & (vals["close"] <= vals["high"])
     if "volume" in vals:
-        ok &= np.isfinite(vals["volume"]) & (vals["volume"] >= 0)
+        ok &= np.isfinite(vals["volume"]) & (vals["volume"] >= 0) \
+            & (vals["volume"] <= MAX_VOLUME)
     out = out[ok]
     for c in ("real_volume", "spread"):
         if c in out.columns:
             v = vals[c][ok]
-            if not (np.isfinite(v) & (v >= 0)).all():
+            if not (np.isfinite(v) & (v >= 0)
+                    & (v <= MAX_VOLUME)).all():
                 out = out.drop(columns=[c])
     return out
 
@@ -255,23 +285,29 @@ def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
     """Sorted frame, duplicate stamps resolved: a later print
     divergent from the first at its stamp is corrupt and
     dropped (keep-last let a 4600 print replace the real 4000
-    bar); non-divergent re-sends keep the last, as before."""
+    bar; a close-only check let a wild high/low duplicate
+    through).  Every OHLC field must agree with the anchor
+    within tolerance; non-divergent re-sends keep the last."""
     if not len(frame):
         return frame
+    fields = [c for c in ("open", "high", "low", "close")
+              if c in frame.columns]
+    cols = {c: frame[c].tolist() for c in fields}
     keep = []
-    anchor_ts, anchor_close = None, None
-    closes = frame["close"].tolist()
+    anchor_ts, anchor = None, None
     for i, ts in enumerate(frame.index):
-        close = closes[i]
         if ts != anchor_ts:
-            anchor_ts, anchor_close = ts, close
+            anchor_ts = ts
+            anchor = {c: cols[c][i] for c in fields}
             keep.append(i)
-        elif isinstance(close, (int, float)) \
-                and isinstance(anchor_close, (int, float)) \
-                and math.isfinite(close) \
-                and math.isfinite(anchor_close) \
-                and abs(close - anchor_close) <= max(
-                    1.0, 0.0025 * abs(anchor_close)):
+        elif all(
+                isinstance(cols[c][i], (int, float))
+                and isinstance(anchor[c], (int, float))
+                and math.isfinite(cols[c][i])
+                and math.isfinite(anchor[c])
+                and abs(cols[c][i] - anchor[c]) <= max(
+                    1.0, 0.0025 * abs(anchor[c]))
+                for c in fields):
             keep.append(i)
     out = frame.iloc[keep]
     return out[~out.index.duplicated(keep="last")]
@@ -406,6 +442,28 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     if as_of is not None:
         # Closed bars only: window end <= as_of.
         agg = agg[agg.index + pd.Timedelta(minutes=mins) <= as_of]
+        if len(agg) and len(lower) >= 1:
+            # A closed window must be substantially covered by
+            # lower bars: one H1 bar is not a D1 bar, however
+            # closed the day is.  Edge-completeness is too
+            # strict for real gold hours (the daily break eats
+            # the UTC-midnight/last H1 bars), so coverage is
+            # counted: at least half the window's lower bars
+            # must be present.  A lone lower bar cannot prove
+            # any window wider than itself.
+            diffs = np.diff(lower.index.to_numpy(
+                dtype="datetime64[s]").astype("int64"))
+            step = int(diffs.min()) if len(diffs) else None
+            if step is None or step <= 0 or step >= mins * 60:
+                agg = agg.iloc[0:0]
+            else:
+                expected = mins * 60 / step
+                counts = lower.groupby(
+                    pd.Grouper(freq=rule, origin="start_day")
+                ).size()
+                complete = [ts for ts in agg.index
+                            if counts.get(ts, 0) * 2 >= expected]
+                agg = agg.loc[complete]
     # Volume sum can overflow to inf/NaN: that bar is absent,
     # never a NaN-volume bar handed downstream.
     return sound_bars(agg)

@@ -13,7 +13,15 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from .data import closed_bars, exact_int, finite_number, sound_bars, to_utc, valid_tf
+from .data import (
+    MAX_PRICE,
+    closed_bars,
+    exact_int,
+    finite_number,
+    sound_bars,
+    to_utc,
+    valid_tf,
+)
 from .setup import Setup, _validate_geometry, validate_setup
 
 _EXITS = ("target", "stop", "invalidated", "expired")
@@ -37,7 +45,7 @@ class SimulatedOutcome:
             v = getattr(self, name)
             if v is not None:
                 f = finite_number(v)
-                if f is None or f <= 0:
+                if f is None or not 0 < f <= MAX_PRICE:
                     raise ValueError(f"outcome {name} malformed")
                 setattr(self, name, f)
         for name in ("fill_ts", "exit_ts"):
@@ -122,8 +130,18 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     if forward is None:
         from .data import load_forward
         forward = load_forward(as_of, entry_tf, hours=8.0)
+    formed = to_utc(setup.formed_ts)
+    if formed > as_of:
+        # A setup formed after the decision instant cannot be
+        # simulated from it — that is lookahead, not a replay.
+        raise ValueError(
+            f"setup formed {formed} after as_of {as_of}")
     forward = sound_bars(forward)
     if len(forward):
+        # Forward means after as_of.  A pre-as_of bar supplied
+        # as forward (a gap bar backfilled into the replay)
+        # is lookahead into the decision window: absent.
+        forward = forward[forward.index > as_of]
         frame = pd.concat([frame, forward]).sort_index()
         frame = frame[~frame.index.duplicated(keep="first")]
     direction, entry, stop, targets = _validate_geometry(
@@ -137,7 +155,6 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     risk = abs(entry - stop)
     if finite_number(risk) is None or risk <= 0:
         raise ValueError("setup risk distance is not finite positive")
-    formed = to_utc(setup.formed_ts)
 
     # Fill: first bar at/after formation whose range touches entry.
     fill_idx = None

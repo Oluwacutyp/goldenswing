@@ -75,6 +75,7 @@ doctrine):
 """
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass, field
 
@@ -148,7 +149,10 @@ def _exact_f(value):
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
     return out if math.isfinite(out) else None
 
 
@@ -173,10 +177,21 @@ def _dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+#: The only read names the measurement can produce (census
+#: families join via CENSUS_READ_NAMES when one re-earns a
+#: read).  An unknown/forged name is no evidence; label
+#: variants (" displacement", "Displacement") canonicalise
+#: to the one read, never a second vote (intel4c).
+_KNOWN_READ_NAMES = frozenset((
+    "displacement", "acceptance", "follow_through",
+    "htf_bias", "tf_agreement", "confluence",
+    *CENSUS_READ_NAMES))
+
+
 def _clean_reads(reads) -> list:
-    """Well-formed (name, ±1, note) reads only, first per name:
-    a malformed/bool-direction/duplicate read is no evidence,
-    never a crash and never a second vote."""
+    """Well-formed (name, ±1, note) reads only, first per
+    canonical known name: malformed/unknown/duplicate-variant
+    reads are no evidence, never a crash, never a 2nd vote."""
     if not isinstance(reads, (list, tuple)):
         return []
     out, seen = [], set()
@@ -184,15 +199,45 @@ def _clean_reads(reads) -> list:
         if not isinstance(r, (list, tuple)) or len(r) != 3:
             continue
         name, d, note = r
-        if not isinstance(name, str) or not name or name in seen:
+        if not isinstance(name, str):
+            continue
+        name = name.strip().lower()
+        if name not in _KNOWN_READ_NAMES or name in seen:
             continue
         d = _direction(d)
         if not d:
             continue
         seen.add(name)
-        out.append((name, d, note if isinstance(note, str)
-                    else str(note)))
+        out.append((name, d, note[:512] if isinstance(note, str)
+                    else ""))
     return out
+
+
+def _deep(value):
+    """Deep copy for journaled blocks (aliasing: mutating the
+    caller's dict must not rewrite a verdict already made)."""
+    try:
+        return copy.deepcopy(value)
+    except Exception:  # noqa: BLE001 - uncopyable is absent
+        return {} if isinstance(value, dict) else value
+
+
+_PHASES = ("trend", "range", "compression", "choppy",
+           "reversal", "unknown")
+_DISP = ("absent", "none", "weak", "strong")
+_ACC = ("absent", "forming", "rejected", "accepted")
+_FT = ("absent", "held", "failed", "returned")
+
+
+def _enum(value, allowed, default):
+    return value if isinstance(value, str) \
+        and value in allowed else default
+
+
+def _word_or_none(value):
+    if isinstance(value, str) and value.strip():
+        return value.strip()[:128]
+    return None
 
 
 def _parse_regime_label(label) -> dict:
@@ -251,18 +296,20 @@ _CONTEXT_READ_NAMES = ("tf_agreement", "htf_bias",
                        *CENSUS_READ_NAMES)
 
 
+_ALL_TFS = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+            "M3", "M1")
+
+
 def _tf_agreement_votes(tf_agreement, majority: int,
                         direction: int) -> bool:
     """Whether the TF agreement votes its majority: at least
-    one structure timeframe (D1/H4/H1) must sit on the
-    MAJORITY side.  ``agree`` lists the TFs agreeing with
-    the candidate and ``conflict`` those against it, so the
-    majority side is ``agree`` when the majority is the
-    candidate's direction and ``conflict`` when it is not.
-    A structure TF on the other side — in conflict with the
-    majority — never funds the majority's vote, a TF listed
-    on both sides is no measurement, and a majority computed
-    from the lower TFs alone is not a structure read."""
+    one structure timeframe (D1/H4/H1) on the MAJORITY side,
+    AND the stated majority agrees with the agree/conflict
+    counts (agree = with candidate, conflict = against):
+    a forged majority contradicting its own lists (1 agree
+    vs 5 conflict claiming majority-with) is no vote.  Only
+    known TF names count, duplicates once, a TF on both
+    sides is no measurement at all."""
     if not isinstance(tf_agreement, dict) \
             or not majority or not direction:
         return False
@@ -270,37 +317,73 @@ def _tf_agreement_votes(tf_agreement, majority: int,
     def _side(key):
         vals = tf_agreement.get(key)
         if not isinstance(vals, (list, tuple, set)):
-            return set()
-        return {v for v in vals if isinstance(v, str)}
+            return None
+        out = set()
+        for v in vals:
+            if not isinstance(v, str) \
+                    or v.strip().upper() not in _ALL_TFS:
+                return None
+            out.add(v.strip().upper())
+        return out
 
     agree, conflict = _side("agree"), _side("conflict")
-    majority_side = agree if majority == direction else conflict
-    other_side = conflict if majority == direction else agree
-    return any(tf in majority_side and tf not in other_side
-               for tf in _STRUCTURE_TFS)
+    if agree is None or conflict is None or agree & conflict:
+        return False
+    if majority == direction:
+        if len(agree) <= len(conflict):
+            return False
+        majority_side = agree
+    else:
+        if len(conflict) <= len(agree):
+            return False
+        majority_side = conflict
+    return any(tf in majority_side for tf in _STRUCTURE_TFS)
 
 
 def _confluence_votes(confluence, direction: int) -> int:
-    """The confluence direction that may vote, or 0.  A vote
-    needs its funding score >= 2, finite and exact-typed:
-    the reader's ``score`` for a vote with the candidate,
-    the snapshot's ``against`` count for a vote against it
-    (its ``score`` counts pieces FOR the candidate, so an
-    against vote is never funded by that number).  A
-    direction with a thin, absent, or degenerate score is a
-    note, not a vote."""
-    conf_dir = _direction(_dict(confluence).get("direction"))
+    """The confluence direction that may vote, or 0.  Score
+    is a piece COUNT (reader/snapshot both write
+    len(pieces)): integral, 2..100, and equal to the unique
+    pieces when pieces are stated — 1e308 is forged, not
+    confluence.  An against vote needs >=2 UNIQUE against
+    pieces and, when a score is stated, more against than
+    for (the snapshot's symmetric rule)."""
+    conf = _dict(confluence)
+    conf_dir = _direction(conf.get("direction"))
     if not conf_dir:
         return 0
+    score = _exact_f(conf.get("score"))
+    if score is not None and (score != int(score)
+                              or not 0 <= score <= 100):
+        score = None
+        if conf.get("score") is not None:
+            return 0
+    pieces = conf.get("pieces")
+    if isinstance(pieces, (list, tuple)):
+        uniq = {a for a in pieces
+                if isinstance(a, str) and a.strip()}
+        if len(uniq) != len(pieces):
+            return 0
+        if score is not None and int(score) != len(uniq):
+            return 0
+        if score is None:
+            score = float(len(uniq))
+    against = conf.get("against")
+    against_n = 0
+    if isinstance(against, (list, tuple)):
+        against_n = len({a for a in against
+                         if isinstance(a, str) and a.strip()})
     if direction and conf_dir == -direction:
-        against = _dict(confluence).get("against")
-        funding = (len([a for a in against
-                        if isinstance(a, str) and a])
-                   if isinstance(against, (list, tuple))
-                   else 0)
-        return conf_dir if funding >= 2 else 0
-    score = _exact_f(_dict(confluence).get("score"))
-    return conf_dir if score is not None and score >= 2 else 0
+        if against_n < 2:
+            return 0
+        if score is not None and against_n <= score:
+            return 0
+        return conf_dir
+    if score is None or score < 2:
+        return 0
+    if against_n and score <= against_n:
+        return 0
+    return conf_dir
 
 
 # ------------------------------------------------------------ the measurement
@@ -439,50 +522,61 @@ class DecisionStructure:
         evidence, verbatim (the same evidence the verdict
         reads)."""
         out = {
-            "displacement": self.displacement,
-            "displacement_direction": self.displacement_direction,
-            "displacement_atr": self.displacement_atr,
-            "acceptance": self.acceptance,
-            "acceptance_direction": self.acceptance_direction,
-            "acceptance_closes": self.acceptance_closes,
-            "follow_through": self.follow_through,
-            "follow_through_direction": self.follow_through_direction,
-            "retracement_frac": self.retracement_frac,
-            "phase": self.phase,
-            "bias_d1": self.bias_d1,
-            "bias_h4": self.bias_h4,
-            "asymmetry_total": self.asymmetry_total,
-            "asymmetry_floor": self.asymmetry_floor,
-            "asymmetry_flipped": self.asymmetry_flipped,
+            "displacement": _enum(self.displacement, _DISP,
+                                  "absent"),
+            "displacement_direction": _direction(
+                self.displacement_direction),
+            "displacement_atr": _exact_f(self.displacement_atr),
+            "acceptance": _enum(self.acceptance, _ACC, "absent"),
+            "acceptance_direction": _direction(
+                self.acceptance_direction),
+            "acceptance_closes": (self.acceptance_closes
+                                  if isinstance(
+                                      self.acceptance_closes, int)
+                                  and not isinstance(
+                                      self.acceptance_closes, bool)
+                                  and 0 <= self.acceptance_closes
+                                  <= 1000 else 0),
+            "follow_through": _enum(self.follow_through, _FT,
+                                    "absent"),
+            "follow_through_direction": _direction(
+                self.follow_through_direction),
+            "retracement_frac": _exact_f(self.retracement_frac),
+            "phase": _enum(self.phase, _PHASES, "unknown"),
+            "bias_d1": _bias(self.bias_d1),
+            "bias_h4": _bias(self.bias_h4),
+            "asymmetry_total": _exact_f(self.asymmetry_total),
+            "asymmetry_floor": _exact_f(self.asymmetry_floor),
+            "asymmetry_flipped": self.asymmetry_flipped is True,
             "room_r": _exact_f(self.room_r),
-            "session": self.session,
-            "adr_pct": self.adr_pct,
-            "entry_level": self.entry_level,
-            "stop_level": self.stop_level,
-            "target_level": self.target_level,
-            "chart": {"tf": self.chart_tf, "bars": self.bars},
+            "session": _word_or_none(self.session),
+            "adr_pct": _exact_f(self.adr_pct),
+            "entry_level": _exact_f(self.entry_level),
+            "stop_level": _exact_f(self.stop_level),
+            "target_level": _exact_f(self.target_level),
+            "chart": {"tf": _word_or_none(self.chart_tf),
+                      "bars": _deep(self.bars)
+                      if isinstance(self.bars, list) else []},
             "reads": [{"name": r[0], "direction": r[1],
                        "note": r[2]}
                       for r in _clean_reads(self.reads)],
             "chart_reads": {
-                tf: (read.to_dict() if hasattr(read, "to_dict")
-                     else read)
-                for tf, read in _dict(self.chart_reads).items()},
-            "tf_agreement": _dict(self.tf_agreement),
-            "confluence": _dict(self.confluence),
-            "anchor": self.anchor,
+                tf: _deep(read.to_dict()
+                          if hasattr(read, "to_dict") else read)
+                for tf, read in _dict(self.chart_reads).items()
+                if isinstance(tf, str)},
+            "tf_agreement": _deep(_dict(self.tf_agreement)),
+            "confluence": _deep(_dict(self.confluence)),
+            "anchor": _deep(self.anchor)
+            if isinstance(self.anchor, dict) else None,
         }
-        if self.situation:
-            # The situation rides along, never a vote.
-            out["situation"] = self.situation
-        if self.market_context:
-            # The market-context snapshot + usage record (audit
-            # P1): the context the judgment actually read.
-            out["market_context"] = self.market_context
-        if self.census:
-            # The census contribution (P1): which census families
-            # voted as reads and which stayed recorded-only and why.
-            out["census"] = self.census
+        if isinstance(self.situation, dict) and self.situation:
+            out["situation"] = _deep(self.situation)
+        if isinstance(self.market_context, dict) \
+                and self.market_context:
+            out["market_context"] = _deep(self.market_context)
+        if isinstance(self.census, dict) and self.census:
+            out["census"] = _deep(self.census)
         return out
 
 
@@ -528,8 +622,10 @@ def measure_decision_structure(*, candidate: dict,
     observed = _dict(evidence.get("observed"))
     inferred = _dict(evidence.get("inferred"))
     direction = _direction(candidate.get("direction"))
-    entry = _f(candidate.get("entry"))
-    stop = _f(candidate.get("stop"))
+    # Geometry is exact-typed: "3900" is not a price the desk
+    # measured (intel4c string-geometry take).
+    entry = _exact_f(candidate.get("entry"))
+    stop = _exact_f(candidate.get("stop"))
 
     regime = _parse_regime_label(context.get("regime"))
     phase = _structure_class(regime, inferred)
@@ -553,7 +649,7 @@ def measure_decision_structure(*, candidate: dict,
         targets = []
     target_level = None
     for raw in targets:
-        t = _f(raw)
+        t = _exact_f(raw)
         # First target AHEAD of entry: a behind-entry level is
         # not the payoff, and must not mask a real target.
         if t is not None and t > 0 and stop_dist and entry \
@@ -631,10 +727,10 @@ def measure_decision_structure(*, candidate: dict,
         asymmetry_total=score_total, asymmetry_floor=floor,
         asymmetry_flipped=inferred.get("score_flipped") is True,
         room_r=_exact_f(inferred.get("room_r")),
-        session=observed.get("session_bucket")
-        or context.get("session"),
+        session=_word_or_none(observed.get("session_bucket"))
+        or _word_or_none(context.get("session")),
         adr_pct=_f(context.get("adr_pct")),
-        situation=(situation if situation else None),
+        situation=(_deep(situation) if situation else None),
         entry_level=entry, stop_level=stop,
         target_level=target_level)
 
@@ -785,10 +881,12 @@ def measure_decision_structure(*, candidate: dict,
         confluence_source = "absent"
     chart_reads = _dict(reader.get("chart_reads"))
     structure.chart_reads = {
-        tf: (read.to_dict() if hasattr(read, "to_dict") else read)
-        for tf, read in chart_reads.items()}
-    structure.tf_agreement = dict(tf_agreement)
-    structure.confluence = dict(confluence)
+        tf: _deep(read.to_dict() if hasattr(read, "to_dict")
+                  else read)
+        for tf, read in chart_reads.items()
+        if isinstance(tf, str)}
+    structure.tf_agreement = _deep(tf_agreement)
+    structure.confluence = _deep(confluence)
     majority = _direction(tf_agreement.get("majority"))
     if majority and _tf_agreement_votes(
             tf_agreement, majority, direction):
@@ -835,7 +933,7 @@ def measure_decision_structure(*, candidate: dict,
                              or confluence_source == "snapshot"
                              else "reader")
         structure.market_context = {
-            **market_context,
+            **_deep(market_context),
             "use": classify_context_use(
                 market_context,
                 role_map=market_context.get("role_map"),
@@ -847,6 +945,42 @@ def measure_decision_structure(*, candidate: dict,
             "bias_h4_source": bias_h4_source,
         }
     return structure
+
+
+def _anchor_ok(anchor, direction) -> bool:
+    """A stated anchor is believed only in compute_anchor's
+    exact shape, consistent with the candidate direction:
+    forged side/action crashed the abstain reason (intel4c)."""
+    if not isinstance(anchor, dict):
+        return False
+    side = anchor.get("side")
+    if isinstance(side, bool) or side not in (1, -1, 0):
+        return False
+    action = anchor.get("action")
+    if action not in ("with", "against", "no_anchor",
+                      "independent", "no_direction"):
+        return False
+    for key in ("d1_bias", "h4_bias"):
+        v = anchor.get(key)
+        if v is not None and (isinstance(v, bool)
+                              or v not in (1, -1)):
+            return False
+    strength = anchor.get("strength")
+    if strength is not None:
+        sf = _exact_f(strength)
+        if sf is None or not 0.0 <= sf <= 1.0 or side == 0:
+            return False
+    if side != 0 and not (anchor.get("d1_bias") == side
+                          and anchor.get("h4_bias") == side):
+        return False
+    if action == "against":
+        return side != 0 and direction in (1, -1) \
+            and side == -direction
+    if action == "with":
+        return side != 0 and side == direction
+    if action == "no_anchor":
+        return side == 0
+    return True
 
 
 # ------------------------------------------------------------ the verdict
@@ -905,36 +1039,39 @@ def verdict_from_structure(structure: DecisionStructure,
     # turned at the zone/level, so disagreement with recent
     # structure is the premise, not evidence against it.
     reversal = candidate.get("reversal") is True
-    entry = _f(candidate.get("entry"))
-    stop = _f(candidate.get("stop"))
+    entry = _exact_f(candidate.get("entry"))
+    stop = _exact_f(candidate.get("stop"))
     if entry is not None and stop is not None:
         stop_dist = abs(entry - stop)
     else:
         stop_dist = None
 
     market_state = {
-        "structure": structure.phase,
-        "bias_d1": structure.bias_d1,
-        "bias_h4": structure.bias_h4,
-        "displacement": structure.displacement,
-        "displacement_direction":
-            structure.displacement_direction,
-        "displacement_atr": structure.displacement_atr,
-        "acceptance": structure.acceptance,
-        "follow_through": structure.follow_through,
-        "retracement_frac": structure.retracement_frac,
-        "session": structure.session,
-        "adr_pct": structure.adr_pct,
-        "asymmetry_total": structure.asymmetry_total,
-        "asymmetry_floor": structure.asymmetry_floor,
-        "asymmetry_flipped": structure.asymmetry_flipped,
+        "structure": _enum(structure.phase, _PHASES, "unknown"),
+        "bias_d1": _bias(structure.bias_d1),
+        "bias_h4": _bias(structure.bias_h4),
+        "displacement": _enum(structure.displacement, _DISP,
+                              "absent"),
+        "displacement_direction": _direction(
+            structure.displacement_direction),
+        "displacement_atr": _exact_f(structure.displacement_atr),
+        "acceptance": _enum(structure.acceptance, _ACC,
+                            "absent"),
+        "follow_through": _enum(structure.follow_through, _FT,
+                                "absent"),
+        "retracement_frac": _exact_f(structure.retracement_frac),
+        "session": _word_or_none(structure.session),
+        "adr_pct": _exact_f(structure.adr_pct),
+        "asymmetry_total": _exact_f(structure.asymmetry_total),
+        "asymmetry_floor": _exact_f(structure.asymmetry_floor),
+        "asymmetry_flipped": structure.asymmetry_flipped is True,
         "room_r": _exact_f(structure.room_r),
     }
-    if structure.situation:
-        # Recorded in the picture, never a vote: the situation
-        # rides the record exactly as the evidence carried it.
-        market_state["situation"] = structure.situation
-    if structure.market_context:
+    if isinstance(structure.situation, dict) \
+            and structure.situation:
+        market_state["situation"] = _deep(structure.situation)
+    if isinstance(structure.market_context, dict) \
+            and structure.market_context:
         # The market-context summary (audit P1): the compact
         # top-level read of the context the judgment used — the
         # full block (per-TF states, relationships, usage
@@ -964,6 +1101,8 @@ def verdict_from_structure(structure: DecisionStructure,
     # the snapshot it carries, so the block is always present and
     # always the same reading the structure records.
     anchor = structure.anchor
+    if not _anchor_ok(anchor, direction):
+        anchor = None
     if anchor is None:
         from .market_context import compute_anchor as _compute_anchor
         mc = _dict(structure.market_context)
@@ -979,7 +1118,7 @@ def verdict_from_structure(structure: DecisionStructure,
             direction=direction,
             anchor_independent=mc.get(
                 "anchor_independent") is True)
-    market_state["anchor"] = anchor
+    market_state["anchor"] = _deep(anchor)
 
     # 1. Trade-existence: no direction, no entry, no stop,
     # or a zero stop distance — there is no trade to judge.
@@ -1100,7 +1239,7 @@ def verdict_from_structure(structure: DecisionStructure,
     expected_r = None
     expected_r_basis = ("absent — no target or room measured; "
                         "not a calibrated expectation")
-    _target = _f(structure.target_level)
+    _target = _exact_f(structure.target_level)
     _room = _exact_f(structure.room_r)
     _raw_r = None
     if _target is not None and _target > 0 and stop_dist \

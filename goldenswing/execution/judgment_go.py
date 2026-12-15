@@ -79,34 +79,60 @@ def go_available() -> bool:
     return _GO_AVAILABLE
 
 
-def _jsonable(value):
+def _jsonable(value, _seen=None, _depth=0):
     """The request as plain JSON data: numpy scalars -> Python
-    scalars, pandas Timestamps -> ISO strings, NaN/Inf -> None
-    (JSON cannot carry them; the verdict path never sees them
-    on real data — CSVs and funnel outputs are finite)."""
+    scalars, pandas Timestamps -> ISO strings, NaN/Inf/huge
+    ints -> None, sets -> sorted lists, Decimal -> float,
+    circular refs -> None (never RecursionError into the
+    fallback), dict keys stringified with FIRST voice winning
+    on collision (1/'1'/True must not silently overwrite)."""
     if value is None or isinstance(value, (bool, str)):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, int):
-        return value
+        return value if abs(value) <= 2 ** 63 - 1 else None
+    if _depth > 64:
+        return None
+    _seen = _seen if _seen is not None else set()
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
-    if hasattr(value, "isoformat"):  # pandas Timestamp / datetime
+        if id(value) in _seen:
+            return None
+        _seen = _seen | {id(value)}
+        out = {}
+        for k, v in value.items():
+            key = k if isinstance(k, str) else str(k)
+            if key in out:
+                continue
+            out[key] = _jsonable(v, _seen, _depth + 1)
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        if id(value) in _seen:
+            return None
+        _seen = _seen | {id(value)}
+        items = [_jsonable(v, _seen, _depth + 1) for v in value]
+        if isinstance(value, (set, frozenset)):
+            items.sort(key=lambda v: (str(type(v)), repr(v)))
+        return items
+    if hasattr(value, "isoformat"):
         try:
             return value.isoformat()
-        except Exception:  # noqa: BLE001 - a value that cannot
-            # be read as JSON is no value, never a crash
-            return str(value)
-    if hasattr(value, "item"):  # numpy scalar
-        try:
-            return _jsonable(value.item())
-        except Exception:  # noqa: BLE001 - a value that cannot
-            # be read as JSON is no value, never a crash
+        except Exception:  # noqa: BLE001
             return None
-    return value
+    if hasattr(value, "item"):
+        try:
+            return _jsonable(value.item(), _seen, _depth + 1)
+        except Exception:  # noqa: BLE001
+            return None
+    # Decimal and friends: exact numeric conversion only.
+    try:
+        from decimal import Decimal
+        if isinstance(value, Decimal):
+            f = float(value)
+            return f if math.isfinite(f) else None
+    except Exception:  # noqa: BLE001 - not a Decimal: absent
+        return None
+    return None
 
 
 def _frame_bars(frame):
@@ -145,9 +171,23 @@ def _frame_bars(frame):
 
 
 def _num_or_none(value):
+    # Exact numerics only: True/"3900"/huge are absent bars.
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        # numpy scalars carry .item()
+        item = getattr(value, "item", None)
+        if not callable(item):
+            return None
+        try:
+            value = item()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(value, bool) or not isinstance(
+                value, (int, float)):
+            return None
     try:
         f = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
@@ -156,10 +196,11 @@ def _select_entry_frame(frames, entry_tf, candidate):
     """The entry clock, exactly like measure_decision_structure:
     entry_tf, else the candidate's intended_tf; no clock, or no
     frame for it, means no frame — never substituted."""
-    if not frames:
+    if not isinstance(frames, dict) or not frames:
         return None, None
-    tf = entry_tf or (candidate or {}).get("intended_tf")
-    if not tf:
+    cand = candidate if isinstance(candidate, dict) else {}
+    tf = entry_tf or cand.get("intended_tf")
+    if not isinstance(tf, str) or not tf:
         return None, None
     frame = frames.get(tf)
     if frame is None:
@@ -171,18 +212,27 @@ def _reader_plain(reader):
     """The Paul reader's measurement as plain data: ChartRead
     objects become their dicts (the same to_dict() the Python
     measurement applies); the aggregates ride as-is."""
-    if not reader:
+    if not isinstance(reader, dict) or not reader:
         return {}
-    chart_reads = reader.get("chart_reads") or {}
+    chart_reads = reader.get("chart_reads")
+    chart_reads = chart_reads if isinstance(
+        chart_reads, dict) else {}
     plain_reads = {}
     for tf, read in chart_reads.items():
+        if not isinstance(tf, str):
+            continue
         to_dict = getattr(read, "to_dict", None)
-        plain_reads[tf] = (to_dict() if callable(to_dict)
-                           else read)
+        try:
+            plain_reads[tf] = (to_dict() if callable(to_dict)
+                               else read)
+        except Exception:  # noqa: BLE001 - junk read absent
+            plain_reads.pop(tf, None)
+    tf_ag = reader.get("tf_agreement")
+    conf = reader.get("confluence")
     return {
         "chart_reads": plain_reads,
-        "tf_agreement": reader.get("tf_agreement") or {},
-        "confluence": reader.get("confluence") or {},
+        "tf_agreement": tf_ag if isinstance(tf_ag, dict) else {},
+        "confluence": conf if isinstance(conf, dict) else {},
     }
 
 
@@ -212,7 +262,11 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
     }
     if structure is not None:
         request["structure"] = _jsonable(structure)
-    payload = json.dumps(request).encode("utf-8")
+    try:
+        payload = json.dumps(request).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise JudgmentGoError(
+            f"cannot serialize Go request: {exc}") from exc
     try:
         proc = subprocess.run(
             [go_bin_path()], input=payload, check=False,
@@ -227,15 +281,53 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
             f"{proc.returncode}: "
             f"{proc.stderr.decode('utf-8', 'replace').strip()}")
     try:
-        verdict = json.loads(proc.stdout.decode("utf-8"))
+        verdict = json.loads(
+            proc.stdout.decode("utf-8"),
+            parse_constant=_reject_constant)
     except ValueError as exc:
         raise JudgmentGoError(
             f"Go rung returned unparseable output: {exc}") from exc
-    if not isinstance(verdict, dict) \
-            or "decision" not in verdict:
-        raise JudgmentGoError(
-            "Go rung returned a verdict without a decision")
+    _validate_go_verdict(verdict)
     return verdict
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _validate_go_verdict(verdict) -> None:
+    """Schema, not just a decision key: NaN confidence /
+    1e308 expected_r / junk direction from the Go rung is a
+    rung failure -> Python fallback, never a verdict."""
+    def bad(msg):
+        raise JudgmentGoError(f"Go rung verdict invalid: {msg}")
+    if not isinstance(verdict, dict):
+        bad("not an object")
+    if verdict.get("decision") not in ("take", "abstain"):
+        bad("decision")
+    direction = verdict.get("direction")
+    if isinstance(direction, bool) \
+            or direction not in (1, -1, 0):
+        bad("direction")
+    conf = verdict.get("confidence")
+    if isinstance(conf, bool) \
+            or not isinstance(conf, (int, float)) \
+            or not math.isfinite(float(conf)) \
+            or not 0.0 <= float(conf) <= 1.0:
+        bad("confidence")
+    exp = verdict.get("expected_r")
+    if exp is not None and (isinstance(exp, bool)
+                            or not isinstance(exp, (int, float))
+                            or not math.isfinite(float(exp))
+                            or abs(float(exp)) > 20.0):
+        bad("expected_r")
+    for key in ("reason", "confidence_basis",
+                "expected_r_basis"):
+        if key in verdict and not isinstance(verdict[key], str):
+            bad(key)
+    for key in ("market_state", "structure"):
+        if key in verdict and not isinstance(verdict[key], dict):
+            bad(key)
 
 
 def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
@@ -245,8 +337,8 @@ def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
     def _walk(x, y, path):
         if isinstance(x, dict) and isinstance(y, dict):
             if set(x) != set(y):
-                return False, (f"{path}: keys differ "
-                               f"{sorted(set(x) ^ set(y))}")
+                diff = sorted(repr(k) for k in set(x) ^ set(y))
+                return False, f"{path}: keys differ {diff}"
             for key in x:
                 ok, why = _walk(x[key], y[key],
                                 f"{path}.{key}")
@@ -307,7 +399,10 @@ def evaluate_judgment_rung(*, candidate, decision, evidence,
             context=context, frames=frames, entry_tf=entry_tf,
             decision=decision, reader=reader)
         py_verdict = verdict_from_structure(structure, candidate)
-        floor_result = (decision or {}).get("floor_result") or {}
+        dec = decision if isinstance(decision, dict) else {}
+        floor_result = dec.get("floor_result")
+        floor_result = floor_result if isinstance(
+            floor_result, dict) else {}
         if floor_result:
             from .judgment import _f
             py_verdict["floor_result"] = {
@@ -324,8 +419,9 @@ def evaluate_judgment_rung(*, candidate, decision, evidence,
                 candidate=candidate, decision=decision,
                 evidence=evidence, context=context, frames=frames,
                 entry_tf=entry_tf, reader=reader)
-        except JudgmentGoError:
-            pass
+        except Exception:  # noqa: BLE001 - any Go-rung failure
+            # falls back to the Python reference rung below
+            go_verdict = None
     return evaluate_judgment(
         candidate=candidate, decision=decision, evidence=evidence,
         context=context, frames=frames, entry_tf=entry_tf,

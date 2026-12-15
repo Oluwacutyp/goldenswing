@@ -262,8 +262,8 @@ def test_loaders_missing_cols_empty(tmp_path):
 def _qa(overlays, candles=None, fr=None, setup=None, tf="M5"):
     if candles is None:
         candles = [{"ts": "2026-12-01T00:00:00+00:00", "open": 4000.0,
-                    "high": 4010.0, "low": 3990.0, "close": 4005.0,
-                    "volume": 1.0}]
+                    "high": 4001.0, "low": 3999.0, "close": 4000.2,
+                    "volume": 10.0}]
     spec = SimpleNamespace(candles=candles, overlays=overlays,
                            timeframe=tf)
     return visual_qa(SimpleNamespace(
@@ -274,7 +274,7 @@ def _qa(overlays, candles=None, fr=None, setup=None, tf="M5"):
 def _ov(**kw):
     base = {"kind": "entry",
             "timestamp": pd.Timestamp("2026-12-01", tz="UTC"),
-            "price": 4005.0, "label": "e", "source": "s",
+            "price": 4000.5, "label": "e", "source": "s",
             "price_end": None}
     base.update(kw)
     return SimpleNamespace(**base)
@@ -300,8 +300,8 @@ def test_visual_qa_fails_named_never_crashes():
     assert not visual_qa(None).passed
     assert not visual_qa(SimpleNamespace(
         as_of="junk", charts=[], frames=None, setup=None)).passed
-    # A sound spec still passes.
-    assert _qa([_ov()]).passed
+    # A sound spec still passes (entry anchored to its setup).
+    assert _qa([_ov()], setup=make_setup(entry=4000.5)).passed
 
 
 # 9 aggregate

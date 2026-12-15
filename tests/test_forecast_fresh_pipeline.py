@@ -67,8 +67,15 @@ def test_honest_pass_selects_first_predeclared_variant():
     assert out["live_allowed"] is True
     assert out["live_variant"] == VARIANTS[0]["name"]
     assert out["fresh_start"] == str(FRESH_START)
-    for variant in out["variants"].values():
-        assert variant["verdict"]["live_allowed"] is True
+    # No regimes supplied: matched variants abstain on unknown
+    # regimes instead of re-grading expanding_all as a pass.
+    assert out["variants"]["expanding_all"]["verdict"][
+        "live_allowed"] is True
+    for name in ("trend_matched", "vol_matched",
+                 "trend_vol_matched"):
+        assert out["variants"][name]["n_scored"] == 0
+        assert out["variants"][name]["verdict"][
+            "live_allowed"] is False
 
 
 def test_anti_predictive_stays_blocked_no_flip():
@@ -95,8 +102,11 @@ def test_regime_labels_are_causal():
     b = regime_labels(close2, atr)
     pd.testing.assert_series_equal(
         a["trend"].iloc[:400], b["trend"].iloc[:400])
-    assert set(a["trend"].dropna().unique()) <= {-1, 1}
-    assert set(a["vol"].dropna().unique()) <= {0, 1}
+    # Unknown is its own label (trend 0 before EMA200 warms,
+    # vol -1 before the ATR median warms) — never up/calm.
+    assert set(a["trend"].dropna().unique()) <= {-1, 0, 1}
+    assert set(a["vol"].dropna().unique()) <= {-1, 0, 1}
+    assert a["trend"].iloc[-1] == 1 and a["vol"].iloc[-1] in (0, 1)
 
 
 def test_due_only_when_a_new_complete_block_accumulates():

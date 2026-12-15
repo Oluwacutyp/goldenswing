@@ -128,10 +128,10 @@ def test_inverted_discrimination_is_not_ready():
 def test_hit_rate_inversion_alone_blocks_ready():
     """Medians right-way, hit rates inverted: still not ready
     — discrimination must hold on both reads."""
-    records = _arm("range_qm", "take", [0.9] * 8 + [0.1] * 14,
-                   hits=[True] * 8 + [False] * 14)
-    records += _arm("range_qm", "abstain", [0.05] * 21,
-                    hits=[True] * 15 + [False] * 6, start=100)
+    records = _arm("range_qm", "take",
+                   [0.9] * 11 + [-0.1] * 11)
+    records += _arm("range_qm", "abstain",
+                    [0.05] * 15 + [-0.05] * 6, start=100)
     row = _route(ev.evaluate_records(records))
     assert row["take"]["median_r"] > row["abstain"]["median_r"]
     assert row["verdict"] == "not_ready"

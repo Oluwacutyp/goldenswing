@@ -101,6 +101,7 @@ same numbers out.
 """
 from __future__ import annotations
 
+import copy
 import math
 from datetime import timedelta
 from typing import Any
@@ -195,7 +196,10 @@ def _priors(v) -> dict | None:
         if p is None:
             return None
         out[name] = p
-    if abs(sum(out.values()) - 1.0) > 0.01:
+    # 6dp-rounded priors sum to 1 within 2e-6; 1.009 served
+    # as a distribution is forged (intel4c).  Journaled
+    # scenario probs (4dp) stay inside 0.002.
+    if abs(sum(out.values()) - 1.0) > 0.002:
         return None
     return out
 
@@ -223,9 +227,14 @@ def rel_direction(regime_direction, direction) -> str:
     return "with_bias" if sign == word else "against_bias"
 
 
+def _escape_key_part(text: str) -> str:
+    return text.replace("%", "%25").replace("|", "%7C") \
+        .replace("@", "%40").replace("=", "%3D")
+
+
 def cell_key(structure, rel_dir) -> str:
-    return (f"{_word(structure, 128) or 'unknown'}|"
-            f"{_word(rel_dir, 64) or 'no_bias'}")
+    return (f"{_escape_key_part(_word(structure, 128) or 'unknown')}|"
+            f"{_escape_key_part(_word(rel_dir, 64) or 'no_bias')}")
 
 
 def classify_outcome(realized_r) -> str | None:
@@ -253,9 +262,12 @@ def episode_key(pair: dict) -> str:
     if not isinstance(pair, dict):
         return "hour:"
     sit = pair.get("situation_id")
-    if isinstance(sit, (str, int)) and not isinstance(sit, bool) \
-            and _word(str(sit), 128):
-        return f"sit:{_word(str(sit), 128)}"
+    if isinstance(sit, bool):
+        pass
+    elif isinstance(sit, int) and abs(sit) <= 10 ** 18:
+        return f"sit:int:{sit}"
+    elif isinstance(sit, str) and _word(sit, 128):
+        return f"sit:str:{_escape_key_part(_word(sit, 128))}"
     return f"hour:{_word(pair.get('ts'), 64)[:13]}"
 
 
@@ -366,8 +378,12 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     type/bar/run_id).  Pure: same pairs in, same body out."""
     pairs = [p for p in pairs if isinstance(p, dict)] \
         if isinstance(pairs, (list, tuple)) else []
+    # Outcome is derived from realized_r, never believed:
+    # a forged outcome with no realized R classifies nothing.
     classed = [p for p in pairs
                if p.get("outcome") in OUTCOMES
+               and classify_outcome(p.get("realized_r"))
+               == p.get("outcome")
                and _word(p.get("cell"), 256)]
     cells: dict[str, Any] = {}
     by_cell: dict[str, list[dict]] = {}
@@ -385,7 +401,8 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
             if not value:
                 continue
             groups.setdefault(
-                f"{_word(pair['cell'], 256)}@{dim}={value}",
+                f"{_word(pair['cell'], 256)}@{dim}="
+                f"{_escape_key_part(value)}",
                 []).append(pair)
         for key in sorted(groups):
             stats = _cell_stats(groups[key])
@@ -485,6 +502,8 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
         (p for p in pairs
          if isinstance(p, dict)
          and p.get("outcome") in OUTCOMES
+         and classify_outcome(p.get("realized_r"))
+         == p.get("outcome")
          and _priors(p.get("scenarios")) is not None),
         key=lambda p: _word(p.get("ts"), 64)) \
         if isinstance(pairs, (list, tuple)) else []
@@ -504,7 +523,14 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
         mode="calibrated")
     stated_rows: list[tuple[dict, str]] = []
     measured_rows: list[tuple[dict, str]] = []
+    seen_episodes: set = set()
     for pair in holdout:
+        # One episode = one holdout observation: 30 copies of
+        # one situation cannot manufacture a measured win.
+        ep = episode_key(pair)
+        if ep in seen_episodes:
+            continue
+        seen_episodes.add(ep)
         scen = _priors(pair.get("scenarios"))
         if scen is None:
             continue
@@ -568,9 +594,13 @@ class PriorsProvider:
                  verdict: dict | None = None,
                  mode: str = "stated",
                  version: Any = None):
-        self._calibration = calibration if isinstance(
-            calibration, dict) else {}
-        self._verdict = verdict if isinstance(verdict, dict) else {}
+        try:
+            self._calibration = copy.deepcopy(calibration) \
+                if isinstance(calibration, dict) else {}
+            self._verdict = copy.deepcopy(verdict) \
+                if isinstance(verdict, dict) else {}
+        except Exception:  # noqa: BLE001 - uncopyable = stated
+            self._calibration, self._verdict = {}, {}
         self._mode = mode if mode in ("stated", "calibrated") \
             else "stated"
         self._version = version if isinstance(
@@ -584,7 +614,7 @@ class PriorsProvider:
                 and isinstance(cells, dict) and any(
                     isinstance(c, dict)
                     and _priors(c.get("priors")) is not None
-                    and _eff_n(c.get("eff_n")) is not None
+                    and (_eff_n(c.get("eff_n")) or 0) > 0
                     for c in cells.values()) \
                 and self._verdict.get("verdict") \
                 == VERDICT_MEASURED_WINS:
@@ -613,7 +643,8 @@ class PriorsProvider:
                 value = _word(value, 128)
                 if not value:
                     continue
-                sub = subs.get(f"{base_key}@{dim}={value}")
+                sub = subs.get(
+                    f"{base_key}@{dim}={_escape_key_part(value)}")
                 if not isinstance(sub, dict) \
                         or sub.get("cleared") is not True:
                     continue
@@ -624,9 +655,12 @@ class PriorsProvider:
                     continue
                 return {**sub_priors, "source": "measured",
                         "version": self._version,
-                        "cell": f"{base_key}@{dim}={value}",
+                        "cell": f"{base_key}@{dim}="
+                                f"{_escape_key_part(value)}",
                         "n": sub_n}
-            if base_priors is not None and base_n is not None:
+            if base_priors is not None and base_n:
+                # eff_n 0 = zero evidence: extreme priors with
+                # no observations are never served measured.
                 return {**base_priors, "source": "measured",
                         "version": self._version, "cell": base_key,
                         "n": base_n}
@@ -735,6 +769,11 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
     }
 
 
+def _fold_key(ts, playbook) -> str:
+    a, b = _word(ts, 64), _word(playbook)
+    return f"{len(a)}:{a}|{len(b)}:{b}"
+
+
 def _fold(state: dict, records: list[dict]) -> None:
     records = [r for r in records if isinstance(r, dict)] \
         if isinstance(records, (list, tuple)) else []
@@ -748,12 +787,11 @@ def _fold(state: dict, records: list[dict]) -> None:
     for row in records:
         if row.get("type") not in ("judgment", "judgment_shadow"):
             continue
-        key = (f"{_word(row.get('ts'), 64)}|"
-               f"{_word(row.get('playbook'))}")
+        key = _fold_key(row.get("ts"), row.get("playbook"))
         if key not in shadows:
-            shadows[key] = row
+            shadows[key] = copy.deepcopy(row)
     done_keys = []
-    known = {f"{_word(p.get('ts'), 64)}|{_word(p.get('playbook'))}"
+    known = {_fold_key(p.get("ts"), p.get("playbook"))
              for p in state["pairs"]}
     for row in records:
         if row.get("type") != "judgment_reconciliation":
@@ -761,8 +799,8 @@ def _fold(state: dict, records: list[dict]) -> None:
         if row.get("horizon_h") != HORIZON_H or isinstance(
                 row.get("horizon_h"), bool):
             continue
-        key = (f"{_word(row.get('judged_ts'), 64)}|"
-               f"{_word(row.get('playbook'))}")
+        key = _fold_key(row.get("judged_ts"),
+                        row.get("playbook"))
         if key in known:
             continue
         shadow = shadows.get(key)
@@ -840,8 +878,8 @@ def cycle(state: dict, records: list[dict], *, now=None,
         record = {"type": CALIBRATION_RECORD,
                   "version": state["version"], "bar": bar,
                   "run_id": run_id, "window_meta": window, **body}
-        state["last_calibration"] = record
-        state["last_journaled_calibration"] = body
+        state["last_calibration"] = copy.deepcopy(record)
+        state["last_journaled_calibration"] = copy.deepcopy(body)
         out.append(record)
     elif state.get("last_calibration") is None:
         state["last_calibration"] = {
@@ -854,8 +892,9 @@ def cycle(state: dict, records: list[dict], *, now=None,
                   "run_id": run_id,
                   "calibration_version": state["version"],
                   **verdict_body}
-        state["last_verdict"] = record
-        state["last_journaled_verdict"] = verdict_body
+        state["last_verdict"] = copy.deepcopy(record)
+        state["last_journaled_verdict"] = copy.deepcopy(
+            verdict_body)
         out.append(record)
     elif state.get("last_verdict") is None:
         state["last_verdict"] = {

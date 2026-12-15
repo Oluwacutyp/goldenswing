@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from .data import finite_number, to_utc, valid_tf
+from .data import MAX_PRICE, exact_int, finite_number, is_stale, to_utc, valid_tf
 from .timeframe import REGIMES, STRUCTURES, TimeframeState
 
 KINDS = ("alignment", "pullback", "conflict", "reversal_attempt",
@@ -112,21 +112,53 @@ class RelationshipExplanation:
 
 def _valid_state(tf, state):
     """A state that may ground a claim for ``tf``, or None.
-    Forged structure/regime/quality/clock (mutated past the
-    frozen dataclass) is an absent read, never a conflict."""
+    Forged structure/regime/quality/clock/numbers (mutated past
+    the frozen dataclass) is an absent read, never a conflict.
+    A last close after its own as_of is future evidence."""
     if not isinstance(state, TimeframeState) \
             or state.timeframe != tf \
+            or not isinstance(state.symbol, str) \
+            or not state.symbol.strip() \
             or state.structure not in STRUCTURES \
             or state.regime not in REGIMES \
             or state.data_quality not in ("ok", "stale", "missing",
                                           "gap"):
         return None
     try:
-        to_utc(state.as_of)
-        to_utc(state.last_close_ts)
+        as_of = to_utc(state.as_of)
+        last = to_utc(state.last_close_ts)
     except (ValueError, TypeError):
         return None
+    if last > as_of:
+        return None
+    lc = finite_number(state.last_close)
+    if state.data_quality == "missing":
+        if lc is not None and not 0 < lc <= MAX_PRICE:
+            return None
+    elif lc is None or not 0 < lc <= MAX_PRICE:
+        return None
+    atr = finite_number(state.atr)
+    if atr is None or not 0 <= atr <= MAX_PRICE:
+        return None
+    if exact_int(state.n_bars, 0, 10**9) is None:
+        return None
+    if state.data_quality == "ok" and state.n_bars == 0:
+        return None
     return state
+
+
+def _coherent(hi, lo) -> bool:
+    """Two reads may be compared only when they are the same
+    symbol at the same decision instant, each fresh on its
+    own clock.  A 2020 H4 beside a 2026 M5, an EURUSD H4
+    beside an XAUUSD M5, or a stale last close dressed ok
+    claims nothing."""
+    return (hi.symbol == lo.symbol
+            and to_utc(hi.as_of) == to_utc(lo.as_of)
+            and not is_stale(hi.last_close_ts, hi.timeframe,
+                             hi.as_of)
+            and not is_stale(lo.last_close_ts, lo.timeframe,
+                             lo.as_of))
 
 
 def _absent_pair(hi_tf, lo_tf, as_of, why):
@@ -244,20 +276,27 @@ def explain_relationships(
         if hi_tf not in states and lo_tf not in states:
             continue
         hi, lo = valid.get(hi_tf), valid.get(lo_tf)
-        if hi is None or lo is None:
+        if hi is None or lo is None or not _coherent(hi, lo):
             if hi_tf in states and lo_tf in states:
-                rels.append(_absent_pair(hi_tf, lo_tf, as_of,
-                                         "stale/missing/invalid"))
+                rels.append(_absent_pair(
+                    hi_tf, lo_tf, as_of,
+                    "stale/missing/invalid/incoherent"))
             continue
         rels.append(_pair_relation(hi, lo, as_of))
     # Sequence: H4 formation -> M5 trigger (the slice's own
-    # thesis) — only from two present, ok, clear reads.  Both
-    # missing used to claim sequence at 0.7.
+    # thesis) — only from two present, ok, clear, coherent
+    # reads whose shapes actually sequence: the lower clock
+    # acting inside the higher move (same trend, pullback
+    # range inside a trend, or trending inside a range).
+    # Range/range and opposite trends are not a sequence.
     h4, m5 = valid.get("H4"), valid.get("M5")
-    if h4 is not None and m5 is not None \
-            and h4.data_quality == "ok" and m5.data_quality == "ok" \
-            and h4.structure != "unclear" \
-            and m5.structure != "unclear":
+    seq_shape = h4 is not None and m5 is not None and (
+        (h4.structure in ("uptrend", "downtrend")
+         and m5.structure in (h4.structure, "range"))
+        or (h4.structure == "range"
+            and m5.structure in ("uptrend", "downtrend")))
+    if seq_shape and _coherent(h4, m5) \
+            and h4.data_quality == "ok" and m5.data_quality == "ok":
         rels.append(Relationship(
             kind="sequence", from_tf="H4", to_tf="M5",
             description=(f"H4 {h4.structure} provides the context; "
@@ -267,6 +306,20 @@ def explain_relationships(
             evidence=(f"H4 {h4.structure}/{h4.regime}; "
                       f"M5 {m5.structure}/{m5.regime}"),
             confidence=0.7, timestamp=as_of))
+    elif "H4" in states and "M5" in states and not any(
+            r.from_tf == "H4" and r.to_tf == "M5" for r in rels) \
+            and (h4 is None or m5 is None
+                 or not _coherent(h4, m5)
+                 or h4.data_quality != "ok"
+                 or m5.data_quality != "ok"
+                 or h4.structure == "unclear"
+                 or m5.structure == "unclear") and not rels:
+        # Both clocks present but no honest sequence: name the
+        # absence instead of silently dropping the pair (the
+        # adjacent ladder may not cover H4/M5 at all).
+        rels.append(_absent_pair("H4", "M5", as_of,
+                                 "stale/missing/invalid/"
+                                 "incoherent"))
     if not rels:
         return RelationshipExplanation(
             relationships=[],

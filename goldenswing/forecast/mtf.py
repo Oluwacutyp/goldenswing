@@ -240,8 +240,14 @@ def build_mtf_frame(frames: dict, *, as_of=None,
         # duration twice over plus the weekend gap. Beyond that
         # the read is absent (row drops), never a weeks-old bar
         # masquerading as current context.
-        tol = pd.Timedelta(
-            minutes=2 * TF_MINUTES[tf]) + pd.Timedelta(days=2)
+        # Sub-H1 bars must be fresh at the H1 decision close:
+        # the old flat +2d let a 2-day-dead M5 feed fill
+        # current rows. H4/D1 keep a weekend allowance (their
+        # last close legitimately predates a Monday H1 row).
+        tol = pd.Timedelta(minutes=max(
+            2 * TF_MINUTES[tf], 65.0)) + (
+            pd.Timedelta(days=2) if tf in ("H4", "D1")
+            else pd.Timedelta(0))
         merged = pd.merge_asof(
             base, feats, left_index=True, right_index=True,
             direction="backward", tolerance=tol)
@@ -489,26 +495,50 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     The calibrator is monotonic, so the ranking of the raw probs
     is preserved — only the stated probability moves toward the
     empirical rate. Without a calibrator the raw mean is
-    returned unchanged."""
+    returned unchanged.
+
+    A junk model slot (no predict_proba, a raising model, bool
+    proba, impossible classes) states nothing — NaN, never a
+    crash in the scoring path."""
     from .calibration import apply_platt_calibrator
 
+    try:
+        n = len(Xrows)
+    except TypeError:
+        return np.full(0, np.nan)
     if dname not in ("up", "dn") or not isinstance(fitted, dict):
-        return np.full(len(Xrows), np.nan)
+        return np.full(n, np.nan)
     ps = []
-    models = (fitted.get("models") or {}).get(dname) or {}
+    models = (fitted.get("models") or {}).get(dname) \
+        if isinstance(fitted.get("models"), dict) else None
     for m in models.values() if isinstance(models, dict) else []:
-        raw = np.asarray(m.predict_proba(Xrows))
+        if not model_ok(m):
+            continue
+        try:
+            raw = np.asarray(m.predict_proba(Xrows))
+        except Exception:  # noqa: BLE001,S112 — junk absent
+            continue
         if raw.dtype.kind not in "fiu":
             continue
         proba = raw.astype(float)
-        classes = list(getattr(m, "classes_", [0, 1]))
-        if proba.ndim == 2 and 1 in classes \
-                and len(proba) == len(Xrows):
+        try:
+            classes = list(getattr(m, "classes_", [0, 1]))
+        except TypeError:
+            continue
+        if proba.ndim == 2 and proba.shape[0] == n \
+                and proba.shape[1] == len(classes) \
+                and classes.count(1) == 1 and not any(
+                    isinstance(c, (bool, np.bool_))
+                    for c in classes):
             ps.append(prob_array(proba[:, classes.index(1)]))
-    p = np.nanmean(ps, axis=0) if ps else np.full(len(Xrows), np.nan)
-    cal = (fitted.get("calibrators") or {}).get(dname)
-    if cal is not None:
-        p = apply_platt_calibrator(cal, p)
+    p = np.nanmean(ps, axis=0) if ps else np.full(n, np.nan)
+    cal = (fitted.get("calibrators") or {}).get(dname) \
+        if isinstance(fitted.get("calibrators"), dict) else None
+    if cal is not None and ps:
+        try:
+            p = apply_platt_calibrator(cal, p)
+        except Exception:  # noqa: BLE001 — junk calibrator absent
+            return np.full(n, np.nan)
     return p
 
 
@@ -778,6 +808,14 @@ def _frames_fingerprint(frames: dict) -> str:
                 continue
             h.update(str(tf).encode())
             h.update(str(tuple(frame.columns)).encode())
+            # Dtypes are content: string OHLC ("4000.0") hashed
+            # identical to float OHLC under to_numpy(dtype=float)
+            # and the cache served the float row for a corrupt
+            # string frame that build_mtf_frame refuses.
+            h.update(str(tuple(
+                str(frame[c].dtype) for c in frame.columns)
+            ).encode())
+            h.update(str(frame.index.dtype).encode())
             h.update(np.asarray(frame.index.values).tobytes())
             h.update(np.asarray(
                 frame.to_numpy(dtype=float)).tobytes())
@@ -856,7 +894,9 @@ def score_last_row(frames: dict, bundle: dict,
         h = pos_int(key)
         if h is None and isinstance(key, str) and key.isdigit():
             h = int(key)
-        if h is None or h in horizon_keys:
+        if h is None or h in horizon_keys or h not in HORIZONS:
+            # Unregistered horizon (999999) has no agreed label
+            # geometry — it scored NaN ranks as success.
             return None, "bundle invalid: horizon keys"
         horizon_keys[h] = key
     for h, key in horizon_keys.items():
@@ -982,11 +1022,21 @@ def score_last_row(frames: dict, bundle: dict,
                           f"(horizon {h}, {dname})"))
                 if v is not None:
                     ps.append(v)
-            p = float(np.mean(ps)) if ps else float("nan")
+            if not ps:
+                # Every model stated nothing (junk/bool proba):
+                # "forecast scored" with NaN ranks was a
+                # fabricated success downstream reads as quiet.
+                return None, (f"no usable model probs at "
+                              f"horizon {h} {dname}")
+            p = float(np.mean(ps))
             # F1: keep the per-model spread the mean hides — the
             # outlook's disagreement measure reads it.
             model_probs[h][dname] = ps
-            ranks[h][dname] = _rank_from_quantiles(p, qentry[dname])
+            rank = _rank_from_quantiles(p, qentry[dname])
+            if not np.isfinite(rank):
+                return None, (f"invalid reference quantiles at "
+                              f"horizon {h} {dname}")
+            ranks[h][dname] = rank
     return ForecastRanks(
         bar_time=bar_time,
         close=float(close_v),

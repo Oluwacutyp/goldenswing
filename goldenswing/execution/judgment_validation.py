@@ -162,12 +162,14 @@ def gate_class(shadow: dict) -> str:
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
     order = _word(shadow.get("gate_order_result"), 64)
+    category = _category_of(shadow)
+    # Contradictory record (filled + hard-risk code): hard
+    # risk wins — never scored as an executed decision.
+    if category == CATEGORY_HARD_RISK \
+            or order in TERMINAL_ORDER_REFUSALS:
+        return GATE_REFUSED_HARD
     if order in ORDERED_RESULTS:
         return GATE_EXECUTED
-    category = _category_of(shadow)
-    if order in TERMINAL_ORDER_REFUSALS \
-            or category == CATEGORY_HARD_RISK:
-        return GATE_REFUSED_HARD
     if category == CATEGORY_EXECUTION:
         return GATE_EXECUTION_FAILED
     if category in (CATEGORY_INVALID_GEOMETRY,
@@ -219,9 +221,37 @@ def build_pairs(records: list[dict],
             continue
         key = (_word(row.get("judged_ts"), 64),
                _word(row.get("playbook")))
-        outcomes[key] = row
+        if not key[0] or not key[1]:
+            continue  # empty identity joins nothing
+        # First outcome wins; a later differing reconciliation
+        # under the same key never rewrites it.
+        outcomes.setdefault(key, row)
+    # Duplicate judgment keys: identical rows (evaluation
+    # passes carried + raw) are one candidate; a materially
+    # different later verdict under one key is the ambiguous
+    # loser — one outcome cannot fund two decisions, and the
+    # first-seen verdict is the one that grades (intel4c).
+    seen_judged: dict = {}
+    loser_idx: set = set()
+    for idx, row in enumerate(records):
+        if row.get("type") not in ("judgment",
+                                   "judgment_shadow"):
+            continue
+        key = (_word(row.get("ts"), 64),
+               _word(row.get("playbook")))
+        j = row.get("judgment")
+        j = j if isinstance(j, dict) else {}
+        sig = (j.get("decision"), j.get("expected_r"),
+               j.get("confidence"), row.get("gate_result"),
+               row.get("gate_order_result"),
+               row.get("gate_reason_code"))
+        if key in seen_judged:
+            if seen_judged[key] != sig:
+                loser_idx.add(idx)
+        else:
+            seen_judged[key] = sig
     pairs: list[dict] = []
-    for row in records:
+    for idx, row in enumerate(records):
         if row.get("type") not in ("judgment", "judgment_shadow"):
             continue
         judgment = row.get("judgment")
@@ -229,13 +259,19 @@ def build_pairs(records: list[dict],
             judgment = {}
         key = (_word(row.get("ts"), 64),
                _word(row.get("playbook")))
-        outcome = outcomes.get(key)
+        outcome = outcomes.get(key) \
+            if key[0] and key[1] else None
+        if idx in loser_idx:
+            outcome = {"_ambiguous": True}
         # Exact bounded R only: "2", True, NaN/inf, 10**400
         # (OverflowError) and 1e308 are excluded outcomes,
         # never statistics and never crashes.
         raw_r = outcome.get("realized_r") if outcome else None
+        if outcome is not None and outcome.get("_ambiguous"):
+            raw_r = None
         realized_r = _fin(raw_r)
-        r_excluded = None
+        r_excluded = ("ambiguous_key" if outcome is not None
+                      and outcome.get("_ambiguous") else None)
         implied_stop = None
         if outcome is not None and raw_r is not None and (
                 realized_r is None or abs(realized_r) > _R_MAX):
@@ -264,6 +300,13 @@ def build_pairs(records: list[dict],
                 r_excluded = "degenerate_stop_unverifiable"
                 realized_r = None
                 implied_stop = None
+            # move and realized_r are the same fact in two
+            # units: opposite signs is a forged outcome.
+            if realized_r is not None and move is not None \
+                    and ((move > 0) != (realized_r > 0)
+                         or (move == 0) != (realized_r == 0)):
+                r_excluded = "sign_mismatch"
+                realized_r = None
         pairs.append({
             "ts": _word(row.get("ts"), 64),
             "playbook": _word(row.get("playbook")),
@@ -275,8 +318,8 @@ def build_pairs(records: list[dict],
             "gate": gate_class(row),
             "gate_reason_code": row.get("gate_reason_code"),
             "realized_r": realized_r,
-            "hit": (outcome.get("hit") is True
-                    if outcome else None),
+            "hit": ((realized_r > 0) if realized_r is not None
+                    else None),
             "r_excluded": r_excluded,
             "implied_stop_distance": (
                 round(implied_stop, 4)
@@ -324,10 +367,11 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     buckets: dict[str, Any] = {}
     for p in done:
         conf = _fin(p.get("confidence"))
+        if conf is None or not 0.0 <= conf <= 1.0:
+            continue  # invalid confidence is no bucket
         exp_r = _fin(p.get("expected_r"))
         calibration_add(
-            buckets, confidence=(conf if conf is not None
-                                 and 0.0 <= conf <= 1.0 else 0.0),
+            buckets, confidence=conf,
             expected_r=(exp_r if exp_r is not None
                         and abs(exp_r) <= _R_MAX else None),
             realized_r=float(p["realized_r"]))
@@ -522,6 +566,21 @@ def render_markdown(result: dict[str, Any]) -> str:
         assert isinstance(ev["gates"], dict) \
             and isinstance(ev["hard_refusals"], dict) \
             and isinstance(result["bars"], dict)
+        for src, keys in (
+                (ej, ("take_n", "take_mean_r", "abstain_n",
+                      "abstain_mean_r")),
+                (hj, ("take_n", "take_mean_r", "abstain_n",
+                      "abstain_mean_r")),
+                (ev["gates"], ("executed_n", "executed_mean_r",
+                               "refused_weighed_n",
+                               "refused_weighed_mean_r")),
+                (ev["hard_refusals"],
+                 ("n", "judgment_take_n", "mean_r")),
+                (cells["take_refused_weighed"], ("n", "mean_r")),
+                (cells["abstain_executed"], ("n", "mean_r")),
+                (ho, ("with_outcome",))):
+            assert all(k in src for k in keys)
+        assert isinstance(result.get("note"), str)
         for v in (result["pairs_total"], result["horizon_h"],
                   result["malformed_lines"]):
             assert _fin(v) is not None and 0 <= v <= 10 ** 9

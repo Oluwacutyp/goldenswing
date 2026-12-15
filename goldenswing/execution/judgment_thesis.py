@@ -88,6 +88,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -413,7 +414,14 @@ def assess_market(*, context: dict | None,
         _fund(scores, why, "reversal", 0.3,
               "volatility is spiking")
         _fund(scores, why, "range", -0.4, "")
-    if smt:
+    # Negated substrings are not evidence: "no divergence,
+    # not confirming" funded reversal; "not defensive"
+    # funded range (intel4c substring negation).
+    def _negated(text, needle):
+        return re.search(
+            r"\b(no|not|never|without|isnt|isn t|dont)\b"
+            r"[^,;]{0,24}" + needle, text) is not None
+    if smt and not _negated(smt, r"(diverg|confirm)"):
         evidence_lines += 1
         if "diverg" in smt:
             _fund(scores, why, "reversal", 0.5,
@@ -421,7 +429,8 @@ def assess_market(*, context: dict | None,
         elif "confirm" in smt:
             _fund(scores, why, "continuation", 0.4,
                   f"SMT confirmation ({smt})")
-    if "defensive" in posture or "risk_off" in posture:
+    if ("defensive" in posture or "risk_off" in posture) \
+            and not _negated(posture, r"(defensive|risk_off)"):
         evidence_lines += 1
         _fund(scores, why, "range", 0.3,
               f"posture is {posture}")
@@ -444,6 +453,11 @@ def assess_market(*, context: dict | None,
             _fund(scores, why, side, 0.25 * abs(skew) * 2,
                   f"candidate flow skews {side} "
                   f"({ev_long} long vs {ev_short} short evaluated)")
+    # Qualified cannot exceed evaluated per side: forged
+    # flow (100 qualified, 0 evaluated) funds nothing.
+    if q_long > ev_long or q_short > ev_short:
+        q_long = q_short = 0
+        counts["qualified_long"] = counts["qualified_short"] = 0
     total_q = q_long + q_short
     if total_q >= 1:
         evidence_lines += 1
@@ -653,6 +667,12 @@ def build_plan(*, assessment: dict, candidate: dict | None,
     assessment = assessment if isinstance(assessment, dict) else {}
     winner = assessment.get("winner")
     direction = _direction(assessment.get("direction"))
+    _expect = {"bullish": (1,), "bearish": (-1,),
+               "range": (0,), "continuation": (1, -1, 0),
+               "reversal": (1, -1, 0)}
+    if winner not in _expect \
+            or direction not in _expect.get(winner, ()):
+        winner, direction = None, 0
     conds = assessment.get("invalidation")
     plan: dict = {
         "direction": direction,
@@ -759,13 +779,52 @@ def _valid_assessment(a) -> bool:
         if a.get(key) is not None and _prob(a.get(key)) is None:
             return False
     conds = a.get("invalidation")
-    if not isinstance(conds, list) or len(conds) > 16 or any(
+    if not isinstance(conds, list) or not conds \
+            or len(conds) > 16 or any(
             not isinstance(c, dict)
             or not isinstance(c.get("text"), str)
             or not c["text"].strip() or len(c["text"]) > 512
             or c.get("trigger") not in _TRIGGERS for c in conds):
         return False
-    return isinstance(a.get("inputs"), dict)
+    # Invalidation must be the winner's own: empty/mismatched
+    # triggers created a thesis nothing could invalidate.
+    expected = {(c["text"], c["trigger"])
+                for c in _invalidation_for(winner, direction)}
+    stated = {(c["text"], c["trigger"]) for c in conds}
+    if stated != expected:
+        return False
+    inputs = a.get("inputs")
+    if not isinstance(inputs, dict):
+        return False
+    # Inputs regime must not contradict the winner: a bullish
+    # winner stamped on a down/reversal regime is forged.
+    # (assess_market can flip on flow, but then winner_p/margin
+    # still price it — regime direction alone may oppose;
+    # structure reversal + direction down vs bullish cannot
+    # come from assess_market's funding.)
+    regime = _parse_regime_label(inputs.get("regime"))
+    if regime.get("direction") in ("up", "down") and direction:
+        regime_dir = 1 if regime["direction"] == "up" else -1
+        if winner in ("bullish", "bearish") \
+                and regime_dir != direction \
+                and regime.get("structure") == "reversal":
+            return False
+        if winner == "continuation" and regime_dir != direction:
+            return False
+    flow = inputs.get("flow")
+    if flow is not None:
+        if not isinstance(flow, dict):
+            return False
+        counts = {k: _count(flow.get(k)) for k in (
+            "evaluated_long", "evaluated_short",
+            "qualified_long", "qualified_short")}
+        if any(v is None for v in counts.values()):
+            return False
+        if counts["qualified_long"] > counts["evaluated_long"] \
+                or counts["qualified_short"] \
+                > counts["evaluated_short"]:
+            return False
+    return True
 
 
 @dataclass
@@ -860,9 +919,11 @@ class ThesisKeeper:
                 if key not in t:
                     gap(f"{where} missing '{key}'")
             tid = t.get("id")
-            if not isinstance(tid, str) or not tid.startswith(
-                    "thesis-") or _count(
-                    int(tid[7:]) if tid[7:].isdigit() else None) is None:
+            _digits = tid[7:] if isinstance(tid, str) \
+                and tid.startswith("thesis-") else ""
+            if not _digits.isdigit() or len(_digits) > 7 \
+                    or _count(int(_digits)) is None \
+                    or int(_digits) < 1:
                 gap(f"{where} id is unreadable")
             if t.get("status") not in statuses:
                 gap(f"{where} status is {t.get('status')!r}")
@@ -891,12 +952,18 @@ class ThesisKeeper:
                         and _prob(t.get(key)) is None:
                     gap(f"{where} {key} is not a probability")
             conds = t.get("invalidation")
-            if not isinstance(conds, list) or len(conds) > 16 or any(
+            if not isinstance(conds, list) or not conds \
+                    or len(conds) > 16 or any(
                     not isinstance(c, dict)
                     or not isinstance(c.get("text"), str)
                     or c.get("trigger") not in _TRIGGERS
                     for c in conds):
                 gap(f"{where} invalidation is unreadable")
+            _exp_inv = {(c["text"], c["trigger"]) for c in
+                        _invalidation_for(scenario, direction)}
+            if {(c["text"], c["trigger"]) for c in conds} \
+                    != _exp_inv:
+                gap(f"{where} invalidation mismatches scenario")
             plan = t.get("plan")
             if not isinstance(plan, dict) \
                     or _direction(plan.get("direction")) != direction:
@@ -921,8 +988,14 @@ class ThesisKeeper:
                 check_child(child, tid, direction,
                             f"{where} child #{i}")
             revisions = t.get("revisions")
-            if not isinstance(revisions, list) or any(
-                    not isinstance(r, dict) for r in revisions):
+            if not isinstance(revisions, list) \
+                    or len(revisions) > 10000 or any(
+                    not isinstance(r, dict)
+                    or r.get("kind") not in ("weakened",
+                                             "recovered")
+                    or _epoch(r.get("ts")) is None
+                    or _count(r.get("version")) is None
+                    for r in revisions):
                 gap(f"{where} 'revisions' is not a list of records")
             standing = t.get("standing")
             if not isinstance(standing, dict):
@@ -935,22 +1008,62 @@ class ThesisKeeper:
             if t.get("supersedes") is not None and not _name(
                     t.get("supersedes")):
                 gap(f"{where} supersedes is unreadable")
-            if t.get("against_direction") is not None and t.get(
-                    "against_direction") not in (1, -1, 0):
-                gap(f"{where} against_direction is unreadable")
+            _against = t.get("against_direction")
+            _exp_against = -direction if scenario == "reversal" \
+                else 0
+            if _against is not None and (
+                    isinstance(_against, bool)
+                    or _against != _exp_against):
+                gap(f"{where} against_direction disagrees")
+            # Conviction state: prior a probability, log-odds
+            # bounded, cycles a count, weights bounded numbers.
+            if t.get("conviction_prior") is not None and \
+                    _prob(t.get("conviction_prior")) is None:
+                gap(f"{where} conviction_prior unreadable")
+            _lo = t.get("conviction_log_odds")
+            if _lo is not None and (_fin(_lo) is None
+                                    or abs(_fin(_lo)) > 100.0):
+                gap(f"{where} conviction_log_odds unreadable")
+            if t.get("conviction_cycles") is not None and \
+                    _count(t.get("conviction_cycles")) is None:
+                gap(f"{where} conviction_cycles unreadable")
+            _cw = t.get("conviction_weights")
+            if _cw is not None:
+                _weights = _cw.get("weights") \
+                    if isinstance(_cw, dict) else None
+                if not isinstance(_weights, dict) or any(
+                        not isinstance(k, str)
+                        or _fin(v) is None or abs(_fin(v)) > 10.0
+                        for k, v in _weights.items()):
+                    gap(f"{where} conviction_weights unreadable")
+                if isinstance(_cw, dict) and _cw.get(
+                        "outcomes") is not None and _count(
+                        _cw.get("outcomes")) is None:
+                    gap(f"{where} conviction outcomes unreadable")
             return tid
 
         active = state.get("active")
+        ids: list = []
         if active is not None:
-            check_thesis(active, "active thesis", ("active",))
+            ids.append(check_thesis(
+                active, "active thesis", ("active",)))
         history = state.get("history")
         if not isinstance(history, list) or len(history) > 100000:
             gap("'history' is not a bounded list")
         for i, thesis in enumerate(history):
-            check_thesis(thesis, f"history thesis #{i}",
-                         CLOSED_THESIS_STATUSES)
-            if _epoch(thesis.get("closed_ts")) is None:
+            ids.append(check_thesis(
+                thesis, f"history thesis #{i}",
+                CLOSED_THESIS_STATUSES))
+            _closed = _epoch(thesis.get("closed_ts"))
+            if _closed is None or _closed < _epoch(
+                    thesis.get("created_ts")):
                 gap(f"history thesis #{i} closed_ts is unreadable")
+        if len(ids) != len(set(ids)):
+            gap("duplicate thesis ids")
+        # seq must cover every issued id, else the next thesis
+        # reuses an id (restore collision).
+        if ids and int(seq) < max(int(i[7:]) for i in ids):
+            gap("'seq' is behind issued thesis ids")
         if _epoch(state.get("last_emit")) is None:
             gap("'last_emit' is not an epoch timestamp")
         if _count(state.get("range_challenges")) is None:
@@ -1044,7 +1157,8 @@ class ThesisKeeper:
                 -int(assessment.get("direction") or 0)
                 if winner == "reversal" else 0),
             "winner_p": assessment.get("winner_p"),
-            "invalidation": assessment.get("invalidation") or [],
+            "invalidation": copy.deepcopy(
+                assessment.get("invalidation") or []),
             "plan": build_plan(assessment=assessment,
                                candidate=candidate,
                                playbook=playbook),
@@ -1088,9 +1202,10 @@ class ThesisKeeper:
                  "scenario": thesis.get("scenario"),
                  "direction": thesis.get("direction"),
                  "version": thesis.get("version"),
-                 "reason": reason, "thesis": thesis}
+                 "reason": reason,
+                 "thesis": copy.deepcopy(thesis)}
         if evidence is not None:
-            event["evidence"] = evidence
+            event["evidence"] = copy.deepcopy(evidence)
         return event
 
     def _orphan_event(self, events: list[dict], close_event: dict,
@@ -1116,7 +1231,8 @@ class ThesisKeeper:
             "direction": thesis.get("direction"),
             "close_status": thesis.get("status"),
             "reason": thesis.get("close_reason"),
-            "children": children, "count": len(children)})
+            "children": copy.deepcopy(children),
+            "count": len(children)})
 
     def _close_evidence(self, assessment: dict,
                         fired: list[str] | None = None,
@@ -1133,7 +1249,7 @@ class ThesisKeeper:
             "winner": assessment.get("winner"),
             "winner_p": assessment.get("winner_p"),
             "margin": assessment.get("margin"),
-            "inputs": assessment.get("inputs"),
+            "inputs": copy.deepcopy(assessment.get("inputs")),
         }
         if fired:
             evidence["triggers_fired"] = list(fired)
@@ -1232,7 +1348,7 @@ class ThesisKeeper:
             "version": self.active["version"],
             "scenario": self.active["scenario"],
             "direction": self.active["direction"],
-            "child": child}
+            "child": copy.deepcopy(child)}
 
     def child_link(self, *, playbook: str = "", direction: int = 0,
                    entry=None, stop=None) -> dict | None:
@@ -1377,7 +1493,8 @@ class ThesisKeeper:
                 "winner": winner,
                 "winner_p": assessment.get("winner_p"),
                 "margin": assessment.get("margin"),
-                "inputs": assessment.get("inputs"),
+                "inputs": copy.deepcopy(
+                    assessment.get("inputs")),
                 "facts": facts,
                 "analytical_confidence":
                     assessment.get("analytical_confidence"),
@@ -1386,7 +1503,8 @@ class ThesisKeeper:
             }
             thesis["revisions"].append({
                 "version": thesis["version"], "ts": ts,
-                "kind": "weakened", "evidence": evidence})
+                "kind": "weakened",
+                "evidence": copy.deepcopy(evidence)})
             events.append({
                 "event": "thesis_weakened", "ts": ts,
                 "thesis_id": thesis["id"],
@@ -1417,14 +1535,19 @@ class ThesisKeeper:
         # ANY entry as a registered child; junk ATR is a
         # zero tolerance (exact level), never a widening.
         atr_f = _price(atr)
+        # ATR is a gold move scale: an astronomical ATR makes
+        # tolerance match ANY entry.  Cap tolerance at 5% of
+        # the level (far beyond any real 0.25-ATR window).
         tol = CHILD_MATCH_ATR_FRACTION * atr_f if atr_f else 0.0
+        tol = min(tol, 0.05 * level)
         playbook = _name(playbook)
+        if not playbook:
+            return None  # identity needs its playbook
         for child in children:
             if not isinstance(child, dict) \
                     or _direction(child.get("direction")) != direction:
                 continue
-            if playbook and child.get("playbook") \
-                    and child["playbook"] != playbook:
+            if child.get("playbook") != playbook:
                 continue
             child_entry = _price(child.get("entry"))
             if child_entry is None:
@@ -1465,15 +1588,17 @@ class ThesisKeeper:
                         "version": self.active.get("version"),
                         "state": self.active.get("state"),
                         "registered": True,
-                        "child": child}
+                        "child": copy.deepcopy(child)}
         close = self._orphan_close \
             if isinstance(self._orphan_close, dict) else {}
         close_ts = _epoch(close.get("ts"))
         if direction and close and self._last_orphans:
-            if ts is None or (_epoch(ts) is not None
-                              and close_ts is not None
-                              and 0 <= ts - close_ts
-                              <= ORPHAN_WINDOW_SECONDS):
+            # No ts = no window proof: orphan recognition
+            # never bypasses its window (intel4c).
+            if _epoch(ts) is not None \
+                    and close_ts is not None \
+                    and 0 <= ts - close_ts \
+                    <= ORPHAN_WINDOW_SECONDS:
                 child = self._match_child(
                     self._last_orphans, playbook, direction,
                     entry, atr)
@@ -1482,7 +1607,7 @@ class ThesisKeeper:
                             "thesis_id": close.get("thesis_id"),
                             "close_status": close.get("status"),
                             "close_reason": close.get("reason"),
-                            "child": child}
+                            "child": copy.deepcopy(child)}
         if isinstance(self.active, dict) and direction \
                 and direction == _direction(
                     self.active.get("direction")):
@@ -1521,6 +1646,15 @@ class ThesisKeeper:
         if ts_f is None:
             return []
         ts = ts_f
+        # Time does not run backwards: a cycle stamped before
+        # the live thesis existed cannot close it with
+        # closed_ts < created_ts.
+        if isinstance(self.active, dict):
+            _floor = max(
+                _epoch(self.active.get("created_ts")) or 0.0,
+                _epoch(self.active.get("updated_ts")) or 0.0)
+            if ts < _floor:
+                return []
         playbook = _name(playbook)
         events = self._update_cycle(
             assessment, ts=ts, candidate=candidate,
@@ -1587,7 +1721,7 @@ class ThesisKeeper:
                         "winner_p": assessment.get("winner_p"),
                         "version": self.active["version"],
                         "state": self.active["state"],
-                        "assessment": assessment})
+                        "assessment": copy.deepcopy(assessment)})
                 self._adopt(events, candidate, playbook, ts)
                 return events
             elif winner == "range":
@@ -1644,7 +1778,8 @@ class ThesisKeeper:
                 "reason": "; ".join(
                     (assessment.get("scenarios") or [{}])[0]
                     .get("why") or []) or winner,
-                "assessment": assessment, "thesis": thesis}
+                "assessment": copy.deepcopy(assessment),
+                "thesis": copy.deepcopy(thesis)}
             if thesis["supersedes"]:
                 created["supersedes"] = thesis["supersedes"]
             events.append(created)
@@ -1660,7 +1795,7 @@ class ThesisKeeper:
                 "id", "scenario", "direction", "winner_p",
                 "created_ts", "updated_ts", "status",
                 "version", "state")},
-            "plan": self.active.get("plan"),
+            "plan": copy.deepcopy(self.active.get("plan")),
             "children_open": len(self.active.get("children")
                                  or []),
             "closed_total": len(self.history)}
