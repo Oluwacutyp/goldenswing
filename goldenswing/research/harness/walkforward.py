@@ -24,6 +24,7 @@ from .metrics import BacktestMetrics, compute_backtest, compute_relative_degrada
 from .samples import (
     ExecutionAssumptions,
     TradeSample,
+    ZeroFrictionError,
     ensure_not_zero_friction,
     exact_int,
     finite_number,
@@ -110,6 +111,23 @@ class OOSResult:
         return "\n".join(lines)
 
 
+def _ensure_sample_friction(samples, assumptions, allow, context):
+    """Bundle friction can be nonzero while a per-trade measured
+    spread of 0.0 overrides it — every such sample then trades
+    free and the E1 guard never sees it.  Same explicit opt-out."""
+    if allow:
+        return
+    free = [s.sample_id for s in samples
+            if s.friction_usd(assumptions) == 0.0]
+    if free:
+        raise ZeroFrictionError(
+            f"ZERO-FRICTION samples refused in {context}: "
+            f"{len(free)} sample(s) price at zero friction "
+            f"(e.g. {free[0]}) via per-trade spread override; "
+            "pass allow_zero_friction=True only for explicit "
+            "frictionless analytics")
+
+
 class WalkForwardEngine:
     def __init__(self, assumptions: ExecutionAssumptions,
                  min_pass_fraction: float = MIN_PASS_FRACTION) -> None:
@@ -146,6 +164,9 @@ class WalkForwardEngine:
         ensure_not_zero_friction(self.assumptions,
                                 allow=allow_zero_friction,
                                 context="WalkForwardEngine.validate")
+        _ensure_sample_friction(samples, self.assumptions,
+                                allow_zero_friction,
+                                "WalkForwardEngine.validate")
         min_needed = (n_splits + 2) * 3
         if len(samples) < min_needed:
             return WalkForwardResult(
@@ -174,6 +195,7 @@ class WalkForwardEngine:
             oos = compute_backtest(fold.oos, self.assumptions)
             ok = (val.expectancy_r > MIN_FOLD_EXPECTANCY_R
                   and oos.expectancy_r >= MIN_FOLD_EXPECTANCY_R
+                  and len(fold.train) > 0
                   and val.n > 0 and oos.n > 0)
             results.append(FoldResult(
                 fold=fold.fold, train_n=len(fold.train), val=val, oos=oos,
@@ -182,7 +204,14 @@ class WalkForwardEngine:
         avg_val = sum(f.val.expectancy_r for f in results) / len(results)
         avg_oos = sum(f.oos.expectancy_r for f in results) / len(results)
         passes = sum(1 for f in results if f.status == "PASS")
-        passed = (passes / len(results) >= self.min_pass_fraction
+        # Fewer folds than requested, or a fold emptied on any
+        # side by purge/embargo, is missing evidence — it can
+        # never average into a pass.
+        complete = (len(results) == n_splits and all(
+            f.train_n > 0 and f.val.n > 0 and f.oos.n > 0
+            for f in results))
+        passed = (complete
+                  and passes / len(results) >= self.min_pass_fraction
                   and avg_oos >= MIN_FOLD_EXPECTANCY_R)
         return WalkForwardResult(
             playbook=playbook, folds=results, passed=passed,
@@ -233,6 +262,9 @@ class OOSGate:
         ensure_not_zero_friction(self.assumptions,
                                 allow=allow_zero_friction,
                                 context="OOSGate.evaluate")
+        _ensure_sample_friction(samples, self.assumptions,
+                                allow_zero_friction,
+                                "OOSGate.evaluate")
         split = split_temporal(samples, val_frac=val_frac,
                                oos_frac=oos_frac,
                                purge_seconds=purge_seconds,
@@ -243,6 +275,11 @@ class OOSGate:
         degradation = compute_relative_degradation(train.expectancy_r,
                                                    oos.expectancy_r)
         reasons: list[str] = []
+        if train.n == 0:
+            reasons.append("train window empty after purge/embargo")
+        if val.n == 0:
+            reasons.append(
+                "validation window empty after purge/embargo")
         if oos.n == 0:
             reasons.append("OOS window empty after purge/embargo")
         if oos.expectancy_r < self.min_oos_expectancy_r:

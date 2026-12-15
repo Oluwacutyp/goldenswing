@@ -49,6 +49,33 @@ class BacktestMetrics:
             pf = finite_number(self.profit_factor)
             if pf is None or pf < 0:
                 raise ValueError("profit_factor must be finite >= 0 or None")
+        # Cross-consistency: a hand-forged bundle (wins=10,
+        # win_rate=0, expectancy=+99R on total=-5R) must not
+        # read as a measured result anywhere it is summarized.
+        def _close(a, b):
+            return abs(float(a) - float(b)) <= 1e-9 * max(
+                1.0, abs(float(a)), abs(float(b)))
+        if n == 0:
+            if wins or float(self.win_rate) or float(self.total_r) \
+                    or float(self.expectancy_r) \
+                    or self.profit_factor is not None:
+                raise ValueError("metrics n=0 but non-zero results")
+        else:
+            if not _close(self.win_rate, wins / n) \
+                    or not _close(self.expectancy_r,
+                                  float(self.total_r) / n) \
+                    or not _close(self.total_r,
+                                  float(self.gross_total_r)
+                                  - float(self.friction_r)):
+                raise ValueError("metrics internally inconsistent")
+            pf = self.profit_factor
+            if wins == 0 and pf not in (None, 0, 0.0):
+                raise ValueError("profit_factor > 0 with zero wins")
+            if wins == n and pf is not None:
+                raise ValueError(
+                    "profit_factor defined but no losing trades")
+            if wins > 0 and pf is not None and float(pf) == 0.0:
+                raise ValueError("profit_factor 0 with winning trades")
 
     def summary(self) -> str:
         pf = "n/a" if self.profit_factor is None \

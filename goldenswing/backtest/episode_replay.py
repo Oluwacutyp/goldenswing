@@ -55,8 +55,10 @@ are inputs to the replay, never replay-tunable parameters.
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,8 +78,37 @@ class HindsightError(RuntimeError):
 
 
 def _ts(value) -> pd.Timestamp:
-    t = pd.Timestamp(value)
-    return t.tz_localize("UTC") if t.tzinfo is None else t
+    """Strict stamp: Timestamp/datetime/ISO string only.  Epoch
+    numbers, bools, None/NaT and junk raise ValueError — a NaT
+    available_ts used to pass ``require`` (NaT comparisons are
+    False) and epoch 0 read as a 1970 record."""
+    if isinstance(value, pd.Timestamp):
+        t = value
+    elif isinstance(value, datetime):
+        t = pd.Timestamp(value)
+    elif isinstance(value, str) and value.strip():
+        try:
+            t = pd.Timestamp(value)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"unreadable timestamp {value!r}") from exc
+    else:
+        raise ValueError(f"unreadable timestamp {value!r}")
+    if pd.isna(t):
+        raise ValueError(f"unreadable timestamp {value!r}")
+    return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
+def _num(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
+def _pos_num(value) -> float | None:
+    v = _num(value)
+    return v if v is not None and v > 0 else None
 
 
 def _epoch(value) -> float:
@@ -85,7 +116,10 @@ def _epoch(value) -> float:
 
 
 def _iso(epoch_seconds: float) -> str:
-    return pd.Timestamp(epoch_seconds, unit="s", tz="UTC").isoformat()
+    v = _num(epoch_seconds)
+    if v is None:
+        raise ValueError("epoch_seconds must be a finite number")
+    return pd.Timestamp(v, unit="s", tz="UTC").isoformat()
 
 
 # ------------------------------------------------------------ the tape
@@ -100,25 +134,45 @@ class Tape:
     """
 
     def __init__(self, records: list[dict]):
+        if not isinstance(records, (list, tuple)):
+            raise ValueError(  # noqa: TRY004 - named refusal contract
+                "tape records must be a list of dicts")
+        copied = []
+        for r in records:
+            if not isinstance(r, dict) or "available_ts" not in r:
+                raise ValueError("tape record lacks available_ts")
+            _ts(r["available_ts"])  # strict: NaT/epoch/junk refused
+            copied.append(copy.deepcopy(r))
+        # Deep copies both ways: caller mutation after construction
+        # (or of a view) must not rewrite the tape's history.
         self._records = sorted(
-            records, key=lambda r: _ts(r["available_ts"]))
+            copied, key=lambda r: _ts(r["available_ts"]))
 
     def view(self, at) -> list[dict]:
         clock = _ts(at)
-        return [r for r in self._records
+        return [copy.deepcopy(r) for r in self._records
                 if _ts(r["available_ts"]) <= clock]
 
     def require(self, record: dict, at) -> dict:
+        if not isinstance(record, dict) \
+                or "available_ts" not in record:
+            raise ValueError("record lacks available_ts")
         if _ts(record["available_ts"]) > _ts(at):
             raise HindsightError(
                 f"record available {_ts(record['available_ts'])} "
                 f"consumed at {_ts(at)}")
-        return record
+        return copy.deepcopy(record)
 
 
 def load_episode(name: str) -> dict:
+    if not isinstance(name, str) or name not in _FILES:
+        raise ValueError(f"unknown episode {name!r}")
     path = EPISODES_DIR / _FILES[name]
-    return json.loads(path.read_text(encoding="utf-8"))
+    ep = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(ep, dict):
+        raise ValueError(  # noqa: TRY004 - named refusal contract
+            f"episode {name!r} fixture is not an object")
+    return ep
 
 
 def _row(episode: str, subject: str, stage: str, ts: str,
@@ -131,22 +185,63 @@ def _row(episode: str, subject: str, stage: str, ts: str,
 
 def forecast_records(ep: dict) -> list[dict]:
     """The episode's journaled forecasts with the four
-    timestamps separated (timestamp law)."""
+    timestamps separated (timestamp law).
+
+    Corrupt records are absent, never graded: a string close, an
+    inf up-rank or alert_fired="false" (bool() reads True) used to
+    pass through as journal fact."""
     out = []
-    for f in ep.get("forecasts") or []:
-        bar = _ts(f["bar_time"])
+    if not isinstance(ep, dict):
+        return out
+    raw = ep.get("forecasts")
+    if not isinstance(raw, (list, tuple)):
+        return out
+    for f in raw:
+        if not isinstance(f, dict):
+            continue
+        cadence = f.get("cadence")
+        close = _pos_num(f.get("close"))
+        horizons = f.get("horizons")
+        alert = f.get("alert_fired", False)
+        if not isinstance(cadence, str) or not cadence \
+                or close is None or not isinstance(horizons, dict) \
+                or not isinstance(alert, bool) \
+                or not isinstance(f.get("generated_at"), str):
+            continue
+        clean_horizons = {}
+        bad = False
+        for key, val in horizons.items():
+            if not isinstance(val, dict):
+                bad = True
+                break
+            entry = {}
+            for k2, v2 in val.items():
+                num = _num(v2)
+                if num is None:
+                    bad = True
+                    break
+                entry[k2] = num
+            if bad:
+                break
+            clean_horizons[str(key)] = entry
+        if bad or _num((clean_horizons.get("24") or {}).get("up")) is None:
+            continue
+        try:
+            bar = _ts(f.get("bar_time"))
+            avail = _ts(f.get("journal_ts"))
+        except ValueError:
+            continue
         out.append({
-            "cadence": f["cadence"],
+            "cadence": cadence,
             "forecast_bar_ts": bar.isoformat(),
             "forecast_input_cutoff_ts": (bar + pd.Timedelta(hours=1)).isoformat(),
-            "forecast_generated_ts": str(f["generated_at"]),
-            "forecast_available_ts": _ts(f["journal_ts"]).isoformat(),
-            "close": f["close"],
-            "horizons": f["horizons"],
-            "alert_fired": bool(f.get("alert_fired")),
-            "available_ts": _ts(f["journal_ts"]).isoformat()})
+            "forecast_generated_ts": f["generated_at"],
+            "forecast_available_ts": avail.isoformat(),
+            "close": close,
+            "horizons": clean_horizons,
+            "alert_fired": alert,
+            "available_ts": avail.isoformat()})
     return out
-
 
 def forecast_leg(ep: dict) -> tuple[list[dict], dict]:
     """Timestamp-law accounting for every journaled forecast,
@@ -155,12 +250,18 @@ def forecast_leg(ep: dict) -> tuple[list[dict], dict]:
     rally."""
     rows: list[dict] = []
     facts: dict = {"forecasts": forecast_records(ep)}
-    win_start = _ts(ep["window"]["start"])
+    if not isinstance(ep, dict):
+        return rows, facts
+    try:
+        win_start = _ts((ep.get("window") or {}).get("start"))
+    except ValueError:
+        return rows, facts
+    ep_name = ep.get("name") if isinstance(ep.get("name"), str) else "?"
     for rec in facts["forecasts"]:
         if _ts(rec["forecast_available_ts"]) < win_start:
             continue  # stream context before the window; facts keep all
         rows.append(_row(
-            ep["name"], f"forecast {rec['cadence']} bar {rec['forecast_bar_ts']}",
+            ep_name, f"forecast {rec['cadence']} bar {rec['forecast_bar_ts']}",
             "forecast_journaled", rec["forecast_available_ts"], "journal",
             f"bar {rec['forecast_bar_ts']} · inputs through "
             f"{rec['forecast_input_cutoff_ts']} · generated (as journaled) "
@@ -186,13 +287,30 @@ def forecast_leg(ep: dict) -> tuple[list[dict], dict]:
             tape.view("2026-11-03T18:52:00+00:00"))
         facts["visible_at_scan_0600"] = _holds(
             tape.view("2026-11-04T06:00:00+00:00"))
-        recon = next((r for r in ep.get("forecast_reconciliations") or []
-                      if r["bar_time"].startswith("2026-11-03 17:00")), None)
+        recon = next(
+            (r for r in (ep.get("forecast_reconciliations")
+                         if isinstance(
+                             ep.get("forecast_reconciliations"),
+                             (list, tuple)) else [])
+             if isinstance(r, dict)
+             and isinstance(r.get("bar_time"), str)
+             and r["bar_time"].startswith("2026-11-03 17:00")), None)
+        h24 = center["horizons"]["24"]["up"]
+        h12 = _num((center["horizons"].get("12") or {}).get("up"))
+        claim = f"24h up-rank {h24}"
+        if h12 is not None:
+            claim += f", 12h up-rank {h12}"
+        claim += " (side: up)" if h24 >= 50 else " (side: down)"
+        horizon_12 = (recon or {}).get("horizon_12")
+        if not isinstance(horizon_12, dict):
+            horizon_12 = {}
         facts["as_of_bar"] = {
-            "claim": "24h up-rank 85.1485, 12h up-rank 79.2079 (side: up)",
-            "realized_12h_run_up": (recon or {}).get("horizon_12", {}).get("run_up"),
-            "realized_12h_ret_pct": (recon or {}).get("horizon_12", {}).get("ret_pct"),
-            "reconciled_ts": (recon or {}).get("journal_ts")}
+            "claim": claim,
+            "realized_12h_run_up": _num(horizon_12.get("run_up")),
+            "realized_12h_ret_pct": _num(horizon_12.get("ret_pct")),
+            "reconciled_ts": (recon or {}).get("journal_ts")
+            if isinstance((recon or {}).get("journal_ts"), str)
+            else None}
         facts["operational"] = {
             "available_from": avail,
             "bar_close_at_availability": center["close"],
@@ -203,7 +321,7 @@ def forecast_leg(ep: dict) -> tuple[list[dict], dict]:
                     "graded as evidence the system HELD, not as a signal it "
                     "was obliged to trade."}
         rows.append(_row(
-            ep["name"], "forecast D1 bar 2026-11-03T17:00:00+00:00",
+            ep_name, "forecast D1 bar 2026-11-03T17:00:00+00:00",
             "availability_window", avail, "replay-derived",
             f"NOT consumable at bar time (journaled in restart catch-up); "
             f"operationally available from {avail} — "
@@ -220,19 +338,94 @@ def thesis_leg(ep: dict) -> tuple[list[dict], dict]:
     order.  The live journal's keeper was per-run (three
     restarts each re-created the bearish thesis and none ever
     revised it); the replay keeper persists, as the current
-    code's does across a single run's cycles."""
+    code's does across a single run's cycles.
+
+    Cycles and gate probes interleave chronologically: a probe
+    sees only assessments at or before its own timestamp (probes
+    used to run against the FINAL keeper state — hindsight), and
+    an unsorted cycle list replays in tape order, not list order.
+    Corrupt cycles/probes are absent, never fed to the keeper."""
     from goldenswing.execution.judgment_thesis import (
         ThesisConfig, ThesisKeeper)
 
     rows: list[dict] = []
     keeper = ThesisKeeper(ThesisConfig())
     events: list[dict] = []
-    for cyc in ep.get("thesis_cycles") or []:
-        ts = _epoch(cyc["record_ts"])
+    gates: list[dict] = []
+    if not isinstance(ep, dict):
+        return rows, {"events": events, "gates": gates,
+                      "status": keeper.status(), "live_events": []}
+    ep_name = ep.get("name") if isinstance(ep.get("name"), str) else "?"
+
+    def _clean_cycles():
+        raw = ep.get("thesis_cycles")
+        out = []
+        if not isinstance(raw, (list, tuple)):
+            return out
+        for cyc in raw:
+            if not isinstance(cyc, dict) \
+                    or not isinstance(cyc.get("assessment"), dict):
+                continue
+            try:
+                ts = _ts(cyc.get("record_ts"))
+            except ValueError:
+                continue
+            price = cyc.get("price")
+            if price is not None and _pos_num(price) is None:
+                continue
+            out.append((ts, cyc))
+        return sorted(out, key=lambda x: x[0])
+
+    def _clean_probes():
+        raw = ep.get("gate_probes")
+        out = []
+        if not isinstance(raw, (list, tuple)):
+            return out
+        for probe in raw:
+            if not isinstance(probe, dict) \
+                    or not isinstance(probe.get("playbook"), str) \
+                    or isinstance(probe.get("direction"), bool) \
+                    or probe.get("direction") not in (1, -1) \
+                    or _pos_num(probe.get("entry")) is None:
+                continue
+            try:
+                ts = _ts(probe.get("ts"))
+            except ValueError:
+                continue
+            out.append((ts, probe))
+        return sorted(out, key=lambda x: x[0])
+
+    steps = [(ts, 0, cyc) for ts, cyc in _clean_cycles()] + \
+        [(ts, 1, probe) for ts, probe in _clean_probes()]
+    # cycles before probes at the same instant: the assessment at
+    # time t is available to a gate decision at time t
+    steps.sort(key=lambda x: (x[0], x[1]))
+    for _step_ts, kind, item in steps:
+        if kind == 1:
+            probe = item
+            verdict = keeper.gate_check(
+                playbook=probe["playbook"],
+                direction=probe["direction"],
+                entry=float(probe["entry"]), ts=_epoch(probe["ts"]))
+            gates.append({"ts": probe["ts"],
+                          "playbook": probe["playbook"],
+                          "direction": probe["direction"],
+                          "entry": probe["entry"],
+                          "note": probe.get("note"),
+                          "verdict": verdict})
+            rows.append(_row(
+                ep_name, f"gate {probe['playbook']}", "gate_check",
+                probe["ts"], "replay-derived",
+                f"verdict={verdict.get('verdict')} thesis_id="
+                f"{verdict.get('thesis_id')} — {probe.get('note') or ''}"))
+            continue
+        cyc = item
         evs = keeper.update(
-            cyc["assessment"], ts=ts,
-            candidate=cyc.get("candidate"),
-            playbook=cyc.get("playbook") or "",
+            copy.deepcopy(cyc["assessment"]),
+            ts=_epoch(cyc["record_ts"]),
+            candidate=copy.deepcopy(cyc.get("candidate")),
+            playbook=cyc.get("playbook")
+            if isinstance(cyc.get("playbook"), str) else "",
             price=cyc.get("price"))
         for ev in evs:
             stamped = dict(ev)
@@ -240,38 +433,26 @@ def thesis_leg(ep: dict) -> tuple[list[dict], dict]:
             stamped["record_ts"] = cyc["record_ts"]
             events.append(stamped)
             rows.append(_row(
-                ep["name"], f"thesis {ev.get('thesis_id') or ''}",
-                str(ev.get("event")), cyc["record_ts"], "replay-derived",
+                ep_name, f"thesis {ev.get('thesis_id') or ''}",
+                str(ev.get("event")), cyc["record_ts"],
+                "replay-derived",
                 str(ev.get("reason") or "")[:220]))
         if not evs:
             rows.append(_row(
-                ep["name"], "thesis", "cycle_no_event",
+                ep_name, "thesis", "cycle_no_event",
                 cyc["record_ts"], "replay-derived",
                 f"assessment consumed (winner "
                 f"{cyc['assessment'].get('winner')} p="
-                f"{cyc['assessment'].get('winner_p')}); keeper journaled "
-                f"no transition — live journal recorded "
-                f"'{cyc['journal_event']}' for this cycle in run "
-                f"{cyc['run_id']}"))
-    gates: list[dict] = []
-    for probe in ep.get("gate_probes") or []:
-        verdict = keeper.gate_check(
-            playbook=probe["playbook"], direction=probe["direction"],
-            entry=probe["entry"], ts=_epoch(probe["ts"]))
-        gates.append({"ts": probe["ts"], "playbook": probe["playbook"],
-                      "direction": probe["direction"],
-                      "entry": probe["entry"], "note": probe.get("note"),
-                      "verdict": verdict})
-        rows.append(_row(
-            ep["name"], f"gate {probe['playbook']}", "gate_check",
-            probe["ts"], "replay-derived",
-            f"verdict={verdict.get('verdict')} thesis_id="
-            f"{verdict.get('thesis_id')} — {probe.get('note') or ''}"))
+                f"{cyc['assessment'].get('winner_p')}); keeper "
+                f"journaled no transition — live journal recorded "
+                f"'{cyc.get('journal_event')}' for this cycle in run "
+                f"{cyc.get('run_id')}"))
+    live = ep.get("live_thesis_journal")
     facts = {"events": events, "gates": gates,
              "status": keeper.status(),
-             "live_events": ep.get("live_thesis_journal") or []}
+             "live_events": copy.deepcopy(live)
+             if isinstance(live, (list, tuple)) else []}
     return rows, facts
-
 
 # ------------------------------------------------------ handoff leg
 
@@ -354,8 +535,21 @@ def _replay_runner(workdir: Path):
     return runner
 
 
+def _count(value, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, np.integer)) or int(value) < 1:
+        raise ValueError(f"{label} must be a positive int")
+    return int(value)
+
+
 def _flat_frame(anchor: float, last_bar_ts: str, final_close: float,
                 bars: int = 35) -> pd.DataFrame:
+    anchor_f, final_f = _pos_num(anchor), _pos_num(final_close)
+    if anchor_f is None or anchor_f <= 1.0 or final_f is None:
+        raise ValueError("flat frame anchor/final_close must be "
+                         "positive prices (anchor above its 1pt band)")
+    anchor, final_close = anchor_f, final_f
+    bars = _count(bars, "bars")
     idx = pd.date_range(end=_ts(last_bar_ts), periods=bars,
                         freq="1h")
     rows = [(anchor, anchor + 1.0, anchor - 1.0, anchor + 0.5)] * (bars - 1)
@@ -369,8 +563,13 @@ def _tape_bar(fact: dict) -> pd.DataFrame:
     """One H1 bar for an upkeep step: the journaled close fact,
     stamped with the bar it closes (fact time floored to the
     hour, minus one bar)."""
-    bar_ts = _ts(fact["ts"]).floor("1h") - pd.Timedelta(hours=1)
-    close = float(fact["close"])
+    if not isinstance(fact, dict):
+        raise ValueError(  # noqa: TRY004 - named refusal contract
+            "tape fact must be a dict")
+    bar_ts = _ts(fact.get("ts")).floor("1h") - pd.Timedelta(hours=1)
+    close = _pos_num(fact.get("close"))
+    if close is None:
+        raise ValueError("tape fact close must be a positive price")
     return pd.DataFrame(
         [(close, close, close, close)], index=[bar_ts],
         columns=["open", "high", "low", "close"])
@@ -386,10 +585,50 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
     rows: list[dict] = []
     runner = _replay_runner(workdir)
     store = runner._setup_store
-    cands = sorted(ep.get("scan_candidates") or [],
-                   key=lambda c: _ts(c["eval_ts"]))
-    tape_facts = sorted(ep.get("price_tape") or [],
-                        key=lambda f: _ts(f["ts"]))
+    def _readable_cand(c):
+        if not isinstance(c, dict) \
+                or not isinstance(c.get("playbook"), str) \
+                or not isinstance(c.get("candidate"), dict):
+            return False
+        cand = c["candidate"]
+        entry = _pos_num(cand.get("entry"))
+        stop = _pos_num(cand.get("stop"))
+        targets = cand.get("targets")
+        if isinstance(cand.get("direction"), bool) \
+                or cand.get("direction") not in (1, -1) \
+                or entry is None or stop is None \
+                or _num(cand.get("score")) is None \
+                or not isinstance(targets, (list, tuple)) \
+                or any(_pos_num(t) is None for t in targets) \
+                or (cand["direction"] == 1 and not stop < entry) \
+                or (cand["direction"] == -1 and not stop > entry):
+            return False
+        try:
+            _ts(c.get("eval_ts"))
+            _ts(c.get("last_bar_ts"))
+        except ValueError:
+            return False
+        return True
+
+    def _readable_fact(f):
+        if not isinstance(f, dict) or _pos_num(f.get("close")) is None:
+            return False
+        try:
+            _ts(f.get("ts"))
+        except ValueError:
+            return False
+        return True
+
+    raw_cands = ep.get("scan_candidates")
+    cands = sorted(
+        [c for c in raw_cands if _readable_cand(c)]
+        if isinstance(raw_cands, (list, tuple)) else [],
+        key=lambda c: _ts(c["eval_ts"]))
+    raw_tape = ep.get("price_tape")
+    tape_facts = sorted(
+        [f for f in raw_tape if _readable_fact(f)]
+        if isinstance(raw_tape, (list, tuple)) else [],
+        key=lambda f: _ts(f["ts"]))
     live = ep.get("live_setup") or {}
     finals: dict[str, dict] = {}
     seen_stages: dict[str, str] = {}
@@ -480,8 +719,14 @@ def _all_setups(store) -> list:
 # ---------------------------------------------------- hot scalp leg
 
 def _m5_frame(highs, end_open) -> pd.DataFrame:
-    idx = pd.date_range(end=end_open, periods=len(highs), freq="5min")
-    high = np.array(highs, dtype=float)
+    if not isinstance(highs, (list, tuple)) or not highs \
+            or any(_pos_num(h) is None or _pos_num(h) <= 1.1
+                   for h in highs):
+        raise ValueError("m5 highs must be positive prices above "
+                         "their derived band")
+    idx = pd.date_range(end=_ts(end_open), periods=len(highs),
+                        freq="5min")
+    high = np.array([float(h) for h in highs], dtype=float)
     close = high - 0.6
     return pd.DataFrame(
         {"open": close - 0.1, "high": high, "low": close - 0.5,
@@ -490,8 +735,14 @@ def _m5_frame(highs, end_open) -> pd.DataFrame:
 
 
 def _m1_frame(end_open, count, *, base, rng=1.5) -> pd.DataFrame:
-    idx = pd.date_range(end=end_open, periods=count, freq="1min")
-    close = np.full(count, float(base))
+    base_f, rng_f = _pos_num(base), _num(rng)
+    if base_f is None or rng_f is None or rng_f < 0 \
+            or base_f - rng_f / 2.0 <= 0:
+        raise ValueError("m1 base/rng must form positive bars")
+    count = _count(count, "count")
+    idx = pd.date_range(end=_ts(end_open), periods=count, freq="1min")
+    close = np.full(count, base_f)
+    rng = rng_f
     return pd.DataFrame(
         {"open": close.copy(), "high": close + rng / 2.0,
          "low": close - rng / 2.0, "close": close,
@@ -499,8 +750,13 @@ def _m1_frame(end_open, count, *, base, rng=1.5) -> pd.DataFrame:
 
 
 def _m15_frame(end_open, count, *, lo, hi) -> pd.DataFrame:
-    idx = pd.date_range(end=end_open, periods=count, freq="15min")
-    close = np.linspace(lo, hi, count)
+    lo_f, hi_f = _pos_num(lo), _pos_num(hi)
+    if lo_f is None or hi_f is None or min(lo_f, hi_f) <= 1.0:
+        raise ValueError("m15 lo/hi must be positive prices above "
+                         "their derived band")
+    count = _count(count, "count")
+    idx = pd.date_range(end=_ts(end_open), periods=count, freq="15min")
+    close = np.linspace(lo_f, hi_f, count)
     return pd.DataFrame(
         {"open": close - 0.2, "high": close + 1.0, "low": close - 1.0,
          "close": close, "volume": np.full(count, 100.0)}, index=idx)
@@ -519,8 +775,11 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
 
     rows: list[dict] = []
     exhibits: list[dict] = []
-    for i, ex in enumerate(ep.get("hot_scalp_exhibits") or []):
-        setup = dict(ex["setup"])
+    raw_exhibits = ep.get("hot_scalp_exhibits")
+    for i, ex in enumerate(
+            raw_exhibits if isinstance(raw_exhibits, (list, tuple))
+            else []):
+        setup = copy.deepcopy(ex["setup"])
         creation = _m5_frame(ex["creation_highs"], ex["creation_end"])
         setup["target_hierarchy"] = _target_hierarchy(
             creation, int(setup["direction"]),
@@ -539,7 +798,12 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
                               lo=ex["frames"]["M15"]["lo"],
                               hi=ex["frames"]["M15"]["hi"])}
         events: list[dict] = []
-        for tick in ex["ticks"]:
+        # ticks replay in tape order, never list order
+        ticks = sorted(
+            [t for t in ex.get("ticks") or []
+             if isinstance(t, dict)],
+            key=lambda t: _ts(t["time"]))
+        for tick in ticks:
             events.extend(engine.on_tick(
                 symbol=setup["symbol"], tick=tick, frames=frames,
                 now=tick["time"]))
@@ -572,7 +836,8 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
         rows.append(_row(
             ep["name"], ex["setup_id"],
             str(result["event"] or "no_candidate_event"),
-            ex["ticks"][-1]["time"], "replay-derived",
+            ticks[-1]["time"] if ticks else ex["creation_end"],
+            "replay-derived",
             f"hierarchy {[o['price'] for o in setup['target_hierarchy']]} · "
             f"plan {result.get('plan_kind')} · legs "
             f"{[(l['price'], l['verdict'], round(l['net_rr'], 3)) for l in result.get('legs') or []]}"))
@@ -592,34 +857,93 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
     stage by stage in the WS3 disposition vocabulary, and every
     refusal re-classified through the CURRENT funnel taxonomy
     (classify_reason -> category_for_code) — the decision-
-    accounting layer graded on the journal's own records."""
+    accounting layer graded on the journal's own records.
+
+    A fill must be proven, not approximated into existence: the
+    pair's entry/direction must be readable numbers, its open at
+    or after the signal (a pre-signal fill matched on |dt|), its
+    close at or after its open, and its R finite — a NaN entry
+    used to match any pair (NaN comparisons are False) and an
+    inf R summed straight into filled_r_sum.  Unknown decisions
+    and corrupt signals are ``unaccounted``, never fabricated
+    rejections."""
     from goldenswing.execution.funnel import (
         category_for_code, classify_reason)
 
     rows: list[dict] = []
     chains: list[dict] = []
-    pairs = list(ep.get("trade_pairs") or [])
+    if not isinstance(ep, dict):
+        return rows, {"chains": chains, "filled": 0, "rejected": 0,
+                      "accepted_unfilled": 0, "unaccounted": 0,
+                      "filled_r_sum": 0.0}
+    ep_name = ep.get("name") if isinstance(ep.get("name"), str) else "?"
+    raw_pairs = ep.get("trade_pairs")
+    pairs = list(raw_pairs) if isinstance(
+        raw_pairs, (list, tuple)) else []
+    raw_signals = ep.get("signals")
+    signals = list(raw_signals) if isinstance(
+        raw_signals, (list, tuple)) else []
     used: set[int] = set()
-    for sig in ep.get("signals") or []:
-        chain = {"playbook": sig["playbook"],
-                 "direction": sig["direction"], "entry": sig["entry"],
-                 "score": sig["score"], "ts": sig["ts"],
-                 "live_decision": sig["decision"], "stages": []}
-        chain["stages"].append(("candidate_detected", sig["ts"], "journal"))
+
+    def _pair_ok(pair, sig, sig_ts):
+        if not isinstance(pair, dict) \
+                or pair.get("playbook") != sig.get("playbook") \
+                or isinstance(pair.get("direction"), bool) \
+                or pair.get("direction") != sig.get("direction"):
+            return False
+        pair_entry = _pos_num(pair.get("entry"))
+        if pair_entry is None or abs(
+                pair_entry - float(sig["entry"])) > 2.0:
+            return False
+        if _pos_num(pair.get("exit")) is None \
+                or _num(pair.get("r_net")) is None \
+                or (pair.get("pnl_money") is not None
+                    and _num(pair.get("pnl_money")) is None):
+            return False
+        try:
+            open_ts = _ts(pair.get("open_ts"))
+            close_ts = _ts(pair.get("close_ts"))
+        except ValueError:
+            return False
+        return sig_ts <= open_ts <= sig_ts + pd.Timedelta(seconds=1800) \
+            and close_ts >= open_ts
+
+    for sig in signals:
+        if not isinstance(sig, dict):
+            chains.append({"playbook": None, "direction": None,
+                           "entry": None, "score": None, "ts": None,
+                           "live_decision": None, "stages": [],
+                           "terminal": "unaccounted"})
+            continue
+        try:
+            sig_ts = _ts(sig.get("ts"))
+        except ValueError:
+            sig_ts = None
+        readable = (
+            isinstance(sig.get("playbook"), str)
+            and not isinstance(sig.get("direction"), bool)
+            and sig.get("direction") in (1, -1)
+            and _pos_num(sig.get("entry")) is not None
+            and _num(sig.get("score")) is not None
+            and sig_ts is not None
+            and isinstance(sig.get("decision"), str))
+        chain = {"playbook": sig.get("playbook"),
+                 "direction": sig.get("direction"),
+                 "entry": sig.get("entry"), "score": sig.get("score"),
+                 "ts": sig.get("ts"),
+                 "live_decision": sig.get("decision"), "stages": []}
+        if not readable:
+            chain["terminal"] = "unaccounted"
+            chains.append(chain)
+            continue
+        chain["stages"].append(
+            ("candidate_detected", sig["ts"], "journal"))
         match = None
-        for i, pair in enumerate(pairs):
-            if i in used or pair.get("playbook") != sig["playbook"]:
-                continue
-            if pair.get("direction") != sig["direction"]:
-                continue
-            if pair.get("entry") is None or abs(
-                    float(pair["entry"]) - float(sig["entry"])) > 2.0:
-                continue
-            if pair.get("open_ts") and abs(
-                    _ts(pair["open_ts"]) - _ts(sig["ts"])).total_seconds() > 1800:
-                continue
-            match = i
-            break
+        if sig["decision"] == "accepted":
+            for i, pair in enumerate(pairs):
+                if i not in used and _pair_ok(pair, sig, sig_ts):
+                    match = i
+                    break
         if sig["decision"] == "accepted" and match is not None:
             used.add(match)
             pair = pairs[match]
@@ -629,8 +953,9 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
                 ("closed", str(pair.get("close_ts")), "journal")]
             chain["terminal"] = "filled"
             chain["outcome"] = {
-                "exit": pair.get("exit"), "r_net": pair.get("r_net"),
-                "pnl_money": pair.get("pnl_money"),
+                "exit": float(pair["exit"]),
+                "r_net": float(pair["r_net"]),
+                "pnl_money": _num(pair.get("pnl_money")),
                 "close_reason": pair.get("close_reason")}
             detail = (f"journal chain completed: filled "
                       f"{pair.get('open_ts')}, closed "
@@ -638,10 +963,6 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
                       f"({pair.get('close_reason')}), r_net "
                       f"{pair.get('r_net')}")
         elif sig["decision"] == "accepted":
-            # Accepted by the weighed judgment, but the journal
-            # carries no fill (open) record for it — the honest
-            # terminal is evaluated-and-unfilled; no fill is
-            # claimed the journal does not prove.
             chain["stages"] += [
                 ("trigger_fired", sig["ts"], "journal"),
                 ("execution_evaluated", sig["ts"], "journal")]
@@ -650,8 +971,10 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
                       "carries no open (fill) record for this "
                       "signal — evaluated, never filled, and no "
                       "fill is claimed")
-        else:
-            code = classify_reason(sig.get("reason") or "")
+        elif sig["decision"] in ("gated", "below_floor", "rejected"):
+            code = classify_reason(
+                sig.get("reason")
+                if isinstance(sig.get("reason"), str) else "")
             category = category_for_code(code, sig["decision"])
             chain["stages"].append(
                 ("rejected", sig["ts"], "journal"))
@@ -660,23 +983,32 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
             detail = (f"live decision '{sig['decision']}' — refusal "
                       f"re-classified by current funnel taxonomy as "
                       f"{code} (category {category})")
+        else:
+            chain["terminal"] = "unaccounted"
+            detail = (f"live decision '{sig['decision']}' is not a "
+                      f"known disposition — chain unaccounted, "
+                      f"never re-labelled a rejection")
         chains.append(chain)
         for stage, sts, source in chain["stages"]:
-            rows.append(_row(ep["name"],
-                             f"{sig['playbook']} @{sig['ts'][:16]}",
-                             stage, sts, source, detail if stage ==
-                             chain["stages"][-1][0] else ""))
+            rows.append(_row(
+                ep_name, f"{sig['playbook']} @{str(sig['ts'])[:16]}",
+                stage, sts, source,
+                detail if stage == chain["stages"][-1][0] else ""))
     facts = {"chains": chains,
-             "filled": sum(1 for c in chains if c["terminal"] == "filled"),
-             "rejected": sum(1 for c in chains if c["terminal"] == "rejected"),
+             "filled": sum(1 for c in chains
+                           if c["terminal"] == "filled"),
+             "rejected": sum(1 for c in chains
+                             if c["terminal"] == "rejected"),
              "accepted_unfilled": sum(
-                 1 for c in chains if c["terminal"] == "accepted_unfilled"),
+                 1 for c in chains
+                 if c["terminal"] == "accepted_unfilled"),
+             "unaccounted": sum(
+                 1 for c in chains
+                 if c["terminal"] == "unaccounted"),
              "filled_r_sum": round(sum(
-                 float(c["outcome"]["r_net"]) for c in chains
-                 if c["terminal"] == "filled"
-                 and c["outcome"].get("r_net") is not None), 4)}
+                 c["outcome"]["r_net"] for c in chains
+                 if c["terminal"] == "filled"), 4)}
     return rows, facts
-
 
 # ------------------------------------------------------- orchestration
 
@@ -829,14 +1161,16 @@ def _verdicts(result: dict) -> dict:
                 f"{fc['as_of_bar']['realized_12h_run_up']}pts)")}
     if "signals" in legs:
         s = legs["signals"]
-        total = s["filled"] + s["rejected"] + s["accepted_unfilled"]
+        total = (s["filled"] + s["rejected"]
+                 + s["accepted_unfilled"] + s.get("unaccounted", 0))
         out[f"Signal chains ({result['name']})"] = {
             "verdict": "ACCOUNTED",
             "evidence": (
                 f"{total} journaled signals: {s['filled']} completed "
                 f"chains (sum r_net {s['filled_r_sum']}), "
                 f"{s['accepted_unfilled']} accepted but never filled "
-                f"in the journal, {s['rejected']} refused at the gate "
+                f"in the journal, {s.get('unaccounted', 0)} "
+                f"unaccounted, {s['rejected']} refused at the gate "
                 f"with reasons the current funnel taxonomy "
                 f"classifies — no chain ends unnamed")}
     return out
@@ -1026,8 +1360,8 @@ def render_markdown(results: list[dict]) -> str:
                          f"{c['forecast_generated_ts']} |")
             lines.append(f"| forecast_available_ts | "
                          f"{c['forecast_available_ts']} |")
-            lines.append(f"| as-of-bar (hindsight grading) | 24h up-rank "
-                         f"85.1485; realized 12h run_up "
+            lines.append(f"| as-of-bar (hindsight grading) | "
+                         f"{fc['as_of_bar']['claim']}; realized 12h run_up "
                          f"{fc['as_of_bar']['realized_12h_run_up']}pts, "
                          f"ret {fc['as_of_bar']['realized_12h_ret_pct']}% |")
             lines.append(f"| operationally available | from "

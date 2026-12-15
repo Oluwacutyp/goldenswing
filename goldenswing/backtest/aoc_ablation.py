@@ -26,9 +26,10 @@ import pandas as pd
 from ..features import FeatureEngine
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
-from .ablation import P2_FLAGS
+from .ablation import P2_FLAGS, check_families, check_peers, check_states
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
-from .validation import COMBO_A, run_config, ValResult
+from .harness import _check_run_frame, _fin, _int_ok
+from .validation import COMBO_A, ValResult, _fmt, run_config
 
 CONFIGS: list[tuple[str, frozenset | None]] = [
     ("phase2", None),
@@ -42,17 +43,31 @@ CONFIGS: list[tuple[str, frozenset | None]] = [
 def _gate_hits(df: pd.DataFrame, states, families,
                needle: str) -> tuple[int, int]:
     """How many emitted signals carried a factor containing
-    ``needle`` (diagnostic firing count for the gate)."""
+    ``needle`` (diagnostic firing count for the gate).  Forged
+    factor lists (None, non-string entries) count as no hit, never
+    a crash; an empty/non-string needle is a named refusal (it
+    would match every factor)."""
+    if not isinstance(needle, str) or not needle:
+        raise ValueError("gate needle must be a non-empty string")
+    _check_run_frame(df, 60.0)
+    check_states(df, states)
+    families = check_families(families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
         feature_families=families, **P2_FLAGS))
-    signals = detector.scan(states)
-    hits = sum(1 for s in signals
-               if any(needle in f for f in s.factors))
+    signals = detector.scan(states) or []
+    hits = 0
+    for s in signals:
+        factors = getattr(s, "factors", None)
+        if isinstance(factors, (list, tuple)) and any(
+                isinstance(f, str) and needle in f for f in factors):
+            hits += 1
     return hits, len(signals)
 
 
 def run_aoc(df: pd.DataFrame, peers: dict | None) -> dict:
+    _check_run_frame(df, 60.0)
+    check_peers(peers)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
     FeatureEngine().attach(df, featured_states, peers)
@@ -74,19 +89,37 @@ def run_aoc(df: pd.DataFrame, peers: dict | None) -> dict:
 def _row(label: str, base: ValResult, res: ValResult,
          verdict: str) -> str:
     b = res.book60
+    delta = None
+    if _fin(res.shadow60.get("avg_r")) is not None \
+            and _fin(base.shadow60.get("avg_r")) is not None:
+        delta = res.shadow60["avg_r"] - base.shadow60["avg_r"]
     return (
         f"| {label} | {res.n_signals} | {res.shadow60['n']} | "
-        f"{b['trades']} | {b['pf']:.2f} | {b['return_pct']:+.2f}% | "
-        f"{b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | "
-        f"{res.shadow60['avg_r']:+.3f} | "
-        f"{res.shadow60['avg_r'] - base.shadow60['avg_r']:+.3f} | "
-        f"{res.book50['return_pct']:+.2f}% | {verdict} |")
+        f"{b['trades']} | {_fmt(b['pf'], '.2f')} | "
+        f"{_fmt(b['return_pct'], '+.2f')}% | "
+        f"{_fmt(b['max_dd_pct'], '.2f')}% | {_fmt(b['sharpe'], '.2f')} | "
+        f"{_fmt(res.shadow60['avg_r'], '+.3f')} | "
+        f"{_fmt(delta, '+.3f')} | "
+        f"{_fmt(res.book50['return_pct'], '+.2f')}% | {verdict} |")
 
 
 def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
     from .ablation import verdict_for
+    _check_run_frame(df, 60.0)
+    if not isinstance(bundle, dict) \
+            or not isinstance(bundle.get("results"), dict) \
+            or not isinstance(bundle.get("diag"), dict):
+        raise ValueError("aoc report needs a results+diag bundle")  # noqa: TRY004
     results = bundle["results"]
     diag = bundle["diag"]
+    if any(k not in results or results[k] is None
+           for k, _ in CONFIGS):
+        raise ValueError("aoc report is missing config results")
+    counts = [_int_ok(diag.get(k)) for k in
+              ("aoc_gate_hits", "n_signals", "patterns_gate_hits")]
+    if any(c is None or c < 0 for c in counts) \
+            or counts[0] > counts[1]:
+        raise ValueError("aoc gate diagnostics are forged counts")
     base = results["combo_a"]
     anchor = results["phase2"]
     lines = [
@@ -141,11 +174,13 @@ def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
         "change per row is the detector's feature-family set.",
         "",
         "**Anchors (must reproduce):** Phase-2 baseline "
-        f"{anchor.book60['return_pct']:+.2f}% / PF "
-        f"{anchor.book60['pf']:.2f} / {anchor.book60['trades']} trades "
+        f"{_fmt(anchor.book60['return_pct'], '+.2f')}% / PF "
+        f"{_fmt(anchor.book60['pf'], '.2f')} / "
+        f"{anchor.book60['trades']} trades "
         "(BACKTEST2: +18.17% / 1.16 / 199) · Combo A "
-        f"{base.book60['return_pct']:+.2f}% / PF "
-        f"{base.book60['pf']:.2f} / {base.book60['trades']} trades "
+        f"{_fmt(base.book60['return_pct'], '+.2f')}% / PF "
+        f"{_fmt(base.book60['pf'], '.2f')} / "
+        f"{base.book60['trades']} trades "
         "(VALIDATION: +25.62% / 1.22 / 199).",
         "",
         "## Ablation — Combo A is the baseline to beat",

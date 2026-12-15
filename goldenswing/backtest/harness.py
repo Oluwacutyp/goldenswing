@@ -91,12 +91,25 @@ def _frame_arrays(df):
     is not a hold, and it is not a fill either."""
     if not isinstance(df, pd.DataFrame) or not len(df):
         return None
+    # A datetime clock that is unsorted, duplicated or NaT makes
+    # positional order a lie (future bars read as past): absent.
+    # Non-datetime indexes (positional fixtures) carry no clock claim.
+    if isinstance(df.index, pd.DatetimeIndex) and (
+            df.index.isna().any()
+            or not df.index.is_monotonic_increasing
+            or df.index.has_duplicates):
+        return None
     cols = ("open", "high", "low", "close")
     if any(c not in df.columns for c in cols) \
             or df.columns.duplicated().any():
         return None
     arrs = []
     for c in cols:
+        # String/bool/object prices are not prices: pd.to_numeric
+        # would happily coerce "100" and True into fills.
+        if not pd.api.types.is_numeric_dtype(df[c]) \
+                or pd.api.types.is_bool_dtype(df[c]):
+            return None
         try:
             arrs.append(pd.to_numeric(
                 df[c], errors="coerce").to_numpy(dtype=float))
@@ -127,11 +140,17 @@ def _signal_head(df, sig, horizon):
             or inv is None or not (0 <= t < n - 1):
         return None
     open_, _h, _l, _c, valid = arrs
-    if not valid[t + 1]:
-        return None  # corrupt entry bar: no fill price exists
+    if not valid[t] or not valid[t + 1]:
+        return None  # corrupt signal/entry bar: no signal, no fill
     entry = float(open_[t + 1])
     last = min(t + hz, n - 1)
     return arrs, t, int(d), entry, inv, last
+
+
+def _risk_ok(risk: float, entry: float) -> bool:
+    """Risk distance is a real price distance, not floating dust:
+    an epsilon stop divided cost/target into ~1e8 R."""
+    return math.isfinite(risk) and risk > max(1e-7, abs(entry) * 1e-10)
 
 
 # --------------------------------------------------------------- simulation
@@ -161,7 +180,7 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
         return None
     (open_, high, low, close, valid), t, d, entry, stop, last = head
     risk = (entry - stop) * d
-    if not math.isfinite(risk) or risk <= 0:
+    if not _risk_ok(risk, entry):
         return None  # gapped through the stop before entry: no trade
     # target: nearest pool beyond entry, 2R floor.  Pools that all sit
     # BEHIND the fill mean price already ran to target before entry —
@@ -334,16 +353,18 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     if stop0 <= 0:
         return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
-    if not math.isfinite(risk) or risk <= 0:
+    if not _risk_ok(risk, entry):
         return None
     targets = _targets(sig)
 
     # R on the actual fill: refuse when the fill collapses R below the
     # floor, plan to the first clearing target when the nearest pool is
     # sub-floor.  (1.50R is the hot-scalp conservative fallback, NOT a
-    # Nina number — see live/shared_mechanisms.R_FLOOR_NOTE.)
+    # Nina number — see live/shared_mechanisms.R_FLOOR_NOTE.)  The
+    # floor is NET: the round-trip cost is the spread term, so a
+    # 1.50R-gross target that nets 1.455R does not clear it.
     floor = assess_r_floor(entry_fill=entry, stop=stop0, direction=d,
-                           targets=targets, spread=0.0)
+                           targets=targets, spread=exits.cost)
     if floor["decision"] == "refuse":
         return None
     planned_tp1 = floor["planned_target"]
@@ -364,7 +385,7 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
         ladder = declare_ladder(entry=entry, stop=stop0, direction=d,
                                 targets=ahead)
         if ladder.tp1 is not None and \
-                (ladder.tp1 - entry) * d / risk < R_FLOOR:
+                ((ladder.tp1 - entry) * d - exits.cost) / risk < R_FLOOR:
             return None  # declared TP1 must clear the floor on the fill
     if ladder.tp1 is None or ladder.tp2 is None:
         return None
@@ -473,7 +494,7 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     if stop0 <= 0:
         return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
-    if not math.isfinite(risk) or risk <= 0:
+    if not _risk_ok(risk, entry):
         return None
     targets = _targets(sig)
 
@@ -553,13 +574,40 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
 
 
 # ----------------------------------------------------------------- metrics
+def _geometry_ok(o) -> bool:
+    """Signal/entry/exit ordering, when the outcome carries it:
+    0 <= signal <= entry <= exit.  An outcome that exits before it
+    enters is not a trade.  Bare R rows (no indices) stay measurable
+    for slice callers that only carry r_net."""
+    sig = getattr(o, "signal", None)
+    idx = _int_ok(getattr(sig, "index", None)) if sig is not None else None
+    entry = _int_ok(getattr(o, "entry_index", None))
+    exit_idx = _int_ok(getattr(o, "exit_index", None))
+    return not (
+        (sig is not None and idx is None)
+        or (hasattr(o, "entry_index") and entry is None)
+        or (hasattr(o, "exit_index") and exit_idx is None)
+        or (idx is not None and idx < 0)
+        or (entry is not None and entry < 0)
+        or (idx is not None and entry is not None and entry < idx)
+        or (entry is not None and exit_idx is not None
+            and exit_idx < entry)
+        or (idx is not None and exit_idx is not None
+            and exit_idx < idx))
+
+
 def _measurable(outcomes) -> list[tuple[float, float | None]]:
     """(r_net, hold_bars|None) for outcomes with a finite R — corrupt
-    outcomes never poison the aggregates (and never crash them)."""
+    outcomes never poison the aggregates (and never crash them).
+    The same outcome object listed twice (aliasing) counts once."""
     out = []
+    seen: set[int] = set()
     for o in outcomes or []:
+        if id(o) in seen:
+            continue
+        seen.add(id(o))
         r = _fin(getattr(o, "r_net", None))
-        if r is None:
+        if r is None or not _geometry_ok(o):
             continue
         hold = _fin(getattr(o, "hold_bars", None))
         out.append((r, hold if hold is not None and hold >= 0 else None))
@@ -617,13 +665,19 @@ def build_book(outcomes: list[Outcome], threshold: float) -> list[Outcome]:
     if th is None:
         return []
     usable = []
+    seen: set[int] = set()
     for o in outcomes or []:
+        if id(o) in seen:
+            continue  # aliased outcome is one trade, not two
+        seen.add(id(o))
         sig = getattr(o, "signal", None)
         idx = _int_ok(getattr(sig, "index", None))
         score = _fin(getattr(sig, "score", None))
         exit_idx = _int_ok(getattr(o, "exit_index", None))
         if idx is None or idx < 0 or score is None \
-                or exit_idx is None or exit_idx < idx:
+                or exit_idx is None or exit_idx < idx \
+                or _fin(getattr(o, "r_net", None)) is None \
+                or not _geometry_ok(o):
             continue
         usable.append((idx, score, exit_idx, o))
     book: list[Outcome] = []
@@ -648,7 +702,8 @@ def _check_run_frame(df, primary_threshold, thresholds=()):
         raise ValueError(
             "backtest frame needs >=2 bars on a sorted, deduplicated "
             "DatetimeIndex")
-    if _fin(primary_threshold) is None or any(
+    if not isinstance(thresholds, (tuple, list)) \
+            or _fin(primary_threshold) is None or any(
             _fin(t) is None for t in thresholds):
         raise ValueError("backtest thresholds must be finite numbers")
     span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
@@ -826,6 +881,10 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
                   confirm_window: int = 8,
                   exits: ExitConfig | None = None) -> BacktestResult2:
     years = _check_run_frame(df, primary_threshold, thresholds)
+    cw = _int_ok(confirm_window)
+    if cw is None or cw < 0:
+        raise ValueError("confirm_window must be a non-negative int")
+    confirm_window = cw
     reader = MarketReader()
     states = reader.read(df)
     detector = GoldenSwingDetector(DetectorConfig(
@@ -849,7 +908,9 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
 
     bands: list[dict] = []
     for lo_b, hi_b in BANDS:
-        sub = [o for o in outcomes if lo_b <= o.signal.score < hi_b]
+        sub = [o for o in outcomes
+               if _fin(o.signal.score) is not None
+               and lo_b <= o.signal.score < hi_b]
         st = slice_stats(sub)
         bands.append({"lo": lo_b, "hi": hi_b, **st})
 
@@ -866,8 +927,8 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
         "short_sweep": sl(lambda o: o.signal.kind == "sweep_reversal" and o.signal.direction == -1),
         "long_cont": sl(lambda o: o.signal.kind == "continuation" and o.signal.direction == 1),
         "short_cont": sl(lambda o: o.signal.kind == "continuation" and o.signal.direction == -1),
-        "sweep_gte60": sl(lambda o: o.signal.kind == "sweep_reversal" and o.signal.score >= 60.0),
-        "cont_gte60": sl(lambda o: o.signal.kind == "continuation" and o.signal.score >= 60.0),
+        "sweep_gte60": sl(lambda o: o.signal.kind == "sweep_reversal" and (_fin(o.signal.score) or 0.0) >= 60.0),
+        "cont_gte60": sl(lambda o: o.signal.kind == "continuation" and (_fin(o.signal.score) or 0.0) >= 60.0),
     }
 
     book = build_book(outcomes, primary_threshold)

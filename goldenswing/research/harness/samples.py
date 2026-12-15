@@ -30,7 +30,10 @@ def finite_number(value) -> float | None:
     reads, never coerced; numpy scalars are numbers.Real."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
     return out if math.isfinite(out) else None
 
 
@@ -277,4 +280,17 @@ def validate_samples(samples) -> list:
     out = list(samples)
     for sample in out:
         validate_trade_sample(sample)
+    # One observation, one row: a duplicated sample_id can land
+    # the SAME trade in train and OOS (and double-counts in
+    # metrics) — that is leakage, not a bigger population.
+    ids = [sample.sample_id for sample in out]
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            "duplicate sample_id in population — the same "
+            "observation must not appear twice (train/OOS leak)")
+    # Mixed naive/aware timestamps crash sorting with TypeError
+    # and, worse, compare on different clocks if coerced.
+    if out and len({_tz_aware(s.decision_ts) for s in out}) > 1:
+        raise ValueError(
+            "samples mix tz-naive and tz-aware decision_ts")
     return out

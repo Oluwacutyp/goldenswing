@@ -28,9 +28,10 @@ import pandas as pd
 
 from ..features import FeatureEngine
 from ..reader.reader import MarketReader
-from .ablation import verdict_for
+from .ablation import check_peers, verdict_for
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
-from .validation import COMBO_A, run_config
+from .harness import _check_run_frame, _fin
+from .validation import COMBO_A, _fmt, run_config
 
 GATED = ("fib_ctx", "zones_ctx", "ichimoku_ctx", "patterns_ctx",
          "footprints_ctx", "mtf_ctx")
@@ -39,6 +40,8 @@ FULL_STACK = COMBO_A | frozenset(ADDITIONS)
 
 
 def run_phase4(df: pd.DataFrame, peers: dict | None) -> dict:
+    _check_run_frame(df, 60.0)
+    check_peers(peers)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
     FeatureEngine().attach(df, featured_states, peers)
@@ -58,13 +61,18 @@ def run_phase4(df: pd.DataFrame, peers: dict | None) -> dict:
 
 def _row(label: str, base, res, verdict: str) -> str:
     b = res.book60
+    delta = None
+    if _fin(res.shadow60.get("avg_r")) is not None \
+            and _fin(base.shadow60.get("avg_r")) is not None:
+        delta = res.shadow60["avg_r"] - base.shadow60["avg_r"]
     return (
         f"| {label} | {res.n_signals} | {res.shadow60['n']} | "
-        f"{b['trades']} | {b['pf']:.2f} | {b['return_pct']:+.2f}% | "
-        f"{b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | "
-        f"{res.shadow60['avg_r']:+.3f} | "
-        f"{res.shadow60['avg_r'] - base.shadow60['avg_r']:+.3f} | "
-        f"{res.book50['return_pct']:+.2f}% | {verdict} |")
+        f"{b['trades']} | {_fmt(b['pf'], '.2f')} | "
+        f"{_fmt(b['return_pct'], '+.2f')}% | "
+        f"{_fmt(b['max_dd_pct'], '.2f')}% | {_fmt(b['sharpe'], '.2f')} | "
+        f"{_fmt(res.shadow60['avg_r'], '+.3f')} | "
+        f"{_fmt(delta, '+.3f')} | "
+        f"{_fmt(res.book50['return_pct'], '+.2f')}% | {verdict} |")
 
 
 _GATE_DOCS = """## The gates (what "used properly" means, per family)
@@ -100,6 +108,12 @@ separate passes, mirroring the MQL5 builder/manager split.
 
 def build_context_report(results: dict, df: pd.DataFrame,
                          peers_available: dict) -> str:
+    _check_run_frame(df, 60.0)
+    need = ("phase2", "combo_a", "full_stack") + ADDITIONS
+    if not isinstance(results, dict) or any(
+            k not in results or results[k] is None for k in need):
+        raise ValueError("context report needs phase2/combo_a/"
+                         "additions/full_stack results")
     base = results["combo_a"]
     anchor = results["phase2"]
     lines = [
@@ -117,11 +131,13 @@ def build_context_report(results: dict, df: pd.DataFrame,
         "feature-family set.",
         "",
         "**Anchors (must reproduce):** Phase-2 baseline "
-        f"{anchor.book60['return_pct']:+.2f}% / PF "
-        f"{anchor.book60['pf']:.2f} / {anchor.book60['trades']} trades "
+        f"{_fmt(anchor.book60['return_pct'], '+.2f')}% / PF "
+        f"{_fmt(anchor.book60['pf'], '.2f')} / "
+        f"{anchor.book60['trades']} trades "
         "(BACKTEST2: +18.17% / 1.16 / 199) · Combo A "
-        f"{base.book60['return_pct']:+.2f}% / PF "
-        f"{base.book60['pf']:.2f} / {base.book60['trades']} trades "
+        f"{_fmt(base.book60['return_pct'], '+.2f')}% / PF "
+        f"{_fmt(base.book60['pf'], '.2f')} / "
+        f"{base.book60['trades']} trades "
         "(VALIDATION: +25.62% / 1.22 / 199).",
         "",
         _GATE_DOCS,

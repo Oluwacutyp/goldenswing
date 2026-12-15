@@ -41,11 +41,24 @@ import pandas as pd
 from ..features import FeatureEngine
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
-from .ablation import P2_FLAGS
-from .data import (REPO_ROOT, fetch_series_h1, load_gold_h1, load_peer_h1,
-                   load_peers)
-from .harness import (BANDS, book_metrics, build_book, simulate_signal_v2,
-                      slice_stats)
+from .ablation import (
+    P2_FLAGS,
+    check_families,
+    check_peers,
+    check_states,
+    count_measured,
+    window_key,
+)
+from .data import REPO_ROOT, fetch_series_h1, load_gold_h1, load_peer_h1, load_peers
+from .harness import (
+    BANDS,
+    _check_run_frame,
+    _fin,
+    book_metrics,
+    build_book,
+    simulate_signal_v2,
+    slice_stats,
+)
 
 COMBO_A = frozenset({"relstr", "volume", "phases"})
 COMBO_B = frozenset({"relstr", "volume", "phases", "bollinger"})
@@ -62,6 +75,7 @@ class ValResult:
     book50: dict
     shadow60: dict
     bands: list = field(default_factory=list)
+    window: tuple | None = None   # window_key(df) the config ran on
 
 
 @dataclass
@@ -77,7 +91,15 @@ class SuiteResult:
 
 
 def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
-    """Mirror ablation._run_config exactly, plus score-band grading."""
+    """Mirror ablation._run_config exactly, plus score-band grading.
+
+    Degenerate frames (empty/one-bar/unsorted/duplicated/NaT/non-
+    datetime), states from another window, and unknown family sets
+    are named refusals — they used to crash with IndexError or run
+    on a negative span and report it as a measurement."""
+    years = _check_run_frame(df, 60.0)
+    check_states(df, states)
+    families = check_families(families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
         feature_families=families, **P2_FLAGS))
@@ -87,26 +109,26 @@ def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
         o = simulate_signal_v2(df, sig)
         if o is not None:
             outcomes.append(o)
-    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
-    years = span_days / 365.25
     bands = []
     for lo_b, hi_b in BANDS:
         st = slice_stats([o for o in outcomes
-                          if lo_b <= o.signal.score < hi_b])
+                          if _fin(o.signal.score) is not None
+                          and lo_b <= o.signal.score < hi_b])
         bands.append({"lo": lo_b, "hi": hi_b, **st})
     return ValResult(
         name=name, n_signals=len(outcomes),
         book60=book_metrics(build_book(outcomes, 60.0), years),
         book50=book_metrics(build_book(outcomes, 50.0), years),
         shadow60=slice_stats([o for o in outcomes
-                              if o.signal.score >= 60.0]),
-        bands=bands)
+                              if _fin(o.signal.score) is not None
+                              and o.signal.score >= 60.0]),
+        bands=bands, window=window_key(df))
 
 
 def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
               instrument: str, peers_note: str) -> SuiteResult:
-    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
-    years = span_days / 365.25
+    years = _check_run_frame(df, 60.0)
+    check_peers(peers)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
     FeatureEngine().attach(df, featured_states, peers)
@@ -120,21 +142,50 @@ def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
         peers_note=peers_note, results=results)
 
 
+def _measured(r: ValResult):
+    """(return_pct, max_dd_pct) when ``r`` is a measured book, else
+    None: non-finite numbers, an impossible return (<-100%) or
+    drawdown (outside [0, 100]), or present-but-tiny/forged trade
+    counts are unmeasured and cannot win."""
+    book = getattr(r, "book60", None)
+    if not isinstance(book, dict) or not count_measured(book, "trades"):
+        return None
+    ret, dd = _fin(book.get("return_pct")), _fin(book.get("max_dd_pct"))
+    if ret is None or dd is None or ret < -100.0 \
+            or not 0.0 <= dd <= 100.0:
+        return None
+    return ret, dd
+
+
 def pick_winner(a: ValResult, b: ValResult) -> ValResult:
     """Pre-declared rule: higher book-@60 return; within 1.0pp, lower
     MaxDD wins.  A config whose numbers are non-finite is unmeasured
     and cannot win (NaN return used to win by comparison-false);
-    both unmeasured keeps ``a`` — no winner is invented."""
-    from .harness import _fin
-    ra, rb = _fin(a.book60.get("return_pct")), _fin(b.book60.get("return_pct"))
-    da, db = _fin(a.book60.get("max_dd_pct")), _fin(b.book60.get("max_dd_pct"))
-    if ra is None or da is None:
-        return b if (rb is not None and db is not None) else a
-    if rb is None or db is None:
+    both unmeasured keeps ``a`` — no winner is invented.  A 1-trade
+    book cannot beat a measured one, and configs from different
+    windows are never compared (keeps ``a``)."""
+    wa, wb = getattr(a, "window", None), getattr(b, "window", None)
+    if wa is not None and wb is not None and wa != wb:
         return a
+    ma, mb = _measured(a), _measured(b)
+    if ma is None:
+        return b if mb is not None else a
+    if mb is None:
+        return a
+    (ra, da), (rb, db) = ma, mb
     if abs(ra - rb) > 1.0:
         return a if ra > rb else b
     return a if da <= db else b
+
+
+def _usable_h1(df) -> bool:
+    """A frame a suite can honestly run on: >1000 bars on a sorted,
+    deduplicated, NaT-free DatetimeIndex."""
+    return (isinstance(df, pd.DataFrame) and len(df) > 1000
+            and isinstance(df.index, pd.DatetimeIndex)
+            and not df.index.isna().any()
+            and df.index.is_monotonic_increasing
+            and not df.index.has_duplicates)
 
 
 def load_btc_h1(refresh: bool = False) -> pd.DataFrame:
@@ -143,53 +194,82 @@ def load_btc_h1(refresh: bool = False) -> pd.DataFrame:
         try:
             df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
             df.index = pd.to_datetime(df.index, utc=True)
-            if len(df) > 1000:
+            if _usable_h1(df):
                 return df
         except Exception:
             pass
     df = fetch_series_h1("BTC-USD", cache_path)
-    if df is None or len(df) == 0:
+    if not _usable_h1(df):
         raise RuntimeError("could not fetch BTC-USD hourly data")
     return df
 
 
 # ------------------------------------------------------------------ report
+def _fmt(v, spec: str) -> str:
+    """Format a measured number; non-finite reads as an em dash,
+    never 'nan'/'inf' dressed as a result (PF inf = no losses is
+    the one honest infinity and keeps its name)."""
+    f = _fin(v)
+    if f is not None:
+        return format(f, spec)
+    return "inf" if v == float("inf") else "—"
+
+
 def _suite_tables(s: SuiteResult) -> list[str]:
     lines = [
         f"### {s.label}",
         "",
         f"**{s.instrument}** — {s.bars:,} bars, {s.start} → {s.end} "
-        f"({s.years:.2f} years). {s.peers_note}",
+        f"({_fmt(s.years, '.2f')} years). {s.peers_note}",
         "",
         "| Config | Signals | Book trades | Win% | PF | Return | MaxDD | "
         "Sharpe | Book avg R | Shadow @≥60 avg R | Book@50 return |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, _ in CONFIGS:
+        if name not in (s.results or {}):
+            raise ValueError(f"suite {s.label!r} is missing config "
+                             f"{name!r}")
         r = s.results[name]
         b = r.book60
         lines.append(
             f"| {name} | {r.n_signals} | {b['trades']} | "
-            f"{b['win_rate']:.1f} | {b['pf']:.2f} | "
-            f"{b['return_pct']:+.2f}% | {b['max_dd_pct']:.2f}% | "
-            f"{b['sharpe']:.2f} | {b['avg_r']:+.3f} | "
-            f"{r.shadow60['avg_r']:+.3f} (n={r.shadow60['n']}) | "
-            f"{r.book50['return_pct']:+.2f}% |")
+            f"{_fmt(b['win_rate'], '.1f')} | {_fmt(b['pf'], '.2f')} | "
+            f"{_fmt(b['return_pct'], '+.2f')}% | "
+            f"{_fmt(b['max_dd_pct'], '.2f')}% | "
+            f"{_fmt(b['sharpe'], '.2f')} | {_fmt(b['avg_r'], '+.3f')} | "
+            f"{_fmt(r.shadow60['avg_r'], '+.3f')} "
+            f"(n={r.shadow60['n']}) | "
+            f"{_fmt(r.book50['return_pct'], '+.2f')}% |")
     lines += ["", "Score-band discrimination (shadow book — every "
               "signal standalone; backing must rank: higher band, "
               "better avg R):", ""]
     for name, _ in CONFIGS:
         r = s.results[name]
         cells = " · ".join(
-            f"{bd['lo']:.0f}–{bd['hi']:.0f}: {bd['avg_r']:+.3f}R "
+            f"{bd['lo']:.0f}–{bd['hi']:.0f}: "
+            f"{_fmt(bd['avg_r'], '+.3f')}R "
             f"(n={bd['n']})" for bd in r.bands)
         lines.append(f"- **{name}:** {cells}")
     lines.append("")
     return lines
 
 
+def _jsonable(v):
+    """Strict-JSON value: non-finite floats (PF inf on a no-loss
+    book, NaN Sharpe) become None instead of the invalid JSON
+    literals Infinity/NaN json.dumps emits by default."""
+    if isinstance(v, dict):
+        return {k: _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    if isinstance(v, float) and _fin(v) is None:
+        return None
+    return v
+
+
 def suite_to_json(s: SuiteResult) -> dict:
-    return {
+    return _jsonable({
         "label": s.label, "instrument": s.instrument, "bars": s.bars,
         "start": s.start, "end": s.end, "years": s.years,
         "results": {
@@ -199,7 +279,7 @@ def suite_to_json(s: SuiteResult) -> dict:
                 "bands": r.bands,
             } for name, r in s.results.items()
         },
-    }
+    })
 
 
 def main35(argv: list[str] | None = None) -> None:
@@ -218,6 +298,10 @@ def main35(argv: list[str] | None = None) -> None:
     a = in_sample.results["combo A {relstr, volume, phases}"]
     b = in_sample.results["combo B {A + bollinger}"]
     winner = pick_winner(a, b)
+    if _measured(winner) is None:
+        raise RuntimeError(
+            "no measured combo book in-sample (tiny/non-finite "
+            "trades) — no winner is invented")
     winner_name = winner.name
 
     silver = load_peer_h1("silver", refresh=args.refresh_data)

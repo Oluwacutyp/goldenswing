@@ -41,7 +41,6 @@ CLI:
 from __future__ import annotations
 
 import argparse
-import math
 from collections import Counter
 
 import pandas as pd
@@ -49,7 +48,38 @@ import pandas as pd
 from ..entry.validator import confirm_at_poi
 from ..live.hierarchy import STACK_TFS, TF_MINUTES, TimeframeStack, evaluate_hierarchy
 from ..live.volume import volume_features
+from .harness import _fin, _int_ok
 from .mtf12 import _summarize, load_ohlc_csv, resample_bars
+
+
+def _check_ohlc(name: str, frame) -> None:
+    """Named refusal for a frame the hierarchy cannot honestly
+    read: not a DataFrame, no DatetimeIndex, NaT/duplicated stamps,
+    missing OHLC columns, or non-finite/non-positive/non-numeric
+    OHLC (an inf high used to mint target fills, a NaN close booked
+    NaN R).  Empty is allowed only where the caller says so (M5
+    absent); geometry (body inside range) is NOT required —
+    synthetic stacks legitimately jump."""
+    if not isinstance(frame, pd.DataFrame) \
+            or not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.isna().any() \
+            or frame.index.has_duplicates:
+        raise ValueError(f"{name} frame needs bars on a deduplicated, "
+                         f"NaT-free DatetimeIndex")
+    if not len(frame):
+        return
+    cols = ("open", "high", "low", "close")
+    if any(c not in frame.columns for c in cols) \
+            or frame.columns.duplicated().any():
+        raise ValueError(f"{name} frame is missing OHLC columns")
+    for c in cols:
+        if frame[c].dtype.kind not in "fiu":
+            raise ValueError(f"{name} {c} is not numeric")
+        vals = frame[c].to_numpy(dtype=float)
+        if not (pd.notna(vals).all()
+                and (vals > 0).all()
+                and (vals != float("inf")).all()):
+            raise ValueError(f"{name} {c} has corrupt bars")
 
 
 def _resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
@@ -87,12 +117,14 @@ def build_hierarchy_frames(h1: pd.DataFrame, m15: pd.DataFrame,
     ``PRODUCTION_STAMPS`` and ``hierarchy.evaluate_hierarchy``.
     """
     for name, frame in (("H1", h1), ("M15", m15), ("M5", m5)):
-        if frame is not None and (not isinstance(frame, pd.DataFrame)
-                                  or not len(frame)
-                                  or not isinstance(
-                                      frame.index, pd.DatetimeIndex)):
-            raise ValueError(
-                f"{name} frame needs bars on a DatetimeIndex")
+        if frame is not None:
+            if not isinstance(frame, pd.DataFrame) or not len(frame):
+                raise ValueError(
+                    f"{name} frame needs bars on a DatetimeIndex")
+            _check_ohlc(name, frame)
+    tz = {str(f.index.tz) for f in (h1, m15, m5) if f is not None}
+    if len(tz) > 1:
+        raise ValueError(f"hierarchy frames mix timezones: {sorted(tz)}")
     h1 = h1[~h1.index.duplicated(keep="last")].sort_index()
     m15 = m15[~m15.index.duplicated(keep="last")].sort_index()
     frames: dict[str, pd.DataFrame] = {"H1": h1}
@@ -105,17 +137,24 @@ def build_hierarchy_frames(h1: pd.DataFrame, m15: pd.DataFrame,
     for tf in ("H1", "M15", "M5"):
         if tf in frames:
             frames[tf].attrs.setdefault("stamp", "open")
-    # Intersection window across all supplied frames.
+    # Intersection window across all supplied frames.  A disjoint
+    # or degenerate intersection used to return all-empty frames
+    # that crashed (or silently evaluated nothing) downstream.
     nonempty = {tf: f for tf, f in frames.items() if len(f)}
     if not nonempty:
         raise ValueError("no usable bars in any hierarchy frame")
     start = max(f.index[0] for f in nonempty.values())
     end = min(f.index[-1] for f in nonempty.values())
+    if start > end:
+        raise ValueError("hierarchy frames do not overlap in time")
     out = {}
     for tf, f in frames.items():
         sliced = f.loc[(f.index >= start) & (f.index <= end)]
         sliced.attrs.update(f.attrs)
         out[tf] = sliced
+    empty = [tf for tf, f in out.items() if not len(f)]
+    if empty:
+        raise ValueError(f"hierarchy intersection leaves {empty} empty")
     return out
 
 
@@ -166,7 +205,10 @@ def _amd_phases(h1: pd.DataFrame) -> list[str]:
         from ..reader.reader import MarketReader
         states = MarketReader().read(h1)
         out = phases_compute(h1, states, FeatureConfig())
-        return [str(p.phase) for p in out]
+        phases = [str(p.phase) for p in out]
+        if len(phases) != len(h1):
+            return ["unknown"] * len(h1)
+        return phases
     except Exception:
         return ["unknown"] * len(h1)
 
@@ -247,10 +289,40 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
     stats, per-timeframe contribution, and the per-bar verdict log
     (``verdicts``) the live/backtest parity test reads.
     """
+    if not isinstance(frames, dict):
+        raise ValueError("frames must be a dict of TF frames")  # noqa: TRY004
     missing = [tf for tf in STACK_TFS if tf not in frames]
     if missing:
         raise ValueError(f"missing frames for TFs {missing}; call "
                          f"build_hierarchy_frames first")
+    # Degenerate economics used to book trades anyway: NaN/negative
+    # cost minted or poisoned R, negative balance sign-flipped the
+    # dollar ledger, time_stop<=0 exited before entry, window<=0
+    # evaluated on empty stacks, max_bars<0 silently truncated.
+    bal, risk_f, cost_f = (_fin(start_balance), _fin(risk_pct),
+                           _fin(cost_per_oz))
+    if bal is None or bal <= 0:
+        raise ValueError("start_balance must be a positive number")
+    if risk_f is None or not 0.0 < risk_f <= 1.0:
+        raise ValueError("risk_pct must be in (0, 1]")
+    if cost_f is None or cost_f < 0:
+        raise ValueError("cost_per_oz must be a non-negative number")
+    for label, v in (("swing_n", swing_n),
+                     ("time_stop_bars", time_stop_bars),
+                     ("window", window)):
+        if _int_ok(v) is None or _int_ok(v) < 1:
+            raise ValueError(f"{label} must be a positive integer")
+    if max_bars is not None and (_int_ok(max_bars) is None
+                                 or _int_ok(max_bars) < 1):
+        raise ValueError("max_bars must be a positive integer or None")
+    if stamps is not None and (not isinstance(stamps, dict) or any(
+            k not in STACK_TFS or v not in ("open", "close")
+            for k, v in stamps.items())):
+        raise ValueError("stamps must map stack TFs to open/close")
+    for tf in STACK_TFS:
+        _check_ohlc(tf, frames[tf])
+        if tf != "M5" and not len(frames[tf]):
+            raise ValueError(f"{tf} frame is empty")
     h1 = frames["H1"].sort_index()
     if max_bars is not None:
         h1 = h1.iloc[:max_bars]
@@ -292,13 +364,16 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
             qm_touch=_latest_qm_touch(qm_touches, asof),
             swing_n=swing_n, window=window, stamps=stamps)
         evaluated += 1
+        if not isinstance(verdict, dict):
+            verdict = {"allowed": False, "blocked_leg": "degenerate",
+                       "direction": 0}
         # MT5 volume on the trigger frame (same helper as live).
         vol = volume_features(stack_frames["H1"])
         verdicts.append({
             "i": int(i), "ts": asof.isoformat(),
-            "allowed": bool(verdict["allowed"]),
-            "blocked_leg": verdict["blocked_leg"],
-            "direction": int(verdict["direction"]),
+            "allowed": verdict.get("allowed") is True,
+            "blocked_leg": verdict.get("blocked_leg"),
+            "direction": _int_ok(verdict.get("direction")) or 0,
             "entry_clock": verdict.get("entry_clock"),
             "session": (verdict.get("session") or {}).get("session"),
             "killzone": (verdict.get("session") or {}).get("killzone"),
@@ -308,26 +383,39 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
             "volume_ratio": vol.get("volume_ratio"),
             "volume_confirms": vol.get("volume_confirms"),
         })
-        if not verdict["allowed"]:
-            gate_counts[verdict["blocked_leg"]] += 1
+        if verdict.get("allowed") is not True:
+            gate_counts[verdict.get("blocked_leg")] += 1
             i += 1
             continue
         gate_counts["passed"] += 1
         # Enter at the NEXT bar's open, only if still inside the POI.
+        # A degenerate verdict (NaN stop/band/target, direction not
+        # +/-1) books nothing: NaN risk used to pass ``risk <= 0``
+        # by comparison-false and book NaN R.
         fill = float(opens[i + 1])
-        band = verdict["zone"]
-        if not (band["bottom"] <= fill <= band["top"]):
+        band = verdict.get("zone") or {}
+        d = verdict.get("direction")
+        stop = _fin(verdict.get("stop"))
+        pool = _fin(verdict.get("target"))
+        bottom, top, level = (_fin(band.get("bottom")),
+                              _fin(band.get("top")),
+                              _fin(band.get("level")))
+        if d not in (1, -1) or isinstance(d, bool) or stop is None \
+                or pool is None or bottom is None or top is None \
+                or level is None or bottom > top:
+            skipped_bad_stop += 1
+            i += 1
+            continue
+        d = int(d)
+        if not (bottom <= fill <= top):
             skipped_gap += 1
             i += 1
             continue
-        stop = float(verdict["stop"])
-        d = int(verdict["direction"])
         risk = (fill - stop) * d
         if risk <= 0:
             skipped_bad_stop += 1
             i += 1
             continue
-        pool = float(verdict["target"])
         target = pool if (pool - fill) * d >= 2.0 * risk \
             else fill + d * 2.0 * risk
 
@@ -349,8 +437,7 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
             # Causal context: entry-TF bars up to the signal H1
             # close only — structure shapes must not see the future.
             ctx = eframe[eframe.index <= h1_close]
-            ann = confirm_at_poi(composing, d,
-                                 band["bottom"], band["top"],
+            ann = confirm_at_poi(composing, d, bottom, top,
                                  context=ctx)
             candle_confirmed = bool(ann.confirmed)
             candle_shape = ann.shape
@@ -396,7 +483,7 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
             "amd_phase": verdict.get("amd_phase"),
             "qm_status": verdict.get("qm", {}).get("status"),
             "hold_bars": int(exit_idx - i),
-            "zone_level": float(band["level"]),
+            "zone_level": float(level),
             "trigger": verdict.get("trigger"),
             "candle_confirmed": candle_confirmed,
             "candle_shape": candle_shape,
@@ -444,12 +531,20 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
 
 
 # ------------------------------------------------------------------ report
+def _fmt(v, spec: str) -> str:
+    f = _fin(v)
+    if f is not None:
+        return format(f, spec)
+    return "inf" if v == float("inf") else "—"
+
+
 def _row(label: str, s: dict) -> str:
-    pf = "inf" if math.isinf(s["profit_factor"]) else f"{s['profit_factor']:.2f}"
-    return (f"| {label} | {s['total_trades']} | {s['win_rate']:.1f} | "
-            f"{s['total_R']:+.2f} | {s['avg_R']:+.3f} | "
-            f"{s['max_drawdown_R']:.2f} | {pf} | "
-            f"${s['dollar_pnl']:+.2f} |")
+    return (f"| {label} | {s['total_trades']} | "
+            f"{_fmt(s['win_rate'], '.1f')} | "
+            f"{_fmt(s['total_R'], '+.2f')} | {_fmt(s['avg_R'], '+.3f')} | "
+            f"{_fmt(s['max_drawdown_R'], '.2f')} | "
+            f"{_fmt(s['profit_factor'], '.2f')} | "
+            f"${_fmt(s['dollar_pnl'], '+.2f')} |")
 
 
 def format_report(result: dict) -> str:
@@ -465,10 +560,11 @@ def format_report(result: dict) -> str:
         f"{result['skipped_gap_out_of_poi']}, skipped (bad stop): "
         f"{result['skipped_bad_stop']}.",
         "",
-        f"**Balance:** ${result['start_balance']:.2f} | "
-        f"**Risk:** {result['risk_pct']:.1%} = "
-        f"${result['risk_money']:.2f}/trade (fixed, no compounding) | "
-        f"**Cost:** ${result['cost_per_oz']:.2f}/oz.",
+        f"**Balance:** ${_fmt(result['start_balance'], '.2f')} | "
+        f"**Risk:** {_fmt(result['risk_pct'], '.1%')} = "
+        f"${_fmt(result['risk_money'], '.2f')}/trade "
+        f"(fixed, no compounding) | "
+        f"**Cost:** ${_fmt(result['cost_per_oz'], '.2f')}/oz.",
         "",
         "| Slice | Trades | Win% | Total R | Avg R | MaxDD R | PF | $ P&L |",
         "|---|---|---|---|---|---|---|---|",
@@ -484,7 +580,7 @@ def format_report(result: dict) -> str:
     for leg, count in sorted(result["gate_counts"].items(),
                              key=lambda kv: -kv[1]):
         pct = result["gate_block_rate"].get(leg, 0.0)
-        lines.append(f"| {leg} | {count} | {pct:.1f}% |")
+        lines.append(f"| {leg} | {count} | {_fmt(pct, '.1f')}% |")
     lines += [
         "",
         "``passed`` counts bars where every leg passed (a trade then "

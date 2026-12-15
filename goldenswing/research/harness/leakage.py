@@ -59,6 +59,15 @@ def assert_no_outcome_leakage(train: list[TradeSample],
     for s in train:
         if (s.decision_ts.tzinfo is None) != (boundary.tzinfo is None):
             raise ValueError("boundary tz mismatch with samples")
+        if s.decision_ts > boundary:
+            # Decided after the boundary: future information in
+            # the train set outright (the crossing check below
+            # alone let it through).
+            raise ValueError(
+                f"Leakage violation in {label}: sample "
+                f"{s.sample_id} decided "
+                f"{s.decision_ts.isoformat()} after boundary "
+                f"{boundary.isoformat()}")
         if s.decision_ts <= boundary < s.outcome_ts:
             raise ValueError(
                 f"Leakage violation in {label}: sample {s.sample_id} "
@@ -210,7 +219,11 @@ def assert_causal(feature_fn: Callable[[pd.DataFrame], pd.DataFrame],
                         f"is {a!r} on full bars but {b!r} truncated "
                         f"at {t} (non-finite/junk feature value)")
                 continue
-            if a != b:
+            try:
+                equal = bool(a == b)
+            except (TypeError, ValueError):
+                equal = a is b
+            if not equal:
                 raise AssertionError(
                     f"causality leak: column {col!r} at bar {t} is "
                     f"{a!r} on full bars but {b!r} truncated at {t}")

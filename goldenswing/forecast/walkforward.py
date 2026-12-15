@@ -38,8 +38,17 @@ STEP = 500             # test block size / retrain cadence
 MODEL_NAMES = ("gbm", "logreg", "extratrees")
 
 
+def _check_seed(seed) -> int:
+    if isinstance(seed, bool) or not isinstance(
+            seed, (int, np.integer)) or not 0 <= int(seed) < 2 ** 32:
+        raise ValueError(
+            f"seed must be an int in [0, 2**32), got {seed!r}")
+    return int(seed)
+
+
 def make_models(seed: int = 0) -> dict:
     """Fresh model instances (one set per direction per fold)."""
+    seed = _check_seed(seed)
     from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier
     from sklearn.impute import SimpleImputer
     from sklearn.linear_model import LogisticRegression
@@ -99,7 +108,24 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
         raise ValueError(
             f"make_folds: label_known shape {known.shape} does "
             f"not align with n={n}")
-    known = known.astype(bool)
+    # astype(bool) read NaN and 2 as "known" — rows whose label
+    # is NOT known then trained/tested as if it were.  Only a
+    # real bool mask (or exact 0/1) is a known-label mask.
+    if known.dtype == bool:
+        pass
+    elif np.issubdtype(known.dtype, np.number) \
+            and not np.issubdtype(known.dtype, np.complexfloating):
+        vals = known.astype(float)
+        if not np.all(np.isfinite(vals)) \
+                or not np.all((vals == 0.0) | (vals == 1.0)):
+            raise ValueError(
+                "make_folds: label_known must be bool or exact "
+                "0/1 — NaN/other values are unknown, not known")
+        known = vals.astype(bool)
+    else:
+        raise ValueError(
+            f"make_folds: label_known dtype {known.dtype} is "
+            "not a bool mask")
     folds: list[Fold] = []
     start = int(initial_train)
     k = 0
@@ -135,11 +161,44 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     ``labels`` columns ``y_up`` / ``y_dn`` are float 0/1/NaN aligned
     positionally with ``X``.
     """
+    _check_seed(seed)
+    if not isinstance(X, pd.DataFrame) \
+            or not isinstance(labels, pd.DataFrame):
+        raise ValueError(  # noqa: TRY004 - domain validation
+            "run_walk_forward: X/labels must be DataFrames")
+    if X.columns.duplicated().any() \
+            or labels.columns.duplicated().any():
+        raise ValueError("run_walk_forward: duplicate columns")
+    if not {"y_up", "y_dn"} <= set(labels.columns):
+        raise ValueError("run_walk_forward: labels need y_up/y_dn")
+    if X.shape[1] == 0 or len(X) == 0:
+        raise ValueError("run_walk_forward: X has no rows/features")
+    for col in X.columns:
+        dtype = X[col].dtype
+        if dtype == bool or pd.api.types.is_complex_dtype(dtype) \
+                or not pd.api.types.is_numeric_dtype(dtype):
+            raise ValueError(
+                f"run_walk_forward: feature {col!r} dtype "
+                f"{dtype} is not plain numeric")
     n = len(X)
     if len(labels) != n:
         raise ValueError(
             f"run_walk_forward: labels ({len(labels)}) do not "
             f"align with X ({n})")
+    # Positional alignment is the contract, so the indexes must
+    # agree: a shifted/reversed index is misaligned labels, and
+    # an unsorted or duplicated time index puts future rows in
+    # the training block.
+    if not X.index.equals(labels.index):
+        raise ValueError(
+            "run_walk_forward: X/labels index mismatch — "
+            "positional alignment cannot be trusted")
+    if isinstance(X.index, pd.DatetimeIndex) and (
+            not X.index.is_monotonic_increasing
+            or X.index.has_duplicates):
+        raise ValueError(
+            "run_walk_forward: time index must be strictly "
+            "increasing (unsorted/duplicated bars leak)")
     # Non-{0,1} labels are unknown, never a third class the
     # proba column then misreads.
     y = {"up": label_array(labels["y_up"].to_numpy()),

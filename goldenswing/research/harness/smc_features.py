@@ -68,6 +68,7 @@ def smc_features(bars: pd.DataFrame, swing_n: int = SWING_N) -> pd.DataFrame:
             raise ValueError(f"bars missing required column {col!r}")
         series = bars[col]
         if series.dtype == bool \
+                or pd.api.types.is_complex_dtype(series.dtype) \
                 or not pd.api.types.is_numeric_dtype(series):
             raise ValueError(
                 f"bars column {col!r} must be numeric, got "
@@ -78,6 +79,15 @@ def smc_features(bars: pd.DataFrame, swing_n: int = SWING_N) -> pd.DataFrame:
         arrays[col] = arr
     if np.any(arrays["high"] < arrays["low"]):
         raise ValueError("bars high < low")
+    if isinstance(bars.index, pd.DatetimeIndex) and (
+            not bars.index.is_monotonic_increasing
+            or bars.index.has_duplicates):
+        raise ValueError(
+            "bars time index must be strictly increasing")
+    for col in ("open", "close"):
+        if np.any(arrays[col] < arrays["low"]) \
+                or np.any(arrays[col] > arrays["high"]):
+            raise ValueError(f"bars {col} outside [low, high]")
     o, h, lo, c = (arrays["open"], arrays["high"], arrays["low"],
                    arrays["close"])
     n = len(bars)
@@ -150,4 +160,8 @@ def smc_features(bars: pd.DataFrame, swing_n: int = SWING_N) -> pd.DataFrame:
             sma = (sma_cum[t + 1] - sma_cum[t + 1 - TREND_WINDOW]) \
                 / TREND_WINDOW
             out["trend_dist_atr"][t] = (c[t] - sma) / a
+    # A decayed-to-denormal ATR divided into a real distance
+    # overflowed to inf features; corrupt = absent (NaN).
+    for col in FEATURE_COLUMNS:
+        out[col] = np.where(np.isfinite(out[col]), out[col], np.nan)
     return pd.DataFrame(out, index=bars.index)[FEATURE_COLUMNS]

@@ -41,14 +41,17 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.backtest.data import REPO_ROOT, load_gold_h1, load_peers
-from goldenswing.backtest.harness import book_metrics
+from goldenswing.backtest.harness import _fin, _int_ok, book_metrics
 from goldenswing.confluence import ConfluenceEngine
 from goldenswing.contextmap import context_levels
 from goldenswing.execution.learning import TradeJournal
 from goldenswing.execution.risk import RiskGuards
 from goldenswing.features.engine import read_and_featurize
-from goldenswing.playbooks import (FVGMidlinePlaybook, SweepReversalPlaybook,
-                                   TrendlineRetestPlaybook)
+from goldenswing.playbooks import (
+    FVGMidlinePlaybook,
+    SweepReversalPlaybook,
+    TrendlineRetestPlaybook,
+)
 from goldenswing.playbooks.base import EngineContext, Playbook
 
 PLAYBOOKS: dict[str, type[Playbook]] = {
@@ -63,6 +66,13 @@ MIN_IS_TRADES = 15
 
 def _window_book(cands: list, threshold: float, years: float) -> dict:
     # _greedy filters by signal.score >= threshold itself; no pre-filter.
+    if not isinstance(cands, (list, tuple)):
+        raise ValueError("window candidates must be a list")  # noqa: TRY004
+    if _fin(threshold) is None:
+        raise ValueError("window threshold must be a finite number")
+    yrs = _fin(years)
+    if yrs is None or yrs <= 0:
+        raise ValueError("window years must be a positive number")
     outs = [c.outcome for c in cands]
     book = ConfluenceEngine._greedy(outs, threshold)
     m = book_metrics(book, years)
@@ -70,46 +80,105 @@ def _window_book(cands: list, threshold: float, years: float) -> dict:
     return m
 
 
+def _sound_candidate(c, n_bars: int) -> bool:
+    """A candidate whose indices form a causal trade inside the
+    frame: exact int signal/entry/exit, signal == outcome signal,
+    signal <= entry <= exit < n_bars.  Forged indices used to wrap
+    (negative signal_index read the LAST bar's month — a future
+    candidate booked into an OOS window), crash (bool/string/float),
+    or attribute an IS outcome to an OOS window by index mismatch."""
+    si = _int_ok(getattr(c, "signal_index", None))
+    oc = getattr(c, "outcome", None)
+    sig = getattr(oc, "signal", None)
+    if si is None or oc is None or sig is None:
+        return False
+    if _int_ok(getattr(sig, "index", None)) != si:
+        return False
+    entry = _int_ok(getattr(oc, "entry_index", None))
+    exit_ = _int_ok(getattr(oc, "exit_index", None))
+    if entry is None or exit_ is None:
+        return False
+    return 0 <= si <= entry <= exit_ < n_bars
+
+
 def walkforward(pb: Playbook, ctx: EngineContext,
                 train_months: int = 12, step_months: int = 3,
                 ) -> list[dict]:
     """Expanding-window walk-forward.  Returns per-window dicts."""
-    if train_months <= 0 or step_months <= 0:
+    if _int_ok(train_months) is None or _int_ok(step_months) is None \
+            or train_months <= 0 or step_months <= 0:
         # step_months=0 never advances the window loop (infinite);
-        # a non-positive train window fits on nothing.
+        # a non-positive train window fits on nothing; bool/float/
+        # string/NaN months are forged parameters, not windows.
         raise ValueError(
-            f"train_months/step_months must be positive, got "
-            f"{train_months}/{step_months}")
+            f"train_months/step_months must be positive integers, "
+            f"got {train_months!r}/{step_months!r}")
+    if ctx is None or pb is None:
+        raise ValueError("walkforward needs a playbook + context")
     states, df = ctx.states, ctx.df
+    if not isinstance(df, pd.DataFrame) or len(df) < 2 \
+            or not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.isna().any() \
+            or not df.index.is_monotonic_increasing \
+            or df.index.has_duplicates:
+        raise ValueError(
+            "walkforward frame needs >=2 bars on a sorted, "
+            "deduplicated DatetimeIndex")
+    try:
+        n_states = len(states)
+    except TypeError:
+        raise ValueError("states must align 1:1 with df bars") from None
+    if states is None or n_states != len(df):
+        raise ValueError("states must align 1:1 with df bars")
+    live_th = _fin(getattr(pb, "live_threshold", None))
+    if live_th is None or live_th < 0:
+        raise ValueError("live_threshold must be a non-negative number")
+    if not isinstance(getattr(pb, "session_scope", None), str):
+        raise ValueError("session_scope must be a string")  # noqa: TRY004
     cands = pb.candidates(ctx)
+    if not isinstance(cands, (list, tuple)):
+        raise ValueError("playbook candidates must be a list")  # noqa: TRY004
     # Apply the SAME three gates the engine applies (in the same order):
     # session scope -> required-context tripwire -> hunting ground.
     # These are firing rules, not fit knobs.
     hg = pb.hunting_ground
     scoped = []
     for c in cands:
+        if not _sound_candidate(c, len(df)):
+            continue  # forged index/outcome: never booked, never crash
         if pb.session_scope != "any":
             t = c.signal_index
-            if t >= len(states) or states[t].session != pb.session_scope:
+            if states[t].session != pb.session_scope:
                 continue
-        ok, _ = pb.check_context(c, ctx)
+        try:
+            ok, _ = pb.check_context(c, ctx)
+        except Exception:  # noqa: BLE001, S112 - gate fails closed
+            continue  # a gate that cannot read the candidate fails it
         if not ok:
             continue
         if hg.excluded:
-            lv = context_levels(states, c.signal_index, c.direction)
+            try:
+                lv = context_levels(states, c.signal_index, c.direction)
+            except Exception:  # noqa: BLE001, S112 - gate fails closed
+                continue
             if any(lv.get(d) == l for d, l in hg.excluded):
                 continue
         scoped.append(c)
-    # time grid in months from the first bar
+    # time grid in months from the first bar (exact elapsed time;
+    # .days truncated partial days at window boundaries)
     t0 = df.index[0]
-    months = (df.index - t0).days / 30.44
+    months = (df.index - t0).total_seconds() / 86400.0 / 30.44
     total_months = float(months[-1])
     windows = []
     start = train_months
     rows = []
     while start < total_months - 1e-9:
         end = min(start + step_months, total_months)
-        is_c = [c for c in scoped if months[c.signal_index] < start]
+        # IS fit sees only outcomes that had EXITED before the OOS
+        # window opens: a boundary-crossing trade's r_net is future
+        # information at fit time (lookahead in the threshold fit).
+        is_c = [c for c in scoped
+                if months[c.outcome.exit_index] < start]
         oos_c = [c for c in scoped
                  if start <= months[c.signal_index] < end]
         years_oos = (end - start) / 12.0
@@ -127,6 +196,7 @@ def walkforward(pb: Playbook, ctx: EngineContext,
         rows.append({
             "is_end_mo": start, "oos": f"{start:.0f}-{end:.0f}mo",
             "is_trades": len(is_c), "fit_th": best_t,
+            "oos_years": years_oos,
             "oos_trades_fit": fit_m["trades"],
             "oos_ret_fit": fit_m["return_pct"],
             "oos_pf_fit": fit_m["pf"],
@@ -171,9 +241,19 @@ def main(argv: list[str] | None = None) -> None:
                   f"{r['oos_pf_fit']:>6.2f} | "
                   f"{r['oos_trades_fix']:>7} {r['oos_ret_fix']:>+8.2f} "
                   f"{r['oos_pf_fix']:>6.2f}")
+        # One position at a time across window boundaries too: a
+        # trade exiting in the next window cannot overlap that
+        # window's first trade in the aggregate book.
+        agg.sort(key=lambda o: o.signal.index)
+        deduped, free_from = [], -1
+        for o in agg:
+            if o.signal.index < free_from:
+                continue
+            deduped.append(o)
+            free_from = o.exit_index
+        agg = deduped
         if agg:
-            m = book_metrics(sorted(agg, key=lambda o: o.signal.index),
-                             args.step_months * len(rows) / 12.0)
+            m = book_metrics(agg, sum(r["oos_years"] for r in rows))
             print(f"aggregate OOS (IS-fit thresholds): {m['trades']} trades | "
                   f"win {m['win_rate']:.1f}% | PF {m['pf']:.2f} | "
                   f"return {m['return_pct']:+.2f}% | Sharpe {m['sharpe']:.2f}")

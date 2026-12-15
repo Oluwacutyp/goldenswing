@@ -40,6 +40,8 @@ def _harness_risk(*, fill: float, invalidation: float,
             or not _dir_ok(direction):
         return None
     d = int(direction)
+    if (fill_f - inv_f) * d <= 0:
+        return None  # invalidation already through the fill
     stop0 = inv_f - d * STOP_BUFFER_ATR * atr_f
     risk = (fill_f - stop0) * d
     if risk <= 0:
@@ -77,8 +79,11 @@ def measure_outcome(df, cand) -> dict | None:
             or realized is None or not _dir_ok(sig.direction):
         return None
     d = int(sig.direction)
-    if entry_idx < 0 or exit_idx < entry_idx \
+    if entry_idx <= sig_idx or exit_idx < entry_idx \
             or entry_idx >= len(df) or exit_idx >= len(df):
+        # Fill on/before the signal bar: the signal is known at that
+        # bar's close, so an open fill there is lookahead; a signal
+        # after the entry is a forged outcome.  Neither measures.
         return None
     arrs = _frame_arrays(df)
     if arrs is None:
@@ -114,9 +119,15 @@ def measure_outcome(df, cand) -> dict | None:
     targets = _targets(sig)
     tp1 = targets[0] if targets else None
     tp2 = targets[1] if len(targets) > 1 else None
+    if tp1 is not None and tp2 is not None \
+            and (tp2 - tp1) * d <= 0:
+        return None  # unordered targets: tp2 nearer than tp1 is corrupt
 
     def _reached(level):
-        if level is None or not len(fav_high):
+        # A wrong-side target (below a long fill) is touched by
+        # construction on every bar — never "reached".
+        if level is None or not len(fav_high) \
+                or (level - fill) * d <= 0:
             return False
         if d > 0:
             return bool((fav_high >= level).any())
@@ -147,14 +158,23 @@ def summarize_family(rows) -> dict:
     (a NaN MFE used to poison every mean); empty input aggregates
     to zeros, never a guess."""
     from .harness import _fin
+    if not isinstance(rows, (list, tuple)):
+        rows = []  # forged container: unmeasured, never a crash
     clean = []
-    for r in rows or []:
+    for r in rows:
         if not isinstance(r, dict):
             continue
         vals = {k: _fin(r.get(k)) for k in
                 ("mfe_r", "mae_r", "realized_r", "potential_r")}
         if any(v is None for v in vals.values()):
             continue
+        if vals["mfe_r"] < 0 or vals["mae_r"] < 0 \
+                or vals["potential_r"] < 0 \
+                or abs(vals["potential_r"] - vals["mfe_r"]) > 1e-9 \
+                or (r.get("tp2_reached") is True
+                    and r.get("tp1_reached") is not True):
+            continue  # forged geometry: negative excursion, potential
+            # that is not the MFE, or TP2 reached without TP1
         clean.append({**vals,
                       "tp1_reached": r.get("tp1_reached") is True,
                       "tp2_reached": r.get("tp2_reached") is True})

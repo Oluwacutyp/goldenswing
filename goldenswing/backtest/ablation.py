@@ -28,9 +28,79 @@ from ..features import FAMILIES, FeatureEngine
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
-from .harness import book_metrics, build_book, simulate_signal_v2, slice_stats
+from .harness import (
+    _check_run_frame,
+    _fin,
+    _int_ok,
+    book_metrics,
+    build_book,
+    simulate_signal_v2,
+    slice_stats,
+)
 
 P2_FLAGS = dict(require_sweep_confirmation=True, daily_veto=True)
+
+#: A verdict/winner needs a measured book on BOTH sides — the same
+#: floor walkforward fits on.  Below it the delta is noise dressed
+#: as ADDS/DILUTES (an empty baseline vs one lucky trade read ADDS).
+MIN_VERDICT_TRADES = 15
+
+
+def window_key(df) -> tuple:
+    """Identity of the data a config ran on: (start, end, bars).
+    Verdicts compare only results carrying the same key."""
+    return (str(df.index[0]), str(df.index[-1]), len(df))
+
+
+def check_families(families, *, allow_none: bool = True):
+    """Validate a feature-family set: None (features off) or a
+    non-empty set/tuple of known family names.  A bare string used
+    to iterate into one-letter 'families' and an unknown name
+    silently scored as baseline — both are named refusals now.
+    Returns the frozenset (or None)."""
+    if families is None:
+        if allow_none:
+            return None
+        raise ValueError("feature families must be named")
+    if isinstance(families, str) or not isinstance(
+            families, (set, frozenset, tuple, list)):
+        raise ValueError(f"feature families must be a set of names, "  # noqa: TRY004 - named refusal
+                         f"got {type(families).__name__}")
+    fams = list(families)
+    if not fams or len(set(fams)) != len(fams) or any(
+            not isinstance(f, str) or f not in FAMILIES for f in fams):
+        raise ValueError(f"unknown/duplicate feature families: {fams!r}")
+    return frozenset(fams)
+
+
+def check_peers(peers) -> None:
+    if peers is not None and not isinstance(peers, dict):
+        raise ValueError("peers must be a dict of frames or None")
+
+
+def check_states(df, states) -> None:
+    """States must align 1:1 with the frame they were read from —
+    signals from another window simulated on this frame's bars is
+    a comparison of different data."""
+    try:
+        n = len(states)
+    except TypeError:
+        raise ValueError("states must align 1:1 with df bars") from None
+    if states is None or n != len(df):
+        raise ValueError("states must align 1:1 with df bars")
+
+
+def count_measured(book, key: str) -> bool:
+    """True when a count field, WHEN PRESENT, is an exact int at
+    or above the verdict floor.  Absent counts are legacy results
+    (pre-window callers) and pass; present-but-tiny/forged counts
+    (bool/string/float/negative) are unmeasured."""
+    if not isinstance(book, dict):
+        return False
+    if key not in book:
+        return True
+    n = _int_ok(book.get(key))
+    return n is not None and n >= MIN_VERDICT_TRADES
 
 
 @dataclass
@@ -43,10 +113,17 @@ class ConfigResult:
     shadow60: dict        # slice_stats over outcomes with score >= 60:
                           # the per-signal quality of what a family
                           # PROMOTES into the traded region (no lock)
+    window: tuple | None = None   # window_key(df) the config ran on
 
 
 def _run_config(df: pd.DataFrame, states, years: float,
                 families: frozenset | None, name: str) -> ConfigResult:
+    _check_run_frame(df, 60.0)
+    check_states(df, states)
+    families = check_families(families)
+    yrs = _fin(years)
+    if yrs is None or yrs <= 0:
+        raise ValueError("ablation years must be a positive number")
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
         feature_families=families, **P2_FLAGS))
@@ -62,7 +139,9 @@ def _run_config(df: pd.DataFrame, states, years: float,
         book50=book_metrics(build_book(outcomes, 50.0), years),
         shadow=slice_stats(outcomes),
         shadow60=slice_stats([o for o in outcomes
-                              if o.signal.score >= 60.0]),
+                              if _fin(o.signal.score) is not None
+                              and o.signal.score >= 60.0]),
+        window=window_key(df),
     )
 
 
@@ -80,8 +159,10 @@ class AblationResult:
 
 def run_ablation(df: pd.DataFrame, peers: dict | None = None,
                  families: tuple = FAMILIES) -> AblationResult:
-    span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
-    years = span_days / 365.25
+    years = _check_run_frame(df, 60.0)
+    check_peers(peers)
+    check_families(families, allow_none=False)
+    families = tuple(families)
 
     plain_states = MarketReader().read(df)
     base = _run_config(df, plain_states, years, None, "Phase 2 baseline")
@@ -106,13 +187,31 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
 
 def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
     """Mechanical verdict from the two deltas (book return in pp,
-    shadow-@>=60 avg-R).  FEATURES.md prints the numbers beside it."""
-    from .harness import _fin
-    vals = [_fin(res.book60.get("return_pct")),
-            _fin(base.book60.get("return_pct")),
-            _fin(res.shadow60.get("avg_r")),
-            _fin(base.shadow60.get("avg_r"))]
-    if any(v is None for v in vals):
+    shadow-@>=60 avg-R).  FEATURES.md prints the numbers beside it.
+
+    UNMEASURED — never NEUTRAL/ADDS/DILUTES — when either side is
+    non-finite, carries an impossible return (<-100%: equity is
+    floored), carries present-but-tiny/forged trade counts, or ran
+    on a different window than the other side."""
+    books = [getattr(res, "book60", None), getattr(base, "book60", None),
+             getattr(res, "shadow60", None),
+             getattr(base, "shadow60", None)]
+    if any(not isinstance(b, dict) for b in books):
+        return "UNMEASURED"
+    wa, wb = getattr(base, "window", None), getattr(res, "window", None)
+    if wa is not None and wb is not None and wa != wb:
+        return "UNMEASURED"  # different windows/data: no comparison
+    if not (count_measured(books[0], "trades")
+            and count_measured(books[1], "trades")
+            and count_measured(books[2], "n")
+            and count_measured(books[3], "n")):
+        return "UNMEASURED"
+    vals = [_fin(books[0].get("return_pct")),
+            _fin(books[1].get("return_pct")),
+            _fin(books[2].get("avg_r")),
+            _fin(books[3].get("avg_r"))]
+    if any(v is None for v in vals) or vals[0] < -100.0 \
+            or vals[1] < -100.0:
         return "UNMEASURED"  # never NEUTRAL/ADDS on non-finite deltas
     d_ret = vals[0] - vals[1]
     d_shadow = vals[2] - vals[3]
@@ -123,24 +222,42 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
     return "NEUTRAL"
 
 
+def _fmt(v, spec: str) -> str:
+    f = _fin(v)
+    if f is not None:
+        return format(f, spec)
+    return "inf" if v == float("inf") else "—"
+
+
 def _row(label: str, base: ConfigResult, res: ConfigResult) -> str:
     b, r = res.book60, res.book50
+    delta = None
+    if _fin(res.shadow60.get("avg_r")) is not None \
+            and _fin(base.shadow60.get("avg_r")) is not None:
+        delta = res.shadow60["avg_r"] - base.shadow60["avg_r"]
     return (
         f"| {label} | {res.n_signals} | {res.shadow60['n']} | "
-        f"{b['trades']} | {b['pf']:.2f} | "
-        f"{b['return_pct']:+.2f}% | {b['max_dd_pct']:.2f}% | "
-        f"{b['avg_r']:+.3f} | {res.shadow60['avg_r']:+.3f} | "
-        f"{res.shadow60['avg_r'] - base.shadow60['avg_r']:+.3f} | "
-        f"{r['return_pct']:+.2f}% | {verdict_for(base, res)} |")
+        f"{b['trades']} | {_fmt(b['pf'], '.2f')} | "
+        f"{_fmt(b['return_pct'], '+.2f')}% | "
+        f"{_fmt(b['max_dd_pct'], '.2f')}% | "
+        f"{_fmt(b['avg_r'], '+.3f')} | "
+        f"{_fmt(res.shadow60['avg_r'], '+.3f')} | "
+        f"{_fmt(delta, '+.3f')} | "
+        f"{_fmt(r['return_pct'], '+.2f')}% | "
+        f"{verdict_for(base, res)} |")
 
 
 def build_features_report(r: AblationResult) -> str:
-    base = r.base
+    base = getattr(r, "base", None)
+    if base is None or getattr(r, "all_features", None) is None:
+        raise ValueError("ablation report needs base + all-features "
+                         "results")
     lines = [
         "# GoldenSwing — Feature Layer (Phase 3)",
         "",
         f"**Data:** GC=F hourly, {r.bars:,} bars, {r.start} → {r.end} "
-        f"({r.years:.2f} years). Same Phase-2 entries/exits/costs; the "
+        f"({_fmt(r.years, '.2f')} years). Same Phase-2 "
+        "entries/exits/costs; the "
         "ONLY change per row is which feature families add score "
         "backing in the detector.",
         "",
@@ -151,10 +268,13 @@ def build_features_report(r: AblationResult) -> str:
         "",
         f"## Baseline (Phase 2, features off) — book @ ≥60",
         "",
-        f"{base.book60['trades']} trades · PF {base.book60['pf']:.2f} · "
-        f"return {base.book60['return_pct']:+.2f}% · maxDD "
-        f"{base.book60['max_dd_pct']:.2f}% · shadow-@≥60 avg R "
-        f"{base.shadow60['avg_r']:+.3f} over {base.shadow60['n']} "
+        f"{base.book60['trades']} trades · PF "
+        f"{_fmt(base.book60['pf'], '.2f')} · "
+        f"return {_fmt(base.book60['return_pct'], '+.2f')}% · maxDD "
+        f"{_fmt(base.book60['max_dd_pct'], '.2f')}% · "
+        f"shadow-@≥60 avg R "
+        f"{_fmt(base.shadow60['avg_r'], '+.3f')} over "
+        f"{base.shadow60['n']} "
         "promoted signals.",
         "This MUST reproduce BACKTEST2.md (+18.17%, PF 1.16, 199 trades) "
         "— the feature layer is flag-gated off here.",

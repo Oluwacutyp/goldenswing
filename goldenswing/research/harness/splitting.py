@@ -120,6 +120,19 @@ def _embargo_after(block: list[TradeSample], boundary: datetime,
     return kept, len(block) - len(kept)
 
 
+def _drop_shared_boundary_ts(block, next_block):
+    """Drop earlier-side samples decided on the same bar as the
+    next block's first decision.  Same decision timestamp = same
+    bar's information on both sides of the boundary, whatever the
+    purge/embargo opt-outs say — a structural overlap, not a
+    window choice."""
+    if not block or not next_block:
+        return list(block), 0
+    first_next = min(s.decision_ts for s in next_block)
+    kept = [s for s in block if s.decision_ts < first_next]
+    return kept, len(block) - len(kept)
+
+
 def split_temporal(samples: list[TradeSample],
                    val_frac: float = DEFAULT_VALIDATION_FRAC,
                    oos_frac: float = DEFAULT_OOS_FRAC,
@@ -140,9 +153,18 @@ def split_temporal(samples: list[TradeSample],
     if n == 0:
         z = datetime.min
         return TemporalSplit([], [], [], z, z, z, z, z, z)
+    # Floors of 1 must not consume the population: with n=2 the
+    # old shape put one sample in validation, one in OOS and
+    # trained on nothing.  Cap each tail so train keeps >= 1
+    # whenever the population allows it.
     oos_n = max(1, round(n * oos_frac)) if oos_frac > 0 else 0
+    if val_frac > 0:
+        oos_n = min(oos_n, max(0, n - 2))
+    else:
+        oos_n = min(oos_n, max(0, n - 1))
     remaining = n - oos_n
     val_n = max(1, round(max(remaining, 0) * val_frac)) if val_frac > 0 else 0
+    val_n = min(val_n, max(0, remaining - 1))
     train_end = max(0, remaining - val_n)
     val_end = train_end + val_n
     boundary_tv = (ordered[train_end - 1].decision_ts if train_end > 0
@@ -163,6 +185,11 @@ def split_temporal(samples: list[TradeSample],
         purged += before - len(validation)
     oos, emb_oos = _embargo_after(ordered[val_end:], boundary_vo,
                                   embargo_seconds)
+    train, shared_tr = _drop_shared_boundary_ts(
+        train, ordered[train_end:])
+    validation, shared_val = _drop_shared_boundary_ts(
+        validation, ordered[val_end:])
+    purged += shared_tr + shared_val
     return TemporalSplit(
         train=train, validation=validation, oos=oos,
         train_start=ordered[0].decision_ts, train_end=boundary_tv,
@@ -220,6 +247,10 @@ def walk_forward_folds(samples: list[TradeSample], n_splits: int = 3,
             purged += before - len(validation)
         oos, emb_oos = _embargo_after(oos_block, boundary_oos,
                                       embargo_seconds)
+        train, shared_tr = _drop_shared_boundary_ts(train, val_block)
+        validation, shared_val = _drop_shared_boundary_ts(
+            validation, oos_block)
+        purged += shared_tr + shared_val
         folds.append(WalkForwardFoldSplit(
             fold=k + 1, train=train, validation=validation, oos=oos,
             train_start=ordered[0].decision_ts, train_end=boundary,

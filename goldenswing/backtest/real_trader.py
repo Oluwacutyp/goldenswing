@@ -38,6 +38,7 @@ import math
 import sys
 from collections import Counter
 
+import numpy as np
 import pandas as pd
 
 from ..live.multitf import (
@@ -50,7 +51,7 @@ from ..live.multitf import (
     find_swings,
     get_preset,
 )
-from .harness import _dir_ok, _fin, _frame_arrays, _pos
+from .harness import _dir_ok, _fin, _frame_arrays, _int_ok, _pos
 from .mtf12 import (
     TF_MINUTES,
     _closed_pos,
@@ -75,7 +76,10 @@ WINDOW = 300
 # ------------------------------------------------------------------ sessions
 def killzone_of(ts: pd.Timestamp) -> str:
     """Real killzone label from UTC hour.  Unreadable stamp reads
-    "unknown", never a fabricated session."""
+    "unknown", never a fabricated session.  Epoch numbers/bools are
+    not stamps (0 used to read as 1970 Asia)."""
+    if isinstance(ts, (bool, int, float)) or ts is None:
+        return "unknown"
     try:
         ts = pd.Timestamp(ts)
     except (ValueError, TypeError, OverflowError):
@@ -94,6 +98,33 @@ def killzone_of(ts: pd.Timestamp) -> str:
     return "Off-KZ"
 
 
+def _utc_index(frame) -> pd.DatetimeIndex | None:
+    """Frame clock in UTC, or None when it is not an honest clock
+    (non-datetime, NaT, unsorted, duplicated).  Naive stamps are
+    read as UTC (repo convention); aware stamps convert — Asia
+    pools keyed on local hour were session lookahead/mislabels."""
+    if not isinstance(frame, pd.DataFrame) \
+            or not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.isna().any() \
+            or not frame.index.is_monotonic_increasing \
+            or frame.index.has_duplicates:
+        return None
+    idx = frame.index
+    return idx.tz_convert("UTC") if idx.tz is not None \
+        else idx.tz_localize("UTC")
+
+
+def _swing_arrays(frame):
+    """(high, low) float arrays with corrupt bars masked to NaN, so
+    a corrupt extreme can never mint a swing pool/reference."""
+    arrs = _frame_arrays(frame)
+    if arrs is None:
+        return None
+    _o, highs, lows, _c, valid = arrs
+    return (np.where(valid, highs, np.nan),
+            np.where(valid, lows, np.nan))
+
+
 # ------------------------------------------------------------------ pools
 def daily_pools(trigger: pd.DataFrame) -> dict:
     """Per-date PDH/PDL + Asia (00-06 UTC) high/low, from trigger bars.
@@ -105,20 +136,19 @@ def daily_pools(trigger: pd.DataFrame) -> dict:
     Corrupt bars are absent (an inf high used to become PDH and the
     Asia pool for the next day); a frame without a datetime clock
     has no pools."""
-    if not isinstance(trigger, pd.DataFrame) or not len(trigger) \
-            or not isinstance(trigger.index, pd.DatetimeIndex):
+    idx = _utc_index(trigger)
+    if idx is None or not len(trigger):
         return {}
     arrs = _frame_arrays(trigger)
     if arrs is None:
         return {}
     _o, highs, lows, _c, valid = arrs
     out: dict = {}
-    dates = sorted(set(trigger.index.date))
+    dates = sorted(set(idx.date))
     prev_high = prev_low = None
     for d in dates:
-        mask = (trigger.index.date == d) & valid
-        asia_mask = mask & (trigger.index.hour >= 0) \
-            & (trigger.index.hour < 6)
+        mask = (idx.date == d) & valid
+        asia_mask = mask & (idx.hour >= 0) & (idx.hour < 6)
         out[d] = {
             "pdh": prev_high,
             "pdl": prev_low,
@@ -144,9 +174,9 @@ def causal_asia_arrays(trigger: pd.DataFrame
     n = len(trigger) if isinstance(trigger, pd.DataFrame) else 0
     high_out: list[float | None] = [None] * n
     low_out: list[float | None] = [None] * n
-    if not n or not isinstance(trigger.index, pd.DatetimeIndex) \
-            or not trigger.index.is_monotonic_increasing:
-        return high_out, low_out  # unsorted clock: no causal read
+    idx = _utc_index(trigger)
+    if not n or idx is None:
+        return high_out, low_out  # dishonest clock: no causal read
     arrs = _frame_arrays(trigger)
     if arrs is None:
         return high_out, low_out
@@ -154,21 +184,21 @@ def causal_asia_arrays(trigger: pd.DataFrame
     cur_date = None
     ah: float | None = None
     al: float | None = None
-    for idx, ts in enumerate(trigger.index):
+    for pos, ts in enumerate(idx):
         if pd.isna(ts):
-            high_out[idx], low_out[idx] = ah, al
+            high_out[pos], low_out[pos] = ah, al
             continue
         d = ts.date()
         if d != cur_date:
             cur_date = d
             ah = None
             al = None
-        if 0 <= ts.hour < 6 and valid[idx]:
-            h, l = float(highs[idx]), float(lows[idx])
+        if 0 <= ts.hour < 6 and valid[pos]:
+            h, l = float(highs[pos]), float(lows[pos])
             ah = h if ah is None else max(ah, h)
             al = l if al is None else min(al, l)
-        high_out[idx] = ah
-        low_out[idx] = al
+        high_out[pos] = ah
+        low_out[pos] = al
     return high_out, low_out
 
 
@@ -184,7 +214,7 @@ def find_fvgs(bars: pd.DataFrame) -> list[dict]:
     _o, highs, lows, _c, valid = arrs
     out = []
     for i in range(2, len(bars)):
-        if not (valid[i] and valid[i - 2]):
+        if not (valid[i] and valid[i - 1] and valid[i - 2]):
             continue
         if lows[i] > highs[i - 2]:
             out.append({"direction": 1, "top": float(lows[i]),
@@ -215,7 +245,9 @@ def detect_sweep(trig_win: pd.DataFrame, pools: list[float],
     _o, highs, lows, closes, valid = arrs
     n = len(trig_win)
     start = max(0, n - 20)
-    clean_pools = [p for p in (_pos(x) for x in (pools or []))
+    if not isinstance(pools, (list, tuple)):
+        return None
+    clean_pools = [p for p in (_pos(x) for x in pools)
                    if p is not None]
     best = None
     for k in range(start, n):
@@ -250,27 +282,30 @@ def detect_displacement(trig_win: pd.DataFrame, atr: float,
     arrs = _frame_arrays(trig_win)
     if arrs is None or not arrs[4][-1]:
         return None
-    last = trig_win.iloc[-1]
-    body = abs(float(last["close"]) - float(last["open"]))
-    rng = float(last["high"]) - float(last["low"])
+    o_arr, h_arr, l_arr, c_arr, _valid = arrs
+    body = abs(float(c_arr[-1]) - float(o_arr[-1]))
+    rng = float(h_arr[-1]) - float(l_arr[-1])
     if rng <= 0:
         return None
     if not (body >= 0.5 * atr or body / rng >= 0.5):
         return None
-    # recent swing on the displacement side (from bars[:-1])
-    highs, lows = find_swings(
-        trig_win["high"].to_numpy()[:-1], trig_win["low"].to_numpy()[:-1], 3)
+    # recent swing on the displacement side (from bars[:-1]);
+    # corrupt bars masked so they cannot mint the reference swing
+    masked = _swing_arrays(trig_win)
+    if masked is None:
+        return None
+    highs, lows = find_swings(masked[0][:-1], masked[1][:-1], 3)
     if direction == 1:
         if not highs:
             return None
         ref_high = highs[-1][1]
-        if not (float(last["close"]) > ref_high + 0.05 * atr):
+        if not (float(c_arr[-1]) > ref_high + 0.05 * atr):
             return None
     else:
         if not lows:
             return None
         ref_low = lows[-1][1]
-        if not (float(last["close"]) < ref_low - 0.05 * atr):
+        if not (float(c_arr[-1]) < ref_low - 0.05 * atr):
             return None
     fvgs = [f for f in find_fvgs(trig_win.tail(4)) if f["direction"] == direction]
     if not fvgs:
@@ -288,8 +323,36 @@ def limit_fill_scan(opens, highs, lows, valid, *, start, last,
     limit; short: high >= limit) — mere overlap with the POI band
     booked fills at POI mid that never traded there.  A gap open
     beyond the far band edge skips (no assumed fill, no chase);
-    a corrupt bar cannot fill.  Shared with exness12."""
-    for j in range(start, last + 1):
+    a corrupt bar cannot fill.  Shared with exness12.
+
+    Degenerate geometry refuses as a skip (``(None, True)``): a
+    negative start used to wrap to the last bar, an out-of-range
+    ``last`` crashed or filled past the data, string arrays and a
+    limit outside the POI band filled at invented prices."""
+    start_i, last_i = _int_ok(start), _int_ok(last)
+    limit_f, top_f, bot_f = _pos(limit), _pos(poi_top), _pos(poi_bottom)
+    try:
+        o = np.asarray(opens)
+        h = np.asarray(highs)
+        l = np.asarray(lows)
+        v = np.asarray(valid)
+    except (TypeError, ValueError):
+        return None, True
+    if start_i is None or last_i is None or not _dir_ok(direction) \
+            or limit_f is None or top_f is None or bot_f is None \
+            or not bot_f < top_f or not bot_f <= limit_f <= top_f \
+            or o.ndim != 1 or h.ndim != 1 or l.ndim != 1 or v.ndim != 1 \
+            or not (len(o) == len(h) == len(l) == len(v)) \
+            or o.dtype.kind not in "fiu" or h.dtype.kind not in "fiu" \
+            or l.dtype.kind not in "fiu" or v.dtype.kind != "b" \
+            or not (0 <= start_i <= last_i < len(o)):
+        return None, True
+    opens = o.astype(float)
+    highs = h.astype(float)
+    lows = l.astype(float)
+    valid = v
+    limit, poi_top, poi_bottom = limit_f, top_f, bot_f
+    for j in range(start_i, last_i + 1):
         if not valid[j]:
             continue
         if direction == 1 and opens[j] < poi_bottom:
@@ -301,6 +364,28 @@ def limit_fill_scan(opens, highs, lows, valid, *, start, last,
         if direction == -1 and highs[j] >= limit:
             return j, False
     return None, False
+
+
+def _select_target(cands, *, entry, direction, stop_dist):
+    """Nearest opposing pool ahead, or None.
+
+    The nearest pool is the cap the trade must clear: if it gives
+    < MIN_TARGET_R the setup is SKIPPED — jumping over it to a
+    farther pool booked target R through a level price had to
+    pass first.  Pools behind entry are not opposing pools."""
+    entry_f, stop_f = _pos(entry), _pos(stop_dist)
+    if entry_f is None or stop_f is None or not _dir_ok(direction) \
+            or not isinstance(cands, (list, tuple)):
+        return None
+    ahead = [p for p in (_pos(c) for c in cands)
+             if p is not None and direction * (p - entry_f) > 0]
+    if not ahead:
+        return None
+    nearest = min(ahead, key=lambda p: abs(p - entry_f))
+    if direction * (nearest - entry_f) / stop_f < MIN_TARGET_R:
+        return None
+    return float(nearest)
+
 
 def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                              preset: TimeframeConfig, *,
@@ -317,19 +402,43 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
     are fail-open (no veto), so callers that pass only
     bias/zone/trigger frames still run.
     """
+    if not isinstance(df_by_tf, dict) \
+            or not isinstance(enable_veto, bool):
+        raise ValueError(  # noqa: TRY004 - named refusal contract
+            "df_by_tf must be a dict and enable_veto "
+            "a bool (\"false\" used to enable the veto)")
+    swing_n = _int_ok(getattr(preset, "swing_n", None))
+    if swing_n is None or swing_n < 1:
+        raise ValueError("preset swing_n must be a positive int")
     missing = [tf for tf in (preset.bias_tf, preset.zone_tf,
                              preset.trigger_tf) if tf not in df_by_tf]
     if missing:
         raise ValueError(f"missing frames for TFs {missing}; call "
                          f"build_tf_frames first")
-    trigger = df_by_tf[preset.trigger_tf].sort_index()
-    zone = df_by_tf[preset.zone_tf].sort_index()
-    bias_df = df_by_tf[preset.bias_tf].sort_index()
+
+    def _prep(frame, label):
+        # Sort is honest normalization; a duplicated/NaT clock is
+        # not — same-timestamp bars are future information twice.
+        if not isinstance(frame, pd.DataFrame) \
+                or not isinstance(frame.index, pd.DatetimeIndex) \
+                or frame.index.isna().any() \
+                or frame.index.has_duplicates:
+            raise ValueError(f"{label} frame needs a deduplicated "
+                             "DatetimeIndex")
+        out = frame.sort_index().copy()
+        if _frame_arrays(out) is None:
+            raise ValueError(f"{label} frame lacks usable OHLC columns")
+        out.index = _utc_index(out)
+        return out
+
+    trigger = _prep(df_by_tf[preset.trigger_tf], "trigger")
+    zone = _prep(df_by_tf[preset.zone_tf], "zone")
+    bias_df = _prep(df_by_tf[preset.bias_tf], "bias")
     veto_dfs: dict[str, pd.DataFrame] = {}
     for vtf in (getattr(preset, "veto_tf", None),
                 getattr(preset, "veto_tf2", None)):
         if vtf and vtf in df_by_tf:
-            veto_dfs[vtf] = df_by_tf[vtf].sort_index()
+            veto_dfs[vtf] = _prep(df_by_tf[vtf], f"veto {vtf}")
     n = len(trigger)
     if n < 2:
         raise ValueError("trigger frame too short")
@@ -340,8 +449,6 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         raise ValueError(
             "start_balance/risk_pct must be positive (risk_pct <= 1) "
             "and costs finite non-negative")
-    if not isinstance(trigger.index, pd.DatetimeIndex):
-        raise ValueError("trigger frame needs a DatetimeIndex")
     risk_money = bal * rp
     pools_by_date = daily_pools(trigger)
     asia_high_causal, asia_low_causal = causal_asia_arrays(trigger)
@@ -421,8 +528,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
             i += 1
             continue
         # liquidity pools for sweep: recent swings + Asia + PDH/PDL
-        th, tl = find_swings(trig_win["high"].to_numpy(),
-                             trig_win["low"].to_numpy(), preset.swing_n)
+        _mh, _ml = _swing_arrays(trig_win) or (None, None)
+        th, tl = find_swings(_mh, _ml, preset.swing_n) \
+            if _mh is not None else ([], [])
         pool_vals: list[float] = []
         if direction == 1:
             pool_vals += [p for _, p in tl[-3:]]
@@ -504,6 +612,11 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                 i = i + 1 if shadow_blocked else filled_idx + 1
                 continue
         stop_dist = abs(entry - stop)
+        if stop_dist <= max(1e-7, abs(entry) * 1e-10) \
+                or not math.isfinite(risk_money / stop_dist):
+            rejects["stop_invalid"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
         if stop_dist > MAX_STOP_ATR * atr_t:
             rejects["stop_too_wide"] += 1
             i = i + 1 if shadow_blocked else filled_idx + 1
@@ -516,24 +629,23 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                 cands.append(dp["pdh"])
             if asia_high_causal[i] is not None:
                 cands.append(asia_high_causal[i])
-            zh, _ = find_swings(zone_win["high"].to_numpy(),
-                                zone_win["low"].to_numpy(), preset.swing_n)
+            _zh, _zl = _swing_arrays(zone_win) or (None, None)
+            zh, _ = find_swings(_zh, _zl, preset.swing_n) \
+                if _zh is not None else ([], [])
             cands += [p for _, p in zh if p > entry]
         else:
             if dp.get("pdl") is not None:
                 cands.append(dp["pdl"])
             if asia_low_causal[i] is not None:
                 cands.append(asia_low_causal[i])
-            _, zl = find_swings(zone_win["high"].to_numpy(),
-                                zone_win["low"].to_numpy(), preset.swing_n)
+            _zh, _zl = _swing_arrays(zone_win) or (None, None)
+            _, zl = find_swings(_zh, _zl, preset.swing_n) \
+                if _zh is not None else ([], [])
             cands += [p for _, p in zl if p < entry]
-        target = None
-        target_pool = None
-        for pool in sorted(cands, key=lambda p: abs(p - entry)):
-            r_pool = direction * (pool - entry) / stop_dist
-            if r_pool >= MIN_TARGET_R:
-                target, target_pool = float(pool), float(pool)
-                break
+        target = _select_target(cands, entry=entry,
+                                direction=direction,
+                                stop_dist=stop_dist)
+        target_pool = target
         if target is None:
             rejects["target_lt_1p5R"] += 1
             i = i + 1 if shadow_blocked else filled_idx + 1
@@ -564,8 +676,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                 # recent higher low (CHoCH against the position)
                 if k > filled_idx + 2:
                     w = trigger.iloc[max(0, k - 50):k + 1]
-                    _, wl = find_swings(w["high"].to_numpy(),
-                                        w["low"].to_numpy(), 3)
+                    _wh, _wl = _swing_arrays(w) or (None, None)
+                    _, wl = find_swings(_wh, _wl, 3) \
+                        if _wh is not None else ([], [])
                     if len(wl) >= 2 and closes[k] < wl[-1][1] - buf:
                         exit_price = float(closes[k])
                         exit_idx, reason = k, "structure_break"
@@ -581,8 +694,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                     break
                 if k > filled_idx + 2:
                     w = trigger.iloc[max(0, k - 50):k + 1]
-                    wh, _ = find_swings(w["high"].to_numpy(),
-                                        w["low"].to_numpy(), 3)
+                    _wh, _wl = _swing_arrays(w) or (None, None)
+                    wh, _ = find_swings(_wh, _wl, 3) \
+                        if _wh is not None else ([], [])
                     if len(wh) >= 2 and closes[k] > wh[-1][1] + buf:
                         exit_price = float(closes[k])
                         exit_idx, reason = k, "structure_break"
@@ -633,8 +747,8 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
             blocked_trades.append(trade)
             i = i + 1
             continue
-        fill_day = times[filled_idx].date()
-        daily_r[fill_day] = daily_r.get(fill_day, 0.0) + r_net
+        exit_day = times[exit_idx].date()
+        daily_r[exit_day] = daily_r.get(exit_day, 0.0) + r_net
         trades.append(trade)
         i = exit_idx
 

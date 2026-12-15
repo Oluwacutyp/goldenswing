@@ -131,7 +131,9 @@ class TripleBarrierMetrics:
 
 def _numeric_column(bars: pd.DataFrame, col: str) -> np.ndarray:
     series = bars[col]
-    if series.dtype == bool or not pd.api.types.is_numeric_dtype(series):
+    if series.dtype == bool \
+            or pd.api.types.is_complex_dtype(series.dtype) \
+            or not pd.api.types.is_numeric_dtype(series):
         raise ValueError(f"bars column {col!r} must be numeric, "
                          f"got dtype {series.dtype}")
     return series.to_numpy(dtype=float)
@@ -155,6 +157,22 @@ def _validate_bars(bars) -> None:
                 f"bars {name} must be finite positive prices")
     if np.any(highs < lows):
         raise ValueError("bars high < low")
+    # Row order IS time order for labeling: an unsorted or
+    # duplicated time index labels the future as the past.
+    if isinstance(bars.index, pd.DatetimeIndex) and (
+            not bars.index.is_monotonic_increasing
+            or bars.index.has_duplicates):
+        raise ValueError(
+            "bars time index must be strictly increasing")
+    # A close/open outside [low, high] is a corrupt bar; it
+    # minted SELL labels from a close 10x above the high.
+    if np.any(closes < lows) or np.any(closes > highs):
+        raise ValueError("bars close outside [low, high]")
+    if "open" in bars.columns:
+        opens = _numeric_column(bars, "open")
+        if not np.all(np.isfinite(opens)) or np.any(opens <= 0) \
+                or np.any(opens < lows) or np.any(opens > highs):
+            raise ValueError("bars open outside [low, high]")
     if "atr" in bars.columns:
         atrs = _numeric_column(bars, "atr")
         if np.any(np.isinf(atrs)):
@@ -222,6 +240,12 @@ class TripleBarrierLabeler:
             sell_entry = closes[i] - half    # sell at bid
             tp_dist = atr * cfg.take_profit_atr_mult
             sl_dist = atr * cfg.stop_loss_atr_mult
+            if not (np.isfinite(tp_dist) and np.isfinite(sl_dist)
+                    and np.isfinite(buy_entry)
+                    and np.isfinite(sell_entry)):
+                reasons[i] = "INVALID_ATR"
+                i += 1
+                continue
             if tp_dist <= friction:
                 reasons[i] = "FEASIBILITY_SKIPPED"
                 i += min(cfg.no_trade_stride_bars, max(1, n - 1 - i))
@@ -334,6 +358,30 @@ class TripleBarrierLabeler:
                           != np.floor(
                               holding_all.to_numpy(dtype=float))):
             corrupt.append("holding_bars corrupt")
+        # Forged-frame consistency: a row cannot be both an
+        # evaluated sample and purged, evaluated rows cannot
+        # carry a not-evaluated reason, and a directional label
+        # needs a holding period.
+        ev_mask = labeled["is_eval_sample"].tolist() \
+            if labeled["is_eval_sample"].dtype == bool else []
+        pu_mask = labeled["is_purged"].tolist() \
+            if labeled["is_purged"].dtype == bool else []
+        hold_list = labeled["holding_bars"].tolist()
+        for j in range(n):
+            if ev_mask and pu_mask and ev_mask[j] and pu_mask[j]:
+                corrupt.append("row both evaluated and purged")
+                break
+            if ev_mask and ev_mask[j] and reasons_all[j] in (
+                    "NOT_EVALUATED", "INVALID_ATR",
+                    "FEASIBILITY_SKIPPED"):
+                corrupt.append("evaluated row not evaluated")
+                break
+            if labels[j] in (LABEL_BUY, LABEL_SELL) and (
+                    not ev_mask or not ev_mask[j]
+                    or hold_list[j] == 0):
+                corrupt.append(
+                    "directional label without evaluated holding")
+                break
         if corrupt:
             return TripleBarrierMetrics(
                 total_bars=n, evaluated_samples=0, purged_samples=0,
@@ -386,6 +434,8 @@ class TripleBarrierLabeler:
             win_rate=float(len(wins) / n_dir) if n_dir else 0.0,
             r_expectancy=expectancy,
             profit_factor=pf,
-            avg_holding_bars=float(ev["holding_bars"].mean())
-            if n_eval else 0.0,
+            avg_holding_bars=(float(ev["holding_bars"].mean())
+                              if n_eval and np.isfinite(
+                                  float(ev["holding_bars"].mean()))
+                              else 0.0),
             pathology_detected=pathology, pathology_reason=why)
