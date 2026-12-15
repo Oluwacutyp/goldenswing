@@ -38,6 +38,21 @@ def _finite(v, what: str) -> float:
     return f
 
 
+def _one_line(v) -> str:
+    return " ".join(str(v).splitlines()).strip()
+
+
+def _refuse_symlinked_ancestors(path: Path) -> None:
+    """Never write through a symlinked ancestor: the report must
+    land where the caller named, not where a planted link points."""
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            raise ValueError(
+                f"report path {path} has symlinked ancestor "
+                f"{ancestor}")
+
+
 def _rows(trades) -> list[dict]:
     if not isinstance(trades, (list, tuple)):
         raise ValueError("trades must be a list of trade rows")  # noqa: TRY004 - domain validation
@@ -112,42 +127,90 @@ def summarize(trades: list[dict], *, period: str = "",
 
 
 def format_summary(summary: dict) -> str:
+    """Render a summary, refusing an inconsistent one: a forged or
+    corrupt dict (win% 999, avg R that is not total/trades, PF on
+    the wrong side of 1 for the total, negative drawdown, counts
+    that are not counts) is corrupt, never rendered as fact."""
     if not isinstance(summary, dict):
         raise ValueError("summary must be a dict")  # noqa: TRY004 - domain validation
-    for k in ("win_rate_pct", "total_r", "avg_r", "max_drawdown_r",
-              "total_pnl"):
-        _finite(summary.get(k), k)
+    values = {k: _finite(summary.get(k), k) for k in
+              ("win_rate_pct", "total_r", "avg_r",
+               "max_drawdown_r", "total_pnl")}
     pf = summary.get("profit_factor")
     if pf != float("inf"):
-        _finite(pf, "profit_factor")
-    if isinstance(summary.get("trades"), bool) \
-            or not isinstance(summary.get("trades"), int) \
-            or summary["trades"] < 0:
+        pf = _finite(pf, "profit_factor")
+    trades = summary.get("trades")
+    if isinstance(trades, bool) or not isinstance(trades, int) \
+            or trades < 0:
         raise ValueError("summary trades must be a count")
+    pnl_unknown = summary.get("pnl_unknown", 0)
+    if isinstance(pnl_unknown, bool) \
+            or not isinstance(pnl_unknown, int) \
+            or not 0 <= pnl_unknown <= trades:
+        raise ValueError("summary pnl_unknown must be a count "
+                         "no larger than trades")
+    period = summary.get("period") or ""
+    if not isinstance(period, str):
+        raise ValueError("summary period must be a string")  # noqa: TRY004 - domain validation
+    d1_bars = summary.get("d1_bars")
+    if d1_bars is not None and (isinstance(d1_bars, bool)
+                                or not isinstance(d1_bars, int)
+                                or d1_bars < 0):
+        raise ValueError("summary d1_bars must be a count or None")
+    for flag in ("d1_stale", "d1_coverage_ok"):
+        if flag in summary and not isinstance(summary[flag], bool):
+            raise ValueError(f"summary {flag} must be a bool")
+    win_pct, total_r = values["win_rate_pct"], values["total_r"]
+    tol = 1e-6 * max(1.0, abs(total_r))
+    if not 0.0 <= win_pct <= 100.0:
+        raise ValueError("summary win_rate_pct out of range")
+    if values["max_drawdown_r"] < 0:
+        raise ValueError("summary max_drawdown_r must be >= 0")
+    if pf < 0:
+        raise ValueError("summary profit_factor must be >= 0")
+    if trades == 0:
+        if any(values[k] != 0 for k in values) or pf != 0:
+            raise ValueError("zero-trade summary must be all zero")
+    else:
+        if abs(values["avg_r"] - total_r / trades) > tol:
+            raise ValueError("summary avg_r is not total_r/trades")
+        wins = win_pct * trades / 100.0
+        if abs(wins - round(wins)) > 1e-6 * max(1, trades):
+            raise ValueError("summary win_rate_pct names no "
+                             "whole number of wins")
+        # PF vs total sign: PF<1 <=> gross loss > gross win
+        # <=> total R negative (and the mirror images).
+        if (pf < 1 and total_r > tol) or (pf > 1 and total_r < -tol) \
+                or (pf == 1 and abs(total_r) > tol) \
+                or (pf == 0 and total_r > tol):
+            raise ValueError("summary profit_factor contradicts "
+                             "total_r")
+        if values["max_drawdown_r"] + tol < max(0.0, -total_r):
+            raise ValueError("summary max_drawdown_r is smaller "
+                             "than the loss it must contain")
     lines = [
         "GoldenSwing backtest",
-        f"period: {summary.get('period') or '(unspecified)'}",
-        f"trades: {summary['trades']}",
-        f"win%: {summary['win_rate_pct']:.1f}%",
-        f"total R: {summary['total_r']:+.2f}R",
-        f"avg R: {summary['avg_r']:+.2f}R",
-        f"profit factor: {summary['profit_factor']:.2f}"
-        if summary['profit_factor'] != float('inf') else "profit factor: inf",
-        f"max drawdown: {summary['max_drawdown_r']:.2f}R",
-        f"total PnL: {summary['total_pnl']:+.2f}"
-        + (f" (+{summary['pnl_unknown']} PnL unknown, excluded)"
-           if summary.get("pnl_unknown") else ""),
+        f"period: {_one_line(period) or '(unspecified)'}",
+        f"trades: {trades}",
+        f"win%: {win_pct:.1f}%",
+        f"total R: {total_r:+.2f}R",
+        f"avg R: {values['avg_r']:+.2f}R",
+        f"profit factor: {pf:.2f}"
+        if pf != float("inf") else "profit factor: inf",
+        f"max drawdown: {values['max_drawdown_r']:.2f}R",
+        f"total PnL: {values['total_pnl']:+.2f}"
+        + (f" (+{pnl_unknown} PnL unknown, excluded)"
+           if pnl_unknown else ""),
     ]
-    if summary.get("d1_bars") is not None:
-        lines.append(f"D1 bars: {summary['d1_bars']}")
-    if not summary.get("d1_coverage_ok", True):
+    if d1_bars is not None:
+        lines.append(f"D1 bars: {d1_bars}")
+    coverage_ok = summary.get("d1_coverage_ok", True) \
+        and not summary.get("d1_stale", False) \
+        and (d1_bars is None or d1_bars >= 2)
+    if not coverage_ok:
         lines.append("WARNING: D1 coverage insufficient/stale — "
                      "backtest is NOT clean, do not promote on it.")
     return "\n".join(lines)
-
-
-def _one_line(v) -> str:
-    return " ".join(str(v).splitlines()).strip()
 
 
 def write_report(trades: list[dict], path: str | Path, *,
@@ -166,11 +229,13 @@ def write_report(trades: list[dict], path: str | Path, *,
             or (isinstance(path, str) and not path.strip()):
         raise ValueError(f"report path must be a path, got {path!r}")
     path = Path(path)
+    _refuse_symlinked_ancestors(path)
     if path.is_symlink() or path.is_dir():
         raise ValueError(f"report path {path} is a symlink/directory")
     summary = summarize(rows, period=period, d1_bars=d1_bars,
                         d1_stale=d1_stale)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _refuse_symlinked_ancestors(path)
     if path.is_symlink():  # planted while the parent was made
         raise ValueError(f"report path {path} is a symlink")
     lines = ["# GoldenSwing backtest report", "",
@@ -204,6 +269,7 @@ def write_report(trades: list[dict], path: str | Path, *,
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        _refuse_symlinked_ancestors(path)
         if path.is_symlink():
             raise ValueError(f"report path {path} is a symlink")
         os.replace(tmp, path)

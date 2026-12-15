@@ -14,23 +14,112 @@ Part B: one deliberately defective chart — the same signal with
 a target 1400 points below the market — is built through the
 same _build_chart and must be REJECTED with the defect named.
 """
+import argparse
 import json
+import os
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
 
-TREE = Path("/home/hatch/workspace/gs-audit-p3-tree")
-M1_DIR = Path("/home/hatch/workspace/gs-vertical-slice-verify/data")
-OUT = Path("/home/hatch/workspace/gs-audit-p3-verify/prove/demo")
+# Derived from this file, never a dead hardcoded lane tree: the
+# demo must exercise THIS checkout's chart builder.
+TREE = Path(__file__).resolve().parents[1]
+M1_DIR = Path(os.environ.get("GS_M1_DATA_DIR")
+              or TREE / "data" / "m1")
+OUT = TREE / "samples" / "chart_artifact_demo"
 sys.path.insert(0, str(TREE))
 sys.path.insert(0, str(TREE / "scripts"))
 sys.path.insert(0, str(TREE / "tests"))
 
+_MARKER = ".gs-chart-artifact-demo"
 
-def main() -> int:
+
+def _write_summary(path, summary: dict) -> None:
+    """Atomic strict-JSON summary, never through a symlink
+    (target or any ancestor); allow_nan=False refuses
+    Infinity/NaN instead of writing invalid JSON."""
+    path = Path(path)
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlinked ancestor "
+                f"{ancestor}")
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    text = json.dumps(summary, indent=2, default=str,
+                      allow_nan=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    fd, tmp = tempfile.mkstemp(dir=path.parent,
+                               prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlink: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _prepare_work(out: Path) -> Path:
+    """The demo's scratch dir under ``out``.  A previous demo
+    work dir (marker present) is cleared; anything else that
+    already holds files is refused, never rmtree'd blind, and
+    a symlinked out/work is refused outright."""
     import shutil
+
+    if out.is_symlink():
+        raise ValueError(f"demo out dir is a symlink: {out}")
+    work = out / "work"
+    if work.is_symlink():
+        raise ValueError(f"demo work dir is a symlink: {work}")
+    if work.exists() and any(work.iterdir()) \
+            and not (work / _MARKER).is_file():
+        raise ValueError(
+            f"{work} holds files this demo did not write "
+            f"(no {_MARKER} marker) — refusing to delete them")
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    (work / _MARKER).write_text("chart_artifact demo scratch\n",
+                                encoding="utf-8")
+    return work
+
+
+def main(argv: list[str] | None = None) -> int:
+    import shutil  # noqa: F401  (kept for the work-dir clear below)
+    parser = argparse.ArgumentParser(
+        description="P3 chart-artifact demo on the real cycle.")
+    parser.add_argument("--out", type=Path, default=OUT,
+                        help="demo output dir")
+    parser.add_argument("--m1-dir", type=Path, default=M1_DIR,
+                        help="real Dukascopy M1 data dir "
+                             "(default: $GS_M1_DATA_DIR or "
+                             "<tree>/data/m1)")
+    args = parser.parse_args(argv)
+    out = args.out
+    m1_dir = args.m1_dir
+    # Refuse missing data BEFORE touching any output: a demo
+    # without its real M1/cycle data proves nothing.
+    data_dir = TREE / "data"
+    if not data_dir.is_dir() or not m1_dir.is_dir() \
+            or not any(m1_dir.glob("*.csv")):
+        print(f"demo data missing: data_dir={data_dir} "
+              f"m1_dir={m1_dir} (pass --m1-dir or set "
+              "GS_M1_DATA_DIR to the real Dukascopy M1 dir)")
+        return 1
 
     from goldenswing.charts.artifact import read_chart_stamps
     from goldenswing.execution.acceptance import (
@@ -51,13 +140,15 @@ def main() -> int:
     from goldenswing.live.derived_frames import derive_owned_new
     from goldenswing.live.hierarchy import NINE_TFS, TF_MINUTES
 
-    work = OUT / "work"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
+    try:
+        work = _prepare_work(out)
+    except ValueError as exc:
+        print(f"demo refused: {exc}")
+        return 1
     as_of = pd.Timestamp(ACCEPTANCE_AS_OF, tz="UTC")
-    warm = load_frames(as_of, data_dir=TREE / "data", m1_dir=M1_DIR)
+    warm = load_frames(as_of, data_dir=data_dir, m1_dir=m1_dir)
     later = load_frames(pd.Timestamp("2026-09-10T04:40:00Z"),
-                        data_dir=TREE / "data", m1_dir=M1_DIR)
+                        data_dir=data_dir, m1_dir=m1_dir)
     feed_tfs = ("D1", "H4", "H1", "M30", "M15", "M5", "M1")
     combined = {tf: later[tf] for tf in feed_tfs}
     price = float(warm["M5"]["close"].iloc[-1])
@@ -207,8 +298,7 @@ def main() -> int:
         "note": json.loads(note).get("text", note),
     }
     print("DEFECT REJECTED:", summary["part_b"]["note"])
-    (OUT / "demo_chart_artifact.json").write_text(
-        json.dumps(summary, indent=2, default=str))
+    _write_summary(out / "demo_chart_artifact.json", summary)
     print(f"demo done: {len(pngs)} PNGs, {len(sidecars)} sidecars, "
           f"1 defective chart rejected")
     return 0

@@ -15,8 +15,11 @@ Evaluation: for every FVG zone formed, did price respect it (touch zone
 then move >= 0.5 ATR favorably within 24 bars) or violate it (close
 through)? Split by confluence score.
 """
+import argparse
 import sys
-sys.path.insert(0, '.')
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import csv
 from goldenswing.v2_confluence.fvg import FVGTracker
@@ -24,13 +27,39 @@ from goldenswing.v2_confluence.engine import Factor, score_confluence
 
 
 def load_ohlc(path):
+    """Load OHLC, refusing unsound bars: NaN/inf/non-positive
+    prices, high<low, duplicate or unparseable timestamps used
+    to flow through and exit 0 on an empty reading."""
+    import math
+    from datetime import datetime
+
     ts, o, h, l, c = [], [], [], [], []
+    seen = set()
     with open(path) as f:
-        for row in csv.DictReader(f):
+        for i, row in enumerate(csv.DictReader(f)):
+            try:
+                stamp = datetime.fromisoformat(
+                    str(row['ts']).replace('Z', '+00:00'))
+                vals = [float(row[k]) for k in
+                        ('open', 'high', 'low', 'close')]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"row {i}: {exc}") from exc
+            if stamp in seen:
+                raise ValueError(f"row {i}: duplicate timestamp")
+            seen.add(stamp)
+            if not all(math.isfinite(v) and v > 0 for v in vals):
+                raise ValueError(f"row {i}: non-finite/non-positive OHLC")
+            if vals[1] < vals[2]:
+                raise ValueError(f"row {i}: high < low")
             ts.append(row['ts'])
-            o.append(float(row['open'])); h.append(float(row['high']))
-            l.append(float(row['low'])); c.append(float(row['close']))
+            o.append(vals[0]); h.append(vals[1])
+            l.append(vals[2]); c.append(vals[3])
     return ts, o, h, l, c
+
+
+MIN_BARS = 200
+DEFAULT_CSV = (Path(__file__).resolve().parents[1] / 'data'
+               / 'OANDA_XAU_USD_H1_20241001_20261012.csv')
 
 
 def atr(high, low, close, i, n=14):
@@ -68,11 +97,21 @@ def fvg_factors(tracker: FVGTracker):
     return out
 
 
-def main():
-    path = 'data/OANDA_XAU_USD_H1_20241001_20261012.csv'
-    ts, o, h, l, c = load_ohlc(path)
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--csv', type=Path, default=DEFAULT_CSV)
+    args = ap.parse_args(argv)
+    try:
+        ts, o, h, l, c = load_ohlc(args.csv)
+    except (OSError, ValueError) as exc:
+        print(f"cannot load {args.csv}: {exc}", file=sys.stderr)
+        return 2
     n = len(c)
     print(f"Loaded {n} H1 bars")
+    if n < MIN_BARS:
+        print(f"INCONCLUSIVE: {n} bars below the {MIN_BARS}-bar "
+              f"floor — no confluence reading is possible.")
+        return 3
 
     tracker = FVGTracker(max_age_bars=100)
     results = []  # (score, respected: bool)
@@ -148,7 +187,12 @@ def main():
         r, v = by_score[s]
         tot = r + v
         print(f"{s:<8} {tot:<6} {100*r/tot:<10.1f}")
+    if not results:
+        print("INCONCLUSIVE: zero touched FVG zones evaluated — "
+              "the confluence split says nothing.")
+        return 3
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

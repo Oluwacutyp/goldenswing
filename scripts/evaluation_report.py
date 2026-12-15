@@ -34,23 +34,100 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from goldenswing.execution.judgment_validation import read_journal
 from goldenswing.execution.evaluation import (
     HORIZON_H, MIN_PAIRED_PER_ARM, RANGE_PLAYBOOKS,
     evaluate_records)
 
 
+def _one_line(value) -> str:
+    """One markdown line fragment: journal paths and journal-born
+    stamps must not inject headings or forged verdict lines."""
+    return " ".join(str(value).splitlines()).strip()
+
+
+def _read_journal_stream(path) -> tuple[list[dict], int]:
+    """Stream the journal line by line (never whole-file): torn
+    or oversized lines are counted malformed, never fatal."""
+    records: list[dict] = []
+    malformed = 0
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if len(line) > 1_000_000:
+                malformed += 1
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                malformed += 1
+                continue
+            if isinstance(row, dict):
+                records.append(row)
+            else:
+                malformed += 1
+    return records, malformed
+
+
+def _write_json_atomic(path, payload) -> None:
+    """Strict JSON, atomically, never through a symlink (target
+    or any ancestor): allow_nan=False refuses Infinity/NaN."""
+    path = Path(path)
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlinked ancestor "
+                f"{ancestor}")
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    text = json.dumps(payload, indent=1, allow_nan=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    fd, tmp = tempfile.mkstemp(dir=path.parent,
+                               prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlink: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _finite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
 def _r(value) -> str:
-    return "—" if value is None else f"{float(value):+.2f}R"
+    v = _finite(value)
+    return "—" if v is None else f"{v:+.2f}R"
 
 
 def _pct(value) -> str:
-    return "—" if value is None else f"{float(value):.0%}"
+    v = _finite(value)
+    return "—" if v is None else f"{v:.0%}"
 
 
 def render(snapshot: dict, *, journal: str, records: int,
@@ -58,12 +135,12 @@ def render(snapshot: dict, *, journal: str, records: int,
     lines = [
         "# §G Range Family — Evaluation",
         "",
-        f"Journal: {journal} ({records} records, {malformed} "
+        f"Journal: {_one_line(journal)} ({records} records, {malformed} "
         f"torn lines skipped). Graded at +{HORIZON_H}h; floor "
         f"{MIN_PAIRED_PER_ARM} paired outcomes per arm; "
         "degenerate-R pairs excluded and counted.",
         f"Evaluation window opened: "
-        f"{snapshot.get('window_start') or '—'} "
+        f"{_one_line(snapshot.get('window_start') or '—')} "
         "(route-stamped judgment history only — earlier history "
         "carries no stamp and is not evaluated).",
         "",
@@ -72,7 +149,7 @@ def render(snapshot: dict, *, journal: str, records: int,
         row = snapshot["routes"][playbook]
         take, abstain = row["take"], row["abstain"]
         lines += [
-            f"## {playbook} — {row['verdict']}",
+            f"## {_one_line(playbook)} — {_one_line(row['verdict'])}",
             "",
             f"- evaluated: {row['evaluated']} §G candidates "
             f"({row['pending_outcomes']} awaiting outcomes, "
@@ -85,7 +162,7 @@ def render(snapshot: dict, *, journal: str, records: int,
             f"- would-abstain: {abstain['paired']} paired · "
             f"hit {_pct(abstain['hit_rate'])} · median "
             f"{_r(abstain['median_r'])}",
-            f"- {row['verdict_reason']}",
+            f"- {_one_line(row['verdict_reason'])}",
             "",
         ]
     lines.append(
@@ -94,22 +171,30 @@ def render(snapshot: dict, *, journal: str, records: int,
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="§G range-family evaluation "
                     "over an exported journal")
     parser.add_argument("journal", help="path to mt5_journal.jsonl")
     parser.add_argument("--json", default=None,
                         help="also write the snapshot JSON here")
-    args = parser.parse_args()
-    records, malformed = read_journal(args.journal)
+    args = parser.parse_args(argv)
+    try:
+        records, malformed = _read_journal_stream(args.journal)
+    except OSError as exc:
+        print(f"cannot read journal {_one_line(args.journal)}: "
+              f"{_one_line(exc)}")
+        return 1
     snapshot = evaluate_records(records)
     print(render(snapshot, journal=args.journal,
                  records=len(records), malformed=malformed))
     if args.json:
-        Path(args.json).write_text(
-            json.dumps(snapshot, indent=1), encoding="utf-8")
-        print(f"\nwrote {args.json}")
+        try:
+            _write_json_atomic(args.json, snapshot)
+        except (ValueError, OSError) as exc:
+            print(f"\nJSON not written: {_one_line(exc)}")
+            return 1
+        print(f"\nwrote {_one_line(args.json)}")
     return 0
 
 

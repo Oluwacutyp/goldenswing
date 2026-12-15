@@ -23,6 +23,7 @@ Usage: python scripts/command_latency_demo.py
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -154,44 +155,132 @@ def _slow_demo_handler(ctx, args):
              "this text was sent only after the work was done.")
 
 
-def main() -> int:
+def _wait_for(predicate, wait_s: float) -> bool:
+    """The dispatcher is async past the ack threshold: poll for
+    the evidence instead of asserting in the same instant."""
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return predicate()
+        time.sleep(0.01)
+
+
+def _record_for(recs, command, outcome):
+    for rec in recs:
+        if rec.get("command") != command \
+                or rec.get("outcome") != outcome:
+            continue
+        latency = rec.get("latency_s")
+        if isinstance(latency, bool) \
+                or not isinstance(latency, (int, float)) \
+                or not math.isfinite(float(latency)) \
+                or float(latency) < 0:
+            continue
+        return rec
+    return None
+
+
+def main(wait_s: float = 15.0) -> int:
+    """Exit 0 only on evidence: a fast reply + ``answered``
+    latency record, an ack naming the slow command, its result
+    after the work, and an ``acked_then_answered`` record.
+    Anything missing is a failed demo, exit 1 — never a
+    green print over zero evidence."""
+    failures: list[str] = []
     tmp = Path(tempfile.mkdtemp(prefix="gs-p6-demo-"))
     runner = _runner(tmp)
+    journal_path = runner.cfg.journal_path
     print("== 1. fast command: /status ==")
     api = FakeApi([_update("/status")])
     t0 = time.monotonic()
     _poll_with(runner, api)
+
+    def _fast_done():
+        return bool(runner.senders[0].texts) and _record_for(
+            _latency_records(journal_path), "/status",
+            "answered") is not None
+
+    if not _wait_for(_fast_done, wait_s):
+        failures.append("fast /status: no reply + answered "
+                        "latency record")
     print(f"   reply sent: {len(runner.senders[0].texts)} message(s)")
-    print(f"   ack calls: "
-          f"{[m for m, _ in api.calls if m == 'sendMessage']}")
-    recs = _latency_records(runner.cfg.journal_path)
+    recs = _latency_records(journal_path)
     print(f"   journal latency records: {recs}")
     print(f"   wall time: {time.monotonic() - t0:.3f}s")
 
-    print("== 2. slow command: /p6demo (3s handler, 2.0s ack) ==")
+    print("== 2. slow command: /p6demo (3s handler, ack first) ==")
     MT5_COMMANDS["/p6demo"] = ("demo slow command (P6 only)",
                                _slow_demo_handler)
-    runner._command_router = None
-    api2 = FakeApi([_update("/p6demo")])
-    t0 = time.monotonic()
-    _poll_with(runner, api2)
-    elapsed = time.monotonic() - t0
-    acks = [p for m, p in api2.calls if m == "sendMessage"]
-    print(f"   ack calls: {len(acks)}")
-    for ack in acks:
-        print(f"   ack text: {ack['text']!r}")
-    print(f"   result texts: {runner.senders[0].texts}")
-    recs = _latency_records(runner.cfg.journal_path)
-    print(f"   journal latency records: {recs}")
-    print(f"   wall time: {elapsed:.3f}s")
+    try:
+        runner._command_router = None
+        api2 = FakeApi([_update("/p6demo")])
+        t0 = time.monotonic()
+        _poll_with(runner, api2)
+        acks = [p for m, p in api2.calls if m == "sendMessage"]
+        ack_before_result = bool(acks) and not any(
+            "demo result" in t for t in runner.senders[0].texts)
+        if not acks:
+            failures.append("slow /p6demo: no ack was sent")
+        elif not any("/p6demo" in str(a.get("text", ""))
+                     for a in acks):
+            failures.append("slow /p6demo: ack does not name "
+                            "the command")
+        elif not ack_before_result:
+            failures.append("slow /p6demo: result arrived "
+                            "before/without the ack")
+
+        def _slow_done():
+            return any("demo result" in t
+                       for t in runner.senders[0].texts) \
+                and _record_for(_latency_records(journal_path),
+                                "/p6demo",
+                                "acked_then_answered") is not None
+
+        if not _wait_for(_slow_done, wait_s):
+            failures.append("slow /p6demo: no result + "
+                            "acked_then_answered latency record")
+        elapsed = time.monotonic() - t0
+        acks = [p for m, p in api2.calls if m == "sendMessage"]
+        print(f"   ack calls: {len(acks)}")
+        for ack in acks:
+            print(f"   ack text: {ack.get('text')!r}")
+        print(f"   result texts: {runner.senders[0].texts}")
+        recs = _latency_records(journal_path)
+        print(f"   journal latency records: {recs}")
+        slow_rec = _record_for(recs, "/p6demo",
+                               "acked_then_answered")
+        if slow_rec is not None \
+                and float(slow_rec["latency_s"]) < 2.0:
+            failures.append("slow /p6demo: latency record "
+                            f"{slow_rec['latency_s']}s does not "
+                            "cover the 3s handler")
+        print(f"   wall time: {elapsed:.3f}s")
+    finally:
+        MT5_COMMANDS.pop("/p6demo", None)
+        runner._command_router = None
     print("== 3. /status latency section (operator-visible) ==")
-    from goldenswing.execution.mt5_commands import _mt5_status
-    res = _mt5_status(runner._command_context(), [])
-    for line in (res.text or "").splitlines():
-        if "commands:" in line or "Command latency" in line \
-                or "/status" in line and "mean=" in line:
-            print(f"   {line}")
-    print(f"journal: {runner.cfg.journal_path}")
+    try:
+        from goldenswing.execution.mt5_commands import _mt5_status
+        res = _mt5_status(runner._command_context(), [])
+        shown = []
+        for line in (res.text or "").splitlines():
+            if "commands:" in line or "Command latency" in line \
+                    or "/status" in line and "mean=" in line:
+                shown.append(line)
+                print(f"   {line}")
+        if not shown:
+            failures.append("/status shows no command-latency "
+                            "section")
+    except Exception as exc:  # noqa: BLE001 - demo verdict, not a crash
+        failures.append(f"/status latency section failed: {exc}")
+    print(f"journal: {journal_path}")
+    if failures:
+        for failure in failures:
+            print(f"DEMO FAILED: {failure}")
+        return 1
+    print("demo ok: ack + latency outcomes proven")
     return 0
 
 

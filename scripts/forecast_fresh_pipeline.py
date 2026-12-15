@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -43,11 +44,34 @@ def load_frames(export: Path) -> dict:
     return frames
 
 
-def main() -> int:
+def _json_safe(obj):
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--export", type=Path, default=EXPORT)
     ap.add_argument("--out", type=Path, default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if not args.export.is_dir():
+        print(f"--export {args.export} is not a directory",
+              file=sys.stderr)
+        return 2
+    if args.out is not None:
+        # --out onto an input CSV (directly or via symlink)
+        # destroys the export being measured.
+        inputs = {p.resolve()
+                  for p in args.export.glob("mt5-*.csv")}
+        if args.out.resolve() in inputs or args.out.is_dir():
+            print("--out must not overwrite an input CSV",
+                  file=sys.stderr)
+            return 2
     result = evaluate_frames(load_frames(args.export))
     for name, v in result["variants"].items():
         print(f"[{name}] n={v['n_scored']} abstained="
@@ -59,8 +83,8 @@ def main() -> int:
           f"live_allowed={result['live_allowed']} "
           f"live_variant={result['live_variant']}")
     if args.out:
-        args.out.write_text(json.dumps(result, indent=2,
-                                       default=str))
+        args.out.write_text(json.dumps(_json_safe(result), indent=2,
+                                       default=str, allow_nan=False))
         print(f"wrote {args.out}")
     return 0
 

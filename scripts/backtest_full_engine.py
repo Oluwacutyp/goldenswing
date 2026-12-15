@@ -159,6 +159,32 @@ def missing_backtest_data(data_dir: Path | None = None) -> list[str]:
     """Names of backtest CSVs absent from ``data_dir`` (default DATA_DIR)."""
     base = Path(data_dir) if data_dir is not None else DATA_DIR
     return [name for name in BACKTEST_CSVS if not (base / name).is_file()]
+
+
+def _json_safe(obj):
+    """Recursively map non-finite floats to None so a report can
+    always be dumped with allow_nan=False (strict JSON)."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def _out_refusal(out: Path) -> str | None:
+    """A reused --out carried the previous run's journal/risk/KILL
+    state into this run (stale trades analysed as fresh, a latched
+    kill switch silently halting the engine).  Refuse a non-empty
+    out dir; a fresh subdir is the operator's explicit choice."""
+    if out.exists() and not out.is_dir():
+        return f"--out {out} exists and is not a directory"
+    if out.is_dir() and any(out.iterdir()):
+        return (f"--out {out} is not empty: refusing to reuse a "
+                f"previous run's journal/risk/KILL state; "
+                f"pick a fresh directory")
+    return None
 LEVERAGE = 500.0
 SPREAD = 0.20
 CONTRACT = 100.0  # 1 lot = 100 oz
@@ -802,9 +828,23 @@ def _main_impl(argv: list[str] | None = None) -> int:
         # from the end — refuse, never guess.
         print("--max-ticks must be positive", file=sys.stderr)
         return 2
+    if args.days is not None and args.days <= 0:
+        print("--days must be positive", file=sys.stderr)
+        return 2
+    if args.only_playbook is not None \
+            and args.only_playbook not in EXECUTE_PLAYBOOK_NAMES:
+        print(f"--only-playbook must be one of "
+              f"{', '.join(EXECUTE_PLAYBOOK_NAMES)}; "
+              f"got {args.only_playbook!r} "
+              f"(not a registered playbook)", file=sys.stderr)
+        return 2
 
     out = Path(args.out) if args.out else Path(
         __import__("tempfile").mkdtemp(prefix="full_engine_bt_"))
+    refusal = _out_refusal(out)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     print(f"out: {out}")
     _LAST_NOTIFY.update({"notify": bool(args.notify_telegram), "out": out})
@@ -839,20 +879,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
     start = max(f.index[0] for f in frames.values())
     end_open = min(f.index[-1] for f in frames.values())
     if args.days is not None:
-        if args.days <= 0:
-            print("--days must be positive", file=sys.stderr)
-            return 2
         # Recent window: warmup bars before `start` are still served
         # by warm_start_all, so indicators are not cold-started.
         start = max(start, end_open - pd.Timedelta(days=args.days))
     only_playbook = args.only_playbook
-    if only_playbook is not None:
-        _executing = EXECUTE_PLAYBOOK_NAMES
-        if only_playbook not in _executing:
-            print(f"--only-playbook must be one of {', '.join(_executing)}; "
-                  f"got {only_playbook!r} (not a registered playbook)",
-                  file=sys.stderr)
-            return 2
     print(f"window: {start} -> {end_open} "
           f"(production H1 bars: "
           f"{int(((h1.index >= start) & (h1.index <= end_open)).sum())})")
@@ -918,8 +948,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
         "reconcile_every_ticks": 1,
         "ladder": False, "scalp_cap": "off (no scalp playbook)",
     }
-    (out / "results.json").write_text(json.dumps(report, indent=2,
-                                                 default=str))
+    (out / "results.json").write_text(json.dumps(
+        _json_safe(report), indent=2, default=str, allow_nan=False))
     print_report(report)
     if args.notify_telegram:
         print(notify_telegram(report, out))
@@ -946,19 +976,88 @@ def main(argv: list[str] | None = None) -> int:
 
 # ---------------------------------------------------------------- analysis
 _PARTIAL_RE = re.compile(
-    r"mt5 tick: ticket (\d+) partial close ([\d.]+) lots at ([\d.]+)")
-_SL_RE = re.compile(r"mt5 tick: ticket (\d+) SL -> ([\d.]+) \((\w+)\)")
+    r"mt5 tick: ticket (\d+) partial close "
+    r"([\d]+(?:\.\d+)?) lots at ([\d]+(?:\.\d+)?)")
+_SL_RE = re.compile(r"mt5 tick: ticket (\d+) SL -> ([\d]+(?:\.\d+)?) \((\w+)\)")
 _PEND_CANCEL_RE = re.compile(
-    r"mt5 pending cancelled: ticket (\d+) (\w+) @ ([\d.]+) \((.*)\)")
+    r"mt5 pending cancelled: ticket (\d+) (\w+) @ ([\d]+(?:\.\d+)?) \((.*)\)")
 _CLOSE_NOTE_RE = re.compile(
-    r"mt5 close: ticket (\d+) (.+?) at ([\d.]+) \(([+-][\d.]+)R\)")
+    r"mt5 close: ticket (\d+) (.+?) at ([\d]+(?:\.\d+)?) "
+    r"\(([+-][\d]+(?:\.\d+)?)R\)")
+
+
+def _finite(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _ticket(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _validate_journal(records: list) -> None:
+    """Forged/stale journal rows must never be analysed as trades.
+
+    A pre-seeded journal (reused --out) with NaN r_net / inf
+    pnl_money / negative volume used to flow straight into the
+    totals and out as invalid JSON.  Every open/close row is
+    checked; anything unsound raises ValueError naming the row.
+    """
+    seen_closes: set[int] = set()
+    for i, r in enumerate(records):
+        if not isinstance(r, dict):
+            raise ValueError(  # noqa: TRY004 - journal domain error
+                f"journal record {i} is not an object")
+        kind = r.get("type")
+        if kind == "open":
+            entry, stop = _finite(r.get("entry")), _finite(r.get("stop"))
+            volume = _finite(r.get("volume"))
+            if _ticket(r.get("ticket")) is None \
+                    or r.get("direction") not in (1, -1) \
+                    or isinstance(r.get("direction"), bool) \
+                    or entry is None or stop is None or entry == stop \
+                    or entry <= 0 or stop <= 0 \
+                    or volume is None or volume <= 0 \
+                    or not isinstance(r.get("playbook"), str) \
+                    or not r["playbook"]:
+                raise ValueError(f"journal open record {i} unsound: {r!r}")
+        elif kind == "close":
+            ticket = _ticket(r.get("ticket"))
+            if ticket is None or _finite(r.get("r_net")) is None \
+                    or (r.get("pnl_money") is not None
+                        and _finite(r.get("pnl_money")) is None) \
+                    or not isinstance(r.get("reason"), str):
+                raise ValueError(f"journal close record {i} unsound: {r!r}")
+            if ticket in seen_closes:
+                raise ValueError(
+                    f"journal close record {i}: duplicate close "
+                    f"for ticket {ticket}")
+            seen_closes.add(ticket)
+        elif kind in ("note", "signal"):
+            if kind == "note" and not isinstance(r.get("text", ""), str):
+                raise ValueError(f"journal note record {i} unsound: {r!r}")
 
 
 def analyze(journal_path: Path, runner, stats: dict,
             frames: dict[str, pd.DataFrame], broker: SimBroker,
             ticks: list[dict]) -> dict:
-    records = [json.loads(line) for line in
-               journal_path.read_text().splitlines() if line.strip()]
+    def _reject_constant(name):
+        raise ValueError(f"journal carries non-JSON constant {name}")
+
+    records = []
+    for line in journal_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(
+                line, parse_constant=_reject_constant))
+        except ValueError as exc:
+            raise ValueError(f"unsound journal line: {exc}") from exc
+    _validate_journal(records)
     opens = [r for r in records if r.get("type") == "open"]
     closes = [r for r in records if r.get("type") == "close"]
     notes = [r for r in records if r.get("type") == "note"]
@@ -966,12 +1065,10 @@ def analyze(journal_path: Path, runner, stats: dict,
 
     open_by_ticket: dict[int, list[dict]] = defaultdict(list)
     for o in opens:
-        if o.get("ticket") is not None:
-            open_by_ticket[int(o["ticket"])].append(o)
+        open_by_ticket[o["ticket"]].append(o)
     close_by_ticket: dict[int, dict] = {}
     for c in closes:
-        if c.get("ticket") is not None:
-            close_by_ticket[int(c["ticket"])] = c  # last wins; 1 expected
+        close_by_ticket[c["ticket"]] = c
 
     # Partials per ticket: (price, volume).
     partials: dict[int, list[tuple[float, float]]] = defaultdict(list)
@@ -1021,7 +1118,9 @@ def analyze(journal_path: Path, runner, stats: dict,
 
     closed_t = [t for t in tickets if t["closed"]]
     open_end = [t for t in tickets if not t["closed"]]
-    last_price = float(ticks[-1]["mid"])
+    last_price = _finite(ticks[-1].get("mid")) if ticks else None
+    if last_price is None:
+        last_price = 0.0
     # Unrealized R for open-at-end (mark-to-market, not in totals).
     for t in open_end:
         o = open_by_ticket[t["ticket"]][0]
@@ -1156,8 +1255,10 @@ def analyze(journal_path: Path, runner, stats: dict,
             "total_dollar": round(
                 sum(t["total_dollar"] for t in closed_t), 2),
             "avg_r": round(sum(rs) / len(rs), 3) if rs else 0.0,
+            # No losses + wins: PF undefined (None), never inf —
+            # inf is invalid JSON and a fake perfect score.
             "profit_factor": round(gross_win / gross_loss, 2)
-            if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0),
+            if gross_loss > 0 else (None if gross_win > 0 else 0.0),
             "max_drawdown_r": round(max_dd, 2),
             "gross_win_r": round(gross_win, 2),
             "gross_loss_r": round(-gross_loss, 2),

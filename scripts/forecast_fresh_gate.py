@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -152,10 +153,38 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
     return out
 
 
-def main() -> int:
+def _out_overwrites_input(out: Path | None) -> bool:
+    """True when --out resolves onto an input CSV (directly or via
+    symlink): writing the JSON report there destroys the export
+    the measurement reads."""
+    if out is None:
+        return False
+    resolved = out.resolve()
+    inputs = {(EXPORT / f"mt5-{tf}-20251201-20261211.csv").resolve()
+              for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1")}
+    inputs |= {p.resolve() for p in EXPORT.glob("mt5-*.csv")} \
+        if EXPORT.is_dir() else set()
+    return resolved in inputs or out.is_dir()
+
+
+def _json_safe(obj):
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if _out_overwrites_input(args.out):
+        print("--out must not overwrite an input CSV",
+              file=sys.stderr)
+        return 2
     frames = load_frames()
     X = build_mtf_frame(frames)  # open-stamped stack convention
     print(f"MTF frame: {len(X)} rows {X.index.min()} .. "
@@ -191,8 +220,8 @@ def main() -> int:
         X, y_up, y_dn, atr_row, spread_row,
         exp_train, b_mask, "B_expanding")
     if args.out:
-        args.out.write_text(json.dumps(results, indent=2,
-                                       default=str))
+        args.out.write_text(json.dumps(_json_safe(results), indent=2,
+                                       default=str, allow_nan=False))
         print(f"wrote {args.out}")
     return 0
 

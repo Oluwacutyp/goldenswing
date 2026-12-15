@@ -54,7 +54,63 @@ def run(df, params):
     return trades, engine
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def stats(trades, n_bars):
+    if type(n_bars).__name__ not in ("int", "int64", "int32") \
+            or int(n_bars) <= 0:
+        n_bars = 0
+    trades = [tr for tr in trades or []
+              if _idx_ok(tr.get("touch"), 10 ** 18)
+              and _idx_ok(tr.get("exit"), 10 ** 18)]
     # non-overlap: next touch strictly after previous exit
     kept, last_exit = [], -1
     for tr in sorted(trades, key=lambda x: x["touch"]):
@@ -62,16 +118,18 @@ def stats(trades, n_bars):
             kept.append(tr)
             last_exit = tr["exit"]
     def agg(rows):
-        if not rows:
-            return {"n": 0}
-        rs = np.array([x["r"] for x in rows])
+        _clean, _nf, _cen = _finite_rs([x.get("r") for x in rows])
+        if not _clean:
+            return {"n": 0, "nonfinite": _nf, "censored": _cen}
+        rs = np.array(_clean)
         wins = rs[rs > 0].sum()
         losses = -rs[rs < 0].sum()
-        return {"n": len(rows), "exp_r": round(float(rs.mean()), 4),
+        return {"n": len(_clean), "nonfinite": _nf,
+                "censored": _cen, "exp_r": round(float(rs.mean()), 4),
                 "total_r": round(float(rs.sum()), 2),
                 "pf": round(float(wins / losses), 3) if losses else None,
                 "win": round(float((rs > 0).mean()), 3)}
-    mid = n_bars // 2
+    mid = n_bars // 2 if n_bars else 10 ** 18
     out = {"all": agg(kept),
            "half1": agg([x for x in kept if x["touch"] < mid]),
            "half2": agg([x for x in kept if x["touch"] >= mid]),
@@ -105,10 +163,10 @@ def main():
                 death_reasons[k] = death_reasons.get(k, 0) + 1
             s["death_stages_journaled_sample"] = death_reasons
             result[f"{tf}_{label}"] = s
-            print(tf, label, json.dumps(s), flush=True)
+            print(tf, label, json.dumps(s, allow_nan=False), flush=True)
     out = Path.home() / "workspace/gs-qm-validity-verify"
     out.mkdir(parents=True, exist_ok=True)
-    (out / "replay.json").write_text(json.dumps(result, indent=2))
+    (out / "replay.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     print("wrote", out / "replay.json")
 
 

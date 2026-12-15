@@ -83,8 +83,8 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from goldenswing.backtest.mt5_fetch import (  # noqa: E402
-    DEFAULT_CACHE_DIR, DEFAULT_SYMBOL, MT5Unavailable, default_window,
-    ensure_mt5_native)
+    DEFAULT_CACHE_DIR, DEFAULT_SYMBOL, MT5Unavailable, _cache_covers,
+    _cache_covers_tick_window, default_window, ensure_mt5_native)
 from goldenswing.backtest.mt5_native_data import (  # noqa: E402
     MissingNativeData, coverage_report,
     load_native_frames, load_native_ticks, ticks_from_m1)
@@ -95,22 +95,84 @@ from goldenswing.live.news import NewsCalendar  # noqa: E402
 import backtest_full_engine as bfe  # noqa: E402
 
 
+def _resolve_window(args) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The fetch window, validated.  Reversed/empty/future windows
+    and junk years used to sail through to the fetch (or, with
+    --no-fetch, straight into a run labelled with that window)."""
+    if getattr(args, "no_fetch", False) \
+            and getattr(args, "force_fetch", False):
+        print("--no-fetch and --force-fetch conflict", file=sys.stderr)
+        raise SystemExit(2)
+    years = getattr(args, "years", None)
+    if getattr(args, "start", None) and getattr(args, "end", None):
+        if years is not None:
+            print("--years conflicts with --start/--end",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            start = pd.Timestamp(args.start, tz="UTC")
+            end = pd.Timestamp(args.end, tz="UTC")
+        except (ValueError, TypeError) as exc:
+            print(f"--start/--end unparseable: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+    elif getattr(args, "start", None) or getattr(args, "end", None):
+        print("--start and --end must be given together", file=sys.stderr)
+        raise SystemExit(2)
+    else:
+        try:
+            start, end = default_window(
+                years=3 if years is None else years)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(2) from exc
+    if pd.isna(start) or pd.isna(end) or start >= end:
+        print(f"fetch window {start}..{end} is empty/reversed",
+              file=sys.stderr)
+        raise SystemExit(2)
+    now = pd.Timestamp.now(tz="UTC")
+    if start >= now or end > now + pd.Timedelta(days=1):
+        print(f"fetch window {start}..{end} is in the future",
+              file=sys.stderr)
+        raise SystemExit(2)
+    return start, end
+
+
+def _cache_covers_window(cache: Path, symbol: str,
+                         start: pd.Timestamp,
+                         end: pd.Timestamp) -> bool:
+    """Cache-only honesty: the cache must cover the requested
+    window, or the broker-limited tick window overlapping it the
+    way ensure_mt5_native accepts (ticks current to the requested
+    end, >= 30 days of overlap).  Anything else is not coverage."""
+    if _cache_covers(cache, symbol, start, end):
+        return True
+    tick_win = _cache_covers_tick_window(cache, symbol)
+    if tick_win is None:
+        return False
+    tick_start, tick_end = tick_win
+    overlap = (min(tick_end, end)
+               - max(tick_start, start)).total_seconds() / 86400.0
+    return tick_end >= end - pd.Timedelta(days=1) and overlap >= 30
+
+
 def _ensure_data(args) -> tuple[pd.Timestamp, pd.Timestamp, dict]:
     """Auto-fetch from the running MT5 terminal (or cache-only).
 
     Returns (start, end, manifest). On MT5-unavailable prints the
     clear message and raises SystemExit(3) — never falls back.
+    --no-fetch verifies cache coverage of the window (rc3 when the
+    cache does not cover it) instead of trusting it blindly.
     """
-    if args.start and args.end:
-        start = pd.Timestamp(args.start, tz="UTC")
-        end = pd.Timestamp(args.end, tz="UTC")
-    elif args.start or args.end:
-        print("--start and --end must be given together", file=sys.stderr)
-        raise SystemExit(2)
-    else:
-        start, end = default_window(years=args.years)
+    start, end = _resolve_window(args)
     cache = Path(args.cache_dir) if args.cache_dir else DEFAULT_CACHE_DIR
     if args.no_fetch:
+        if not _cache_covers_window(
+                cache, args.symbol, start, end):
+            print(f"BLOCKED — cache {cache} does not cover "
+                  f"{start}..{end} for {args.symbol} (--no-fetch): "
+                  f"fetch first or widen the cache",
+                  file=sys.stderr)
+            raise SystemExit(3)
         print(f"cache-only (--no-fetch): {cache}")
         return start, end, {"source": "mt5_cache_only",
                             "cache_dir": str(cache)}
@@ -127,8 +189,19 @@ def _ensure_data(args) -> tuple[pd.Timestamp, pd.Timestamp, dict]:
 
 
 def _print_coverage(args) -> int:
-    _start, _end, _manifest = _ensure_data(args)
+    # Coverage prints the diagnosis even when the cache does not
+    # cover the window; the rc still says so (3) at the end.
     cache = Path(args.cache_dir) if args.cache_dir else DEFAULT_CACHE_DIR
+    uncovered = False
+    try:
+        _start, _end, _manifest = _ensure_data(args)
+    except SystemExit as exc:
+        if exc.code != 3 or not getattr(args, "no_fetch", False):
+            raise
+        uncovered = True
+        _start, _end = _resolve_window(args)
+        print(f"cache does NOT cover {_start}..{_end} "
+              f"for {args.symbol}")
     cov = coverage_report(cache, args.symbol)
     print("Native per-TF coverage (NO resampling — missing = missing):")
     for tf, c in cov.items():
@@ -160,7 +233,7 @@ def _print_coverage(args) -> int:
     if not len(ticks):
         print("Ticks: EMPTY — no real ticks to backtest on")
         return 3
-    return 0
+    return 3 if uncovered else 0
 
 
 DEFAULT_TELEGRAM_CHAT_ID = "5478650254"
@@ -251,7 +324,8 @@ def write_data_report(report: dict, out: Path) -> dict:
     data_dir.mkdir(parents=True, exist_ok=True)
     json_path = data_dir / f"mt5_backtest_results_{ts}.json"
     md_path = data_dir / f"mt5_backtest_report_{ts}.md"
-    json_path.write_text(json.dumps(report, indent=2, default=str))
+    json_path.write_text(json.dumps(bfe._json_safe(report), indent=2,
+                                    default=str, allow_nan=False))
     md_path.write_text(
         "# GoldenSwing full-engine backtest\n\n"
         "Full engine, full window, full ticks. Live code as-is: "
@@ -260,8 +334,9 @@ def write_data_report(report: dict, out: Path) -> dict:
         "```\n" + build_telegram_summary(report) + "\n```\n\n"
         "## Full report (JSON)\n\n"
         "See `" + json_path.name + "` in the same directory.\n")
-    (out / "results.json").write_text(json.dumps(report, indent=2,
-                                                 default=str))
+    (out / "results.json").write_text(json.dumps(
+        bfe._json_safe(report), indent=2, default=str,
+        allow_nan=False))
     return {"json": str(json_path), "md": str(md_path)}
 
 
@@ -408,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="fetch window start (ISO, with --end)")
     ap.add_argument("--end", type=str, default=None,
                     help="fetch window end (ISO, with --start)")
-    ap.add_argument("--years", type=int, default=3,
+    ap.add_argument("--years", type=int, default=None,
                     help="fetch window length when --start/--end "
                          "are not given (default: 3)")
     ap.add_argument("--cache-dir", type=str, default=None,
@@ -434,6 +509,30 @@ def main(argv: list[str] | None = None) -> int:
                     help="Telegram chat id (default: "
                          "$GS_TELEGRAM_CHAT_ID or 5478650254)")
     args = ap.parse_args(argv)
+    # Flag conflicts were silently resolved by precedence: e.g.
+    # --coverage --fetch-only ran coverage and never fetched,
+    # --fetch-only --no-fetch fetched nothing and exited 0.
+    conflicts = []
+    if args.coverage and args.fetch_only:
+        conflicts.append("--coverage with --fetch-only")
+    if args.fetch_only and args.no_fetch:
+        conflicts.append("--fetch-only with --no-fetch")
+    if args.no_fetch and args.force_fetch:
+        conflicts.append("--no-fetch with --force-fetch")
+    if args.coverage and (args.out or args.allow_m1_proxy
+                          or args.allow_short_tick_window
+                          or args.telegram_chat):
+        conflicts.append("--coverage with run-only flags "
+                         "(--out/--allow-*/--telegram-chat)")
+    if args.fetch_only and (args.out or args.allow_m1_proxy
+                            or args.allow_short_tick_window
+                            or args.telegram_chat):
+        conflicts.append("--fetch-only with run-only flags "
+                         "(--out/--allow-*/--telegram-chat)")
+    if conflicts:
+        print("conflicting flags: " + "; ".join(conflicts),
+              file=sys.stderr)
+        return 2
     if args.coverage:
         return _print_coverage(args)
     if args.fetch_only:
@@ -442,6 +541,10 @@ def main(argv: list[str] | None = None) -> int:
 
     out = Path(args.out) if args.out else Path(
         __import__("tempfile").mkdtemp(prefix="mt5_native_bt_"))
+    refusal = bfe._out_refusal(out)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     print(f"out: {out}")
 

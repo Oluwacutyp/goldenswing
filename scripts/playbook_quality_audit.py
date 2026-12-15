@@ -40,18 +40,82 @@ def _indexed(df):
     return df.set_index(pd.DatetimeIndex(df["time"]))
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def _summ(rs):
-    rs = [float(r) for r in rs if r is not None]
+    rs, _nf, _cen = _finite_rs(rs)
     if not rs:
-        return {"n": 0}
+        return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h = len(rs) // 2
-    return {"n": len(rs), "exp_r": round(float(np.mean(rs)), 4),
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp_r": round(float(np.mean(rs)), 4),
             "total_r": round(float(np.sum(rs)), 2),
             "h1_exp": round(float(np.mean(rs[:h])), 4) if h else None,
             "h2_exp": round(float(np.mean(rs[h:])), 4) if h else None,
             "win_rate": round(float(np.mean(
                 [r > 0 for r in rs])), 3)}
 
+
+
+def _net_r_bucket(entry, direction, target, risk):
+    """'low_r'/'high_r' by first-target net R, or None when the
+    geometry is degenerate (NaN target must not read high_r)."""
+    if (_fin(entry) is None or _fin(target) is None
+            or _fin(risk) is None or not float(risk) > 0
+            or not _dir_ok(direction)):
+        return None
+    net_r = ((float(target) - float(entry)) * int(direction)
+             - SPREAD / 2.0) / (float(risk) + SPREAD / 2.0)
+    if _fin(net_r) is None:
+        return None
+    return "low_r" if net_r < 1.50 else "high_r"
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -116,21 +180,27 @@ def main() -> int:
                     and not getattr(fric, "refused", False)):
                 continue
             gate.append(c.r_net)
-            targets = [float(t) for t in (sig.targets or [])]
-            risk = abs(entry - sig.invalidation)
-            if targets and risk > 0:
-                net_r = ((targets[0] - entry) * sig.direction
-                         - SPREAD / 2.0) / (risk + SPREAD / 2.0)
-                (low_r if net_r < 1.50 else high_r).append(c.r_net)
+            targets = [float(t) for t in (sig.targets or [])
+                       if _fin(t) is not None]
+            risk = (abs(float(entry) - float(sig.invalidation))
+                    if _fin(entry) is not None
+                    and _fin(sig.invalidation) is not None else 0.0)
+            bucket = (_net_r_bucket(entry, sig.direction,
+                                    targets[0], risk)
+                      if targets else None)
+            if bucket == "low_r":
+                low_r.append(c.r_net)
+            elif bucket == "high_r":
+                high_r.append(c.r_net)
         row = {"candidates": len(cands),
                "gate_passing": _summ(gate),
                "gate_passing_per_month": round(len(gate) / months, 2),
                "first_target_below_1p5r": _summ(low_r),
                "first_target_at_least_1p5r": _summ(high_r)}
         out["playbooks"][spec.name] = row
-        print(spec.name, json.dumps(row), flush=True)
+        print(spec.name, json.dumps(row, allow_nan=False), flush=True)
     if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=2))
+        Path(args.out).write_text(json.dumps(out, indent=2, allow_nan=False))
         print("wrote", args.out)
     return 0
 

@@ -72,11 +72,67 @@ class Zone:
     anchor: int
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def simulate(o, h, l, c, atr, entry_bar, direction, entry, stop,
              target):
     """One zone test. Returns dict with outcome/R/MFE/MAE."""
-    risk = abs(entry - stop)
-    if risk <= 0:
+    if (not _dir_ok(direction) or not _idx_ok(entry_bar, len(c))
+            or _fin(entry) is None or _fin(stop) is None
+            or _fin(target) is None):
+        return None
+    direction = int(direction)
+    entry, stop, target = float(entry), float(stop), float(target)
+    risk = (entry - stop) * direction
+    if not risk > 0 or (target - entry) * direction <= 0:
         return None
     mfe = mae = 0.0
     end = min(entry_bar + MAX_HOLD, len(c) - 1)
@@ -94,13 +150,15 @@ def simulate(o, h, l, c, atr, entry_bar, direction, entry, stop,
             outcome, exit_price, exit_bar = "target", target, i
             break
     r_gross = direction * (exit_price - entry) / risk
-    a = atr[entry_bar] if atr[entry_bar] > 0 else np.nan
+    _a = _fin(atr[entry_bar]) if _idx_ok(entry_bar, len(atr)) else None
+    a = _a if _a is not None and _a > 0 else None
     return {
         "outcome": outcome, "exit_bar": int(exit_bar),
         "r_net": r_gross - SPREAD / risk,
         "mfe_r": mfe / risk, "mae_r": mae / risk,
-        "mfe_atr": mfe / a, "mae_atr": mae / a,
-        "risk_atr": risk / a,
+        "mfe_atr": mfe / a if a else None,
+        "mae_atr": mae / a if a else None,
+        "risk_atr": risk / a if a else None,
     }
 
 
@@ -206,7 +264,13 @@ def summarize(rows, times):
                 out["untested_why"].get(r["why"], 0) + 1
     if not tested:
         return out
-    rs = np.array([r["r_net"] for r in tested])
+    _clean, _nf, _cen = _finite_rs([r.get("r_net") for r in tested])
+    tested = [r for r in tested if _fin(r.get("r_net")) is not None]
+    if not tested:
+        out["nonfinite"] = _nf
+        out["censored"] = _cen
+        return out
+    rs = np.array(_clean)
     mid = times[len(times) // 2]
     halves = {}
     for name, sel in (("h1", [r for r in tested
@@ -218,6 +282,7 @@ def summarize(rows, times):
                         "exp": float(hr.mean()) if len(hr) else None}
     wins, losses = rs[rs > 0], rs[rs < 0]
     out.update({
+        "nonfinite": _nf, "censored": _cen,
         "hold_pct": float(np.mean([r["outcome"] == "target"
                                    for r in tested])),
         "stop_pct": float(np.mean([r["outcome"] == "stop"
@@ -230,12 +295,18 @@ def summarize(rows, times):
         and losses.sum() != 0 else None,
         "mfe_r": float(np.median([r["mfe_r"] for r in tested])),
         "mae_r": float(np.median([r["mae_r"] for r in tested])),
-        "mfe_atr": float(np.nanmedian([r["mfe_atr"]
-                                       for r in tested])),
-        "mae_atr": float(np.nanmedian([r["mae_atr"]
-                                       for r in tested])),
-        "risk_atr_med": float(np.nanmedian([r["risk_atr"]
-                                            for r in tested])),
+        "mfe_atr": (float(np.median(_finite_rs(
+            [r.get("mfe_atr") for r in tested])[0]))
+            if _finite_rs([r.get("mfe_atr") for r in tested])[0]
+            else None),
+        "mae_atr": (float(np.median(_finite_rs(
+            [r.get("mae_atr") for r in tested])[0]))
+            if _finite_rs([r.get("mae_atr") for r in tested])[0]
+            else None),
+        "risk_atr_med": (float(np.median(_finite_rs(
+            [r.get("risk_atr") for r in tested])[0]))
+            if _finite_rs([r.get("risk_atr") for r in tested])[0]
+            else None),
         "halves": halves,
         "by_dir": {
             str(d): {

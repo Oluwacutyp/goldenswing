@@ -15,6 +15,7 @@ shipped.  Usage: python scripts/research_harness_proof.py [export_dir]
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -39,13 +40,29 @@ from goldenswing.research.harness import (
     split_temporal,
 )
 
-EXPORT = sys.argv[1] if len(sys.argv) > 1 else \
-    str(Path.home() / "workspace/gs-mt5-export-20261211")
+EXPORT = str(Path.home() / "workspace/gs-mt5-export-20261211")
 
 
-def main() -> int:
-    m15 = load_mt5_export(EXPORT, "M15")
-    h4 = load_mt5_export(EXPORT, "H4")
+def main(argv: list[str] | None = None) -> int:
+    # --help used to be taken as the export directory name.
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("export_dir", nargs="?", default=EXPORT,
+                    help="MT5 export directory")
+    args = ap.parse_args(argv)
+    if not Path(args.export_dir).is_dir():
+        print(f"export dir {args.export_dir} not found",
+              file=sys.stderr)
+        return 2
+    try:
+        m15 = load_mt5_export(args.export_dir, "M15")
+        h4 = load_mt5_export(args.export_dir, "H4")
+    except (OSError, ValueError) as exc:
+        print(f"cannot load export: {exc}", file=sys.stderr)
+        return 2
+    if len(m15) < 1000 or len(h4) < 100:
+        print(f"INCONCLUSIVE: M15 {len(m15)} / H4 {len(h4)} bars "
+              f"below the proof floors (1000/100).")
+        return 3
     print(f"M15 bars={len(m15)} {m15.index[0]} -> {m15.index[-1]} "
           f"spread_usd median={m15['spread_usd'].median():.3f} "
           f"mean={m15['spread_usd'].mean():.3f}")
@@ -96,7 +113,8 @@ def main() -> int:
 
     # Causal SMC features + truncation proof.
     feats = smc_features(m15)
-    idx = [100, 1000, 5000, 12000, len(m15) - 1]
+    idx = sorted({i for i in (100, 1000, 5000, 12000, len(m15) - 1)
+                  if 0 <= i < len(m15)})
     checked = assert_causal(smc_features, m15, idx)
     print(f"smc_features: {feats.shape[0]}x{feats.shape[1]} "
           f"causality truncation-invariant at bars {checked}")

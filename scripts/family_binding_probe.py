@@ -125,6 +125,56 @@ FAMILY_SET = TRIGGER_PATH_SET
 FAMILY_OF = ROUTE_OF
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 class _FakeExecutor:
     """A broker simulator (fill-funnel lane 2026-11-27).
 
@@ -166,6 +216,21 @@ class _FakeExecutor:
 
     def place_order(self, request):
         from goldenswing.execution.executor import OrderResult, PendingOrder, Position
+        price = request.entry_ref or request.order_price
+        bad = (
+            _fin(request.volume) is None or not float(request.volume) > 0
+            or request.order_kind not in ("market", "limit", "stop")
+            or not _dir_ok(request.direction)
+            or _fin(price) is None or not float(price) > 0
+            or (request.stop_loss is not None
+                and (_fin(request.stop_loss) is None
+                     or not float(request.stop_loss) > 0))
+            or (request.take_profit is not None
+                and (_fin(request.take_profit) is None
+                     or not float(request.take_profit) > 0))
+            or any(_fin(t) is None for t in (request.targets or [])))
+        if bad:
+            return OrderResult(False, message="degenerate order refused")
         self._ticket += 1
         ticket = self._ticket
         self.orders.append({
@@ -199,27 +264,39 @@ class _FakeExecutor:
 
     def modify_sl(self, ticket, sl, tp=None):
         from goldenswing.execution.executor import OrderResult
+        if (_fin(sl) is None or not float(sl) > 0
+                or (tp is not None
+                    and (_fin(tp) is None or not float(tp) > 0))):
+            return OrderResult(False, ticket=ticket,
+                               message="degenerate sl/tp refused")
         for p in self._positions:
             if p.ticket == ticket:
                 p.sl = sl
                 if tp is not None:
                     p.tp = tp
-                break
-        else:
-            pend = self._pending.get(ticket)
-            if pend is not None:
-                pend.sl = sl
-                if tp is not None:
-                    pend.tp = tp
-        return OrderResult(True, ticket=ticket)
+                return OrderResult(True, ticket=ticket)
+        pend = self._pending.get(ticket)
+        if pend is not None:
+            pend.sl = sl
+            if tp is not None:
+                pend.tp = tp
+            return OrderResult(True, ticket=ticket)
+        return OrderResult(False, ticket=ticket,
+                           message="unknown ticket")
 
     def cancel_pending(self, ticket):
         from goldenswing.execution.executor import OrderResult
-        self._pending.pop(ticket, None)
+        if self._pending.pop(ticket, None) is None:
+            return OrderResult(False, ticket=ticket,
+                               message="unknown ticket")
         return OrderResult(True, ticket=ticket)
 
     def close_position(self, ticket, volume=None):
         from goldenswing.execution.executor import OrderResult
+        if volume is not None and (_fin(volume) is None
+                                   or not float(volume) > 0):
+            return OrderResult(False, ticket=ticket,
+                               message="degenerate close volume refused")
         for p in list(self._positions):
             if p.ticket != ticket:
                 continue
@@ -228,7 +305,8 @@ class _FakeExecutor:
             else:
                 p.volume = float(p.volume) - float(volume)
             return OrderResult(True, ticket=ticket)
-        return OrderResult(True, ticket=ticket)
+        return OrderResult(False, ticket=ticket,
+                           message="unknown ticket")
 
     def broker_step(self, high, low):
         """One replayed bar through the broker: fill touched
@@ -236,6 +314,10 @@ class _FakeExecutor:
         (filled, closed): filled = [(ticket, kind, price)],
         closed = [(ticket, price, reason)]."""
         from goldenswing.execution.executor import Position
+        if (_fin(high) is None or _fin(low) is None
+                or float(high) < float(low)):
+            return [], []
+        high, low = float(high), float(low)
         filled = []
         for ticket, pend in list(self._pending.items()):
             touched = (
@@ -285,8 +367,17 @@ def _feed():
         account_state=lambda: {"equity": 10000.0,
                                "balance": 10000.0,
                                "free_margin": 10000.0},
-        order_margin=lambda *, volume, price, direction:
-            float(volume) * 100.0 * float(price) / 500.0)
+        order_margin=_order_margin)
+
+
+def _order_margin(*, volume, price, direction):
+    """Margin, or inf (unaffordable) for degenerate inputs --
+    never negative/NaN margin that reads as free."""
+    if (_fin(volume) is None or not float(volume) > 0
+            or _fin(price) is None or not float(price) > 0
+            or not _dir_ok(direction)):
+        return float("inf")
+    return float(volume) * 100.0 * float(price) / 500.0
 
 
 def _load(path: str) -> pd.DataFrame:
@@ -318,8 +409,19 @@ def _situation():
 
 
 def _clean_state(tmp: Path) -> None:
-    """Delete the runner's persisted state files (see main)."""
+    """Delete the runner's persisted state files (see main).
+
+    Same guard as replay_checkpoint.wipe_tmpdir: a symlinked,
+    protected or unmarked dir raises ValueError, nothing deleted.
+    """
     import shutil
+
+    from replay_checkpoint import _wipe_refusal
+
+    refusal = _wipe_refusal(tmp)
+    if refusal:
+        raise ValueError(refusal)
+    tmp = Path(tmp).resolve()
 
     for name in (
             "setup_lifecycle.json", "candidate_instances.json",
@@ -332,8 +434,12 @@ def _clean_state(tmp: Path) -> None:
         except OSError:
             pass
     for name in ("deterministic", "mt5_charts"):
+        sub = tmp / name
+        if sub.is_symlink():
+            sub.unlink()
+            continue
         try:
-            shutil.rmtree(tmp / name, ignore_errors=True)
+            shutil.rmtree(sub, ignore_errors=True)
         except OSError:
             pass
 
@@ -350,6 +456,12 @@ def main() -> int:
                     "state dir at startup, so two runs MUST NOT "
                     "share one.")
     args = ap.parse_args()
+    if args.days <= 0 or args.frame_bars < 200:
+        print("error: --days must be > 0 and --frame-bars >= 200 "
+              "(EMA200 warmup floor); refusing before any wipe",
+              flush=True)
+        return 2
+    from replay_checkpoint import prepare_tmpdir
 
     h1_all = _load("OANDA_XAU_USD_H1_20241001_20261012.csv")
     m15_all = _load("OANDA_XAU_USD_M15_20241001_20261012.csv")
@@ -366,6 +478,11 @@ def main() -> int:
     d1 = d1_all.loc[start - warm:end]
     # Replay steps: the M15 closes inside the window.
     steps = m15.loc[start:end]
+    if (not len(steps) or not len(h1) or not len(m15)
+            or not len(m5) or not len(h4) or not len(d1)):
+        print("error: empty seed frame or step window; refusing "
+              "before any wipe", flush=True)
+        return 2
     print(f"H1 bars: {len(h1)} (window {start} .. {end}); "
           f"M15 steps: {len(steps)}; M5 bars: {len(m5)}; "
           f"H4: {len(h4)}; D1: {len(d1)}",
@@ -373,7 +490,11 @@ def main() -> int:
 
     tmp = (Path(args.tmpdir) if args.tmpdir else
            REPO_ROOT / "tmp" / "family_binding_probe")
-    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = prepare_tmpdir(tmp)
+    except ValueError as exc:
+        print(f"error: {exc}", flush=True)
+        return 2
     # Fresh replay every run: the runner restores its persistent
     # state from this dir (setup lifecycle, scenario book,
     # judgment audit/thesis, situations, risk, hot-scalp store,
@@ -762,7 +883,7 @@ def main() -> int:
               f"{r['rules']} {r['stages']}"
               + (f"  [{r['note']}]" if r["note"] else ""))
     out = tmp / "binding_counts.json"
-    out.write_text(json.dumps(rows, indent=2))
+    out.write_text(json.dumps(rows, indent=2, allow_nan=False))
     print(f"wrote {out}")
     # FULL FUNNEL (fill-funnel lane 2026-11-27).
     kind_counts: Counter = Counter()
@@ -802,9 +923,9 @@ def main() -> int:
                               if v},
     }
     print("\nFUNNEL:")
-    print(json.dumps(funnel_doc, indent=2))
+    print(json.dumps(funnel_doc, indent=2, allow_nan=False))
     fout = tmp / "funnel_counts.json"
-    fout.write_text(json.dumps(funnel_doc, indent=2))
+    fout.write_text(json.dumps(funnel_doc, indent=2, allow_nan=False))
     print(f"wrote {fout}")
     return 0
 

@@ -373,6 +373,101 @@ def remove_checkpoint_files(tmp: Path) -> None:
     if stray.exists():
         stray.unlink()
 
+WIPE_MARKER = ".gs_replay_tmpdir"
+_KNOWN_STATE = frozenset({
+    WIPE_MARKER, "checkpoint.json", "mt5_journal.jsonl", "mt5_risk.json",
+    "mt5_KILL", "regime_state.json", "setup_lifecycle.json",
+    "candidate_instances.json", "scenario_book.json",
+    "judgment_audit_state.json", "judgment_thesis_state.json",
+    "situations.jsonl", "situation_latest.json", "hot_scalp_setups.db",
+    "zones.db", "deterministic", "mt5_charts", "binding_counts.json",
+    "funnel_counts.json", "refusal_split_counts.json", "alerts.json",
+    "store_trigger_counts.json",
+})
+_WIPE_BASENAME = ("replay", "probe", "tmpdir", "checkpoint", "funnel",
+                  "refusal", "store_trigger", "family_binding")
+
+
+def _known_state_name(name: str) -> bool:
+    return (name in _KNOWN_STATE
+            or name.startswith(("mt5_ticks_", "checkpoint_",
+                                "ckpt_files_"))
+            or name.endswith(".jsonl"))
+
+
+def _wipe_refusal(tmp) -> str | None:
+    """Why ``tmp`` must not be wiped/cleaned, or None if it may.
+
+    Refuses symlinks (the target is not the dir the caller named),
+    root/home/repo/cwd and their ancestors, and any pre-existing
+    dir that does not look like a replay tmpdir: no marker, not
+    under the system temp dir, not empty/known-state-only, and a
+    basename/parent that does not name it a replay dir.  A fresh
+    dir is claimed by prepare_tmpdir() writing the marker.
+    """
+    import tempfile
+
+    p = Path(tmp)
+    if p.is_symlink():
+        return f"refusing to wipe symlinked tmpdir {p}"
+    if not p.exists():
+        return f"refusing to wipe nonexistent tmpdir {p}"
+    if not p.is_dir():
+        return f"refusing to wipe non-directory {p}"
+    resolved = p.resolve()
+    protected = {Path("/").resolve(), Path.home().resolve(),
+                 Path(__file__).resolve().parents[1],
+                 Path.cwd().resolve()}
+    for base in protected:
+        if resolved == base or resolved in base.parents:
+            return f"refusing to wipe protected path {resolved}"
+    if (resolved / WIPE_MARKER).exists():
+        return None
+    try:
+        resolved.relative_to(Path(tempfile.gettempdir()).resolve())
+        return None
+    except ValueError:
+        pass
+    entries = list(resolved.iterdir())
+    if not entries or all(_known_state_name(e.name) for e in entries):
+        return None
+    parts = set(resolved.name.replace("-", "_").split("_"))
+    if (parts & set(_WIPE_BASENAME)
+            or resolved.name in _WIPE_BASENAME
+            or resolved.parent.name == "tmp"):
+        return None
+    return (f"refusing to wipe {resolved}: not a marked replay "
+            f"tmpdir (no {WIPE_MARKER}, unknown contents)")
+
+
+def prepare_tmpdir(tmp) -> Path:
+    """Validate BEFORE mkdir/wipe, create if needed, claim marker.
+
+    Raises ValueError for a symlinked/protected/unmarked existing
+    dir; callers turn that into exit 2 before anything is deleted.
+    """
+    p = Path(tmp)
+    if p.is_symlink():
+        raise ValueError(f"refusing symlinked tmpdir {p}")
+    if p.exists():
+        refusal = _wipe_refusal(p)
+        if refusal:
+            raise ValueError(refusal)
+    else:
+        # A not-yet-existing path under a protected ancestor chain
+        # is fine (repo/tmp/...); the protected paths themselves
+        # exist, so existence check above covers them.  Refuse a
+        # path whose existing parent chain crosses a symlink.
+        for parent in p.parents:
+            if parent.is_symlink():
+                raise ValueError(
+                    f"refusing tmpdir under symlinked parent {parent}")
+            if parent.exists():
+                break
+        p.mkdir(parents=True)
+    (p / WIPE_MARKER).write_text("gs replay tmpdir\n", encoding="utf-8")
+    return p
+
 
 def wipe_tmpdir(tmp: Path) -> None:
     """Remove EVERYTHING in the tmpdir (fresh start).
@@ -386,7 +481,13 @@ def wipe_tmpdir(tmp: Path) -> None:
     CSV left by a killed run in the same tmpdir).  A fresh start
     owns nothing in the tmpdir, so wipe it wholesale; only the
     resume path preserves contents.  The tmpdir itself is kept.
+    Guarded: _wipe_refusal must pass (symlink/protected/unmarked
+    dirs raise ValueError, nothing deleted).
     """
+    refusal = _wipe_refusal(tmp)
+    if refusal:
+        raise ValueError(refusal)
+    tmp = Path(tmp).resolve()
     for entry in list(tmp.iterdir()):
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry, ignore_errors=True)

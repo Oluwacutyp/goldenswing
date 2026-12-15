@@ -71,6 +71,56 @@ def find_ltf_mss(sweep_time: pd.Timestamp, ltf: str,
     return None
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def main() -> None:
     print("loading H1 ...", flush=True)
     df = load_oanda("H1", START, END)
@@ -119,8 +169,9 @@ def main() -> None:
             # walk H1 bars from entry: stop first, then targets
             d = -1
             entry = e["entry_px"]
-            risk = abs(entry - e["inv"])
-            if risk <= 0:
+            risk = abs(entry - e["inv"]) \
+                if _fin(entry) is not None and _fin(e["inv"]) is not None else 0.0
+            if not risk > 0:
                 continue
             r = 0.0
             outcome = None
@@ -150,12 +201,13 @@ def main() -> None:
         if results:
             rs = np.array(results)
             # apply 0.5% cost per trade (approx)
-            rs = rs - 0.02
-            net = (np.prod(1 + 0.01 * rs) - 1) * 100
-            pf = rs[rs > 0].sum() / abs(rs[rs <= 0].sum()) \
-                if (rs <= 0).any() else float("inf")
+            _rs, _nf, _cen = _finite_rs(list(rs - 0.02))
+            rs = np.array(_rs)
+            net = (np.prod(1 + 0.01 * rs) - 1) * 100 if len(rs) else 0.0
+            _loss = abs(rs[rs < 0].sum()) if len(rs) else 0.0
+            pf = rs[rs > 0].sum() / _loss if _loss else None
             print(f"  {ltf} hierarchical: n={len(rs)} net={net:.1f}% "
-                  f"PF={pf:.2f} win={np.mean(rs > 0):.0%} "
+                  f"PF={pf if pf is None else round(pf, 2)} win={np.mean(rs > 0):.0%} "
                   f"avgR={rs.mean():.3f}", flush=True)
         else:
             print(f"  {ltf}: no trades", flush=True)

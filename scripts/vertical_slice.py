@@ -38,7 +38,7 @@ DEFAULT_AS_OF = "2026-09-16T08:15:00Z"
 SYMBOL = "XAUUSD"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--as-of", default=DEFAULT_AS_OF,
                     help="decision instant (UTC, ISO 8601)")
@@ -46,8 +46,21 @@ def main() -> int:
                     help="bundle output directory")
     ap.add_argument("--m1-dir", default=None,
                     help="directory holding real Dukascopy bid M1 CSVs")
-    args = ap.parse_args()
-    as_of = pd.Timestamp(args.as_of, tz="UTC")
+    args = ap.parse_args(argv)
+    try:
+        as_of = pd.Timestamp(args.as_of, tz="UTC")
+    except (ValueError, TypeError) as exc:
+        print(f"--as-of unparseable: {exc}", file=sys.stderr)
+        return 2
+    if pd.isna(as_of):
+        print("--as-of must be a real instant", file=sys.stderr)
+        return 2
+    if as_of > pd.Timestamp.now(tz="UTC"):
+        # A future decision instant has no closed bars to decide
+        # on; it used to run and chart whatever data existed.
+        print(f"--as-of {as_of} is in the future — refusing",
+              file=sys.stderr)
+        return 2
     out_dir = Path(args.out_dir) if args.out_dir else (
         Path.cwd() / "vertical_slice_bundle")
     print(f"GoldenSwing vertical slice — {SYMBOL} as of {as_of}")

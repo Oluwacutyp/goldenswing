@@ -66,6 +66,7 @@ from family_binding_probe import (
     _load,
     _resample,
 )
+from replay_checkpoint import prepare_tmpdir
 
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.live.hierarchy import TF_MINUTES, TimeframeStack
@@ -74,6 +75,56 @@ from goldenswing.live.hierarchy import TF_MINUTES, TimeframeStack
 # so a fire from each proves the wiring end to end.
 ACCEPTANCE = ("auction_lvn_traversal", "trend_momentum_acceleration")
 
+
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
 
 class _ReplayFeed:
     """Serves the CSV bars to the runner's refresh, as MT5 would.
@@ -96,6 +147,10 @@ class _ReplayFeed:
                 "free_margin": 10000.0}
 
     def order_margin(self, *, volume, price, direction):
+        if (_fin(volume) is None or not float(volume) > 0
+                or _fin(price) is None or not float(price) > 0
+                or not _dir_ok(direction)):
+            return float("inf")
         return float(volume) * 100.0 * float(price) / 500.0
 
     def fetch_new_all(self, cursors, tfs=None):
@@ -139,6 +194,23 @@ def main() -> int:
                     "state dir at startup, so two runs MUST NOT "
                     "share one.")
     args = ap.parse_args()
+    if args.days <= 0 or args.frame_bars < 200:
+        print("error: --days must be > 0 and --frame-bars >= 200 "
+              "(EMA200 warmup floor); refusing before any wipe",
+              flush=True)
+        return 2
+    start_arg = None
+    if getattr(args, "start", None):
+        try:
+            start_arg = pd.Timestamp(args.start, tz="UTC")
+        except (ValueError, TypeError, OverflowError):
+            print(f"error: --start {args.start!r} does not parse",
+                  flush=True)
+            return 2
+        if pd.isna(start_arg) or not 2000 <= start_arg.year <= 2100:
+            print(f"error: --start {args.start!r} does not parse",
+                  flush=True)
+            return 2
 
     h1_all = _load("OANDA_XAU_USD_H1_20241001_20261012.csv")
     m15_all = _load("OANDA_XAU_USD_M15_20241001_20261012.csv")
@@ -147,7 +219,7 @@ def main() -> int:
     d1_all = _resample(h1_all, "1d")
     end = h1_all.index[-1]
     if args.start:
-        start = pd.Timestamp(args.start, tz="UTC")
+        start = start_arg
         end = start + pd.Timedelta(days=args.days)
         end = min(end, h1_all.index[-1])
     else:
@@ -161,6 +233,10 @@ def main() -> int:
         n = int(full.index.searchsorted(start, side="left"))
         seed[tf] = full.iloc[max(0, n - fb):n]
     steps = m15_all.loc[start:end]
+    if not len(steps) or any(not len(f) for f in seed.values()):
+        print("error: empty seed frame or step window; refusing "
+              "before any wipe", flush=True)
+        return 2
     print(f"H1 seed: {len(seed['H1'])} bars ending "
           f"{seed['H1'].index[-1]}; M15 steps: {len(steps)} "
           f"({start} .. {end}); M5 seed: {len(seed['M5'])}; "
@@ -169,7 +245,11 @@ def main() -> int:
 
     tmp = (Path(args.tmpdir) if args.tmpdir else
            REPO_ROOT / "tmp" / "store_trigger_replay")
-    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = prepare_tmpdir(tmp)
+    except ValueError as exc:
+        print(f"error: {exc}", flush=True)
+        return 2
     _clean_state(tmp)
     cfg = MT5RunnerConfig(
         journal_path=tmp / "mt5_journal.jsonl",
@@ -378,7 +458,7 @@ def main() -> int:
     print(json.dumps({k: v for k, v in out.items()
                       if k != "rows"}, indent=2))
     fout = tmp / "store_trigger_counts.json"
-    fout.write_text(json.dumps(out, indent=2))
+    fout.write_text(json.dumps(out, indent=2, allow_nan=False))
     print(f"wrote {fout}")
     ok = (sum(store_fires.values()) >= 1
           and all(store_fires[pb] >= 1 for pb in ACCEPTANCE)

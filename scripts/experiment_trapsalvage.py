@@ -45,17 +45,79 @@ CANARY = {
 }
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
+
+def _flag(v):
+    """Trap flag: only True / finite 1 counts.  NaN, 'false',
+    2.0, None are all False -- never truthiness."""
+    if v is True or type(v).__name__ == "bool_" and bool(v):
+        return True
+    return _fin(v) == 1.0
+
 def _dir_flags(row: pd.Series, direction: int) -> dict:
-    long = direction > 0
+    keys = ("boost", "oppose", "bait", "lure", "sfp", "beyond",
+            "ifvg", "fake")
+    if not _dir_ok(direction):
+        return {k: False for k in keys}
+    long = int(direction) > 0
     return {
-        "boost": bool(row["trap_boost_long"] if long else row["trap_boost_short"]),
-        "oppose": bool(row["trap_boost_short"] if long else row["trap_boost_long"]),
-        "bait": bool(row["bait_long"] if long else row["bait_short"]),
-        "lure": bool(row["lure_long"] if long else row["lure_short"]),
-        "sfp": bool(row["sfp_bear_active"] if long else row["sfp_bull_active"]),
-        "beyond": bool(row["beyond_bull"] if long else row["beyond_bear"]),
-        "ifvg": bool(row["ifvg_demand"] if long else row["ifvg_supply"]),
-        "fake": bool(row["fake_brk_dn"] if long else row["fake_brk_up"]),
+        "boost": _flag(row["trap_boost_long"] if long else row["trap_boost_short"]),
+        "oppose": _flag(row["trap_boost_short"] if long else row["trap_boost_long"]),
+        "bait": _flag(row["bait_long"] if long else row["bait_short"]),
+        "lure": _flag(row["lure_long"] if long else row["lure_short"]),
+        "sfp": _flag(row["sfp_bear_active"] if long else row["sfp_bull_active"]),
+        "beyond": _flag(row["beyond_bull"] if long else row["beyond_bear"]),
+        "ifvg": _flag(row["ifvg_demand"] if long else row["ifvg_supply"]),
+        "fake": _flag(row["fake_brk_dn"] if long else row["fake_brk_up"]),
     }
 
 
@@ -69,8 +131,11 @@ def subset_map(candidates, threshold: float, trap_df) -> dict:
     groups: dict[str, list[float]] = {"boost": [], "oppose": [], "neutral": []}
     bait_rs, lure_rs = [], []
     fake_n = 0
+    dropped = 0
     for o in book:
-        if o.entry_index >= len(trap_df):
+        if (not _idx_ok(o.entry_index, len(trap_df))
+                or not _dir_ok(o.signal.direction)):
+            dropped += 1
             continue
         f = _dir_flags(trap_df.iloc[o.entry_index], o.signal.direction)
         if f["fake"]:
@@ -87,16 +152,19 @@ def subset_map(candidates, threshold: float, trap_df) -> dict:
             lure_rs.append(o.r_net)
 
     def summ(rs):
-        rs = np.array(rs, dtype=float)
-        return {"n": int(len(rs)),
-                "avg_r": float(rs.mean()) if len(rs) else 0.0,
-                "win_rate": float(np.mean(rs > 0) * 100) if len(rs) else 0.0,
-                "total_r": float(rs.sum()) if len(rs) else 0.0}
+        clean, _nf, _cen = _finite_rs(rs)
+        arr = np.array(clean, dtype=float)
+        return {"n": int(len(arr)), "nonfinite": _nf,
+                "censored": _cen,
+                "avg_r": float(arr.mean()) if len(arr) else 0.0,
+                "win_rate": float(np.mean(arr > 0) * 100) if len(arr) else 0.0,
+                "total_r": float(arr.sum()) if len(arr) else 0.0}
 
     out = {k: summ(v) for k, v in groups.items()}
     out["bait"] = summ(bait_rs)
     out["lure"] = summ(lure_rs)
     out["fake_brk_trades"] = fake_n
+    out["dropped_out_of_range"] = dropped
     return out
 
 

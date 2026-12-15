@@ -11,6 +11,7 @@ Runs the production detector config (Combo A {relstr, volume, phases}
 
 Run:  python3 scripts/alert_demo.py
 """
+import math
 import os
 import sys
 from pathlib import Path
@@ -46,21 +47,35 @@ def forecast_note_for(signal, probs: pd.DataFrame | None) -> charts.ForecastNote
     if probs is None or signal.index not in probs.index:
         return None
     col = "ens_up" if signal.direction == 1 else "ens_dn"
+    if col not in probs.columns:
+        return None
     series = probs[col].dropna()
     if len(series) == 0:
         return None
-    p = float(probs.loc[signal.index, col])
+    try:
+        p = float(probs.loc[signal.index, col])
+    except (TypeError, ValueError):
+        return None
+    # A NaN/inf/out-of-range ensemble prob is absent evidence,
+    # never a rendered forecast note.
+    if not math.isfinite(p) or not 0.0 <= p <= 1.0:
+        return None
     rank = float((series <= p).mean() * 100.0)
+    if not math.isfinite(rank):
+        return None
     word = "up" if signal.direction == 1 else "down"
     return charts.ForecastNote(
         prob_direction=p, rank_pct=rank,
         text=f"ensemble 3-day big-{word}-move prob")
 
 
-def main() -> None:
+def main() -> int:
     SAMPLES.mkdir(parents=True, exist_ok=True)
     df = load_gold_h1()
     peers = load_peers()
+    if df is None or len(df) == 0:
+        print("no bars loaded — demo cannot proceed")
+        return 1
     print(f"bars: {len(df)}  {df.index[0]} .. {df.index[-1]}")
 
     states = MarketReader().read(df)
@@ -77,7 +92,7 @@ def main() -> None:
     print(f"signals: {len(signals)}  golden: {len(golden)}")
     if not golden:
         print("no golden signals — demo cannot proceed")
-        return
+        return 1
 
     probs = None
     probs_path = REPO / "data" / "forecast_oof_probs.csv"
@@ -104,20 +119,31 @@ def main() -> None:
         senders=[TelegramSender(outbox_dir=OUTBOX),
                  EmailSender(outbox_dir=OUTBOX)],
         cooldown_bars=24)  # default chart_style="signal" (phone-first)
+    suppressed = 0
+    delivered = 0
     for sig in picks:
         alert = service.process(
             df, states[sig.index], sig, instrument="XAUUSD", mode="swing",
             features=fsets, forecast=forecast_note_for(sig, probs))
         if alert is None:
+            suppressed += 1
             print(f"  alert bar {sig.index}: SUPPRESSED by cooldown")
             continue
+        delivered += 1
         modes = ", ".join(f"{r.channel}={r.mode}"
                           f"({'sent' if r.delivered else 'outbox'})"
                           for r in alert.send_results)
         print(f"  alert {alert.alert_id} bar {sig.index} "
               f"score {sig.score:.0f}: {modes}")
-    print(f"\noutbox contents: {sorted(p.name for p in OUTBOX.iterdir())}")
+    contents = sorted(p.name for p in OUTBOX.iterdir()) \
+        if OUTBOX.is_dir() else []
+    print(f"\noutbox contents: {contents}")
+    if suppressed or not delivered:
+        print(f"demo incomplete: {delivered} alert(s) produced, "
+              f"{suppressed} suppressed")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

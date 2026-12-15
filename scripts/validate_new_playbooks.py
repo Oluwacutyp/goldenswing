@@ -22,6 +22,7 @@ Usage:  python scripts/validate_new_playbooks.py
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -62,8 +63,20 @@ def load() -> pd.DataFrame:
     return df[["open", "high", "low", "close", "volume"]]
 
 
-def main() -> int:
-    df = load()
+def main(argv: list[str] | None = None) -> int:
+    # argv used to be ignored entirely: --help started the full
+    # measurement.  argparse owns it now (unknown -> rc2).
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.parse_args(argv)
+    try:
+        df = load()
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot load data: {exc}", file=sys.stderr)
+        return 2
+    if len(df) < 500:
+        print(f"INCONCLUSIVE: {len(df)} H1 bars is below the "
+              f"500-bar floor for a playbook reading.")
+        return 3
     years = (df.index[-1] - df.index[0]).total_seconds() / 86400 / 365.25
     ctx = EngineContext(df=df, states=[], years=years,
                         instrument="XAUUSD")

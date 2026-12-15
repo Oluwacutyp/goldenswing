@@ -73,7 +73,9 @@ def population(tf, params):
         touches += eng.process(o, h, low, c, t, collect=True)
     rows = []
     for tc in touches:
-        if tc.target_r < 1.5 or tc.risk <= 0:
+        if (_fin(tc.target_r) is None or tc.target_r < 1.5
+                or _fin(tc.risk) is None or tc.risk <= 0
+                or not _dir_ok(tc.direction)):
             continue
         sim = _simulate(dataclasses.replace(tc, min_target_r=0.0),
                         o, h, low, c)
@@ -111,17 +113,72 @@ def population(tf, params):
     return R.loc[keep]
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def stats(R, label):
-    if not len(R):
-        print(f"{label:28s} n=0")
+    _clean, _nf, _cen = _finite_rs(
+        list(R.r) if len(R) and "r" in R else [])
+    if not _clean:
+        print(f"{label:28s} n=0 nonfinite={_nf} censored={_cen}")
         return
+    R = R[[_fin(v) is not None for v in R.r]]
     mid = R.time.median()
     h1, h2 = R[R.time < mid], R[R.time >= mid]
-    pf = (R.r[R.r > 0].sum() / abs(R.r[R.r < 0].sum())
-          if (R.r < 0).any() else float("inf"))
+    _loss = abs(R.r[R.r < 0].sum())
+    pf = (R.r[R.r > 0].sum() / _loss) if _loss else None
+    pf_s = f"{pf:.2f}" if pf is not None else "n/a"
     print(f"{label:28s} n={len(R):4d} exp={R.r.mean():+.3f} "
-          f"PF={pf:.2f} tot={R.r.sum():+7.1f} "
-          f"H1={h1.r.mean():+.3f} H2={h2.r.mean():+.3f}")
+          f"PF={pf_s} tot={R.r.sum():+7.1f} "
+          f"H1={h1.r.mean():+.3f} H2={h2.r.mean():+.3f} "
+          f"nonfinite={_nf}")
 
 
 def main():

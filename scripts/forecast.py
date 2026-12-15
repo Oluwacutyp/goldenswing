@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase 6 end-to-end forecaster run -> FORECAST.md.
 
-Usage: python3 scripts/forecast.py [--refresh-data]
+Usage: python3 scripts/forecast.py [--refresh-data] [--out PATH]
 """
 import argparse
 import sys
@@ -12,20 +12,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.forecast.run import build_report, run  # noqa: E402
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GoldenSwing forecaster")
     ap.add_argument("--refresh-data", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument("--out", type=Path, default=None,
+                    help="report path (default: repo FORECAST.md)")
+    args = ap.parse_args(argv)
+    out = args.out if args.out is not None else (
+        Path(__file__).resolve().parents[1] / "FORECAST.md")
+    if out.is_symlink() or out.is_dir():
+        # A symlinked FORECAST.md silently redirected the write
+        # onto whatever it pointed at; there was no --out escape.
+        print(f"--out {out} is a symlink/directory — refusing",
+              file=sys.stderr)
+        return 2
     if args.refresh_data:
         from goldenswing.backtest.data import fetch_gold_h1
         fetch_gold_h1()
     r = run()
     report = build_report(r)
-    out = Path(__file__).resolve().parents[1] / "FORECAST.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report)
     print(report)
     print(f"[written to {out}]")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

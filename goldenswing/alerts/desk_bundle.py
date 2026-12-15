@@ -57,17 +57,23 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 #: unbounded blob is a memory/zip bomb, not a card.
 MAX_PNG_BYTES = 20 * 1024 * 1024
 MAX_CAPTION_CHARS = 8192
+#: A desk card is a rendered chart card, never a 100k x 100k
+#: decompression bomb: cap each dimension and the pixel count.
+MAX_PNG_DIMENSION = 8192
+MAX_PNG_PIXELS = 40_000_000
 
 
 def _valid_png(png: bytes) -> bool:
-    """Structural PNG: signature, IHDR first (13 bytes, positive
-    dimensions, good CRC), chunk lengths inside the buffer, and
-    IEND exactly at the end — no trailing payload.  A magic
-    prefix on junk is not a card."""
+    """Structural PNG: signature, IHDR first (13 bytes, sane
+    dimensions, good CRC), at least one IDAT (image data — a
+    header-only shell is not a card), chunk lengths inside the
+    buffer, and IEND exactly at the end — no trailing payload.
+    A magic prefix on junk is not a card."""
     if len(png) < 8 + 25 + 12 or not png.startswith(_PNG_MAGIC):
         return False
     pos = 8
     first = True
+    seen_idat = False
     while pos + 12 <= len(png):
         (length,) = struct.unpack(">I", png[pos:pos + 4])
         kind = png[pos + 4:pos + 8]
@@ -82,11 +88,18 @@ def _valid_png(png: bytes) -> bool:
             if kind != b"IHDR" or length != 13:
                 return False
             width, height = struct.unpack(">II", data[:8])
-            if width == 0 or height == 0:
+            if width == 0 or height == 0 \
+                    or width > MAX_PNG_DIMENSION \
+                    or height > MAX_PNG_DIMENSION \
+                    or width * height > MAX_PNG_PIXELS:
                 return False
             first = False
+        if kind == b"IDAT":
+            if length == 0:
+                return False
+            seen_idat = True
         if kind == b"IEND":
-            return length == 0 and end == len(png)
+            return seen_idat and length == 0 and end == len(png)
         pos = end
     return False
 
@@ -187,9 +200,13 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     if not isinstance(out_dir, (str, Path)) or not str(out_dir).strip():
         raise ValueError(f"desk bundle out_dir {out_dir!r} unusable")
     out_dir = Path(out_dir)
-    if out_dir.is_symlink():
-        raise ValueError(
-            "desk bundle out_dir is a symlink; refusing to follow it")
+    # Refuse a symlinked out_dir AND any symlinked ancestor:
+    # out_dir=<link>/sub writes into the link target just the same.
+    for part in (out_dir, *out_dir.parents):
+        if part.is_symlink():
+            raise ValueError(
+                "desk bundle out_dir is under a symlink; "
+                "refusing to follow it")
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -227,7 +244,11 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             "trades": _stat_count(stats.get("trades")),
             "win_rate": win_rate,
             "equity": _stat_num(stats.get("equity")),
-            "halted": stats.get("halted") is True,
+            # Unknown halted is None, never a fabricated False
+            # ("not halted" is a claim; absent data cannot make it).
+            "halted": (stats.get("halted")
+                       if isinstance(stats.get("halted"), bool)
+                       else None),
         },
     }
     caption_bytes = caption.encode("utf-8")

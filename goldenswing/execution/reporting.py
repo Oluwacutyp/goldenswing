@@ -223,29 +223,59 @@ def _stats(rows: list[dict]) -> dict:
     gross_win = sum(wins)
     gross_loss = abs(sum(r for r in rs if r <= 0))
     total_pnl, pnl_unknown = known_pnl(rows)
-    return {
+    # Finite rows can overflow in aggregate (1e308R twice):
+    # overflowed totals read undefined (None -> n/a, the _Agg
+    # convention), never a printed inf.
+    total_r = _finite(sum(rs))
+    pf = _pf(gross_win, gross_loss)
+    overflow = total_r is None and bool(rs)
+    if not (math.isfinite(gross_win) and math.isfinite(gross_loss)):
+        pf = None
+        overflow = True
+    total_pnl = _finite(total_pnl)
+    if total_pnl is None and pnl_unknown < n:
+        overflow = True
+    out = {
         "trades": n,
         # Unknown R for every trade: win rate / avg R are
         # undefined (None -> n/a), never fabricated 0% / 0R —
         # the daily recap already treats it so.
         "win_rate": 100.0 * len(wins) / len(rs) if rs else None,
-        "total_r": sum(rs),
-        "avg_r": sum(rs) / len(rs) if rs else None,
-        "pf": _pf(gross_win, gross_loss),
+        "total_r": total_r,
+        "avg_r": (total_r / len(rs)
+                  if total_r is not None and rs else None),
+        "pf": pf,
         "total_pnl": total_pnl,
         "pnl_unknown": pnl_unknown,
         "r_unknown": n - len(rs),
     }
+    if overflow:
+        out["overflow"] = True
+    return out
 
 
 class _Agg:
-    """Streaming trade-stats accumulator: O(1) memory."""
+    """Streaming trade-stats accumulator: O(1) memory.
+
+    Finite rows can still overflow in aggregate (1e308R twice):
+    an inf total is corrupt, not a result, so overflowed fields
+    read as undefined (None -> n/a, the pf/win_rate convention)
+    and ``overflow`` names it — never a printed ``inf``."""
 
     def __init__(self):
         self.n = 0; self.wins = 0; self.total_r = 0.0
         self.gross_win = 0.0; self.gross_loss = 0.0
         self.total_pnl = 0.0; self.pnl_unknown = 0
         self.r_unknown = 0; self.r_n = 0
+        self.overflow = False
+
+    def _add_finite(self, field: str, value: float) -> None:
+        total = getattr(self, field) + value
+        if math.isfinite(total):
+            setattr(self, field, total)
+        else:
+            self.overflow = True
+            setattr(self, field, math.inf)
 
     def add(self, t: dict) -> None:
         self.n += 1
@@ -253,32 +283,42 @@ class _Agg:
         if r is None:
             self.r_unknown += 1
         else:
-            self.r_n += 1; self.total_r += r
+            self.r_n += 1
+            self._add_finite("total_r", r)
             if r > 0:
-                self.wins += 1; self.gross_win += r
+                self.wins += 1
+                self._add_finite("gross_win", r)
             else:
-                self.gross_loss += abs(r)
+                self._add_finite("gross_loss", abs(r))
         pnl = _finite(t.get("pnl_money")) if isinstance(t, dict) else None
         if pnl is None:
             self.pnl_unknown += 1
         else:
-            self.total_pnl += pnl
+            self._add_finite("total_pnl", pnl)
 
     def stats(self) -> dict:
         if self.n == 0:
             return {"trades": 0}
-        return {
+        total_r = _finite(self.total_r)
+        pf = _pf(self.gross_win, self.gross_loss)
+        if not (math.isfinite(self.gross_win)
+                and math.isfinite(self.gross_loss)):
+            pf = None  # overflowed gross: PF undefined, not inf
+        out = {
             "trades": self.n,
             "win_rate": (100.0 * self.wins / self.r_n
                          if self.r_n else None),
-            "total_r": self.total_r,
-            "avg_r": (self.total_r / self.r_n
-                      if self.r_n else None),
-            "pf": _pf(self.gross_win, self.gross_loss),
-            "total_pnl": self.total_pnl,
+            "total_r": total_r,
+            "avg_r": (total_r / self.r_n
+                      if total_r is not None and self.r_n else None),
+            "pf": pf,
+            "total_pnl": _finite(self.total_pnl),
             "pnl_unknown": self.pnl_unknown,
             "r_unknown": self.r_unknown,
         }
+        if self.overflow:
+            out["overflow"] = True
+        return out
 
 
 def _scan(journal, *, today: str | None = None,

@@ -110,12 +110,71 @@ def run_costgate_experiment(playbook_name: str, ctx: EngineContext,
 
 
 # ------------------------------------------------------------ report
-def _fmt(x: float, nd: int = 2) -> str:
-    if x == float("inf"):
-        return "inf"
-    if x == float("-inf"):
-        return "-inf"
-    return f"{x:.{nd}f}"
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
+def _fmt(x, nd: int = 2) -> str:
+    if x is None:
+        return "n/a(no losses)"
+    if _fin(x) is None:
+        return "invalid"
+    return f"{float(x):.{nd}f}"
+
+
+def _pf_value(x):
+    """PF for comparison: None/+inf = no losses (cap), else finite
+    >= 0 or None-if-invalid marker via _fin check by caller."""
+    if x is None or x == float("inf"):
+        return 99.0
+    v = _fin(x)
+    return v if v is not None and v >= 0 else None
 
 
 def _total_r(m: dict) -> float:
@@ -135,9 +194,14 @@ def verdict(b: dict, f: dict) -> tuple[str, str]:
     worse; HURTS if return is down >= 1pt; otherwise NEUTRAL.  PF and
     MaxDD are reported alongside — the rule is a summary, not the
     evidence."""
-    d_ret = f["return_pct"] - b["return_pct"]
-    d_pf = (f["pf"] if f["pf"] != float("inf") else 99.0) - \
-           (b["pf"] if b["pf"] != float("inf") else 99.0)
+    vals = [_fin(b.get("return_pct")), _fin(f.get("return_pct")),
+            _fin(b.get("max_dd_pct")), _fin(f.get("max_dd_pct")),
+            _pf_value(b.get("pf")), _pf_value(f.get("pf"))]
+    if any(v is None for v in vals):
+        return "INVALID", ("non-finite/negative book metric: "
+                            f"base={b!r} filtered={f!r}")[:200]
+    d_ret = vals[1] - vals[0]
+    d_pf = vals[5] - vals[4]
     if d_ret >= 1.0 and d_pf >= -0.05:
         s = "IMPROVES"
     elif d_ret <= -1.0:

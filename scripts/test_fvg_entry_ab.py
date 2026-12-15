@@ -16,21 +16,50 @@ Shared (isolates the entry variable):
 
 Causal throughout: tracker fed bar-by-bar, signals only from closed bars.
 """
+import argparse
 import sys
-sys.path.insert(0, '.')
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import csv
 from goldenswing.v2_confluence.fvg import FVGTracker
 
 
 def load_ohlc(path):
+    """Load OHLC, refusing unsound bars: NaN/inf/non-positive
+    prices, high<low, duplicate or unparseable timestamps used
+    to flow through and exit 0 on an empty reading."""
+    import math
+    from datetime import datetime
+
     ts, o, h, l, c = [], [], [], [], []
+    seen = set()
     with open(path) as f:
-        for row in csv.DictReader(f):
+        for i, row in enumerate(csv.DictReader(f)):
+            try:
+                stamp = datetime.fromisoformat(
+                    str(row['ts']).replace('Z', '+00:00'))
+                vals = [float(row[k]) for k in
+                        ('open', 'high', 'low', 'close')]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"row {i}: {exc}") from exc
+            if stamp in seen:
+                raise ValueError(f"row {i}: duplicate timestamp")
+            seen.add(stamp)
+            if not all(math.isfinite(v) and v > 0 for v in vals):
+                raise ValueError(f"row {i}: non-finite/non-positive OHLC")
+            if vals[1] < vals[2]:
+                raise ValueError(f"row {i}: high < low")
             ts.append(row['ts'])
-            o.append(float(row['open'])); h.append(float(row['high']))
-            l.append(float(row['low'])); c.append(float(row['close']))
+            o.append(vals[0]); h.append(vals[1])
+            l.append(vals[2]); c.append(vals[3])
     return ts, o, h, l, c
+
+
+MIN_BARS = 200
+DEFAULT_CSV = (Path(__file__).resolve().parents[1] / 'data'
+               / 'OANDA_XAU_USD_H1_20241001_20261012.csv')
 
 
 def atr(h, l, c, i, n=14):
@@ -148,19 +177,30 @@ def summarize(name, rs):
     n = len(rs)
     if not n:
         print(f"{name}: no trades")
-        return
+        return 0
     wins = [r for r in rs if r > 0]
     tot = sum(rs)
     pf_num = sum(wins)
     pf_den = -sum(r for r in rs if r <= 0) or 1e-9
     print(f"{name}: {n} trades | total {tot:+.1f}R | win {100*len(wins)/n:.1f}% | "
           f"PF {pf_num/pf_den:.2f} | avg {tot/n:+.3f}R")
+    return n
 
 
-def main():
-    path = 'data/OANDA_XAU_USD_H1_20241001_20261012.csv'
-    ts, o, h, l, c = load_ohlc(path)
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--csv', type=Path, default=DEFAULT_CSV)
+    args = ap.parse_args(argv)
+    try:
+        ts, o, h, l, c = load_ohlc(args.csv)
+    except (OSError, ValueError) as exc:
+        print(f"cannot load {args.csv}: {exc}", file=sys.stderr)
+        return 2
     n = len(c)
+    if n < MIN_BARS:
+        print(f"INCONCLUSIVE: {n} bars below the {MIN_BARS}-bar "
+              f"floor — no entry A/B reading is possible.")
+        return 3
 
     tracker = FVGTracker(max_age_bars=100)
     touch_events = []  # (zone, touch_idx) — first touch only
@@ -177,15 +217,21 @@ def main():
                 touch_events.append((z, i))
 
     print(f"{len(touch_events)} first-touch events")
+    measured = 0
     print("--- fill-realism via penetration threshold (limit at edge) ---")
     for pen in (0.0, 0.05, 0.10, 0.20):
         rs = simulate(touch_events, o, h, l, c, 'limit', min_pen_atr=pen)
-        summarize(f"pen>={pen:.2f} ATR", rs)
+        measured += summarize(f"pen>={pen:.2f} ATR", rs)
     print("--- offset inside zone (offset IS the fill certainty) ---")
     for off in (0.0, 0.02, 0.05, 0.10):
         rs = simulate(touch_events, o, h, l, c, 'limit', offset_atr=off)
-        summarize(f"offset {off:.2f} ATR", rs)
+        measured += summarize(f"offset {off:.2f} ATR", rs)
+    if not touch_events or not measured:
+        print("INCONCLUSIVE: zero first-touch trades measured — "
+              "the A/B comparison says nothing.")
+        return 3
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

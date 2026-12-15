@@ -40,7 +40,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from family_binding_probe import _FakeExecutor, _load, _resample
 from refusal_split_replay import _abstain_bucket, _fire_setup_id
-from replay_checkpoint import wipe_tmpdir
+from replay_checkpoint import prepare_tmpdir, wipe_tmpdir
 from store_trigger_replay import _ReplayFeed
 
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
@@ -57,6 +57,27 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=0,
                     help="cap M15 steps (0 = whole window)")
     args = ap.parse_args()
+    if args.days <= 0 or args.frame_bars < 200:
+        print("error: --days must be > 0 and --frame-bars >= 200 "
+              "(EMA200 warmup floor); refusing before any wipe",
+              flush=True)
+        return 2
+    if args.max_steps < 0:
+        print("error: --max-steps must be >= 0 (0 = whole window)",
+              flush=True)
+        return 2
+    start_arg = None
+    if getattr(args, "start", None):
+        try:
+            start_arg = pd.Timestamp(args.start, tz="UTC")
+        except (ValueError, TypeError, OverflowError):
+            print(f"error: --start {args.start!r} does not parse",
+                  flush=True)
+            return 2
+        if pd.isna(start_arg) or not 2000 <= start_arg.year <= 2100:
+            print(f"error: --start {args.start!r} does not parse",
+                  flush=True)
+            return 2
 
     h1_all = _load("OANDA_XAU_USD_H1_20241001_20261012.csv")
     m15_all = _load("OANDA_XAU_USD_M15_20241001_20261012.csv")
@@ -66,7 +87,7 @@ def main() -> int:
     m30_all = _resample(m15_all, "30min")
     end = h1_all.index[-1]
     if args.start:
-        start = pd.Timestamp(args.start, tz="UTC")
+        start = start_arg
         end = min(start + pd.Timedelta(days=args.days),
                   h1_all.index[-1])
     else:
@@ -81,12 +102,21 @@ def main() -> int:
     steps = m15_all.loc[start:end]
     if args.max_steps:
         steps = steps.iloc[:args.max_steps]
+    if not len(steps) or any(not len(f) for f in seed.values()):
+        print("error: empty seed frame or step window; refusing "
+              "before any wipe", flush=True)
+        return 2
     print(f"window {start} .. {steps.index[-1]} "
           f"M15 steps {len(steps)}", flush=True)
 
     tmp = Path(args.tmpdir)
-    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = prepare_tmpdir(tmp)
+    except ValueError as exc:
+        print(f"error: {exc}", flush=True)
+        return 2
     wipe_tmpdir(tmp)
+    prepare_tmpdir(tmp)  # re-claim marker for the next run
     cfg = MT5RunnerConfig(
         journal_path=tmp / "mt5_journal.jsonl",
         risk_state_path=tmp / "mt5_risk.json",
@@ -361,7 +391,7 @@ def main() -> int:
         "journal_records": len(records),
         "warmup": warm_report,
     }
-    Path(args.out).write_text(json.dumps(out, indent=2))
+    Path(args.out).write_text(json.dumps(out, indent=2, allow_nan=False))
     print(json.dumps({k: out[k] for k in (
         "window", "fires_total", "fires_while_holding",
         "fires_at_max_positions", "terminal_counts",

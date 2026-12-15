@@ -302,10 +302,65 @@ def fib_setups_ab(m15):
     return out
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def simulate_target(fr, entry_idx, d, entry, stop, target):
     m5 = fr["M5"]
+    if (not _dir_ok(d) or not _idx_ok(entry_idx, len(m5.c))
+            or _fin(entry) is None or _fin(stop) is None
+            or _fin(target) is None):
+        return None, None
+    entry, stop, target, d = float(entry), float(stop), float(target), int(d)
     risk = (entry - stop) * d
-    if risk <= 0 or SPREAD / risk > 0.10:
+    if not risk > 0 or SPREAD / risk > 0.10:
         return None, None
     if (target - entry) * d <= 0:
         return None, None
@@ -541,7 +596,7 @@ def main():
     dest = Path("/home/hatch/workspace/gs-deadcensus-verify")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "deadcensus.json").write_text(
-        json.dumps(out, indent=2, default=str))
+        json.dumps(out, indent=2, default=str, allow_nan=False))
 
 
 if __name__ == "__main__":

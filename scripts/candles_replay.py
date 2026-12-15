@@ -62,10 +62,63 @@ def bias_series(tf, df):
     return out
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def simulate(o, h, l, c, t, d, atr):
     """Enter open t+1 in direction d; stop 1 ATR, target 1.5R."""
-    if t + 1 >= len(c) or atr <= 0:
+    if (not _dir_ok(d) or not _idx_ok(t, len(c))
+            or _fin(atr) is None or not float(atr) > 0
+            or t + 1 >= len(c)):
         return None
+    d, atr = int(d), float(atr)
     entry = o[t + 1]
     risk = atr
     stop = entry - d * risk
@@ -96,17 +149,20 @@ def nonoverlap(rows):
 
 
 def stats(rows):
+    clean, _nf, _cen = _finite_rs([x[1] for x in rows or []])
+    rows = [x for x in rows or []
+            if _fin(x[1]) is not None]
     if not rows:
-        return {"n": 0}
-    r = np.array([x[1] for x in rows])
+        return {"n": 0, "nonfinite": _nf, "censored": _cen}
+    r = np.array(clean)
     ts = pd.Series([x[2] for x in rows])
     mid = ts.median()
     h1 = r[ts < mid]
     h2 = r[ts >= mid]
     pf = (r[r > 0].sum() / abs(r[r < 0].sum())
-          if (r < 0).any() else float("inf"))
-    return {"n": len(r), "exp": round(float(r.mean()), 3),
-            "pf": round(float(pf), 2),
+          if (r < 0).any() and r[r < 0].sum() != 0 else None)
+    return {"n": len(r), "nonfinite": _nf, "censored": _cen, "exp": round(float(r.mean()), 3),
+            "pf": round(float(pf), 2) if pf is not None else None,
             "tot": round(float(r.sum()), 1),
             "h1": round(float(h1.mean()), 3) if len(h1) else None,
             "h2": round(float(h2.mean()), 3) if len(h2) else None}
@@ -198,7 +254,8 @@ def measure_qm(tf):
         touches += eng.process(o, h, l, c, t, collect=True)
     rows, aligned, against = [], {}, {}
     for tc in touches:
-        if tc.target_r < 1.5 or tc.risk <= 0:
+        if (_fin(tc.target_r) is None or tc.target_r < 1.5
+                or _fin(tc.risk) is None or tc.risk <= 0):
             continue
         sim = _simulate(dataclasses.replace(tc, min_target_r=0.0),
                         o, h, l, c)
@@ -267,7 +324,7 @@ def main():
                       f"exp={v['against'].get('exp')}")
     out = Path.home() / "workspace/gs-candles-verify/replay.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(result, indent=1, default=str))
+    out.write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
     print(f"\nwrote {out}")
 
 

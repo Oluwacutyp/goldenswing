@@ -82,14 +82,64 @@ VARIANTS = ("solo", "bias_only", "trig_only", "hier", "hier_pd",
             "hier_m1")
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def summ(rs):
-    rs = [float(r) for r in rs if r is not None]
+    rs, _nf, _cen = _finite_rs(rs)
     if not rs:
-        return {"n": 0}
+        return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h = len(rs) // 2
     wins = sum(r for r in rs if r > 0)
     losses = -sum(r for r in rs if r < 0)
-    return {"n": len(rs), "exp": round(float(np.mean(rs)), 4),
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp": round(float(np.mean(rs)), 4),
             "pf": round(wins / losses, 2) if losses else None,
             "total": round(float(np.sum(rs)), 2),
             "h1": round(float(np.mean(rs[:h])), 4) if h else None,
@@ -239,8 +289,12 @@ def collect_setups(fr):
 
 def simulate_m5(fr, entry_idx, d, entry, stop):
     m5 = fr["M5"]
+    if (not _dir_ok(d) or not _idx_ok(entry_idx, len(m5.c))
+            or _fin(entry) is None or _fin(stop) is None):
+        return None, None
+    entry, stop, d = float(entry), float(stop), int(d)
     risk = (entry - stop) * d
-    if risk <= 0 or SPREAD / risk > 0.10:
+    if not risk > 0 or SPREAD / risk > 0.10:
         return None, None
     target = entry + d * 1.5 * risk
     end = min(entry_idx + 288, len(m5.c) - 1)
@@ -389,7 +443,7 @@ def main():
             {v: out[shape][v] for v in VARIANTS}), flush=True)
     dest = Path("/home/hatch/workspace/gs-hierarchy-verify")
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "hierarchy.json").write_text(json.dumps(out, indent=2))
+    (dest / "hierarchy.json").write_text(json.dumps(out, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -46,18 +46,70 @@ def load(tf: str) -> pd.DataFrame:
     return df[~df.index.duplicated(keep="last")]
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def cells(trades: list[dict]) -> dict:
-    n = len(trades)
+    _clean, _nf, _cen = _finite_rs(
+        [t.get("r_net") for t in trades or []])
+    n = len(_clean)
     if not n:
-        return {"n": 0}
-    r = np.array([t["r_net"] for t in trades])
+        return {"n": 0, "nonfinite": _nf, "censored": _cen}
+    r = np.array(_clean)
     wins = r[r > 0]
     losses = r[r <= 0]
     curve = np.cumsum(r)
     dd = float(np.max(np.maximum.accumulate(curve) - curve)) \
         if n else 0.0
     return {
-        "n": n, "win_rate": round(len(wins) / n, 3),
+        "n": n, "nonfinite": _nf, "censored": _cen, "win_rate": round(len(wins) / n, 3),
         "total_r": round(float(r.sum()), 2),
         "expectancy": round(float(r.mean()), 3),
         "pf": round(float(wins.sum() / abs(losses.sum())), 2)
@@ -205,11 +257,11 @@ def main() -> None:
             / max(1, sum(1 for t in trades
                          if t["grade"] == "A+")), 3),
     }
-    print(json.dumps(report["primary_splits"], indent=1))
+    print(json.dumps(report["primary_splits"], indent=1, allow_nan=False))
     print("floor:", report["primary_floor"])
     print("character:", report["primary_character"])
     if OUT:
-        OUT.write_text(json.dumps(report, indent=1, default=str))
+        OUT.write_text(json.dumps(report, indent=1, default=str, allow_nan=False))
         print("wrote", OUT)
 
 

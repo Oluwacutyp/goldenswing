@@ -41,6 +41,56 @@ TESTS = {
 }
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def trap_filter(cands, variant: str, trap_df: pd.DataFrame):
     pred = {
         "boost_only": lambda f: f["boost"],
@@ -50,8 +100,8 @@ def trap_filter(cands, variant: str, trap_df: pd.DataFrame):
 
     def ok(c):
         i = c.entry_index
-        if i < 0 or i >= len(trap_df):
-            return True
+        if not _idx_ok(i, len(trap_df)) or not _dir_ok(c.direction):
+            return False
         return bool(pred(_dir_flags(trap_df.iloc[i], c.direction)))
 
     return [c for c in cands if ok(c)]

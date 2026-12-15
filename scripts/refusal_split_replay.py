@@ -54,6 +54,7 @@ from family_binding_probe import (
 from replay_checkpoint import (
     CheckpointError,
     journal_line_count,
+    prepare_tmpdir,
     resume_checkpoint,
     snapshot_bundle,
     wipe_tmpdir,
@@ -108,6 +109,23 @@ def main() -> int:
                     "the seed's own effect is separated from the "
                     "reader's)")
     args = ap.parse_args()
+    if args.days <= 0 or args.frame_bars < 200:
+        print("error: --days must be > 0 and --frame-bars >= 200 "
+              "(EMA200 warmup floor); refusing before any wipe",
+              flush=True)
+        return 2
+    start_arg = None
+    if getattr(args, "start", None):
+        try:
+            start_arg = pd.Timestamp(args.start, tz="UTC")
+        except (ValueError, TypeError, OverflowError):
+            print(f"error: --start {args.start!r} does not parse",
+                  flush=True)
+            return 2
+        if pd.isna(start_arg) or not 2000 <= start_arg.year <= 2100:
+            print(f"error: --start {args.start!r} does not parse",
+                  flush=True)
+            return 2
 
     h1_all = _load("OANDA_XAU_USD_H1_20241001_20261012.csv")
     m15_all = _load("OANDA_XAU_USD_M15_20241001_20261012.csv")
@@ -121,7 +139,7 @@ def main() -> int:
     m30_all = _resample(m15_all, "30min")
     end = h1_all.index[-1]
     if args.start:
-        start = pd.Timestamp(args.start, tz="UTC")
+        start = start_arg
         end = start + pd.Timedelta(days=args.days)
         end = min(end, h1_all.index[-1])
     else:
@@ -134,6 +152,10 @@ def main() -> int:
         n = int(full.index.searchsorted(start, side="left"))
         seed[tf] = full.iloc[max(0, n - fb):n]
     steps = m15_all.loc[start:end]
+    if not len(steps) or any(not len(f) for f in seed.values()):
+        print("error: empty seed frame or step window; refusing "
+              "before any wipe", flush=True)
+        return 2
     print(f"H1 seed: {len(seed['H1'])} bars ending "
           f"{seed['H1'].index[-1]}; M15 steps: {len(steps)} "
           f"({start} .. {end}); M5 seed: {len(seed['M5'])}; "
@@ -143,7 +165,11 @@ def main() -> int:
 
     tmp = (Path(args.tmpdir) if args.tmpdir else
            REPO_ROOT / "tmp" / "refusal_split_replay")
-    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        tmp = prepare_tmpdir(tmp)
+    except ValueError as exc:
+        print(f"error: {exc}", flush=True)
+        return 2
     cfg = MT5RunnerConfig(
         journal_path=tmp / "mt5_journal.jsonl",
         risk_state_path=tmp / "mt5_risk.json",
@@ -189,6 +215,7 @@ def main() -> int:
         # misses the tick CSVs and regime_state.json, and a stale
         # tick CSV from a previous window contaminates a fresh run).
         wipe_tmpdir(tmp)
+        prepare_tmpdir(tmp)  # re-claim marker
         runner = MT5Runner(cfg, feed=feed, executor=_FakeExecutor())
         sent_alerts: list = []
         slots: list[dict] = []
@@ -505,14 +532,14 @@ def main() -> int:
     print(json.dumps({k: v for k, v in out.items()
                       if k != "exemplars"}, indent=2))
     fout = tmp / "refusal_split_counts.json"
-    fout.write_text(json.dumps(out, indent=2))
+    fout.write_text(json.dumps(out, indent=2, allow_nan=False))
     print(f"wrote {fout}")
     # Alert discipline (slice 6): every alert the engine sent,
     # in order — the prove step cross-checks them against the
     # journal's takes (one alert per take, naming TAKE; none
     # for an abstain / refusal).
     afout = tmp / "alerts.json"
-    afout.write_text(json.dumps(sent_alerts, indent=2))
+    afout.write_text(json.dumps(sent_alerts, indent=2, allow_nan=False))
     print(f"wrote {afout} ({len(sent_alerts)} alerts)")
     return 0
 

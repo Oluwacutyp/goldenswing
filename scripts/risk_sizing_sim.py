@@ -50,7 +50,7 @@ def r_stream():
     for i in range(200,len(rows)-40):
         d=1 if closes[i]>emas[i] else -1
         stop=atrs[i]; entry=closes[i]
-        if stop<=0: continue
+        if _fin(stop) is None or not stop>0 or _fin(entry) is None: continue
         spread_r=0.24/stop
         res=None
         for j in range(i+1,min(i+41,len(rows))):
@@ -65,25 +65,96 @@ def r_stream():
         out.append(res-spread_r)
     return out
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def kelly_fast(hist,mult=0.25):
+    hist,_nf,_cen=_finite_rs(hist)
     n=len(hist)
     if n<20: return 0.01
+    if _fin(mult) is None or not float(mult)>0: return 0.005
+    mult=float(mult)
     wins=[r for r in hist if r>0]; losses=[-r for r in hist if r<=0]
     if not wins: return 0.005
-    if not losses: full=len(wins)/n
+    if not losses or sum(losses)==0: full=len(wins)/n
     else:
         b=(sum(wins)/len(wins))/(sum(losses)/len(losses))
         p=len(wins)/n; full=p-(1-p)/b
+    if _fin(full) is None: return 0.005
     return min(max(mult*full,0.005),0.02)
 
 def frac(variant,hist,equity,peak,streak):
+    if not isinstance(variant,str):
+        raise TypeError(f"unknown sizing variant {variant!r}")
     if variant.startswith("flat_"):
-        return float(variant[5:])/100
+        try: v=float(variant[5:])
+        except ValueError: raise ValueError(
+            f"unknown sizing variant {variant!r}") from None
+        if _fin(v) is None or not 0<v<=2:
+            raise ValueError(f"flat fraction out of range {variant!r}")
+        return v/100
     if variant=="quarter_kelly_recency": return kelly_fast(hist[-100:])
     if variant=="half_kelly_cap2": return kelly_fast(hist,0.5)
+    if variant not in ("quarter_kelly_live","kelly_zero_excluded",
+                       "dd_throttle","streak_throttle"):
+        raise ValueError(f"unknown sizing variant {variant!r}")
     f=kelly_fast(hist)
-    if variant=="dd_throttle" and equity<0.925*peak: f*=0.5
-    if variant=="streak_throttle" and streak>=3: f*=0.5
+    if variant=="dd_throttle" and (_fin(equity) is None
+            or _fin(peak) is None or not float(peak)>0
+            or float(equity)<0.925*float(peak)):
+        f*=0.5
+    if variant=="streak_throttle":
+        if type(streak).__name__ not in ("int","int64","int32") \
+                or int(streak)<0:
+            raise ValueError(f"bad streak {streak!r}")
+        if streak>=3: f*=0.5
     return f
 
 def main():

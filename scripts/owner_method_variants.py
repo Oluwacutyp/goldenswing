@@ -63,10 +63,63 @@ from goldenswing.playbooks.owner_shape import (
 SPREAD = 0.24
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def stats(rows):
     """rows: list of (entry_time, r)."""
+    _clean, _nf, _cen = _finite_rs([r for _t, r in rows or []])
+    rows = [(t, _fin(r)) for t, r in rows or []
+            if _fin(r) is not None]
     if not rows:
-        return {"n": 0}
+        return {"n": 0, "nonfinite": _nf, "censored": _cen}
     rows = sorted(rows)
     mid = rows[0][0] + (rows[-1][0] - rows[0][0]) / 2
     h1 = [r for t, r in rows if t < mid]
@@ -75,7 +128,7 @@ def stats(rows):
     wins = rs[rs > 0].sum()
     losses = -rs[rs < 0].sum()
     return {
-        "n": len(rs), "exp": round(float(rs.mean()), 4),
+        "n": len(rs), "nonfinite": _nf, "censored": _cen, "exp": round(float(rs.mean()), 4),
         "total": round(float(rs.sum()), 1),
         "pf": round(float(wins / losses), 3) if losses else None,
         "h1": round(float(np.mean(h1)), 4) if h1 else None,
@@ -195,8 +248,10 @@ def main():
         if not levels:
             continue
         stop = (max(levels) - buf) if d > 0 else (min(levels) + buf)
-        risk = (entry - stop) * d
-        if risk <= 0:
+        if _fin(entry) is None or _fin(stop) is None or not _dir_ok(d):
+            continue
+        risk = (float(entry) - float(stop)) * int(d)
+        if not risk > 0:
             continue
         targets = [entry + d * risk * x for x in (0.5, 1.0, 1.5)]
         reached = [False] * 3
@@ -296,7 +351,7 @@ def main():
                     * x.outcome.signal.direction > 0]
         res[name] = stats(rows)
 
-    print(json.dumps(res, indent=1, default=str))
+    print(json.dumps(res, indent=1, default=str, allow_nan=False))
     return res
 
 

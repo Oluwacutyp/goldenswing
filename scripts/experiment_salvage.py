@@ -152,6 +152,56 @@ def _trap_row_for(trap_df: pd.DataFrame | None,
     return trap_df.iloc[entry_index]
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def cut_profile(cut: list[Candidate]) -> dict:
     """What did the filter remove?  r_net distribution of the cut
     candidates' pre-simulated standalone outcomes — did the gate cut
@@ -160,14 +210,17 @@ def cut_profile(cut: list[Candidate]) -> dict:
     Caveat: these are standalone simulations, not the re-timed book.
     Descriptive of the cut set, not of the book delta.
     """
-    if not cut:
-        return {"n": 0, "win_rate": 0.0, "avg_r": 0.0, "pf": 0.0,
+    _clean, _nf, _cen = _finite_rs(
+        [c.outcome.r_net for c in cut or []])
+    if not _clean:
+        return {"n": 0, "nonfinite": _nf, "censored": _cen,
+                "win_rate": 0.0, "avg_r": 0.0, "pf": None,
                 "total_r": 0.0, "buckets": {}, "exit_reasons": {}}
-    rs = np.array([c.outcome.r_net for c in cut], dtype=float)
+    rs = np.array(_clean, dtype=float)
     wins = rs[rs > 0]
-    losses = rs[rs <= 0]
+    losses = rs[rs < 0]
     pf = float(wins.sum() / abs(losses.sum())) \
-        if len(losses) and losses.sum() != 0 else float("inf")
+        if len(losses) and losses.sum() != 0 else None
     buckets = {
         "<=-1R": int(np.sum(rs <= -1.0)),
         "-1R..0R": int(np.sum((rs > -1.0) & (rs <= 0.0))),
@@ -179,7 +232,7 @@ def cut_profile(cut: list[Candidate]) -> dict:
         r = c.outcome.exit_reason
         reasons[r] = reasons.get(r, 0) + 1
     return {
-        "n": int(len(rs)),
+        "n": int(len(rs)), "nonfinite": _nf, "censored": _cen,
         "win_rate": float(np.mean(rs > 0) * 100.0),
         "avg_r": float(rs.mean()),
         "pf": pf,

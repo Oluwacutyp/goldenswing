@@ -25,17 +25,65 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from math import isfinite as _isfinite
+
 from goldenswing.execution.playbook_registry import ROSTER_SPECS
 from goldenswing.playbooks import ob_definitions as obd
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.reader.reader import MarketReader
 
 
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def summ(rs):
-    rs=[float(r) for r in rs]
-    if not rs: return {"n":0}
+    rs, _nf, _cen = _finite_rs(rs)
+    if not rs: return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h=len(rs)//2
-    return {"n":len(rs),"exp":round(float(np.mean(rs)),4),
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,"exp":round(float(np.mean(rs)),4),
             "total":round(float(np.sum(rs)),2),
             "h1":round(float(np.mean(rs[:h])),4) if h else None,
             "h2":round(float(np.mean(rs[h:])),4) if h else None}
@@ -83,17 +131,21 @@ def main():
         try: cands=pb.candidates(use_ctx)
         except Exception as e:  # noqa: BLE001
             results[s.name]={"error":f"{type(e).__name__}: {e}"}; continue
-        rows=[]
+        rows=[]; dropped=0
         for cd in cands:
-            t=use_ctx.df.index[min(cd.signal_index,len(use_ctx.df)-1)]
+            if (not _idx_ok(cd.signal_index,len(use_ctx.df))
+                    or not _dir_ok(cd.direction)):
+                dropped+=1; continue
+            t=use_ctx.df.index[int(cd.signal_index)]
             rows.append((cd.r_net,cd.direction,t))
         results[s.name]={
+          "dropped_out_of_range":dropped,
           "base":summ([r for r,_,_ in rows]),
           "hier":summ([r for r,d,t in rows if aligned(t,d,d1,h4)]),
           "hier_ha":summ([r for r,d,t in rows if aligned(t,d,d1ha,h4ha)]),
           "counter":summ([r for r,d,t in rows if aligned(t,-d,d1,h4)]),
         }
         print(s.name,results[s.name],flush=True)
-    Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").write_text(json.dumps(results,indent=1))
+    Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False))
 
 if __name__=="__main__": main()

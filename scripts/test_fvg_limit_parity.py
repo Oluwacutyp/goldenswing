@@ -10,10 +10,12 @@ Proves three things:
 
 Run:  ~/workspace/goldenswing/.venv/bin/python scripts/test_fvg_limit_parity.py
 """
+import argparse
 import sys
+from pathlib import Path
 
-sys.path.insert(0, '.')
-sys.path.insert(0, 'scripts')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pandas as pd
 
@@ -22,9 +24,20 @@ from goldenswing.playbooks.fvg_limit import FVGLimitPlaybook
 import test_fvg_entry_ab as ab
 
 
-def main():
-    path = 'data/OANDA_XAU_USD_H1_20241001_20261012.csv'
-    ts, o_l, h_l, l_l, c_l = ab.load_ohlc(path)
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--csv', type=Path, default=ab.DEFAULT_CSV)
+    args = ap.parse_args(argv)
+    try:
+        ts, o_l, h_l, l_l, c_l = ab.load_ohlc(args.csv)
+    except (OSError, ValueError) as exc:
+        print(f"cannot load {args.csv}: {exc}", file=sys.stderr)
+        return 2
+    if len(c_l) < ab.MIN_BARS:
+        print(f"INCONCLUSIVE: {len(c_l)} bars below the "
+              f"{ab.MIN_BARS}-bar floor — parity on an empty "
+              f"sample proves nothing.")
+        return 3
     df = pd.DataFrame(
         {"open": o_l, "high": h_l, "low": l_l, "close": c_l},
         index=pd.to_datetime(ts),
@@ -108,7 +121,13 @@ def main():
         print("PARITY FAILED:")
         for f in fails:
             print(f"  - {f}")
-        sys.exit(1)
+        return 1
+    if not cands or not ref_rs:
+        # 0 signals agreeing with 0 signals is not parity.
+        print(f"INCONCLUSIVE: {len(cands)} batch signals / "
+              f"{len(ref_rs)} reference trades — zero-sample "
+              f"agreement proves nothing.")
+        return 3
     print(f"PARITY OK: {len(cands)} signals identical batch/live, "
           f"{batch_r:+.1f}R reproduces the validated A/B total, "
           f"state round-trip clean.")
@@ -120,7 +139,8 @@ def main():
           f"{sum(cd.r_net for cd in longs):+.1f}R")
     print(f"  shorts: {len(shorts)} trades, "
           f"{sum(cd.r_net for cd in shorts):+.1f}R")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

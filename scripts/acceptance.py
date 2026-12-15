@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -27,6 +29,73 @@ from goldenswing.execution.acceptance import run_acceptance_cycle
 
 DEFAULT_M1_DIR = Path(
     "/home/hatch/workspace/gs-vertical-slice-verify/data")
+
+
+def _one_line(value) -> str:
+    return " ".join(str(value).splitlines()).strip()
+
+
+def _strict_jsonable(value):
+    """Non-finite floats become named strings — the record is
+    strict JSON (allow_nan=False), never an Infinity literal."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return "inf" if value > 0 else "-inf" if value < 0 else "nan"
+    if isinstance(value, dict):
+        return {str(k): _strict_jsonable(v)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_jsonable(v) for v in value]
+    return value
+
+
+def _derive_verdict(verdict) -> tuple[str, dict]:
+    """PASS is derived, never trusted: the claimed verdict must
+    say PASS *and* checks must be a non-empty dict whose every
+    ``ok`` is exactly True (the string "false" is not ok)."""
+    if not isinstance(verdict, dict):
+        return "FAIL", {}
+    checks = verdict.get("checks")
+    if not isinstance(checks, dict) or not checks:
+        return "FAIL", checks if isinstance(checks, dict) else {}
+    all_ok = all(isinstance(c, dict) and c.get("ok") is True
+                 for c in checks.values())
+    claimed = verdict.get("verdict")
+    return ("PASS" if claimed == "PASS" and all_ok else "FAIL"), checks
+
+
+def _write_record_atomic(out: Path, record: dict) -> None:
+    """Atomic strict-JSON write, never through a symlink
+    (target or any ancestor)."""
+    absolute = out if out.is_absolute() else Path.cwd() / out
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlinked ancestor "
+                f"{ancestor}")
+    if out.is_symlink() or out.is_dir():
+        raise ValueError(f"refusing to write through symlink: {out}")
+    text = json.dumps(_strict_jsonable(record), indent=2,
+                      allow_nan=False, default=str)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {out}")
+    fd, tmp = tempfile.mkstemp(dir=out.parent,
+                               prefix=out.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if out.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlink: {out}")
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,18 +116,34 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out or (work_dir / "acceptance_verdict.json")
     verdict = run_acceptance_cycle(
         data_dir=tree / "data", m1_dir=args.m1_dir, work_dir=work_dir)
-    record = {k: v for k, v in verdict.items() if k != "runner"}
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(record, indent=2), encoding="utf-8")
-    print(f"acceptance run {verdict.get('as_of')} "
-          f"run {verdict.get('run_id')} "
-          f"commit {verdict.get('commit')} "
-          f"dirty_tree={verdict.get('dirty_tree')}")
-    for name, check in verdict["checks"].items():
-        mark = "ok " if check["ok"] else "FAIL"
-        print(f"  [{mark}] {name}: {check['detail']}")
-    print(f"ACCEPTANCE: {verdict['verdict']} — record: {out}")
-    return 0 if verdict["verdict"] == "PASS" else 1
+    derived, checks = _derive_verdict(verdict)
+    if isinstance(verdict, dict):
+        record = {k: v for k, v in verdict.items() if k != "runner"}
+    else:
+        record = {"claimed_verdict": _one_line(verdict)}
+    record["verdict"] = derived
+    try:
+        _write_record_atomic(out, record)
+    except (ValueError, OSError) as exc:
+        print(f"acceptance record not written: {_one_line(exc)}")
+        print(f"ACCEPTANCE: FAIL — record: {_one_line(out)}")
+        return 1
+    shown = verdict if isinstance(verdict, dict) else {}
+    dirty = shown.get("dirty_tree")
+    print(f"acceptance run {_one_line(shown.get('as_of'))} "
+          f"run {_one_line(shown.get('run_id'))} "
+          f"commit {_one_line(shown.get('commit'))} "
+          f"dirty_tree={dirty if isinstance(dirty, bool) else '?'}")
+    if not checks:
+        print("  [FAIL] no checks reported — nothing was proven")
+    for name, check in checks.items():
+        ok = isinstance(check, dict) and check.get("ok") is True
+        detail = check.get("detail") if isinstance(check, dict) \
+            else check
+        mark = "ok " if ok else "FAIL"
+        print(f"  [{mark}] {_one_line(name)}: {_one_line(detail)}")
+    print(f"ACCEPTANCE: {derived} — record: {_one_line(out)}")
+    return 0 if derived == "PASS" else 1
 
 
 if __name__ == "__main__":

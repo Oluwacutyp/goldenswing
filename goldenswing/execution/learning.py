@@ -41,7 +41,7 @@ def _to_float(value, default=0.0) -> float:
         return default
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     # A NaN/inf read from a poisoned journal line is absent
     # data, not a number: it must not poison aggregates.
@@ -146,7 +146,10 @@ def pnl_or_none(value) -> float | None:
     money a journal ever wrote."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:
+        return None
     return v if math.isfinite(v) else None
 
 
@@ -158,7 +161,10 @@ def r_or_none(value) -> float | None:
     as losers).  Exact numerics only."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:
+        return None
     return v if math.isfinite(v) else None
 
 
@@ -197,7 +203,10 @@ def _join_open_close(o: dict, r: dict) -> dict:
         "exit": _to_float(r.get("exit")),
         "reason": r.get("reason", "?"),
         "pnl_money": pnl_or_none(r.get("pnl_money")),
-        "r_net": _to_float(r.get("r_net")),
+        # Unknown R stays None (r_or_none), never a fabricated
+        # 0.0 breakeven: missing/NaN/inf/bool/string r_net is
+        # absent data, and aggregates exclude + count it.
+        "r_net": r_or_none(r.get("r_net")),
         "hold_bars": _to_int(r.get("hold_bars")),
         "opened_ts": o.get("ts"),
         "closed_ts": r.get("ts"),

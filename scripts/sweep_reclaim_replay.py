@@ -25,13 +25,64 @@ def load(tf: str) -> pd.DataFrame:
     return pd.read_csv(f, parse_dates=["time"]).reset_index(drop=True)
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def stats(rs) -> dict:
-    rs = np.asarray(rs, dtype=float)
+    _clean, _nf, _cen = _finite_rs(list(rs) if rs is not None else [])
+    rs = np.asarray(_clean, dtype=float)
     if len(rs) == 0:
-        return {"n": 0}
+        return {"n": 0, "nonfinite": _nf, "censored": _cen}
     gp, gl = rs[rs > 0].sum(), -rs[rs < 0].sum()
     half = len(rs) // 2
-    return {"n": len(rs), "win": round(float((rs > 0).mean()), 3),
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "win": round(float((rs > 0).mean()), 3),
             "exp": round(float(rs.mean()), 3),
             "pf": round(float(gp / gl), 2) if gl > 0 else None,
             "total": round(float(rs.sum()), 1),
@@ -58,7 +109,7 @@ def main() -> None:
             for g in ("A+", "A", "B"):
                 out[f"grade_{g}"] = stats(
                     [r for s, r in zip(sigs, rs) if s.grade == g])
-    print(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1, allow_nan=False))
 
 
 if __name__ == "__main__":

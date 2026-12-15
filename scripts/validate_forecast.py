@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -29,6 +30,16 @@ from goldenswing.forecast.validation import (  # noqa: E402
     render_markdown,
     validate,
 )
+
+
+def _same_path(a: str, b: str) -> bool:
+    """True when a and b name the same file (symlink/hardlink/alias)."""
+    if Path(a).resolve() == Path(b).resolve():
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,6 +60,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.out is not None and not args.out.strip():
         print("--out must not be empty", file=sys.stderr)
+        return 2
+    if args.out is not None and _same_path(args.out, args.journal):
+        # --out == --journal overwrote the source journal with the
+        # report, destroying the evidence being validated.
+        print("--out must not be the journal itself", file=sys.stderr)
         return 2
     try:
         records, malformed = read_journal(args.journal)

@@ -75,6 +75,14 @@ from goldenswing.playbooks.range_regime import (  # noqa: E402
 
 
 def _r_stats(rs: list[float]) -> dict:
+    # Non-finite R is not a trade result: NaN used to poison every
+    # total and inf minted PF=inf.  Drop and count them, never
+    # let them into the stats or the JSON report.
+    clean = [float(r) for r in rs
+             if isinstance(r, (int, float))
+             and not isinstance(r, bool) and math.isfinite(r)]
+    dropped = len(rs) - len(clean)
+    rs = clean
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r <= 0]
     gross_win = sum(wins)
@@ -89,11 +97,14 @@ def _r_stats(rs: list[float]) -> dict:
         "win_rate": round(len(wins) / len(rs), 4) if rs else 0.0,
         "total_r": round(sum(rs), 2),
         "avg_r": round(sum(rs) / len(rs), 3) if rs else 0.0,
+        # No losses + wins: PF is undefined, not inf (invalid JSON
+        # and a fake perfect score).  None says so.
         "profit_factor": round(gross_win / gross_loss, 2)
-        if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0),
+        if gross_loss > 0 else (None if gross_win > 0 else 0.0),
         "max_drawdown_r": round(max_dd, 2),
         "gross_win_r": round(gross_win, 2),
         "gross_loss_r": round(-gross_loss, 2),
+        "nonfinite_dropped": dropped,
     }
 
 
@@ -103,6 +114,12 @@ def main(argv=None) -> int:
     ap.add_argument("--max-bars", type=int, default=None,
                     help="limit H1 bars walked (debug only)")
     args = ap.parse_args(argv)
+    if args.max_bars is not None and args.max_bars <= 0:
+        # -1 sliced h1[:-1] (nearly the full window) while the
+        # report labelled it "-1 bars walked"; 0 was an empty
+        # success.  Refuse before mkdir/load.
+        print("--max-bars must be positive", file=sys.stderr)
+        return 2
     out = Path(args.out) if args.out else Path("data/reports/range_zones_bt")
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
@@ -338,19 +355,32 @@ def main(argv=None) -> int:
           f"{dict(warm_events)}", flush=True)
 
     # --- persisted regime state: save/load round-trip (sim restart) ---
+    # breakout_edge is the edge NAME ("high"/"low") in the library
+    # schema; the old hardcoded 4200.0 price failed validation on
+    # load and crashed every real run at this diagnostic.
     st = RegimeState(regime="range", lock_remaining_h1=2,
                      breakout_confirm_count=1, breakout_direction=1,
-                     breakout_edge=4200.0,
+                     breakout_edge="high",
                      last_range_high=4220.0, last_range_low=4100.0)
     state_path = out / "regime_state_roundtrip.json"
-    save_regime_state(state_path, st)
-    st2, status, _msg = load_regime_state(state_path)
-    state_ok = (status == "ok" and st2 is not None
-                and st2.regime == "range"
-                and st2.lock_remaining_h1 == 2
-                and st2.breakout_confirm_count == 1
-                and st2.breakout_edge == 4200.0)
-    print(f"regime state round-trip: {'OK' if state_ok else 'FAIL'}",
+    state_error = None
+    try:
+        save_regime_state(state_path, st)
+        st2, status, _msg = load_regime_state(state_path)
+        state_ok = (status == "ok" and st2 is not None
+                    and st2.regime == "range"
+                    and st2.lock_remaining_h1 == 2
+                    and st2.breakout_confirm_count == 1
+                    and st2.breakout_edge == "high")
+        if not state_ok:
+            state_error = f"status={status}: {_msg}"
+    except Exception as exc:  # noqa: BLE001 - reported, not fatal
+        # A round-trip failure is a finding in the report, never a
+        # reason to lose the whole backtest that preceded it.
+        state_ok = False
+        state_error = f"{type(exc).__name__}: {exc}"
+    print(f"regime state round-trip: {'OK' if state_ok else 'FAIL'}"
+          + (f" ({state_error})" if state_error else ""),
           flush=True)
 
     report = {
@@ -404,15 +434,17 @@ def main(argv=None) -> int:
             "None when zero breakouts were CONFIRMED (rate undefined); "
             "1 false breakout with 0 confirmed is not a 100% rate."),
         "regime_state_roundtrip_ok": state_ok,
+        "regime_state_roundtrip_error": state_error,
         "not_measured": ["tick fills", "TP1/TP2/TP3 hit rates",
                          "opposing-zone TP adjustment",
                          "ATR-dynamic management", "min-lot floor",
                          "footprint score", "STATE 6 management"],
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
-    (out / "results.json").write_text(json.dumps(report, indent=2,
-                                                 default=str))
-    print(json.dumps(report, indent=2, default=str)[:4000], flush=True)
+    (out / "results.json").write_text(json.dumps(
+        report, indent=2, default=str, allow_nan=False))
+    print(json.dumps(report, indent=2, default=str,
+                     allow_nan=False)[:4000], flush=True)
     print(f"report: {out / 'results.json'}", flush=True)
     return 0
 

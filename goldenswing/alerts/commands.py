@@ -45,6 +45,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import zipfile
 from pathlib import Path
@@ -1181,15 +1182,24 @@ def _status(ctx: CommandContext, args: list[str]) -> CommandResult:
     today = _today_utc()
     todays = trade_book_scan(ctx.journal, today)[0] \
         if ctx.journal else []
-    day_r = sum(t["r_net"] for t in todays)
+    # Unknown R (None) is excluded and counted, never summed
+    # as a fabricated 0 and never a crash.
+    _known_r = [t["r_net"] for t in todays
+                if isinstance(t.get("r_net"), (int, float))
+                and not isinstance(t.get("r_net"), bool)
+                and math.isfinite(t["r_net"])]
+    day_r = sum(_known_r)
+    day_r_unknown = len(todays) - len(_known_r)
     _known = [t["pnl_money"] for t in todays
               if t.get("pnl_money") is not None]
     day_pnl = sum(_known)
     day_pnl_unknown = len(todays) - len(_known)
     lines += ["", fmt_section("📅", "Today (trading day)"),
               f"today (trading day): {len(todays)} closed, "
-              f"{fmt_r(day_r)} "
-              f"({fmt_pnl(day_pnl, day_pnl_unknown)})"]
+              f"{fmt_r(day_r)}"
+              + (f" (+{day_r_unknown} R unknown, excluded)"
+                 if day_r_unknown else "")
+              + f" ({fmt_pnl(day_pnl, day_pnl_unknown)})"]
     last_open = None
     if ctx.journal:
         journal = ctx.journal
@@ -1641,6 +1651,150 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# ------------------------------------------------- bundle zip safety
+# Shared by /harvest (build_zip_bundle) and /statebundle: a bundle
+# is an exfil-shaped surface, so symlinked members/ancestors are
+# never followed (a planted link must not pack a secret file into
+# the ZIP), arc names and the zip prefix are validated BEFORE any
+# file is opened (no partial zip left by a late refusal), and the
+# zip is built in a mkstemp sibling and os.replace'd into place —
+# a symlinked final path is refused, never written through.
+
+_ZIP_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _symlink_in_path(path: Path, stop_at: Path | None = None) -> bool:
+    """True when ``path`` itself or any ancestor (up to but not
+    including ``stop_at`` when given) is a symlink."""
+    p = Path(path)
+    chain = [p, *p.parents]
+    for part in chain:
+        if stop_at is not None and part == stop_at:
+            break
+        if part.is_symlink():
+            return True
+    return False
+
+
+def _member_is_symlinked(path: Path, base: Path | None) -> bool:
+    """A bundle member is unsafe when the file itself is a symlink
+    or any directory between it and ``base`` (its data dir) is —
+    following either packs whatever the link points at."""
+    if path.is_symlink():
+        return True
+    if base is not None:
+        try:
+            rel = path.relative_to(base)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            cur = base
+            for part in rel.parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    return True
+            return False
+    return _symlink_in_path(path.parent)
+
+
+def _validate_zip_prefix(zip_prefix) -> str:
+    if not isinstance(zip_prefix, str) \
+            or not _ZIP_PREFIX_RE.match(zip_prefix) \
+            or ".." in zip_prefix:
+        raise ValueError(
+            f"bundle zip prefix {zip_prefix!r} is not a plain "
+            "filename prefix")
+    return zip_prefix
+
+
+def _validate_arcname(arc) -> str:
+    """A safe ZIP member name: relative POSIX path, no traversal,
+    no absolute/drive/backslash shapes, no empty/dot segments."""
+    if not isinstance(arc, str) or not arc or len(arc) > 512 \
+            or "\\" in arc or arc.startswith("/") \
+            or ":" in arc.split("/")[0]:
+        raise ValueError(f"bundle arcname {arc!r} is not safe")
+    parts = arc.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"bundle arcname {arc!r} is not safe")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in arc):
+        raise ValueError(f"bundle arcname {arc!r} is not safe")
+    return arc
+
+
+def _prepare_out_dir(out_dir: Path) -> Path:
+    """Create ``out_dir`` refusing symlinked dir/ancestors."""
+    out_dir = Path(out_dir)
+    if _symlink_in_path(out_dir):
+        raise ValueError(
+            f"bundle out_dir {out_dir} is under a symlink; "
+            "refusing to follow it")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if _symlink_in_path(out_dir) or not out_dir.is_dir():
+        raise ValueError(f"bundle out_dir {out_dir} is not a directory")
+    return out_dir
+
+
+def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn) -> int:
+    """Build the zip via mkstemp in ``out_dir`` + os.replace.
+    A symlinked/non-regular final target is refused (never
+    written through); any failure removes the temp and leaves
+    no partial zip at the final path.  Returns final size."""
+    if zip_path.is_symlink() or (zip_path.exists()
+                                 and not zip_path.is_file()):
+        raise ValueError(
+            f"bundle target {zip_path.name} is a symlink or not "
+            "a regular file; refusing to write through it")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_dir), prefix=f".{zip_path.name}.",
+        suffix=".tmp")
+    os.close(fd)
+    try:
+        write_fn(Path(tmp_name))
+        if zip_path.is_symlink():
+            raise ValueError(
+                f"bundle target {zip_path.name} became a symlink; "
+                "refusing to write through it")
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, zip_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return zip_path.stat().st_size
+
+
+def _strict_json_loads(text: str):
+    """json.loads that refuses NaN/Infinity literals and
+    overflow-magnitude numbers (1e999 -> inf): non-finite state
+    is damage, never bundleable truth."""
+    def _bad(constant):
+        raise ValueError(f"non-finite JSON constant {constant}")
+    def _float(s):
+        v = float(s)
+        if not math.isfinite(v):
+            raise ValueError(f"non-finite JSON number {s}")
+        return v
+    return json.loads(text, parse_constant=_bad, parse_float=_float)
+
+
+def _md(value, limit: int = 200) -> str:
+    """One markdown-safe line for RESULTS/STATE documents: a
+    journal string can never forge a heading or extra lines."""
+    return _single_line(value, limit)
+
+
+def _num(value, fmt: str = "{:+.2f}") -> str:
+    """Finite exact number formatted, else 'n/a' — inf/NaN/bool/
+    string stats never render as numbers (overflow totals too)."""
+    v = _finite_float(value) if not isinstance(value, str) else None
+    if v is None or isinstance(value, bool):
+        return "n/a"
+    return fmt.format(v)
+
+
 def _scan_last_manifest(src: Path) -> tuple[bytes | None, dict | None]:
     """The journal's LAST manifest record, found by scanning the file
     backwards in chunks (never loading a multi-MB journal whole).
@@ -1693,17 +1847,32 @@ def write_journal_slice(src: Path, out_path: Path,
     """Write the NEWEST complete records of a JSONL journal to
     ``out_path``, newest-window-first selection under ``max_bytes``.
 
-    The window is a strict tail of the file on record boundaries —
-    except that the journal's last manifest record is prepended when
-    the window itself contains none, so the slice always says which
-    build produced it (provenance flags this).  Returns provenance
-    {records, bytes, first_ts, last_ts, manifest_prepended} or None
-    when nothing could be sliced."""
+    The cap is hard: the payload (manifest line included) never
+    exceeds ``max_bytes`` — a single newest record larger than
+    the cap slices to nothing (None), never an over-cap file.
+    Only valid JSON-object lines are written; invalid lines in
+    the window are counted in the provenance (``invalid_lines``),
+    never silently carried or silently dropped.  A symlinked
+    ``out_path`` (or ancestor) is refused — never written
+    through.  The window is a strict tail of the file on record
+    boundaries — except that the journal's last manifest record
+    is prepended when the window itself contains none AND it
+    fits under the cap, so the slice says which build produced
+    it (provenance flags this).  Returns provenance {records,
+    bytes, first_ts, last_ts, manifest_prepended, invalid_lines}
+    or None when nothing could be sliced."""
+    src = Path(src)
+    out_path = Path(out_path)
+    if isinstance(max_bytes, bool) \
+            or not isinstance(max_bytes, int) or max_bytes <= 0:
+        return None
+    if _symlink_in_path(out_path):
+        return None
     try:
         size = src.stat().st_size
     except OSError:
         return None
-    if max_bytes <= 0 or size == 0:
+    if size == 0:
         return None
     read_from = max(0, size - max_bytes - 8192)
     try:
@@ -1718,12 +1887,29 @@ def write_journal_slice(src: Path, out_path: Path,
             return None
         raw = raw[nl + 1:]
     lines = [ln for ln in raw.split(b"\n") if ln.strip()]
+
+    def _parse(ln: bytes):
+        try:
+            rec = _strict_json_loads(ln.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return rec if isinstance(rec, dict) else None
+
     chosen: list[bytes] = []
     total = 0
+    invalid = 0
     for ln in reversed(lines):
-        total += len(ln) + 1
-        if total > max_bytes and chosen:
+        if _parse(ln) is None:
+            invalid += 1
+            continue
+        cost = len(ln) + 1
+        if total + cost > max_bytes:
+            # Newest-first: an over-cap newest record means the
+            # tail cannot be represented under the cap at all
+            # when nothing is chosen yet; otherwise stop here —
+            # older records would break the strict-tail shape.
             break
+        total += cost
         chosen.append(ln)
     chosen.reverse()
     if not chosen:
@@ -1731,26 +1917,54 @@ def write_journal_slice(src: Path, out_path: Path,
     manifest_prepended = False
     if not any(b'"manifest"' in ln for ln in chosen):
         mline, _ = _scan_last_manifest(src)
-        if mline is not None and mline not in chosen:
-            chosen.insert(0, mline)
-            manifest_prepended = True
+        if mline is not None and mline not in chosen \
+                and _parse(mline) is not None:
+            # The manifest counts against the cap: drop the
+            # oldest tail records until it fits, always keeping
+            # the newest record.  If manifest + newest alone
+            # exceed the cap, no prepend — cap wins.
+            mcost = len(mline) + 1
+            while len(chosen) > 1 \
+                    and total + mcost > max_bytes:
+                total -= len(chosen.pop(0)) + 1
+            if total + mcost <= max_bytes:
+                chosen.insert(0, mline)
+                total += mcost
+                manifest_prepended = True
 
     def _ts(ln: bytes):
-        try:
-            rec = json.loads(ln)
-            return rec.get("ts") if isinstance(rec, dict) else None
-        except (ValueError, UnicodeDecodeError):
-            return None
+        rec = _parse(ln)
+        ts = rec.get("ts") if rec else None
+        return ts if isinstance(ts, str) else None
 
     payload = b"\n".join(chosen) + b"\n"
+    assert len(payload) <= max_bytes
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(payload)
+        if _symlink_in_path(out_path):
+            return None
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            if out_path.is_symlink():
+                os.unlink(tmp_name)
+                return None
+            os.replace(tmp_name, out_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     except OSError:
         return None
     return {"records": len(chosen), "bytes": len(payload),
             "first_ts": _ts(chosen[0]), "last_ts": _ts(chosen[-1]),
-            "manifest_prepended": manifest_prepended}
+            "manifest_prepended": manifest_prepended,
+            "invalid_lines": invalid}
 
 
 def _harvest_candidates(ctx: CommandContext) -> tuple[Path, list[Path]]:
@@ -1805,97 +2019,149 @@ def _harvest_filter(paths: list[Path], scope: str) -> list[Path]:
 
 def _harvest_results_md(ctx: CommandContext, scope: str,
                         manifest: dict) -> str:
-    """Human-readable RESULTS.md — the summary inside the ZIP."""
+    """Human-readable RESULTS.md — the summary inside the ZIP.
+
+    Every dynamic value is one markdown-safe line (_md) and every
+    number goes through _num: a journal playbook/reason can never
+    forge a heading, and overflow totals (1e308 + 1e308 = inf)
+    render n/a, never a lying inf."""
     from goldenswing.execution.reporting import report_bundle
     lines = ["# GoldenSwing harvest", "",
-             f"harvested_utc: {manifest['harvested_utc']}",
-             f"scope: {scope}",
-             f"journal: {manifest.get('journal', '(none)')}",
-             f"feed: {manifest.get('feed', '(no status)')}",
-             f"last_bar: {manifest.get('last_bar_time') or '(unknown)'}",
-             f"last_price: {manifest.get('last_price') or '(unknown)'}", ""]
+             f"harvested_utc: {_md(manifest.get('harvested_utc'))}",
+             f"scope: {_md(scope)}",
+             f"journal: {_md(manifest.get('journal') or '(none)')}",
+             f"feed: {_md(manifest.get('feed') or '(no status)')}",
+             f"last_bar: {_md(manifest.get('last_bar_time') or '(unknown)')}",
+             f"last_price: {_num(manifest.get('last_price'), '{:.5f}')}",
+             ""]
     if ctx.journal is None:
         lines += ["## Results", "", "(no journal attached — no trade stats)", ""]
     else:
         _today = _today_utc()
         stats = report_bundle(ctx.journal, _today)
         book = stats.get("book", {}) or {}
-        def _num(v, fmt):
-            # Unknown-R stats are None: n/a, never fabricated 0
-            # and never a crash formatting None (journal2 lane).
-            return (fmt.format(v) if isinstance(v, (int, float))
-                    and not isinstance(v, bool)
-                    and math.isfinite(v) else "n/a")
+
+        def _count(v):
+            return v if isinstance(v, int) \
+                and not isinstance(v, bool) and v >= 0 else 0
+
+        def _pf_text(v):
+            if v == float("inf"):
+                return "∞"
+            return _num(v, "{:.2f}")
+
+        def _unknown_note(book_row, key, label):
+            n = _count(book_row.get(key))
+            return f" (+{n} {label} unknown, excluded)" if n else ""
+
         lines += ["## Results (from journal)", "",
-                  f"trades: {book.get('trades', 0)}",
+                  f"trades: {_count(book.get('trades'))}",
                   f"win_rate: {_num(book.get('win_rate'), '{:.1f}')}"
-                  + ("%" if book.get('win_rate') is not None
+                  + ("%" if _num(book.get('win_rate')) != "n/a"
                      else ""),
-                  f"total_R: {book.get('total_r', 0):+.2f}R",
-                  f"avg_R: {_num(book.get('avg_r'), '{:+.2f}')}"
-                  + ("R" if book.get('avg_r') is not None else ""),
-                  ('profit_factor: \u221e'
-                   if book.get('pf') == float('inf') else
-                   f"profit_factor: {_num(book.get('pf'), '{:.2f}')}"),
-                  f"total_pnl: {book.get('total_pnl', 0):+.2f}"
-                  + (f" (+{book['pnl_unknown']} PnL unknown, excluded)"
-                     if book.get('pnl_unknown') else ""),
-                  f"open_positions: {stats.get('open_count', 0)}", "",
+                  f"total_R: {_num(book.get('total_r'))}R"
+                  + _unknown_note(book, "r_unknown", "R"),
+                  f"avg_R: {_num(book.get('avg_r'))}R",
+                  f"profit_factor: {_pf_text(book.get('pf'))}",
+                  f"total_pnl: {_num(book.get('total_pnl'))}"
+                  + _unknown_note(book, "pnl_unknown", "PnL"),
+                  f"open_positions: {_count(stats.get('open_count'))}",
+                  "",
                   "### Per playbook", ""]
         for pb, s in (stats.get("per_playbook") or {}).items():
-            lines.append(f"- {pb}: {s.get('trades', 0)} trades, "
-                         f"{_num(s.get('win_rate'), '{:.1f}')}"
-                         f"{'% win' if s.get('win_rate') is not None else ' win n/a'}, "
-                         f"{s.get('total_r', 0):+.2f}R, "
-                         f"PnL {s.get('total_pnl', 0):+.2f}"
-                         + (f" (+{s['pnl_unknown']} unknown)"
-                            if s.get('pnl_unknown') else ""))
-        trades = stats["recent"]
+            s = s if isinstance(s, dict) else {}
+            lines.append(
+                f"- {_md(pb)}: {_count(s.get('trades'))} trades, "
+                f"{_num(s.get('win_rate'), '{:.1f}')}"
+                f"{'% win' if _num(s.get('win_rate')) != 'n/a' else ' win n/a'}, "
+                f"{_num(s.get('total_r'))}R, "
+                f"PnL {_num(s.get('total_pnl'))}"
+                + _unknown_note(s, "pnl_unknown", "PnL")
+                + _unknown_note(s, "r_unknown", "R"))
+        trades = stats.get("recent") or []
         today = _today
-        todays = stats["todays"]
+        todays = stats.get("todays") or []
+
+        def _known_sum(rows, key):
+            vals = []
+            unknown = 0
+            for t in rows:
+                v = t.get(key) if isinstance(t, dict) else None
+                if isinstance(v, (int, float)) \
+                        and not isinstance(v, bool) \
+                        and math.isfinite(v):
+                    vals.append(float(v))
+                else:
+                    unknown += 1
+            return sum(vals), unknown
+
+        day_r, day_r_unknown = _known_sum(todays, "r_net")
+        day_pnl, day_pnl_unknown = _known_sum(todays, "pnl_money")
         lines += ["", f"### Today (UTC {today})", "",
                   f"closed: {len(todays)}, "
-                  f"total_R: {sum(t['r_net'] for t in todays if isinstance(t.get('r_net'), (int, float))):+.2f}R"
-                  + (f" (+{sum(1 for t in todays if not isinstance(t.get('r_net'), (int, float)))} R unknown, excluded)"
-                     if any(not isinstance(t.get('r_net'), (int, float)) for t in todays) else "") + ", "
-                  f"PnL: {sum(t['pnl_money'] for t in todays if t.get('pnl_money') is not None):+.2f}"
-                  + (f" (+{sum(1 for t in todays if t.get('pnl_money') is None)} PnL unknown, excluded)"
-                     if any(t.get('pnl_money') is None for t in todays) else ""), "",
+                  f"total_R: {_num(day_r)}R"
+                  + (f" (+{day_r_unknown} R unknown, excluded)"
+                     if day_r_unknown else "") + ", "
+                  f"PnL: {_num(day_pnl)}"
+                  + (f" (+{day_pnl_unknown} PnL unknown, excluded)"
+                     if day_pnl_unknown else ""), "",
                   "### Last 10 closed trades", ""]
         for t in trades[-10:]:
-            side = "LONG" if t["direction"] > 0 else "SHORT"
-            lines.append(f"- {(t.get('closed_ts') or '?')[:16]} "
-                         f"{t['playbook']} {side} {t['r_net']:+.2f}R "
-                         f"({t['reason']})")
-        opens = stats["opens"]
+            if not isinstance(t, dict):
+                continue
+            direction = t.get("direction")
+            side = "LONG" if isinstance(direction, (int, float)) \
+                and not isinstance(direction, bool) \
+                and direction > 0 else "SHORT"
+            lines.append(
+                f"- {_md(str(t.get('closed_ts') or '?')[:16])} "
+                f"{_md(t.get('playbook') or '?')} {side} "
+                f"{_num(t.get('r_net'))}R "
+                f"({_md(t.get('reason') or '?')})")
+        opens = stats.get("opens") or []
         lines += ["", "### Open positions", ""]
         if not opens:
             lines.append("(none)")
         for o in opens:
-            side = "LONG" if (o.get("direction") or 0) > 0 else "SHORT"
-            lines.append(f"- {o.get('alert_id', '?')} {o.get('playbook', '?')} "
-                         f"{side} entry {o.get('entry', '?')} "
-                         f"stop {o.get('stop', '?')}")
+            if not isinstance(o, dict):
+                continue
+            direction = o.get("direction")
+            side = "LONG" if isinstance(direction, (int, float)) \
+                and not isinstance(direction, bool) \
+                and direction > 0 else "SHORT"
+            lines.append(
+                f"- {_md(o.get('alert_id', '?'))} "
+                f"{_md(o.get('playbook', '?'))} "
+                f"{side} entry {_num(o.get('entry'), '{:.5f}')} "
+                f"stop {_num(o.get('stop'), '{:.5f}')}")
     # Paper state (balance etc.) when the file exists — best effort.
     paper_state = manifest.get("paper_state")
-    if paper_state:
+    if isinstance(paper_state, dict) and paper_state:
+        pending = paper_state.get("pending_orders")
+        tracked = paper_state.get("tracked")
         lines += ["", "## Paper state (paper_state/paper.json)", "",
-                  f"balance: {paper_state.get('balance', '?')}",
-                  f"pending_orders: {len(paper_state.get('pending_orders') or [])}",
-                  f"tracked: {len(paper_state.get('tracked') or {})}",
-                  f"next_ticket: {paper_state.get('next_ticket', '?')}"]
+                  f"balance: {_num(paper_state.get('balance'))}",
+                  (f"pending_orders: "
+                   f"{len(pending) if isinstance(pending, list) else 0}"),
+                  (f"tracked: "
+                   f"{len(tracked) if isinstance(tracked, dict) else 0}"),
+                  f"next_ticket: {_md(paper_state.get('next_ticket', '?'))}"]
     lines += ["", "## Files in this bundle", ""]
-    for f in manifest["files"]:
-        lines.append(f"- {f['arcname']} ({f['bytes']} bytes, "
-                     f"sha256 {f['sha256'][:12]}…)")
+    for f in manifest.get("files") or []:
+        if isinstance(f, dict):
+            lines.append(f"- {_md(f.get('arcname'))} "
+                         f"({f.get('bytes')} bytes, "
+                         f"sha256 {str(f.get('sha256'))[:12]}…)")
     if manifest.get("skipped"):
         lines += ["", "## Skipped", ""]
         for s in manifest["skipped"]:
-            lines.append(f"- {s['arcname']}: {s['reason']}")
+            if isinstance(s, dict):
+                lines.append(f"- {_md(s.get('arcname'))}: "
+                             f"{_md(s.get('reason'))}")
     if manifest.get("fallback_slim"):
-        lines += ["", "> Note: full bundle exceeded the 45MB ZIP cap, "
+        lines += ["", ("> Note: full bundle exceeded the 45MB ZIP cap, "
                        "so this is the slim fallback (journal + "
-                       "RESULTS.md + manifest only)."]
+                       "RESULTS.md + manifest only).")]
     lines += ["", "## Excluded by design",
               "", "- market-data CSVs (reproducible, hundreds of MB)",
               "- *.pkl / *.joblib binaries, chart PNGs, .venv, wheels",
@@ -1908,7 +2174,8 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                      files: list[Path], data_dir: Path,
                      manifest_base: dict, results_md_fn,
                      slim_files: list[Path] | None = None,
-                     extra_files: list[tuple[Path, str]] | None = None
+                     extra_files: list[tuple[Path, str]] | None = None,
+                     allow_empty: bool = False
                      ) -> tuple[Path, dict]:
     """Generic bundle-ZIP writer shared by the OANDA + MT5 /harvest.
 
@@ -1920,84 +2187,180 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
     files under their given names — generated evidence (e.g. a
     journal slice) that is not a plain data-dir file; they ride the
     slim fallback too.  Returns (zip_path, manifest).
+
+    Safety: prefix/arcnames/duplicates are validated BEFORE any
+    zip is opened (a late refusal never leaves a partial zip);
+    symlinked members/ancestors are skipped and recorded, never
+    followed; each member is streamed into the zip in one pass
+    and the manifest hashes exactly the bytes written; the zip
+    is built in a mkstemp sibling and os.replace'd over a
+    non-symlink target; a bundle with zero data files is
+    refused, never a success-shaped empty harvest; the family
+    manifest is strict JSON (allow_nan=False).
     """
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    zip_prefix = _validate_zip_prefix(zip_prefix)
+    if not isinstance(manifest_base, dict):
+        raise TypeError("bundle manifest_base is not a dict")
+    data_dir = Path(data_dir)
+    extras = list(extra_files or [])
+
+    def _arc_for(p: Path) -> str:
+        try:
+            return p.relative_to(data_dir).as_posix()
+        except ValueError:
+            return p.name
+
+    def _plan(file_list, extra_list):
+        """Validate one bundle shape before writing.  Returns
+        (members, skipped): members are (path, arcname)."""
+        members: list[tuple[Path, str]] = []
+        skipped: list[dict] = []
+        seen: set[str] = {"RESULTS.md", "manifest.json",
+                          BUNDLE_MANIFEST_NAME}
+        planned: list[tuple[Path, str]] = []
+        for p in file_list or []:
+            planned.append((Path(p), _arc_for(Path(p))))
+        for p, arc in extra_list:
+            planned.append((Path(p), arc))
+        for _p, arc in planned:
+            _validate_arcname(arc)
+            if arc in seen:
+                raise ValueError(
+                    f"bundle arcname {arc!r} duplicates another "
+                    "member or a generated file")
+            seen.add(arc)
+        for p, arc in planned:
+            if _member_is_symlinked(p, data_dir):
+                skipped.append({
+                    "arcname": arc,
+                    "reason": "symlinked file or ancestor; "
+                              "not followed"})
+                continue
+            if not p.is_file():
+                skipped.append({"arcname": arc,
+                                "reason": "not a regular file"})
+                continue
+            size = p.stat().st_size
+            if size > HARVEST_MAX_FILE_BYTES:
+                skipped.append({"arcname": arc,
+                                "reason": f"{size} bytes > 20MB cap"})
+                continue
+            members.append((p, arc))
+        return members, skipped
+
+    # Validate BOTH shapes (full + slim) before opening anything:
+    # a traversal/duplicate in the slim fallback must not surface
+    # only after the full zip was written and deleted.
+    full_members, full_skipped = _plan(files, extras)
+    slim_plan = None
+    if slim_files is not None:
+        slim_plan = _plan(slim_files, extras)
+    if not full_members and not allow_empty:
+        # allow_empty is only for a scope that is RESULTS-only
+        # by design (MT5 /harvest results); every other empty
+        # bundle is a refusal, not a success.
+        raise ValueError(
+            "harvest bundle refused: no data files to pack "
+            f"({len(full_skipped)} skipped) — an empty bundle "
+            "is not a harvest")
+    # Strict-JSON check of the caller's manifest up front too:
+    # non-finite numbers are the refusal that matters.
+    try:
+        json.dumps(manifest_base, allow_nan=False, default=str)
+    except ValueError as exc:
+        raise ValueError(
+            f"bundle manifest is not strict JSON: {exc}") from exc
+    out_dir = _prepare_out_dir(Path(out_dir))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     manifest: dict = {**manifest_base, "files": [], "skipped": [],
                       "fallback_slim": False}
-    extras = list(extra_files or [])
 
-    def _write_zip(zip_path: Path, file_list: list[Path]) -> dict:
-        entries: list[dict] = []
-        skipped: list[dict] = []
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for p in file_list:
-                try:
-                    arc = str(p.relative_to(data_dir))
-                except ValueError:
-                    arc = p.name
-                size = p.stat().st_size
-                if size > HARVEST_MAX_FILE_BYTES:
-                    skipped.append({"arcname": arc,
-                                    "reason": f"{size} bytes > 20MB cap"})
-                    continue
-                zf.write(p, arc)
-                entries.append({"arcname": arc, "bytes": size,
-                                "sha256": _sha256_file(p)})
-            for p, arc in extras:
-                if not p.is_file():
-                    continue
-                size = p.stat().st_size
-                if size > HARVEST_MAX_FILE_BYTES:
-                    skipped.append({"arcname": arc,
-                                    "reason": f"{size} bytes > 20MB cap"})
-                    continue
-                zf.write(p, arc)
-                entries.append({"arcname": arc, "bytes": size,
-                                "sha256": _sha256_file(p)})
-            results_md = results_md_fn(
-                {**manifest, "files": entries, "skipped": skipped})
-            results_bytes = results_md.encode("utf-8")
-            zf.writestr("RESULTS.md", results_bytes)
-            full_manifest = {**manifest, "files": entries,
-                             "skipped": skipped,
-                             "zip_bytes": 0}
-            family_bytes = json.dumps(
-                full_manifest, indent=2, default=str).encode("utf-8")
-            zf.writestr("manifest.json", family_bytes)
-            # WS1 bundle contract (alerts/bundle.py — the shape
-            # Devon's Archivist reads): the contract manifest rides
-            # LAST and lists EVERY other member — data files,
-            # RESULTS.md and the family manifest.json alike — so a
-            # Devon reader verifies the whole bundle, family
-            # manifest included, with nothing unmanifested.
-            bundle_members = [
-                {"name": e["arcname"], "size": e["bytes"],
-                 "sha256": e["sha256"], "is_dir": False}
-                for e in entries]
-            bundle_members.append(
-                bytes_member("RESULTS.md", results_bytes))
-            bundle_members.append(
-                bytes_member("manifest.json", family_bytes))
-            zf.writestr(BUNDLE_MANIFEST_NAME, bundle_manifest_bytes(
-                bundle_members, created_by="goldenswing",
-                kind="harvest"))
-        return {"files": entries, "skipped": skipped}
+    def _write_zip(zip_path: Path, members, skipped) -> dict:
+        outcome: dict = {}
+
+        def _build(tmp_path: Path) -> None:
+            entries: list[dict] = []
+            with zipfile.ZipFile(tmp_path, "w",
+                                 zipfile.ZIP_DEFLATED) as zf:
+                for p, arc in members:
+                    if _member_is_symlinked(p, data_dir):
+                        raise ValueError(
+                            f"bundle member {arc!r} became a "
+                            "symlink; refusing to follow it")
+                    digest = hashlib.sha256()
+                    written = 0
+                    with p.open("rb") as src, \
+                            zf.open(arc, "w") as dst:
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > HARVEST_MAX_FILE_BYTES:
+                                raise ValueError(
+                                    f"bundle member {arc!r} grew "
+                                    "past the 20MB cap while "
+                                    "packing")
+                            digest.update(chunk)
+                            dst.write(chunk)
+                    entries.append({
+                        "arcname": arc, "bytes": written,
+                        "sha256": digest.hexdigest()})
+                results_md = results_md_fn(
+                    {**manifest, "files": entries,
+                     "skipped": skipped})
+                if not isinstance(results_md, str):
+                    raise TypeError(
+                        "RESULTS.md builder did not return text")
+                results_bytes = results_md.encode("utf-8")
+                full_manifest = {**manifest, "files": entries,
+                                 "skipped": skipped,
+                                 "zip_bytes": 0}
+                family_bytes = json.dumps(
+                    full_manifest, indent=2, allow_nan=False,
+                    default=str).encode("utf-8")
+                bundle_members = [
+                    {"name": e["arcname"], "size": e["bytes"],
+                     "sha256": e["sha256"], "is_dir": False}
+                    for e in entries]
+                bundle_members.append(
+                    bytes_member("RESULTS.md", results_bytes))
+                bundle_members.append(
+                    bytes_member("manifest.json", family_bytes))
+                zf.writestr("RESULTS.md", results_bytes)
+                zf.writestr("manifest.json", family_bytes)
+                # Contract manifest LAST, listing every other
+                # member (WS1 bundle contract).
+                zf.writestr(BUNDLE_MANIFEST_NAME,
+                            bundle_manifest_bytes(
+                                bundle_members,
+                                created_by="goldenswing",
+                                kind="harvest"))
+            outcome["files"] = entries
+            outcome["skipped"] = skipped
+
+        _atomic_zip_write(out_dir, zip_path, _build)
+        return outcome
 
     zip_path = out_dir / f"{zip_prefix}-{stamp}.zip"
-    outcome = _write_zip(zip_path, files)
+    outcome = _write_zip(zip_path, full_members, full_skipped)
     manifest["files"] = outcome["files"]
     manifest["skipped"] = outcome["skipped"]
     if zip_path.stat().st_size > HARVEST_MAX_ZIP_BYTES:
-        if slim_files is None:
+        if slim_plan is None:
             zip_path.unlink(missing_ok=True)
             raise ValueError("bundle exceeds the 45MB ZIP cap "
                              "and no slim fallback was provided")
+        slim_members, slim_skipped = slim_plan
+        if not slim_members:
+            zip_path.unlink(missing_ok=True)
+            raise ValueError(
+                "bundle exceeds the 45MB ZIP cap and the slim "
+                "fallback has no data files")
         zip_path.unlink(missing_ok=True)
         slim_path = out_dir / f"{zip_prefix}-{stamp}-slim.zip"
         manifest["fallback_slim"] = True
-        outcome = _write_zip(slim_path, slim_files)
+        outcome = _write_zip(slim_path, slim_members, slim_skipped)
         manifest["files"] = outcome["files"]
         manifest["skipped"] = outcome["skipped"] + [{
             "arcname": "(full bundle)",
@@ -2020,13 +2383,19 @@ def build_harvest_bundle(ctx: CommandContext, scope: str = "all") -> tuple[Path,
     out_dir = Path(ctx.reports_dir) if ctx.reports_dir else data_dir / "reports"
     harvested_utc = datetime.now(timezone.utc).isoformat()
 
-    # Paper state snapshot for RESULTS.md (best effort, never fatal).
+    # Paper state snapshot for RESULTS.md (best effort, never
+    # fatal).  Strict JSON only and never through a symlink: a
+    # NaN balance must not poison the manifest, and a planted
+    # link must not leak its target into RESULTS.md.
     paper_state = None
     paper_path = data_dir / "paper_state" / "paper.json"
-    if paper_path.is_file():
+    if paper_path.is_file() \
+            and not _member_is_symlinked(paper_path, data_dir):
         try:
-            paper_state = json.loads(paper_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+            parsed = _strict_json_loads(
+                paper_path.read_text(encoding="utf-8"))
+            paper_state = parsed if isinstance(parsed, dict) else None
+        except (ValueError, OSError, UnicodeDecodeError):
             paper_state = None
 
     manifest_base: dict = {
@@ -2034,8 +2403,13 @@ def build_harvest_bundle(ctx: CommandContext, scope: str = "all") -> tuple[Path,
         "scope": scope,
         "journal": str(ctx.journal_path) if ctx.journal_path else None,
         "feed": str(ctx.feed_status) if ctx.feed_status else None,
-        "last_bar_time": ctx.last_bar_time,
-        "last_price": ctx.last_price,
+        "last_bar_time": (ctx.last_bar_time
+                          if isinstance(ctx.last_bar_time, str)
+                          else None),
+        # Unknown/non-finite price is None, never bare NaN in
+        # the manifest JSON.
+        "last_price": _finite_float(ctx.last_price)
+        if not isinstance(ctx.last_price, str) else None,
         "paper_state": paper_state,
     }
     journal_only = [p for p in chosen if "journal" in p.name]
@@ -2077,7 +2451,8 @@ class StateBundleError(Exception):
 def _jsonl_health(path: Path) -> tuple[int, int]:
     """(records, bad_lines) for a JSONL file, judged exactly the
     way TradeJournal.records_with_health judges: blank lines are
-    skipped; unparseable or non-object lines are damage."""
+    skipped; unparseable or non-object lines are damage.  Strict
+    JSON: NaN/Infinity/1e999 lines are damage, not records."""
     records = 0
     bad = 0
     with path.open("rb") as fh:
@@ -2086,7 +2461,7 @@ def _jsonl_health(path: Path) -> tuple[int, int]:
             if not line:
                 continue
             try:
-                rec = json.loads(line.decode("utf-8"))
+                rec = _strict_json_loads(line.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 bad += 1
                 continue
@@ -2097,31 +2472,18 @@ def _jsonl_health(path: Path) -> tuple[int, int]:
     return records, bad
 
 
-def _trade_journal_health(ctx: CommandContext) -> tuple[int, int]:
-    """(records, bad_lines) for the trade journal — through the
-    attached journal's own read when one is attached (the same
-    read /journal reports), else the identical file walk.
+def _trade_journal_health(ctx: CommandContext,
+                          journal_path: Path) -> tuple[int, int]:
+    """(records, bad_lines) verified against the journal FILE
+    that will actually be packed.
 
-    When the journal's incremental index is ready, the counts
-    come from it in O(1) — the index already parsed every
-    record once and maintains the counts. The full read is the
-    fallback while the index builds. (Command-latency lane:
-    the full read is a ~5s parse at 43k records, ~50s live —
-    the statebundle's verification must not pay it per call.)
-    """
-    if ctx.journal is not None:
-        index_ready = getattr(ctx.journal, "index_ready", False)
-        if index_ready:
-            return (int(ctx.journal.index_record_count()),
-                    int(ctx.journal.index_bad_lines()))
-        records, bad, error = read_journal_records(ctx)
-        if error is not None:
-            raise StateBundleError(f"journal read failed: {error}")
-        return len(records), int(bad)
-    path = Path(ctx.journal_path) if ctx.journal_path else None
-    if path is None or not path.is_file():
-        raise StateBundleError("no journal file to export")
-    return _jsonl_health(path)
+    The attached journal's incremental index is a cache, not
+    evidence: its counts are never trusted blindly for an
+    integrity bundle (a lying/stale index once stamped 999999
+    records over a 1-line journal).  The file walk is the
+    verification; /statebundle is a recovery export, not a
+    latency surface."""
+    return _jsonl_health(journal_path)
 
 
 def verify_deterministic_journal(path: Path) -> tuple[int, str]:
@@ -2237,7 +2599,11 @@ def build_state_bundle(ctx: CommandContext, *,
     (zip_path, manifest).  Raises StateBundleError — with the
     damage named — when any integrity check fails or the bundle
     exceeds the send cap; nothing is packed before verification
-    passes."""
+    passes, and no partial zip is left by any refusal."""
+    try:
+        zip_prefix = _validate_zip_prefix(zip_prefix)
+    except ValueError as exc:
+        raise StateBundleError(str(exc)) from exc
     journal_path = None
     if ctx.journal_path:
         journal_path = Path(ctx.journal_path)
@@ -2245,25 +2611,38 @@ def build_state_bundle(ctx: CommandContext, *,
         journal_path = Path(ctx.journal.path)
     if journal_path is None or not journal_path.is_file():
         raise StateBundleError("no journal file to export")
+    if journal_path.is_symlink():
+        raise StateBundleError(
+            f"journal {journal_path.name} is a symlink; export "
+            "refused rather than follow it")
     data_dir = journal_path.parent
 
     # ---- verify BEFORE packing: any damage refuses the export.
-    records, bad = _trade_journal_health(ctx)
+    # Counts come from the file itself, never the index cache.
+    records, bad = _trade_journal_health(ctx, journal_path)
     if bad:
         raise StateBundleError(
             f"trade journal integrity check failed: {bad} unreadable "
             f"line(s) in {journal_path.name} — export refused; the "
             f"bundle would misrepresent a damaged journal as whole")
+    if records == 0:
+        raise StateBundleError(
+            f"trade journal {journal_path.name} is empty (0 "
+            "records) — export refused; an empty journal is not "
+            "a recoverable state")
     det_dir = _deterministic_dir(ctx, data_dir)
     det_path = det_dir / "deterministic.gsj" if det_dir else None
     det_frames: int | None = None
     det_chain: str | None = None
-    if det_path is not None and det_path.is_file():
+    if det_path is not None and det_path.is_file() \
+            and not _member_is_symlinked(det_path, data_dir) \
+            and not (det_dir is not None and det_dir.is_symlink()):
         det_frames, det_chain = verify_deterministic_journal(det_path)
     anchor_epochs: int | None = None
     anchor_through: int | None = None
     anchor_path = det_dir / "anchors.jsonl" if det_dir else None
-    if anchor_path is not None and anchor_path.is_file():
+    if anchor_path is not None and anchor_path.is_file() \
+            and not _member_is_symlinked(anchor_path, data_dir):
         # Structure verified here (roots, epoch links, seq); the
         # threshold signatures are verified on the box by the
         # runtime, which holds the secret — the secret itself is
@@ -2276,10 +2655,68 @@ def build_state_bundle(ctx: CommandContext, *,
                 f"anchor chain integrity check failed: {_reason} "
                 f"— export refused")
         _records = AnchorStore(str(anchor_path)).records()
+        # verify_chain does not judge journal_to/leaf_count: an
+        # exact-int journal range and leaf_count == len(leaves)
+        # are required here, or STATE.md would print forged
+        # coverage claims from an unverified field.
+        for _rec in _records:
+            if not isinstance(_rec, dict):
+                raise StateBundleError(
+                    "anchor record is not an object — export refused")
+            _leaves = _rec.get("leaves")
+            _leaf_count = _rec.get("leaf_count")
+            if not isinstance(_leaves, list) \
+                    or isinstance(_leaf_count, bool) \
+                    or not isinstance(_leaf_count, int) \
+                    or _leaf_count != len(_leaves):
+                raise StateBundleError(
+                    "anchor leaf_count does not match its leaves "
+                    "— export refused")
+            for _field in ("journal_from", "journal_to"):
+                if _field in _rec and _rec[_field] is not None:
+                    _v = _rec[_field]
+                    if isinstance(_v, bool) \
+                            or not isinstance(_v, int) or _v < 0:
+                        raise StateBundleError(
+                            f"anchor {_field} is not an exact "
+                            "non-negative int — export refused")
         anchor_epochs = len(_records)
-        anchor_through = (_records[-1].get("journal_to")
-                          if _records else 0)
-    files = _state_bundle_files(ctx, data_dir, journal_path)
+        _through = (_records[-1].get("journal_to")
+                    if _records else 0)
+        anchor_through = _through if isinstance(_through, int) \
+            and not isinstance(_through, bool) else 0
+    # Member selection: symlinked members/ancestors are skipped
+    # and recorded (never followed into the zip); the journal
+    # itself was already refused above if symlinked.
+    candidates = _state_bundle_files(ctx, data_dir, journal_path)
+    files: list[Path] = []
+    skipped: list[dict] = []
+    for p in candidates:
+        arc = _state_arcname(p, data_dir)
+        if p != journal_path \
+                and _member_is_symlinked(p, data_dir):
+            skipped.append({
+                "arcname": arc,
+                "reason": "symlinked file or ancestor; "
+                          "not followed"})
+            continue
+        files.append(p)
+    # Arcname validation + duplicate refusal BEFORE opening.
+    arcs: list[str] = []
+    seen_arcs: set[str] = {"STATE.md", "manifest.json",
+                           BUNDLE_MANIFEST_NAME}
+    for p in files:
+        arc = _state_arcname(p, data_dir)
+        try:
+            _validate_arcname(arc)
+        except ValueError as exc:
+            raise StateBundleError(str(exc)) from exc
+        if arc in seen_arcs:
+            raise StateBundleError(
+                f"state bundle arcname {arc!r} duplicates another "
+                "member — export refused")
+        seen_arcs.add(arc)
+        arcs.append(arc)
     for p in files:
         if p.suffix == ".jsonl" and p != journal_path:
             _recs, cbad = _jsonl_health(p)
@@ -2289,11 +2726,11 @@ def build_state_bundle(ctx: CommandContext, *,
                     f"unreadable line(s) in {p.name} — export refused")
         elif p.suffix == ".json":
             try:
-                json.loads(p.read_text(encoding="utf-8"))
+                _strict_json_loads(p.read_text(encoding="utf-8"))
             except (ValueError, OSError, UnicodeDecodeError) as exc:
                 raise StateBundleError(
-                    f"state file {p.name} is not readable JSON: "
-                    f"{_safe_exc(exc)}") from exc
+                    f"state file {p.name} is not readable strict "
+                    f"JSON: {_safe_exc(exc)}") from exc
 
     # ---- pre-flight: a bundle over the 45MB send cap is refused
     # whole — but the refusal used to come only AFTER zipping the
@@ -2321,79 +2758,123 @@ def build_state_bundle(ctx: CommandContext, *,
             f"a state bundle is whole or refused, never sliced")
 
     # ---- pack: journal + state, then STATE.md, then the family
-    # manifest, then the contract manifest LAST.
+    # manifest, then the contract manifest LAST.  Built in a
+    # mkstemp sibling and os.replace'd into place; each member
+    # is streamed once and hashed over exactly the bytes zipped.
     out_dir = Path(ctx.reports_dir) if ctx.reports_dir else \
         data_dir / "reports"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir = _prepare_out_dir(out_dir)
+    except ValueError as exc:
+        raise StateBundleError(str(exc)) from exc
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     zip_path = out_dir / f"{zip_prefix}-{stamp}.zip"
+    family: dict = {}
     entries: list[dict] = []
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in files:
-            arc = _state_arcname(p, data_dir)
-            zf.write(p, arc)
-            entries.append({"arcname": arc,
-                            "bytes": p.stat().st_size,
-                            "sha256": _sha256_file(p)})
-        family: dict = {
-            "bundle": "goldenswing state export",
-            "exported_utc": datetime.now(timezone.utc).isoformat(),
-            "journal": str(journal_path),
-            "journal_records": records,
-            "deterministic_frames": det_frames,
-            "deterministic_head_chain": det_chain,
-            "anchor_epochs": anchor_epochs,
-            "anchor_journal_through": anchor_through,
-            "files": entries,
-            "zip_bytes": 0,
-        }
-        md_lines = [
-            "# GoldenSwing state bundle", "",
-            f"exported_utc: {family['exported_utc']}",
-            f"journal: {journal_path.name} — {records} records, "
-            f"integrity verified (0 unreadable lines)", ""]
-        if det_frames is not None:
-            md_lines.append(
-                f"deterministic journal: {det_frames} frames, "
-                f"chain verified, head {det_chain[:12]}…")
-        else:
-            md_lines.append("deterministic journal: not present")
-        if anchor_epochs is not None:
-            md_lines.append(
-                f"journal anchors: {anchor_epochs} Merkle epoch(s), "
-                f"covering journal through seq {anchor_through}; "
-                f"epoch chain structure verified before packing "
-                f"(threshold signatures verified on the box — the "
-                f"engine secret is never exported)")
-        elif det_frames is not None:
-            md_lines.append(
-                "journal anchors: none yet — no epoch written")
-        md_lines += ["", "## Files in this bundle", ""]
-        for e in entries:
-            md_lines.append(f"- {e['arcname']} ({e['bytes']} bytes, "
-                            f"sha256 {e['sha256'][:12]}…)")
-        md_lines += ["",
-                     "Integrity was verified BEFORE packing; any "
-                     "damage would have refused the export.  The "
-                     "bundle carries bundle.manifest.json (the "
-                     "nomorals-bundle contract) — Devon opens and "
-                     "verifies it natively.", ""]
-        state_bytes = "\n".join(md_lines).encode("utf-8")
-        zf.writestr("STATE.md", state_bytes)
-        family_bytes = json.dumps(
-            family, indent=2, default=str).encode("utf-8")
-        zf.writestr("manifest.json", family_bytes)
-        bundle_members = [
-            {"name": e["arcname"], "size": e["bytes"],
-             "sha256": e["sha256"], "is_dir": False}
-            for e in entries]
-        bundle_members.append(bytes_member("STATE.md", state_bytes))
-        bundle_members.append(
-            bytes_member("manifest.json", family_bytes))
-        zf.writestr(BUNDLE_MANIFEST_NAME, bundle_manifest_bytes(
-            bundle_members, created_by="goldenswing",
-            kind="journal-state"))
-    size = zip_path.stat().st_size
+
+    def _build(tmp_path: Path) -> None:
+        with zipfile.ZipFile(tmp_path, "w",
+                             zipfile.ZIP_DEFLATED) as zf:
+            for p, arc in zip(files, arcs):
+                if p != journal_path \
+                        and _member_is_symlinked(p, data_dir):
+                    raise StateBundleError(
+                        f"state member {arc!r} became a symlink; "
+                        "export refused")
+                digest = hashlib.sha256()
+                written = 0
+                with p.open("rb") as src, \
+                        zf.open(arc, "w") as dst:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        digest.update(chunk)
+                        dst.write(chunk)
+                entries.append({"arcname": arc, "bytes": written,
+                                "sha256": digest.hexdigest()})
+            family.update({
+                "bundle": "goldenswing state export",
+                "exported_utc": datetime.now(
+                    timezone.utc).isoformat(),
+                "journal": str(journal_path),
+                "journal_records": records,
+                "deterministic_frames": det_frames,
+                "deterministic_head_chain": det_chain,
+                "anchor_epochs": anchor_epochs,
+                "anchor_journal_through": anchor_through,
+                "files": entries,
+                "skipped": skipped,
+                "zip_bytes": 0,
+            })
+            md_lines = [
+                "# GoldenSwing state bundle", "",
+                f"exported_utc: {_md(family['exported_utc'])}",
+                f"journal: {_md(journal_path.name)} — {records} "
+                f"records, integrity verified (0 unreadable "
+                f"lines)", ""]
+            if det_frames is not None:
+                md_lines.append(
+                    f"deterministic journal: {det_frames} frames, "
+                    f"chain verified, head "
+                    f"{_md(str(det_chain)[:12])}…")
+            else:
+                md_lines.append(
+                    "deterministic journal: not present")
+            if anchor_epochs is not None:
+                md_lines.append(
+                    f"journal anchors: {anchor_epochs} Merkle "
+                    f"epoch(s), covering journal through seq "
+                    f"{anchor_through}; epoch chain structure "
+                    f"verified before packing (threshold "
+                    f"signatures verified on the box — the "
+                    f"engine secret is never exported)")
+            elif det_frames is not None:
+                md_lines.append(
+                    "journal anchors: none yet — no epoch written")
+            md_lines += ["", "## Files in this bundle", ""]
+            for e in entries:
+                md_lines.append(
+                    f"- {_md(e['arcname'])} ({e['bytes']} bytes, "
+                    f"sha256 {e['sha256'][:12]}…)")
+            if skipped:
+                md_lines += ["", "## Skipped", ""]
+                for s in skipped:
+                    md_lines.append(
+                        f"- {_md(s['arcname'])}: "
+                        f"{_md(s['reason'])}")
+            md_lines += ["",
+                         "Integrity was verified BEFORE packing; "
+                         "any damage would have refused the "
+                         "export.  The bundle carries "
+                         "bundle.manifest.json (the "
+                         "nomorals-bundle contract) — Devon "
+                         "opens and verifies it natively.", ""]
+            state_bytes = "\n".join(md_lines).encode("utf-8")
+            zf.writestr("STATE.md", state_bytes)
+            family_bytes = json.dumps(
+                family, indent=2, allow_nan=False,
+                default=str).encode("utf-8")
+            zf.writestr("manifest.json", family_bytes)
+            bundle_members = [
+                {"name": e["arcname"], "size": e["bytes"],
+                 "sha256": e["sha256"], "is_dir": False}
+                for e in entries]
+            bundle_members.append(
+                bytes_member("STATE.md", state_bytes))
+            bundle_members.append(
+                bytes_member("manifest.json", family_bytes))
+            zf.writestr(BUNDLE_MANIFEST_NAME,
+                        bundle_manifest_bytes(
+                            bundle_members,
+                            created_by="goldenswing",
+                            kind="journal-state"))
+
+    try:
+        size = _atomic_zip_write(out_dir, zip_path, _build)
+    except ValueError as exc:
+        raise StateBundleError(str(exc)) from exc
     if size > HARVEST_MAX_ZIP_BYTES:
         zip_path.unlink(missing_ok=True)
         raise StateBundleError(
@@ -2489,21 +2970,37 @@ def _eta_text(days: int) -> str:
     return f"~{mins / 60.0:.1f} h"
 
 
-def _backtest_rows_from_journal(ctx: CommandContext) -> list[dict]:
-    """Trade rows for the backtest exporter, from the paper journal."""
+def _backtest_rows_and_unknown(
+        ctx: CommandContext) -> tuple[list[dict], int]:
+    """(known-R trade rows, unknown-R count) for the exporter.
+
+    Unknown R is excluded and counted — never exported as a
+    fabricated 0.0R breakeven row."""
+    from goldenswing.execution.learning import r_or_none
     from goldenswing.execution.reporting import iter_paper_trades
     if ctx.journal is None:
-        return []
+        return [], 0
     rows: list[dict] = []
+    unknown = 0
     for t in iter_paper_trades(ctx.journal):
+        r_net = r_or_none(t.get("r_net"))
+        if r_net is None:
+            unknown += 1
+            continue
         rows.append({
             "playbook": t.get("playbook", "?"),
             "direction": t.get("direction", 0),
-            "r_net": t.get("r_net", 0.0),
+            "r_net": r_net,
             "pnl": t.get("pnl_money"),
             "reason": t.get("reason", ""),
         })
-    return rows
+    return rows, unknown
+
+
+def _backtest_rows_from_journal(ctx: CommandContext) -> list[dict]:
+    """Trade rows for the backtest exporter, from the paper journal
+    (known-R only; see _backtest_rows_and_unknown)."""
+    return _backtest_rows_and_unknown(ctx)[0]
 
 
 def _d1_coverage(ctx: CommandContext) -> tuple[int | None, bool]:
@@ -2536,8 +3033,13 @@ def build_backtest_export_result(ctx: CommandContext, *,
         return CommandResult(
             text="no journal attached — nothing to export. "
                  "Run the paper loop or a backtest first.")
-    rows = _backtest_rows_from_journal(ctx)
+    rows, r_unknown = _backtest_rows_and_unknown(ctx)
     if not rows:
+        if r_unknown:
+            return CommandResult(
+                text=f"export refused: {r_unknown} closed "
+                     "trade(s) have unknown R and none have a "
+                     "known R — nothing honest to export.")
         return CommandResult(
             text="no closed trades in the journal yet — "
                  "nothing to export. Run the paper loop first.")
@@ -2550,6 +3052,9 @@ def build_backtest_export_result(ctx: CommandContext, *,
         period="paper journal", d1_bars=d1_bars, d1_stale=d1_stale)
     summary = format_summary(_summary)
     caption = summary
+    if r_unknown:
+        caption += (f"\n{r_unknown} closed trade(s) with unknown "
+                    "R excluded from this export.")
     if drop_back:
         caption += "\nDrop this file back to Muse for review."
     # Caption limit is 1024 chars in the sender; keep it concise.
@@ -3184,7 +3689,9 @@ def _harvest(ctx: CommandContext, args: list[str]) -> CommandResult:
             from goldenswing.execution.reporting import paper_book_stats
             book = paper_book_stats(ctx.journal).get("book", {}) or {}
             n_trades = book.get("trades", 0)
-            total_r = f", {book.get('total_r', 0):+.2f}R"
+            # Overflowed/unknown total_r is None: n/a, never a
+            # crash formatting None and never printed inf.
+            total_r = f", {_num(book.get('total_r'))}R"
         except Exception:
             pass
     caption = (f"📦 harvest {scope} — {n_trades} trades{total_r}, "

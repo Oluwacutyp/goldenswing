@@ -26,8 +26,11 @@ ride the Telegram alerts, and they would blow the ZIP cap).
 """
 from __future__ import annotations
 
+import json
 import math
+import re
 import shutil
+import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -46,7 +49,9 @@ from ..alerts.commands import (CommandContext, CommandResult,
                                journal_last_line, journal_summary,
                                last_journal_manifest,
                                next_button_rows,
-                               write_journal_slice)
+                               write_journal_slice,
+                               _atomic_zip_write, _md, _num,
+                               _prepare_out_dir)
 from .mt5_config import (EXECUTE_PLAYBOOK_NAMES,
                         describe_change, parse_set)
 
@@ -1554,38 +1559,41 @@ def _desk_caption(stats: dict) -> str:
     does not have loses its segment — never a zero-filled stand-in
     (an unread equity is omitted, not printed as 0.00).
     """
-    day = str(stats.get("day") or "")
-    pnl = float(stats.get("pnl") or 0.0)
-    currency = str(stats.get("currency") or "")
-    trades = int(stats.get("trades") or 0)
-    pnl_s = f"{pnl:+,.2f}"
-    if currency:
+    if not isinstance(stats, dict):
+        stats = {}
+    day = _md(stats.get("day") or "", 16)
+    currency = _md(stats.get("currency") or "", 16)
+    trades_raw = stats.get("trades")
+    trades = trades_raw if isinstance(trades_raw, int) \
+        and not isinstance(trades_raw, bool) \
+        and trades_raw >= 0 else 0
+    # Overflowed/unknown numbers lose their segment (n/a for
+    # the headline PnL) — never printed inf/NaN, never a crash
+    # float()-ing junk.
+    pnl_s = _num(stats.get("pnl"), "{:+,.2f}")
+    if currency and pnl_s != "n/a":
         pnl_s = pnl_s + " " + currency
     parts = [f"🖥️ Desk {day}: {pnl_s}"]
-    win_rate = stats.get("win_rate")
-    if win_rate is not None:
-        wr_s = f"{float(win_rate):.0f}%"
-        parts.append(wr_s + " win rate")
+    wr_s = _num(stats.get("win_rate"), "{:.0f}")
+    if wr_s != "n/a":
+        parts.append(wr_s + "% win rate")
     if trades:
         parts.append(f"{trades} closed")
     else:
         parts.append("no closed trades yet")
-    equity = stats.get("equity")
-    if equity is not None:
-        eq_s = f"{float(equity):,.2f}"
+    eq_s = _num(stats.get("equity"), "{:,.2f}")
+    if eq_s != "n/a":
         if currency:
             eq_s = eq_s + " " + currency
         parts.append("equity " + eq_s)
-    if stats.get("halted"):
+    if stats.get("halted") is True:
         parts.append("⛔ HALTED")
-    target = stats.get("monthly_target")
-    month_pnl = stats.get("month_pnl")
-    month_pct = stats.get("month_pct")
-    if target is not None and month_pnl is not None \
-            and month_pct is not None:
-        tgt_s = (f"🎯 month {float(month_pnl):+,.2f} of "
-                 f"{float(target):,.2f} "
-                 f"({float(month_pct):+.0f}%)")
+    target_s = _num(stats.get("monthly_target"), "{:,.2f}")
+    month_pnl_s = _num(stats.get("month_pnl"), "{:+,.2f}")
+    month_pct_s = _num(stats.get("month_pct"), "{:+.0f}")
+    if "n/a" not in (target_s, month_pnl_s, month_pct_s):
+        tgt_s = (f"🎯 month {month_pnl_s} of "
+                 f"{target_s} ({month_pct_s}%)")
         if currency:
             tgt_s = tgt_s + " " + currency
         parts.append(tgt_s)
@@ -2193,12 +2201,12 @@ def _export_fx_parse_args(args: list[str]):
     eurusdm all accepted, canonicalized to the 6-letter pair)."""
     months = EXPORT_FX_DEFAULT_MONTHS
     rest = list(args)
-    if rest:
-        try:
-            months = int(rest[0])
-            rest = rest[1:]
-        except ValueError:
-            pass
+    if rest and isinstance(rest[0], str) and rest[0] \
+            and all("0" <= c <= "9" for c in rest[0]):
+        # ASCII digits only: int() also accepts "+1", "1_0" and
+        # non-ASCII digits Telegram never sends.
+        months = int(rest[0]) if len(rest[0]) <= 3 else 999
+        rest = rest[1:]
     if not 1 <= months <= EXPORT_FX_MAX_MONTHS:
         raise ValueError("bad months (1–60)")
     symbols = []
@@ -2213,7 +2221,8 @@ def _export_fx_parse_args(args: list[str]):
         if group == "all":
             symbols.extend(EXPORT_FX_SYMBOLS)
             continue
-        s = "".join(c for c in raw if c.isalpha()).upper()
+        s = "".join(c for c in raw
+                    if c.isascii() and c.isalpha()).upper()
         if len(s) == 7 and s[:6] in EXPORT_FX_SYMBOLS:
             s = s[:6]
         if len(s) != 6:
@@ -2241,6 +2250,153 @@ def _export_fx_broker_symbol(feed, canonical: str) -> str:
         f"{canonical}m ({last})")
 
 
+_EXPORT_FX_SYMBOL_RE = re.compile(r"^[A-Z]{6}$")
+_EXPORT_FX_BROKER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+
+
+def _export_fx_validate_args(months, symbols):
+    """Exact-int months 1-60 and a non-empty tuple of canonical
+    6-letter symbols (no traversal, no duplicates) — degenerate
+    args refuse before anything is written."""
+    if isinstance(months, bool) or not isinstance(months, int) \
+            or not 1 <= months <= EXPORT_FX_MAX_MONTHS:
+        raise ExportAllError(
+            f"export_fx months {months!r} is not an exact int "
+            f"1-{EXPORT_FX_MAX_MONTHS}")
+    if not isinstance(symbols, tuple) or not symbols:
+        raise ExportAllError(
+            "export_fx symbols must be a non-empty tuple of "
+            "canonical pairs")
+    seen: set[str] = set()
+    for s in symbols:
+        if not isinstance(s, str) \
+                or not _EXPORT_FX_SYMBOL_RE.match(s):
+            raise ExportAllError(
+                f"export_fx symbol {s!r} is not a canonical "
+                "6-letter pair")
+        if s in seen:
+            raise ExportAllError(
+                f"export_fx symbol {s} is duplicated")
+        seen.add(s)
+    return months, symbols
+
+
+def _export_fx_validate_point_digits(broker, point, digits):
+    """Measured point/digits must be real: finite positive point,
+    exact-int digits 0-10 — never Infinity/True in the manifest."""
+    if isinstance(point, bool) \
+            or not isinstance(point, (int, float)):
+        raise ExportAllError(
+            f"{broker}: point {point!r} is not a number")
+    try:
+        point_f = float(point)
+    except OverflowError:
+        raise ExportAllError(
+            f"{broker}: point {point!r} is not finite") from None
+    if not math.isfinite(point_f) or point_f <= 0:
+        raise ExportAllError(
+            f"{broker}: point {point!r} is not finite positive")
+    if isinstance(digits, bool) or not isinstance(digits, int) \
+            or not 0 <= digits <= 10:
+        raise ExportAllError(
+            f"{broker}: digits {digits!r} is not an exact int 0-10")
+    return point_f, digits
+
+
+def _export_fx_validate_frame(frame, broker, tf, chunk_start,
+                              chunk_end, last_seen):
+    """Validate one chunk of bars before it is written.
+
+    Every bar: timestamp inside [chunk_start, chunk_end),
+    strictly increasing across the whole TF stream (no unsorted
+    or duplicate bars), finite positive OHLC with high >=
+    max(open, close) >= min(open, close) >= low, non-negative
+    finite volume/real_volume/spread, exact numerics only (a
+    string cell is a formula-injection/corrupt feed, refused).
+    Returns the last timestamp seen (or ``last_seen``)."""
+    import pandas as pd
+    if frame is None or len(frame) == 0:
+        return last_seen
+    required = ("open", "high", "low", "close", "volume",
+                "real_volume", "spread")
+    for col in required:
+        if col not in frame.columns:
+            if col in ("real_volume", "spread"):
+                continue
+            raise ExportAllError(
+                f"{broker} {tf}: bars missing column {col!r}")
+    index = frame.index
+    if not isinstance(index, pd.DatetimeIndex):
+        raise ExportAllError(
+            f"{broker} {tf}: bar index is not timestamps")
+    cs = pd.Timestamp(chunk_start)
+    ce = pd.Timestamp(chunk_end)
+    if cs.tzinfo is None:
+        cs = cs.tz_localize("UTC")
+    if ce.tzinfo is None:
+        ce = ce.tz_localize("UTC")
+    prev = last_seen
+    cols = {c: list(frame[c]) if c in frame.columns
+            else [0] * len(frame) for c in required}
+    for i, ts in enumerate(index):
+        if pd.isna(ts):
+            raise ExportAllError(
+                f"{broker} {tf}: bar with missing timestamp")
+        ts_utc = ts.tz_convert("UTC") if ts.tzinfo else \
+            ts.tz_localize("UTC")
+        if not cs <= ts_utc < ce:
+            raise ExportAllError(
+                f"{broker} {tf}: bar at {ts_utc.isoformat()} is "
+                "outside its export window")
+        if prev is not None and ts_utc <= prev:
+            raise ExportAllError(
+                f"{broker} {tf}: bars unsorted or duplicated at "
+                f"{ts_utc.isoformat()}")
+        prev = ts_utc
+        vals = {}
+        for col in required:
+            v = cols[col][i]
+            if isinstance(v, bool) \
+                    or not isinstance(v, (int, float)):
+                # numpy scalars are not int/float subclasses on
+                # every platform; accept real numeric types via
+                # numbers.Real but never str/bool/object cells.
+                import numbers
+                if isinstance(v, bool) \
+                        or not isinstance(v, numbers.Real):
+                    raise ExportAllError(
+                        f"{broker} {tf}: {col} cell {v!r} at "
+                        f"{ts_utc.isoformat()} is not a number")
+            try:
+                fv = float(v)
+            except (OverflowError, ValueError):
+                raise ExportAllError(
+                    f"{broker} {tf}: {col} at "
+                    f"{ts_utc.isoformat()} is not finite") from None
+            if not math.isfinite(fv):
+                raise ExportAllError(
+                    f"{broker} {tf}: {col} at "
+                    f"{ts_utc.isoformat()} is not finite")
+            vals[col] = fv
+        for col in ("open", "high", "low", "close"):
+            if vals[col] <= 0:
+                raise ExportAllError(
+                    f"{broker} {tf}: {col} {vals[col]} at "
+                    f"{ts_utc.isoformat()} is not positive")
+        if vals["high"] < max(vals["open"], vals["close"]) \
+                or vals["low"] > min(vals["open"], vals["close"]) \
+                or vals["high"] < vals["low"]:
+            raise ExportAllError(
+                f"{broker} {tf}: OHLC inconsistent at "
+                f"{ts_utc.isoformat()}")
+        for col in ("volume", "real_volume", "spread"):
+            if vals[col] < 0:
+                raise ExportAllError(
+                    f"{broker} {tf}: {col} {vals[col]} at "
+                    f"{ts_utc.isoformat()} is negative")
+    return prev
+
+
 def build_export_fx(feed, out_dir, *, months: int,
                     symbols: tuple[str, ...] = EXPORT_FX_SYMBOLS,
                     now: datetime | None = None):
@@ -2254,12 +2410,23 @@ def build_export_fx(feed, out_dir, *, months: int,
     first-bar dates answer broker history depth from evidence.
     A symbol/TF with no bars in range is recorded in the manifest
     as empty, not fatal: depth is the question being asked.
-    """
-    import json
 
+    Degenerate args, corrupt bars (non-finite/non-positive OHLC,
+    negative volume/spread, unsorted/duplicate/out-of-window
+    timestamps, string/formula cells), symlinked out/work/target
+    paths all refuse with ExportAllError and leave no zip or
+    work dir behind.  Counts are the rows actually written;
+    first/last are the stream's min/max timestamps.
+    """
+    months, symbols = _export_fx_validate_args(months, symbols)
+    if now is not None and (not isinstance(now, datetime)
+                            or now.tzinfo is None):
+        raise ExportAllError("export_fx now must be tz-aware")
     now = now or datetime.now(timezone.utc)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir = _prepare_out_dir(Path(out_dir))
+    except ValueError as exc:
+        raise ExportAllError(str(exc)) from exc
     estimate = _export_fx_estimate_bytes(months, len(symbols))
     if estimate > EXPORT_ALL_TARGET_BYTES:
         raise ExportAllError(
@@ -2273,9 +2440,12 @@ def build_export_fx(feed, out_dir, *, months: int,
     start = end - timedelta(days=int(months * 30.44))
     stamp = now.strftime("%Y%m%d-%H%M%S")
     tag = f"{start.strftime('%Y%m%d')}-{now.strftime('%Y%m%d')}"
-    work = out_dir / f"export_fx_{stamp}"
-    work.mkdir(parents=True, exist_ok=True)
     zip_path = out_dir / f"mt5-fx-export-{tag}-{stamp}.zip"
+    if zip_path.is_symlink() or (zip_path.exists()
+                                 and not zip_path.is_file()):
+        raise ExportAllError(
+            f"export target {zip_path.name} is a symlink or not "
+            "a regular file; refusing to write through it")
     manifest: dict = {
         "kind": "export_fx", "months": months,
         "from": start.date().isoformat(),
@@ -2283,11 +2453,23 @@ def build_export_fx(feed, out_dir, *, months: int,
         "tfs": list(EXPORT_FX_TFS), "symbols": {},
         "estimate_bytes": estimate, "zip_bytes": None,
     }
+    # mkdtemp work dir: a pre-planted symlinked name is never
+    # followed and never left as our residue.
+    work = Path(tempfile.mkdtemp(
+        dir=str(out_dir), prefix=".export_fx_work_"))
     try:
         csvs: dict[str, Path] = {}
         for canonical in symbols:
             broker = _export_fx_broker_symbol(feed, canonical)
+            if not isinstance(broker, str) \
+                    or not _EXPORT_FX_BROKER_RE.match(broker) \
+                    or ".." in broker:
+                raise ExportAllError(
+                    f"{canonical}: broker symbol {broker!r} is "
+                    "not a safe filename component")
             point, digits = feed.symbol_point_digits(broker)
+            point, digits = _export_fx_validate_point_digits(
+                broker, point, digits)
             entry: dict = {"broker_symbol": broker, "point": point,
                            "digits": digits, "bars": {}}
             for tf in EXPORT_FX_TFS:
@@ -2295,6 +2477,7 @@ def build_export_fx(feed, out_dir, *, months: int,
                 first = True
                 total = 0
                 first_bar = last_bar = None
+                last_seen = None
                 for (cs, ce) in _export_all_month_chunks(start, end):
                     try:
                         frame = feed.bars_range_for(broker, tf, cs, ce)
@@ -2303,15 +2486,20 @@ def build_export_fx(feed, out_dir, *, months: int,
                             f"{broker} {tf} export failed: "
                             f"{type(exc).__name__}: {exc}")
                     frame = MT5Feed._closed_only(frame, tf, now)
-                    if len(frame) == 0:
+                    if frame is None or len(frame) == 0:
                         continue
+                    last_seen = _export_fx_validate_frame(
+                        frame, broker, tf, cs, ce, last_seen)
                     _export_all_write_bars(frame, csv_path,
                                            first=first)
                     first = False
                     total += len(frame)
-                    if first_bar is None:
-                        first_bar = frame.index[0]
-                    last_bar = frame.index[-1]
+                    chunk_first = frame.index.min()
+                    chunk_last = frame.index.max()
+                    if first_bar is None or chunk_first < first_bar:
+                        first_bar = chunk_first
+                    if last_bar is None or chunk_last > last_bar:
+                        last_bar = chunk_last
                 entry["bars"][tf] = {
                     "count": total,
                     "first": (first_bar.isoformat()
@@ -2323,15 +2511,24 @@ def build_export_fx(feed, out_dir, *, months: int,
                     csvs[csv_path.name] = csv_path
             manifest["symbols"][canonical] = entry
         manifest_path = work / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=1),
-                                 encoding="utf-8")
+        manifest_path.write_text(
+            json.dumps(manifest, indent=1, allow_nan=False),
+            encoding="utf-8")
         csvs["manifest.json"] = manifest_path
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
-                             compresslevel=6) as zf:
-            for arc, path in csvs.items():
-                zf.write(path, arc)
-        size = zip_path.stat().st_size
+
+        def _build(tmp_path: Path) -> None:
+            with zipfile.ZipFile(tmp_path, "w",
+                                 zipfile.ZIP_DEFLATED,
+                                 compresslevel=6) as zf:
+                for arc, path in csvs.items():
+                    zf.write(path, arc)
+
+        try:
+            size = _atomic_zip_write(out_dir, zip_path, _build)
+        except ValueError as exc:
+            raise ExportAllError(str(exc)) from exc
         if size > EXPORT_ALL_HARD_CAP_BYTES:
+            zip_path.unlink(missing_ok=True)
             raise ExportAllError(
                 f"export too large: the built ZIP is "
                 f"{size / 1e6:.0f}MB, over the "
@@ -2339,10 +2536,6 @@ def build_export_fx(feed, out_dir, *, months: int,
                 f"document cap — fewer months or fewer pairs")
         manifest["zip_bytes"] = size
         return zip_path, manifest
-    except BaseException:
-        if zip_path.exists():
-            zip_path.unlink(missing_ok=True)
-        raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -2422,31 +2615,37 @@ def _mt5_harvest_filter(paths: list[Path], scope: str) -> list[Path]:
 
 
 def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
-    """Human-readable RESULTS.md — the summary inside the ZIP."""
-    from ..execution.reporting import (iter_paper_trades, open_positions,
-                                       paper_book_stats)
+    """Human-readable RESULTS.md — the summary inside the ZIP.
+
+    Every dynamic value is one markdown-safe line (_md) and
+    every number goes through _num: unknown R/PnL renders n/a
+    (never a crash formatting None, never fabricated 0), and
+    overflow totals render n/a, never inf."""
     lines = ["# GoldenSwing MT5 harvest", "",
-             f"harvested_utc: {manifest['harvested_utc']}",
-             f"scope: {scope}",
-             f"journal: {manifest.get('journal', '(none)')}",
-             f"feed: {manifest.get('feed', '(no status)')}",
-             f"last_bar: {manifest.get('last_bar_time') or '(unknown)'}",
-             f"last_price: {manifest.get('last_price') or '(unknown)'}"]
+             f"harvested_utc: {_md(manifest.get('harvested_utc'))}",
+             f"scope: {_md(scope)}",
+             f"journal: {_md(manifest.get('journal') or '(none)')}",
+             f"feed: {_md(manifest.get('feed') or '(no status)')}",
+             f"last_bar: {_md(manifest.get('last_bar_time') or '(unknown)')}",
+             f"last_price: {_num(manifest.get('last_price'), '{:.5f}')}"]
     build = manifest.get("engine_build")
-    if build:
+    if isinstance(build, dict) and build:
         lines.append(
-            f"engine_build: {build.get('commit')} "
-            f"(dirty_tree: {build.get('dirty_tree')}, "
-            f"config: {build.get('config_fingerprint')}, "
-            f"booted: {build.get('ts')})")
+            f"engine_build: {_md(build.get('commit'))} "
+            f"(dirty_tree: {_md(build.get('dirty_tree'))}, "
+            f"config: {_md(build.get('config_fingerprint'))}, "
+            f"booted: {_md(build.get('ts'))})")
     jslice = manifest.get("journal_slice")
-    if jslice:
+    if isinstance(jslice, dict) and jslice:
         lines.append(
-            f"journal_slice: {jslice.get('arcname')} — the full journal "
-            f"({jslice.get('source')}, {jslice.get('source_bytes')} bytes) "
+            f"journal_slice: {_md(jslice.get('arcname'))} — the full journal "
+            f"({_md(jslice.get('source'))}, {jslice.get('source_bytes')} bytes) "
             f"exceeds the 20MB file cap; the slice carries its newest "
             f"{jslice.get('records')} records "
-            f"({jslice.get('first_ts')} → {jslice.get('last_ts')})")
+            f"({_md(jslice.get('first_ts'))} → {_md(jslice.get('last_ts'))})"
+            + (f", {jslice.get('invalid_lines')} invalid line(s) "
+               "counted and excluded"
+               if jslice.get("invalid_lines") else ""))
     lines.append("")
     if ctx.journal is None:
         lines += ["## Results", "", "(no journal attached — no trade stats)", ""]
@@ -2455,64 +2654,118 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
         from ..execution.reporting import report_bundle
         stats = report_bundle(ctx.journal, _today)
         book = stats.get("book", {}) or {}
+
+        def _count(v):
+            return v if isinstance(v, int) \
+                and not isinstance(v, bool) and v >= 0 else 0
+
+        def _pf_text(v):
+            return "∞" if v == float("inf") else _num(v, "{:.2f}")
+
+        def _unknown_note(row, key, label):
+            n = _count(row.get(key))
+            return f" (+{n} {label} unknown, excluded)" if n else ""
+
         lines += ["## Results (from MT5 journal)", "",
-                  f"trades: {book.get('trades', 0)}",
-                  f"win_rate: {book.get('win_rate', 0):.1f}%",
-                  f"total_R: {book.get('total_r', 0):+.2f}R",
-                  f"avg_R: {book.get('avg_r', 0):+.2f}R",
-                  f"profit_factor: {book.get('pf', 0)}",
-                  f"total_pnl: {book.get('total_pnl', 0):+.2f}"
-                  + (f" (+{book['pnl_unknown']} PnL unknown, excluded)"
-                     if book.get('pnl_unknown') else ""),
-                  f"open_positions: {stats.get('open_count', 0)}", "",
+                  f"trades: {_count(book.get('trades'))}",
+                  f"win_rate: {_num(book.get('win_rate'), '{:.1f}')}"
+                  + ("%" if _num(book.get('win_rate')) != "n/a"
+                     else ""),
+                  f"total_R: {_num(book.get('total_r'))}R"
+                  + _unknown_note(book, "r_unknown", "R"),
+                  f"avg_R: {_num(book.get('avg_r'))}R",
+                  f"profit_factor: {_pf_text(book.get('pf'))}",
+                  f"total_pnl: {_num(book.get('total_pnl'))}"
+                  + _unknown_note(book, "pnl_unknown", "PnL"),
+                  f"open_positions: {_count(stats.get('open_count'))}",
+                  "",
                   "### Per playbook", ""]
         for pb, s in (stats.get("per_playbook") or {}).items():
-            lines.append(f"- {pb}: {s.get('trades', 0)} trades, "
-                         f"{s.get('win_rate', 0):.1f}% win, "
-                         f"{s.get('total_r', 0):+.2f}R, "
-                         f"PnL {s.get('total_pnl', 0):+.2f}"
-                         + (f" (+{s['pnl_unknown']} unknown)"
-                            if s.get('pnl_unknown') else ""))
-        trades = stats["recent"]
+            s = s if isinstance(s, dict) else {}
+            lines.append(
+                f"- {_md(pb)}: {_count(s.get('trades'))} trades, "
+                f"{_num(s.get('win_rate'), '{:.1f}')}"
+                f"{'% win' if _num(s.get('win_rate')) != 'n/a' else ' win n/a'}, "
+                f"{_num(s.get('total_r'))}R, "
+                f"PnL {_num(s.get('total_pnl'))}"
+                + _unknown_note(s, "pnl_unknown", "PnL")
+                + _unknown_note(s, "r_unknown", "R"))
+        trades = stats.get("recent") or []
         today = _today
-        todays = stats["todays"]
+        todays = stats.get("todays") or []
+
+        def _known_sum(rows, key):
+            vals, unknown = [], 0
+            for t in rows:
+                v = t.get(key) if isinstance(t, dict) else None
+                if isinstance(v, (int, float)) \
+                        and not isinstance(v, bool) \
+                        and math.isfinite(v):
+                    vals.append(float(v))
+                else:
+                    unknown += 1
+            return sum(vals), unknown
+
+        day_r, day_r_unknown = _known_sum(todays, "r_net")
+        day_pnl, day_pnl_unknown = _known_sum(todays, "pnl_money")
         lines += ["", f"### Today (trading day {today})", "",
                   f"closed: {len(todays)}, "
-                  f"total_R: {sum(t['r_net'] for t in todays):+.2f}R, "
-                  f"PnL: {sum(t['pnl_money'] for t in todays if t.get('pnl_money') is not None):+.2f}"
-                  + (f" (+{sum(1 for t in todays if t.get('pnl_money') is None)} PnL unknown, excluded)"
-                     if any(t.get('pnl_money') is None for t in todays) else ""), "",
+                  f"total_R: {_num(day_r)}R"
+                  + (f" (+{day_r_unknown} R unknown, excluded)"
+                     if day_r_unknown else "") + ", "
+                  f"PnL: {_num(day_pnl)}"
+                  + (f" (+{day_pnl_unknown} PnL unknown, excluded)"
+                     if day_pnl_unknown else ""), "",
                   "### Last 10 closed trades", ""]
         for t in trades[-10:]:
-            side = "LONG" if t["direction"] > 0 else "SHORT"
-            lines.append(f"- {(t.get('closed_ts') or '?')[:16]} "
-                         f"{t['playbook']} {side} {t['r_net']:+.2f}R "
-                         f"({t['reason']})")
-        opens = stats["opens"]
+            if not isinstance(t, dict):
+                continue
+            direction = t.get("direction")
+            side = "LONG" if isinstance(direction, (int, float)) \
+                and not isinstance(direction, bool) \
+                and direction > 0 else "SHORT"
+            lines.append(
+                f"- {_md(str(t.get('closed_ts') or '?')[:16])} "
+                f"{_md(t.get('playbook') or '?')} {side} "
+                f"{_num(t.get('r_net'))}R "
+                f"({_md(t.get('reason') or '?')})")
+        opens = stats.get("opens") or []
         lines += ["", "### Open positions", ""]
         if not opens:
             lines.append("(none)")
         for o in opens:
-            side = "LONG" if (o.get("direction") or 0) > 0 else "SHORT"
-            lines.append(f"- {o.get('alert_id', '?')} {o.get('playbook', '?')} "
-                         f"{side} entry {o.get('entry', '?')} "
-                         f"stop {o.get('stop', '?')}")
+            if not isinstance(o, dict):
+                continue
+            direction = o.get("direction")
+            side = "LONG" if isinstance(direction, (int, float)) \
+                and not isinstance(direction, bool) \
+                and direction > 0 else "SHORT"
+            lines.append(
+                f"- {_md(o.get('alert_id', '?'))} "
+                f"{_md(o.get('playbook', '?'))} "
+                f"{side} entry {_num(o.get('entry'), '{:.5f}')} "
+                f"stop {_num(o.get('stop'), '{:.5f}')}")
     lines += ["", "## Tick CSVs in this bundle", ""]
-    tick_files = [f for f in manifest["files"]
-                  if f["arcname"].startswith("mt5_ticks_")]
+    tick_files = [f for f in manifest.get("files") or []
+                  if isinstance(f, dict)
+                  and str(f.get("arcname", "")).startswith(
+                      "mt5_ticks_")]
     if not tick_files:
         lines.append("(none — no tick CSVs in this scope)")
     for f in tick_files:
-        lines.append(f"- {f['arcname']} ({f['bytes']} bytes, "
-                     f"sha256 {f['sha256'][:12]}…)")
+        lines.append(f"- {_md(f.get('arcname'))} ({f.get('bytes')} bytes, "
+                     f"sha256 {str(f.get('sha256'))[:12]}…)")
     lines += ["", "## Files in this bundle", ""]
-    for f in manifest["files"]:
-        lines.append(f"- {f['arcname']} ({f['bytes']} bytes, "
-                     f"sha256 {f['sha256'][:12]}…)")
+    for f in manifest.get("files") or []:
+        if isinstance(f, dict):
+            lines.append(f"- {_md(f.get('arcname'))} ({f.get('bytes')} bytes, "
+                         f"sha256 {str(f.get('sha256'))[:12]}…)")
     if manifest.get("skipped"):
         lines += ["", "## Skipped", ""]
         for s in manifest["skipped"]:
-            lines.append(f"- {s['arcname']}: {s['reason']}")
+            if isinstance(s, dict):
+                lines.append(f"- {_md(s.get('arcname'))}: "
+                             f"{_md(s.get('reason'))}")
     if manifest.get("fallback_slim"):
         lines += ["", "> Note: full bundle exceeded the 45MB ZIP cap, "
                        "so this is the slim fallback (journal + "
@@ -2540,8 +2793,16 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
         "engine": "mt5",
         "journal": str(ctx.journal_path) if ctx.journal_path else None,
         "feed": str(ctx.feed_status) if ctx.feed_status else None,
-        "last_bar_time": ctx.last_bar_time,
-        "last_price": ctx.last_price,
+        "last_bar_time": (ctx.last_bar_time
+                          if isinstance(ctx.last_bar_time, str)
+                          else None),
+        # Unknown/non-finite price is None, never bare NaN in
+        # the manifest JSON.
+        "last_price": (float(ctx.last_price)
+                       if isinstance(ctx.last_price, (int, float))
+                       and not isinstance(ctx.last_price, bool)
+                       and math.isfinite(ctx.last_price)
+                       else None),
     }
     # Step 12a: stamp the build that wrote the journal (its last boot
     # manifest) and, when the journal exceeds the per-file cap, slice
@@ -2549,7 +2810,8 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
     # the SL-move sequence lives in the journal and nowhere else.
     extra_files: list[tuple[Path, str]] | None = None
     journal_file = Path(ctx.journal_path) if ctx.journal_path else None
-    if journal_file is not None and journal_file.is_file():
+    if journal_file is not None and journal_file.is_file() \
+            and not journal_file.is_symlink():
         build = last_journal_manifest(journal_file)
         if build:
             manifest_base["engine_build"] = build
@@ -2560,7 +2822,7 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
                 budget = min(_alerts_commands.HARVEST_JOURNAL_SLICE_BYTES,
                              cap - 65536)
                 if budget > 0:
-                    out_dir.mkdir(parents=True, exist_ok=True)
+                    out_dir = _prepare_out_dir(out_dir)
                     slice_path = out_dir / f"{journal_file.stem}_slice.jsonl"
                     prov = write_journal_slice(journal_file, slice_path,
                                                budget)
@@ -2575,7 +2837,9 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
         out_dir=out_dir, zip_prefix="goldenswing-mt5-harvest",
         files=chosen, data_dir=data_dir, manifest_base=manifest_base,
         results_md_fn=lambda m: _mt5_results_md(ctx, scope, m),
-        slim_files=journal_only, extra_files=extra_files)
+        slim_files=journal_only, extra_files=extra_files,
+        # /harvest results is RESULTS.md + manifest by design.
+        allow_empty=(scope == "results"))
 
 
 @mt5_command("/harvest", "harvest MT5 journal + state + tick CSVs + results as one ZIP")
@@ -2601,7 +2865,7 @@ def _mt5_harvest(ctx: CommandContext, args: list[str]) -> CommandResult:
             from ..execution.reporting import paper_book_stats
             book = paper_book_stats(ctx.journal).get("book", {}) or {}
             n_trades = book.get("trades", 0)
-            total_r = f", {book.get('total_r', 0):+.2f}R"
+            total_r = f", {_num(book.get('total_r'))}R"
         except Exception:
             pass
     caption = (f"📦 MT5 harvest {scope} — {n_trades} trades{total_r}, "

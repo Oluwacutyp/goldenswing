@@ -47,6 +47,56 @@ def load_csv(path: Path) -> pd.DataFrame:
     return df[["open", "high", "low", "close", "volume"]]
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def build_book(df: pd.DataFrame, peers: dict, variant: bool):
     states = read_and_featurize(df, peers)
     years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
@@ -58,8 +108,12 @@ def build_book(df: pd.DataFrame, peers: dict, variant: bool):
     for c in cands:
         if pb.session_scope != "any":
             t = c.signal_index
-            if t >= len(states) or states[t].session != pb.session_scope:
+            if (not _idx_ok(t, len(states))
+                    or states[t].session != pb.session_scope):
                 continue
+        if not _idx_ok(c.signal_index, len(states)) \
+                or not _dir_ok(c.direction):
+            continue
         ok, _ = pb.check_context(c, ctx)
         if not ok:
             continue
@@ -86,6 +140,8 @@ def frame(book, df, states):
     rows = []
     for o in sorted(book, key=lambda x: x.signal.index):
         t = o.signal.index
+        if not _idx_ok(t, len(df)) or not _dir_ok(o.signal.direction):
+            continue
         lv = context_levels(states, t, o.signal.direction)
         rows.append({
             "time": df.index[t],

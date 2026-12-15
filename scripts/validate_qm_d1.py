@@ -50,9 +50,34 @@ from goldenswing.playbooks.common import (
     MIN_PF, MIN_TRADES, promotion_verdict, summarize)
 from goldenswing.playbooks.qm_d1 import QMD1Playbook
 
+#: A D1 QM needs up to 60 bars of formation history; below twice
+#: that the sample cannot support a reading either way.
+MIN_D1_BARS = 120
+
 ROOT = Path(__file__).resolve().parents[1]
 H1_PRIMARY = ROOT / "data" / "OANDA_XAU_USD_H1_20241001_20261012.csv"
 H1_EARLY = ROOT / "data" / "OANDA_XAU_USD_H1_20220101_20241001.csv"
+
+
+def _validate_frame(df: pd.DataFrame, label: str) -> pd.DataFrame:
+    """NaN/duplicate/non-positive bars are not a validation sample:
+    a 2-row, all-NaN or duplicated CSV used to exit 0 with a
+    meaningless reading."""
+    if df.empty:
+        raise ValueError(f"{label}: no bars")
+    if df.index.has_duplicates:
+        raise ValueError(f"{label}: duplicate timestamps")
+    if not df.index.is_monotonic_increasing:
+        raise ValueError(f"{label}: timestamps not increasing")
+    cols = ["open", "high", "low", "close", "volume"]
+    values = df[cols].to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError(f"{label}: non-finite OHLCV values")
+    if (df[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError(f"{label}: non-positive prices")
+    if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
+        raise ValueError(f"{label}: high<low or negative volume")
+    return df
 
 
 def load_h1(paths: list[Path]) -> pd.DataFrame:
@@ -62,8 +87,14 @@ def load_h1(paths: list[Path]) -> pd.DataFrame:
         df = df.set_index("ts").sort_index()
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
-        frames.append(df[["open", "high", "low", "close", "volume"]])
-    return pd.concat(frames).sort_index()
+        frames.append(_validate_frame(
+            df[["open", "high", "low", "close", "volume"]],
+            f"H1 {path.name}"))
+    # The two H1 files abut at the seam stamp; duplicates WITHIN a
+    # file already raised above, so dedupe only that seam.
+    joined = pd.concat(frames).sort_index()
+    joined = joined[~joined.index.duplicated(keep="first")]
+    return _validate_frame(joined, "H1")
 
 
 def to_daily(h1: pd.DataFrame) -> pd.DataFrame:
@@ -172,7 +203,8 @@ def load_native_d1(path: Path) -> pd.DataFrame:
     df = df.set_index("time").sort_index()
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
-    return df[["open", "high", "low", "close", "volume"]]
+    return _validate_frame(
+        df[["open", "high", "low", "close", "volume"]], "native D1")
 
 
 def contiguous_segments(d1: pd.DataFrame,
@@ -210,13 +242,13 @@ def replay_oct14(d1: pd.DataFrame) -> None:
         return
     # Formation history available before Oct 14 within its segment.
     segs = contiguous_segments(d1)
+    target_ts = pd.Timestamp("2026-10-14", tz="UTC")
     seg = next((s for s in segs
-                if s.index[-1].date() == pd.Timestamp("2026-10-14").date()),
-               None)
+                if s.index[0] <= target_ts <= s.index[-1]), None)
     if seg is None:
         print("  Oct 14 bar is not in any contiguous segment — replay blocked.")
         return
-    n_before = len(seg) - 1  # bars before Oct 14 in the same segment
+    n_before = int((seg.index < target_ts).sum())
     print(f"  Bars before Oct 14 in the same contiguous segment: {n_before}")
     if n_before < 60:
         print("  REPLAY BLOCKED: the QM formation history (up to 60 bars) "
@@ -233,48 +265,69 @@ def replay_oct14(d1: pd.DataFrame) -> None:
               f"R={c.outcome.r_net:+.2f} exit={c.outcome.exit_reason}")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", type=Path, default=None,
                     help="native MT5 D1 CSV (skips H1 resampling)")
     ap.add_argument("--replay-oct14", action="store_true",
                     help="attempt the Oct 14 2026 setup replay")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.replay_oct14 and args.csv is None:
+        # The replay is defined on the native file; without --csv
+        # it was silently ignored and the resampled run exited 0.
+        print("--replay-oct14 requires --csv (native D1 file)",
+              file=sys.stderr)
+        return 2
     print(f"historical bar (map reference, not a gate): PF >= "
           f"{MIN_PF} AND total R > 0 AND trades >= {MIN_TRADES}")
     print("qm_d1 is LIVE on the demo (owner directive 2026-10-22) — "
           "this script only measures the historical map.")
     print()
-    if args.csv is not None:
-        print(f"Daily QM (qm_d1) validation — NATIVE MT5 D1 ({args.csv.name})")
-        d1 = load_native_d1(args.csv)
-        print(f"  native file: {len(d1)} bars "
-              f"{d1.index[0].date()} -> {d1.index[-1].date()}")
-        segs = contiguous_segments(d1)
-        print(f"  contiguous segments: {len(segs)}")
-        for i, s in enumerate(segs):
-            print(f"    seg {i}: {len(s)} bars "
-                  f"{s.index[0].date()} -> {s.index[-1].date()}")
-        main_seg = max(segs, key=len)
-        skipped = [s for s in segs if s is not main_seg]
-        for s in skipped:
-            print(f"  SKIPPED fragment ({len(s)} bars "
-                  f"{s.index[0].date()} -> {s.index[-1].date()}): "
-                  "too short for QM validation, never run across holes")
-        print()
-        two_y_ago = main_seg.index[-1] - pd.Timedelta(days=730)
-        primary = main_seg[main_seg.index >= two_y_ago]
-        report("PRIMARY native D1 (last 2y of longest segment)", primary)
-        report("EXTENDED native D1 (longest contiguous segment)", main_seg)
-        if args.replay_oct14:
-            replay_oct14(d1)
+    try:
+        if args.csv is not None:
+            print(f"Daily QM (qm_d1) validation — NATIVE MT5 D1 ({args.csv.name})")
+            d1 = load_native_d1(args.csv)
+            print(f"  native file: {len(d1)} bars "
+                  f"{d1.index[0].date()} -> {d1.index[-1].date()}")
+            segs = contiguous_segments(d1)
+            print(f"  contiguous segments: {len(segs)}")
+            for i, s in enumerate(segs):
+                print(f"    seg {i}: {len(s)} bars "
+                      f"{s.index[0].date()} -> {s.index[-1].date()}")
+            main_seg = max(segs, key=len)
+            if len(main_seg) < MIN_D1_BARS:
+                print(f"INCONCLUSIVE: longest contiguous segment "
+                      f"has {len(main_seg)} daily bars "
+                      f"(< {MIN_D1_BARS} floor) — no QM reading "
+                      f"is possible on this sample.")
+                return 3
+            skipped = [s for s in segs if s is not main_seg]
+            for s in skipped:
+                print(f"  SKIPPED fragment ({len(s)} bars "
+                      f"{s.index[0].date()} -> {s.index[-1].date()}): "
+                      "too short for QM validation, never run across holes")
+            print()
+            two_y_ago = main_seg.index[-1] - pd.Timedelta(days=730)
+            primary = main_seg[main_seg.index >= two_y_ago]
+            report("PRIMARY native D1 (last 2y of longest segment)", primary)
+            report("EXTENDED native D1 (longest contiguous segment)", main_seg)
+            if args.replay_oct14:
+                replay_oct14(d1)
+            return 0
+        print("Daily QM (qm_d1) validation — H1 resampled to D1")
+        primary_h1 = load_h1([H1_PRIMARY])
+        if len(to_daily(primary_h1)) < MIN_D1_BARS:
+            print(f"INCONCLUSIVE: primary window resamples to "
+                  f"{len(to_daily(primary_h1))} daily bars "
+                  f"(< {MIN_D1_BARS} floor).")
+            return 3
+        validate("PRIMARY 2024-10 -> 2026-10 (~2y)", primary_h1)
+        validate("EXTENDED 2022-01 -> 2026-10 (~4y)",
+                 load_h1([H1_EARLY, H1_PRIMARY]))
         return 0
-    print("Daily QM (qm_d1) validation — H1 resampled to D1")
-    validate("PRIMARY 2024-10 -> 2026-10 (~2y)",
-             load_h1([H1_PRIMARY]))
-    validate("EXTENDED 2022-01 -> 2026-10 (~4y)",
-             load_h1([H1_EARLY, H1_PRIMARY]))
-    return 0
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot validate: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

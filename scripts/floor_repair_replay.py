@@ -276,10 +276,18 @@ def _arrays(frame):
 def sim_roster(frame, g):
     _o, h, l, c = _arrays(frame)
     d, entry, inv = g["d"], g["entry"], g["inv"]
-    stop = inv - d * BUFFER * g["atr"]
+    if (not _dir_ok(d) or _fin(entry) is None or _fin(inv) is None
+            or _fin(g.get("atr")) is None or not float(g["atr"]) > 0
+            or not _idx_ok(g.get("t"), len(c))):
+        return None
+    d, entry, inv = int(d), float(entry), float(inv)
+    stop = inv - d * BUFFER * float(g["atr"])
     target = g["targets"][0] if g["targets"] else None
+    if _fin(target) is None:
+        return None
+    target = float(target)
     risk = (entry - stop) * d
-    if risk <= 0 or target is None:
+    if not risk > 0 or (target - entry) * d <= 0:
         return None
     for k in range(g["t"] + 1, min(g["t"] + 49, len(c))):
         if (d == 1 and c[k] < inv) or (d == -1 and c[k] > inv):
@@ -303,12 +311,64 @@ def sim_auction(pb, frame, cand, g):
     return None if oc is None else float(oc.r_net)
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def summarize(rs):
+    rs, _nf, _cen = _finite_rs(rs)
     if not rs:
-        return {"n": 0, "exp": None, "pf": None, "total_r": 0.0}
+        return {"n": 0, "nonfinite": _nf, "censored": _cen,
+                "exp": None, "pf": None, "total_r": 0.0}
     wins = sum(r for r in rs if r > 0)
-    losses = abs(sum(r for r in rs if r <= 0))
-    return {"n": len(rs), "exp": round(float(np.mean(rs)), 3),
+    losses = abs(sum(r for r in rs if r < 0))
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp": round(float(np.mean(rs)), 3),
             "pf": round(wins / losses, 2) if losses else None,
             "total_r": round(float(sum(rs)), 1)}
 
@@ -419,10 +479,10 @@ def main() -> int:
                 if atrs else None,
                 "fail_split": fail},
             "variants": variants}
-        print(name, json.dumps(result["playbooks"][name]),
+        print(name, json.dumps(result["playbooks"][name], allow_nan=False),
               flush=True)
     if args.out:
-        Path(args.out).write_text(json.dumps(result, indent=1))
+        Path(args.out).write_text(json.dumps(result, indent=1, allow_nan=False))
         print("wrote", args.out)
     return 0
 

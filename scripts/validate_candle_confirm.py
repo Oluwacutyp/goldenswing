@@ -16,6 +16,7 @@ Usage:  python3 scripts/validate_candle_confirm.py
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from collections import Counter
 from pathlib import Path
@@ -50,10 +51,18 @@ def _row(label: str, s: dict) -> str:
             f"maxDD={s['max_drawdown_R']:.1f}R")
 
 
-def main() -> None:
-    h1 = load(H1)
-    m15 = load(M15)
-    m5 = load(M5)
+def main(argv: list[str] | None = None) -> int:
+    # argv used to be ignored entirely: --help started the full
+    # backtest.  argparse owns it now (unknown -> rc2).
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.parse_args(argv)
+    try:
+        h1 = load(H1)
+        m15 = load(M15)
+        m5 = load(M5)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot load data: {exc}", file=sys.stderr)
+        return 2
     frames = build_hierarchy_frames(h1, m15, m5)
     h1f = frames["H1"]
     print(f"window: {h1f.index[0].date()} -> {h1f.index[-1].date()} "
@@ -93,7 +102,8 @@ def main() -> None:
               f"win={100.0 * len(wins) / len(sub):.1f}% "
               f"total_R={sum(rs):+.1f} PF={pf:.2f} "
               f"avg_R={sum(rs) / len(rs):+.2f}")
+    return 3 if n < 30 else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

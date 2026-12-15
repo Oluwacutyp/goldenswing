@@ -52,10 +52,71 @@ def load(tf):
     return df.sort_values("time").reset_index(drop=True)
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def outcome(h1, fill_i, d, level, inv, target):
-    """R outcome from the fill bar, stop-first, spread charged."""
-    risk = abs(level - inv)
-    cost_r = SPREAD / risk if risk > 0 else 0.0
+    """R outcome from the fill bar, stop-first, spread charged.
+
+    Degenerate geometry/index/direction -> (None, None), counted
+    as censored by callers, never a fabricated R.
+    """
+    if (not _dir_ok(d) or not _idx_ok(fill_i, len(h1))
+            or _fin(level) is None or _fin(inv) is None
+            or _fin(target) is None):
+        return None, None
+    level, inv, target, d = float(level), float(inv), float(target), int(d)
+    risk = (level - inv) * d
+    if not risk > 0 or (target - level) * d <= 0:
+        return None, None
+    cost_r = SPREAD / risk
     hi, lo, cl = h1["high"].values, h1["low"].values, \
         h1["close"].values
     for j in range(fill_i, min(len(h1), fill_i + MAX_HOLD)):
@@ -202,7 +263,9 @@ def simulate(h1, h4, d1, atr_h1, setups, rule, *,
             r, res_bar = outcome(h1, fill_bar, d, s["level"],
                                  s["inv"], s["target"])
             row["r"] = r
-            if learn:
+            if r is None:
+                row["censored"] = True
+            if learn and r is not None:
                 pending_learn.append(
                     (res_bar, last_evidence, last_conv, r > 0))
         elif killed:
@@ -219,7 +282,7 @@ def simulate(h1, h4, d1, atr_h1, setups, rule, *,
                                      s["inv"], s["target"])
                 row["cf_r"] = r
                 row["cf_fill_age"] = cf_fill - i
-                if learn:
+                if learn and r is not None:
                     # Kill was right iff counterfactual lost.
                     pending_learn.append(
                         (res_bar, last_evidence, last_conv,
@@ -237,8 +300,9 @@ def simulate(h1, h4, d1, atr_h1, setups, rule, *,
 def stats(rows):
     fills = [r for r in rows if r["filled"]]
     kills = [r for r in rows if r["kill"]]
-    rs = [r["r"] for r in fills]
+    rs, _nf, _cen = _finite_rs([r.get("r") for r in fills])
     return {
+        "nonfinite": _nf, "censored_r": _cen,
         "setups": len(rows), "fills": len(fills),
         "kills": len(kills),
         "censored": sum(r["censored"] for r in rows),
@@ -329,7 +393,7 @@ def main():
               out[f"validity_floor_{floor}"])
     dest = Path.home() / "workspace/gs-validity-verify"
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "replay.json").write_text(json.dumps(out, indent=2))
+    (dest / "replay.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     print("wrote", dest / "replay.json")
 
 

@@ -11,7 +11,7 @@
 - Risk runs in SHADOW mode: every risk decision is computed and
   logged, but the historical sequence is never altered.
 
-Usage: python scripts/run_confluence_book.py [--journal PATH]
+Usage: python scripts/run_confluence_book.py [--journal PATH] [--force]
 """
 from __future__ import annotations
 
@@ -59,11 +59,42 @@ def _close(a: float, b: float, tol: float = 0.005) -> bool:
     return abs(a - b) <= tol
 
 
-def main(argv: list[str] | None = None) -> None:
+def _journal_refusal(journal: Path, force: bool) -> str | None:
+    """Why this journal path must not be unlinked/replaced, or None.
+
+    The old code unlinked whatever --journal named: a live journal
+    path (or any precious file) was destroyed before the engine
+    even constructed.  Without --force the journal must live under
+    the repo data dir and must not already hold a previous run.
+    """
+    if journal.is_dir():
+        return f"--journal {journal} is a directory"
+    if force:
+        return None
+    data_dir = (REPO_ROOT / "data").resolve()
+    resolved = journal.resolve()
+    if data_dir not in resolved.parents:
+        return (f"--journal {journal} is outside {data_dir}; "
+                f"pass --force to replace a journal there")
+    if journal.exists() and journal.stat().st_size > 0:
+        return (f"--journal {journal} already holds a previous "
+                f"run; pass --force to replace it")
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase-9 confluence book")
     ap.add_argument("--journal", type=str,
                     default=str(REPO_ROOT / "data" / "confluence_journal.jsonl"))
+    ap.add_argument("--force", action="store_true",
+                    help="replace an existing non-empty journal / a "
+                         "journal outside the repo data dir")
     args = ap.parse_args(argv)
+    journal_path = Path(args.journal)
+    refusal = _journal_refusal(journal_path, args.force)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 2
 
     df = load_gold_h1()
     peers = load_peers()  # the canary lesson: relstr needs its peers
@@ -71,8 +102,29 @@ def main(argv: list[str] | None = None) -> None:
     years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
     ctx = EngineContext(df=df, states=states, years=years)
 
-    Path(args.journal).unlink(missing_ok=True)
-    journal = TradeJournal(args.journal)
+    # Machinery canary BEFORE touching the journal: a drifted
+    # scanner must not cost the previous run its journal.  Explicit
+    # checks, never assert — python -O strips asserts and the
+    # canary silently vanished.
+    print("== MACHINERY (raw scanned candidates, before context gates) ==")
+    playbooks = {"sweep_reversal": SweepReversalPlaybook(),
+                 "fvg_midline": FVGMidlinePlaybook(),
+                 "trendline_retest": TrendlineRetestPlaybook()}
+    drift = []
+    for name, pb in playbooks.items():
+        n = len(pb.candidates(ctx))
+        want = MACHINERY_COUNTS[name]
+        status = "OK" if n == want else f"MISMATCH (want {want})"
+        print(f"  {name}: {n} scanned — {status}")
+        if n != want:
+            drift.append(f"MACHINERY DRIFT {name}: {n} != {want}")
+    if drift:
+        for line in drift:
+            print(line, file=sys.stderr)
+        return 1
+
+    journal_path.unlink(missing_ok=True)
+    journal = TradeJournal(journal_path)
     # Backtest risk state lives in /tmp — production state is untouched.
     risk = RiskGuards(Path(tempfile.mkdtemp()) / "risk_state.json")
 
@@ -81,32 +133,27 @@ def main(argv: list[str] | None = None) -> None:
          TrendlineRetestPlaybook()],
         risk, journal, risk_mode="shadow")
 
-    print("== MACHINERY (raw scanned candidates, before context gates) ==")
-    playbooks = {"sweep_reversal": SweepReversalPlaybook(),
-                 "fvg_midline": FVGMidlinePlaybook(),
-                 "trendline_retest": TrendlineRetestPlaybook()}
-    for name, pb in playbooks.items():
-        n = len(pb.candidates(ctx))
-        want = MACHINERY_COUNTS[name]
-        status = "OK" if n == want else f"MISMATCH (want {want})"
-        print(f"  {name}: {n} scanned — {status}")
-        assert n == want, f"MACHINERY DRIFT {name}: {n} != {want}"
-
     rep = engine.run(ctx)
 
+    failures = []
     m = rep.live_metrics
     print("== LIVE BOOK (sweep_reversal anchor) ==")
     print(f"trades {m['trades']} | win {m['win_rate']:.1f}% | "
           f"PF {m['pf']:.2f} | return {m['return_pct']:+.2f}% | "
           f"MaxDD {m['max_dd_pct']:.2f}% | Sharpe {m['sharpe']:.2f} | "
           f"avgR {m['avg_r']:+.3f}")
-    assert m["trades"] == CANARY["trades"], \
-        f"CANARY FAILED: trades {m['trades']} != {CANARY['trades']}"
-    assert _close(m["return_pct"], CANARY["return_pct"]), \
-        f"CANARY FAILED: return {m['return_pct']:.2f} != {CANARY['return_pct']}"
-    assert _close(m["pf"], CANARY["pf"]), \
-        f"CANARY FAILED: PF {m['pf']:.2f} != {CANARY['pf']}"
-    print("canary OK: anchor reproduces exactly")
+    if m["trades"] != CANARY["trades"]:
+        failures.append(f"CANARY FAILED: trades {m['trades']} != "
+                        f"{CANARY['trades']}")
+    if not _close(m["return_pct"], CANARY["return_pct"]):
+        failures.append(f"CANARY FAILED: return "
+                        f"{m['return_pct']:.2f} != "
+                        f"{CANARY['return_pct']}")
+    if not _close(m["pf"], CANARY["pf"]):
+        failures.append(f"CANARY FAILED: PF {m['pf']:.2f} != "
+                        f"{CANARY['pf']}")
+    if not failures:
+        print("canary OK: anchor reproduces exactly")
 
     print("\n== SHADOW BOOKS (paper only) ==")
     for name, tgt in SHADOW_TARGETS.items():
@@ -116,13 +163,16 @@ def main(argv: list[str] | None = None) -> None:
               f"win {b['win_rate']:.1f}% | PF {b['pf']:.2f} | "
               f"return {b['return_pct']:+.2f}% | MaxDD {b['max_dd_pct']:.2f}% "
               f"| Sharpe {b['sharpe']:.2f}")
-        assert b["trades"] == tgt["trades"], \
-            f"SHADOW MISMATCH {name}: trades {b['trades']} != {tgt['trades']}"
-        assert _close(b["return_pct"], tgt["return_pct"], tol=0.01), \
-            f"SHADOW MISMATCH {name}: return {b['return_pct']:.2f} != " \
-            f"{tgt['return_pct']}"
-    print("shadow books match the current firing-rule targets "
-          "(hunting grounds applied)")
+        if b["trades"] != tgt["trades"]:
+            failures.append(f"SHADOW MISMATCH {name}: trades "
+                            f"{b['trades']} != {tgt['trades']}")
+        if not _close(b["return_pct"], tgt["return_pct"], tol=0.01):
+            failures.append(f"SHADOW MISMATCH {name}: return "
+                            f"{b['return_pct']:.2f} != "
+                            f"{tgt['return_pct']}")
+    if not failures:
+        print("shadow books match the current firing-rule targets "
+              "(hunting grounds applied)")
 
     print("\n== RISK (shadow mode) ==")
     blocked = [r for r in rep.risk_log if not r["risk_would_allow"]]
@@ -140,7 +190,10 @@ def main(argv: list[str] | None = None) -> None:
     for reason, n in sorted(rep.skips.items()):
         print(f"  {reason}: {n}")
     print(f"\njournal: {rep.journal_path}")
+    for line in failures:
+        print(line, file=sys.stderr)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

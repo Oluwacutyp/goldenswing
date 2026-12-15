@@ -122,12 +122,75 @@ def _aggregate(m1: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return frames
 
 
+
+from math import isfinite as _isfinite
+
+
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
          ) -> float | None:
     """Expected calibration error: 10 equal-width bins, weighted
     |mean prob - hit rate|."""
-    if len(probs) == 0:
+    probs = np.asarray(probs, dtype=object)
+    labels = np.asarray(labels, dtype=object)
+    if (len(probs) == 0 or len(probs) != len(labels)
+            or type(n_bins).__name__ not in ("int", "int64", "int32")
+            or int(n_bins) < 1):
         return None
+    if any(_fin(p) is None or not 0.0 <= float(p) <= 1.0
+           for p in probs):
+        return None
+    if any(_fin(y) is None or float(y) not in (0.0, 1.0)
+           for y in labels):
+        return None
+    probs = np.array([float(p) for p in probs])
+    labels = np.array([float(y) for y in labels])
+    n_bins = int(n_bins)
     edges = np.linspace(0.0, 1.0, n_bins + 1)
     total = 0.0
     for b in range(n_bins):
@@ -142,9 +205,18 @@ def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
 
 
 def _auc(y: np.ndarray, p: np.ndarray) -> float | None:
-    if len(np.unique(y)) < 2:
+    y = list(y) if y is not None else []
+    p = list(p) if p is not None else []
+    if len(y) != len(p) or len(y) < 2:
         return None
-    return float(roc_auc_score(y, p))
+    if any(_fin(v) is None or float(v) not in (0.0, 1.0) for v in y):
+        return None
+    if any(_fin(v) is None for v in p):
+        return None
+    y_arr = np.array([float(v) for v in y])
+    if len(np.unique(y_arr)) < 2:
+        return None
+    return float(roc_auc_score(y_arr, np.array([float(v) for v in p])))
 
 
 def _load_tick_spreads(paths: list[Path]) -> pd.Series:
@@ -155,11 +227,20 @@ def _load_tick_spreads(paths: list[Path]) -> pd.Series:
             print(f"tick file missing (skipped): {path}")
             continue
         d = pd.read_csv(path, usecols=["time", "spread"])
-        d["time"] = pd.to_datetime(d["time"], utc=True)
-        frames.append(d)
+        d["time"] = pd.to_datetime(d["time"], utc=True,
+                                   errors="coerce")
+        d["spread"] = pd.to_numeric(d["spread"], errors="coerce")
+        bad = (~np.isfinite(d["spread"])) | (d["spread"] < 0) \
+            | d["time"].isna()
+        if bad.any():
+            print(f"tick spreads dropped (negative/non-finite/"
+                  f"bad time): {int(bad.sum())} in {path}")
+        frames.append(d[~bad])
     if not frames:
         return pd.Series(dtype=float)
     ticks = pd.concat(frames)
+    if not len(ticks):
+        return pd.Series(dtype=float)
     ticks["hour"] = ticks["time"].dt.floor("h")
     return ticks.groupby("hour")["spread"].median()
 
@@ -380,7 +461,7 @@ def main() -> int:
           f"{governance.live_use_decision(verdict)}")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(verdict, indent=2, default=str))
+    args.out.write_text(json.dumps(verdict, indent=2, default=str, allow_nan=False))
     print(f"verdict written to {args.out}")
     return 0 if verdict["live_allowed"] else 1
 

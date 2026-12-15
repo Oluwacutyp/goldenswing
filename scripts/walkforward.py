@@ -209,15 +209,32 @@ def walkforward(pb: Playbook, ctx: EngineContext,
     return rows
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="walk-forward OOS harness")
     ap.add_argument("--playbook", type=str, default="all",
                     choices=list(PLAYBOOKS) + ["all"])
     ap.add_argument("--train-months", type=int, default=12)
     ap.add_argument("--step-months", type=int, default=3)
     args = ap.parse_args(argv)
+    if args.train_months <= 0 or args.step_months <= 0:
+        print("--train-months/--step-months must be positive",
+              file=sys.stderr)
+        return 2
 
     df = load_gold_h1()
+    if len(df) < 2:
+        print(f"INCONCLUSIVE: {len(df)} bars — no walk-forward "
+              f"window exists.")
+        return 3
+    total_months = (df.index[-1] - df.index[0]).total_seconds() \
+        / 86400.0 / 30.44
+    if args.train_months >= total_months:
+        # --train-months 999 produced zero OOS windows and rc0:
+        # an empty table reading as a pass.
+        print(f"INCONCLUSIVE: train window {args.train_months}mo "
+              f"covers the whole {total_months:.1f}mo sample — "
+              f"zero out-of-sample windows.")
+        return 3
     peers = load_peers()
     states = read_and_featurize(df, peers)
     years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
@@ -225,6 +242,7 @@ def main(argv: list[str] | None = None) -> None:
                         instrument="GC=F")
 
     names = list(PLAYBOOKS) if args.playbook == "all" else [args.playbook]
+    total_oos_trades = 0
     for name in names:
         pb = PLAYBOOKS[name]()
         rows = walkforward(pb, ctx, args.train_months, args.step_months)
@@ -252,6 +270,7 @@ def main(argv: list[str] | None = None) -> None:
             deduped.append(o)
             free_from = o.exit_index
         agg = deduped
+        total_oos_trades += len(agg)
         if agg:
             m = book_metrics(agg, sum(r["oos_years"] for r in rows))
             print(f"aggregate OOS (IS-fit thresholds): {m['trades']} trades | "
@@ -259,7 +278,12 @@ def main(argv: list[str] | None = None) -> None:
                   f"return {m['return_pct']:+.2f}% | Sharpe {m['sharpe']:.2f}")
         else:
             print("no OOS trades")
+    if total_oos_trades == 0:
+        print("INCONCLUSIVE: zero out-of-sample trades across "
+              "the requested playbook(s) — nothing was measured.")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

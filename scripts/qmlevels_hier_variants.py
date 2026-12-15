@@ -24,6 +24,8 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from math import isfinite as _isfinite
+
 from goldenswing.playbooks import ob_definitions as obd
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.levels_h4 import LevelsH4SupBuyPlaybook
@@ -34,11 +36,57 @@ from goldenswing.playbooks.qm_m15 import QMM15Playbook
 from goldenswing.playbooks.qm_m15_daily import d1_bias_from_frame
 
 
+def _finite_rs(rs):
+    """(clean, nonfinite, censored): finite numeric R only.
+
+    bool/str/NaN/inf are dropped and counted, never coerced into
+    expectancy or PF; None (invalid/timeout simulate) is censored,
+    counted, never silently vanished from the denominator story.
+    """
+    clean, nonfinite, censored = [], 0, 0
+    for r in rs or []:
+        if r is None:
+            censored += 1
+            continue
+        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+            nonfinite += 1
+            continue
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            nonfinite += 1
+            continue
+        if not _isfinite(v):
+            nonfinite += 1
+            continue
+        clean.append(v)
+    return clean, nonfinite, censored
+
+
+def _fin(x):
+    """Finite float or None; bool/str never coerced."""
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if _isfinite(v) else None
+
+
+def _dir_ok(d):
+    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+
+
+def _idx_ok(i, n):
+    return (type(i).__name__ in ("int", "int64", "int32")
+            and 0 <= int(i) < n)
+
 def summ(rs):
-    rs=[float(r) for r in rs]
-    if not rs: return {"n":0}
+    rs, _nf, _cen = _finite_rs(rs)
+    if not rs: return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h=len(rs)//2
-    return {"n":len(rs),"exp":round(float(np.mean(rs)),4),
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,"exp":round(float(np.mean(rs)),4),
             "total":round(float(np.sum(rs)),2),
             "h1":round(float(np.mean(rs[:h])),4) if h else None,
             "h2":round(float(np.mean(rs[h:])),4) if h else None}
@@ -73,14 +121,18 @@ def main():
         try: cands=pb.candidates(ctx)
         except Exception as e:  # noqa: BLE001
             results[name]={"error":f"{type(e).__name__}: {e}"}; print(name,results[name],flush=True); continue
-        rows=[(cd.r_net,cd.direction,df.index[min(cd.signal_index,len(df)-1)],
-               bool(np.isfinite(cd.r_net))) for cd in cands]
+        rows=[(cd.r_net,cd.direction,df.index[int(cd.signal_index)],
+               _fin(cd.r_net) is not None) for cd in cands
+              if _idx_ok(cd.signal_index,len(df))
+              and _dir_ok(cd.direction)]
+        dropped=len(cands)-len(rows)
         if name=="qm_m15_daily":
             d1f=F["D1"]
             bias_at=[d1_bias_from_frame(d1f.iloc[:i+1]) for i in range(len(d1f))]
             bser=pd.Series(bias_at,index=d1f.index)
             rows=[r for r in rows if bser.asof(r[2])==r[1]]
         results[name]={
+          "dropped_out_of_range":dropped,
           "base":summ([r for r,_,_,_ in rows]),
           "hier":summ([r for r,d,t,_ in rows if aligned(t,d,d1,h4)]),
           "hier_ha":summ([r for r,d,t,_ in rows if aligned(t,d,d1ha,h4ha)]),
@@ -89,5 +141,5 @@ def main():
           "dirs":{str(k):int(v) for k,v in pd.Series([d for _,d,_,_ in rows]).value_counts().items()} if rows else {},
         }
         print(name,results[name],flush=True)
-    Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").write_text(json.dumps(results,indent=1))
+    Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False))
 if __name__=="__main__": main()

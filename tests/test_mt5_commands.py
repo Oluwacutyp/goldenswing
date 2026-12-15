@@ -300,12 +300,12 @@ def test_mt5_harvest_scopes(tmp_path):
 
 def test_mt5_harvest_caps_skip_oversize_file(tmp_path, monkeypatch):
     import goldenswing.alerts.commands as C
-    monkeypatch.setattr(C, "HARVEST_MAX_FILE_BYTES", 100)
+    monkeypatch.setattr(C, "HARVEST_MAX_FILE_BYTES", 1000)
     journal = _mt5_journal(tmp_path)
-    (tmp_path / "mt5_ticks_20261014.csv").write_text("x" * 200)
+    (tmp_path / "mt5_ticks_20261014.csv").write_text("x" * 5000)
     ctx = _mt5_ctx(journal, tmp_path)
     zip_path, manifest = build_mt5_harvest_bundle(ctx, "all")
-    assert any("20MB cap" in s["reason"] or "100" in s["reason"]
+    assert any("20MB cap" in s["reason"] or "1000" in s["reason"]
                for s in manifest["skipped"])
     with zipfile.ZipFile(zip_path) as zf:
         assert "mt5_ticks_20261014.csv" not in zf.namelist()
