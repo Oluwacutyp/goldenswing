@@ -51,6 +51,7 @@ import pandas as pd
 
 from ..state_io import atomic_write_json, quarantine
 from ._guard import (
+    count,
     fin,
     frame_arrays,
     label01,
@@ -59,7 +60,7 @@ from ._guard import (
     prob_array,
     rank100,
 )
-from .labels import build_labels_for_horizon, spec_for
+from .labels import HORIZONS, build_labels_for_horizon, spec_for
 
 #: Percentile-rank bands for calibration.  Edges follow the
 #: alerting threshold (80) so the band the desk actually acts on
@@ -362,6 +363,17 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
     return out
 
 
+def _subset(band_slots: list[dict], base: dict,
+            hit_key: str) -> bool:
+    """Bands folded from a base cannot exceed it: pooled band
+    n/hits within the base, and the unbanded remainder's hits
+    within the remainder's n."""
+    band_n = sum(s["n"] for s in band_slots)
+    band_hits = sum(s[hit_key] for s in band_slots)
+    return (band_n <= base["n"] and band_hits <= base[hit_key]
+            and base[hit_key] - band_hits <= base["n"] - band_n)
+
+
 class CalibrationBook:
     """Rank-band calibration over resolved live forecasts.
 
@@ -371,43 +383,118 @@ class CalibrationBook:
     def __init__(self, data: dict | None = None) -> None:
         # Persisted book data is untrusted after a crash/older
         # build: a list/string store used to crash view()/add()
-        # far from the load.  Keep only well-shaped slots:
-        # store -> {key: {numeric fields}}.
+        # far from the load.  Keep only well-shaped slots AND
+        # cross-slot-consistent evidence (slice B): bands are a
+        # SUBSET of their base (sum of band n/hits cannot exceed
+        # the base they were folded from), hits/moves are counts
+        # (a fractional 9.5 hits is forged), a band's mean rank
+        # lies inside its band, horizons are registered, and
+        # when all three bases are present they count the same
+        # resolutions with moves == up hits + dn hits (the
+        # barrier race is mutually exclusive — y_up and y_dn
+        # cannot both resolve 1).  Inconsistent evidence drops
+        # fail-closed; it never prints into the trust feed.
         clean: dict[str, Any] = {
             "dir": {}, "mag": {}, "base_dir": {}, "base_mag": {}}
-        if isinstance(data, dict):
-            for store in ("dir", "mag", "base_dir", "base_mag"):
-                slots = data.get(store)
-                if not isinstance(slots, dict):
-                    continue
-                for key, slot in slots.items():
-                    if not isinstance(slot, dict):
-                        continue
-                    nums = {}
-                    for f, v in slot.items():
-                        if isinstance(v, bool) or not isinstance(
-                                v, (int, float)) \
-                                or not math.isfinite(v):
-                            nums = None
-                            break
-                        nums[str(f)] = v
-                    if nums is not None:
-                        # Consistent slots only: a forged/corrupt
-                        # slot (hits > n, negative n) would print
-                        # rates above 1 into the trust feed.
-                        n_v = nums.get("n")
-                        if n_v is None or n_v < 0 \
-                                or n_v != int(n_v):
-                            continue
-                        bad = False
-                        for f in ("hits", "moves"):
-                            if f in nums and not 0 <= nums[f] <= n_v:
-                                bad = True
-                        if "sum_rank" in nums and not (
-                                0 <= nums["sum_rank"] <= 100 * n_v):
-                            bad = True
-                        if not bad:
-                            clean[store][str(key)] = nums
+        if not isinstance(data, dict):
+            self.data = clean
+            return
+        band_span = {name: (lo, min(hi, 100.0))
+                     for lo, hi, name in RANK_BANDS}
+
+        def _slot(store: str, key: Any, slot: Any):
+            """(clean_key, clean_slot) or None for one slot."""
+            if not isinstance(slot, dict) or not isinstance(key, str):
+                return None
+            parts = key.split("|")
+            hit_key = "moves" if store in ("mag", "base_mag") \
+                else "hits"
+            fields = {"n", hit_key} | (
+                {"sum_rank"} if store in ("dir", "mag") else set())
+            if set(slot) != fields:
+                return None
+            n_v, hits = count(slot.get("n")), count(slot.get(hit_key))
+            if not n_v or hits is None or hits > n_v:
+                return None
+            out: dict[str, Any] = {"n": n_v, hit_key: hits}
+            if store == "base_dir":
+                if len(parts) != 2 or parts[1] not in ("up", "dn"):
+                    return None
+                h_s = parts[0]
+            elif store == "base_mag":
+                if len(parts) != 1:
+                    return None
+                h_s = parts[0]
+            elif store == "dir":
+                if len(parts) != 3 or parts[1] not in ("up", "dn") \
+                        or parts[2] not in band_span:
+                    return None
+                h_s = parts[0]
+            else:  # mag
+                if len(parts) != 2 or parts[1] not in band_span:
+                    return None
+                h_s = parts[0]
+            if not h_s.isdigit() or int(h_s) not in HORIZONS \
+                    or str(int(h_s)) != h_s:
+                return None
+            if "sum_rank" in fields:
+                total = fin(slot.get("sum_rank"))
+                lo, hi = band_span[parts[-1]]
+                # sum_rank is rounded to 2dp on every fold; the
+                # mean must lie in the band (hi exclusive except
+                # the 90+ cap at 100).
+                if total is None \
+                        or abs(total * 100 - round(total * 100)) > 1e-6 \
+                        or total < lo * n_v - 0.01 \
+                        or total > hi * n_v + 0.01 \
+                        or (hi < 100.0 and total >= hi * n_v + 0.01):
+                    return None
+                out["sum_rank"] = round(total, 2)
+            return key, out
+
+        for store in list(clean):
+            slots = data.get(store)
+            if not isinstance(slots, dict):
+                continue
+            for key, slot in slots.items():
+                got = _slot(store, key, slot)
+                if got is not None:
+                    clean[store][got[0]] = got[1]
+
+        # Cross-slot: per horizon, bands subset of base; bases
+        # agree with each other when all present.
+        horizons = {k.split("|")[0] for store in clean.values()
+                    for k in store}
+        for h in horizons:
+            bases = {d: clean["base_dir"].get(f"{h}|{d}")
+                     for d in ("up", "dn")}
+            base_m = clean["base_mag"].get(h)
+            if all(bases.values()) and base_m and (
+                    len({bases["up"]["n"], bases["dn"]["n"],
+                         base_m["n"]}) != 1
+                    or base_m["moves"] != bases["up"]["hits"]
+                    + bases["dn"]["hits"]):
+                for store in clean.values():
+                    for k in [k for k in store
+                              if k.split("|")[0] == h]:
+                        del store[k]
+                continue
+            for direction in ("up", "dn"):
+                band_keys = [k for k in clean["dir"]
+                             if k.startswith(f"{h}|{direction}|")]
+                base = bases[direction]
+                if band_keys and (base is None or not _subset(
+                        [clean["dir"][k] for k in band_keys],
+                        base, "hits")):
+                    for k in band_keys:
+                        del clean["dir"][k]
+            band_keys = [k for k in clean["mag"]
+                         if k.startswith(f"{h}|")]
+            if band_keys and (base_m is None or not _subset(
+                    [clean["mag"][k] for k in band_keys],
+                    base_m, "moves")):
+                for k in band_keys:
+                    del clean["mag"][k]
         self.data = clean
 
     def add(self, record: dict, resolution: dict) -> int:
@@ -415,66 +502,70 @@ class CalibrationBook:
         Returns how many horizons were folded. A resolution
         whose labels are not exactly 0/1 folds NOTHING for that
         horizon — y=2 used to print a base rate of 2.0 into
-        the trust feed."""
+        the trust feed.  Slice B: the horizon must be a
+        registered geometry under its canonical key ("24" or
+        24, never "024"/24.0/999), duplicate alias keys for one
+        horizon fold ONCE, y_up=y_dn=1 folds nothing (the
+        barrier race is mutually exclusive — both 1 is forged),
+        and magnitude pressure is derived from the journaled
+        ranks, never trusted from the magnitude block."""
         folded = 0
         if not isinstance(record, dict) \
                 or not isinstance(resolution, dict):
             return 0
+        # Revalidate: data mutated post-construction is as
+        # untrusted as persisted data.
+        self.data = CalibrationBook(self.data).data
         horizons = record.get("horizons")
-        magnitude = record.get("magnitude")
         horizons = horizons if isinstance(horizons, dict) else {}
-        magnitude = magnitude if isinstance(magnitude, dict) else {}
+        seen: set[int] = set()
         for key, outcome in resolution.items():
             if key == "void" or not isinstance(outcome, dict):
                 continue
+            horizon = pos_int(key) or (
+                int(key) if isinstance(key, str)
+                and key.isdigit() and str(int(key)) == key
+                else None)
+            if horizon is None or horizon not in HORIZONS \
+                    or horizon in seen:
+                continue
+            seen.add(horizon)
             y_up, y_dn = label01(outcome.get("y_up")), \
                 label01(outcome.get("y_dn"))
-            if y_up is None or y_dn is None:
+            if y_up is None or y_dn is None or (y_up and y_dn):
                 continue
-            pair = horizons.get(key)
+            pair = horizons.get(str(horizon))
             if not isinstance(pair, dict):
-                try:
-                    pair = horizons.get(int(key))
-                except (TypeError, ValueError):
-                    pair = None
+                pair = horizons.get(horizon)
             pair = pair if isinstance(pair, dict) else {}
+            ranks = {}
             for direction, y in (("up", y_up), ("dn", y_dn)):
                 rank = rank100(pair.get(direction))
+                ranks[direction] = rank
                 band = band_for_rank(rank)
                 base = self.data["base_dir"].setdefault(
-                    f"{key}|{direction}", {"n": 0, "hits": 0})
+                    f"{horizon}|{direction}", {"n": 0, "hits": 0})
                 base["n"] = int(base.get("n") or 0) + 1
                 base["hits"] = int(base.get("hits") or 0) + y
                 if band is not None:
                     slot = self.data["dir"].setdefault(
-                        f"{key}|{direction}|{band}",
+                        f"{horizon}|{direction}|{band}",
                         {"n": 0, "sum_rank": 0.0, "hits": 0})
                     slot["n"] = int(slot.get("n") or 0) + 1
                     slot["sum_rank"] = round(
                         float(slot.get("sum_rank") or 0.0) + rank, 2)
                     slot["hits"] = int(slot.get("hits") or 0) + y
             moved = 1 if (y_up or y_dn) else 0
-            mag = magnitude.get(key)
-            if not isinstance(mag, dict):
-                try:
-                    mag = magnitude.get(int(key))
-                except (TypeError, ValueError):
-                    mag = None
-            mag = mag if isinstance(mag, dict) else {}
-            pressure = rank100(mag.get("move_pressure"))
-            if pressure is None:
-                ranks = [r for r in (rank100(pair.get("up")),
-                                     rank100(pair.get("dn")))
-                         if r is not None]
-                pressure = max(ranks) if ranks else None
+            valid = [r for r in ranks.values() if r is not None]
+            pressure = max(valid) if valid else None
             base_m = self.data["base_mag"].setdefault(
-                str(key), {"n": 0, "moves": 0})
+                str(horizon), {"n": 0, "moves": 0})
             base_m["n"] = int(base_m.get("n") or 0) + 1
             base_m["moves"] = int(base_m.get("moves") or 0) + moved
             band = band_for_rank(pressure)
             if band is not None:
                 slot = self.data["mag"].setdefault(
-                    f"{key}|{band}",
+                    f"{horizon}|{band}",
                     {"n": 0, "sum_rank": 0.0, "moves": 0})
                 slot["n"] = int(slot.get("n") or 0) + 1
                 slot["sum_rank"] = round(
@@ -511,6 +602,7 @@ class CalibrationBook:
                 })
             return rows
 
+        self.data = CalibrationBook(self.data).data
         horizons: dict[str, Any] = {}
         keys = set()
         for store in (self.data["dir"], self.data["mag"]):

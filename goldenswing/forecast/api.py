@@ -27,8 +27,8 @@ import numpy as np
 import pandas as pd
 
 from ..backtest.data import REPO_ROOT
+from ._guard import _numeric_array, pos_int, prob_array, rank100
 from ._guard import fin as _fin
-from ._guard import pos_int, prob_array, rank100
 from .labels import spec_for
 
 DEFAULT_BUNDLE = REPO_ROOT / "data" / "forecast_models.joblib"
@@ -39,7 +39,11 @@ def rank_series(values: np.ndarray) -> np.ndarray:
     values of the series itself — the same definition the live
     runner uses for its single-horizon note (share of history at or
     below the value).  NaN in, NaN out."""
-    values = np.asarray(values, dtype=float)
+    # Bool/string elements are not measurements: dtype=float
+    # coerced True->1.0 and "0.9"->0.9 into fabricated ranks.
+    values = _numeric_array(values)
+    if values.ndim != 1:
+        return np.full(values.shape, np.nan)
     finite = np.sort(values[np.isfinite(values)])
     out = np.full(len(values), np.nan)
     if len(finite) < 2:
@@ -94,7 +98,7 @@ class ForecastTable:
         at bar ``t`` sits in the top ``top_pct`` of their history,
         e.g. ``big-move rank high @1d (top 8%), @3d (top 4%)``.
         None when no horizon qualifies — silence over decoration."""
-        top = _fin(top_pct)
+        top = None if isinstance(top_pct, np.bool_) else _fin(top_pct)
         if top is None or not 0.0 < top <= 100.0:
             return None
         hits = [(h, r) for h, r in self.ranks_at(direction, t)
@@ -119,12 +123,15 @@ class MultiHorizonScorer:
         X = build_feature_frame(states)
         if not isinstance(bundle, dict) \
                 or not isinstance(bundle.get("features"), list) \
-                or not all(isinstance(c, str)
-                           for c in bundle["features"]):
+                or not bundle["features"] \
+                or not all(isinstance(c, str) and c
+                           for c in bundle["features"]) \
+                or len(set(bundle["features"])) \
+                != len(bundle["features"]):
             raise ValueError("bundle has no clean feature list")
         cols = list(bundle["features"])
         for c in cols:
-            if c not in X.columns:
+            if c not in X.columns or X[c].dtype.kind not in "fiu":
                 X[c] = np.nan
         Xv = X[cols].to_numpy(dtype=float)
 
@@ -135,8 +142,12 @@ class MultiHorizonScorer:
                 if h is None and isinstance(key, str) \
                         and key.isdigit():
                     h = int(key)
-                if h is not None and isinstance(entry, dict):
-                    entries[h] = entry
+                if h is None or not isinstance(entry, dict):
+                    continue
+                if h in entries:
+                    raise ValueError(
+                        "bundle has duplicate horizon keys")
+                entries[h] = entry
         if not entries and "models" in bundle:
             entries[72] = {"models": bundle["models"]}   # legacy bundle
 
@@ -144,20 +155,38 @@ class MultiHorizonScorer:
         for h, entry in sorted(entries.items()):
             probs: dict[str, np.ndarray] = {}
             for dname in ("up", "dn"):
-                models = (entry.get("models") or {}).get(dname)
+                models = entry.get("models")
+                models = models.get(dname) \
+                    if isinstance(models, dict) else None
                 ps = []
                 if isinstance(models, dict):
                     for m in models.values():
-                        proba = np.asarray(
-                            m.predict_proba(Xv), dtype=float)
+                        raw = np.asarray(m.predict_proba(Xv))
+                        if raw.dtype.kind not in "fiu":
+                            continue  # bool/string proba: absent
+                        proba = raw.astype(float)
                         classes = list(getattr(
                             m, "classes_", [0, 1]))
-                        if proba.ndim == 2 and 1 in classes \
+                        if proba.ndim == 2 \
+                                and proba.shape[1] == len(classes) \
+                                and classes.count(1) == 1 \
+                                and not any(isinstance(
+                                    c, (bool, np.bool_))
+                                    for c in classes) \
                                 and len(proba) == len(Xv):
                             ps.append(prob_array(
                                 proba[:, classes.index(1)]))
-                probs[dname] = np.nanmean(ps, axis=0) if ps else \
-                    np.full(len(Xv), np.nan)
+                if ps:
+                    stacked = np.vstack(ps)
+                    finite = np.isfinite(stacked)
+                    counts = finite.sum(axis=0)
+                    probs[dname] = np.where(
+                        counts > 0,
+                        np.nansum(np.where(finite, stacked, 0.0),
+                                  axis=0) / np.maximum(counts, 1),
+                        np.nan)
+                else:
+                    probs[dname] = np.full(len(Xv), np.nan)
             try:
                 tag = spec_for(h).tag
             except KeyError:
@@ -174,7 +203,12 @@ class MultiHorizonScorer:
                  ) -> tuple["MultiHorizonScorer | None", str]:
         if path is None:
             return None, "no forecaster bundle configured"
-        path = Path(path)
+        if isinstance(path, (bool, int, float, np.bool_)):
+            return None, "no forecaster bundle configured"
+        try:
+            path = Path(path)
+        except (TypeError, ValueError):
+            return None, "no forecaster bundle configured"
         if not path.exists():
             return None, f"no forecaster bundle at {path}"
         try:
@@ -202,9 +236,11 @@ class MultiHorizonScorer:
         the top-decile citation when any horizon qualifies, else the
         single best horizon — always a true statement about ranks."""
         from ..charts import ForecastNote
-        line = self._table.line(signal.direction, signal.index)
+        direction = getattr(signal, "direction", None)
+        index = getattr(signal, "index", None)
+        line = self._table.line(direction, index)
         if line is None:
-            pairs = self._table.ranks_at(signal.direction, signal.index)
+            pairs = self._table.ranks_at(direction, index)
             if not pairs:
                 return None
             h, r = pairs[0]

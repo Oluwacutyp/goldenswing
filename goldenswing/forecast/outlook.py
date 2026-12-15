@@ -65,6 +65,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._guard import count as _count
 from ._guard import fin as _fin2
 from ._guard import frame_arrays, label01, pos_int, rank100
 from ._guard import unit as _unit
@@ -105,6 +106,8 @@ HORIZON_TAGS: dict[int, str] = {12: "12h", 24: "1d", 72: "3d",
 
 
 def _f(value: Any) -> float | None:
+    if isinstance(value, np.bool_):
+        return None
     return _fin2(value)
 
 
@@ -146,8 +149,11 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
     rmin = pd.Series(low).rolling(horizon).min().to_numpy()
     base = close[:-horizon]
     ret = (close[horizon:] / base - 1.0) * 100.0
-    run_up = rmax[horizon:] - base
-    run_dn = base - rmin[horizon:]
+    # Excursions are distances travelled: a gap straight through
+    # the base close never ran the other way — clip at zero,
+    # never a negative "excursion" dragging the mean down.
+    run_up = np.maximum(0.0, rmax[horizon:] - base)
+    run_dn = np.maximum(0.0, base - rmin[horizon:])
     corrupt = np.concatenate([[0], np.cumsum(~sound)])
     window_sound = (corrupt[horizon + 1:len(h1) + 1]
                     - corrupt[:len(h1) - horizon]) == 0
@@ -251,6 +257,154 @@ def _disagreement(model_probs: Any, horizon: int) -> float | None:
 # ── the outlook block ───────────────────────────────────────────
 
 
+_TRAINED_FIELD_KEYS = {
+    "direction", "point_price", "interval", "expected_move_usd",
+    "expected_move_pct", "fav_excursion_usd", "adv_excursion_usd",
+    "probabilities", "method", "n", "deadband_pct", "barriers",
+    "scenario", "invalidation", "unavailable_reason",
+    "trained_at", "train_window"}
+
+
+def _probs_ok(probs: Any) -> bool:
+    """A stated probability block: calibrated rates are real
+    probabilities summing to 1; uncalibrated names its reason."""
+    if not isinstance(probs, dict):
+        return False
+    if probs.get("state") == "uncalibrated":
+        return isinstance(probs.get("reason"), str) \
+            and bool(probs["reason"])
+    if probs.get("state") != "calibrated":
+        return False
+    vals = [_unit(probs.get(k)) if not isinstance(
+        probs.get(k), np.bool_) else None
+        for k in ("up", "dn", "neutral")]
+    if any(v is None for v in vals) \
+            or abs(sum(vals) - 1.0) > 0.01:
+        return False
+    for k in ("large_up", "large_dn"):
+        v = probs.get(k)
+        if v is not None and (_unit(v) is None
+                              or isinstance(v, np.bool_)):
+            return False
+    return _count(probs.get("n")) is not None
+
+
+def _trained_fields_ok(fields: Any) -> bool:
+    """The graduated substitution is WHOLE or not at all: every
+    estimation field present, geometrically possible, and
+    mutually consistent — a corrupt field never rides in beside
+    sound ones, and no extra key overwrites the F1 block."""
+    if not isinstance(fields, dict) \
+            or not set(fields) <= _TRAINED_FIELD_KEYS:
+        return False
+    required = _TRAINED_FIELD_KEYS - {"trained_at", "train_window"}
+    if not required <= set(fields):
+        return False
+    if fields.get("method") != TRAINED_METHOD \
+            or fields.get("unavailable_reason") is not None:
+        return False
+    direction = fields.get("direction")
+    point = _f(fields.get("point_price"))
+    move_pct = _f(fields.get("expected_move_pct"))
+    move_usd = _f(fields.get("expected_move_usd"))
+    deadband = _f(fields.get("deadband_pct"))
+    fav = _f(fields.get("fav_excursion_usd"))
+    adv = _f(fields.get("adv_excursion_usd"))
+    if direction not in ("UP", "DOWN", "NEUTRAL") \
+            or point is None or point <= 0 \
+            or move_pct is None or move_pct <= -100.0 \
+            or move_usd is None \
+            or deadband is None or deadband < 0 \
+            or fav is None or fav < 0 or adv is None or adv < 0 \
+            or _count(fields.get("n")) is None:
+        return False
+    # Direction must agree with the stated move vs its deadband
+    # (0.01 slack for the estimator's rounding).
+    if direction == "UP" and move_pct < deadband - 0.01:
+        return False
+    if direction == "DOWN" and move_pct > -deadband + 0.01:
+        return False
+    if direction == "NEUTRAL" \
+            and abs(move_pct) > deadband + 0.01:
+        return False
+    if (move_pct > 0.01 and move_usd < 0) \
+            or (move_pct < -0.01 and move_usd > 0):
+        return False
+    interval = fields.get("interval")
+    if not isinstance(interval, dict):
+        return False
+    lo, hi = _f(interval.get("low")), _f(interval.get("high"))
+    cov = _f(interval.get("coverage"))
+    if lo is None or hi is None or cov is None \
+            or not 0 < lo <= point <= hi or not 0 < cov <= 1:
+        return False
+    if not _probs_ok(fields.get("probabilities")):
+        return False
+    barriers = fields.get("barriers")
+    if barriers is not None:
+        if not isinstance(barriers, dict):
+            return False
+        bf, ba = _f(barriers.get("fav")), _f(barriers.get("adv"))
+        side = barriers.get("side")
+        if bf is None or ba is None or bf <= 0 or ba <= 0 \
+                or side not in ("up", "dn") \
+                or (side == "up" and bf <= ba) \
+                or (side == "dn" and bf >= ba):
+            return False
+        inv = _f(fields.get("invalidation"))
+        if inv is None or abs(inv - ba) > 0.11:
+            return False
+    elif fields.get("invalidation") is not None:
+        return False
+    scenario = fields.get("scenario")
+    return scenario is None or isinstance(scenario, str)
+
+
+def _shadow_ok(shadow: Any) -> bool:
+    if not isinstance(shadow, dict):
+        return False
+    vals = [_unit(shadow.get(k)) if not isinstance(
+        shadow.get(k), np.bool_) else None
+        for k in ("up", "dn", "neutral")]
+    if any(v is None for v in vals) \
+            or abs(sum(vals) - 1.0) > 0.01:
+        return False
+    for k in ("large_up", "large_dn"):
+        v = shadow.get(k)
+        if v is not None and (_unit(v) is None
+                              or isinstance(v, np.bool_)):
+            return False
+    db = shadow.get("deadband_pct")
+    return db is None or (_f(db) is not None and _f(db) >= 0)
+
+
+def _graduation_ok(entry: dict) -> bool:
+    """Evidence, when carried, must not contradict the verdict:
+    n below its own min_n or ECE above its own max_ece (or a
+    firm battery block) blocks substitution even if the
+    graduated flag claims otherwise. Absent evidence keeps the
+    legacy shape (the runner always carries it)."""
+    if entry.get("graduated") is not True:
+        return False
+    battery = entry.get("battery")
+    if isinstance(battery, dict) and battery.get("firm") is True:
+        return False
+    grad = entry.get("graduation")
+    if grad is None:
+        return True
+    if not isinstance(grad, dict):
+        return False
+    block = grad.get("battery_block")
+    if isinstance(block, dict) and block.get("firm") is True:
+        return False
+    n, min_n = _count(grad.get("n")), _count(grad.get("min_n"))
+    ece, max_ece = _f(grad.get("ece")), _f(grad.get("max_ece"))
+    if n is not None and min_n is not None and n < min_n:
+        return False
+    return not (ece is not None and max_ece is not None
+                and ece > max_ece)
+
+
 def _apply_trained(out: dict, entry: dict | None) -> None:
     """F2: fold one horizon's trained estimate into its F1 block.
 
@@ -265,15 +419,21 @@ def _apply_trained(out: dict, entry: dict | None) -> None:
     NOT graduated: F1's fields stand untouched and the trained
     probabilities ride as ``trained_shadow`` — journaled, resolved
     into the probability book, rendered nowhere — until the book
-    graduates the horizon."""
+    graduates the horizon.
+
+    Corrupt fields/evidence never substitute: F1 stands, the
+    record says graduated=False and names the rejection."""
     if not isinstance(entry, dict):
         return
-    meta = entry.get("meta") or {}
+    meta = entry.get("meta")
+    meta = meta if isinstance(meta, dict) else {}
+    fields = entry.get("fields")
+    effective = _graduation_ok(entry) and _trained_fields_ok(fields)
     out["trained"] = {
         "version": meta.get("version"),
         "trained_at": meta.get("trained_at"),
         "trained_through": meta.get("trained_through"),
-        "graduated": entry.get("graduated") is True,
+        "graduated": effective,
         # Completion-04: the graduation EVIDENCE rides the record
         # — the live book's numbers behind the verdict (n / ECE /
         # gates, from ProbabilityBook.graduated) and the latest
@@ -284,14 +444,15 @@ def _apply_trained(out: dict, entry: dict | None) -> None:
         "graduation": entry.get("graduation"),
         "battery": entry.get("battery"),
     }
-    fields = entry.get("fields")
-    if entry.get("graduated") is True \
-            and isinstance(fields, dict):
+    if entry.get("graduated") is True and not effective:
+        out["trained"]["rejected_reason"] = (
+            "trained fields/graduation evidence failed validation")
+    if effective:
         disagreement = out.get("disagreement")
         for key, value in fields.items():
             out[key] = value
         out["disagreement"] = disagreement
-    elif isinstance(entry.get("shadow"), dict):
+    elif _shadow_ok(entry.get("shadow")):
         out["trained_shadow"] = entry["shadow"]
 
 
@@ -334,7 +495,10 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
     atr = _f(atr)
     if atr is not None and atr <= 0:
         atr = None
-    out["disagreement"] = _f(disagreement)
+    _dis = _f(disagreement)
+    # Leans live in [-1, 1]; their stdev cannot exceed 1.
+    out["disagreement"] = _dis if _dis is not None \
+        and 0.0 <= _dis <= 1.0 else None
     if close is None or close <= 0:
         out["unavailable_reason"] = "no scored close"
         return out
@@ -367,8 +531,10 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
             or len(est.get("run_up", [])) == 0 \
             or len(est.get("run_dn", [])) == 0:
         out["unavailable_reason"] = (
-            f"thin history: band sample {len(cond_pool)} "
-            f"(< {MIN_BAND_N}) and unconditional sample below "
+            f"thin history: band sample "
+            f"{len(cond_arrays['ret_pct'])} valid of "
+            f"{len(cond_pool)} (< {MIN_BAND_N}) and "
+            f"unconditional sample below "
             f"{MIN_UNCOND_N}")
         out["probabilities"] = _probabilities(
             cond_pool, deadband=None,
@@ -431,6 +597,13 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
             d = 1.0 if eff_dir == "up" else -1.0
             fav_price = close + d * spec.fav_mult * atr
             adv_price = close - d * spec.adv_mult * atr
+            if not (np.isfinite(fav_price)
+                    and np.isfinite(adv_price)
+                    and fav_price > 0 and adv_price > 0):
+                # ATR wider than the price (or overflow): the
+                # adverse barrier sits at/below zero — no such
+                # price, so no barriers, never a negative level.
+                return out
             out["barriers"] = {
                 "fav": _r(fav_price, 1), "adv": _r(adv_price, 1),
                 "side": eff_dir,
@@ -463,25 +636,45 @@ def _probabilities(cond_pool: list[dict],
         return {"state": "uncalibrated",
                 "reason": (f"band sample {len(cond_pool)} "
                            f"< {MIN_PROB_N} resolved forecasts")}
-    ret = np.array([v for v in
-                    (_f(s.get("ret_pct")) for s in cond_pool)
-                    if v is not None], dtype=float)
+
+    def _valid_rows(pool):
+        # A return at/below -100% is geometrically impossible
+        # (price cannot fall through zero) and a magnitude whose
+        # variance overflows is corrupt — such rows are absent,
+        # labels included, never counted as resolutions.
+        rows = []
+        for s_ in pool or []:
+            if not isinstance(s_, dict):
+                continue
+            v = _f(s_.get("ret_pct"))
+            if v is None or v <= -100.0 or abs(v) > 1e6:
+                continue
+            rows.append((v, s_))
+        return rows
+
+    valid = _valid_rows(cond_pool)
+    ret = np.array([v for v, _s in valid], dtype=float)
     if len(ret) < MIN_PROB_N:
         return {"state": "uncalibrated",
-                "reason": "band sample lacks realized returns"}
+                "reason": (f"band sample {len(ret)} valid of "
+                           f"{len(cond_pool)} realized returns "
+                           f"(< {MIN_PROB_N})")}
     db_v = _f(deadband)
-    db = abs(db_v) if db_v is not None else \
-        DEADBAND_SIGMA * float(np.std(ret))
+    if db_v is not None and db_v < 0:
+        db_v = None
+    sd = float(np.std(ret))
+    if not np.isfinite(sd):
+        return {"state": "uncalibrated",
+                "reason": "band sample returns overflow"}
+    db = db_v if db_v is not None else DEADBAND_SIGMA * sd
     n = int(len(ret))
     up_c = int(np.sum(ret > db))
     dn_c = int(np.sum(ret < -db))
     neutral_c = n - up_c - dn_c
-    y_up = [v for v in (label01(s.get("y_up"))
-                        for s in cond_pool
-                        if isinstance(s, dict)) if v is not None]
-    y_dn = [v for v in (label01(s.get("y_dn"))
-                        for s in cond_pool
-                        if isinstance(s, dict)) if v is not None]
+    y_up = [v for v in (label01(s_.get("y_up"))
+                        for _v, s_ in valid) if v is not None]
+    y_dn = [v for v in (label01(s_.get("y_dn"))
+                        for _v, s_ in valid) if v is not None]
     lu_c = int(sum(y_up))
     ld_c = int(sum(y_dn))
 
@@ -489,9 +682,8 @@ def _probabilities(cond_pool: list[dict],
         # No base pool at all: the prior is uniform alone.
         return uniform if base is None else 0.5 * base + 0.5 * uniform
 
-    prior_rets = np.array(
-        [v for v in (_f(s.get("ret_pct")) for s in (prior_pool or []))
-         if v is not None], dtype=float)
+    prior_valid = _valid_rows(prior_pool)
+    prior_rets = np.array([v for v, _s in prior_valid], dtype=float)
     if len(prior_rets):
         base_up = float(np.mean(prior_rets > db))
         base_dn = float(np.mean(prior_rets < -db))
@@ -499,13 +691,11 @@ def _probabilities(cond_pool: list[dict],
     else:
         base_up = base_dn = base_fl = None
     prior_y_up = [v for v in
-                  (label01(s.get("y_up"))
-                   for s in (prior_pool or [])
-                   if isinstance(s, dict)) if v is not None]
+                  (label01(s_.get("y_up"))
+                   for _v, s_ in prior_valid) if v is not None]
     prior_y_dn = [v for v in
-                  (label01(s.get("y_dn"))
-                   for s in (prior_pool or [])
-                   if isinstance(s, dict)) if v is not None]
+                  (label01(s_.get("y_dn"))
+                   for _v, s_ in prior_valid) if v is not None]
     base_lu = float(np.mean(prior_y_up)) if prior_y_up else None
     base_ld = float(np.mean(prior_y_dn)) if prior_y_dn else None
 
@@ -552,32 +742,123 @@ def build_outlook(*, ranks: dict, close: float | None,
     block is exactly the F1 block."""
     horizons: dict[str, Any] = {}
     expiry: dict[str, Any] = {}
+    # data_cutoff is ENFORCED, not decorative: the estimation
+    # reads only bars at/before it, only samples resolved by it,
+    # and no trained artifact trained through after it. An
+    # unparseable cutoff admits nothing — every horizon reports
+    # unavailable naming the cutoff, never a silent full read.
     cutoff = None
-    if data_cutoff:
+    cutoff_invalid = False
+    if data_cutoff not in (None, ""):
+        if isinstance(data_cutoff, (bool, int, float, np.bool_)):
+            cutoff_invalid = True
+        else:
+            try:
+                cutoff = pd.Timestamp(data_cutoff)
+            except Exception:  # noqa: BLE001
+                cutoff = None
+            if cutoff is None or pd.isna(cutoff):
+                cutoff, cutoff_invalid = None, True
+    if cutoff is not None and created not in (None, ""):
         try:
-            cutoff = pd.Timestamp(data_cutoff)
+            created_ts = pd.Timestamp(created)
         except Exception:  # noqa: BLE001
-            cutoff = None
+            created_ts = None
+        if created_ts is not None and not pd.isna(created_ts):
+            a, b = created_ts, cutoff
+            if (a.tzinfo is None) != (b.tzinfo is None):
+                a = a.tz_localize("UTC") if a.tzinfo is None \
+                    else a.tz_localize(None)
+            if a < b:
+                cutoff, cutoff_invalid = None, True
+    eff_h1, eff_samples = h1, samples
+    if cutoff is not None:
+        if h1 is not None and len(h1) \
+                and isinstance(h1.index, pd.DatetimeIndex):
+            idx = h1.index
+            cut = cutoff
+            if idx.tz is not None and cut.tzinfo is None:
+                cut = cut.tz_localize("UTC")
+            elif idx.tz is None and cut.tzinfo is not None:
+                cut = cut.tz_localize(None)
+            eff_h1 = h1[idx <= cut]
+        if isinstance(samples, list):
+            kept = []
+            for s_ in samples:
+                if isinstance(s_, dict) and s_.get("bar_time"):
+                    try:
+                        bt = pd.Timestamp(s_["bar_time"])
+                        hh = pos_int(s_.get("horizon")) or (
+                            int(s_["horizon"]) if isinstance(
+                                s_.get("horizon"), str)
+                            and s_["horizon"].isdigit() else None)
+                    except Exception:  # noqa: BLE001
+                        bt, hh = None, None
+                    if bt is not None and not pd.isna(bt) \
+                            and hh is not None:
+                        a, b = bt, cutoff
+                        if (a.tzinfo is None) != (b.tzinfo is None):
+                            a = a.tz_localize("UTC") \
+                                if a.tzinfo is None \
+                                else a.tz_localize(None)
+                        if a <= b < a + pd.Timedelta(hours=hh):
+                            # Forecast made before the cutoff
+                            # whose window had not elapsed by it:
+                            # it cannot be resolved yet. (Ring
+                            # stamps after the cutoff are the
+                            # resolved ring's own bookkeeping,
+                            # not a resolution claim.)
+                            continue
+                kept.append(s_)
+            eff_samples = kept
     trained_horizons = (trained or {}).get("horizons") \
         if isinstance(trained, dict) else {}
     trained_horizons = trained_horizons \
         if isinstance(trained_horizons, dict) else {}
+    if cutoff is not None and isinstance(trained, dict) \
+            and trained.get("trained_through"):
+        try:
+            through = pd.Timestamp(trained["trained_through"])
+        except Exception:  # noqa: BLE001
+            through = None
+        if through is not None and not pd.isna(through):
+            a, b = through, cutoff
+            if (a.tzinfo is None) != (b.tzinfo is None):
+                a = a.tz_localize("UTC") if a.tzinfo is None \
+                    else a.tz_localize(None)
+            if a > b:
+                trained_horizons = {}  # trained on future bars
     rank_keys = [k for k in (ranks if isinstance(ranks, dict)
                              else {})
                  if pos_int(k) is not None
                  or (isinstance(k, str) and k.isdigit())]
+    seen_h: set[int] = set()
     for key in sorted(rank_keys, key=lambda k: int(k)):
         h = int(key)
+        if h in seen_h:
+            continue
+        seen_h.add(h)
         pair = ranks.get(key)
         pair = pair if isinstance(pair, dict) else {}
         entry = trained_horizons.get(str(h)) \
             or trained_horizons.get(h)
-        horizons[str(h)] = horizon_outlook(
-            horizon=h, up_rank=pair.get("up"),
-            dn_rank=pair.get("dn"), close=close, atr=atr,
-            samples=samples, h1=h1,
-            disagreement=_disagreement(model_probs, h),
-            trained_entry=entry)
+        if cutoff_invalid:
+            ho = horizon_outlook(
+                horizon=h, up_rank=None, dn_rank=None, close=close,
+                atr=None, samples=[], h1=None, disagreement=None)
+            ho["unavailable_reason"] = (
+                "invalid data_cutoff — estimation refused")
+            ho["probabilities"] = {
+                "state": "uncalibrated",
+                "reason": "invalid data_cutoff"}
+            horizons[str(h)] = ho
+        else:
+            horizons[str(h)] = horizon_outlook(
+                horizon=h, up_rank=pair.get("up"),
+                dn_rank=pair.get("dn"), close=close, atr=atr,
+                samples=eff_samples, h1=eff_h1,
+                disagreement=_disagreement(model_probs, h),
+                trained_entry=entry)
         expiry[str(h)] = (str(cutoff + pd.Timedelta(hours=h))
                           if cutoff is not None else None)
     graduated = [key for key, ho in horizons.items()

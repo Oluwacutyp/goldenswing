@@ -40,6 +40,7 @@ weather, not evidence.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from ..forecast.fresh_pipeline import fresh_gate_live as _fresh_gate_live
@@ -52,6 +53,10 @@ TRUST_MIN_N = 20
 TRUST_LIFT = 1.25
 ANTI_LIFT = 0.90
 TRUST_BANDS = ("80-90", "90+")
+#: Registered forecast horizons (labels.HORIZON_SPECS) — a
+#: book view keyed by anything else is not forecast evidence.
+REGISTERED_HORIZONS = (12, 24, 72, 168, 360)
+_BAND_SPAN = {"80-90": (80.0, 90.0), "90+": (90.0, 100.0)}
 
 #: Candidate clock → feed horizon (H1 bars).  Shorter clocks
 #: read the shortest forecast window; swing clocks read deeper.
@@ -83,6 +88,17 @@ def _unit(value: Any) -> float | None:
     return v if v is not None and 0.0 <= v <= 1.0 else None
 
 
+def _rounded4(value: Any) -> float | None:
+    """A rate as CalibrationBook.view() prints it: unit range,
+    rounded to 4dp.  Finer precision (base_rate 0.00001, which
+    the view would print as 0.0) is forged granularity and
+    manufactures lift from nothing."""
+    v = _unit(value)
+    if v is None or abs(v * 10000 - round(v * 10000)) > 1e-4:
+        return None
+    return v
+
+
 def trust_state(book_view: dict | None, horizon: int,
                 direction_word: str) -> dict:
     """The E3 trust evaluation as DATA (completion-04) for one
@@ -91,7 +107,15 @@ def trust_state(book_view: dict | None, horizon: int,
     pooled rate, the base rate, the lift), and the gates.  One
     computation, two readers — the judgment feed's per-candidate
     verdict and the status surface's standing answer to "why
-    isn't the forecast weighing in"."""
+    isn't the forecast weighing in".
+
+    Slice B: the view is untrusted input here.  Rates must
+    carry the view's own 4dp granularity, a base_rate needs a
+    real base n behind it, the pooled top bands cannot exceed
+    that base (they are its subset), a band's mean_rank (when
+    stated) must lie in its band, and a stated lift must agree
+    with rate/base_rate.  Anything else is unproven — never a
+    manufactured trusted/anti verdict."""
     state: dict[str, Any] = {
         "state": "unproven",
         "horizon": horizon if isinstance(horizon, int)
@@ -101,7 +125,10 @@ def trust_state(book_view: dict | None, horizon: int,
         "bands": [], "min_n": TRUST_MIN_N,
         "trust_lift": TRUST_LIFT, "anti_lift": ANTI_LIFT}
     if not isinstance(book_view, dict) \
-            or direction_word not in ("up", "dn"):
+            or direction_word not in ("up", "dn") \
+            or isinstance(horizon, bool) \
+            or not isinstance(horizon, int) \
+            or horizon not in REGISTERED_HORIZONS:
         return state
     horizons = book_view.get("horizons")
     entry = horizons.get(str(horizon)) \
@@ -109,7 +136,12 @@ def trust_state(book_view: dict | None, horizon: int,
     side = entry.get(direction_word) \
         if isinstance(entry, dict) else None
     side = side if isinstance(side, dict) else {}
-    base_rate = _unit(side.get("base_rate"))
+    base_n_v = side.get("n")
+    base_n = int(base_n_v) if isinstance(base_n_v, (int, float)) \
+        and not isinstance(base_n_v, bool) \
+        and float(base_n_v).is_integer() and base_n_v > 0 else None
+    base_rate = _rounded4(side.get("base_rate")) \
+        if base_n is not None else None
     state["base_rate"] = base_rate
     n_pool = 0
     hits_pool = 0.0
@@ -120,22 +152,35 @@ def trust_state(book_view: dict | None, horizon: int,
                 or band.get("band") not in TRUST_BANDS \
                 or band.get("band") in seen_bands:
             continue
-        seen_bands.add(band["band"])
-        n_v, rate_v = band.get("n"), _unit(band.get("rate"))
+        n_v, rate_v = band.get("n"), _rounded4(band.get("rate"))
         if isinstance(n_v, bool) or not isinstance(
                 n_v, (int, float)) or not float(n_v).is_integer() \
-                or n_v < 0 or rate_v is None:
+                or n_v <= 0 or rate_v is None:
             continue
-        if True:
-            n = int(n_v)
-            n_pool += n
-            hits_pool += rate_v * n
-            state["bands"].append({
-                "band": band.get("band"), "n": n,
-                "rate": band.get("rate"),
-                "lift": band.get("lift")})
+        mean_rank = band.get("mean_rank")
+        if mean_rank is not None:
+            mr = _rank(mean_rank)
+            lo, hi = _BAND_SPAN[band["band"]]
+            if mr is None or not lo - 0.05 <= mr <= hi + 0.05 \
+                    or (hi < 100.0 and mr >= hi + 0.05):
+                continue
+        lift_v = band.get("lift")
+        if lift_v is not None:
+            lift_f = _f(lift_v)
+            if lift_f is None or not base_rate \
+                    or abs(lift_f - rate_v / base_rate) > 0.01:
+                continue
+        seen_bands.add(band["band"])
+        n = int(n_v)
+        n_pool += n
+        hits_pool += rate_v * n
+        state["bands"].append({
+            "band": band.get("band"), "n": n,
+            "rate": band.get("rate"),
+            "lift": band.get("lift")})
     state["n_pool"] = n_pool
-    if base_rate is None or not base_rate or not n_pool:
+    if base_rate is None or not base_rate or not n_pool \
+            or base_n is None or n_pool > base_n:
         return state
     state["pool_rate"] = round(hits_pool / n_pool, 4)
     lift = (hits_pool / n_pool) / base_rate
@@ -237,7 +282,8 @@ def forecast_block(*, ranks: Any, direction: int,
     if ranks is None or isinstance(direction, bool) \
             or direction not in (1, -1) \
             or isinstance(horizon, bool) \
-            or not isinstance(horizon, int) or horizon <= 0 \
+            or not isinstance(horizon, int) \
+            or horizon not in HORIZON_BY_TF.values() \
             or not callable(getattr(ranks, "rank", None)):
         return block
     word = "up" if direction == 1 else "dn"
@@ -280,27 +326,76 @@ def forecast_block(*, ranks: Any, direction: int,
     return block
 
 
+_TEXT_RE = re.compile(
+    r"forecast (up|dn)@(\d+)h rank (\d+) vs (up|dn) (\d+) "
+    r"\(pressure (\d+), trust trusted\)")
+
+
 def merge_into_evidence(evidence: dict | None,
                         block: dict) -> dict:
     """A copy of ``evidence`` with the forecast group merged in
     when the block weighed.  Unweighed blocks (recorded-only,
     neutral, stale, absent) return the evidence unchanged — the
-    funnel record's own evidence is never mutated either way."""
+    funnel record's own evidence is never mutated either way.
+
+    Slice B: ``weighed`` alone is not believed.  A forged block
+    claiming weighed while anti-calibrated/unproven, fresh-gate
+    blocked, or stale (fresh is not True) is refused, as is any
+    block whose stance, ranks, pressure/lean, horizon, group
+    or text do not agree with each other — the text merged
+    into evidence must be exactly the text forecast_block
+    would have written for those ranks."""
     evidence = dict(evidence) if isinstance(evidence, dict) else {}
     if not isinstance(block, dict) \
+            or block.get("group") != GROUP \
             or block.get("weighed") is not True \
-            or not isinstance(block.get("text"), str) \
-            or not block["text"] \
+            or block.get("trust") != "trusted" \
+            or block.get("fresh") is not True \
+            or block.get("fresh_gate") != "live" \
+            or not isinstance(block.get("fresh_gate_variant"), str) \
+            or not block["fresh_gate_variant"] \
             or block.get("stance") not in (
-                "supporting", "contradictory"):
+                "supporting", "contradictory") \
+            or isinstance(block.get("horizon"), bool) \
+            or block.get("horizon") not in HORIZON_BY_TF.values() \
+            or not isinstance(block.get("bar_time"), str) \
+            or not block["bar_time"] \
+            or not isinstance(block.get("text"), str):
+        return evidence
+    dir_rank, opp_rank = _rank(block.get("dir_rank")), \
+        _rank(block.get("opp_rank"))
+    if dir_rank is None or opp_rank is None:
+        return evidence
+    if block["stance"] == "supporting":
+        stance_ok = dir_rank >= STANCE_MIN_RANK \
+            and dir_rank - opp_rank >= STANCE_MIN_LEAD
+    else:
+        stance_ok = opp_rank >= STANCE_MIN_RANK \
+            and opp_rank - dir_rank >= STANCE_MIN_LEAD
+    pressure = _rank(block.get("move_pressure"))
+    lean = _f(block.get("lean"))
+    if not stance_ok or pressure != max(dir_rank, opp_rank) \
+            or lean is None \
+            or abs(lean - round(dir_rank - opp_rank, 2)) > 1e-9:
+        return evidence
+    match = _TEXT_RE.fullmatch(block["text"])
+    if match is None:
+        return evidence
+    word, h_s, dir_s, opp, opp_s, pressure_s = match.groups()
+    if opp == word or int(h_s) != block["horizon"] \
+            or dir_s != f"{dir_rank:.0f}" \
+            or opp_s != f"{opp_rank:.0f}" \
+            or pressure_s != f"{pressure:.0f}":
         return evidence
     text = block["text"]
-    groups = dict(evidence.get("evidence_groups") or {})
+    groups_in = evidence.get("evidence_groups")
+    groups = dict(groups_in) if isinstance(groups_in, dict) else {}
     groups[GROUP] = [text]
     evidence["evidence_groups"] = groups
     side = "supporting" if block["stance"] == "supporting" \
         else "contradictory"
-    items = list(evidence.get(side) or [])
+    items_in = evidence.get(side)
+    items = list(items_in) if isinstance(items_in, list) else []
     if text not in items:
         items.append(text)
     evidence[side] = items

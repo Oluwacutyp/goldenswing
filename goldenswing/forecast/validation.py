@@ -261,6 +261,26 @@ def _method_of(ho: dict) -> str | None:
 # ── the join: journal records -> scored rows ────────────────────
 
 
+def _bar_key(bar: str):
+    """Dedupe/join key for a bar_time: the INSTANT, not the
+    string. The same bar restated in another offset/format
+    ("2026-01-01 00:00:00" vs "2026-01-01T01:00:00+01:00")
+    is one bar — string keying scored it twice and failed
+    to join its reconciliation. Naive stamps read as UTC
+    (the split's convention). Unparseable stamps keep their
+    raw string key; the backfill guard rejects them later."""
+    try:
+        import pandas as _pd
+        ts = _pd.Timestamp(bar)
+        if pd_isna(ts):
+            return ("raw", bar)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ("ts", int(ts.value))
+    except Exception:  # noqa: BLE001 — raw key, guard rejects
+        return ("raw", bar)
+
+
 def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                                                     dict]:
     """Join forecasts to their reconciliations on bar_time and
@@ -271,8 +291,8 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     shape honestly (forecasts seen, without outlook, bars never
     reconciled, horizons not yet resolved), in S4's
     pairs/pending spirit: pending is reported, never scored."""
-    forecasts: dict[str, dict] = {}
-    order: list[str] = []
+    forecasts: dict = {}
+    order: list = []
     n_forecast = 0
     n_with_outlook = 0
     for row in records or []:
@@ -281,13 +301,14 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             continue
         n_forecast += 1
         bar = str(row.get("bar_time") or "")
-        if not bar or bar in forecasts:
+        key = _bar_key(bar)
+        if not bar or key in forecasts:
             continue  # registration dedupe precedent: first wins
-        forecasts[bar] = row
-        order.append(bar)
+        forecasts[key] = row
+        order.append(key)
         if isinstance(row.get("outlook"), dict):
             n_with_outlook += 1
-    reconciled: dict[str, dict[str, Any]] = {}
+    reconciled: dict = {}
     for row in records or []:
         if not isinstance(row, dict) \
                 or row.get("type") != "forecast_reconciliation":
@@ -295,7 +316,7 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         bar = str(row.get("bar_time") or "")
         if not bar:
             continue
-        slot = reconciled.setdefault(bar, {})
+        slot = reconciled.setdefault(_bar_key(bar), {})
         horizons_in = row.get("horizons")
         for key, outcome in (horizons_in if isinstance(
                 horizons_in, dict) else {}).items():
@@ -304,12 +325,13 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 slot[str(key)] = outcome
     rows: list[dict] = []
     n_unresolved = 0
-    for bar in order:
-        record = forecasts[bar]
+    for key in order:
+        record = forecasts[key]
+        bar = str(record.get("bar_time") or "")
         outlook = record.get("outlook")
         if not isinstance(outlook, dict):
             continue
-        outcomes = reconciled.get(bar) or {}
+        outcomes = reconciled.get(key) or {}
         close = _f(record.get("close"))
         ranks = record.get("horizons")
         ranks = ranks if isinstance(ranks, dict) else {}
@@ -335,7 +357,9 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 continue
             horizon = int(key)
             # Backfill guard: a statement generated after its
-            # horizon outcome was knowable is not a forecast.
+            # decision bar is not a forecast made at that bar
+            # — inside the horizon is already too late, the
+            # first outcome bars are knowable by then.
             # Absent/falsy generated_at is unproven statement
             # time, not a pass: the producer always stamps it,
             # so a record without one cannot prove it was not
@@ -353,8 +377,7 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     late = pd_isna(gen_ts) or pd_isna(bar_ts) or (
                         (gen_ts.tzinfo is None)
                         != (bar_ts.tzinfo is None)) or (
-                        gen_ts > bar_ts
-                        + _pd.Timedelta(hours=horizon))
+                        gen_ts > bar_ts)
                 except Exception:  # noqa: BLE001
                     late = True
                 if late:
@@ -436,7 +459,7 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         "forecast_bars": len(forecasts),
         "bars_with_outlook": n_with_outlook,
         "bars_reconciled": sum(
-            1 for bar in order if bar in reconciled),
+            1 for key in order if key in reconciled),
         "scored_rows": len(rows),
         "horizons_unresolved": n_unresolved,
     }

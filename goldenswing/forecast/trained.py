@@ -303,6 +303,59 @@ def _oof_probs(factory, Xv: np.ndarray, y: np.ndarray,
     return out
 
 
+def _direction_classes(ret: np.ndarray,
+                       deadband: float) -> np.ndarray:
+    return np.where(ret > deadband, _CLASS_IDX["up"],
+                    np.where(ret < -deadband, _CLASS_IDX["dn"],
+                             _CLASS_IDX["neutral"])).astype(float)
+
+
+def _oof_direction(Xv: np.ndarray, ret: np.ndarray,
+                   known: np.ndarray, horizon: int,
+                   seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Walk-forward OOF direction probabilities + the OOF class
+    labels they are scored against, with a PER-FOLD TRAIN-ONLY
+    deadband (slice B).
+
+    The deadband is 0.15 x the forward-return stdev.  Computing
+    that stdev over the FULL sample (the old shape) defined
+    every fold's test labels — and the isotonic outcomes fitted
+    on them — using the test rows' own realized returns:
+    leakage into the calibration, exactly where honesty is
+    claimed.  Here each fold's deadband comes from its purged
+    training rows only (their label windows end before the test
+    block opens, so those returns were knowable), and both the
+    fold's training labels and its test outcomes use that
+    fold's deadband.  The served artifact's deadband/base rates
+    still come from all training rows — that is the final fit,
+    not an out-of-fold claim."""
+    from .walkforward import make_folds
+
+    n = len(Xv)
+    out = np.full((n, len(CLASSES)), np.nan)
+    oof_cls = np.full(n, np.nan)
+    initial_train, step = _oof_fold_params(n, horizon)
+    folds = make_folds(n, known, horizon,
+                       initial_train=initial_train, step=step)
+    for fold in folds[:OOF_MAX_FOLDS]:
+        tr, te = fold.train_idx, fold.test_idx
+        sd = float(np.std(ret[tr]))
+        if not math.isfinite(sd) or sd <= 0:
+            continue
+        cls = _direction_classes(ret, DEADBAND_SIGMA * sd)
+        ytr = cls[tr]
+        if len(np.unique(ytr)) < 2:
+            continue
+        model = _clf(seed)
+        model.fit(Xv[tr], ytr)
+        proba = np.asarray(model.predict_proba(Xv[te]),
+                           dtype=float)
+        for j, cls_idx in enumerate(model.classes_):
+            out[np.ix_(te, [int(cls_idx)])] = proba[:, [j]]
+        oof_cls[te] = cls[te]
+    return out, oof_cls
+
+
 def _fit_isotonic(scores: np.ndarray, outcomes: np.ndarray):
     """Isotonic map (score -> probability) or None when the
     out-of-fold pairs cannot carry one: too few pairs, or a
@@ -348,9 +401,7 @@ def _horizon_entry(X: pd.DataFrame, Xv: np.ndarray,
     if not math.isfinite(sd) or sd <= 0:
         return None
     deadband = DEADBAND_SIGMA * sd
-    cls = np.where(ret > deadband, _CLASS_IDX["up"],
-                   np.where(ret < -deadband, _CLASS_IDX["dn"],
-                            _CLASS_IDX["neutral"])).astype(float)
+    cls = _direction_classes(ret, deadband)
     cls[~known] = np.nan
 
     entry: dict[str, Any] = {
@@ -366,13 +417,15 @@ def _horizon_entry(X: pd.DataFrame, Xv: np.ndarray,
     dir_model = _clf(seed)
     dir_model.fit(Xv[known], cls[known])
     entry["dir_model"] = dir_model
-    oof = _oof_probs("multi", Xv, cls, known, horizon, seed)
-    oof_rows = np.isfinite(oof[:, 0])
+    # OOF labels/outcomes under per-fold train-only deadbands
+    # (_oof_direction) — never the full-sample cls above.
+    oof, oof_cls = _oof_direction(Xv, ret, known, horizon, seed)
+    oof_rows = np.isfinite(oof_cls)
     entry["oof_n"] = int(oof_rows.sum())
     calibrators: dict[str, Any] = {}
     for name, idx in _CLASS_IDX.items():
-        outcomes = (cls == idx).astype(float)
-        outcomes[~known] = np.nan
+        outcomes = np.where(oof_rows, (oof_cls == idx).astype(float),
+                            np.nan)
         calibrators[name] = _fit_isotonic(oof[:, idx], outcomes)
     entry["dir_calibrators"] = calibrators
 
@@ -422,6 +475,7 @@ def _horizon_entry(X: pd.DataFrame, Xv: np.ndarray,
         "reason": cal_reason,
         "oof_n": int(oof_rows.sum()),
         "dir_calibrated": dir_calibrated,
+        "deadband_oof": "per-fold train-only",
         "barrier_calibrated": bar_calibrated,
     }
 
@@ -777,20 +831,24 @@ class ProbabilityBook:
             else None
         if isinstance(horizons, dict):
             for h, sources in horizons.items():
-                if not (isinstance(h, str) and h.isdigit()) \
+                if not (isinstance(h, str) and h.isdigit()
+                        and str(int(h)) == h
+                        and int(h) in HORIZONS) \
                         or not isinstance(sources, dict):
                     continue
                 clean_h: dict[str, Any] = {}
                 for source, slot in sources.items():
                     if source not in ("trained", "empirical") \
-                            or not isinstance(slot, dict):
+                            or not isinstance(slot, dict) \
+                            or set(slot) != {"n", "cells"}:
                         continue
                     cells_in = slot.get("cells")
                     if not isinstance(cells_in, dict):
                         continue
                     cells: dict[str, Any] = {}
                     for key, cell in cells_in.items():
-                        if not isinstance(cell, dict):
+                        if not isinstance(cell, dict) \
+                                or set(cell) != {"n", "hits", "sum"}:
                             continue
                         parts = str(key).split("|")
                         if len(parts) != 2 or parts[0] not in CLASSES \
@@ -810,6 +868,8 @@ class ProbabilityBook:
                         if n_c is None or hits is None \
                                 or total is None or hits > n_c \
                                 or not 0.0 <= total <= n_c \
+                                or abs(total * 10000
+                                       - round(total * 10000)) > 1e-6 \
                                 or (n_c and not bin_lo - 0.001
                                     <= total / n_c
                                     <= bin_hi + 0.001):
@@ -834,10 +894,21 @@ class ProbabilityBook:
                         for cls in CLASSES}
                     hits_total = sum(c["hits"]
                                      for c in cells.values())
+                    # Statements sum to one: the pooled stated
+                    # total must be ~one per statement (add()
+                    # admits only 4dp-rounding slack).  Cells
+                    # stating 0.4333 per class at ECE 0.10 sum
+                    # to 1.3 per statement — not probabilities,
+                    # and they graduated before this check.
+                    stated_total = sum(c["sum"]
+                                       for c in cells.values())
+                    n_stmt = cell_n // len(CLASSES)
                     consistent = (
                         cell_n
                         and len(set(per_class.values())) == 1
-                        and hits_total == cell_n // len(CLASSES))
+                        and hits_total == n_stmt
+                        and abs(stated_total - n_stmt)
+                        <= 0.002 * n_stmt + 0.01)
                     if consistent and cell_n % len(CLASSES) == 0:
                         clean_h[source] = {
                             "n": cell_n // len(CLASSES),
@@ -855,17 +926,21 @@ class ProbabilityBook:
         in [0, 1]: a partial statement (only "up" stated) or a
         clamped 5.0 used to fold and count toward graduation."""
         h = pos_int(horizon)
-        if h is None or source not in ("trained", "empirical") \
+        if h is None or h not in HORIZONS \
+                or source not in ("trained", "empirical") \
                 or realized not in CLASSES \
                 or not isinstance(probs, dict):
             return False
         vals = {cls: _unit(probs.get(cls)) for cls in CLASSES}
         if any(v is None for v in vals.values()):
             return False
-        # A probability statement sums to one (rendered values
-        # are rounded to 4dp); 0.9/0.9/0.9 is not a statement.
-        if abs(sum(float(v) for v in vals.values()) - 1.0) > 0.02:
+        # A probability statement sums to one; rendered values
+        # are rounded to 4dp, so only rounding slack (~0.0002)
+        # is honest — 0.44/0.44/0.10 (sum 0.98) is not a
+        # statement and must not count toward graduation.
+        if abs(sum(float(v) for v in vals.values()) - 1.0) > 0.002:
             return False
+        self.data = ProbabilityBook(self.data).data
         slot = self.data["horizons"].setdefault(
             str(h), {}).setdefault(
                 source, {"n": 0, "cells": {}})
@@ -881,33 +956,56 @@ class ProbabilityBook:
         return True
 
     def _source_view(self, slot: dict) -> dict:
+        # Recomputed from cells AND consistency-checked (per-
+        # class counts equal, exactly one hit per statement,
+        # stated total ~one per statement, each cell's average
+        # inside its bin): data mutated post-construction gets
+        # the same verdict as forged persisted data.
         cells = (slot or {}).get("cells") or {}
-        total_n = 0
-        err = 0.0
-        for cell in cells.values():
-            if not isinstance(cell, dict):
-                continue
-            n = _count(cell.get("n")) or 0
+        per_class = {cls: 0 for cls in CLASSES}
+        total_n = hits_total = 0
+        stated_total = err = 0.0
+        sound = isinstance(cells, dict) and bool(cells)
+        for key, cell in (cells.items() if sound else []):
+            parts = str(key).split("|")
+            if len(parts) != 2 or parts[0] not in CLASSES \
+                    or not parts[1].isdigit() \
+                    or not 0 <= int(parts[1]) < PROB_BINS \
+                    or not isinstance(cell, dict):
+                sound = False
+                break
+            n = _count(cell.get("n"))
             hits = _count(cell.get("hits"))
             total = _f(cell.get("sum"))
+            bin_lo = int(parts[1]) / PROB_BINS
+            bin_hi = (int(parts[1]) + 1) / PROB_BINS
             if not n or hits is None or total is None \
-                    or hits > n or not 0.0 <= total <= n:
-                continue
-            stated = total / n
-            realized = hits / n
-            err += abs(stated - realized) * n
+                    or hits > n or not 0.0 <= total <= n \
+                    or not bin_lo - 0.001 <= total / n \
+                    <= bin_hi + 0.001:
+                sound = False
+                break
+            per_class[parts[0]] += n
             total_n += n
-        # n recomputed from cells, never the stored claim.
+            hits_total += hits
+            stated_total += total
+            err += abs(total / n - hits / n) * n
         n_stmt = total_n // len(CLASSES) \
-            if total_n % len(CLASSES) == 0 else 0
+            if total_n and total_n % len(CLASSES) == 0 else 0
+        if not sound or not n_stmt \
+                or len(set(per_class.values())) != 1 \
+                or hits_total != n_stmt \
+                or abs(stated_total - n_stmt) \
+                > 0.002 * n_stmt + 0.01:
+            return {"n": 0, "ece": None, "cell_n": 0}
         return {
             "n": n_stmt,
-            "ece": (round(err / total_n, 4)
-                    if total_n and n_stmt else None),
+            "ece": round(err / total_n, 4),
             "cell_n": total_n,
         }
 
     def view(self) -> dict[str, Any]:
+        self.data = ProbabilityBook(self.data).data
         horizons: dict[str, Any] = {}
         for h, sources in (self.data.get("horizons") or {}).items():
             if not isinstance(sources, dict):
@@ -974,9 +1072,18 @@ def stated_probabilities(outlook: dict | None) -> dict:
                      "up": probs.get("up"), "dn": probs.get("dn"),
                      "neutral": probs.get("neutral"),
                      "deadband_pct": ho.get("deadband_pct")}
-        if entry is not None and all(
-                _unit(entry[c]) is not None for c in CLASSES):
-            out[str(key)] = entry
+        horizon = pos_int(key) or (
+            int(key) if isinstance(key, str) and key.isdigit()
+            and str(int(key)) == key else None)
+        deadband = _f(entry.get("deadband_pct")) \
+            if entry is not None else None
+        if entry is not None and horizon in HORIZONS \
+                and deadband is not None and deadband >= 0 \
+                and all(_unit(entry[c]) is not None
+                        for c in CLASSES) \
+                and abs(sum(float(entry[c]) for c in CLASSES)
+                        - 1.0) <= 0.002:
+            out[str(horizon)] = entry
     return out
 
 

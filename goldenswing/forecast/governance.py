@@ -209,9 +209,19 @@ def _unit(value) -> bool:
     return v is not None and 0.0 <= v <= 1.0
 
 
+def _exact_count(value) -> int | None:
+    # Exact int counts only: 50.5 rows is not a measurement,
+    # and neither is 50.0 — a count that arrived as a float
+    # was not counted, it was typed.
+    if isinstance(value, bool) or not isinstance(
+            value, (int, np.integer)):
+        return None
+    v = int(value)
+    return v if 0 <= v <= 10 ** 9 else None
+
+
 def _count(value) -> bool:
-    # Exact counts only: 50.5 holdout rows is not a measurement.
-    return _count_exact(value) is not None
+    return _exact_count(value) is not None
 
 
 def _gate(name: str, verdict: str, detail: str,
@@ -258,6 +268,8 @@ def _calibration_gate(calibration) -> dict:
     n = calibration.get("n")
     ece = calibration.get("ece")
     measured = {"n": n, "ece": ece}
+    if "ece_dn" in calibration:
+        measured["ece_dn"] = calibration.get("ece_dn")
     if not _count(n) or n < GATES.cal_min_n:
         return _gate("calibration", FAIL,
                      f"n {n} < {GATES.cal_min_n}", measured)
@@ -267,6 +279,12 @@ def _calibration_gate(calibration) -> dict:
     if ece > GATES.cal_max_ece:
         return _gate("calibration", FAIL,
                      f"ECE {ece:.3f} > {GATES.cal_max_ece}", measured)
+    if "ece_dn" in calibration and (
+            not _unit(calibration.get("ece_dn"))
+            or calibration["ece_dn"] > GATES.cal_max_ece):
+        return _gate("calibration", FAIL,
+                     "down-direction ECE is not within the "
+                     "calibration ceiling", measured)
     return _gate("calibration", PASS,
                  f"ECE {ece:.3f} on n={n}", measured)
 
@@ -278,7 +296,7 @@ def _friction_gate(friction) -> dict:
     n = friction.get("n_signals")
     refused = friction.get("n_refused")
     hit_rate = friction.get("hit_rate")
-    n_c, refused_c = _count_exact(n), _count_exact(refused)
+    n_c, refused_c = _exact_count(n), _exact_count(refused)
     ratio = (refused_c / n_c) if n_c and refused_c is not None \
         and refused_c <= n_c else None
     measured = {"n_signals": n, "n_refused": refused,
@@ -317,10 +335,15 @@ def _stability_gate(stability) -> dict:
         chunks = []
     measured = {"chunks": chunks,
                 "pooled_auc": stability.get("pooled_auc")}
-    if len(chunks) < GATES.stability_chunks:
+    if len(chunks) != GATES.stability_chunks:
         return _gate("stability", FAIL,
-                     f"{len(chunks)} chunks < {GATES.stability_chunks}",
+                     f"{len(chunks)} chunks != "
+                     f"{GATES.stability_chunks} predeclared",
                      measured)
+    pooled = stability.get("pooled_auc")
+    if pooled is not None and not _unit(pooled):
+        return _gate("stability", FAIL,
+                     "pooled AUC is not a valid AUC", measured)
     for i, chunk in enumerate(chunks):
         if not isinstance(chunk, dict):
             return _gate("stability", FAIL,
@@ -382,9 +405,40 @@ def live_use_decision(verdict: dict) -> str:
     A passing verdict puts the forecast live on demo, used by
     judgment. A failing verdict blocks live use until the
     forecast is fixed. There is no shadow outcome.
-    """
-    if isinstance(verdict, dict) \
-            and verdict.get("live_allowed") is True \
-            and verdict.get("status") == "live":
-        return "live"
-    return "blocked"
+
+    Deep, not shallow: {"live_allowed": true, "status":
+    "live"} alone is a claim, not a verdict. The gate set
+    must be the predeclared one, blockers empty, all four
+    gates PASS — and the measured values inside those gates
+    must re-earn the PASS when the gates are re-evaluated
+    over them, so PASS stamps over failing measurements
+    (or refused > signals, or a fourth stability chunk)
+    read blocked."""
+    if not isinstance(verdict, dict) \
+            or verdict.get("live_allowed") is not True \
+            or verdict.get("status") != "live" \
+            or verdict.get("blockers") != [] \
+            or verdict.get("gate_set_version") \
+            != GATE_SET_VERSION:
+        return "blocked"
+    system = verdict.get("system")
+    gates = verdict.get("gates")
+    if not isinstance(system, str) or not system \
+            or not isinstance(gates, dict) or set(gates) != {
+                "out_of_sample", "calibration", "friction",
+                "stability"}:
+        return "blocked"
+    measured = {}
+    for name, gate in gates.items():
+        if not isinstance(gate, dict) \
+                or gate.get("verdict") != PASS \
+                or not isinstance(gate.get("measured"), dict):
+            return "blocked"
+        measured[name] = gate["measured"]
+    rechecked = evaluate_gates(
+        system=system,
+        oos=measured["out_of_sample"],
+        calibration=measured["calibration"],
+        friction=measured["friction"],
+        stability=measured["stability"])
+    return "live" if rechecked["live_allowed"] else "blocked"

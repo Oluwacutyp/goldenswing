@@ -52,7 +52,7 @@ import pandas as pd
 from ._guard import count as _count
 from ._guard import label_array, pos_int, prob_array
 from ._guard import unit as _unit
-from .governance import GATES, evaluate_gates
+from .governance import GATE_SET_VERSION, GATES, evaluate_gates
 
 FRESH_START = pd.Timestamp("2026-12-12", tz="UTC")
 BLOCK_BARS = 168          # one trading week of H1 rows
@@ -170,6 +170,45 @@ def due_blocks(state: dict | None, n_blocks: int) -> bool:
     return nb != done
 
 
+def _exact_count(value) -> int | None:
+    """Exact int count. A float count (168.0 rows) was typed,
+    not counted — the honest payload's counts are ints, and
+    JSON round-trips preserve them."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, np.integer)):
+        return None
+    v = int(value)
+    return v if 0 <= v <= 10 ** 9 else None
+
+
+def _close(a, b, tol=1e-6) -> bool:
+    return a is not None and b is not None and abs(a - b) <= tol
+
+
+def _entry_possible(entry, graded: int) -> bool:
+    """Cross-field possibility for one variant entry, live or
+    blocked: counts an honest evaluation could have produced
+    over ``graded`` rows. Blocked entries may carry failing
+    metrics — that is honest — but never impossible counts."""
+    if not isinstance(entry, dict):
+        return False
+    counts = {k: _exact_count(entry.get(k)) for k in (
+        "n_scored", "abstained", "fit_failures", "fired")}
+    if any(v is None for v in counts.values()):
+        return False
+    if counts["n_scored"] > graded \
+            or counts["n_scored"] + counts["abstained"] > graded \
+            or counts["fired"] > counts["n_scored"] \
+            or counts["fit_failures"] > counts["abstained"]:
+        return False
+    for key in ("auc_up", "auc_dn", "ece_up", "ece_dn",
+                "hit_rate", "base_up", "base_dn"):
+        if key in entry and entry[key] is not None \
+                and _unit(entry[key]) is None:
+            return False
+    return True
+
+
 def fresh_gate_live(state) -> bool:
     """Deep consistency check for a persisted fresh-gate
     payload before the evidence vote trusts it. A shallow
@@ -179,7 +218,17 @@ def fresh_gate_live(state) -> bool:
     variant, the live variant's four gates all PASS with
     measured values inside their ranges, and block/row counts
     an honest evaluation could have produced. Anything less
-    is corrupt or forged: blocked, fail-closed."""
+    is corrupt or forged: blocked, fail-closed.
+
+    Cross-field, not just per-field: entry metrics must equal
+    the gate measured values they summarize, refused must be
+    a subset of signals at the stated ratio, every count
+    must fit inside the graded rows, stability is exactly
+    the predeclared 3 chunks summing to n_scored in
+    array_split sizes, pooled AUC must agree with the
+    direction AUCs it pools, and the identity fields
+    (fresh_start / block_bars / gate_set_version / system),
+    when stated, must be the predeclared ones."""
     if not isinstance(state, dict) \
             or state.get("live_allowed") is not True \
             or state.get("status") != "live":
@@ -188,108 +237,182 @@ def fresh_gate_live(state) -> bool:
     names = [spec["name"] for spec in VARIANTS]
     if variant not in names:
         return False
-    blocks = _count(state.get("blocks_evaluated"))
-    graded = _count(state.get("fresh_rows_graded"))
+    blocks = _exact_count(state.get("blocks_evaluated"))
+    graded = _exact_count(state.get("fresh_rows_graded"))
     if not blocks or graded != blocks * BLOCK_BARS:
         return False
+    if "block_bars" in state \
+            and _exact_count(state.get("block_bars")) != BLOCK_BARS:
+        return False
+    if "fresh_start" in state:
+        try:
+            start = pd.Timestamp(state.get("fresh_start"))
+        except Exception:  # noqa: BLE001 — unparseable is forged
+            return False
+        if pd.isna(start) or start != FRESH_START:
+            return False
+    if "trigger_blocks" in state:
+        trigger = _exact_count(state.get("trigger_blocks"))
+        if trigger is None or trigger < blocks:
+            return False
     variants = state.get("variants")
     if not isinstance(variants, dict) \
             or set(variants) != set(names):
+        return False
+    if any(not _entry_possible(variants[name], graded)
+           for name in names):
         return False
     # First-in-order rule: no earlier variant may also pass —
     # select_live would have picked it, so a payload claiming
     # a later variant while an earlier passes is not ours.
     for name in names:
-        entry = variants.get(name)
-        if not isinstance(entry, dict):
-            return False
+        entry = variants[name]
         verdict = entry.get("verdict")
         if not isinstance(verdict, dict):
             return False
         passed = verdict.get("live_allowed") is True \
             and verdict.get("status") == "live" \
             and verdict.get("blockers") == []
-        if name == variant:
-            if not passed:
+        if name != variant:
+            if passed:
                 return False
-            gates = verdict.get("gates")
-            if not isinstance(gates, dict) or set(gates) != {
-                    "out_of_sample", "calibration", "friction",
-                    "stability"}:
-                return False
-            if any(not isinstance(g, dict)
-                   or g.get("verdict") != "PASS"
-                   for g in gates.values()):
-                return False
-            n_scored = _count(entry.get("n_scored"))
-            # Gate minima: calibration n>=60, stability 3x20.
-            if n_scored is None or n_scored < 60 \
-                    or n_scored > graded:
-                return False
-            # Thresholds, not just ranges: a shape-consistent
-            # payload with auc 0.10 / ece 0.99 / hit 0.0 read
-            # live — the check was blind to the gate values
-            # it exists to verify.
-            auc_up = _unit(entry.get("auc_up"))
-            auc_dn = _unit(entry.get("auc_dn"))
-            ece_up = _unit(entry.get("ece_up"))
-            hit = _unit(entry.get("hit_rate"))
-            if auc_up is None or auc_dn is None \
-                    or ece_up is None or hit is None \
-                    or auc_up < GATES.oos_min_auc \
-                    or auc_dn < GATES.oos_min_auc \
-                    or ece_up > GATES.cal_max_ece \
-                    or hit <= 0.50:
-                return False
-            # Gate measured values cross-checked the same
-            # way: PASS verdicts over measured n=0 / auc=0
-            # are forged, however consistent the shape.
-            measured = {k: g.get("measured")
-                        for k, g in gates.items()}
-            if any(not isinstance(m, dict)
-                   for m in measured.values()):
-                return False
-            oos_m = measured["out_of_sample"]
-            cal_m = measured["calibration"]
-            fric_m = measured["friction"]
-            stab_m = measured["stability"]
-            chunks = stab_m.get("chunks")
-            if (_count(oos_m.get("n_holdout")) or 0) \
-                    < GATES.oos_min_holdout_n \
-                    or (_unit(oos_m.get("auc_up")) or 0) \
-                    < GATES.oos_min_auc \
-                    or (_unit(oos_m.get("auc_dn")) or 0) \
-                    < GATES.oos_min_auc \
-                    or oos_m.get("horizon") != GATES.oos_horizon \
-                    or (_count(cal_m.get("n")) or 0) \
-                    < GATES.cal_min_n \
-                    or _unit(cal_m.get("ece")) is None \
-                    or _unit(cal_m.get("ece")) > GATES.cal_max_ece \
-                    or (_count(fric_m.get("n_signals")) or 0) \
-                    < GATES.friction_min_n \
-                    or _unit(fric_m.get("refused_ratio")) is None \
-                    or _unit(fric_m.get("refused_ratio")) \
-                    > GATES.friction_max_ratio \
-                    or (_unit(fric_m.get("hit_rate")) or 0) <= 0.50 \
-                    or not isinstance(chunks, (list, tuple)) \
-                    or len(chunks) < GATES.stability_chunks:
-                return False
-            for chunk in chunks:
-                if not isinstance(chunk, dict) \
-                        or (_count(chunk.get("n")) or 0) \
-                        < GATES.stability_min_chunk_n \
-                        or (_unit(chunk.get("auc")) or 0) \
-                        < GATES.stability_min_auc:
-                    return False
-            return True
-        if passed:
+            continue
+        if not passed:
             return False
+        if "gate_set_version" in verdict and verdict.get(
+                "gate_set_version") != GATE_SET_VERSION:
+            return False
+        if "system" in verdict and verdict.get("system") \
+                != f"forecast-fresh-{variant}":
+            return False
+        gates = verdict.get("gates")
+        if not isinstance(gates, dict) or set(gates) != {
+                "out_of_sample", "calibration", "friction",
+                "stability"}:
+            return False
+        if any(not isinstance(g, dict)
+               or g.get("verdict") != "PASS"
+               for g in gates.values()):
+            return False
+        n_scored = _exact_count(entry.get("n_scored"))
+        fired = _exact_count(entry.get("fired"))
+        # Gate minima: calibration n>=60, stability 3x20.
+        if n_scored is None or n_scored < 60 \
+                or n_scored > graded or fired is None:
+            return False
+        # Thresholds, not just ranges: a shape-consistent
+        # payload with auc 0.10 / ece 0.99 / hit 0.0 read
+        # live — the check was blind to the gate values
+        # it exists to verify.
+        auc_up = _unit(entry.get("auc_up"))
+        auc_dn = _unit(entry.get("auc_dn"))
+        ece_up = _unit(entry.get("ece_up"))
+        hit = _unit(entry.get("hit_rate"))
+        if auc_up is None or auc_dn is None \
+                or ece_up is None or hit is None \
+                or auc_up < GATES.oos_min_auc \
+                or auc_dn < GATES.oos_min_auc \
+                or ece_up > GATES.cal_max_ece \
+                or hit <= 0.50:
+            return False
+        if "ece_dn" in entry:
+            ece_dn = _unit(entry.get("ece_dn"))
+            if ece_dn is None or ece_dn > GATES.cal_max_ece:
+                return False
+        for key in ("base_up", "base_dn"):
+            if key in entry and entry[key] is not None:
+                base = _unit(entry[key])
+                if base is None or not _close(
+                        base * n_scored,
+                        round(base * n_scored)):
+                    return False
+        measured = {k: g.get("measured")
+                    for k, g in gates.items()}
+        if any(not isinstance(m, dict)
+               for m in measured.values()):
+            return False
+        oos_m = measured["out_of_sample"]
+        cal_m = measured["calibration"]
+        fric_m = measured["friction"]
+        stab_m = measured["stability"]
+        chunks = stab_m.get("chunks")
+        n_signals = _exact_count(fric_m.get("n_signals"))
+        n_refused = _exact_count(fric_m.get("n_refused"))
+        ratio = _unit(fric_m.get("refused_ratio"))
+        # Every measured count is the same scored set the
+        # entry summarizes; signals are the fired subset;
+        # refused is a subset of signals at exactly the
+        # stated ratio. Counts beyond graded/scored, or a
+        # ratio no refused/signals pair produces, cannot
+        # come from an honest evaluation.
+        if _exact_count(oos_m.get("n_holdout")) != n_scored \
+                or _exact_count(cal_m.get("n")) != n_scored \
+                or n_signals != fired \
+                or n_signals < GATES.friction_min_n \
+                or n_refused is None \
+                or n_refused > n_signals \
+                or ratio is None \
+                or not _close(ratio, n_refused / n_signals,
+                              tol=1e-9) \
+                or ratio > GATES.friction_max_ratio \
+                or _exact_count(oos_m.get("horizon")) \
+                != GATES.oos_horizon:
+            return False
+        # Entry vs measured: the summary and the gate
+        # measurements are one evaluation, stated twice.
+        if not _close(auc_up, _unit(oos_m.get("auc_up"))) \
+                or not _close(auc_dn,
+                              _unit(oos_m.get("auc_dn"))) \
+                or not _close(ece_up, _unit(cal_m.get("ece"))) \
+                or not _close(hit,
+                              _unit(fric_m.get("hit_rate"))):
+            return False
+        if "ece_dn" in cal_m:
+            ece_dn = _unit(cal_m.get("ece_dn"))
+            if ece_dn is None or ece_dn > GATES.cal_max_ece:
+                return False
+        # Surviving-set hit rate: an integer hit count over
+        # the surviving signals, or it was never counted.
+        surviving = n_signals - n_refused
+        if surviving < 1 or not _close(
+                hit * surviving, round(hit * surviving)):
+            return False
+        # Stability: exactly the predeclared chunks, an
+        # array_split of the scored rows (sizes differ by at
+        # most one, summing to n_scored), each clearing the
+        # bar, and a pooled AUC agreeing with the direction
+        # AUCs it pools (min of the two in _verdict; a
+        # rounded statement may sit within 0.011).
+        if not isinstance(chunks, (list, tuple)) \
+                or len(chunks) != GATES.stability_chunks:
+            return False
+        chunk_ns = []
+        for chunk in chunks:
+            if not isinstance(chunk, dict):
+                return False
+            cn = _exact_count(chunk.get("n"))
+            cauc = _unit(chunk.get("auc"))
+            if cn is None or cn < GATES.stability_min_chunk_n \
+                    or cauc is None \
+                    or cauc < GATES.stability_min_auc:
+                return False
+            chunk_ns.append(cn)
+        if sum(chunk_ns) != n_scored \
+                or max(chunk_ns) - min(chunk_ns) > 1:
+            return False
+        pooled = _unit(stab_m.get("pooled_auc"))
+        return pooled is not None \
+            and pooled >= GATES.stability_min_auc \
+            and abs(pooled - min(auc_up, auc_dn)) <= 0.011
     return False
 
 
 def select_live(variants: dict) -> str | None:
     """First variant in PREDECLARED order passing all gates.
-    Never the best score — that is selection on the test."""
+    Never the best score — that is selection on the test.
+    A verdict carrying blockers has not passed, whatever its
+    live_allowed/status claim — blockers are part of the
+    verdict, not decoration beside it."""
     if not isinstance(variants, dict):
         return None
     for spec in VARIANTS:
@@ -299,7 +422,14 @@ def select_live(variants: dict) -> str | None:
         verdict = entry.get("verdict") or {}
         if isinstance(verdict, dict) \
                 and verdict.get("live_allowed") is True \
-                and verdict.get("status") == "live":
+                and verdict.get("status") == "live" \
+                and verdict.get("blockers", []) == [] \
+                and verdict.get("gate_set_version",
+                                GATE_SET_VERSION) \
+                == GATE_SET_VERSION \
+                and verdict.get(
+                    "system", f"forecast-fresh-{spec['name']}") \
+                == f"forecast-fresh-{spec['name']}":
             return spec["name"]
     return None
 

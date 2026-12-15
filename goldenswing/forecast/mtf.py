@@ -205,13 +205,26 @@ def build_mtf_frame(frames: dict, *, as_of=None,
     """
     from .lookahead import frame_cutoff
 
+    if not isinstance(frames, dict):
+        raise ValueError("cannot build MTF frame: frames not a dict")  # noqa: TRY004
     frames = close_stamped_frames(frames, stamp=stamp)
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
         raise ValueError("cannot build MTF frame: no H1 frame")
-    if not isinstance(h1.index, pd.DatetimeIndex):
-        raise ValueError(  # noqa: TRY004 — callers catch ValueError
-            "cannot build MTF frame: H1 needs a DatetimeIndex")
+    for tf, frame in frames.items():
+        if frame is None or len(frame) == 0:
+            continue
+        if not isinstance(frame.index, pd.DatetimeIndex):
+            raise ValueError(  # noqa: TRY004
+                f"cannot build MTF frame: {tf} needs a DatetimeIndex")
+        if frame.index.hasnans:
+            raise ValueError(
+                f"cannot build MTF frame: {tf} index has NaT")
+        if frame.index.duplicated().any():
+            # Two bars claiming one close: which is real is
+            # unknowable — refuse, never keep-last by stealth.
+            raise ValueError(
+                f"cannot build MTF frame: {tf} duplicate index")
     if as_of is not None:
         for tf, frame in frames.items():
             frame_cutoff(frame, as_of, what=f"{tf} frame")
@@ -222,9 +235,16 @@ def build_mtf_frame(frames: dict, *, as_of=None,
         if frame is None or len(frame) == 0:
             continue
         feats = _tf_features(frame, tf.lower())
+        # Stale tolerance: a TF bar fills decision rows only
+        # while it is plausibly the latest closed bar — its own
+        # duration twice over plus the weekend gap. Beyond that
+        # the read is absent (row drops), never a weeks-old bar
+        # masquerading as current context.
+        tol = pd.Timedelta(
+            minutes=2 * TF_MINUTES[tf]) + pd.Timedelta(days=2)
         merged = pd.merge_asof(
             base, feats, left_index=True, right_index=True,
-            direction="backward")
+            direction="backward", tolerance=tol)
         blocks.append(merged)
     if not blocks:
         raise ValueError("cannot build MTF frame: no usable TF frames")
@@ -477,7 +497,10 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     ps = []
     models = (fitted.get("models") or {}).get(dname) or {}
     for m in models.values() if isinstance(models, dict) else []:
-        proba = np.asarray(m.predict_proba(Xrows), dtype=float)
+        raw = np.asarray(m.predict_proba(Xrows))
+        if raw.dtype.kind not in "fiu":
+            continue
+        proba = raw.astype(float)
         classes = list(getattr(m, "classes_", [0, 1]))
         if proba.ndim == 2 and 1 in classes \
                 and len(proba) == len(Xrows):
@@ -581,12 +604,9 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
 def _rank_from_quantiles(score: float, quantiles) -> float:
     """Percentile rank of one fresh score against 101 reference
     percentiles (0-100). NaN score -> NaN rank."""
-    if _unit(score) is None:
+    if isinstance(score, np.bool_) or _unit(score) is None:
         return float("nan")
-    try:
-        q = np.asarray(quantiles, dtype=float)
-    except (TypeError, ValueError):
-        return float("nan")
+    q = prob_array(quantiles)
     if q.ndim != 1 or len(q) < 2 or not np.isfinite(q).all() \
             or (q < 0).any() or (q > 1).any() \
             or (np.diff(q) < -1e-9).any():
@@ -717,7 +737,14 @@ def _scalar(value, *, field: str) -> float:
     :func:`score_last_row` shipped on 1.x semantics and killed
     every live forecast cycle the morning the runner restarted
     on a NumPy 2 stack (journal, 2026-11-04)."""
-    arr = np.asarray(value, dtype=float)
+    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
+        raise ScalarConversionError(
+            f"{field}: bool/string is not a measurement")
+    raw = np.asarray(value)
+    if raw.dtype.kind not in "fiu":
+        raise ScalarConversionError(
+            f"{field}: non-numeric value {value!r}")
+    arr = raw.astype(float)
     if arr.size != 1:
         raise ScalarConversionError(
             f"{field}: expected a single value, got {arr.size} "
@@ -811,23 +838,85 @@ def score_last_row(frames: dict, bundle: dict,
     # Structural guard only: full bundle validation is the
     # loader's job (_validate_bundle at load); scoring must
     # still answer (None, reason) on junk, never crash.
+    feats = bundle.get("features") if isinstance(bundle, dict) \
+        else None
     if not isinstance(bundle, dict) \
-            or not isinstance(bundle.get("features"), list) \
+            or not isinstance(feats, list) or not feats \
+            or not all(isinstance(f, str) and f for f in feats) \
+            or len(set(feats)) != len(feats) \
             or not isinstance(bundle.get("horizons"), dict) \
+            or not bundle["horizons"] \
             or not isinstance(bundle.get("ref_quantiles"), dict):
         return None, "bundle invalid: missing features/horizons"
+    # Horizon keys: exact positive ints (or digit strings), no
+    # normalized duplicates, every entry carrying model dicts
+    # and reference quantiles.
+    horizon_keys: dict[int, Any] = {}
+    for key in bundle["horizons"]:
+        h = pos_int(key)
+        if h is None and isinstance(key, str) and key.isdigit():
+            h = int(key)
+        if h is None or h in horizon_keys:
+            return None, "bundle invalid: horizon keys"
+        horizon_keys[h] = key
+    for h, key in horizon_keys.items():
+        entry = bundle["horizons"][key]
+        models = entry.get("models") if isinstance(entry, dict) \
+            else None
+        if not isinstance(models, dict) or not all(
+                isinstance(models.get(d), dict) and models[d]
+                for d in ("up", "dn")):
+            return None, f"bundle invalid: horizon {h} models"
+        qentry = bundle["ref_quantiles"].get(h)
+        if qentry is None:
+            qentry = bundle["ref_quantiles"].get(str(h))
+        if not isinstance(qentry, dict) or not all(
+                d in qentry for d in ("up", "dn")):
+            return None, f"bundle invalid: horizon {h} quantiles"
     try:
+        if not isinstance(frames, dict):
+            return None, "frames invalid: not a dict"
         frames = close_stamped_frames(frames, stamp=stamp)
+        h1 = frames.get("H1")
+        if h1 is None or len(h1) == 0 or "close" not in h1.columns \
+                or h1.columns.duplicated().any() \
+                or not isinstance(h1.index, pd.DatetimeIndex) \
+                or h1.index.hasnans \
+                or h1.index.duplicated().any():
+            return None, "no H1 frame to score"
+        h1 = h1.sort_index()
+        if h1["close"].dtype.kind not in "fiu":
+            return None, "last H1 close is corrupt"
+        close_v = float(h1["close"].iloc[-1])
+        if not np.isfinite(close_v) or close_v <= 0:
+            return None, "last H1 close is corrupt"
+        bar_time = h1.index[-1]
+        if as_of is not None:
+            from .lookahead import frame_cutoff
+            for tf, frame in frames.items():
+                frame_cutoff(frame, as_of, what=f"{tf} frame")
+            cutoff = pd.Timestamp(as_of)
+            a, b = bar_time, cutoff
+            if (a.tzinfo is None) != (b.tzinfo is None):
+                a = a.tz_localize("UTC") if a.tzinfo is None \
+                    else a.tz_localize(None)
+            if b - a > pd.Timedelta(days=4):
+                return None, (f"stale: last H1 close {bar_time} "
+                              f"is over 4 days before as_of")
         if X_row is not None:
             # A supplied row must be THE decision row: one row,
-            # stamped at/before as_of and matching the H1 last
-            # close — a future row bypassed the lookahead guard.
-            if len(X_row) != 1:
-                return None, "supplied X_row is not one row"
-            if as_of is not None:
-                from .lookahead import check_cutoff
-                check_cutoff(list(X_row.index), as_of,
-                             what="supplied X_row")
+            # stamped exactly at the H1 last close — a stale or
+            # future row bypassed the lookahead guard and would
+            # score old features under a fresh bar_time.
+            if not isinstance(X_row, pd.DataFrame) \
+                    or len(X_row) != 1 \
+                    or not isinstance(X_row.index, pd.DatetimeIndex) \
+                    or X_row.index.hasnans:
+                return None, "supplied X_row is not one stamped row"
+            if X_row.index[0] != bar_time:
+                return None, (
+                    f"stale X_row: row time {X_row.index[0]} does "
+                    f"not match last H1 close {bar_time}")
             row = X_row
         else:
             row = last_mtf_row(frames, as_of=as_of, stamp="close")
@@ -835,21 +924,26 @@ def score_last_row(frames: dict, bundle: dict,
         return None, f"cannot build MTF frame: {exc}"
     if len(row) == 0:
         return None, "no usable MTF rows"
-    h1 = frames.get("H1")
-    if h1 is None or len(h1) == 0 or "close" not in h1.columns:
-        return None, "no H1 frame to score"
-    h1 = h1.sort_index()
-    close_v = pd.to_numeric(h1["close"], errors="coerce").iloc[-1]
-    if not np.isfinite(close_v) or close_v <= 0:
-        return None, "last H1 close is corrupt"
-    keep = list(bundle["features"])
-    Xrow = row.reindex(columns=keep)
+    if row.index[0] != bar_time:
+        return None, (
+            f"stale MTF row: {row.index[0]} does not match "
+            f"last H1 close {bar_time}")
+    if row.columns.duplicated().any() \
+            or not set(feats) <= set(row.columns):
+        return None, "MTF row lacks bundle feature columns"
+    Xrow = row[feats]
+    if any(Xrow[c].dtype.kind not in "fiu" for c in feats):
+        return None, "MTF row feature is bool/string, not numeric"
+    Xv = Xrow.to_numpy(dtype=float)
+    if not np.isfinite(Xv).all():
+        return None, "MTF row has NaN/non-finite features"
     ranks: dict[int, dict[str, float]] = {}
     model_probs: dict[int, dict[str, list]] = {}
-    for h in sorted(bundle["horizons"], key=lambda k: int(k)):
-        h = int(h)
-        entry = bundle["horizons"][h] \
-            if h in bundle["horizons"] else bundle["horizons"][str(h)]
+    for h in sorted(horizon_keys):
+        entry = bundle["horizons"][horizon_keys[h]]
+        qentry = bundle["ref_quantiles"].get(h)
+        if qentry is None:
+            qentry = bundle["ref_quantiles"][str(h)]
         ranks[h] = {}
         model_probs[h] = {}
         for dname in ("up", "dn"):
@@ -859,11 +953,28 @@ def score_last_row(frames: dict, bundle: dict,
             # is a hard TypeError on NumPy >= 2 — see _scalar).
             ps = []
             for m in entry["models"][dname].values():
-                proba = np.asarray(
-                    m.predict_proba(Xrow.to_numpy(dtype=float)),
-                    dtype=float)
+                try:
+                    raw = np.asarray(m.predict_proba(Xv))
+                except Exception as exc:  # noqa: BLE001
+                    return None, f"model failed at horizon {h}: {exc}"
+                if raw.dtype.kind not in "fiu":
+                    continue  # bool/string proba is not a probability
+                proba = raw.astype(float)
                 classes = list(getattr(m, "classes_", [0, 1]))
-                if proba.ndim != 2 or 1 not in classes:
+                if proba.ndim == 2 and proba.shape[0] != 1 \
+                        and classes.count(1) == 1 \
+                        and proba.shape[1] == len(classes):
+                    # Multi-row answer for a one-row input: fail
+                    # loudly (scalar-guard contract), never pick
+                    # an element or silently drop the model.
+                    _scalar(proba[:, classes.index(1)],
+                            field=f"per-model probability "
+                                  f"(horizon {h}, {dname})")
+                if proba.ndim != 2 or proba.shape[0] != 1 \
+                        or proba.shape[1] != len(classes) \
+                        or classes.count(1) != 1 \
+                        or any(isinstance(c, (bool, np.bool_))
+                               for c in classes):
                     continue
                 v = _unit(_scalar(
                     proba[:, classes.index(1)],
@@ -875,12 +986,9 @@ def score_last_row(frames: dict, bundle: dict,
             # F1: keep the per-model spread the mean hides — the
             # outlook's disagreement measure reads it.
             model_probs[h][dname] = ps
-            q = bundle["ref_quantiles"][h][dname] \
-                if h in bundle["ref_quantiles"] \
-                else bundle["ref_quantiles"][str(h)][dname]
-            ranks[h][dname] = _rank_from_quantiles(p, q)
+            ranks[h][dname] = _rank_from_quantiles(p, qentry[dname])
     return ForecastRanks(
-        bar_time=h1.index[-1],
+        bar_time=bar_time,
         close=float(close_v),
         ranks=ranks,
         horizons=tuple(sorted(ranks)),
