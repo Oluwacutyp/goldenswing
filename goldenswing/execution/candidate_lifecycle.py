@@ -125,7 +125,14 @@ def instance_key(playbook: str, *, pattern_ts, direction: int,
             "instance_key level is not a price") from exc
     if not math.isfinite(level_f) or level_f <= 0:
         raise ValueError("instance_key level is not a price")
-    return (f"{playbook}:{pattern_ts}:{d}:{level_f:.2f}")
+    # Order4c: length-prefixed components (a colon inside the
+    # playbook/timestamp cannot alias a different split) and the
+    # level at full float precision via hex (2000.001 and
+    # 2000.004 are different defended levels — the old %.2f
+    # rounding merged them into one instance).
+    ts = str(pattern_ts)
+    return (f"{len(playbook)}:{playbook}|{len(ts)}:{ts}|{d}|"
+            f"{level_f.hex()}")
 
 
 def assess_eligibility(*, source: str, touch_age_bars,
@@ -202,7 +209,30 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
     # Only a real True is eligible: a junk truthy stamp
     # ("false") must never upgrade a candidate, and an
     # eligible stamp carries no refusal code.
-    is_eligible = eligible is True
+    # Order4c consistency: the stamp must agree with its own
+    # provenance facts — a warmup source, a stale/future/
+    # unestablishable age can never stamp eligible however the
+    # caller labelled it, and an ineligible stamp always
+    # carries its code (never a bare False).
+    # trigger_path is the routing of a live-close-detected
+    # tracked setup: its eligibility origin IS the live close
+    # (runner._setup_provenance), so it assesses as one.
+    assessed_ok, assessed_code, _ = assess_eligibility(
+        source=(SOURCE_LIVE_CLOSE
+                if source in (SOURCE_LIVE_CLOSE, SOURCE_TRIGGER_PATH)
+                else source),
+        touch_age_bars=touch_age_bars,
+        validity_window_bars=validity_window_bars)
+    is_eligible = eligible is True and assessed_ok
+    if is_eligible:
+        code = None
+    elif not assessed_ok:
+        code = assessed_code
+    elif eligibility_code in (CODE_WARMUP_INELIGIBLE,
+                               CODE_STALE_CANDIDATE):
+        code = eligibility_code
+    else:
+        code = CODE_STALE_CANDIDATE
     return {
         "pattern_formation_ts": (str(formation_ts)
                                  if formation_ts is not None
@@ -224,9 +254,5 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
         "touch_age_bars": _exact_int(touch_age_bars),
         "validity_window_bars": window,
         "execution_eligible": is_eligible,
-        "eligibility_code": (
-            eligibility_code if not is_eligible
-            and eligibility_code in (
-                CODE_WARMUP_INELIGIBLE, CODE_STALE_CANDIDATE)
-            else None),
+        "eligibility_code": code,
     }

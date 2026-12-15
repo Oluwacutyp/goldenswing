@@ -114,7 +114,7 @@ def test_pending_symbol_select_failure_carries_code():
 
     res = MT5Executor(mt5_module=NoSymbolMT5(),
                       magic=260101).place_order(
-        _market_request(order_kind="limit", order_price=1990.0))
+        _market_request(order_kind="limit", order_price=1995.0))
     assert not res.ok
     assert res.reason_code == "order.symbol_unavailable"
 

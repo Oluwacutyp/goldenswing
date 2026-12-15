@@ -297,9 +297,25 @@ class EntryGate:
                     revalidated = True
                 else:
                     return False, "cooldown"
-        seen = self._fingerprints.get((fingerprint, trigger_key))
-        if seen is not None and now - seen < cfg.fingerprint_ttl_sec:
-            return False, "duplicate"
+        # Identity-less legs (order4a, per the dedup contract):
+        # an empty-trigger record guards the fingerprint alone
+        # against an empty-trigger check, and vice versa an
+        # empty-trigger check cannot prove a new event against
+        # a recorded trigger — exact-pair lookup let that
+        # re-fire.  Symmetrically for an empty fingerprint.
+        # A NAMED check leg after an identity-less record is
+        # identifiable as a new event and passes (the pinned
+        # contract); two named legs must both match — a new
+        # trigger at the same levels is a re-form.
+        for (rec_fp, rec_trigger), seen in \
+                self._fingerprints.items():
+            if now - seen >= cfg.fingerprint_ttl_sec:
+                continue
+            fp_match = rec_fp == fingerprint or not fingerprint
+            trigger_match = rec_trigger == trigger_key \
+                or not trigger_key
+            if fp_match and trigger_match:
+                return False, "duplicate"
         return True, "revalidated" if revalidated else ""
 
     # ----------------------------------------------------------- record

@@ -70,7 +70,7 @@ def test_provenance_never_upgrades_junk():
     assert prov["execution_eligible"] is False
     assert prov["touch_age_bars"] is None
     assert prov["validity_window_bars"] is None
-    assert prov["eligibility_code"] is None
+    assert prov["eligibility_code"] == "gate.data"
 
 
 # ------------------------------------------------ setup lifecycle
@@ -127,6 +127,8 @@ def test_setup_transition_junk_and_ticket(tmp_path):
     assert store.transition("s1", "order_submitted", ts="t1",
                             ticket=True) is None
     assert store.get("s1").stage == "candidate_detected"
+    for stage in ("setup_armed", "trigger_fired", "execution_evaluated"):
+        assert store.transition("s1", stage, ts="t1") is not None
     ev = store.transition("s1", "order_submitted", ts="t1",
                           ticket=7)
     assert ev is not None and store.by_ticket(7).setup_id == "s1"

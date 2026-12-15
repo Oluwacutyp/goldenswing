@@ -26,7 +26,7 @@ def _pos(**kw):
     b.update(kw); return NS(**b)
 
 def test_deviation_cap_two_dollars():
-    fake=FakeMT5(point=0.001,tick_script=[(2000.0,2100.0,0)])
+    fake=FakeMT5(point=0.001,digits=3,tick_script=[(2099.0,2100.0,0)])
     sent=_script(fake,_res(price=2100.0))
     MT5Executor(fake).place_order(_req(stop_loss=1900.0,take_profit=2200.0,entry_ref=2100.0))
     assert sent and sent[0]["deviation"]<=2000

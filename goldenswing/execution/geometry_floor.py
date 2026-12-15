@@ -83,6 +83,14 @@ MIN_TARGET_ATR = 1.00
 # trade geometry; see execution/funnel.py).
 GEOMETRY_REASON_CODE = "risk.geometry"
 
+# Price/ATR magnitude envelope (order4a): the executor's
+# [_PRICE_MIN, 1e7] — entry 10000001 / target 1e308 passed
+# the floor on ratio arithmetic alone.
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+# Declared-target bound: 100 rungs passed; a ladder is short.
+_MAX_TARGETS = 64
+
 
 @dataclass(frozen=True)
 class GeometryAssessment:
@@ -100,9 +108,62 @@ class GeometryAssessment:
     range_x: float | None = None
     detail: str = ""
 
+    def __post_init__(self):
+        # Forged gate result (order4a, friction shape):
+        # GeometryAssessment(refused=False) with no/epsilon/
+        # below-floor measurements read as a pass at every
+        # consumer checking .refused, and refused=0/"false"
+        # was not the exact bool the contract promises.  A
+        # pass must carry consistent measurements at/above
+        # both floors; anything else is a refusal.  A
+        # refusal's journaled fields are finite-or-absent.
+        for name in ("inv_distance", "tgt_distance",
+                     "range_distance", "atr", "inv_x", "tgt_x",
+                     "range_x"):
+            object.__setattr__(
+                self, name, _finite(getattr(self, name)))
+        if not isinstance(self.detail, str):
+            object.__setattr__(self, "detail", "")
+        object.__setattr__(self, "detail", self.detail[:500])
+        if self.refused is True:
+            return
+        atr, inv_d, inv_x = self.atr, self.inv_distance, self.inv_x
+        tgt_d, tgt_x = self.tgt_distance, self.tgt_x
+        rng_d, rng_x = self.range_distance, self.range_x
+
+        def _consistent(dist, x):
+            return dist is not None and x is not None \
+                and _PRICE_MIN <= dist <= _PRICE_MAX \
+                and abs(x - dist / atr) <= 1e-6 * max(1.0, x)
+
+        ok = self.refused is False and atr is not None \
+            and _PRICE_MIN <= atr <= _PRICE_MAX \
+            and inv_x is not None and inv_x >= MIN_INVALIDATION_ATR \
+            and _consistent(inv_d, inv_x)
+        if ok and tgt_d is None and tgt_x is None:
+            # No declared target: range is the invalidation leg.
+            ok = rng_d is not None and rng_x is not None \
+                and abs(rng_d - inv_d) <= 1e-6 * max(1.0, inv_d) \
+                and abs(rng_x - inv_x) <= 1e-6 * max(1.0, inv_x)
+        elif ok:
+            ok = tgt_x is not None and tgt_x >= MIN_TARGET_ATR \
+                and _consistent(tgt_d, tgt_x) \
+                and rng_d is not None and rng_x is not None \
+                and abs(rng_d - (inv_d + tgt_d)) \
+                <= 1e-6 * max(1.0, rng_d) \
+                and abs(rng_x - (inv_x + tgt_x)) \
+                <= 1e-6 * max(1.0, rng_x)
+        if not ok:
+            object.__setattr__(self, "refused", True)
+            if not self.detail:
+                object.__setattr__(
+                    self, "detail",
+                    "geometry floor: inconsistent/forged "
+                    "assessment — fail closed, no order")
+
     @property
     def reason_code(self) -> str | None:
-        return GEOMETRY_REASON_CODE if self.refused else None
+        return GEOMETRY_REASON_CODE if self.refused is True else None
 
 
 def _finite(value) -> float | None:
@@ -114,14 +175,22 @@ def _finite(value) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001 - hostile __float__
         return None
     return out if math.isfinite(out) else None
 
 
 def _price(value) -> float | None:
     out = _finite(value)
-    return out if out is not None and out > 0 else None
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
+
+
+def _safe_repr(value) -> str:
+    try:
+        return repr(value)[:80]
+    except Exception:  # noqa: BLE001 - hostile __repr__
+        return f"<{type(value).__name__}>"
 
 
 def _direction(value) -> int:
@@ -150,6 +219,10 @@ def _nearest_target(targets, entry: float, direction: int):
         seq = list(targets)
     except TypeError:
         seq = [targets]
+    except Exception:  # noqa: BLE001 - hostile iterable
+        return None, "corrupt"
+    if len(seq) > _MAX_TARGETS:
+        return None, "corrupt"
     if not seq:
         return None, "none"
     vals = [_price(t) for t in seq]
@@ -178,19 +251,33 @@ def assess_geometry(*, entry, invalidation, targets=None,
     inv_f = _price(invalidation)
     atr_f = _finite(atr)
     d = _direction(direction)
-    if entry_f is None or inv_f is None or atr_f is None or d == 0:
+    if entry_f is None or inv_f is None or atr_f is None or d == 0 \
+            or atr_f > _PRICE_MAX:
         return GeometryAssessment(
             refused=True, atr=atr_f,
             detail="geometry floor: entry/invalidation/atr/direction "
-                   f"not measurable (entry={entry!r}, "
-                   f"invalidation={invalidation!r}, atr={atr!r}, "
-                   f"direction={direction!r}) — fail closed, no order")
+                   f"not measurable (entry={_safe_repr(entry)}, "
+                   f"invalidation={_safe_repr(invalidation)}, "
+                   f"atr={_safe_repr(atr)}, "
+                   f"direction={_safe_repr(direction)}) — fail "
+                   "closed, no order")
     if atr_f <= 0:
         return GeometryAssessment(
             refused=True, atr=atr_f,
             detail=f"geometry floor: ATR not positive ({atr_f}) — "
                    "no volatility unit to measure geometry "
                    "against, no order")
+    if atr_f < _PRICE_MIN or atr_f <= entry_f * 1e-5:
+        # Epsilon ATR (order4a, friction shape): atr=1e-12
+        # against a 10-point stop minted inv_x=1e13 and
+        # passed — the volatility unit itself inside quote
+        # precision measures nothing.  Relative floor like
+        # the friction gate (1e-5 of entry = 0.037 on gold).
+        return GeometryAssessment(
+            refused=True, atr=atr_f,
+            detail=f"geometry floor: epsilon ATR ({atr_f:g} vs "
+                   f"entry {entry_f:g}) — no measurable "
+                   "volatility unit, no order")
     inv_signed = (entry_f - inv_f) * d
     if not math.isfinite(inv_signed):
         return GeometryAssessment(
@@ -231,6 +318,15 @@ def assess_geometry(*, entry, invalidation, targets=None,
             detail="geometry floor: a declared target is not a "
                    "positive finite price — corrupt target "
                    "geometry, no order")
+    if inv_signed < _PRICE_MIN or (
+            tgt_signed is not None
+            and 0 < tgt_signed < _PRICE_MIN):
+        return GeometryAssessment(
+            refused=True, **measured,
+            detail="geometry floor: epsilon stop/target distance "
+                   f"(invalidation {inv_signed:g}, target "
+                   f"{tgt_signed}) — inside quote precision, "
+                   "no order")
     if inv_x < MIN_INVALIDATION_ATR:
         # The refusal record carries BOTH measured legs, not
         # only the leg that tripped first.
@@ -297,11 +393,12 @@ def floor_verdict_line(geo: GeometryAssessment) -> str:
         f"(floor {MIN_INVALIDATION_ATR:.2f}x ATR), "
         f"target {_x_text(geo.tgt_x)} "
         f"(floor {MIN_TARGET_ATR:.2f}x ATR)")
-    if geo.refused:
+    if geo.refused is not False:
+        detail = geo.detail if isinstance(geo.detail, str) else ""
         return (f"Refused — geometry floor: {legs}; the "
                 f"stop/target fits inside normal bar noise, "
                 f"no order ({GEOMETRY_REASON_CODE}). "
-                f"{geo.detail}")
+                f"{detail}")
     return f"Geometry floor passed: {legs}."
 
 
@@ -313,9 +410,11 @@ def floor_verdict_block(geo: GeometryAssessment) -> dict:
     target/ATR against their floors."""
     return {
         "reason_code": geo.reason_code,
-        "verdict": "refused" if geo.refused else "passed",
+        "verdict": "refused" if geo.refused is not False
+                   else "passed",
         "line": floor_verdict_line(geo),
-        "detail": geo.detail,
+        "detail": geo.detail if isinstance(geo.detail, str)
+                   else "",
         "atr": _clean(geo.atr),
         "invalidation_distance": _clean(geo.inv_distance),
         "target_distance": _clean(geo.tgt_distance),

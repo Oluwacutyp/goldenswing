@@ -36,6 +36,7 @@ Two rules the case forced, enforced here:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from ..v2_confluence.engine import Factor, dedupe_cross_category
@@ -72,7 +73,14 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
     evidence.  Unknown pieces pass through as their own "other"
     group (never silently dropped, never double-counted).
     """
-    pieces = [str(p) for p in (pieces or [])]
+    # Junk shape is no evidence (order4a): a bare string
+    # iterated into per-character "pieces", None/123 minted
+    # "None"/"123" groups.  Only a bounded list/tuple of
+    # bounded names counts.
+    if not isinstance(pieces, (list, tuple)):
+        return []
+    pieces = [p for p in pieces[:256]
+              if isinstance(p, str) and 0 < len(p) <= 128]
     groups: list[EvidenceGroup] = []
     directional = sorted(set(pieces) & set(DIRECTIONAL_GROUP))
     if directional:
@@ -147,42 +155,177 @@ def assess_opportunity(*, playbook: str, direction: int,
     from .consolidated_desk import DeskProposal, classify_trade_risk
     from .conviction import first_touch_validated
 
-    conv = conviction_for(playbook, session, regime)
-    evidence = deduplicate_evidence(confluence_pieces or [])
-    factors = list(v2_factors or [])
-    survivors, merged = dedupe_cross_category(factors)
+    # Validation (order4a): junk geometry/direction/playbook/
+    # confirmation flags assessed "ready" (direction=0/2/True/
+    # "1", entry NaN/inf/string, wrong-side stops/targets,
+    # lower_tf_confirmed="false" truthy past the hold), and
+    # direction=NaN raised.  An unreadable opportunity is
+    # "invalidated" with sanitized fields — never ready,
+    # never a raise.  Legitimate absences stay legitimate:
+    # invalidation=0 (level unknown) and targets=[]/None
+    # (targetless ladder) do not invalidate.
+    def _price(v):
+        if isinstance(v, (bool, str, bytes)):
+            return None
+        try:
+            f = float(v)
+        except Exception:  # noqa: BLE001 - hostile __float__
+            return None
+        return f if math.isfinite(f) and 1e-4 <= f <= 1e7 else None
+
+    def _name(v):
+        return v if isinstance(v, str) and 0 < len(v.strip()) <= 128 \
+            and "\x00" not in v else None
+
+    problems: list[str] = []
+    pb = _name(playbook)
+    if pb is None:
+        problems.append("playbook is not a bounded name")
+        pb = "invalid"
+    d = direction if isinstance(direction, int) \
+        and not isinstance(direction, bool) \
+        and direction in (1, -1) else 0
+    if d == 0:
+        problems.append("direction is not exactly +/-1")
+    entry_f = _price(entry)
+    if entry_f is None:
+        problems.append("entry is not a finite positive price")
+        entry_f = 0.0
+    stop_f = _price(broker_stop)
+    if stop_f is None:
+        problems.append("broker_stop is not a finite positive price")
+        stop_f = 0.0
+    inv_f = 0.0
+    _inv_absent = invalidation is None or (
+        isinstance(invalidation, (int, float))
+        and not isinstance(invalidation, bool)
+        and invalidation == 0)
+    if not _inv_absent:
+        inv_read = _price(invalidation)
+        if inv_read is None:
+            problems.append(
+                "invalidation is not a finite positive price")
+        else:
+            inv_f = inv_read
+    if d and entry_f and stop_f \
+            and (entry_f - stop_f) * d <= entry_f * 1e-5:
+        problems.append("broker_stop wrong side of / epsilon-close "
+                        "to entry")
+    if d and entry_f and inv_f \
+            and (entry_f - inv_f) * d <= 0:
+        problems.append("invalidation wrong side of entry")
+    targets_f: list[float] = []
+    if targets is not None:
+        if not isinstance(targets, (list, tuple)) \
+                or len(targets) > 64:
+            problems.append("targets is not a short list of prices")
+        else:
+            for t in targets:
+                tf = _price(t)
+                if tf is None:
+                    problems.append(
+                        "a target is not a finite positive price")
+                    break
+                if d and entry_f \
+                        and (tf - entry_f) * d <= entry_f * 1e-5:
+                    problems.append(
+                        "a target is wrong side of / epsilon-close "
+                        "to entry")
+                    break
+                targets_f.append(tf)
+    for flag_name, flag in (
+            ("first_touch_declared", first_touch_declared),
+            ("lower_tf_confirmed", lower_tf_confirmed),
+            ("lower_tf_measured", lower_tf_measured)):
+        if not isinstance(flag, bool):
+            problems.append(f"{flag_name} is not an exact bool")
+    session_s = _name(session) or "unknown"
+    regime_s = _name(regime) or "unknown"
+
+    try:
+        conv = conviction_for(pb, session_s, regime_s)
+    except Exception:  # noqa: BLE001 - unmeasured, never a crash
+        conv = None
+    if not isinstance(conv, dict):
+        conv = None
+    evidence = deduplicate_evidence(confluence_pieces)
+    factors = [f for f in v2_factors[:256]
+               if isinstance(f, Factor)] \
+        if isinstance(v2_factors, (list, tuple)) else []
+    try:
+        survivors, merged = dedupe_cross_category(factors)
+    except Exception:  # noqa: BLE001 - junk factors, no evidence
+        survivors, merged = [], []
+    merged = [str(m)[:500] for m in merged[:64]] \
+        if isinstance(merged, (list, tuple)) else []
+
     # Risk: the desk's classifier, from the grounded factors —
-    # never from the conviction score.  The proposal carries the
-    # neutral defaults for the factors the caller did not measure;
-    # the caller may pass risk_reasons to override the class.
-    if risk_reasons is None:
-        _tp1 = (targets or [entry])[0]
+    # never from the conviction score.  A caller-supplied
+    # class/reasons can only RAISE severity, never mint a LOW
+    # the classifier would not give (order4a forge:
+    # risk_class="LOW", risk_reasons=[] over HIGH geometry
+    # stood verbatim; a junk class rode through as-is).
+    _severity = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+    try:
         _proposal = DeskProposal(
-            playbook=playbook, direction=int(direction),
-            entry=float(entry), stop=float(broker_stop),
-            tp1=float(_tp1))
-        _assessment = classify_trade_risk(_proposal)
-        risk_class = _assessment.risk_class
-        risk_reasons = list(_assessment.factors)
+            playbook=pb, direction=d, entry=entry_f, stop=stop_f,
+            tp1=targets_f[0] if targets_f else None,
+            tp2=targets_f[1] if len(targets_f) > 1 else None,
+            tp3=targets_f[2] if len(targets_f) > 2 else None)
+        _classified = classify_trade_risk(_proposal)
+        class_f = _classified.risk_class \
+            if _classified.risk_class in _severity else "HIGH"
+        reasons_f = [r for r in _classified.factors
+                     if isinstance(r, str)][:64]
+    except Exception:  # noqa: BLE001 - unreadable risk is HIGH
+        class_f, reasons_f = "HIGH", ["degenerate_geometry"]
+    if risk_reasons is not None or risk_class != "MEDIUM":
+        supplied_reasons = None
+        if isinstance(risk_reasons, (list, tuple)) \
+                and len(risk_reasons) <= 64 and all(
+                    isinstance(r, str) and 0 < len(r) <= 500
+                    for r in risk_reasons):
+            supplied_reasons = list(risk_reasons)
+        if risk_class not in _severity or supplied_reasons is None:
+            class_f = "HIGH"
+            reasons_f = reasons_f + ["unreadable_risk_record"]
+        else:
+            if _severity[risk_class] > _severity[class_f]:
+                class_f = risk_class
+            for r in supplied_reasons:
+                if r not in reasons_f:
+                    reasons_f.append(r)
+    if problems:
+        class_f = "HIGH"
+        reasons_f = reasons_f + problems
+
     # Entry decision: confirmation first, always — but only when
     # the lower TFs were actually measured.  Unmeasured lower TFs
-    # (absent frames) mean there is nothing to wait for.
-    if (not lower_tf_measured or lower_tf_confirmed
+    # (absent frames) mean there is nothing to wait for.  Junk
+    # geometry/flags invalidate outright (above).
+    if problems:
+        entry_decision = "invalidated"
+    elif (not lower_tf_measured or lower_tf_confirmed
             or first_touch_declared
-            and first_touch_validated(playbook, session, regime)):
+            and first_touch_validated(pb, session_s, regime_s)):
         entry_decision = "ready"
     else:
         entry_decision = "wait_for_confirmation"
+    conv_score = conv.get("score") if conv else None
+    if isinstance(conv_score, bool) \
+            or not isinstance(conv_score, (int, float)) \
+            or not math.isfinite(conv_score):
+        conv_score = None
     return OpportunityAssessment(
-        playbook=playbook, direction=int(direction),
-        entry=float(entry), invalidation=float(invalidation),
-        broker_stop=float(broker_stop),
-        targets=[float(t) for t in (targets or [])],
-        conviction=(conv["score"] if conv else None),
+        playbook=pb, direction=d,
+        entry=entry_f, invalidation=inv_f,
+        broker_stop=stop_f,
+        targets=targets_f,
+        conviction=conv_score,
         conviction_evidence=conv,
-        risk_class=risk_class,
-        risk_reasons=list(risk_reasons or []),
+        risk_class=class_f,
+        risk_reasons=reasons_f,
         entry_decision=entry_decision,
         evidence=evidence,
         independent_factors=len(survivors),
-        merged_notes=list(merged))
+        merged_notes=merged)

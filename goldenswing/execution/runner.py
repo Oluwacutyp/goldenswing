@@ -77,6 +77,71 @@ def _env_flag(name: str, default: bool) -> bool:
     return default
 
 
+def _exact_int(value) -> int | None:
+    """Exact int (numpy integers included), never bool/float/str."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, np.integer):
+        return int(value)
+    return None
+
+
+def _valid_score(value) -> float | None:
+    """A producer score: finite number in [0, 100], else None.
+    NaN/inf/huge/string/bool scores compared False against the
+    floor (or raised) and emitted (order4a)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float, np.integer,
+                                      np.floating)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and 0.0 <= f <= 100.0 else None
+
+
+def _score_floor(value, default: float = 60.0) -> float:
+    f = _valid_score(value)
+    return f if f is not None else default
+
+
+def _signal_ok(signal, *, bar_t: int | None = None,
+               n_bars: int | None = None) -> bool:
+    """Signal identity gate before emit/execute (order4a):
+    exact direction +/-1, valid score, exact index — at the
+    current bar when the loop knows it (stale/future signals
+    emitted and dispatched), inside the frame when known.
+    Attribute reads that raise are unreadable, never a crash."""
+    try:
+        direction = _exact_int(getattr(signal, "direction", None))
+        score = _valid_score(getattr(signal, "score", None))
+        index = _exact_int(getattr(signal, "index", None))
+    except Exception:  # noqa: BLE001 - unreadable signal
+        return False
+    if direction not in (1, -1) or score is None or index is None:
+        return False
+    if index < 0:
+        return False
+    if bar_t is not None and index != bar_t:
+        return False
+    return n_bars is None or index < n_bars
+
+
+def _dispatch_ok(result) -> bool:
+    """True only when a dispatch actually placed: the registry
+    reports handled=True even for a handler refusal (the reply
+    text carries it — ⛔ refused vs ✅/📄 placed).  Counting
+    handled alone counted refusals as executed (order4a)."""
+    try:
+        if getattr(result, "handled", None) is not True:
+            return False
+        message = getattr(result, "message", "")
+    except Exception:  # noqa: BLE001 - unreadable result
+        return False
+    return isinstance(message, str) \
+        and message.startswith(("✅", "📄"))
+
+
 _log = logging.getLogger(__name__)
 
 DATA_DIR = REPO_ROOT / "data"
@@ -128,15 +193,28 @@ class ForecasterScorer:
             return None, f"forecaster bundle could not be loaded: {exc}"
 
     def note_for(self, signal) -> ForecastNote | None:
-        dname = "up" if signal.direction == 1 else "dn"
-        series = self.probs[dname]
-        t = signal.index
-        if t >= len(series) or not np.isfinite(series[t]):
+        # Exact direction/index (order4a): direction=0/"junk"
+        # read as "dn", index=-1 wrapped to the last bar, and
+        # bool/float/NaN indices raised into the emit path.
+        try:
+            direction = _exact_int(getattr(signal, "direction", None))
+            t = _exact_int(getattr(signal, "index", None))
+        except Exception:  # noqa: BLE001 - unreadable signal
             return None
-        p = float(series[t])
+        if direction not in (1, -1) or t is None:
+            return None
+        try:
+            series = self.probs["up" if direction == 1 else "dn"]
+            if t < 0 or t >= len(series):
+                return None
+            p = float(series[t])
+        except Exception:  # noqa: BLE001 - unreadable series
+            return None
+        if not math.isfinite(p) or not 0.0 <= p <= 1.0:
+            return None
         finite = series[np.isfinite(series)]
         rank = float((finite <= p).mean() * 100.0) if len(finite) else 0.0
-        word = "up" if signal.direction == 1 else "down"
+        word = "up" if direction == 1 else "down"
         return ForecastNote(
             prob_direction=p, rank_pct=rank,
             text=f"ensemble 3-day big-{word}-move prob")
@@ -229,10 +307,19 @@ class RunnerConfig:
                   f"{self.min_gap_bars!r} invalid — default 0 stands",
                   flush=True)
             self.min_gap_bars = 0
-        # Booleans: a string "false" is truthy — the word must
-        # mean the word (auto_execute="false" used to execute).
-        for _attr, _default in (("auto_execute", False),
-                                ("use_confluence", True),
+        # auto_execute is exact-bool only (order4a): the env
+        # path already parses words into real bools; a string/
+        # int/NaN reaching validate is a corrupt shape, and
+        # the safe reading is the False default — never an
+        # execution the owner did not exactly switch on.
+        if not isinstance(self.auto_execute, bool):
+            print(f"RunnerConfig: auto_execute="
+                  f"{self.auto_execute!r} invalid — default "
+                  f"False stands", flush=True)
+            self.auto_execute = False
+        # Other booleans: a string "false" is truthy — the word
+        # must mean the word.
+        for _attr, _default in (("use_confluence", True),
                                 ("hierarchy_required", False)):
             _val = getattr(self, _attr)
             if isinstance(_val, bool):
@@ -564,6 +651,18 @@ class LiveRunner:
         the paper loop uses it to paper-trade the sleeves while the
         anchor stays shadow (alert + journal, no fill).
         """
+        self._last_dispatch_ok = False
+        # Signal gate (order4a): a signal carrying score/index/
+        # direction must carry valid ones — junk never emits or
+        # dispatches.  (Loops additionally pin index == bar.)
+        try:
+            _present = [a for a in ("score", "index", "direction")
+                        if hasattr(signal, a)]
+            _n = len(df) if df is not None else None
+        except Exception:  # noqa: BLE001 - unreadable signal/frame
+            return None
+        if _present and not _signal_ok(signal, n_bars=_n):
+            return None
         note = scorer.note_for(signal) if scorer is not None else None
         alert = self.service.process(
             df, state, signal, instrument=self.cfg.instrument,
@@ -587,11 +686,17 @@ class LiveRunner:
             alert.alert_id, phase=self._phase_of(state),
             playbook=playbook_of(state, signal.kind),
             forecaster_prob=prob, forecaster_rank=rank)
-        if auto_dispatch if auto_dispatch is not None \
-                else self.cfg.auto_execute:
-            self.registry.dispatch(
+        # Exact bool only (order4a): auto_dispatch="false"/1/
+        # NaN and a junk cfg.auto_execute all dispatched on
+        # truthiness.  Only True dispatches; junk never does
+        # and never falls back to the cfg switch.
+        _dispatch = auto_dispatch if auto_dispatch is not None \
+            else getattr(self.cfg, "auto_execute", False)
+        if _dispatch is True:
+            result = self.registry.dispatch(
                 make_callback_data(AlertAction.EXECUTE, alert.alert_id),
                 self._alerts, owner_ok=True)
+            self._last_dispatch_ok = _dispatch_ok(result)
         return alert
 
     @staticmethod
@@ -652,11 +757,24 @@ class LiveRunner:
         for pb in self._get_playbooks():
             if not pb.live:
                 continue
+            _threshold = _valid_score(
+                getattr(pb, "live_threshold", None))
+            if _threshold is None:
+                continue
             for sc in rep.scored.get(pb.name, []):
-                c = sc.candidate
-                if c.base_score >= pb.live_threshold:
-                    signals.setdefault(c.signal_index, []).append(
-                        (pb, sc, c.outcome.signal))
+                try:
+                    c = sc.candidate
+                    base = _valid_score(c.base_score)
+                    sig_index = _exact_int(c.signal_index)
+                    sig = c.outcome.signal
+                except Exception:  # noqa: BLE001,S112 - junk candidate
+                    continue
+                if base is None or sig_index is None \
+                        or not 0 <= sig_index < len(df):
+                    continue
+                if base >= _threshold:
+                    signals.setdefault(sig_index, []).append(
+                        (pb, sc, sig))
 
         scorer, why = _load_scorer(
             self.cfg.forecast_bundle_path, states)
@@ -664,20 +782,25 @@ class LiveRunner:
 
         # rehearsal: bar-by-bar through alert -> risk -> executor -> journal
         n_alerts = n_exec = 0
+        _floor = _score_floor(getattr(self.cfg, "min_score", None))
         for t in range(len(df)):
             self.paper.advance(self._bar_of(df, t))
             for pb, sc, sig in signals.get(t, []):
-                if sig.score < self.cfg.min_score:
+                if not _signal_ok(sig, bar_t=t):
+                    continue
+                if _valid_score(sig.score) < _floor:
                     continue
                 if self.paper.positions():
                     continue  # one position at a time, like live
+                # _emit_alert auto-dispatches when auto_execute
+                # is exactly True — dispatching again here sent
+                # every EXECUTE twice (order4a), and n_exec
+                # counted refusals as executions.
                 alert = self._emit_alert(df, states[t], sig, None, scorer)
                 if alert is None:
                     continue
                 n_alerts += 1
-                if self.cfg.auto_execute:
-                    # risk -> executor (via the callback handler path)
-                    self.registry.dispatch(make_callback_data(AlertAction.EXECUTE, alert.alert_id), self._alerts, owner_ok=True)
+                if getattr(self, "_last_dispatch_ok", False) is True:
                     n_exec += 1
         perf = self.journal.performance().aggregate()
         return {
@@ -1114,9 +1237,12 @@ class LiveRunner:
             return
         self.journal.log_note(
             f"{prefix}: below score floor "
-            + ", ".join(f"{name} score={score:.0f}"
-                        for name, score in below_floor)
-            + f" (floor={floor:.0f}, bar={bar_t} {bar_ts})")
+            + ", ".join(
+                f"{name} score="
+                f"{_valid_score(score) or 0:.0f}"
+                for name, score in below_floor)
+            + f" (floor={_score_floor(floor):.0f}, "
+              f"bar={bar_t} {bar_ts})")
 
     def _paper_loop_bar(self, df, t: int, playbooks, engine, peers,
                         exec_set: set, score_floor: float,
@@ -1151,21 +1277,37 @@ class LiveRunner:
             verdict = self._hierarchy_verdict_for_bar(
                 df, t, states, stack, qm_touch)
         hierarchy_unavailable = stack is None \
-            and self.cfg.hierarchy_required
+            and bool(getattr(self.cfg, "hierarchy_required", False))
         if self.paper.positions():
             return  # one position at a time, like live
+        # Junk floor/gap sanitize to the cfg floor / no gap
+        # (order4a: score_floor="junk" raised on comparison,
+        # NaN floor admitted everything).
+        score_floor = _score_floor(
+            score_floor,
+            _score_floor(getattr(self.cfg, "min_score", None)))
+        _gap = _exact_int(signal_gap_bars)
+        signal_gap_bars = _gap if _gap is not None and _gap >= 0 else 0
         below_floor: list[tuple[str, float]] = []
         for pb in playbooks:
             sigs = pb.live_signal(states, t, df) or []
             for sig in sigs:
-                if sig.score < score_floor:
+                if not _signal_ok(sig, bar_t=t):
+                    stats["gated"] = stats.get("gated", 0) + 1
+                    self.journal.log_note(
+                        f"paper loop: {pb.name} signal gated: "
+                        "unreadable/stale signal identity")
+                    continue
+                if _valid_score(sig.score) < score_floor:
                     # Never silent: a below-floor emission is a real
                     # evaluation outcome. Collected and logged once
                     # per bar below (aggregated, not per-signal spam).
-                    below_floor.append((pb.name, sig.score))
+                    below_floor.append(
+                        (pb.name, _valid_score(sig.score)))
                     continue
-                if sig.index - last_sig_bar.get(pb.name, -10 ** 9) \
-                        < signal_gap_bars:
+                _prev = _exact_int(last_sig_bar.get(pb.name))
+                if sig.index - (_prev if _prev is not None
+                                else -10 ** 9) < signal_gap_bars:
                     continue
                 if hierarchy_unavailable:
                     stats["gated"] += 1
@@ -1205,15 +1347,26 @@ class LiveRunner:
                 stats["signals"] += 1
                 stats["alerts"] += 1
                 tag = "PAPER" if auto else "SHADOW"
-                if auto:
+                # Executed counts only an ok dispatch outcome
+                # (order4a: a handler refusal counted as a fill).
+                if auto and getattr(
+                        self, "_last_dispatch_ok", False) is True:
                     stats["executed"] += 1
-                else:
+                elif not auto:
                     stats["shadow"] += 1
+                _conf = _valid_score(conf)
+                _entry = sig.entry_ref if isinstance(
+                    sig.entry_ref, (int, float)) \
+                    and math.isfinite(sig.entry_ref) else 0.0
+                _inv = sig.invalidation if isinstance(
+                    sig.invalidation, (int, float)) \
+                    and math.isfinite(sig.invalidation) else 0.0
                 self.journal.log_note(
                     f"paper loop [{tag}] {pb.name} "
                     f"{'+' if sig.direction > 0 else '-'}1 "
-                    f"score={sig.score:.0f} conf={conf:.0f} "
-                    f"entry~{sig.entry_ref:.1f} stop~{sig.invalidation:.1f} "
+                    f"score={_valid_score(sig.score):.0f} "
+                    f"conf={_conf if _conf is not None else 0:.0f} "
+                    f"entry~{_entry:.1f} stop~{_inv:.1f} "
                     f"factors={'+'.join(notes) if notes else '-'}"
                     + (f" hierarchy: D1 {verdict['bias_d1']:+d} / H4 "
                        f"{verdict['bias_h4']:+d} / "
@@ -1247,12 +1400,16 @@ class LiveRunner:
             self.cfg.forecast_bundle_path, states)
         self.forecaster_note = why
 
-        signals = {s.index: s for s in self.detector.scan(states)}
+        signals = {}
+        for s in self.detector.scan(states):
+            if _signal_ok(s, n_bars=len(df)):
+                signals[s.index] = s
         n_alerts = 0
+        _floor = _score_floor(getattr(self.cfg, "min_score", None))
         for t in range(len(df)):
             self.paper.advance(self._bar_of(df, t))
             sig = signals.get(t)
-            if sig is None or sig.score < self.cfg.min_score:
+            if sig is None or _valid_score(sig.score) < _floor:
                 continue
             if self._emit_alert(df, states[t], sig, fsets, scorer) is not None:
                 n_alerts += 1
@@ -1403,14 +1560,26 @@ class LiveRunner:
                             continue
                         sigs = pb.live_signal(states, t, closed) or []
                         for sig in sigs:
-                            if sig.score < self.cfg.min_score:
+                            if not _signal_ok(sig, bar_t=t):
+                                self.journal.log_note(
+                                    f"live loop: {pb.name} signal "
+                                    "gated: unreadable/stale "
+                                    "signal identity")
+                                continue
+                            _floor = _score_floor(
+                                getattr(self.cfg, "min_score", None))
+                            if _valid_score(sig.score) < _floor:
                                 # Never silent: same treatment the paper
                                 # loop got (bugs phase) — collected and
                                 # logged once per bar below.
-                                below_floor.append((pb.name, sig.score))
+                                below_floor.append(
+                                    (pb.name, _valid_score(sig.score)))
                                 continue
+                            _gap = _exact_int(getattr(
+                                self.cfg, "min_gap_bars", 0))
                             if sig.index - last_signal_bar \
-                                    < self.cfg.min_gap_bars:
+                                    < (_gap if _gap is not None
+                                       and _gap >= 0 else 0):
                                 continue
                             ok, reason = engine.gate_paper_signal(
                                 pb, sig, ctx)
@@ -1561,9 +1730,15 @@ class LiveRunner:
                 manager.on_bar(bar, closed)
                 state = states[t]
                 sig = self.detector.evaluate(state)
-                if sig is not None and sig.score >= self.cfg.min_score \
+                _gap = _exact_int(getattr(
+                    getattr(self.detector, "cfg", None),
+                    "min_gap", 0))
+                if sig is not None and _signal_ok(sig, bar_t=t) \
+                        and _valid_score(sig.score) >= _score_floor(
+                            getattr(self.cfg, "min_score", None)) \
                         and sig.index - last_signal_bar \
-                        >= self.detector.cfg.min_gap:
+                        >= (_gap if _gap is not None
+                            and _gap >= 0 else 0):
                     last_signal_bar = sig.index
                     scorer = self._live_scorer(states)
                     self._emit_alert(closed, state, sig, fsets, scorer)

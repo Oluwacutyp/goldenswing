@@ -10,6 +10,7 @@ minimal 'GS' if the terminal ever rejects a comment again, so a
 comment shape never kills a qualified trade.
 """
 import re
+import time
 from types import SimpleNamespace
 
 from mt5_fakes import FakeMT5 as _SharedFakeMT5
@@ -29,7 +30,7 @@ class FakeMT5(_SharedFakeMT5):
 
     def symbol_info_tick(self, symbol):
         return SimpleNamespace(ask=3681.87, bid=3681.63,
-                               time=1765709700)
+                               time=int(time.time()))
 
 
 def _request(**kw):

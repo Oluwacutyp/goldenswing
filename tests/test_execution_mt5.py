@@ -4,6 +4,7 @@ No real terminal exists here and none is pretended: the fake records
 the requests the executor builds, so request construction, filling
 -mode fallback and sizing inputs are verified — not live fills.
 """
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ class FakeMT5(_SharedFakeMT5):
                                login=555001)
 
     def symbol_info_tick(self, symbol):
-        return SimpleNamespace(ask=2000.30, bid=2000.00, time=1700000000)
+        return SimpleNamespace(ask=2000.30, bid=2000.00, time=int(time.time()))
 
     def order_send(self, request):
         if isinstance(request, dict) \

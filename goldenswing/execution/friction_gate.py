@@ -48,6 +48,13 @@ FRICTION_RATIO_LIMIT = 0.10
 # Dedicated reason code (funnel taxonomy category 8).
 FRICTION_REASON_CODE = "risk.friction"
 
+# Absolute epsilon/tiny-price floor (order4a): prices, spreads
+# and stop distances below 1e-4 are sub-point junk on this
+# instrument (gold point 0.001; the executor's _PRICE_MIN).
+# A 0.001 entry with a 1e-6 spread passed the ratio test at
+# 0.01 — cost/risk arithmetic on numbers inside quote noise.
+_EPSILON_FLOOR = 1e-4
+
 
 @dataclass(frozen=True)
 class FrictionAssessment:
@@ -78,9 +85,15 @@ class FrictionAssessment:
             return
         spread, stop, ratio = (self.spread_price,
                                self.stop_distance, self.ratio)
+        # Epsilon floors too (order4a): a forged spread 1e-6 /
+        # stop 1e-5 at ratio 0.10 was internally consistent and
+        # passed — both legs below the 1e-4 price floor (the
+        # executor's _PRICE_MIN; below one gold point) are
+        # quote-precision junk, never a measured cost.
         ok = self.refused is False and spread is not None \
             and stop is not None and ratio is not None \
-            and spread > 0 and stop > 0 \
+            and spread >= _EPSILON_FLOOR \
+            and stop >= _EPSILON_FLOOR \
             and 0 < ratio <= FRICTION_RATIO_LIMIT \
             and abs(ratio - spread / stop) <= 1e-6 * max(1.0, ratio)
         if not ok:
@@ -131,7 +144,8 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     entry_f = _finite(entry)
     stop_f = _finite(stop)
     if entry_f is None or stop_f is None \
-            or entry_f <= 0 or stop_f <= 0 \
+            or entry_f < _EPSILON_FLOOR \
+            or stop_f < _EPSILON_FLOOR \
             or entry_f > 1e7 or stop_f > 1e7:
         # Magnitude too (size4c): entry=1e308/stop=9e307 with a
         # 1.0 spread passed at ratio ~0 — corrupt prices are not
@@ -219,15 +233,17 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     # against a 0.02 stop.  1e-5 of entry is 0.037 on gold:
     # below the real ~0.20+ spread and any real stop, above
     # quote-precision junk, and it scales by instrument price.
-    _floor = entry_f * 1e-5
-    if stop_distance <= _floor or spread < _floor:
+    _floor = max(entry_f * 1e-5, _EPSILON_FLOOR)
+    if stop_distance < _floor or spread < _floor \
+            or stop_distance <= entry_f * 1e-5:
         return FrictionAssessment(
             refused=True, spread_price=spread,
             stop_distance=stop_distance, ratio=ratio,
             detail=f"friction gate: epsilon geometry (spread "
                    f"{spread:g}, stop distance "
-                   f"{stop_distance:g}, floor {_floor:g} = 1e-5 "
-                   "of entry) — unmeasurable cost/risk, no order")
+                   f"{stop_distance:g}, floor {_floor:g} = max(1e-5 "
+                   "of entry, 1e-4)) — unmeasurable cost/risk, "
+                   "no order")
     return FrictionAssessment(
         refused=False, spread_price=spread,
         stop_distance=stop_distance, ratio=ratio,

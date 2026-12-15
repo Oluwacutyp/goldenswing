@@ -78,8 +78,36 @@ TERMINAL_STAGES = frozenset(
     {STAGE_FILLED, STAGE_REJECTED, STAGE_EXPIRED, STAGE_INVALIDATED})
 
 #: Stages in which a setup can still be routed / resolved.
+#: trigger_fired / execution_evaluated are mid-route, not dead:
+#: excluding them hid a firing setup from active() (order4c).
 ACTIVE_STAGES = frozenset(
-    {STAGE_DETECTED, STAGE_ARMED, STAGE_SUBMITTED})
+    {STAGE_DETECTED, STAGE_ARMED, STAGE_TRIGGER_FIRED,
+     STAGE_EVALUATED, STAGE_SUBMITTED})
+
+#: Legal transitions (order4c ordering): the lifecycle chain
+#: detected -> armed -> trigger_fired -> execution_evaluated ->
+#: order_submitted/filled, with re-arm exits (evaluated ->
+#: armed after a transient refusal, submitted -> armed after a
+#: pending cancel) and terminal exits from every active stage.
+#: Anything else (detected -> filled, armed -> submitted,
+#: backward jumps) is refused, never journaled as fact.
+_ALLOWED_TRANSITIONS = {
+    STAGE_DETECTED: frozenset(
+        {STAGE_ARMED, STAGE_REJECTED, STAGE_EXPIRED,
+         STAGE_INVALIDATED}),
+    STAGE_ARMED: frozenset(
+        {STAGE_TRIGGER_FIRED, STAGE_REJECTED, STAGE_EXPIRED,
+         STAGE_INVALIDATED}),
+    STAGE_TRIGGER_FIRED: frozenset(
+        {STAGE_EVALUATED, STAGE_REJECTED, STAGE_EXPIRED,
+         STAGE_INVALIDATED}),
+    STAGE_EVALUATED: frozenset(
+        {STAGE_ARMED, STAGE_SUBMITTED, STAGE_FILLED,
+         STAGE_REJECTED, STAGE_EXPIRED, STAGE_INVALIDATED}),
+    STAGE_SUBMITTED: frozenset(
+        {STAGE_ARMED, STAGE_FILLED, STAGE_REJECTED,
+         STAGE_EXPIRED, STAGE_INVALIDATED}),
+}
 
 #: The trigger kind for a setup, derived from its own trigger
 #: clock — ``<tf>_trigger_fire``.  There is no H1 default: the
@@ -240,6 +268,85 @@ class TrackedSetup:
                     "setup entry_zone is corrupt") from exc
             if not math.isfinite(zone):
                 raise ValueError("setup entry_zone is corrupt")
+        # Order4c validation: corrupt geometry/identity fields
+        # fail closed at construction instead of persisting and
+        # routing later (NaN target, inverted zone, junk factor
+        # types, impossible conviction all rode through).
+        if len(self.entry_zone) not in (0, 2) or (
+                len(self.entry_zone) == 2 and not (
+                    # [0, 0] is the producers' unknown-zone
+                    # sentinel, not an inverted zone.
+                    (float(self.entry_zone[0]) == 0.0
+                     and float(self.entry_zone[1]) == 0.0)
+                    or 0 < float(self.entry_zone[0])
+                    <= float(self.entry_zone[1]))):
+            raise ValueError("setup entry_zone is corrupt")
+        _targets = (self.targets.values()
+                    if isinstance(self.targets, dict)
+                    else self.targets)
+        for value in _targets:
+            if isinstance(value, (bool, str, bytes)):
+                raise TypeError("setup targets are corrupt")
+            try:
+                target = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise TypeError(
+                    "setup targets are corrupt") from exc
+            if not math.isfinite(target) or target <= 0:
+                raise ValueError("setup targets are corrupt")
+        if any(not isinstance(f, str) for f in self.factors):
+            raise TypeError("setup factors are corrupt")
+        if not isinstance(self.kind, str):
+            raise TypeError("setup kind is corrupt")
+        if self.atr < 0 or self.entry_ref < 0 \
+                or self.invalidation < 0:
+            raise ValueError("setup geometry is corrupt")
+        for name in ("formation_ts", "touch_ts", "created_ts",
+                     "last_fired_bar", "expiry_ts"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"setup {name} is corrupt")
+        if self.thesis_id is not None and (
+                not isinstance(self.thesis_id, str)
+                or not self.thesis_id.strip()):
+            raise ValueError("setup thesis_id is corrupt")
+        if self.thesis_version is not None:
+            version = _exact_int(self.thesis_version)
+            if version is None or version < 0:
+                raise ValueError("setup thesis_version is corrupt")
+            self.thesis_version = version
+        if self.sweep_index is not None:
+            sweep = _exact_int(self.sweep_index)
+            if sweep is None or sweep < 0:
+                raise ValueError("setup sweep_index is corrupt")
+            self.sweep_index = sweep
+        if self.alert_id is not None and (
+                not isinstance(self.alert_id, str)
+                or not self.alert_id.strip()):
+            raise ValueError("setup alert_id is corrupt")
+        if not 0.0 <= self.conviction_prior <= 1.0:
+            raise ValueError("setup conviction_prior is corrupt")
+        if self.conviction_log_odds is not None:
+            if isinstance(self.conviction_log_odds,
+                          (bool, str, bytes)):
+                raise TypeError("setup conviction is corrupt")
+            try:
+                log_odds = float(self.conviction_log_odds)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    "setup conviction is corrupt") from exc
+            if not math.isfinite(log_odds):
+                raise ValueError("setup conviction is corrupt")
+            self.conviction_log_odds = log_odds
+        judged = _exact_int(self.conviction_bars_judged)
+        if judged is None or judged < 0:
+            raise ValueError("setup conviction_bars_judged corrupt")
+        self.conviction_bars_judged = judged
+        if not isinstance(self.conviction_detail, str):
+            raise TypeError("setup conviction_detail is corrupt")
+        # trigger_tf must name a real clock even when an
+        # explicit trigger_kind rides along.
+        trigger_kind_for(self.trigger_tf)
         # Break aliasing with the caller's containers: later
         # mutation of the source dict/list must not rewrite
         # the persisted setup.
@@ -386,20 +493,24 @@ class SetupLifecycleStore:
             raise TypeError("register expects a TrackedSetup")
         if setup.setup_id in self._setups:
             return False
-        prior_stage = setup.stage
-        setup.stage = STAGE_DETECTED
-        setup.history.append(
+        # Order4c: the store owns a COPY — later mutation of the
+        # caller's object (targets, context, stage) must not
+        # rewrite the persisted setup, and vice versa.  The
+        # caller's stage/history still reflect registration.
+        stored = copy.deepcopy(setup)
+        stored.stage = STAGE_DETECTED
+        stored.history.append(
             {"stage": STAGE_DETECTED, "ts": ts, "detail": ""})
-        self._setups[setup.setup_id] = setup
+        self._setups[stored.setup_id] = stored
         try:
             self.save()
         except Exception:
             # A failed persist must not leave a phantom setup
             # the disk never saw (retry would read duplicate).
-            del self._setups[setup.setup_id]
-            setup.stage = prior_stage
-            setup.history.pop()
+            del self._setups[stored.setup_id]
             raise
+        setup.stage = STAGE_DETECTED
+        setup.history = copy.deepcopy(stored.history)
         return True
 
     # -- transitions ---------------------------------------------------
@@ -414,6 +525,10 @@ class SetupLifecycleStore:
         if s is None or s.stage in TERMINAL_STAGES:
             return None
         if stage not in _ALL_STAGES:
+            return None
+        if stage not in _ALLOWED_TRANSITIONS.get(s.stage, ()):
+            # Out-of-order jump (detected -> filled, backward
+            # to detected, ...): refused, state untouched.
             return None
         clean_ticket = None
         if ticket is not None:

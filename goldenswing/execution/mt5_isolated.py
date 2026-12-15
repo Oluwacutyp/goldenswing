@@ -53,9 +53,14 @@ from .executor import (
     Position,
     _finite_positive,
     _integral,
+    validate_order_request,
 )
+from .mt5 import sanitize_deviation, sanitize_magic
 from .risk import SymbolSpec
 
+# (mt5.py imports MetaTrader5 lazily, so the parent may import
+# the shared sanitizers above — one deviation/magic value on
+# both sides of the wire, never two coercions that disagree.)
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 #: Method -> seconds to wait for the worker's reply (see module doc).
@@ -553,6 +558,70 @@ class IsolatedMT5Feed:
                                {"symbol": symbol}) or [])
 
 
+def _wire_order_request(request):
+    """OrderRequest -> JSON-wire-safe OrderRequest, or a named
+    OrderResult refusal (order4 audit).  Decimal / numpy scalar
+    fields are real producer shapes the shared validator accepts
+    but json.dumps raised TypeError on — into the caller, before
+    any send.  They convert to plain float/int here; junk that
+    cannot convert (bytes, NaN Decimal, fractional magic) keeps
+    its shape for validate_order_request to refuse by name.
+    Total: a forged/raising request is a refusal, never a raise."""
+    def num(value):
+        if value is None or isinstance(value, (bool, str, bytes)):
+            return value
+        try:
+            return float(value)
+        except Exception:  # noqa: BLE001 — validator refuses it
+            return value
+
+    def integer(value):
+        converted = _integral(value)
+        return converted if converted is not None else value
+
+    try:
+        targets = getattr(request, "targets", [])
+        if type(targets).__name__ == "ndarray":
+            targets = list(targets)
+        if isinstance(targets, (list, tuple)):
+            targets = [num(t) for t in targets]
+        is_scalp = getattr(request, "is_scalp", False)
+        if type(is_scalp).__name__ == "bool_":
+            is_scalp = bool(is_scalp)
+        clean = OrderRequest(
+            symbol=getattr(request, "symbol", None),
+            direction=integer(getattr(request, "direction", None)),
+            volume=num(getattr(request, "volume", None)),
+            stop_loss=num(getattr(request, "stop_loss", None)),
+            entry_ref=num(getattr(request, "entry_ref", 0.0)),
+            take_profit=num(getattr(request, "take_profit", None)),
+            targets=targets,
+            atr=num(getattr(request, "atr", 0.0)),
+            risk_money=num(getattr(request, "risk_money", 0.0)),
+            alert_id=getattr(request, "alert_id", ""),
+            bar_index=integer(getattr(request, "bar_index", 0)),
+            magic=integer(getattr(request, "magic", 0)),
+            comment=getattr(request, "comment", ""),
+            order_kind=getattr(request, "order_kind", "market"),
+            order_price=num(getattr(request, "order_price", 0.0)),
+            is_scalp=is_scalp)
+    except Exception:  # noqa: BLE001 — unreadable request shape
+        return OrderResult(
+            False, message="order request unreadable — refused",
+            reason_code="order.invalid_request")
+    refusal = validate_order_request(clean)
+    if refusal is not None:
+        return refusal
+    try:
+        json.dumps(asdict(clean))
+    except Exception:  # noqa: BLE001 — still not wire-safe
+        return OrderResult(
+            False,
+            message="order request is not JSON-wire-safe — refused",
+            reason_code="order.invalid_request")
+    return clean
+
+
 # --------------------------------------------------------------- executor
 class IsolatedMT5Executor:
     """MT5Executor over the worker — same methods, same return shapes."""
@@ -562,10 +631,8 @@ class IsolatedMT5Executor:
                  worker_mt5_module: str | None = None,
                  worker_mt5_kwargs: dict | None = None,
                  on_native_kill=None, marker_path=None) -> None:
-        dev = _integral(deviation)
-        self.deviation = dev if dev is not None and dev >= 0 else 20
-        mg = _integral(magic)
-        self.magic = mg if mg is not None and mg >= 0 else 260101
+        self.deviation = sanitize_deviation(deviation)
+        self.magic = sanitize_magic(magic)
         self.client = client or _WorkerClient(
             worker_mt5_module=worker_mt5_module,
             worker_mt5_kwargs=worker_mt5_kwargs,
@@ -624,8 +691,20 @@ class IsolatedMT5Executor:
                            {"symbol": symbol}) or [])]
 
     def place_order(self, request: OrderRequest) -> OrderResult:
-        return OrderResult(**self._call(
-            "executor.place_order", {"request": asdict(request)}))
+        wire = _wire_order_request(request)
+        if isinstance(wire, OrderResult):
+            return wire
+        result = self._call("executor.place_order",
+                            {"request": asdict(wire)})
+        try:
+            return OrderResult(**result)
+        except Exception:  # noqa: BLE001 — corrupt reply post-send
+            return OrderResult(
+                False,
+                message=f"worker place_order reply unreadable "
+                        f"({result!r}) — outcome unknown, "
+                        f"reconcile against positions",
+                reason_code="order.unknown_broker")
 
     def pending_orders(self, symbol: str | None = None
                        ) -> list[PendingOrder]:
@@ -713,11 +792,17 @@ def isolated_pair(feed_cfg: MT5FeedConfig | None = None, *,
     The client carries the feed cfg (via the feed proxy's envelope),
     the executor kwargs, the fake-module seam, and the kill
     reporting (callback + marker path) for both halves."""
+    # Sanitize ONCE here and hand the same values to both halves:
+    # int() coercion raised on junk and disagreed with the
+    # executor's own sanitization ("30" -> 30 to the worker, 20
+    # in the proxy; True -> 1 vs 20) — order4 audit.
+    deviation = sanitize_deviation(deviation)
+    magic = sanitize_magic(magic)
     client = _WorkerClient(
         worker_mt5_module=worker_mt5_module,
         worker_mt5_kwargs=worker_mt5_kwargs,
-        executor_kwargs={"deviation": int(deviation),
-                         "magic": int(magic)},
+        executor_kwargs={"deviation": deviation,
+                         "magic": magic},
         on_native_kill=on_native_kill, marker_path=marker_path)
     feed = IsolatedMT5Feed(feed_cfg, client=client)
     executor = IsolatedMT5Executor(deviation=deviation, magic=magic,

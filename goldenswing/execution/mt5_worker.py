@@ -58,7 +58,7 @@ import pandas as pd
 
 from ..feed.mt5 import MT5Feed, MT5FeedConfig
 from .executor import OrderRequest
-from .mt5 import MT5Executor
+from .mt5 import MT5Executor, sanitize_deviation, sanitize_magic
 
 _FEED_TUPLE_FIELDS = ("granularities", "auxiliary_tfs", "macro_tfs")
 
@@ -135,11 +135,17 @@ class _Worker:
         mt5 = _load_mt5_module(args.get("mt5_module"),
                                args.get("mt5_kwargs") or {})
         self.feed = MT5Feed(feed_cfg, mt5_module=mt5)
-        ex_kw = dict(args.get("executor") or {})
+        ex_kw = args.get("executor")
+        if not isinstance(ex_kw, dict):
+            ex_kw = {}
+        # Same sanitizers as the parent proxy (order4 audit):
+        # int() raised on junk hello values (dead hello, no
+        # executor) and coerced "30"/True to values the parent
+        # never agreed to.  Junk is the shared default.
         self.executor = MT5Executor(
             mt5_module=mt5,
-            deviation=int(ex_kw.get("deviation", 20)),
-            magic=int(ex_kw.get("magic", 260101)))
+            deviation=sanitize_deviation(ex_kw.get("deviation", 20)),
+            magic=sanitize_magic(ex_kw.get("magic", 260101)))
         # Connect on startup — and re-connect after a respawn, so
         # the first call after a death never hits an unconnected
         # terminal.  A failed connect is a normal result (the
@@ -148,7 +154,9 @@ class _Worker:
         # feed cfg's (terminal pin + credentials) unless hello
         # carried explicit ones.
         feed_ok, feed_msg = self.feed.connect()
-        conn = dict(ex_kw.get("connect") or {})
+        conn = ex_kw.get("connect")
+        if not isinstance(conn, dict):
+            conn = {}
         if not conn:
             conn = {"path": feed_cfg.terminal_path,
                     "login": feed_cfg.login,

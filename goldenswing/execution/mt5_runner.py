@@ -3281,6 +3281,9 @@ class MT5Runner:
         self._last_scores: dict[str, dict] = {}
         self._last_score: dict | None = None
         self._funded_events: dict[int, set] = {}
+        #: Broker-filled layers that could not book (order4c):
+        #: tracked for reconcile, never silently dropped.
+        self._unbooked_layer_fills: list[dict] = []
         # Step 5: layer trigger identities already consumed by a
         # filled layer, per parent ticket (stacking policy
         # trigger_duplicate input).  Marked on fill, never on
@@ -10867,6 +10870,8 @@ class MT5Runner:
                     still = self.executor.positions()
                     if any(p.ticket == ticket for p in still):
                         res = self.executor.close_position(ticket)
+                        if not res.ok:
+                            self._journal_close_failure(ticket, "stop", res)
                         if res.ok:
                             self._record_close(ticket, price, "stop",
                                                stats)
@@ -10880,6 +10885,8 @@ class MT5Runner:
                     still = self.executor.positions()
                     if any(p.ticket == ticket for p in still):
                         res = self.executor.close_position(ticket)
+                        if not res.ok:
+                            self._journal_close_failure(ticket, "panic", res)
                         if res.ok:
                             self._record_close(ticket, price, "panic",
                                                stats)
@@ -10906,6 +10913,8 @@ class MT5Runner:
                     still = self.executor.positions()
                     if any(p.ticket == ticket for p in still):
                         res = self.executor.close_position(ticket)
+                        if not res.ok:
+                            self._journal_close_failure(ticket, "scalp_cap", res)
                         if res.ok:
                             self._record_close(ticket, price,
                                                "scalp_cap", stats)
@@ -10998,6 +11007,8 @@ class MT5Runner:
             still = self.executor.positions()
             if any(p.ticket == ticket for p in still):
                 res = self.executor.close_position(ticket)
+                if not res.ok:
+                    self._journal_close_failure(ticket, "desk_close", res)
                 if res.ok:
                     self._record_close(ticket, price, reason, stats)
                     self._send_alert(
@@ -11560,6 +11571,16 @@ class MT5Runner:
         return (abs(float(entry) - float(new_stop))
                 > abs(float(entry) - float(old_stop)))
 
+    def _journal_close_failure(self, ticket, reason: str,
+                               res) -> None:
+        """Order4c: a failed close is journaled by name at
+        every seam — `if res.ok:` with no else silently left
+        positions open while records claimed the exit."""
+        self.journal.log_note(
+            f"mt5 {reason}: close FAILED for ticket {ticket} "
+            f"({getattr(res, 'message', res)!r}) — position "
+            "stays open/tracked, retry next pass")
+
     def _guarded_modify_sl(self, ticket: int, level: float):
         """modify_sl that refuses to widen the stop.
 
@@ -11571,6 +11592,24 @@ class MT5Runner:
         there is no stop to widen.  (Owner case 2026-12-11 ruling
         (d).)
         """
+        # Order4c: validate ticket/level before anything —
+        # int(True) modified ticket 1, float("96")/NaN/inf/
+        # negative levels went to the broker.
+        _lvl = self._valid_level(level)
+        if isinstance(ticket, bool) \
+                or not isinstance(ticket, int) or ticket <= 0 \
+                or _lvl is None:
+            self.journal.log_note(
+                f"mt5: modify_sl REFUSED ticket={ticket!r} "
+                f"level={level!r}: not a ticket/price — "
+                "executor not called")
+            from .executor import OrderResult
+            return OrderResult(
+                False,
+                ticket=ticket if isinstance(ticket, int)
+                and not isinstance(ticket, bool) else 0,
+                message="modify_sl refused: invalid ticket/level")
+        level = _lvl
         try:
             pos = self.tick_manager.position(int(ticket))
             current = self.tick_manager.effective_stop(int(ticket))
@@ -11990,23 +12029,36 @@ class MT5Runner:
                 return
             if not is_friday_close(now, self.cfg.friday_close_hour):
                 return
-            self._friday_close_done_date = day
             price = float(tick.get("mid") or 0.0)
+            _friday_failed = []
             for ticket in list(self.tick_manager.tickets()):
                 try:
                     res = self.executor.close_position(ticket)
                     if res.ok:
                         self._record_close(ticket, price,
                                            "friday_close", stats)
+                    else:
+                        _friday_failed.append(ticket)
+                        self._journal_close_failure(
+                            ticket, "friday_close", res)
                 except Exception as exc:
+                    _friday_failed.append(ticket)
                     self.journal.log_note(
                         f"mt5 friday close: ticket {ticket} failed: "
                         f"{exc}")
             for ticket in list(self._pending_orders):
                 self._cancel_pending(ticket, "friday_close", stats)
-            self.journal.log_note(
-                "mt5 friday close: positions + pendings closed for "
-                "the weekend")
+            if _friday_failed:
+                # Not done: retry next tick, never claim closed.
+                self.journal.log_note(
+                    f"mt5 friday close: {_friday_failed} still "
+                    "open after FAILED closes — retrying next "
+                    "tick, weekend close NOT complete")
+            else:
+                self._friday_close_done_date = day
+                self.journal.log_note(
+                    "mt5 friday close: positions + pendings "
+                    "closed for the weekend")
         except Exception as exc:
             self.journal.log_note(
                 f"mt5 friday close failed (loop continues): {exc}")
@@ -14221,6 +14273,8 @@ class MT5Runner:
         if vol < minv or remainder < minv:
             res = self.executor.close_position(int(ticket))
             if not res.ok:
+                self._journal_close_failure(
+                    int(ticket), reason, res)
                 return False
             self._log_management(
                 ticket, pos, reason,
@@ -16824,6 +16878,8 @@ class MT5Runner:
                                 or {}).get("thesis_exit")):
                     res = self.executor.close_position(
                         int(ticket))
+                    if not res.ok:
+                        self._journal_close_failure(int(ticket), "thesis_exit", res)
                     if res.ok:
                         self._log_management(
                             ticket, pos, "thesis_exit",
@@ -16899,6 +16955,8 @@ class MT5Runner:
                 if _validity_expired6:
                     res = self.executor.close_position(
                         int(ticket))
+                    if not res.ok:
+                        self._journal_close_failure(int(ticket), "time_stop", res)
                     if res.ok:
                         self._log_management(
                             ticket, pos, "time_stop",
@@ -16960,6 +17018,8 @@ class MT5Runner:
                 if (last_close - float(defended)) * d \
                         < -0.1 * atr_h1:
                     res = self.executor.close_position(int(ticket))
+                    if not res.ok:
+                        self._journal_close_failure(int(ticket), "defended_stop", res)
                     if res.ok:
                         self._log_management(
                             ticket, pos, "defended_stop",
@@ -17051,6 +17111,8 @@ class MT5Runner:
                         elapsed - int(ctx["progress_trim_bar"]) \
                         >= profile.progress_h1_bars:
                     res = self.executor.close_position(int(ticket))
+                    if not res.ok:
+                        self._journal_close_failure(int(ticket), "progress_exit", res)
                     if res.ok:
                         self._log_management(
                             ticket, pos, "progress_exit",
@@ -17086,6 +17148,8 @@ class MT5Runner:
                         else:
                             res = self.executor.close_position(
                                 int(ticket))
+                            if not res.ok:
+                                self._journal_close_failure(int(ticket), "thesis_drift", res)
                             if res.ok:
                                 self._log_management(
                                     ticket, pos, "thesis_drift",
@@ -17192,6 +17256,8 @@ class MT5Runner:
                     if _verdict["action"] == "exit":
                         res = self.executor.close_position(
                             int(ticket))
+                        if not res.ok:
+                            self._journal_close_failure(int(ticket), "trend_choch_exit", res)
                         if res.ok:
                             self._log_management(
                                 ticket, pos, "trend_choch_exit",
@@ -17483,6 +17549,8 @@ class MT5Runner:
             for action in self.tick_manager.on_bar_close(
                     ticket, last_bar_index, regime_structure):
                 res = self.executor.close_position(ticket, action.volume)
+                if not res.ok:
+                    self._journal_close_failure(ticket, "timeout", res)
                 if res.ok:
                     self._record_close(
                         ticket,
@@ -19406,7 +19474,7 @@ class MT5Runner:
                     _envelope = _equity * _dyn_f \
                         * float(self.cfg.layer_max_total_risk_mult)
                     _sleeve_cap = _envelope * float(
-                        self.guards.cfg.max_positions)
+                        self._max_positions())
                     if _same_thesis and \
                             _parent_open + _est > _envelope + 1e-9:
                         self.journal.log_note(
@@ -19800,7 +19868,7 @@ class MT5Runner:
         # and its judged history keeps accruing.
         tracked_before = set(self.tick_manager.tickets())
         _layers_before = stats.get("layer_fills", 0)
-        _pend_before = len(self._pending_orders)
+        _pend_before = set(self._pending_orders)
         self._last_tick = dict(tick)
         # score=None on purpose: _place_live_order's score parameter
         # must be a Score object (it reads score.total); passing a
@@ -19817,13 +19885,17 @@ class MT5Runner:
             pb, sig, stats, verdict={"entry": entry_ref},
             score=None, signal_ctx=None)
         tracked_new = set(self.tick_manager.tickets()) - tracked_before
+        _hs_layer_filled = stats.get("layer_fills", 0) > _layers_before
+        _hs_layer_pending = bool(
+            set(self._pending_orders) - _pend_before)
         if _hs_branch == "layer" and not tracked_new and (
-                stats.get("layer_fills", 0) > _layers_before
-                or len(self._pending_orders) > _pend_before):
+                _hs_layer_filled or _hs_layer_pending):
             _resolve(True)
-            _chain("execution", "layer_filled",
+            _hs_result = ("layer_filled" if _hs_layer_filled
+                          else "layer_pending")
+            _chain("execution", _hs_result,
                    {"tickets": sorted(str(t) for t in tracked_before)})
-            _emit_hs(result="accepted", order_result="layer_filled",
+            _emit_hs(result="accepted", order_result=_hs_result,
                      reason_code=None,
                      reason="placed as a layer leg at the "
                             "max_positions cap through the shared "
@@ -22656,7 +22728,8 @@ class MT5Runner:
                 if floor_verdict is not None:
                     dec["floor_verdict"] = floor_verdict
                 if execution_eligible is not None:
-                    dec["execution_eligible"] = execution_eligible
+                    dec["execution_eligible"] = \
+                        execution_eligible is True
                 if order_result is not None:
                     dec["order_result"] = order_result
                 # Two verdict layers, distinct (owner ruling):
@@ -22668,7 +22741,7 @@ class MT5Runner:
                                      "layer_filled", "layer_pending",
                                      "layer_no_order")
                     if order_result is not None
-                    else (bool(execution_eligible)
+                    else (execution_eligible is True
                           if execution_eligible is not None
                           else result == "accepted"))
                 dec.update(_verdict_blocks(
@@ -23606,7 +23679,7 @@ class MT5Runner:
             # in the order path via _open_slot_count); only at
             # the cap does a confirming signal layer.
             _holding = bool(self.tick_manager.tickets())
-            if _holding and not self._order_room():
+            if not self._order_room():
                 _branch = "layer"
                 self._try_layer(pb, sig, stats, verdict=verdict,
                                 entry_bar=t, score=score,
@@ -23649,23 +23722,19 @@ class MT5Runner:
             # here, as the roster route has always labelled it);
             # only the refusal CODE now comes from the shared
             # classifier, so no order-path refusal is unclassified.
-            if stats.get("executed", 0) > _pre_order[0]:
-                _ores = "filled"
-            elif len(self._pending_orders) > _pre_order[1]:
+            # Order4c: the shared classifier owns the label —
+            # the inline copy counted only executed/net
+            # pendings, so a filled layer read layer_no_order
+            # (NOT TAKEN card + re-arm) and a pending ticket
+            # swap read as a refusal.
+            _ores, _ocode = self._order_outcome(
+                stats, _pre_order, holding=(_branch == "layer"))
+            if _ores == "layer_pending":
                 _ores = "placed_pending"
-            elif stats.get("invalidated", 0) > _pre_order[2]:
-                _ores = "rejected"
-            elif _branch == "layer":
-                _ores = "layer_no_order"
-            else:
-                _ores = "refused_in_order_path"
-            _ocode = self._order_outcome(
-                stats, _pre_order,
-                holding=(_branch == "layer"))[1]
             # TAKE means taken (owner live 2026-12-14 killzone/
             # inversion): card fires AFTER dispatch, headline
             # from observed outcome, refusal named in alert.
-            _taken = _ores in ("filled", "placed_pending")
+            _taken = _ores in ("filled", "placed_pending", "layer_filled")
             _card = [(f"{'✅ TAKE' if _taken else '⛔ NOT TAKEN'}"
                       f" — {pb.name} {_side}")]
             _card.extend(kv_lines([
@@ -23938,10 +24007,23 @@ class MT5Runner:
         return True
 
 
+    def _max_positions(self) -> int:
+        """Sanitized max_positions (order4c): junk config
+        (str/NaN/bool) reads as the standing default 3, a real
+        number clamps to the owner's 1..3 invariant — never a
+        crash, never an unbounded cap."""
+        raw = getattr(getattr(self.guards, "cfg", None),
+                      "max_positions", None)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 3
+        if isinstance(raw, float) and not (
+                math.isfinite(raw) and raw.is_integer()):
+            return 3
+        return max(1, min(3, int(raw)))
+
     def _order_room(self) -> bool:
         """Room for a NEW base order under max_positions."""
-        return (self._open_slot_count()
-                < self.guards.cfg.max_positions)
+        return self._open_slot_count() < self._max_positions()
 
     def _dispatch_order_or_layer(self, pb, sig, stats: dict, *,
                                  verdict=None, entry_bar=None,
@@ -23958,7 +24040,11 @@ class MT5Runner:
         unnamed, while hot_scalp bypassed the diversion
         entirely and kept filling.  One dispatch, every route,
         scalp included — caps unify, nobody is privileged."""
-        if self.tick_manager.tickets() and not self._order_room():
+        if not self._order_room():
+            # At cap with ZERO tracked positions (pendings /
+            # foreign fill the slots) is still at cap: the old
+            # tickets() guard placed a base order over the cap.
+            # _try_layer names the refusal (no single parent).
             self._try_layer(pb, sig, stats, verdict=verdict,
                             entry_bar=entry_bar, score=score,
                             funding=funding, zone_d=zone_d)
@@ -24006,7 +24092,7 @@ class MT5Runner:
                 "layer.max_positions",
                 f"mt5: layer skipped {pb.name}: max positions "
                 f"{self._open_slot_count()}/"
-                f"{self.guards.cfg.max_positions} slots used "
+                f"{self._max_positions()} slots used "
                 f"({len(tickets)} positions held) — no slot for "
                 f"a base order and no single parent to layer onto")
             return
@@ -24024,7 +24110,7 @@ class MT5Runner:
                 f"mt5: layer skipped {pb.name}: signal against the "
                 f"held position (no flip) at max positions "
                 f"{self._open_slot_count()}/"
-                f"{self.guards.cfg.max_positions}")
+                f"{self._max_positions()}")
             return
         layers = self.tick_manager.layers(ticket)
         # Traffic-light tier trims the layer CEILING (§4.4) —
@@ -24066,16 +24152,52 @@ class MT5Runner:
         new_events = [e for e in (funding.events if funding else [])
                       if e.key not in consumed]
         # In profit?  R measured on the base layer's risk.
-        mid = float((self._last_tick or {}).get("mid")
-                    or (verdict or {}).get("entry")
-                    or sig.entry_ref)
-        unreal_r = int(pos.direction) * (mid - pos.entry_price) \
-            / pos.risk_price if pos.risk_price > 0 else 0.0
+        # Order4c: a NaN mid made unreal_r NaN and NaN < gate is
+        # False — the profit gate PASSED on no price.  Junk
+        # price/entry/risk refuses named, fail-closed.
+        def _layer_price(value):
+            if isinstance(value, (bool, str, bytes)):
+                return None
+            try:
+                out = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return out if math.isfinite(out) and out > 0 else None
+        # A PRESENT but junk mid refuses — falling back to a
+        # stale signal entry would measure profit at a price
+        # the market may no longer offer.
+        _mid_raw = (self._last_tick or {}).get("mid")
+        if _mid_raw is None:
+            _mid_raw = (verdict or {}).get("entry")
+        if _mid_raw is None:
+            _mid_raw = getattr(sig, "entry_ref", None)
+        mid = _layer_price(_mid_raw)
+        _entry = _layer_price(pos.entry_price)
+        _risk = _layer_price(pos.risk_price)
+        _min_r = self.cfg.layer_min_profit_r
+        if mid is None or _entry is None or _risk is None \
+                or isinstance(_min_r, (bool, str, bytes)) \
+                or not math.isfinite(float(_min_r)):
+            self._layer_skip(
+                "layer.no_price",
+                f"mt5: layer skipped {pb.name}: no usable price/"
+                f"risk for the profit gate (mid {mid}, entry "
+                f"{_entry}, risk {_risk}) — unknown profit "
+                "never funds a layer")
+            return
+        unreal_r = int(pos.direction) * (mid - _entry) / _risk
+        if not math.isfinite(unreal_r):
+            self._layer_skip(
+                "layer.no_price",
+                f"mt5: layer skipped {pb.name}: unrealized R "
+                "is not finite — profit gate fails closed")
+            return
         # Stop at breakeven or better — the funding ladder's
         # precondition (spec §4.2).
         eff_stop = self.tick_manager.effective_stop(ticket)
         d = int(pos.direction)
-        be_secured = eff_stop is not None and (
+        be_secured = eff_stop is not None \
+            and math.isfinite(eff_stop) and (
             (d > 0 and eff_stop >= pos.entry_price - 1e-9)
             or (d < 0 and eff_stop <= pos.entry_price + 1e-9))
         event_funded = bool(new_events) and be_secured
@@ -24241,20 +24363,51 @@ class MT5Runner:
         the events' invalidation levels) that still tightens the
         current stop and stays on the safe side of the mid.
         """
+        # Order4c: a broker-filled layer that cannot book is
+        # journaled AND tracked as unbooked — never a silent
+        # drop (the volume is real at the broker).
+        def _unbooked(reason, ticket=None):
+            entry = {"playbook": pb_name, "ticket": ticket,
+                     "fill": fill, "lots": lots, "stop0": stop0,
+                     "reason": reason}
+            unbooked = getattr(self, "_unbooked_layer_fills", None)
+            if unbooked is None:
+                unbooked = self._unbooked_layer_fills = []
+            unbooked.append(entry)
+            stats["layer_fill_unbooked"] = \
+                stats.get("layer_fill_unbooked", 0) + 1
+            self.journal.log_note(
+                f"mt5: layer fill FAILED {pb_name}: {reason} — "
+                f"{lots} lots @ {fill} filled at the broker but "
+                "UNBOOKED in the layer book (tracked for "
+                "reconcile, funding events not consumed)")
         tickets = self.tick_manager.tickets()
         if len(tickets) != 1:
-            self.journal.log_note(
-                f"mt5: layer fill dropped {pb_name}: no position held")
+            _unbooked(f"no single position held "
+                      f"({len(tickets)} tracked)")
             return
         ticket = tickets[0]
         pos = self.tick_manager.position(ticket)
         if pos is None:
+            _unbooked(f"held ticket {ticket} no longer tracked",
+                      ticket)
+            return
+        _layer_alert = _sig_alert_id(pb_name, sig, "-layer")
+        if any(ly.alert_id == _layer_alert
+               for ly in self.tick_manager.layers(ticket)[1:]):
+            self.journal.log_note(
+                f"mt5: layer fill duplicate {pb_name}: alert "
+                f"{_layer_alert} already booked on ticket "
+                f"{ticket} — not double-booked")
             return
         layer = self.tick_manager.add_layer(
-            ticket, entry=float(fill), volume=float(lots), sl=float(stop0),
-            alert_id=_sig_alert_id(pb_name, sig, "-layer"),
-            playbook=pb_name)
+            ticket, entry=fill, volume=lots, sl=stop0,
+            alert_id=_layer_alert, playbook=pb_name)
         if layer is None:
+            _unbooked(
+                f"add_layer refused entry={fill!r} lots={lots!r} "
+                f"sl={stop0!r} (junk/wrong-side geometry)",
+                ticket)
             return
         stats["layers"] = stats.get("layers", 0) + 1
         stats["layer_fills"] = stats.get("layer_fills", 0) + 1
@@ -24351,6 +24504,7 @@ class MT5Runner:
             return "only the base layer — nothing to trim"
         res = self.executor.close_position(ticket, action.volume)
         if not res.ok:
+            self._journal_close_failure(ticket, "trim", res)
             return f"trim FAILED: {res.message} — retry /trim"
         # PNL-PARTIAL: the trimmed layer's money is measured
         # against the TOP layer's entry (looked up before apply
@@ -24748,7 +24902,9 @@ class MT5Runner:
         # previously rode free of it (risk/sizing lane).
         return len(self.tick_manager.tickets()) + sum(
             1 for s in self._pending_orders.values()
-            if not getattr(s, "is_layer", False)) + len(
+            # Exact True only: is_layer="false"/1 is junk, and
+            # junk counts a slot (never a free layer ride).
+            if getattr(s, "is_layer", False) is not True) + len(
             getattr(self, "_foreign_positions", []) or [])
 
     def _check_risk_guards(self, pb, sig, lots: float, stop0: float,
@@ -25646,7 +25802,12 @@ class MT5Runner:
         # execution.  The stamp is consulted here, at the one
         # boundary every order route passes through, so no
         # playbook or caller can bypass it.
-        if getattr(sig, "execution_eligible", True) is False:
+        # Order4c: only an exact True stamp proceeds.  A junk
+        # stamp (None/0/1/"false") is not eligibility — the
+        # old `is False` check let every junk value through.
+        # No stamp at all = legacy unstamped route, unchanged.
+        if hasattr(sig, "execution_eligible") \
+                and sig.execution_eligible is not True:
             _code = str(getattr(sig, "ineligible_reason_code", None)
                         or "order.warmup_ineligible")
             self._record_blocked(
@@ -27209,15 +27370,34 @@ class MT5Runner:
         the position's volume.  A ``pos`` without a volume (direct
         test calls) -> the state's volume (a full fill).
         """
+        def _vol(value):
+            if isinstance(value, (bool, str, bytes)):
+                return None
+            try:
+                out = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return out if math.isfinite(out) else None
         _pos_vol = getattr(pos, "volume", None)
         if _pos_vol is None:
-            return float(state.volume)
-        if int(pos.ticket) in self.tick_manager.tickets():
-            tracked = self.tick_manager.position(int(pos.ticket))
-            base_vol = float(tracked.volume) \
+            state_vol = _vol(state.volume)
+            return state_vol if state_vol is not None \
+                else float("nan")
+        pos_vol = _vol(_pos_vol)
+        ticket = getattr(pos, "ticket", None)
+        if pos_vol is None or isinstance(ticket, bool) \
+                or not isinstance(ticket, (int, float)):
+            return float("nan")
+        if int(ticket) in self.tick_manager.tickets():
+            tracked = self.tick_manager.position(int(ticket))
+            base_vol = _vol(tracked.volume) \
                 if tracked is not None else 0.0
-            return max(0.0, float(_pos_vol) - base_vol)
-        return float(_pos_vol)
+            if base_vol is None:
+                return float("nan")
+            # Negative growth is UNKNOWN, not zero: clamping it
+            # read a shrunk position as "already accounted".
+            return pos_vol - base_vol
+        return pos_vol
 
     def _fill_track_request(self, state: PendingOrderState,
                             volume: float, fill_bar: int):
@@ -27272,6 +27452,41 @@ class MT5Runner:
         position closed before the pending filled, the layer falls
         back to opening a fresh base position.
         """
+        # Order4c: validate the fill BEFORE any lifecycle /
+        # booking side effect.  A negative/NaN/over-state
+        # filled volume is UNKNOWN — named, counted, and the
+        # pending stays tracked for reconcile; it is never
+        # consumed as a full/partial fill at a guessed size.
+        filled_vol = self._fill_volume(state, pos)
+        _state_vol = state.volume
+        _entry_px = getattr(pos, "entry_price", None)
+        def _bad_num(v):
+            return isinstance(v, (bool, str, bytes)) or not (
+                isinstance(v, (int, float))
+                and math.isfinite(float(v)))
+        _held_for_zero = None
+        if not _bad_num(filled_vol) and abs(filled_vol) <= _VOL_EPS \
+                and getattr(state, "is_layer", False) is not True:
+            _held_for_zero = self._position_for_alert(
+                state.alert_id)
+        if _bad_num(_state_vol) or float(_state_vol) <= 0 \
+                or _bad_num(filled_vol) \
+                or filled_vol < -_VOL_EPS \
+                or filled_vol > float(_state_vol) + _VOL_EPS \
+                or (filled_vol <= _VOL_EPS
+                    and _held_for_zero is None) \
+                or _bad_num(_entry_px) or float(_entry_px) <= 0:
+            stats["pending_fill_unknown"] = \
+                stats.get("pending_fill_unknown", 0) + 1
+            self.journal.log_note(
+                f"mt5 pending fill UNKNOWN ticket "
+                f"{getattr(state, 'ticket', '?')} "
+                f"{getattr(state, 'playbook', '') or 'pending'}: "
+                f"filled_vol={filled_vol!r} state_volume="
+                f"{_state_vol!r} entry={_entry_px!r} — fill "
+                "refused as unknown, pending stays tracked "
+                "for reconcile (never booked at a guessed size)")
+            return
         # Setup lifecycle (owner rulings 2026-10-30 §1): a routed
         # setup whose pending filled resolves to FILLED.
         if self._setup_store is not None:
@@ -27305,23 +27520,38 @@ class MT5Runner:
                 * (float(pos.entry_price) - float(state.level)),
                 float(getattr(_sig, "atr", 0.0) or 0.0))
             self._journal_new_breaches()
-        _pos_vol = getattr(pos, "volume", None)
-        filled_vol = self._fill_volume(state, pos)
         fill_bar = self._current_h1_bar()
         # --- layer fill (onto a held position) -------------------
-        if state.is_layer and self.tick_manager.tickets():
+        if state.is_layer is True and self.tick_manager.tickets():
             if len(self.tick_manager.tickets()) == 1:
                 if filled_vol < state.volume - _VOL_EPS:
                     # Partial layer fill: the leg lands partially,
                     # the remainder stays pending.  No breakeven
                     # move yet — that fires once per layer, when the
                     # remainder completes it (see _record_layer_fill).
-                    self.tick_manager.add_layer(
+                    _added = self.tick_manager.add_layer(
                         self.tick_manager.tickets()[0],
                         entry=float(pos.entry_price),
-                        volume=filled_vol, sl=float(state.sl),
-                        alert_id=state.alert_id,
+                        volume=filled_vol, sl=state.sl,
+                        alert_id=(f"{state.alert_id}#partial@"
+                                  f"{float(state.volume):.8g}"),
                         playbook=state.playbook)
+                    if _added is None:
+                        # Broker filled, book refused: journal +
+                        # pending stays tracked at full volume,
+                        # never consumed as a partial success.
+                        stats["pending_fill_unbooked"] = stats.get(
+                            "pending_fill_unbooked", 0) + 1
+                        self.journal.log_note(
+                            f"mt5 partial layer fill add_layer "
+                            f"FAILED ticket {pos.ticket} "
+                            f"{state.playbook or 'pending'}: "
+                            f"{filled_vol} lots @ "
+                            f"{float(pos.entry_price):.2f} sl="
+                            f"{state.sl!r} unbooked — pending "
+                            f"{state.ticket} stays tracked at "
+                            f"{state.volume} lots for reconcile")
+                        return
                     # Step 5: partial fills consume their trigger
                     # too — the layer exists, even partially.
                     _psig = getattr(state, "sig", None)
@@ -27347,23 +27577,31 @@ class MT5Runner:
                         f"{float(pos.entry_price):.2f} "
                         f"({state.volume} lots remain pending)")
                     return
-                self._pending_orders.pop(state.ticket, None)
+                _fills_before = stats.get("layer_fills", 0)
                 self._record_layer_fill(
                     state.playbook or "pending", state.sig,
-                    fill=float(state.level), lots=float(state.volume),
-                    stop0=float(state.sl), stats=stats,
-                    funding_events=self._pending_funding.pop(
-                        state.ticket, None))
+                    fill=state.level, lots=state.volume,
+                    stop0=state.sl, stats=stats,
+                    funding_events=self._pending_funding.get(
+                        state.ticket))
+                if stats.get("layer_fills", 0) > _fills_before:
+                    self._pending_orders.pop(state.ticket, None)
+                    self._pending_funding.pop(state.ticket, None)
+                # else: booking failed — journaled + tracked
+                # unbooked there; pending stays for reconcile.
                 return
-            # No single held position: drop (same as a full layer
-            # fill with no position — see _record_layer_fill).
-            self._pending_orders.pop(state.ticket, None)
+            # No single held position: same booking seam (it
+            # journals + tracks the unbooked fill by name).
+            _fills_before = stats.get("layer_fills", 0)
             self._record_layer_fill(
                 state.playbook or "pending", state.sig,
-                fill=float(state.level), lots=float(state.volume),
-                stop0=float(state.sl), stats=stats,
-                funding_events=self._pending_funding.pop(
-                    state.ticket, None))
+                fill=state.level, lots=state.volume,
+                stop0=state.sl, stats=stats,
+                funding_events=self._pending_funding.get(
+                    state.ticket))
+            if stats.get("layer_fills", 0) > _fills_before:
+                self._pending_orders.pop(state.ticket, None)
+                self._pending_funding.pop(state.ticket, None)
             return
         # --- remainder fill (a partial fill's second leg) ---------
         # ``filled_vol`` is already the NEW volume (the growth for
@@ -27372,13 +27610,28 @@ class MT5Runner:
         held = self._position_for_alert(state.alert_id)
         if held is not None:
             added = filled_vol
+            if added > _VOL_EPS:
+                _added = self.tick_manager.add_layer(
+                    held.ticket, entry=float(pos.entry_price),
+                    volume=added, sl=state.sl,
+                    alert_id=(f"{state.alert_id}#remainder@"
+                              f"{float(state.volume):.8g}"),
+                    playbook=state.playbook)
+                if _added is None:
+                    stats["pending_fill_unbooked"] = stats.get(
+                        "pending_fill_unbooked", 0) + 1
+                    self.journal.log_note(
+                        f"mt5 remainder fill add_layer FAILED "
+                        f"ticket {pos.ticket} "
+                        f"{state.playbook or 'pending'}: {added} "
+                        f"lots @ {float(pos.entry_price):.2f} sl="
+                        f"{state.sl!r} unbooked — pending "
+                        f"{state.ticket} stays tracked for "
+                        "reconcile")
+                    return
             self._pending_orders.pop(state.ticket, None)
             stats["pending_filled"] = stats.get("pending_filled", 0) + 1
             if added > _VOL_EPS:
-                self.tick_manager.add_layer(
-                    held.ticket, entry=float(pos.entry_price),
-                    volume=added, sl=float(state.sl),
-                    alert_id=state.alert_id, playbook=state.playbook)
                 self._pool_book_layer(
                     held.ticket, lots=float(added),
                     entry=float(pos.entry_price),
@@ -27647,8 +27900,18 @@ class MT5Runner:
         cfg_magic = getattr(getattr(self, "cfg", None), "magic", None)
         manual = cfg_magic is not None \
             and getattr(pos, "magic", cfg_magic) != cfg_magic
-        return bool(manual
-                    and self._valid_level(getattr(pos, "tp", None)) is None)
+        if not manual:
+            return False
+        tp = self._valid_level(getattr(pos, "tp", None))
+        if tp is None:
+            return True
+        # A wrong-side TP is no TP (order4c).
+        entry = self._valid_level(getattr(pos, "entry_price", None))
+        direction = getattr(pos, "direction", None)
+        return bool(entry is not None
+                    and direction in (1, -1)
+                    and not isinstance(direction, bool)
+                    and direction * (tp - entry) <= 0)
 
     def _adoption_atr(self, symbol: str) -> float:
         """Live ATR for protective geometry.  Engine symbol reads
@@ -27756,15 +28019,31 @@ class MT5Runner:
         alerted UNPROTECTED once per episode.  Demo gate is the
         runner's own (non-demo refused at startup unless
         allow_live literal) — this path adds no new authority."""
-        ticket = int(pos.ticket)
+        _ticket_raw = getattr(pos, "ticket", None)
+        if isinstance(_ticket_raw, bool) \
+                or not isinstance(_ticket_raw, int) \
+                or _ticket_raw <= 0:
+            self.journal.log_note(
+                f"mt5 {source}: protect REFUSED ticket "
+                f"{_ticket_raw!r} is not a ticket — no modify sent")
+            return False
+        ticket = _ticket_raw
         state = getattr(self, "_protect_state", None)
         if state is None:
             state = self._protect_state = {}
         now = time.monotonic()
         entry = self._valid_level(getattr(pos, "entry_price", None))
-        direction = int(getattr(pos, "direction", 0) or 0)
+        direction = getattr(pos, "direction", None)
+        if isinstance(direction, bool) \
+                or direction not in (1, -1):
+            direction = 0
         ref = self._valid_level(price)
         if entry is None or direction not in (1, -1):
+            self.journal.log_note(
+                f"mt5 {source}: protect REFUSED ticket {ticket}: "
+                f"entry/direction corrupt (entry={entry!r} "
+                f"direction={getattr(pos, 'direction', None)!r}) "
+                "— no modify sent")
             return False
         if ref is None:
             # No live price yet (startup): geometry must not be
@@ -27785,6 +28064,30 @@ class MT5Runner:
             return False
         sl_have = self._valid_level(getattr(pos, "sl", None))
         tp_have = self._valid_level(getattr(pos, "tp", None))
+        # Order4c wrong-side legs: an SL on the wrong side of
+        # the live price is never sent back to the broker, and
+        # a wrong-side TP never blocks placing the SL.  Each
+        # unusable leg is named and treated as missing (the
+        # computed protective leg replaces it); usable owner
+        # legs (incl. a profit-locked SL past entry, still on
+        # the safe side of price) are respected untouched.
+        if sl_have is not None \
+                and direction * (ref - sl_have) <= 0:
+            self.journal.log_note(
+                f"mt5 {source}: ticket {ticket} {pos.symbol} "
+                f"existing SL {sl_have:.2f} is wrong-side of "
+                f"price {ref:.2f} — never sent; placing "
+                "computed protective SL")
+            sl_have = None
+        if tp_have is not None and (
+                direction * (tp_have - entry) <= 0
+                or direction * (tp_have - ref) <= 0):
+            self.journal.log_note(
+                f"mt5 {source}: ticket {ticket} {pos.symbol} "
+                f"existing TP {tp_have:.2f} is wrong-side "
+                f"(entry {entry:.2f} price {ref:.2f}) — it "
+                "does not block the SL; placing computed TP")
+            tp_have = None
         if sl_have is not None and tp_have is not None:
             state.pop(ticket, None)
             return True
@@ -27792,6 +28095,10 @@ class MT5Runner:
         if slot is not None and now < slot.get("next_ts", 0.0):
             return False
         atr = self._adoption_atr(str(pos.symbol))
+        if isinstance(atr, (bool, str, bytes)) \
+                or not isinstance(atr, (int, float)) \
+                or not math.isfinite(float(atr)):
+            atr = 0.0
         if atr <= 0:
             if slot is None or not slot.get("alerted"):
                 state[ticket] = {"attempts": 0, "next_ts": now + 30.0,
@@ -27831,7 +28138,19 @@ class MT5Runner:
                 tp = ref + d * 0.5 * atr
         if not (math.isfinite(sl) and sl > 0
                 and math.isfinite(tp) and tp > 0
-                and d * (tp - entry) > 0):
+                and d * (tp - entry) > 0
+                and d * (ref - sl) > 0
+                and d * (tp - ref) > 0):
+            state[ticket] = {"attempts": 1,
+                             "next_ts": now + 30.0,
+                             "alerted": True}
+            self.journal.log_note(
+                f"mt5 {source}: protect REFUSED ticket {ticket} "
+                f"{pos.symbol}: computed geometry sl={sl!r} "
+                f"tp={tp!r} entry={entry:.2f} price={ref:.2f} "
+                f"atr={atr!r} is not placeable — no modify "
+                "sent, retrying with backoff, position "
+                "UNPROTECTED until then")
             return False
         try:
             result = self.executor.modify_sl(ticket, float(sl),
@@ -27853,8 +28172,18 @@ class MT5Runner:
                 pos.tp = float(tp)
             except (AttributeError, TypeError):
                 pass  # frozen row: retry loop re-reads broker
-            self.tick_manager.set_protection(ticket, sl=float(sl),
-                                             tp=float(tp))
+            if not self.tick_manager.set_protection(
+                    ticket, sl=float(sl), tp=float(tp)):
+                self.journal.log_note(
+                    f"mt5 {source}: ticket {ticket} broker "
+                    "protection placed but tick set_protection "
+                    "REFUSED booking it: "
+                    f"{self.tick_manager.protection_refusal(ticket)}"
+                    " — tick state keeps its prior stop")
+            elif self.tick_manager.protection_refusal(ticket):
+                self.journal.log_note(
+                    f"mt5 {source}: ticket {ticket} "
+                    f"{self.tick_manager.protection_refusal(ticket)}")
             self.journal.log_note(
                 f"mt5 {source}: PROTECTED ticket {ticket} "
                 f"{pos.symbol} SL {sl:.2f} TP {tp:.2f} "
@@ -28903,7 +29232,7 @@ class MT5Runner:
         classify, never a silent None: the replay proves it is
         never reached there (prove.py asserts zero)."""
         (executed0, pending0, invalidated0, gates0, legs0,
-         sizing0, broker0, dup0, smode0) = pre
+         sizing0, broker0, dup0, smode0, layers0) = pre
         ineligible0 = gates0.get("__ineligible__", {})
         # Phase 2 backstop refusals classify FIRST: an ineligible
         # candidate refused at the order boundary is a refusal
@@ -28912,9 +29241,18 @@ class MT5Runner:
             if key.startswith("ineligible::") \
                     and val > ineligible0.get(key, 0):
                 return "refused_in_order_path", key.split("::", 1)[1]
+        # Order4c: a layer fill bumps layer_fills, never
+        # executed — counting only executed classified a
+        # FILLED layer as layer_no_order and re-armed it.
+        if stats.get("layer_fills", 0) > layers0:
+            return "layer_filled", None
         if stats.get("executed", 0) > executed0:
             return ("layer_filled" if holding else "filled"), None
-        if len(self._pending_orders) > pending0:
+        # Pending placement by TICKET identity, never net
+        # count: an old pending leaving while a new one is
+        # placed nets to zero and fooled the old classifier
+        # into a refusal (duplicate re-arm).
+        if set(self._pending_orders) - set(pending0):
             return ("layer_pending" if holding else "placed_pending"), None
         if stats.get("invalidated", 0) > invalidated0:
             return "rejected", "order.invalid_geometry"
@@ -29006,13 +29344,15 @@ class MT5Runner:
         gates["__ineligible__"] = {
             k: v for k, v in stats.items()
             if k.startswith("ineligible::")}
-        return (stats.get("executed", 0), len(self._pending_orders),
+        return (stats.get("executed", 0),
+                frozenset(self._pending_orders),
                 stats.get("invalidated", 0), gates,
                 dict(self._blocked_leg_counts),
                 stats.get("sizing_declined", 0),
                 stats.get("broker_refused", 0),
                 stats.get("duplicate_working_order", 0),
-                stats.get("sizing_mode_refused", 0))
+                stats.get("sizing_mode_refused", 0),
+                stats.get("layer_fills", 0))
 
     def _execute_qm_m5_candidate(self, pb, sig, m5_df, stats,
                                  *, freshness_s: float,
@@ -29085,8 +29425,8 @@ class MT5Runner:
         # The old line forced True here ("this route only
         # receives eligible candidates") — that erased the stamp
         # before the boundary could read it.
-        _prov_eligible = bool((provenance or {}).get(
-            "execution_eligible", True))
+        _prov_eligible = (provenance or {}).get(
+            "execution_eligible", True) is True
         sig.execution_eligible = _prov_eligible
         if not _prov_eligible:
             sig.ineligible_reason_code = str(
@@ -30005,8 +30345,8 @@ class MT5Runner:
         # The old line forced True here ("this route only
         # receives eligible candidates") — that erased the stamp
         # before the boundary could read it.
-        _prov_eligible = bool((provenance or {}).get(
-            "execution_eligible", True))
+        _prov_eligible = (provenance or {}).get(
+            "execution_eligible", True) is True
         sig.execution_eligible = _prov_eligible
         if not _prov_eligible:
             sig.ineligible_reason_code = str(
@@ -30366,18 +30706,10 @@ class MT5Runner:
             pb, sig, stats, verdict=verdict, score=score,
             signal_ctx=sig_ctx)
         _holding = (_branch == "layer")
-        if stats.get("executed", 0) > _pre_order[0]:
-            _ores = "filled"
-        elif len(self._pending_orders) > _pre_order[1]:
+        _ores, _ocode = self._order_outcome(
+            stats, _pre_order, holding=_holding)
+        if _ores == "layer_pending":
             _ores = "placed_pending"
-        elif stats.get("invalidated", 0) > _pre_order[2]:
-            _ores = "rejected"
-        elif _holding:
-            _ores = "layer_no_order"
-        else:
-            _ores = "refused_in_order_path"
-        _ocode = self._order_outcome(
-            stats, _pre_order, holding=_holding)[1]
         _ocode = _ocode if _ores in ("refused_in_order_path",
                                      "layer_no_order") else None
         _rec = self._emit_eval(
@@ -30404,7 +30736,7 @@ class MT5Runner:
                           analytical="qualified",
                           eligible=_ores in (
                               "filled", "placed_pending",
-                              "layer_no_order"),
+                              "layer_filled", "layer_no_order"),
                           execution_code=_ocode,
                           outcome=_ores),
                       "execution_eligible": True,
@@ -31161,9 +31493,10 @@ class MT5Runner:
                         validity_window_bars=(
                             _lifecycle.QM_VALIDITY_WINDOW_BARS),
                         eligible=eligible, eligibility_code=elig_code)
-                    sig.execution_eligible = bool(
-                        prov.get("execution_eligible", True))
-                    if not prov.get("execution_eligible", True):
+                    sig.execution_eligible = prov.get(
+                        "execution_eligible", True) is True
+                    if prov.get("execution_eligible", True) \
+                            is not True:
                         sig.ineligible_reason_code = str(
                             prov.get("eligibility_code")
                             or "path.warmup_ineligible")
@@ -31414,8 +31747,8 @@ class MT5Runner:
         atr_v = float(sig.atr or 0.0)
         alert_id = _sig_alert_id(name, sig)
         lc = dict(getattr(sig, "live_context", None) or {})
-        _prov_eligible = bool((provenance or {}).get(
-            "execution_eligible", True))
+        _prov_eligible = (provenance or {}).get(
+            "execution_eligible", True) is True
         sig.execution_eligible = _prov_eligible
         if not _prov_eligible:
             sig.ineligible_reason_code = str(

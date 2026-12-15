@@ -550,6 +550,13 @@ class TickManager:
             else TickConfig()
         self._stepper = ExitStepper(self.exits)
         self._states: dict[int, _TickState] = {}
+        #: Last duplicate-ticket open/adopt refusal, named
+        #: (order4c: a duplicate silently returning the live
+        #: position hid a second fill's lost management).
+        self.last_duplicate_open: dict | None = None
+        #: Named set_protection refusals per ticket (the runner
+        #: journals them; a bare False was silent).
+        self._protection_refusals: dict[int, str] = {}
 
     def _state(self, ticket) -> _TickState | None:
         tkt = _ticket(ticket)
@@ -623,6 +630,11 @@ class TickManager:
         if tkt is not None and tkt in self._states:
             # Duplicate ticket: refuse — silently overwriting the
             # live management state orphaned the first position.
+            # Named, never silent (order4c).
+            self.last_duplicate_open = {
+                "ticket": tkt,
+                "reason": "duplicate open refused: ticket already "
+                          "tracked, live management kept"}
             return self._states[tkt].pos
         pos = self._stepper.open(ticket=ticket, request=request,
                                  fill_price=fill_price,
@@ -839,7 +851,9 @@ class TickManager:
         if st is None or st.pos.closed or vol is None \
                 or current is None:
             return False
-        st.pos.volume = max(0.0, current - min(vol, current))
+        cut = min(vol, current)
+        st.pos.volume = max(0.0, current - cut)
+        self._reduce_layers(st, cut)
         if st.pos.volume <= 0:
             st.pos.closed = True
         return True
@@ -960,7 +974,11 @@ class TickManager:
         tkt = _ticket(ticket)
         if tkt is not None and tkt in self._states:
             # Duplicate ticket: refuse, never overwrite live
-            # management with a second adoption.
+            # management with a second adoption.  Named.
+            self.last_duplicate_open = {
+                "ticket": tkt,
+                "reason": "duplicate adopt refused: ticket already "
+                          "tracked, live management kept"}
             return self._states[tkt].pos
         vol, entry = _pos_fin(volume), _pos_fin(entry_price)
         bar = -1 if entry_bar is None else _integral(entry_bar)
@@ -1000,6 +1018,15 @@ class TickManager:
                           alert_id=alert_id, playbook=playbook)])
         return pos
 
+    def protection_refusal(self, ticket: int) -> str:
+        """Named reason the last set_protection leg was refused
+        for this ticket ("" when none).  Order4c: refusals are
+        named, never a silent False / dropped leg."""
+        tkt = _ticket(ticket)
+        if tkt is None:
+            return ""
+        return self._protection_refusals.get(tkt, "")
+
     def set_protection(self, ticket: int, *, sl: float,
                        tp: float | None = None) -> bool:
         """Book broker-confirmed protective geometry onto a tracked
@@ -1009,6 +1036,7 @@ class TickManager:
         modify — never optimistically.  An existing stop is never
         widened here: a proposed SL further from entry than the
         current broker SL is refused."""
+        tkt = _ticket(ticket)
         st = self._state(ticket)
         new_sl = _pos_fin(sl)
         new_tp = _pos_fin(tp) if tp is not None else None
@@ -1016,44 +1044,82 @@ class TickManager:
                 or (tp is not None and new_tp is None):
             # sl None raised TypeError, sl True booked a 1.0 stop
             # on a naked-recorded position, str was coerced.
+            if tkt is not None:
+                self._protection_refusals[tkt] = (
+                    "set_protection refused: untracked ticket or "
+                    f"junk geometry sl={sl!r} tp={tp!r}")
             return False
         pos = st.pos
         d = _direction(pos.direction)
         entry = _pos_fin(pos.entry_price)
         if d is None or entry is None or pos.closed:
+            self._protection_refusals[tkt] = (
+                "set_protection refused: position closed or "
+                "direction/entry corrupt")
             return False
-        # Never widen against the EFFECTIVE stop (broker, trail,
-        # or structural): a profit-locked 105 with the broker
-        # record externally removed still refuses 96 — the old
-        # broker_sl-only check rewrote the risk basis.  A naked
-        # adoption (no broker stop, no trail, stop0 == entry
-        # placeholder, risk 0) has no current stop to widen.
+        # Never widen against the EFFECTIVE stop: the TIGHTEST
+        # of broker / trail / structural governs (order4c — a
+        # loose broker record 96 beside a profit-lock trail 105
+        # used to let 100 through, widening the real stop).
+        # A naked adoption (no broker stop, no trail, stop0 ==
+        # entry placeholder, risk 0) has no stop to widen.
         broker = _pos_fin(st.broker_sl)
         trail = _pos_fin(pos.trail_level)
         stop0 = _pos_fin(pos.stop0)
         risk = _pos_fin(pos.risk_price)
-        current = broker if broker is not None else trail
-        if current is None and stop0 is not None and (
-                risk is not None or stop0 != entry):
-            current = stop0
+        stops = [x for x in (broker, trail) if x is not None]
+        if stop0 is not None and (risk is not None
+                                  or stop0 != entry):
+            stops.append(stop0)
+        current = (max(stops) if d == 1 else min(stops)) \
+            if stops else None
         if current is not None and (
                 (d == 1 and new_sl < current)
                 or (d == -1 and new_sl > current)):
+            self._protection_refusals[tkt] = (
+                f"set_protection refused: sl {new_sl} would widen "
+                f"the effective stop {current}")
+            return False
+        # Wrong-side legs are refused and NAMED, never silently
+        # dropped: a TP behind entry never books, an SL beyond
+        # the first target is nonsense geometry.  A refused TP
+        # leg does not block the SL leg.
+        refusal = ""
+        if new_tp is not None and d * (new_tp - entry) <= 0:
+            refusal = (f"set_protection tp leg refused: tp "
+                       f"{new_tp} is wrong-side of entry {entry}")
+            new_tp = None
+        targets = _clean_targets(pos.targets)
+        if new_tp is not None:
+            targets = (new_tp,)
+        if targets and d * (new_sl - targets[0]) > 0:
+            self._protection_refusals[tkt] = (
+                f"set_protection refused: sl {new_sl} is "
+                f"wrong-side beyond target {targets[0]}")
             return False
         pos.invalidation = new_sl
         pos.stop0 = new_sl
         pos.risk_price = abs(entry - new_sl)
         st.broker_sl = new_sl
-        if isinstance(st.layers, list):
-            for layer in st.layers:
-                if isinstance(layer, Layer):
-                    layer.sl = new_sl
-        if new_tp is not None and d * (new_tp - entry) > 0:
+        if isinstance(st.layers, list) and st.layers:
+            # Only the BASE layer's stop is the broker SL; added
+            # layers keep their own engine-side stops (order4c:
+            # overwriting every layer destroyed their stops).
+            base = st.layers[0]
+            if isinstance(base, Layer):
+                base.sl = new_sl
+        if new_tp is not None:
             pos.targets = (new_tp,)
+        if refusal:
+            self._protection_refusals[tkt] = refusal
+        else:
+            self._protection_refusals.pop(tkt, None)
         return True
 
     def remove(self, ticket: int) -> None:
-        self._states.pop(ticket, None)
+        tkt = _ticket(ticket)
+        if tkt is not None:
+            self._states.pop(tkt, None)
 
     # ------------------------------------------- broker-aware SL moves
     def mark_broker_gone(self, ticket: int) -> bool:
@@ -1189,11 +1255,49 @@ class TickManager:
 
     # ---------------------------------------------------------------- layers
     def layers(self, ticket: int) -> list[Layer]:
-        """Entry legs of a position (base first).  Copy — mutate via
-        add_layer / apply only."""
+        """Entry legs of a position (base first).  Deep-ish copy
+        (order4c: the list copy shared the Layer objects, so a
+        caller mutating a returned layer rewrote live stops) —
+        mutate via add_layer / apply only."""
         st = self._state(ticket)
-        return list(st.layers) if st is not None \
-            and isinstance(st.layers, list) else []
+        if st is None or not isinstance(st.layers, list):
+            return []
+        out = []
+        for layer in st.layers:
+            if isinstance(layer, Layer):
+                out.append(Layer(entry=layer.entry,
+                                 volume=layer.volume, sl=layer.sl,
+                                 alert_id=layer.alert_id,
+                                 playbook=layer.playbook))
+            else:
+                out.append(layer)
+        return out
+
+    @staticmethod
+    def _reduce_layers(st: _TickState, volume: float) -> None:
+        """Shrink the layer book by a banked partial (order4c:
+        layer volumes never reduced, so layer_stop/trim closed
+        volume the position no longer held).  LIFO: the newest
+        leg banks first, the base leg (identity/entry/risk
+        anchor) shrinks last.  Sum of layers tracks pos.volume."""
+        if not isinstance(st.layers, list):
+            return
+        left = volume
+        for layer in reversed(st.layers):
+            if left <= 0:
+                break
+            vol = _pos_fin(getattr(layer, "volume", None))
+            if vol is None:
+                continue
+            cut = min(vol, left)
+            layer.volume = vol - cut
+            left -= cut
+        # Fully-banked added legs leave the book; the base leg
+        # record stays even at zero (position identity).
+        st.layers = [ly for i, ly in enumerate(st.layers)
+                     if i == 0
+                     or (_pos_fin(getattr(ly, "volume", None))
+                         or 0.0) > 0]
 
     def add_layer(self, ticket: int, *, entry: float, volume: float,
                   sl: float, alert_id: str = "",
@@ -1217,9 +1321,17 @@ class TickManager:
             # next tick; overflow to inf volume made on_tick
             # return [] through the stop) never joins.
             return None
+        alert = alert_id if isinstance(alert_id, str) else ""
+        if alert:
+            # Dedupe by alert id (order4c): re-booking the same
+            # layer fill doubled volume.  Added layers only —
+            # a layer may legitimately share the base alert id.
+            for existing in st.layers[1:]:
+                if isinstance(existing, Layer) \
+                        and existing.alert_id == alert:
+                    return existing
         layer = Layer(entry=ent, volume=vol, sl=stop,
-                      alert_id=alert_id if isinstance(alert_id, str)
-                      else "",
+                      alert_id=alert,
                       playbook=playbook if isinstance(playbook, str)
                       else "")
         st.layers.append(layer)
@@ -1729,12 +1841,20 @@ class TickManager:
                     or (level is not None
                         and _pos_fin(level) is None):
                 return
+            if reason == "partial" and pos.partial_done:
+                # Idempotent apply (order4c): the legacy single
+                # partial re-applied banked volume twice.
+                return
             if reason.startswith("partial_tier_"):
                 tier_no = _integral(
                     int(reason.rsplit("_", 1)[-1])
                     if reason.rsplit("_", 1)[-1].isdigit() else None)
                 done = _integral(pos.tiers_done)
                 base = done if done is not None and done >= 0 else 0
+                if tier_no is not None and tier_no <= base:
+                    # Already-booked tier re-applied: no-op,
+                    # never a second bank of the same tier.
+                    return
                 # A forged/stale tier number beyond every known
                 # schedule burned all future tiers at once; it
                 # counts as the one partial actually booked.
@@ -1755,7 +1875,9 @@ class TickManager:
             if not st.be_earned:
                 st.be_earned = True
                 st.be_earned_by = "tp1_banked"
-            pos.volume = max(0.0, current - min(vol, current))
+            cut = min(vol, current)
+            pos.volume = max(0.0, current - cut)
+            self._reduce_layers(st, cut)
             if pos.volume <= 0:
                 pos.closed = True
         elif kind == "layer_stop":
@@ -1793,8 +1915,16 @@ class TickManager:
             if not isinstance(st.layers, list) or len(st.layers) <= 1:
                 return
             top_vol = _pos_fin(getattr(st.layers[-1], "volume", None))
+            top_sl = _pos_fin(getattr(st.layers[-1], "sl", None))
             current = _pos_fin(pos.volume)
-            if top_vol is None or current is None:
+            act_vol = _pos_fin(getattr(action, "volume", None))
+            act_level = getattr(action, "level", None)
+            if top_vol is None or current is None \
+                    or (act_vol is not None and act_vol != top_vol) \
+                    or (act_level is not None
+                        and _pos_fin(act_level) != top_sl):
+                # Stale/re-applied trim for a layer already
+                # popped: never pop the next layer instead.
                 return
             st.layers.pop()
             pos.volume = max(0.0, current - top_vol)

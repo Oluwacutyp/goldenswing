@@ -319,6 +319,7 @@ class ExitStepper:
                 volume, stop, pos.wicked_inv)]
 
         events: list[ExitEvent] = []
+        remaining = volume
         # 2. partial bank at the first liquidity pool
         if not pos.partial_done and pos.partial_price is not None:
             crossed = h >= pos.partial_price if d == 1 \
@@ -333,6 +334,10 @@ class ExitStepper:
                     # nothing — never emit it or burn the one
                     # partial slot on it (mgmt2 lane).
                     pos.partial_done = True
+                    # Order4c: a same-bar timeout closes only
+                    # what the partial left, never the pre-
+                    # partial volume a second time.
+                    remaining = max(0.0, volume - vol)
                     events.append(ExitEvent(
                         "partial", "partial", vol,
                         pos.partial_price, pos.wicked_inv))
@@ -361,8 +366,10 @@ class ExitStepper:
             age = max(idx - signal_bar, pos.bars_held)
         if age >= horizon:
             pos.closed = True
-            events.append(ExitEvent("close", "timeout", volume, None,
-                                    pos.wicked_inv))
+            if remaining > 0:
+                events.append(ExitEvent(
+                    "close", "timeout", remaining, None,
+                    pos.wicked_inv))
         return events
 
     @staticmethod

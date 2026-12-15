@@ -187,9 +187,12 @@ def _validate_order_request(request) -> OrderResult | None:
             reason_code="order.invalid_stops")
     _sym = getattr(request, "symbol", None)
     if not isinstance(_sym, str) or not 1 <= len(_sym) <= 32 \
-            or any(not (c.isalnum() or c in "._-") for c in _sym):
+            or any(not (c.isascii() and c.isalnum())
+                   and c not in "._-" for c in _sym):
         # size4c: "XAU USDm\n;DROP" and a 5000-char symbol passed
         # the old non-empty check into broker dicts/logs.
+        # order4a: str.isalnum is unicode — "ééééé" passed as an
+        # instrument name; broker symbols are ascii.
         return OrderResult(
             False, message="symbol is not a usable instrument "
                            f"name ({type(_sym).__name__}, "
@@ -209,6 +212,22 @@ def _validate_order_request(request) -> OrderResult | None:
                 False, message=f"order_price {order_price!r} is "
                                f"not a finite positive pending "
                                f"price",
+                reason_code="order.invalid_price")
+    elif getattr(request, "order_kind", "market") == "market":
+        # Market order_price junk (order4a): NaN/inf/negative/
+        # bool/string rode unchecked because only the pending
+        # leg was judged — a corrupt request shape must refuse
+        # here, not die (or worse, price) downstream.  0/None
+        # is absent; a finite positive is ignored by market
+        # execution and stays legitimate.
+        order_price = getattr(request, "order_price", 0.0)
+        _op = _num(order_price)
+        if order_price is not None and (
+                _op is None or _op < 0
+                or 0 < _op < _PRICE_MIN):
+            return OrderResult(
+                False, message=f"order_price {order_price!r} is "
+                               f"not a finite non-negative price",
                 reason_code="order.invalid_price")
     magic = _integral(getattr(request, "magic", 0))
     if magic is None or magic < 0 or magic >= 2 ** 63:
@@ -280,6 +299,14 @@ def _validate_order_request(request) -> OrderResult | None:
     _op = _num(getattr(request, "order_price", 0.0))
     _er = _num(getattr(request, "entry_ref", 0.0))
     _eff = _op if _kind in ("limit", "stop") and _op else _er
+    _target_vals = [_num(x) for x in targets]
+    if _kind in ("limit", "stop") and not _eff:
+        # Pending fallback with no entry_ref either (order4a):
+        # the order would rest at a level nobody chose.
+        return OrderResult(
+            False, message="pending order has no effective price "
+                           "(order_price and entry_ref absent)",
+            reason_code="order.invalid_price")
     if _eff:
         # Relative epsilon floor: 1e-5 of price is 0.037 on gold
         # (below spread, far below any real scalp stop) and
@@ -297,6 +324,34 @@ def _validate_order_request(request) -> OrderResult | None:
                                f"epsilon-close to entry {_eff} "
                                f"for direction {direction}",
                 reason_code="order.invalid_stops")
+        # Targets side/epsilon (order4a): only positivity was
+        # judged — a long target below entry (or epsilon above
+        # it) passed the shared guard into management/exit
+        # arithmetic that assumes pools ahead.
+        for _tv in _target_vals:
+            if (_tv - _eff) * direction <= _floor:
+                return OrderResult(
+                    False, message=f"target {_tv} wrong side of / "
+                                   f"epsilon-close to entry "
+                                   f"{_eff} for direction "
+                                   f"{direction}",
+                    reason_code="order.invalid_stops")
+    else:
+        # No entry reference (order4a): side checks stayed with
+        # the executor, but the stop/TP/target RELATIONSHIP is
+        # knowable here — a long with stop above its TP, or a
+        # target below its stop, is corrupt in every market.
+        _ahead = ([_tp] if _tp is not None else []) + _target_vals
+        for _tv in _ahead:
+            _floor = max(_sl, _tv) * 1e-5
+            if (_tv - _sl) * direction <= _floor:
+                return OrderResult(
+                    False, message=f"take_profit/target {_tv} is "
+                                   f"not ahead of stop_loss "
+                                   f"{_sl} for direction "
+                                   f"{direction} (no entry_ref "
+                                   f"to judge against)",
+                    reason_code="order.invalid_stops")
     return None
 
 

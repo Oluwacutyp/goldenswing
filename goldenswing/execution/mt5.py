@@ -72,6 +72,39 @@ _RETRY_FILLING = (10030,)       # TRADE_RETCODE_INVALID_FILL
 _FILLING_FOK_BIT = 1            # SYMBOL_FILLING_FOK
 _FILLING_IOC_BIT = 2            # SYMBOL_FILLING_IOC
 
+#: Canonical MQL5 enum values (order4 audit): the module's
+#: constants are TRUSTED to build requests and to read position /
+#: order types back, so a shifted/corrupt constant (BUY=99,
+#: SELL=0 colliding with BUY, GTC=1) silently sent the wrong
+#: action/type or misread the book.  Every constant this executor
+#: relies on must be the exact int MQL5 defines, else
+#: MT5Unavailable before any send.
+_CANONICAL_CONSTS = {
+    "TRADE_ACTION_DEAL": 1,
+    "TRADE_ACTION_PENDING": 5,
+    "TRADE_ACTION_SLTP": 6,
+    "TRADE_ACTION_MODIFY": 7,
+    "TRADE_ACTION_REMOVE": 8,
+    "TRADE_ACTION_CLOSE_BY": 10,
+    "ORDER_TYPE_BUY": 0,
+    "ORDER_TYPE_SELL": 1,
+    "ORDER_TYPE_BUY_LIMIT": 2,
+    "ORDER_TYPE_SELL_LIMIT": 3,
+    "ORDER_TYPE_BUY_STOP": 4,
+    "ORDER_TYPE_SELL_STOP": 5,
+    "ORDER_TYPE_BUY_STOP_LIMIT": 6,
+    "ORDER_TYPE_SELL_STOP_LIMIT": 7,
+    "ORDER_FILLING_FOK": 0,
+    "ORDER_FILLING_IOC": 1,
+    "ORDER_FILLING_RETURN": 2,
+    "ORDER_TIME_GTC": 0,
+    "ORDER_TIME_DAY": 1,
+    "ORDER_TIME_SPECIFIED": 2,
+    "ORDER_TIME_SPECIFIED_DAY": 3,
+    "POSITION_TYPE_BUY": 0,
+    "POSITION_TYPE_SELL": 1,
+}
+
 #: MT5 trade-server retcode -> stable order-path reason code
 #: (lane 29: every refusal carries a code).  Values are the
 #: MQL5 ENUM_TRADE_RETCODE table verbatim
@@ -231,7 +264,52 @@ def _magic_of(value) -> int | None:
 
 
 def _symbol_of(value) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
+    """A usable broker symbol name: short printable ASCII with no
+    whitespace/control characters.  "XAU USD", a trailing newline
+    or a 5000-char string rode into broker dicts (close/modify
+    symbol shape, order4 audit); broker symbols never look like
+    that, so the shape itself is corrupt."""
+    if isinstance(value, str) and 1 <= len(value) <= 32 \
+            and all(33 <= ord(ch) <= 126 for ch in value):
+        return value
+    return None
+
+
+def sanitize_deviation(value) -> int:
+    """THE deviation sanitizer (order4 audit): one value, shared
+    by MT5Executor, the isolated proxy and the worker hello, so
+    the parent and the worker can never disagree.  Junk (str /
+    bool / non-integral / out of cap) is the default 20, never a
+    raise and never an int() coercion ("30" -> 30 on one side,
+    default on the other, was the mismatch)."""
+    dev = _integral(value)
+    return dev if dev is not None \
+        and 0 <= dev <= _DEVIATION_CAP else 20
+
+
+def _coherent_point(info) -> float | None:
+    """symbol_info point iff it coheres with digits
+    (point == 10^-digits, tight relative tolerance), else None.
+    Points-denominated math (deviation, stops level, tick grid)
+    on an incoherent point is wrong by the mismatch factor."""
+    point = _strict_num(getattr(info, "point", None))
+    digits = _integral(getattr(info, "digits", None))
+    if point is None or point <= 0 or digits is None \
+            or not 0 <= digits <= 8:
+        return None
+    expected = 10.0 ** (-digits)
+    return point if abs(point - expected) <= expected * 1e-6 \
+        else None
+
+
+def sanitize_magic(value) -> int:
+    """THE magic sanitizer, shared like sanitize_deviation.
+    Junk is the default 260101; 0 is preserved — it is the
+    deliberate manual/foreign identity close_all must never
+    sweep, and place_order refuses an effective magic of 0
+    rather than opening under that identity."""
+    magic = _magic_of(value)
+    return magic if magic is not None else 260101
 
 
 def _alert_id_of(comment) -> str:
@@ -279,9 +357,24 @@ def _invalid_argument_error(mt5) -> tuple[str, str] | None:
     return None
 
 
-def _invalid_comment_error(mt5) -> str | None:
+def _local_invalid(mt5, res, request) -> tuple[str, str] | None:
+    """(field, err_text) for a PROVEN local invalid-argument
+    rejection, else None (order4 audit).  Proven means BOTH:
+    ``res is None`` — the terminal returned nothing, the only
+    shape a local validation failure takes; a non-None result
+    with a corrupt retcode is an UNKNOWN outcome (it may have
+    executed) and a stale last_error beside it proves nothing —
+    and the named field is actually IN the request sent (a
+    'comment' error beside a cancel request that carries no
+    comment is stale state, not this send's verdict).  Only a
+    proven local rejection may resend or classify as
+    not-executed; everything else is unknown, one send."""
+    if res is not None or not isinstance(request, dict):
+        return None
     parsed = _invalid_argument_error(mt5)
-    return parsed[1] if parsed and parsed[0] == "comment" else None
+    if parsed is not None and parsed[0] in request:
+        return parsed
+    return None
 
 
 def _local_invalid_reason(field: str) -> str:
@@ -650,11 +743,8 @@ class MT5Executor(Executor):
                  magic: int = 260101):
         self._injected = mt5_module
         self._mt5 = None
-        dev = _integral(deviation)
-        self.deviation = dev if dev is not None \
-            and 0 <= dev <= _DEVIATION_CAP else 20
-        mg = _magic_of(magic)
-        self.magic = mg if mg is not None else 260101
+        self.deviation = sanitize_deviation(deviation)
+        self.magic = sanitize_magic(magic)
 
     # ------------------------------------------------------------- library
     def _lib(self):
@@ -799,6 +889,26 @@ class MT5Executor(Executor):
         import math
         ratio = (spec.tick_value / spec.tick_size
                  if _finite_positive(spec.tick_size) else math.inf)
+        # Point/digits/tick coherence (order4 audit): point is
+        # DEFINED as 10^-digits — digits=2 with point=0.001 made
+        # every points-denominated distance (deviation, stops
+        # level, spread) 10x wrong while passing positivity.
+        # tick_size is the minimal price change: never below one
+        # point, always a whole number of points, and never an
+        # absurd grid (a 1e9 tick on a 0.01 point).  Tolerance is
+        # relative and tight — real terminals report exact
+        # powers of ten.
+        point_ok = tick_ok = False
+        if _finite_positive(spec.point) \
+                and 0 <= spec.digits <= 8:
+            expected_point = 10.0 ** (-spec.digits)
+            point_ok = abs(spec.point - expected_point) \
+                <= expected_point * 1e-6
+        if point_ok and _finite_positive(spec.tick_size):
+            tick_points = spec.tick_size / spec.point
+            tick_ok = math.isfinite(tick_points) \
+                and 1.0 - 1e-6 <= tick_points <= 1_000_000 \
+                and abs(tick_points - round(tick_points)) <= 1e-6
         if not (_finite_positive(spec.tick_value)
                 and _finite_positive(spec.tick_size)
                 and _finite_positive(spec.volume_min)
@@ -806,6 +916,7 @@ class MT5Executor(Executor):
                 and _finite_positive(spec.volume_step)
                 and _finite_positive(spec.point)
                 and 0 <= spec.digits <= 8
+                and point_ok and tick_ok
                 and spec.volume_min <= spec.volume_max
                 and spec.volume_step <= spec.volume_max
                 and math.isfinite(ratio)):
@@ -848,16 +959,52 @@ class MT5Executor(Executor):
 
     @staticmethod
     def _const(mt5, name: str) -> int:
-        """A required MT5 constant: missing/corrupt is
-        MT5Unavailable before any send, never an AttributeError
-        mid-path or a guessed value."""
-        value = _integral(getattr(mt5, name, None))
-        if value is None or not -_MAX_ID < value < _MAX_ID:
-            raise MT5Unavailable(f"MetaTrader5.{name} unavailable")
+        """A required MT5 constant at its EXACT canonical MQL5
+        value (order4 audit): missing, non-int (0.0/True/"0") or
+        shifted (BUY=99, SELL=0) is MT5Unavailable before any
+        send, never an AttributeError mid-path, a guessed value,
+        or a silently wrong action/type in the request."""
+        value = getattr(mt5, name, None)
+        if type(value) is not int \
+                or _CANONICAL_CONSTS.get(name) != value:
+            raise MT5Unavailable(
+                f"MetaTrader5.{name} is {value!r}, not the "
+                f"canonical {_CANONICAL_CONSTS.get(name)!r}")
         return value
+
+    #: The constants this executor actually builds requests /
+    #: reads the book with.  Validated as a set before a send;
+    #: _const still exact-checks any other canonical name if a
+    #: future path asks for it.
+    _USED_CONSTS = (
+        "TRADE_ACTION_DEAL", "TRADE_ACTION_PENDING",
+        "TRADE_ACTION_SLTP", "TRADE_ACTION_REMOVE",
+        "ORDER_TYPE_BUY", "ORDER_TYPE_SELL",
+        "ORDER_TYPE_BUY_LIMIT", "ORDER_TYPE_SELL_LIMIT",
+        "ORDER_TYPE_BUY_STOP", "ORDER_TYPE_SELL_STOP",
+        "ORDER_FILLING_FOK", "ORDER_FILLING_IOC",
+        "ORDER_FILLING_RETURN", "ORDER_TIME_GTC",
+        "POSITION_TYPE_BUY", "POSITION_TYPE_SELL")
+
+    @classmethod
+    def _validate_consts(cls, mt5) -> None:
+        """Every relied-on constant exact, checked BEFORE a send
+        (order4 audit): a corrupt constant this particular order
+        does not use (ORDER_TYPE_BUY beside a SELL) still proves
+        the module's enum table is not MQL5's — and the fill-fact
+        check reads ORDER_TYPE_BUY after the send, where raising
+        would strand an executed fill."""
+        for name in cls._USED_CONSTS:
+            cls._const(mt5, name)
 
     def _filling_modes(self, symbol: str) -> list[int]:
         mt5 = self._lib()
+        # All three filling constants exact, even ones the mask
+        # does not select — a shifted filling enum is a corrupt
+        # module, not a mode to quietly route around.
+        for name in ("ORDER_FILLING_FOK", "ORDER_FILLING_IOC",
+                     "ORDER_FILLING_RETURN"):
+            self._const(mt5, name)
         try:
             info = mt5.symbol_info(symbol)
         except Exception:  # noqa: BLE001 — mask unreadable:
@@ -960,6 +1107,7 @@ class MT5Executor(Executor):
             tp = _strict_num(getattr(p, "tp", None))
             if ptype not in (buy, sell) or ticket is None \
                     or ticket in seen or psymbol is None \
+                    or (symbol is not None and psymbol != symbol) \
                     or magic is None \
                     or volume is None or volume <= 0 \
                     or entry is None or entry <= 0 \
@@ -970,7 +1118,10 @@ class MT5Executor(Executor):
                 # was an AttributeError, symbol None became the
                 # string 'None', magic "260101" became 0 (foreign
                 # read as ours-adjacent), duplicate tickets doubled
-                # exposure.
+                # exposure.  Symbol identity vs the filter too
+                # (order4 audit): a EURUSD row answering an XAUUSD
+                # query entered the XAUUSD book — and close_all
+                # closed it.
                 raise MT5Unavailable(
                     f"positions_get corrupt row: ticket "
                     f"{getattr(p, 'ticket', None)!r}, type "
@@ -1024,6 +1175,16 @@ class MT5Executor(Executor):
             digits = _integral(getattr(info, "digits", None))
             tick_size = _strict_num(
                 getattr(info, "trade_tick_size", None))
+            point = _coherent_point(info)
+            if tick_size is not None and tick_size > 0:
+                # A corrupt tick grid must not mangle prices:
+                # only a whole number of coherent points rounds.
+                ratio = tick_size / point if point else None
+                import math as _math
+                if ratio is None or not _math.isfinite(ratio) \
+                        or not 1.0 - 1e-6 <= ratio <= 1_000_000 \
+                        or abs(ratio - round(ratio)) > 1e-6:
+                    tick_size = None
         except Exception:  # noqa: BLE001 — spec unreadable
             digits = None
             tick_size = None
@@ -1084,7 +1245,11 @@ class MT5Executor(Executor):
                 return None, "; ".join(notes), exc
             if _retcode_of(res) is not None:
                 return res, "; ".join(notes), None
-            parsed = _invalid_argument_error(mt5)
+            # Resend ONLY on a proven local rejection (res None
+            # + field in request): a non-None corrupt retcode
+            # beside a stale -2 was resent — a duplicate order
+            # if the first send had executed (order4 audit).
+            parsed = _local_invalid(mt5, res, current)
             if parsed is None:
                 return res, "; ".join(notes), None
             field, err = parsed
@@ -1115,9 +1280,12 @@ class MT5Executor(Executor):
     def _no_retcode_result(mt5, res, suffix: str = "",
                            request: dict | None = None,
                            ticket: int | None = None) -> OrderResult:
-        """No sane retcode: local invalid-argument is named exact
-        (not executed); anything else is unknown outcome."""
-        parsed = _invalid_argument_error(mt5)
+        """No sane retcode: a PROVEN local invalid-argument
+        (res None + field in the request sent) is named exact
+        (not executed); anything else — non-None corrupt
+        retcode, stale last_error naming a field this request
+        never carried — is unknown outcome."""
+        parsed = _local_invalid(mt5, res, request)
         if parsed is not None:
             field, err = parsed
             return OrderResult(
@@ -1153,6 +1321,7 @@ class MT5Executor(Executor):
             return refusal
         base = rounded
         mt5 = self._lib()
+        self._validate_consts(mt5)
         requested = _strict_num(base.get("volume"))
         last: OrderResult | None = None
         for filling in self._filling_modes(base["symbol"]):
@@ -1171,11 +1340,14 @@ class MT5Executor(Executor):
                     reason_code="order.unknown_broker")
             retcode = _retcode_of(res)
             if retcode is None:
-                # Local invalid-argument: definitively NOT
-                # executed — named exact, never unknown_broker.
+                # Proven local invalid-argument (res None +
+                # field in request): definitively NOT executed
+                # — named exact, never unknown_broker.
                 # type_filling gets the next mode (the filling
                 # loop's whole job); other fields refuse named.
-                parsed = _invalid_argument_error(mt5)
+                # A non-None corrupt retcode is unknown below,
+                # whatever stale last_error says.
+                parsed = _local_invalid(mt5, res, request)
                 if parsed is not None:
                     field, err = parsed
                     last = OrderResult(
@@ -1231,24 +1403,33 @@ class MT5Executor(Executor):
                 # beyond deviation, through SL/TP, or off volume
                 # grid = corrupt/unknown, never fabricated success.
                 _bad_fill = False
+                # The spec these checks judge against must itself
+                # be coherent (order4 audit): a corrupt point /
+                # volume_min / volume_step used to SKIP its check
+                # (falsy guard), so a beyond-deviation or
+                # off-grid fill read as success.  An unreadable
+                # or incoherent spec now fails the fill closed
+                # to unknown/reconcile, never fabricated ok.
                 try:
-                    _info = mt5.symbol_info(base.get("symbol"))
-                    _point = _strict_num(getattr(_info, "point", None))
+                    _spec = self.symbol_spec(base.get("symbol"))
+                except Exception:  # noqa: BLE001 — spec corrupt
+                    _spec = None
+                    _bad_fill = True
+                if _spec is not None:
                     _dev = _integral(base.get("deviation"))
                     _req_price = _strict_num(base.get("price"))
-                    if _point and _dev is not None and _req_price \
-                            and abs(price - _req_price) > _dev * _point + 1e-9:
+                    if _dev is None or _dev < 0 \
+                            or _req_price is None \
+                            or abs(price - _req_price) \
+                            > _dev * _spec.point + 1e-9:
                         _bad_fill = True
-                    _vmin = _strict_num(getattr(_info, "volume_min", None))
-                    _vstep = _strict_num(getattr(_info, "volume_step", None))
-                    if _vmin and volume < _vmin - 1e-12:
+                    if volume < _spec.volume_min - 1e-12:
                         _bad_fill = True
-                    if _vstep:
-                        _steps = volume / _vstep
-                        if abs(_steps - round(_steps)) > 1e-6:
-                            _bad_fill = True
-                except Exception:  # noqa: BLE001, S110 — spec unreadable
-                    pass            # fill judged on SL/TP facts below
+                    _steps = volume / _spec.volume_step
+                    import math as _math
+                    if not _math.isfinite(_steps) \
+                            or abs(_steps - round(_steps)) > 1e-6:
+                        _bad_fill = True
                 if "position" not in base:
                     _buy = base.get("type") == self._const(mt5, "ORDER_TYPE_BUY")
                     _sl = _strict_num(base.get("sl")) or 0.0
@@ -1302,7 +1483,7 @@ class MT5Executor(Executor):
             else 20
         try:
             info = self._lib().symbol_info(symbol)
-            point = _strict_num(getattr(info, "point", None))
+            point = _coherent_point(info)
             bid = _strict_num(getattr(tick, "bid", None))
             ask = _strict_num(getattr(tick, "ask", None))
             if point is not None and point > 0 \
@@ -1480,15 +1661,28 @@ class MT5Executor(Executor):
                 reason_code="order.no_tick")
         # Tick time is part of a sane tick (exec3 audit): time
         # 0/missing/str was accepted and the order sent on a quote
-        # of unknown age/provenance.
+        # of unknown age/provenance.  Bounded window too (order4
+        # audit): an ancient (2023) or far-future tick priced
+        # orders.  Bounds are generous for MT5 server time —
+        # servers run UTC+2/+3 and no timezone exceeds +14h, so
+        # +2 days future covers offset + clock skew; 7 days past
+        # covers a long market closure.  Absurd relative spread
+        # likewise: >2% of bid is a degenerate quote (gold's
+        # blown-out spread is ~0.1%), never a price to send on.
         tick_time = _exact_int(getattr(tick, "time", None)) \
             if tick is not None else None
+        import time as _time
+        _now = _time.time()
         if tick is None or not _finite_positive(
                 getattr(tick, "bid", None)) or not _finite_positive(
                 getattr(tick, "ask", None)) \
                 or float(tick.ask) < float(tick.bid) \
                 or float(tick.ask) > 1e7 \
-                or tick_time is None or tick_time <= 0:
+                or float(tick.ask) - float(tick.bid) \
+                > 0.02 * float(tick.bid) \
+                or tick_time is None \
+                or not _now - 7 * 86400 <= tick_time \
+                <= _now + 2 * 86400:
             return None, OrderResult(
                 False, message=f"no sane tick for {symbol} "
                                f"(bid {getattr(tick, 'bid', None)!r}, "
@@ -1496,6 +1690,34 @@ class MT5Executor(Executor):
                                f"time {getattr(tick, 'time', None)!r})",
                 reason_code="order.no_tick")
         return tick, None
+
+    def _effective_magic(self, request) -> int | None:
+        """The magic an open will carry: the request's own, else
+        the executor's (request magic 0 is the documented
+        'absent' shape).  None when the effective identity is
+        0/corrupt (order4 audit): opening under magic 0 mints a
+        manual/foreign position close_all will never sweep and
+        reconcile reads as not ours — refused pre-send instead.
+        A post-init mutated executor magic is re-validated, not
+        int()-coerced."""
+        magic = _magic_of(getattr(request, "magic", 0))
+        if magic:
+            return magic
+        if magic is None:
+            return None
+        executor_magic = _magic_of(self.magic)
+        return executor_magic if executor_magic else None
+
+    def _magic_refusal(self, request) -> OrderResult | None:
+        if self._effective_magic(request) is not None:
+            return None
+        return OrderResult(
+            False,
+            message=f"magic identity is 0/corrupt (request "
+                    f"{getattr(request, 'magic', None)!r}, executor "
+                    f"{self.magic!r}) — refused pre-send, never "
+                    f"open under the manual/foreign identity",
+            reason_code="order.invalid_request")
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         """Open one position — dispatching on ``request.order_kind``.
@@ -1510,6 +1732,9 @@ class MT5Executor(Executor):
         refusal here is a clean error, not a broker rejection.
         """
         refusal = validate_order_request(request)
+        if refusal is not None:
+            return refusal
+        refusal = self._magic_refusal(request)
         if refusal is not None:
             return refusal
         kind = getattr(request, "order_kind", "market") or "market"
@@ -1547,7 +1772,7 @@ class MT5Executor(Executor):
             "sl": float(request.stop_loss),
             "tp": float(request.take_profit) if request.take_profit else 0.0,
             "deviation": self._deviation_points(symbol, tick),
-            "magic": int(request.magic or self.magic),
+            "magic": self._effective_magic(request),
             "comment": comment,
             "type_time": self._const(mt5, "ORDER_TIME_GTC"),
         }
@@ -1581,6 +1806,10 @@ class MT5Executor(Executor):
         only when the market reaches the level.
         """
         mt5 = self._lib()
+        self._validate_consts(mt5)
+        refusal = self._magic_refusal(request)
+        if refusal is not None:
+            return refusal
         symbol = request.symbol
         price = _num_or_zero(request.order_price) \
             if _finite_positive(request.order_price) \
@@ -1666,7 +1895,7 @@ class MT5Executor(Executor):
             "price": price,
             "sl": float(rounded["sl"]),
             "tp": float(rounded["tp"]),
-            "magic": int(request.magic or self.magic),
+            "magic": self._effective_magic(request),
             "comment": safe_order_comment(comment),
             "type_time": self._const(mt5, "ORDER_TIME_GTC"),
             # Pending orders accept ONLY ORDER_FILLING_RETURN;
@@ -1781,6 +2010,7 @@ class MT5Executor(Executor):
             sl = _strict_num(getattr(o, "sl", None))
             tp = _strict_num(getattr(o, "tp", None))
             if ticket is None or ticket in seen or osymbol is None \
+                    or (symbol is not None and osymbol != symbol) \
                     or magic is None \
                     or price is None or price <= 0 \
                     or volume is None or volume <= 0 \
@@ -1853,9 +2083,11 @@ class MT5Executor(Executor):
                                f"{ticket!r} is not a positive integer",
                 reason_code="order.invalid_request")
         mt5 = self._lib()
-        res, note, exc = self._order_send(mt5, {
+        self._validate_consts(mt5)
+        request = {
             "action": self._const(mt5, "TRADE_ACTION_REMOVE"),
-            "order": ticket_i})
+            "order": ticket_i}
+        res, note, exc = self._order_send(mt5, request)
         suffix = f" | {note}" if note else ""
         if exc is not None:  # unknown outcome; caller reconciles
             return OrderResult(
@@ -1866,6 +2098,7 @@ class MT5Executor(Executor):
         retcode = _retcode_of(res)
         if retcode is None:
             return self._no_retcode_result(mt5, res, suffix,
+                                           request=request,
                                            ticket=ticket_i)
         if retcode in _DONE_REMOVE:
             return OrderResult(True, ticket=ticket_i,
@@ -1915,6 +2148,7 @@ class MT5Executor(Executor):
                         f"finite positive price",
                 reason_code="order.invalid_stops")
         mt5 = self._lib()
+        self._validate_consts(mt5)
         p, refusal = self._position_row(ticket_i)
         if refusal is not None:
             return refusal
@@ -2033,6 +2267,7 @@ class MT5Executor(Executor):
                 reason_code="order.unknown_broker")
         if retcode is None:
             return self._no_retcode_result(mt5, res, suffix,
+                                           request=request,
                                            ticket=ticket_i)
         return OrderResult(
             False, ticket=ticket_i,
@@ -2147,7 +2382,7 @@ class MT5Executor(Executor):
             return None
         if info is None:
             return None
-        point = _strict_num(getattr(info, "point", None))
+        point = _coherent_point(info)
         stops = _integral(getattr(info, "trade_stops_level", None))
         freeze = _integral(getattr(info, "trade_freeze_level", None))
         if point is None or point <= 0 \
@@ -2169,6 +2404,7 @@ class MT5Executor(Executor):
                                f"is not a positive integer",
                 reason_code="order.invalid_request")
         mt5 = self._lib()
+        self._validate_consts(mt5)
         p, refusal = self._position_row(ticket_i)
         if refusal is not None:
             return refusal
@@ -2292,5 +2528,11 @@ class MT5Executor(Executor):
         # magic 0 = manual/foreign identity, never ours to sweep.
         if not self.magic:
             return []
-        return [self.close_position(p.ticket) for p in self.positions(symbol)
-                if p.magic == self.magic]
+        # positions(symbol) already verifies row identity vs the
+        # filter (a mismatch raises before anything closes); the
+        # symbol check here is the second lock — close_all must
+        # never close another symbol's position (order4 audit).
+        return [self.close_position(p.ticket)
+                for p in self.positions(symbol)
+                if p.magic == self.magic
+                and (symbol is None or p.symbol == symbol)]

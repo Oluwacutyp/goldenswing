@@ -102,6 +102,37 @@ class Opportunity:
             {"state": state, "ts": now.isoformat(), "detail": detail})
 
 
+def _finite(value) -> float | None:
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        f = float(value)
+    except Exception:  # noqa: BLE001 - hostile __float__
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _price(value) -> float | None:
+    f = _finite(value)
+    return f if f is not None and 1e-4 <= f <= 1e7 else None
+
+
+def _name(value, *, allow_empty: bool = False) -> str | None:
+    if not isinstance(value, str) or len(value) > 512 \
+            or "\x00" in value:
+        return None
+    if not allow_empty and not value.strip():
+        return None
+    return value
+
+
+def _key(value) -> str | None:
+    """Tracker key: a bounded non-empty string, else None.
+    Unhashable/junk keys raised TypeError into the order path
+    (order4a) — they are simply unknown identities here."""
+    return _name(value)
+
+
 def classify(*, direction: int, invalidation: float,
              live_bid: float | None, live_ask: float | None,
              age_s: float | None = None,
@@ -121,21 +152,50 @@ def classify(*, direction: int, invalidation: float,
     the same arithmetic.  ``age_s`` / ``validity_window_s``
     are accepted for record compatibility and never kill.
     """
-    breached = False
-    if direction > 0 and live_bid is not None:
-        breached = float(live_bid) <= float(invalidation)
-    elif direction < 0 and live_ask is not None:
-        breached = float(live_ask) >= float(invalidation)
+    # Unreadable is never valid (order4a): NaN bid/invalidation/
+    # conviction compared False everywhere and read as "still
+    # valid" (valid_at_execution=True); junk strings raised.
+    # Direction/invalidation/conviction junk expires the
+    # record; an unreadable live quote cannot prove validity
+    # either — it waits, explicitly not valid.
+    d = direction if isinstance(direction, int) \
+        and not isinstance(direction, bool) \
+        and direction in (1, -1) else 0
+    inv = _price(invalidation)
+    if d == 0 or inv is None:
+        return (OPP_EXPIRED, False,
+                ("opportunity unreadable (direction/invalidation) "
+                 "— validity cannot be established, expired"))
+    conv = None
+    if conviction is not None:
+        conv = _finite(conviction)
+        if conv is None or not 0.0 <= conv <= 1.0:
+            return (OPP_EXPIRED, False,
+                    ("validity conviction unreadable — expired, "
+                     "never valid on junk evidence"))
+    bid = _price(live_bid) if live_bid is not None else None
+    ask = _price(live_ask) if live_ask is not None else None
+    live = bid if d > 0 else ask
+    if live is None or (bid is not None and ask is not None
+                        and bid > ask):
+        return (OPP_AWAITING_CONFIRMATION, False,
+                ("live quote unreadable — validity unproven, "
+                 "awaiting a measurable quote"))
+    breached = live <= inv if d > 0 else live >= inv
     if breached:
         return (OPP_EXPIRED, False,
                 ("invalidation breached at execution: live price "
-                 f"through {float(invalidation):.2f} — "
+                 f"through {inv:.2f} — "
                  "overwhelming evidence, conviction collapsed"))
-    if conviction is not None and float(conviction) < 0.35:
+    if conv is not None and conv < 0.35:
+        age = _finite(age_s)
+        re_evals = re_evaluations if isinstance(
+            re_evaluations, int) and not isinstance(
+            re_evaluations, bool) and re_evaluations >= 0 else 0
         return (OPP_EXPIRED, True,
                 (f"validity conviction collapsed to "
-                 f"{float(conviction):.2f} under re-judgment "
-                 f"(age {age_s}s, {int(re_evaluations)} "
+                 f"{conv:.2f} under re-judgment "
+                 f"(age {age}s, {re_evals} "
                  "re-evaluations — evidence, not the reason)"))
     return (OPP_AWAITING_CONFIRMATION, True,
             ("setup still valid; awaits the strategy's own next "
@@ -156,7 +216,8 @@ class OpportunityTracker:
         self._live: dict[str, Opportunity] = {}
 
     def get(self, key: str) -> Opportunity | None:
-        return self._live.get(key)
+        k = _key(key)
+        return self._live.get(k) if k is not None else None
 
     def live(self) -> list[Opportunity]:
         return list(self._live.values())
@@ -177,35 +238,129 @@ class OpportunityTracker:
         evidence fed into the conviction state (the level is
         being spent), never a count cap.  An expired
         opportunity re-opens as a new cycle (a fresh candidate,
-        freshly emitted by the playbook)."""
-        existing = self._live.get(key)
+        freshly emitted by the playbook).
+
+        Validation (order4a): junk identity/geometry/clock
+        recorded an awaiting, valid opportunity (or raised).
+        An unreadable record returns a detached expired
+        opportunity — never stored, never valid, and it never
+        mutates a live opportunity recorded under the key.
+        A re-refusal whose geometry does not match the live
+        record under its key is likewise not merged."""
+        now_ok = isinstance(now, datetime)
+        now_f = now if now_ok else datetime.now(timezone.utc)
+        k = _key(key)
+        pb = _name(playbook)
+        d = direction if isinstance(direction, int) \
+            and not isinstance(direction, bool) \
+            and direction in (1, -1) else 0
+        entry_f = _price(entry_ref)
+        inv_f = _price(invalidation)
+        atr_f = _finite(atr)
+        atr_ok = atr_f is not None and 0.0 <= atr_f <= 1e7
+        targets_f: list[float] = []
+        targets_ok = isinstance(targets, (list, tuple)) \
+            and len(targets) <= 64
+        if targets_ok:
+            for t in targets:
+                tf = _price(t)
+                if tf is None or (d and entry_f is not None
+                                  and (tf - entry_f) * d <= 0):
+                    targets_ok = False
+                    break
+                targets_f.append(tf)
+        alert_s = _name(alert_id, allow_empty=True)
+        setup_s = _name(setup_key) if setup_key is not None else None
+        trigger_s = _name(trigger_tf) \
+            if trigger_tf is not None else None
+        order_s = _name(order_type, allow_empty=True)
+        age_f = _finite(age_s) if age_s is not None else None
+        if age_s is not None and (age_f is None or age_f < 0):
+            age_f = None
+        bid_f = _price(bid) if bid is not None else None
+        ask_f = _price(ask) if ask is not None else None
+        problems = []
+        if k is None:
+            problems.append("key is not a bounded name")
+        if pb is None:
+            problems.append("playbook is not a bounded name")
+        if d == 0:
+            problems.append("direction is not exactly +/-1")
+        if entry_f is None:
+            problems.append("entry_ref is not a finite price")
+        if inv_f is None:
+            problems.append("invalidation is not a finite price")
+        if d and entry_f is not None and inv_f is not None \
+                and (entry_f - inv_f) * d <= 0:
+            problems.append("invalidation wrong side of entry")
+        if not atr_ok:
+            problems.append("atr is not a finite non-negative number")
+        if not targets_ok:
+            problems.append("targets are not ahead-of-entry prices")
+        if alert_s is None or order_s is None \
+                or (setup_key is not None and setup_s is None) \
+                or (trigger_tf is not None and trigger_s is None):
+            problems.append("identity fields are not bounded names")
+        if not now_ok:
+            problems.append("now is not a datetime")
+        existing = self._live.get(k) if k is not None else None
+        if not problems and existing is not None \
+                and existing.state != OPP_EXPIRED and (
+                    existing.playbook != pb
+                    or existing.direction != d
+                    or abs(existing.entry_ref - entry_f)
+                    > max(1e-9, entry_f * 1e-9)
+                    or abs(existing.invalidation - inv_f)
+                    > max(1e-9, inv_f * 1e-9)):
+            problems.append(
+                "geometry does not match the live record "
+                "under this key")
+        if problems:
+            opp = Opportunity(
+                key=k or "invalid", playbook=pb or "invalid",
+                direction=d, entry_ref=entry_f or 0.0,
+                invalidation=inv_f or 0.0, targets=targets_f,
+                atr=atr_f if atr_ok else 0.0,
+                trigger_tf=trigger_s, alert_id=alert_s or "",
+                setup_key=setup_s, refused_at=now_f,
+                bid=bid_f, ask=ask_f, order_type=order_s or "",
+                age_s=age_f,
+                reason_code="order.wrong_sided_price",
+                valid_at_execution=False,
+                validity_reason="unreadable refusal record: "
+                                + "; ".join(problems))
+            opp._record(OPP_EXPIRED, now_f, opp.validity_reason)
+            return opp
         if existing is not None and existing.state != OPP_EXPIRED:
             opp = existing
             opp.re_evaluations += 1
-            opp.refused_at = now
-            opp.alert_id = alert_id
-            opp.bid, opp.ask = bid, ask
-            opp.order_type = order_type
-            opp.age_s = age_s
+            opp.refused_at = now_f
+            opp.alert_id = alert_s
+            opp.bid, opp.ask = bid_f, ask_f
+            opp.order_type = order_s
+            opp.age_s = age_f
             opp.reason_code = "order.wrong_sided_price"
         else:
             opp = Opportunity(
-                key=key, playbook=playbook,
-                direction=int(direction), entry_ref=float(entry_ref),
-                invalidation=float(invalidation),
-                targets=list(targets or []), atr=float(atr or 0.0),
-                trigger_tf=trigger_tf, alert_id=alert_id,
-                setup_key=setup_key, refused_at=now,
-                bid=bid, ask=ask, order_type=order_type,
-                age_s=age_s, reason_code="order.wrong_sided_price")
+                key=k, playbook=pb,
+                direction=d, entry_ref=entry_f,
+                invalidation=inv_f,
+                targets=targets_f, atr=atr_f,
+                trigger_tf=trigger_s, alert_id=alert_s,
+                setup_key=setup_s, refused_at=now_f,
+                bid=bid_f, ask=ask_f, order_type=order_s,
+                age_s=age_f, reason_code="order.wrong_sided_price")
             # expires_at stays None: nothing expires by clock.
             # validity_window_s is recorded evidence only.
             opp.expires_at = None
             if existing is not None:
                 opp.history.append(
-                    {"state": OPP_EXPIRED, "ts": now.isoformat(),
+                    {"state": OPP_EXPIRED, "ts": now_f.isoformat(),
                      "detail": "re-opened after expiry: new cycle"})
-            self._live[key] = opp
+            self._live[k] = opp
+        now = now_f
+        bid, ask, age_s, order_type = bid_f, ask_f, age_f, order_s
+        entry_ref, invalidation, direction = entry_f, inv_f, d
         if opp.validity is None:
             from .validity import ValidityState
             opp.validity = ValidityState(prior=0.6)
@@ -243,7 +398,8 @@ class OpportunityTracker:
     def link_candidate(self, key: str) -> Opportunity | None:
         """The awaiting opportunity a fresh candidate re-evaluates,
         if any.  A link is a journaled fact, never a gate."""
-        opp = self._live.get(key)
+        k = _key(key)
+        opp = self._live.get(k) if k is not None else None
         if opp is not None and opp.state == OPP_AWAITING_CONFIRMATION:
             return opp
         return None
@@ -260,7 +416,7 @@ class OpportunityTracker:
         a verdict.  Returns the newly expired.
         """
         expired: list[Opportunity] = []
-        if rejudge is None:
+        if rejudge is None or not isinstance(now, datetime):
             return expired
         for opp in list(self._live.values()):
             if opp.state != OPP_AWAITING_CONFIRMATION:
@@ -822,7 +978,8 @@ class MissedTracker:
         self._missed: dict[str, MissedOpportunity] = {}
 
     def get(self, key: str) -> MissedOpportunity | None:
-        return self._missed.get(key)
+        k = _key(key)
+        return self._missed.get(k) if k is not None else None
 
     def all(self) -> list[MissedOpportunity]:
         return list(self._missed.values())
@@ -853,27 +1010,71 @@ class MissedTracker:
         key: a re-record of an open miss returns it unchanged
         (the first refusal is the fact); a resolved miss is
         never overwritten."""
-        existing = self._missed.get(key)
+        k = _key(key)
+        existing = self._missed.get(k) if k is not None else None
         if existing is not None:
             return existing
+        # Junk never raises / never stores (order4a): an
+        # unreadable miss is a detached resolved record.
+        d = direction if isinstance(direction, int) \
+            and not isinstance(direction, bool) \
+            and direction in (1, -1) else 0
+        entry_f = _price(entry_ref)
+        inv_f = _price(invalidation) \
+            if invalidation is not None else None
+        atr_f = _finite(atr)
+        targets_f = []
+        targets_ok = isinstance(targets, (list, tuple)) \
+            and len(targets) <= 64
+        if targets_ok:
+            for t in targets:
+                tf = _price(t)
+                if tf is None:
+                    targets_ok = False
+                    break
+                targets_f.append(tf)
+        valid = k is not None and _name(playbook) is not None \
+            and d != 0 and entry_f is not None \
+            and (invalidation is None or inv_f is not None) \
+            and atr_f is not None and 0.0 <= atr_f <= 1e7 \
+            and targets_ok and _name(reason_code) is not None \
+            and (missed_at is None
+                 or isinstance(missed_at, datetime))
         miss = MissedOpportunity(
-            key=key, playbook=playbook, direction=int(direction),
-            entry_ref=float(entry_ref),
-            invalidation=(float(invalidation)
-                          if invalidation is not None else None),
-            targets=list(targets or []), atr=float(atr or 0.0),
-            trigger_tf=trigger_tf, score=score,
-            desk_decision=desk_decision,
-            desk_risk_class=desk_risk_class,
-            reason_code=reason_code, reason_detail=reason_detail,
-            missed_at=missed_at, inv_x=inv_x, tgt_x=tgt_x,
-            levels_source=levels_source)
+            key=k or "invalid",
+            playbook=_name(playbook) or "invalid", direction=d,
+            entry_ref=entry_f or 0.0, invalidation=inv_f,
+            targets=targets_f,
+            atr=atr_f if atr_f is not None and atr_f >= 0 else 0.0,
+            trigger_tf=_name(trigger_tf)
+            if trigger_tf is not None else None,
+            score=_finite(score) if score is not None else None,
+            desk_decision=_name(desk_decision, allow_empty=True)
+            if desk_decision is not None else None,
+            desk_risk_class=_name(desk_risk_class, allow_empty=True)
+            if desk_risk_class is not None else None,
+            reason_code=_name(reason_code) or "invalid",
+            reason_detail=reason_detail[:500]
+            if isinstance(reason_detail, str) else "",
+            missed_at=missed_at
+            if isinstance(missed_at, datetime) else None,
+            inv_x=_finite(inv_x) if inv_x is not None else None,
+            tgt_x=_finite(tgt_x) if tgt_x is not None else None,
+            levels_source=_name(levels_source, allow_empty=True)
+            or "gs")
+        if not valid:
+            miss.state = "resolved"
+            miss.avoidability = MISS_UNAVOIDABLE
+            miss.avoidability_reason = \
+                "unreadable miss record — not stored"
+            return miss
         miss.history.append({
             "state": "open",
-            "ts": (missed_at.isoformat()
-                   if missed_at is not None else None),
-            "detail": f"missed as {reason_code}: {reason_detail}"})
-        self._missed[key] = miss
+            "ts": (miss.missed_at.isoformat()
+                   if miss.missed_at is not None else None),
+            "detail": f"missed as {miss.reason_code}: "
+                      f"{miss.reason_detail}"})
+        self._missed[k] = miss
         return miss
 
     def resolve(self, key: str, bars: list[dict], *,
@@ -884,7 +1085,8 @@ class MissedTracker:
         Returns the miss (or None when the key is unknown).
         A miss whose counterfactual is still pending stays
         open — resolution is re-attempted on later bars."""
-        miss = self._missed.get(key)
+        k = _key(key)
+        miss = self._missed.get(k) if k is not None else None
         if miss is None:
             return None
         cf = evaluate_counterfactual(
