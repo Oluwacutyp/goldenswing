@@ -32,6 +32,19 @@ class FakePS:
             return _res("MISSING\n")
         if "Register-ScheduledTask" in script:
             self.registers += 1
+            # Actually install: ensure_installed now verifies by
+            # re-query (modes4), so the fake must move state.
+            import re
+            def q(pat):
+                m = re.search(pat + r" '((?:[^']|'')*)'", script)
+                return m.group(1).replace("''", "'") if m else ""
+            name = q(r"-TaskName")
+            self.installed[name] = (
+                f"{q(r'-Execute')}|{q(r'-Argument')}"
+                f"|wd={q(r'-WorkingDirectory')}"
+                f"|triggers=3|rep=PT{lib.WATCHDOG_MINUTES}M"
+                "|logon=S4U|runlevel=Highest"
+                "|instances=IgnoreNew")
             return _res()
         return _res()
 

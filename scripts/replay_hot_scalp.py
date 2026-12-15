@@ -24,6 +24,17 @@ from goldenswing.live.setup_store import SetupStore
 TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "H1": 60}
 
 
+def _check_max_ticks(max_ticks) -> None:
+    if max_ticks is None:
+        return
+    if isinstance(max_ticks, bool) or not isinstance(max_ticks, int) \
+            or max_ticks <= 0:
+        # 0 used to mean "unlimited", a negative stopped after one
+        # tick — refuse, never guess.
+        raise ValueError(
+            f"max_ticks must be a positive int, got {max_ticks!r}")
+
+
 # ------------------------------------------------------------ live path
 # The real promotion path: _evaluate_live_tick -> _run_hot_scalp ->
 # _place_hot_scalp_candidate -> _judgment_authority (intended_tf="M5",
@@ -116,6 +127,7 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
     Returns a summary; every journal record is appended to the
     output JSONL.
     """
+    _check_max_ticks(max_ticks)
     from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
     from goldenswing.live.hierarchy import TimeframeStack
     from goldenswing.live.hot_scalp import HotScalpConfig, HotScalpResearchEngine
@@ -154,7 +166,7 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
         runner._last_tick = dict(tick)
         runner._evaluate_live_tick(tick, stats)
         processed += 1
-        if max_ticks and processed >= max_ticks:
+        if max_ticks is not None and processed >= max_ticks:
             break
     records = runner.journal.records()
     with output_path.open("a", encoding="utf-8") as out:
@@ -263,6 +275,7 @@ def _closed_asof(frame: pd.DataFrame, tf: str, now: pd.Timestamp,
 
 def replay(*, symbol: str, ticks: pd.DataFrame, frames: dict[str, pd.DataFrame],
            store_path: Path, output_path: Path, max_ticks: int | None = None) -> dict:
+    _check_max_ticks(max_ticks)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     store_path.parent.mkdir(parents=True, exist_ok=True)
     # Step 3 (clock provenance): ticks stamped in the future are
@@ -301,7 +314,7 @@ def replay(*, symbol: str, ticks: pd.DataFrame, frames: dict[str, pd.DataFrame],
                                       "event": event}, sort_keys=True,
                                      default=str) + "\n")
             processed += 1
-            if max_ticks and processed >= max_ticks:
+            if max_ticks is not None and processed >= max_ticks:
                 break
     return {"symbol": symbol, "ticks_processed": processed,
             "event_counts": counts, "output_path": str(output_path),
@@ -340,6 +353,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="only ticks before this UTC timestamp")
     parser.add_argument("--max-ticks", type=int)
     args = parser.parse_args(argv)
+    try:
+        _check_max_ticks(args.max_ticks)
+    except ValueError as exc:
+        print(f"replay refused: {exc}", file=sys.stderr)
+        return 2
     try:
         frames = {"M1": _read_frame(args.m1, "M1"),
                   "M5": _read_frame(args.m5, "M5"),

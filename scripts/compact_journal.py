@@ -35,6 +35,7 @@ for _stream in (_sys.stdout, _sys.stderr):
 
 import argparse
 import datetime as dt
+import os
 import re
 import sys
 import time
@@ -66,11 +67,21 @@ def main(argv: list[str] | None = None) -> int:
     if not src.is_file():
         print(f"source not found: {src}")
         return 2
-    if dst.exists():
+    if os.path.lexists(dst):
+        # lexists, not exists: a DANGLING symlink dst used to be
+        # written through, creating its target.
         print(f"refusing to overwrite existing {dst}")
+        return 2
+    if src.stat().st_size == 0:
+        print(f"source is empty: {src}")
         return 2
     if not dst.parent.is_dir():
         print(f"destination directory not found: {dst.parent}")
+        return 2
+    if args.keep_days > 36525:
+        # timedelta(days=10**18) overflowed as a traceback; a
+        # century of keep-days is already beyond any journal.
+        print(f"--keep-days implausibly large: {args.keep_days}")
         return 2
     if args.keep_days < 0:
         # A negative keep window puts the cutoff in the future and
@@ -103,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     next_report = 200_000_000
 
-    with open(src, "rb") as fin, open(dst, "wb") as fout:
+    with open(src, "rb") as fin, open(dst, "xb") as fout:
         for line in fin:
             read += len(line)
             head = line[:160]
@@ -112,9 +123,16 @@ def main(argv: list[str] | None = None) -> int:
             drop = False
             if typ in DROP_TYPES:
                 d = TS_RE.search(head)
-                # unparseable ts -> keep (never drop what we cannot date)
+                # unparseable/invalid ts -> keep (never drop what
+                # we cannot date: "2020-99-99" sorts before the
+                # cutoff lexically but is not a date at all)
                 if d and d.group(1) < cutoff_b:
-                    drop = True
+                    try:
+                        dt.date.fromisoformat(d.group(1).decode())
+                    except ValueError:
+                        pass
+                    else:
+                        drop = True
             if drop:
                 dropped_n += 1
                 dropped_b += len(line)

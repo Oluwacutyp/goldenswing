@@ -23,6 +23,7 @@ from corrupt reads is worse than no preflight at all.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -63,14 +64,34 @@ def _flag(value) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _materialize(value, cap: int = 10000) -> list | None:
+    """List/tuple/set/generator -> list, capped.  A generator
+    snapshot field read as unreadable (FAIL/WARN) or, in render,
+    as "no checks ran" — iterable input is real input.  Strings
+    and dicts are not sequences here."""
+    if isinstance(value, (str, bytes, dict)):
+        return None
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+        return items if len(items) <= cap else None
+    if hasattr(value, "__next__") and hasattr(value, "__iter__"):
+        items = []
+        for item in value:
+            items.append(item)
+            if len(items) > cap:
+                return None
+        return items
+    return None
+
+
 def _str_list(value) -> list[str] | None:
     """A list of names.  A bare string is ONE name (never
     iterated by character); junk elements make it unreadable."""
     if isinstance(value, str):
         return [value] if value else []
-    if isinstance(value, (list, tuple)) and all(
-            isinstance(v, str) for v in value):
-        return list(value)
+    items = _materialize(value)
+    if items is not None and all(isinstance(v, str) for v in items):
+        return items
     return None
 
 
@@ -90,8 +111,15 @@ def _tf_checks(snap: dict) -> list[Check]:
                       "expected TF list unreadable — warm state "
                       "cannot be proven")]
     if not expected:
-        return [Check("timeframes", WARN,
-                      "no expected TF list recorded at warm start")]
+        # No expected clocks = no clock proven warm; WARN here
+        # let a starved engine headline PASS-with-warnings.
+        return [Check("timeframes", FAIL,
+                      "expected TF list EMPTY — no warm clock "
+                      "can be proven")]
+    if any(not tf.strip() for tf in expected):
+        return [Check("timeframes", FAIL,
+                      "expected TF list carries blank names — "
+                      "warm state cannot be proven")]
     frames = snap.get("frame_bars")
     if not isinstance(frames, dict):
         return [Check("timeframes", FAIL,
@@ -101,7 +129,9 @@ def _tf_checks(snap: dict) -> list[Check]:
     corrupt = []
     for tf in expected:
         n = _exact_int(frames.get(tf))
-        if n is None or n < 0:
+        # Sane bound: 10M bars is ~19 years of M1.  A count
+        # beyond that is a corrupt read fabricating warm depth.
+        if n is None or n < 0 or n > 10_000_000:
             corrupt.append(tf)
         else:
             counts[tf] = n
@@ -133,7 +163,8 @@ def _warmup_checks(snap: dict) -> list[Check]:
     report = snap.get("warm_report")
     if report is None:
         return [Check("warmup", WARN, "no warm report recorded")]
-    if not isinstance(report, (list, tuple)):
+    report = _materialize(report)
+    if report is None:
         return [Check("warmup", FAIL,
                       "warm report unreadable — roster warm state "
                       "cannot be proven")]
@@ -143,12 +174,14 @@ def _warmup_checks(snap: dict) -> list[Check]:
                       "the roster never ran")]
     not_warmed = []
     for row in report:
+        name = row.get("playbook") if isinstance(row, dict) else None
+        # A warmed row with no readable playbook name proves
+        # nothing about WHICH playbook warmed.
         if not isinstance(row, dict) \
-                or row.get("warmed") is not True:
-            name = row.get("playbook") if isinstance(row, dict) \
-                else None
+                or row.get("warmed") is not True \
+                or not isinstance(name, str) or not name.strip():
             not_warmed.append(name if isinstance(name, str)
-                              and name else "?")
+                              and name.strip() else "?")
     if not_warmed:
         return [Check("warmup", FAIL,
                       f"{len(report) - len(not_warmed)}/{len(report)} "
@@ -182,9 +215,8 @@ def _risk_checks(snap: dict) -> list[Check]:
                        f"{start:.2f}, current drawdown {dd:.1%}")
             if peak is not None:
                 detail += f", peak drawdown {peak:.1%}"
-            causes = risk.get("halt_causes")
-            if isinstance(causes, (list, tuple)) \
-                    and "drawdown" in causes and limit:
+            causes = _materialize(risk.get("halt_causes"))
+            if causes is not None and "drawdown" in causes and limit:
                 detail += (f"; clears automatically when "
                            f"drawdown recovers below "
                            f"{max(0.0, limit - 0.05):.0%} "
@@ -198,8 +230,13 @@ def _risk_checks(snap: dict) -> list[Check]:
     cap = _exact_int(risk.get("max_consecutive_losses"))
     if streak is not None and streak < 0:
         streak = None
-    if cap is not None and cap < 0:
-        cap = None
+    if cap is not None and cap < 1:
+        # A cap of 0 disables the consecutive-loss guard while
+        # reading as "not halted" PASS.
+        return [Check("risk halt", FAIL,
+                      f"max_consecutive_losses={cap} — loss "
+                      "guard disabled/corrupt, halt can never "
+                      "latch on streak")]
     if streak is None or cap is None:
         return [Check("risk halt", WARN,
                       "loss streak/cap unreadable — halt "
@@ -243,10 +280,15 @@ def _mirror_checks(snap: dict) -> list[Check]:
         return [Check("mirror scoping", WARN,
                       "predicate ok but alert recipients "
                       "unreadable — mirror delivery unproven")]
-    if not recipients:
+    if not recipients or not any(r.strip() for r in recipients):
         return [Check("mirror scoping", WARN,
                       "predicate ok but NO alert recipients "
                       "configured (GS_TELEGRAM_ALERT_CHAT_IDS)")]
+    if any(not r.strip() for r in recipients):
+        return [Check("mirror scoping", WARN,
+                      "predicate ok but alert recipients carry "
+                      "blank entries — mirror delivery unproven")]
+    recipients = [r.strip() for r in recipients]
     return [Check("mirror scoping", PASS,
                   f"signals/lifecycle only → {', '.join(recipients)}; "
                   "recipient must /start the bot once or Telegram "
@@ -318,6 +360,21 @@ def _autostart_checks(snap: dict) -> list[Check]:
                       "autostart journal present but EMPTY — "
                       "self-install never journaled a tick")]
     last = last.strip()
+    # Content, not just presence: a journal whose last line is
+    # a failure, or only about Devon, proves nothing about
+    # GoldenSwing survival — both read PASS before.
+    body = last.split(" ", 1)[1] if " " in last else last
+    if body.startswith("Devon:") or last.startswith("Devon:"):
+        return [Check("autostart", FAIL,
+                      "autostart journal last line is Devon-only "
+                      f"({last[:80]}) — GoldenSwing task "
+                      "survival unproven")]
+    if re.search(r"\bfail\w*\b|\braised\b|\berror\b|"
+                 r"\bunknown\b|refusing to start",
+                 last, re.IGNORECASE):
+        return [Check("autostart", FAIL,
+                      f"autostart journal last line reports "
+                      f"failure: {last[:120]}")]
     # The watchdog journals every 5-minute tick; a journal whose
     # last line is old means the tasks are gone/disabled even
     # though the file exists — presence alone is not survival.
@@ -353,10 +410,14 @@ def _export_fx_checks(snap: dict) -> list[Check]:
         return [Check("export_fx", FAIL,
                       f"arg parse broken: {fx.get('parse_error')}")]
     symbols = _exact_int(fx.get("symbols"))
-    if symbols is None or symbols < 0:
+    if symbols is None:
         return [Check("export_fx", WARN,
                       "/export_fx registered, args parse, "
                       "symbol count unreadable")]
+    if symbols < 1:
+        return [Check("export_fx", FAIL,
+                      "/export_fx registered but exports "
+                      f"{symbols} symbols — nothing to export")]
     return [Check("export_fx", PASS,
                   "/export_fx registered, args parse "
                   f"({symbols} symbols)")]
@@ -457,17 +518,26 @@ def run_preflight(snap: dict) -> list[Check]:
     return checks
 
 
-def render_preflight(checks: list[Check], *, code_version: str = "") -> str:
+def _clean_text(value) -> str:
+    """One line, no forged rows: embedded newlines/control in a
+    name/detail/version must not inject fake verdict lines."""
+    text = value if isinstance(value, str) else str(value)
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+
+
+def render_preflight(checks, *, code_version: str = "") -> str:
     rows: list[Check] = []
-    if isinstance(checks, (list, tuple)):
-        for c in checks:
+    materialized = _materialize(checks)
+    if materialized is not None:
+        for c in materialized:
             name = getattr(c, "name", None)
             status = getattr(c, "status", None)
             detail = getattr(c, "detail", "")
             rows.append(Check(
-                name if isinstance(name, str) and name else "?",
+                _clean_text(name) if isinstance(name, str)
+                and _clean_text(name) else "?",
                 status if status in (PASS, WARN, FAIL) else FAIL,
-                detail if isinstance(detail, str) else str(detail)))
+                _clean_text(detail)))
     if not rows:
         rows = [Check("preflight", FAIL,
                       "no checks ran — startup state unproven")]
@@ -479,8 +549,8 @@ def render_preflight(checks: list[Check], *, code_version: str = "") -> str:
                "🟢 PREFLIGHT PASSED")
     lines = [(f"{verdict} — {len(passes)} pass, {len(warns)} warn, "
               f"{len(fails)} fail")]
-    if isinstance(code_version, str) and code_version:
-        lines.append(f"code: {code_version}")
+    if isinstance(code_version, str) and _clean_text(code_version):
+        lines.append(f"code: {_clean_text(code_version)}")
     for c in fails + warns:
         lines.append(f"{'🔴' if c.status == FAIL else '🟡'} "
                      f"{c.name}: {c.detail}")

@@ -126,12 +126,29 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
                   refresh: bool = False) -> pd.DataFrame | None:
     """Load (cache-first) ``symbol`` at ``interval``; ``tag`` names
     the cache file (e.g. GCF_M15_60d)."""
+    if not isinstance(refresh, bool):
+        # refresh="false" / 1 used to read as no-refresh silently.
+        raise ValueError(  # noqa: TRY004 - config refusal shape
+                f"refresh must be bool, got {refresh!r}")
+    if not all(isinstance(v, str) and v.strip()
+               for v in (symbol, interval, period)):
+        raise ValueError(
+            f"symbol/interval/period must be non-empty str, got "
+            f"{(symbol, interval, period)!r}")
     if not isinstance(tag, str) or not tag or tag != _safe_tag(tag):
         # Sanitizing here would alias distinct tags ("a/b", "a_b")
         # onto one cache file — one symbol reading another's bars.
         raise ValueError(f"cache tag must be a safe token, got {tag!r}")
+    if tag != _tag(symbol, interval, period):
+        # Cache identity: the tag must name THIS symbol/interval/
+        # period — a peer reading gold's cache file is wrong bars
+        # under a right-looking name.
+        raise ValueError(
+            f"cache tag {tag!r} does not identify "
+            f"{symbol!r}/{interval!r}/{period!r} "
+            f"(expected {_tag(symbol, interval, period)!r})")
     cache_path = REPO_ROOT / "data" / f"{tag}.csv"
-    if refresh is not True:
+    if not refresh:
         df = _load_cached(cache_path)
         if df is not None:
             return df
@@ -152,9 +169,12 @@ def load_mode_universe(interval: str, period: str,
     its instrument is not a mode).  Peers degrade to None, exactly as
     in the swing pipeline.
     """
+    if not isinstance(refresh, bool):
+        raise ValueError(  # noqa: TRY004 - config refusal shape
+                f"refresh must be bool, got {refresh!r}")
     gold = load_intraday(GOLD_SYMBOL, interval, period,
                          _tag(GOLD_SYMBOL, interval, period),
-                         refresh=refresh is True)
+                         refresh=refresh)
     if gold is None or len(gold) == 0:
         raise RuntimeError(
             f"gold {interval} data unavailable — mode cannot run")
@@ -162,5 +182,5 @@ def load_mode_universe(interval: str, period: str,
     for name, symbol in PEER_SYMBOLS.items():
         peers[name] = load_intraday(symbol, interval, period,
                                     _tag(symbol, interval, period),
-                                    refresh=refresh is True)
+                                    refresh=refresh)
     return gold, peers

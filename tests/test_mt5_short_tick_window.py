@@ -83,4 +83,6 @@ def test_check_tick_window_allows_long_and_explicit_short():
 
 
 def test_check_tick_window_skips_native_only():
-    assert _mod._check_tick_window({"window": {}}, {}, False) is None
+    # Missing/corrupt tick window blocks (modes4): unreadable
+    # provenance is not a pass.
+    assert _mod._check_tick_window({"window": {}}, {}, False)

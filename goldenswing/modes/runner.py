@@ -43,24 +43,39 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
     # pass), killzone is exactly True ("false" is truthy), and a
     # corrupt displacement never passes (NaN < min is False, so a
     # NaN read used to clear the fast-scalp strength gate).
-    if state is None or sig is None:
+    if state is None or sig is None or mode is None:
         return False
     d = getattr(sig, "direction", None)
     if isinstance(d, bool) or d not in (1, -1):
         return False
-    if mode.killzone_only is True and state.killzone is not True:
+    kind = getattr(sig, "kind", None)
+    if not isinstance(kind, str) or not kind:
+        # Junk kind (list/123/None) must fail closed, not raise on
+        # an unhashable membership test or pass when unrestricted.
         return False
-    kinds = mode.allowed_kinds
+    killzone_only = getattr(mode, "killzone_only", None)
+    if not isinstance(killzone_only, bool):
+        # 1 / "true" on a duck-typed mode switched the filter OFF.
+        return False
+    if killzone_only and getattr(state, "killzone", None) is not True:
+        return False
+    kinds = getattr(mode, "allowed_kinds", None)
     if isinstance(kinds, str):
         kinds = frozenset({kinds})
-    if kinds is not None and sig.kind not in kinds:
+    elif kinds is not None:
+        if not isinstance(kinds, (set, frozenset, list, tuple)) \
+                or not all(isinstance(k, str) for k in kinds):
+            return False
+        kinds = frozenset(kinds)
+    if kinds is not None and kind not in kinds:
         return False
-    md = mode.min_displacement
+    md = getattr(mode, "min_displacement", None)
     if isinstance(md, bool) or not isinstance(md, (int, float)) \
             or not math.isfinite(md):
         return False
     if md > 0.0:
-        disp = state.bull_disp_3 if d == 1 else state.bear_disp_3
+        disp = getattr(state, "bull_disp_3", None) if d == 1 \
+            else getattr(state, "bear_disp_3", None)
         if isinstance(disp, bool) or not isinstance(disp, (int, float)) \
                 or not math.isfinite(disp) or disp < md:
             return False

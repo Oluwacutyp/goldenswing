@@ -130,7 +130,8 @@ def test_autostart_lib_degenerate(monkeypatch, tmp_path):
 
 def test_watchdog_entrypoint_matching():
     assert aw.is_gs_cmdline(r"python scripts\run_mt5.py --detach")
-    assert aw.is_gs_cmdline(
+    # Engine-child alone is NOT a live supervisor (modes4).
+    assert not aw.is_gs_cmdline(
         r"C:\goldenswing\.venv\Scripts\python.exe "
         r"C:\goldenswing\scripts\run_mt5.py --engine-child")
     for cmd in (r"notepad.exe C:\goldenswing\scripts\run_mt5.py",
@@ -151,10 +152,14 @@ def test_watchdog_scan_and_verdict_junk():
                 "junk", None,
                 {"ProcessId": 5, "CommandLine": 123},
                 {"ProcessId": True, "CommandLine": "python run_mt5.py"},
+                {"ProcessId": __import__("os").getpid(),
+                 "CommandLine": "python autostart_watchdog.py"},
             ]))
 
     procs = aw.scan_processes(runner=runner, platform="win32")
-    assert procs == [{"pid": 5, "cmdline": "", "created": None}]
+    # Own pid present (partial-scan rule, modes4); junk dropped.
+    assert procs[0] == {"pid": 5, "cmdline": "", "created": None}
+    assert len(procs) == 2
     # Empty table is unknown, never proof of death.
     empty = lambda script: subprocess.CompletedProcess(
         [], 0, stdout="[]", stderr="")

@@ -30,23 +30,36 @@ from goldenswing.execution.judgment_validation import (  # noqa: E402
 )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journal", required=True,
                         help="path to mt5_journal.jsonl")
     parser.add_argument("--horizon", type=int, default=4,
                         choices=(1, 4),
                         help="reconciliation horizon in hours")
-    parser.add_argument("--out", default="",
+    parser.add_argument("--out", default=None,
                         help="also write the markdown report here")
     parser.add_argument("--json", action="store_true",
                         help="print the full result as JSON "
                              "instead of markdown")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.json and args.out is not None:
+        # --out was silently ignored under --json: the operator
+        # believed a report file was written when none was.
+        print("--out and --json conflict: choose one output",
+              file=sys.stderr)
+        return 2
+    if args.out is not None and not args.out.strip():
+        print("--out must not be empty", file=sys.stderr)
+        return 2
     try:
         records, malformed = read_journal(args.journal)
     except OSError as exc:
         print(f"cannot read journal: {exc}", file=sys.stderr)
+        return 2
+    if not records:
+        print("journal contains no records — nothing to validate",
+              file=sys.stderr)
         return 2
     result = validate(records, horizon_h=args.horizon,
                       malformed=malformed)
@@ -56,8 +69,12 @@ def main() -> int:
         report = render_markdown(result)
         print(report)
         if args.out:
-            Path(args.out).write_text(report + "\n",
-                                      encoding="utf-8")
+            try:
+                Path(args.out).write_text(report + "\n",
+                                          encoding="utf-8")
+            except OSError as exc:
+                print(f"cannot write report: {exc}", file=sys.stderr)
+                return 2
     return 0
 
 

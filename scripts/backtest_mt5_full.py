@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -151,10 +152,14 @@ def _print_coverage(args) -> int:
         return 3
     try:
         ticks = load_native_ticks(cache, args.symbol)
-        print(f"Ticks: {len(ticks):,} real MT5 ticks")
     except MissingNativeData:
         print("Ticks: MISSING — real tick backtest needs "
               f"MT5_{args.symbol}_ticks.csv (copy_ticks_range)")
+        return 3
+    print(f"Ticks: {len(ticks):,} real MT5 ticks")
+    if not len(ticks):
+        print("Ticks: EMPTY — no real ticks to backtest on")
+        return 3
     return 0
 
 
@@ -301,7 +306,8 @@ def _print_frames(provenance: dict) -> None:
 
 
 def _check_tick_window(provenance: dict, manifest: dict,
-                       allow_short: bool) -> str | None:
+                       allow_short: bool,
+                       allow_missing: bool = False) -> str | None:
     """Honest gate on the tick window. Returns an error string to
     BLOCK with, or None to proceed.
 
@@ -313,31 +319,55 @@ def _check_tick_window(provenance: dict, manifest: dict,
     WHICH chunks returned ticks (all-empty except the last chunk
     = broker/terminal tick-depth limit, not a code bug). With
     ``allow_short`` the run proceeds but is labelled SHORT.
-    No-ticks (native-only) runs skip this gate — they have no
-    tick window to judge.
+    A missing window blocks too (allow_missing only for the
+    labelled M1-proxy smoke path); a corrupt window always blocks.
     """
-    tick_win = provenance.get("tick_window")
-    if not isinstance(tick_win, dict):
-        return None
+    tick_win = (provenance.get("tick_window")
+                if isinstance(provenance, dict) else None)
+    if tick_win is None:
+        # Missing tick window blocks: there is no honest window
+        # to label the run with.  Only the explicitly labelled
+        # M1-proxy smoke path (allow_missing) proceeds — it then
+        # refuses on missing ticks unless the proxy was asked for.
+        if allow_missing:
+            return None
+        return ("BLOCKED — no tick window in the data provenance: "
+                "a full-engine tick backtest cannot state what "
+                "window it ran. Fetch real MT5 ticks, or re-run "
+                "with --allow-m1-proxy for a labelled smoke run.")
+    rows = tick_win.get("rows") if isinstance(tick_win, dict) else None
+    t_start = t_end = pd.NaT
     try:
         t_start = pd.Timestamp(tick_win["start"])
         t_end = pd.Timestamp(tick_win["end"])
+        days = (t_end - t_start).total_seconds() / 86400.0
     except Exception:
-        return None
+        days = float("nan")
+    if not isinstance(tick_win, dict) or pd.isna(t_start) \
+            or pd.isna(t_end) or not math.isfinite(days) or days <= 0 \
+            or isinstance(rows, bool) or not isinstance(rows, int) \
+            or rows <= 0:
+        # Corrupt window (junk dates, end <= start, NaT, no rows)
+        # blocks even under --allow-short-tick-window: a SHORT
+        # label cannot be honestly attached to a window that
+        # cannot be read.
+        return (f"BLOCKED — corrupt tick window {tick_win!r}: "
+                f"cannot state what window a tick backtest ran.")
     days = (t_end - t_start).total_seconds() / 86400.0
     if days >= MIN_TICK_WINDOW_DAYS:
         return None
     if allow_short:
         return None
-    rows = tick_win.get("rows", "?")
-    chunks = manifest.get("tick_chunks") or []
+    chunks = (manifest.get("tick_chunks") or []
+              if isinstance(manifest, dict) else [])
     chunk_lines = "\n".join(
         f"    {c.get('chunk_start')}..{c.get('chunk_end')}: "
         f"{c.get('rows', '?')} ticks ({c.get('mode', '?')})"
         + (f", returned {c.get('returned_start')}.."
            f"{c.get('returned_end')}"
            if c.get("returned_start") else "")
-        for c in chunks) or "    (no per-chunk log — cache hit)"
+        for c in chunks if isinstance(c, dict)) \
+        or "    (no per-chunk log — cache hit)"
     return (
         f"BLOCKED — tick window is only {days:.1f} days "
         f"({t_start}..{t_end}, {rows} ticks), below the "
@@ -424,7 +454,8 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     _print_frames(provenance)
     short_window = _check_tick_window(
-        provenance, manifest, args.allow_short_tick_window)
+        provenance, manifest, args.allow_short_tick_window,
+        allow_missing=args.allow_m1_proxy)
     if short_window is not None:
         print(short_window, file=sys.stderr)
         return 3
@@ -472,6 +503,10 @@ def main(argv: list[str] | None = None) -> int:
     ticks = [t for t in ticks
              if start <= pd.Timestamp(t["time"]) <= end_open]
     print(f"ticks in window: {len(ticks):,}")
+    if not ticks:
+        print("BLOCKED — no ticks inside the run window; "
+              "nothing to backtest.", file=sys.stderr)
+        return 3
 
     clock = bfe.SimClock()
     clock.now = start

@@ -60,8 +60,12 @@ class ModeConfig:
         if self.exit_style not in ("swing_v2", "nearest_pool"):
             raise ValueError(f"ModeConfig.exit_style unknown: "
                              f"{self.exit_style!r}")
-        object.__setattr__(self, "killzone_only",
-                           self.killzone_only is True)
+        if not isinstance(self.killzone_only, bool):
+            # 1 / "true" used to coerce to False, silently turning
+            # the killzone filter OFF — refuse, never re-shape.
+            raise ValueError(  # noqa: TRY004 - config refusal shape
+                f"ModeConfig.killzone_only must be bool, "
+                f"got {self.killzone_only!r}")
         kinds = self.allowed_kinds
         if isinstance(kinds, str):
             kinds = frozenset({kinds})
@@ -77,11 +81,15 @@ class ModeConfig:
                 or not isinstance(self.horizon, int) or self.horizon < 1:
             raise ValueError(f"ModeConfig.horizon must be int >= 1, "
                              f"got {self.horizon!r}")
-        for name, lo in (("threshold", None), ("min_displacement", 0.0),
-                         ("stop_buffer_atr", 0.0), ("cost_per_oz", 0.0)):
+        for name, lo, strict in (("threshold", 0.0, True),
+                                 ("min_displacement", 0.0, False),
+                                 ("stop_buffer_atr", 0.0, False),
+                                 ("cost_per_oz", 0.0, False)):
             v = getattr(self, name)
+            # threshold <= 0 trades every scanned signal: refused.
             if isinstance(v, bool) or not isinstance(v, (int, float)) \
-                    or not math.isfinite(v) or (lo is not None and v < lo):
+                    or not math.isfinite(v) \
+                    or (v <= lo if strict else v < lo):
                 raise ValueError(f"ModeConfig.{name} degenerate: {v!r}")
 
     def detector_config(self, route_table: object = None) -> DetectorConfig:

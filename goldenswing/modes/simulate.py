@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Real
 
 import pandas as pd
 
@@ -36,12 +37,11 @@ class ScalpOutcome(Outcome):
 
 
 def _fin_pos(v) -> float | None:
-    if isinstance(v, bool):
+    # Real numbers only: a string target ("102.0") or bool is corrupt
+    # geometry, never coerced into a price.
+    if isinstance(v, bool) or not isinstance(v, Real):
         return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
+    f = float(v)
     return f if math.isfinite(f) and f > 0 else None
 
 
@@ -53,7 +53,12 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     # exactly +/-1 (2 used to run the short branch at double risk),
     # horizon < 1 must not book R off a bar at/before the signal.
     if not isinstance(df, pd.DataFrame) \
-            or not {"open", "high", "low", "close"} <= set(df.columns):
+            or not {"open", "high", "low", "close"} <= set(df.columns) \
+            or df.columns.duplicated().any() \
+            or any(df[c].dtype.kind not in "fiu"
+                   for c in ("open", "high", "low", "close")):
+        # bool/string OHLC columns would coerce into fabricated
+        # prices (True -> 1.0, "100" -> 100.0): absent, not traded.
         return None
     t = getattr(sig, "index", None)
     if isinstance(t, bool) or not isinstance(t, int) or t < 0:
@@ -63,6 +68,10 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
         return None
     if isinstance(horizon, bool) or not isinstance(horizon, int) \
             or horizon < 1:
+        return None
+    if isinstance(cost, bool) or not isinstance(cost, Real) \
+            or isinstance(stop_buffer_atr, bool) \
+            or not isinstance(stop_buffer_atr, Real):
         return None
     cost_f = _fin_pos(cost) if cost != 0 else 0.0
     buffer_atr = _fin_pos(stop_buffer_atr) \
@@ -85,10 +94,17 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
     if entry is None or invalidation is None:
         return None
     atr = _fin_pos(getattr(sig, "atr", None))
+    if buffer_atr > 0 and atr is None:
+        # A corrupt ATR with a buffer configured used to drop the
+        # buffer silently and trade a tighter stop than configured.
+        return None
     buffer = buffer_atr * atr if atr is not None else 0.0
     stop = invalidation - d * buffer
     risk = (entry - stop) * d
-    if not math.isfinite(risk) or risk <= 0:
+    # Tiny risk (float noise, far below any broker point) mints
+    # astronomical R from ordinary moves: absent, not an outcome.
+    if not math.isfinite(stop) or not math.isfinite(risk) \
+            or risk < 1e-6:
         return None
 
     try:
@@ -136,9 +152,15 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
 
     r_gross = d * (exit_price - entry) / risk
     cost_r = cost_f / risk
+    target_r = d * (target - entry) / risk
+    if not all(math.isfinite(v) and abs(v) <= 1e6
+               for v in (r_gross - cost_r, cost_r, target_r)):
+        # Non-finite (or astronomically finite) R is corrupt
+        # geometry, not a measured outcome.
+        return None
     return ScalpOutcome(
         signal=sig, entry_index=t + 1, exit_index=exit_idx,
         exit_reason=reason, r_net=float(r_gross - cost_r),
         hold_bars=exit_idx - t,
         cost_r=float(cost_r),
-        target_r=float(d * (target - entry) / risk))
+        target_r=float(target_r))

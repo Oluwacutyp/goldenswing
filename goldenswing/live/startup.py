@@ -108,7 +108,15 @@ class InitReport:
     error: str | None = None
 
 
-def align_gap_sidecars(gap_tracker: GapTracker) -> dict | None:
+def _raw_open_gap(gap_tracker):
+    state = getattr(gap_tracker, "_state", None)
+    if not isinstance(state, dict):
+        return None
+    return state.get("open_gap")
+
+
+def align_gap_sidecars(gap_tracker: GapTracker,
+                       now: datetime | None = None) -> dict | None:
     """Authoritative current gap (dict) or None.
 
     gap_state.json wins for current status: GapTracker persists state BEFORE
@@ -116,14 +124,29 @@ def align_gap_sidecars(gap_tracker: GapTracker) -> dict | None:
     least as fresh as the log tail. The log is advisory history — it may be
     missing the final event of a gap, which is why recovery decisions also
     consult the journal marker (see initialize_engine).
+
+    A started_at that does not parse, or sits in the future, is
+    a torn/forged sidecar, not a gap: trusting it backdated
+    escalation math and recovery windows to nonsense.
     """
-    state = getattr(gap_tracker, "_state", None)
-    if not isinstance(state, dict):
+    open_gap = _raw_open_gap(gap_tracker)
+    if not isinstance(open_gap, dict):
         return None
-    open_gap = state.get("open_gap")
-    if not isinstance(open_gap, dict) \
-            or not isinstance(open_gap.get("started_at"), str) \
-            or not open_gap.get("started_at"):
+    raw = open_gap.get("started_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        started = datetime.fromisoformat(
+            raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    if not isinstance(now, datetime):
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if started > now + timedelta(seconds=300):
         return None
     return open_gap
 
@@ -272,15 +295,22 @@ def initialize_engine(*, journal_path: str,
                 report.error = str(e)
                 return report
             _check_deadline("startup-check")
-            report.startup_status = status.name
-            report.startup_reason = reason
-            if status.name == "HALT":
+            # Case/whitespace-insensitive: a "halt" name read
+            # past the gate and the engine started on a HALT.
+            raw_name = getattr(status, "name", status)
+            status_name = (str(raw_name).strip().upper()
+                           if raw_name is not None else "UNKNOWN")
+            report.startup_status = status_name or "UNKNOWN"
+            report.startup_reason = (reason if isinstance(reason, str)
+                                     else str(reason))
+            if status_name == "HALT":
                 report.ready = False
-                report.ready_reason = f"startup_check HALT: {reason}"
+                report.ready_reason = (
+                    f"startup_check HALT: {report.startup_reason}")
                 return report
 
             # Phase 1 — sidecar alignment.
-            open_gap = align_gap_sidecars(gap_tracker)
+            open_gap = align_gap_sidecars(gap_tracker, now)
             _check_deadline("sidecar-alignment")
 
             # Phase 2 — fresh ground truth.
@@ -306,9 +336,25 @@ def initialize_engine(*, journal_path: str,
                 if open_gap is not None:
                     # The gap ended — possibly during downtime, unobserved.
                     # Close it officially, then let Phase 3 recover it.
-                    event = gap_tracker.update(health, now, current_heat_pct=0.0)
+                    # VERIFY against the sidecar: an update() that
+                    # no-opped left the gap open while startup
+                    # reported ready and recovered a live gap.
+                    started = open_gap.get("started_at")
+                    gap_tracker.update(health, now, current_heat_pct=0.0)
+                    if _raw_open_gap(gap_tracker) is not None:
+                        report.gaps_open.append(started)
+                        report.ready = False
+                        report.error = (
+                            "gap close unverified: sidecar still "
+                            f"shows open gap started={started}")
+                        report.ready_reason = (
+                            "gap close did not take in sidecar "
+                            "state — gap still open, not ready; "
+                            "next run retries")
+                        _alert(f"startup: {report.error}")
+                        return report
                     log.info("startup: closed unobserved-ended gap started=%s",
-                             open_gap.get("started_at"))
+                             started)
                     open_gap = None
             else:
                 # Stale (or health check failed): ensure a gap is open.
@@ -333,10 +379,27 @@ def initialize_engine(*, journal_path: str,
                             journal_path) else 0.0
                     gap_tracker.update(health, now, holding,
                                        started_at=started_at)
+                    # VERIFY against the sidecar: an update()
+                    # that no-opped left no gap recorded while
+                    # startup reported ready — the stale period
+                    # then had no gap, no escalation, no recovery.
+                    open_gap = align_gap_sidecars(gap_tracker, now)
+                    if open_gap is None:
+                        report.gaps_open.append(
+                            started_at.isoformat())
+                        report.ready = False
+                        report.error = (
+                            "gap open unverified: sidecar shows "
+                            "no open gap after update")
+                        report.ready_reason = (
+                            "gap open did not take in sidecar "
+                            "state — stale period unrecorded, "
+                            "not ready; next run retries")
+                        _alert(f"startup: {report.error}")
+                        return report
                     log.info("startup: opened gap backdated to %s (reason=%s)",
                              started_at.isoformat(),
                              getattr(health, "reason", "unreadable"))
-                    open_gap = align_gap_sidecars(gap_tracker)
                 # else: gap continues; the tick loop will health-skip.
             _check_deadline("phase-2")
 

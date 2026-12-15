@@ -101,8 +101,13 @@ def test_config_refuses_degenerate():
                    exit_style="junk")
     with pytest.raises(ValueError):
         ModeConfig(name="x", interval="5m", period="60d", horizon=0)
+    # Non-bool killzone_only is refused, never silently OFF
+    # (modes4: 1/"true" used to disable the filter).
+    with pytest.raises(ValueError):
+        ModeConfig(name="x", interval="5m", period="60d",
+                   killzone_only="false")
     m = ModeConfig(name="x", interval="5m", period="60d",
-                   allowed_kinds="continuation", killzone_only="false")
+                   allowed_kinds="continuation", killzone_only=False)
     assert m.allowed_kinds == frozenset({"continuation"})
     assert m.killzone_only is False
     assert not signal_passes_mode(m, _state(), _sig(index=10, kind="cont"))

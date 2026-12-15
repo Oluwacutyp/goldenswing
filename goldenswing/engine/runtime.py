@@ -57,26 +57,62 @@ def load_or_create_secret(path: str | Path) -> bytes:
     path = Path(path)
     env = os.environ.get("GS_ENGINE_SECRET", "")
     # A whitespace-only env secret is no secret: fencing with
-    # b"   " is fencing with a public value.
+    # b"   " is fencing with a public value.  Surrounding
+    # whitespace is stripped so the env and file spellings of the
+    # same secret fence identically.
     if env and env.strip():
-        return env.encode()
-    if path.exists():
-        existing = path.read_bytes()
-        if existing.strip():
-            return existing
-        # An empty/whitespace secret file (torn create, editor
-        # truncation) must not fence with b"" forever:
-        # regenerate below and overwrite it.
-    secret = secrets.token_hex(32).encode()
+        return env.strip().encode()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as fh:
-        fh.write(secret)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return secret
-
+    for _attempt in range(50):
+        try:
+            existing = path.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and existing.strip():
+            # Tighten a loose mode (0644 from an editor/backup
+            # restore) before trusting the secret.
+            try:
+                if path.stat().st_mode & 0o077:
+                    os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return existing.strip()
+        secret = secrets.token_hex(32).encode()
+        if existing is None:
+            # O_EXCL create at 0600: two starters racing must not
+            # each generate a secret and overwrite the other's —
+            # the loser re-reads the winner's file.
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                             0o600)
+            except FileExistsError:
+                continue
+        else:
+            # Empty/whitespace file (torn create, editor
+            # truncation): regenerate in place, tightening the
+            # mode BEFORE the secret lands.
+            fd = os.open(path, os.O_WRONLY)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            os.ftruncate(fd, 0)
+        try:
+            os.write(fd, secret)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return secret
+    # The file kept appearing/disappearing under us: read whatever
+    # winner is there rather than fencing with a private guess.
+    existing = path.read_bytes().strip()
+    if not existing:
+        raise OSError(f"engine secret file {path} unreadable after races")
+    return existing
 
 class DeterministicRuntime:
     """REPLAY -> RECONCILING -> LIVE over the deterministic journal."""
@@ -104,6 +140,9 @@ class DeterministicRuntime:
             self.leader.record_term(frame["seq"], frame["term"])
         self.phase = "REPLAY"
         self._replayed = 0
+        #: Last post-commit bookkeeping failure (frame durable,
+        #: leader/reconciler state behind) — see _append.
+        self._bookkeeping_error: str | None = None
         # ------------------------------------------------ anchoring
         self.anchor_epoch_frames = max(1, int(anchor_epoch_frames))
         self.anchor_store = AnchorStore(
@@ -146,20 +185,69 @@ class DeterministicRuntime:
             self._anchor_failures += 1
             return
         frames = {f["seq"]: f for f in self.journal.frames()}
+        # Ranges must be CONTIGUOUS and monotonic from seq 1: a gap
+        # (epoch claims 4-5 after 1-1) left frames 2-3 unanchored
+        # while the watermark claimed coverage through 5, and an
+        # overlap/backwards range rewound the watermark.  Either
+        # halts anchoring — appending on would launder the hole.
+        expect_lo = 1
+        last_ts: str | None = None
         for rec in records:
             lo, hi = rec.get("journal_from"), rec.get("journal_to")
-            if lo is None or hi is None:
+            if lo is None and hi is None:
+                if expect_lo != 1:
+                    self._anchor_halted = True
+                    self._anchor_error = (
+                        f"anchor epoch {rec.get('anchor_seq')} has no "
+                        f"journal range after ranged epochs — ranges "
+                        f"not contiguous/monotonic")
+                    self._anchor_failures += 1
+                    return
                 continue  # pre-wiring epoch: chain-verified only
-            if int(hi) > self.journal.head or int(lo) < 1 or int(lo) > int(hi):
+            if isinstance(lo, bool) or isinstance(hi, bool) \
+                    or not isinstance(lo, int) \
+                    or not isinstance(hi, int):
+                self._anchor_halted = True
+                self._anchor_error = (
+                    f"anchor epoch {rec.get('anchor_seq')} journal "
+                    f"range {lo!r}-{hi!r} is not integer seqs")
+                self._anchor_failures += 1
+                return
+            if lo != expect_lo:
+                self._anchor_halted = True
+                self._anchor_error = (
+                    f"anchor epoch {rec.get('anchor_seq')} claims "
+                    f"journal {lo}-{hi} but contiguous coverage "
+                    f"expects from {expect_lo} — gap/overlap in "
+                    f"anchored ranges")
+                self._anchor_failures += 1
+                return
+            if hi > self.journal.head or lo < 1 or lo > hi:
                 self._anchor_halted = True
                 self._anchor_error = (
                     f"anchor epoch {rec.get('anchor_seq')} claims journal "
                     f"{lo}-{hi} but journal head is {self.journal.head}")
                 self._anchor_failures += 1
                 return
-            expect = [leaf_hash(seq, frames[seq]["chain"].hex(),
-                                str(rec["timestamp"]))
-                      for seq in range(int(lo), int(hi) + 1)]
+            if rec.get("leaf_count") != hi - lo + 1:
+                self._anchor_halted = True
+                self._anchor_error = (
+                    f"anchor epoch {rec.get('anchor_seq')} leaf_count "
+                    f"{rec.get('leaf_count')!r} does not match journal "
+                    f"range {lo}-{hi}")
+                self._anchor_failures += 1
+                return
+            ts = str(rec.get("timestamp") or "")
+            if last_ts is not None and ts < last_ts:
+                self._anchor_halted = True
+                self._anchor_error = (
+                    f"anchor epoch {rec.get('anchor_seq')} timestamp "
+                    f"{ts} goes backwards from {last_ts}")
+                self._anchor_failures += 1
+                return
+            last_ts = ts
+            expect = [leaf_hash(seq, frames[seq]["chain"].hex(), ts)
+                      for seq in range(lo, hi + 1)]
             if expect != list(rec.get("leaves") or []):
                 self._anchor_halted = True
                 self._anchor_error = (
@@ -168,7 +256,8 @@ class DeterministicRuntime:
                     f"log was altered after anchoring")
                 self._anchor_failures += 1
                 return
-            self._anchored_through = int(hi)
+            self._anchored_through = hi
+            expect_lo = hi + 1
         self._anchor_epochs = len(records)
         if records:
             self._anchor_last_root = str(records[-1].get("epoch_root"))
@@ -183,6 +272,16 @@ class DeterministicRuntime:
         same frames — trading and the journal are unaffected.
         """
         if self._anchor_halted:
+            return 0
+        if self.journal.head < self._anchored_through:
+            # Journal rewound below the anchored watermark:
+            # monotonicity is broken, halt rather than anchor
+            # new frames over a range already claimed.
+            self._anchor_halted = True
+            self._anchor_error = (
+                f"journal head {self.journal.head} is below anchored "
+                f"watermark {self._anchored_through}")
+            self._anchor_failures += 1
             return 0
         written = 0
         try:
@@ -272,12 +371,23 @@ class DeterministicRuntime:
             epoch=self.authority.epoch, term=self.authority.term,
             leader_id=self.node_id, token_version=self.authority.token_version,
             token=self._token(), data=data, idempotency_key=idempotency_key)
-        self.leader.head = meta["seq"]
-        self.leader.record_chain(meta["seq"], meta["chain"].hex())
-        self.leader.record_term(meta["seq"], meta["term"])
-        # Single-node: commit advances to head once the frame is fsynced.
-        if self.leader.cluster_size <= 1:
-            self.leader.commit_index = meta["seq"]
+        # The frame is DURABLE from here.  Bookkeeping after it
+        # (leader chain/term/commit) failing must be DISTINGUISHED
+        # from the append itself being rejected: returning/raising
+        # as if nothing committed invites a retry that duplicates
+        # or conflicts.  Name it on the meta instead.
+        try:
+            self.leader.head = meta["seq"]
+            self.leader.record_chain(meta["seq"], meta["chain"].hex())
+            self.leader.record_term(meta["seq"], meta["term"])
+            # Single-node: commit advances to head once fsynced.
+            if self.leader.cluster_size <= 1:
+                self.leader.commit_index = meta["seq"]
+        except Exception as exc:  # noqa: BLE001 - named on meta
+            meta = {**meta, "bookkeeping_error":
+                    f"frame {meta['seq']} committed but leader "
+                    f"bookkeeping failed: {type(exc).__name__}: {exc}"}
+            self._bookkeeping_error = meta["bookkeeping_error"]
         # Anchor full epochs of committed frames.  Runs after the
         # frame is durable and never raises (see anchor_pending), so
         # an anchoring failure can neither lose nor block this frame.
@@ -316,7 +426,18 @@ class DeterministicRuntime:
                 "unresolved": len(self.reconciler.unresolved())}
 
     def begin_live(self, broker_query=None) -> dict:
-        """REPLAY -> RECONCILING -> LIVE (no-op reconcile when empty)."""
+        """REPLAY -> RECONCILING -> LIVE (no-op reconcile when empty).
+
+        Idempotent once LIVE: a second call appends no second
+        reconciliation_complete frame and does not demote the
+        phase back through REPLAY."""
+        if self.phase == "LIVE":
+            return {"phase": "LIVE", "replayed_frames": self._replayed,
+                    "head": self.journal.head,
+                    "head_chain": self.journal.head_chain_hex,
+                    "outcomes": [], "reconciliation_complete": True,
+                    "unresolved": len(self.reconciler.unresolved()),
+                    "anchor": self.anchor_status()}
         replayed = self.replay()
         result = self.reconcile(broker_query)
         # Anchor the whole backlog (including any pre-wiring journal
@@ -326,7 +447,18 @@ class DeterministicRuntime:
 
     # ---------------------------------------------------------- intents
     def submit_intent(self, key: str, data: dict) -> dict:
-        """Journal-first order intent. Returns {action, seq?, ...}."""
+        """Journal-first order intent. Returns {action, seq?, ...}.
+
+        Fail-closed outside LIVE: an intent submitted in REPLAY /
+        RECONCILING (e.g. after a restart, before reconciliation
+        completes) is REFUSED — nothing journaled, nothing queued
+        in the reconciler — rather than committed into a journal
+        whose unresolved outbox has not been reconciled yet."""
+        if self.phase != "LIVE":
+            return {"action": "refused", "key": key,
+                    "phase": self.phase,
+                    "reason": f"runtime is {self.phase}, not LIVE — "
+                              f"intent not journaled"}
         # Journal stores the wrapped frame {"type": "order_intent",
         # "data": data}, so the idempotency hash must be over the
         # same wrapped payload the journal will store.
@@ -342,13 +474,29 @@ class DeterministicRuntime:
                     "committed_seq": rec["seq"]}
         meta = self._append({"type": "order_intent", "data": data},
                             idempotency_key=key)
-        self.reconciler.submit(key, data)
-        return {"action": "new", "key": key, "seq": meta["seq"]}
+        result = {"action": "new", "key": key, "seq": meta["seq"]}
+        if meta.get("bookkeeping_error"):
+            result["bookkeeping_error"] = meta["bookkeeping_error"]
+        try:
+            self.reconciler.submit(key, data)
+        except Exception as exc:  # noqa: BLE001 - frame is durable
+            # Distinguished, not raised as a failed submit: the
+            # intent IS journaled (a retry replays by key), only
+            # the reconciler queue is behind.
+            result["bookkeeping_error"] = (
+                f"intent {key!r} journaled at seq {meta['seq']} but "
+                f"reconciler bookkeeping failed: "
+                f"{type(exc).__name__}: {exc}")
+            self._bookkeeping_error = result["bookkeeping_error"]
+        return result
 
     def journal_event(self, kind: str, data: dict,
                       *, idempotency_key: str | None = None) -> dict | None:
         """Journal a decision-critical event. Returns meta or None on
-        fencing/idempotency rejection (caller falls back to legacy)."""
+        fencing/idempotency rejection (caller falls back to legacy).
+        A post-commit bookkeeping failure returns the meta WITH a
+        ``bookkeeping_error`` key — the frame is durable, which is
+        a different fact from rejection and must not read as one."""
         try:
             return self._append({"type": kind, "data": data},
                                 idempotency_key=idempotency_key)
@@ -385,4 +533,5 @@ class DeterministicRuntime:
                 "commit_index": self.leader.commit_index,
                 "unresolved": len(self.reconciler.unresolved()),
                 "holding": len(self.reconciler.holding),
+                "bookkeeping_error": self._bookkeeping_error,
                 "anchor": self.anchor_status()}

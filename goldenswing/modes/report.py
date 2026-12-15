@@ -11,6 +11,8 @@ import argparse
 import json
 import math
 import os
+import tempfile
+from pathlib import Path
 
 from ..backtest.data import REPO_ROOT
 from .config import FAST_SCALP, SCALP, SWING
@@ -215,6 +217,37 @@ def build_modes_report(swing: ModeRun, scalp: ModeRun, fast: ModeRun,
     return "\n".join(lines)
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically, never through a symlink.
+
+    The predictable ``<name>.tmp`` temp was a write-through: a planted
+    symlink there redirected the report into its target.  Unique
+    O_EXCL temp (mkstemp) in the parent, refuse a symlinked parent
+    or result, re-check both before the replace."""
+    path = Path(path)
+    parent = path.parent
+    if parent.is_symlink() or path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink() or path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=path.name + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if parent.is_symlink() or path.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlink: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _run_to_json(r: ModeRun) -> dict:
     return {
         "mode": r.mode.name, "interval": r.mode.interval,
@@ -259,17 +292,12 @@ def main5(argv: list[str] | None = None) -> None:
         },
     }
     results = REPO_ROOT / "data" / "modes_results.json"
-    results.parent.mkdir(parents=True, exist_ok=True)
-    tmp = results.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(_strict(payload), indent=2,
-                              default=str, allow_nan=False), encoding="utf-8")
-    os.replace(tmp, results)
+    _write_atomic(results, json.dumps(_strict(payload), indent=2,
+                                      default=str, allow_nan=False))
 
     report = build_modes_report(swing, scalp, fast, routing)
     out = REPO_ROOT / "MODES.md"
-    tmp = out.with_suffix(".md.tmp")
-    tmp.write_text(report, encoding="utf-8")
-    os.replace(tmp, out)
+    _write_atomic(out, report)
     print(report)
     print(f"\n[written to {out}]")
 

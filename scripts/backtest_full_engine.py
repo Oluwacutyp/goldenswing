@@ -797,6 +797,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
                          "already delivers via ctx.deliver, so it does not "
                          "pass this flag.")
     args = ap.parse_args(argv)
+    if args.max_ticks is not None and args.max_ticks <= 0:
+        # 0 used to mean "unlimited" and a negative sliced ticks
+        # from the end — refuse, never guess.
+        print("--max-ticks must be positive", file=sys.stderr)
+        return 2
 
     out = Path(args.out) if args.out else Path(
         __import__("tempfile").mkdtemp(prefix="full_engine_bt_"))
@@ -856,7 +861,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     print(f"DXY H1: {dxy.index[0]} -> {dxy.index[-1]} ({len(dxy)} bars)")
 
     ticks = _build_ticks(m5, start, end_open)
-    if args.max_ticks:
+    if args.max_ticks is not None:
         ticks = ticks[: args.max_ticks]
     print(f"ticks: {len(ticks):,}")
 

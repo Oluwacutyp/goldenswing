@@ -254,11 +254,15 @@ def test_watchdog_foreign_copy_is_not_alive(tmp_path):
 
 def test_watchdog_same_copy_absolute_path_alive(tmp_path):
     repo = tmp_path / "goldenswing"
-    cmd = f"python {repo}/scripts/run_mt5.py --engine-child"
+    cmd = f"python {repo}/scripts/run_mt5.py"
     procs = [{"pid": 42, "cmdline": cmd,
               "created": "2026-12-12T20:00:00Z"}]
     v = wd.gs_verdict(procs, pid_file=None, repo=repo)
     assert v.alive and v.pids == [42]
+    # Engine-child alone is not a live supervisor (modes4).
+    procs[0]["cmdline"] = cmd + " --engine-child"
+    assert not wd.gs_verdict(procs, pid_file=None,
+                             repo=repo).alive
 
 
 def test_run_ps_times_out_instead_of_hanging(monkeypatch):
@@ -283,11 +287,19 @@ def test_task_drift_covers_triggers_and_principal(tmp_path):
                "|instances=Parallel")
     calls = []
 
+    state = {"line": drifted}
+
     def runner(script):
         calls.append(script)
-        if "Get-ScheduledTask" in script and "Register" not in script:
+        if "Register-ScheduledTask" in script:
+            # Register actually installs; ensure verifies by
+            # re-query (modes4).
+            state["line"] = lib.expected_action_line(spec)
             return subprocess.CompletedProcess(
-                [], 0, stdout=drifted, stderr="")
+                [], 0, stdout="", stderr="")
+        if "Get-ScheduledTask" in script:
+            return subprocess.CompletedProcess(
+                [], 0, stdout=state["line"], stderr="")
         return subprocess.CompletedProcess(
             [], 0, stdout="", stderr="")
 

@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -43,8 +44,13 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
     """
     if preset not in PRESETS:
         raise ValueError(f"unknown preset {preset!r}, choose from {sorted(PRESETS)}")
-    if balance <= 0:
-        raise ValueError(f"balance must be positive (got {balance})")
+    if isinstance(balance, bool) \
+            or not isinstance(balance, (int, float)) \
+            or not math.isfinite(balance) or balance <= 0:
+        # NaN balance passed `<= 0` as False and ran the shadow
+        # book on fabricated money.
+        raise ValueError(
+            f"balance must be finite and positive (got {balance!r})")
     df = load_ohlc_csv(csv_path)
     from goldenswing.backtest.mtf12 import infer_tf
     frames = build_tf_frames({infer_tf(df): df}, PRESETS[preset])
@@ -83,18 +89,24 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
     return summary
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="MTF12 $12 paper-shadow replay")
     ap.add_argument("--csv", required=True)
     ap.add_argument("--preset", default="swing", choices=sorted(PRESETS))
     ap.add_argument("--balance", type=float, default=PAPER_START_BALANCE_12)
     ap.add_argument("--journal", default="data/mtf12_shadow_journal.jsonl")
     args = ap.parse_args(argv)
-    summary = run_shadow(csv_path=args.csv, preset=args.preset,
-                         balance=args.balance, journal_path=args.journal)
+    try:
+        summary = run_shadow(csv_path=args.csv, preset=args.preset,
+                             balance=args.balance,
+                             journal_path=args.journal)
+    except (ValueError, OSError) as exc:
+        print(f"refused: {exc}")
+        return 2
     for k, v in summary.items():
         print(f"{k}: {v}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

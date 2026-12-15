@@ -87,6 +87,10 @@ def uninstall() -> int:
 
 
 def status() -> int:
+    # Nonzero when any task is missing, drifted, or its query
+    # failed: exit 0 there told scripts/owner autostart was
+    # healthy while no task existed.
+    bad = False
     for spec in _specs():
         if sys.platform != "win32":
             print(f"{spec.name}: not Windows — would query "
@@ -97,13 +101,15 @@ def status() -> int:
             print(f"{spec.name}: query FAILED "
                   f"(exit {res.returncode}): "
                   f"{(res.stderr or '').strip()[:200]}")
+            bad = True
             continue
         current = (res.stdout or "").strip()
-        state = ("present, conforming"
-                 if current == lib.expected_action_line(spec)
+        conforming = current == lib.expected_action_line(spec)
+        state = ("present, conforming" if conforming
                  else f"drifted/missing: {current[:160]}")
         print(f"{spec.name}: {state}")
-    return 0
+        bad = bad or not conforming
+    return 1 if bad else 0
 
 
 def main(argv: list[str] | None = None) -> int:

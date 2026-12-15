@@ -58,6 +58,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kill-path", default=None,
                     help="KILL file path (default: data/KILL)")
     args = ap.parse_args(argv)
+    for flag, value in (("--state", args.state),
+                        ("--journal", args.journal),
+                        ("--kill-path", args.kill_path)):
+        if value is not None and not value.strip():
+            # An empty --state used to fall back to the DEFAULT
+            # live state file — resetting a file never named.
+            print(f"{flag} must not be empty")
+            return 2
+    if args.kill_path is not None and not args.kill_switch:
+        print("--kill-path without --kill-switch does nothing; "
+              "refusing to report success for an action not taken")
+        return 2
     if not args.reason.strip():
         # A blank rationale defeats the journaled-reason contract.
         print("--reason must say why the halt is being cleared")
@@ -66,7 +78,16 @@ def main(argv: list[str] | None = None) -> int:
     repo = Path(__file__).resolve().parents[1]
     state_path = (Path(args.state) if args.state
                   else default_state_path(repo))
+    if not state_path.is_file():
+        # Missing state used to read as "not halted / nothing to
+        # reset" rc0 — the operator believes a halt was checked
+        # when no state file was ever read.
+        print(f"risk state file not found: {state_path}")
+        return 2
     guards = RiskGuards(state_path, RiskConfig())
+    if getattr(guards, "load_error", None):
+        print(f"risk state unreadable: {guards.load_error}")
+        return 2
     st = guards.state
     print(f"halted: {st.get('halted')}")
     print(f"halt_reason: {st.get('halt_reason') or '(none)'}")

@@ -8,7 +8,7 @@ Usage:
         [--json out.json]
 
 Method (identical to the live evaluation —
-goldenswing/execution/range_promotion.py, which this script
+goldenswing/execution/evaluation.py, which this script
 drives over the full record list):
 
 - Only §G route-stamped judgment_shadow records count
@@ -24,12 +24,11 @@ drives over the full record list):
 - Per route and arm: paired n, hit rate, MEDIAN realized R —
   never a mean alone.  A route whose would-abstains outperform
   its would-takes (median or hit rate) reads INVERTED and can
-  never read promotion-ready; below 20 paired outcomes per
+  never read ready; below 20 paired outcomes per
   arm the verdict is insufficient_data with the n named.
 
-A promotion_ready verdict is a RECOMMENDATION for the owner's
-separate promotion decision (config judgment_route_modes).
-This script promotes nothing.
+A ready verdict is a MEASUREMENT only.  The promotion gate is
+deleted; this script promotes nothing.
 """
 from __future__ import annotations
 
@@ -41,7 +40,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from goldenswing.execution.judgment_validation import read_journal
-from goldenswing.execution.range_promotion import (
+# The §G evaluator lives in execution/evaluation.py (extracted
+# from the deleted range_promotion.py); importing the dead module
+# made this report unrunnable.
+from goldenswing.execution.evaluation import (
     HORIZON_H, MIN_PAIRED_PER_ARM, RANGE_PLAYBOOKS,
     evaluate_records)
 
@@ -90,21 +92,19 @@ def render(snapshot: dict, *, journal: str, records: int,
             "",
         ]
     lines.append(
-        "*A promotion_ready verdict is a recommendation to "
-        "the owner — promotion is a separate explicit decision "
-        "(config judgment_route_modes naming the route "
-        "\"governing\"). This report promotes nothing.*")
+        "*A ready verdict is a measurement only — the promotion "
+        "gate is deleted and this report promotes nothing.*")
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="§G range-family promotion evaluation "
                     "over an exported journal")
     parser.add_argument("journal", help="path to mt5_journal.jsonl")
     parser.add_argument("--json", default=None,
                         help="also write the snapshot JSON here")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     records, malformed = read_journal(args.journal)
     snapshot = evaluate_records(records)
     print(render(snapshot, journal=args.journal,

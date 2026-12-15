@@ -25,8 +25,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-import numpy as np
-
 from ..golden.detector import PLAYBOOKS, playbook_of
 
 #: Minimum sample before a losing cell may be muted.  Below this the
@@ -105,12 +103,19 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
         agg.setdefault(key, []).append(r)
     cells: dict[tuple[str, str], CellStats] = {}
     for key, rs in agg.items():
-        arr = np.array(rs)
+        # Scaled mean: 40 x -1e308 overflows a plain sum/mean to
+        # -inf, and a non-finite avg_r silently un-muted the loser.
+        scale = max(abs(r) for r in rs)
+        avg = (scale * (math.fsum(r / scale for r in rs) / len(rs))
+               if scale > 0 else 0.0)
+        total = avg * len(rs)
+        if not math.isfinite(total):
+            total = math.copysign(1.7976931348623157e308, total)
         cells[key] = CellStats(
-            n=int(len(arr)),
-            win_rate=float(np.mean(arr > 0) * 100.0),
-            avg_r=float(arr.mean()),
-            total_r=float(arr.sum()))
+            n=len(rs),
+            win_rate=sum(1 for r in rs if r > 0) / len(rs) * 100.0,
+            avg_r=float(avg),
+            total_r=float(total))
     return cells
 
 
@@ -135,7 +140,8 @@ class RouteTable:
         # reads muted; junk muted entries can never match honestly.
         if isinstance(self.cap, bool) \
                 or not isinstance(self.cap, (int, float)) \
-                or not math.isfinite(self.cap):
+                or not math.isfinite(self.cap) or self.cap <= 0:
+            # cap <= 0 is not a cap below any positive threshold.
             self.cap = 59.0
         try:
             self.muted = frozenset(
@@ -162,7 +168,8 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
         min_n = MUTE_MIN_N
     if isinstance(golden_threshold, bool) \
             or not isinstance(golden_threshold, (int, float)) \
-            or not math.isfinite(golden_threshold):
+            or not math.isfinite(golden_threshold) \
+            or golden_threshold <= 0:
         golden_threshold = 60.0
     cells = cells if isinstance(cells, dict) else {}
     muted = frozenset(
@@ -174,8 +181,13 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
         and isinstance(getattr(c, "avg_r", None), (int, float))
         and not isinstance(c.avg_r, bool)
         and math.isfinite(c.avg_r) and c.avg_r < 0.0)
+    # Cap strictly inside (0, threshold): threshold - 1 for the
+    # normal gate, half the gate when the gate itself is <= 1
+    # (threshold - 1 would be <= 0, no cap at all).
+    cap = (golden_threshold - 1.0 if golden_threshold > 1.0
+           else golden_threshold / 2.0)
     return RouteTable(cells=dict(cells), muted=muted, min_n=min_n,
-                      cap=golden_threshold - 1.0)
+                      cap=cap)
 
 
 def matrix_rows(cells: dict[tuple[str, str], CellStats]):

@@ -46,6 +46,26 @@ from pathlib import Path
 import pandas as pd
 
 
+def _num(v) -> float | None:
+    """Finite real number or None — strings/bools are corrupt, never
+    coerced into prices."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _ts(v):
+    """Parsed Timestamp or None (junk / NaT / non-date types)."""
+    if not isinstance(v, (str, pd.Timestamp)):
+        return None
+    try:
+        ts = pd.Timestamp(v)
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(ts) else ts
+
+
 def score_candidates(candidates, ticks: pd.DataFrame,
                      horizon_minutes: float = 120.0) -> dict:
     """Score candidate dicts against forward ticks.
@@ -56,7 +76,28 @@ def score_candidates(candidates, ticks: pd.DataFrame,
     (optional).  ``ticks``: DataFrame with a DatetimeIndex and
     bid/ask columns, sorted ascending.
     """
+    if _num(horizon_minutes) is None or horizon_minutes <= 0:
+        raise ValueError(
+            f"horizon_minutes must be finite and > 0, "
+            f"got {horizon_minutes!r}")
+    if not isinstance(ticks, pd.DataFrame) \
+            or not {"bid", "ask"} <= set(ticks.columns) \
+            or not isinstance(ticks.index, pd.DatetimeIndex):
+        raise ValueError("ticks must be a DataFrame with a "
+                         "DatetimeIndex and bid/ask columns")
     ticks = ticks.sort_index()
+    # Corrupt ticks are absent: an inf bid used to mint a win, a
+    # negative quote is not a market.
+    bid = pd.to_numeric(ticks["bid"], errors="coerce")
+    ask = pd.to_numeric(ticks["ask"], errors="coerce")
+    sound = (bid.notna() & ask.notna()
+             & (bid > 0) & (ask > 0) & (ask != float("inf"))
+             & (bid != float("inf"))
+             & ticks.index.notna())
+    # bool columns coerce to 0/1 prices: reject the dtype outright
+    if ticks["bid"].dtype.kind == "b" or ticks["ask"].dtype.kind == "b":
+        sound[:] = False
+    ticks = ticks[sound].assign(bid=bid[sound], ask=ask[sound])
     per_strategy: dict[str, dict] = {}
     scored: list[dict] = []
 
@@ -75,52 +116,90 @@ def score_candidates(candidates, ticks: pd.DataFrame,
         else:
             bucket["invalid_entry"] += 1
 
-    for cand in candidates:
+    for cand in candidates or []:
+        if not isinstance(cand, dict):
+            cand = {"_corrupt": repr(cand)}
         strategy = str(cand.get("strategy") or "unknown")
         bucket = per_strategy.setdefault(
             strategy, {"candidates": 0, "wins": 0, "losses": 0,
                        "open": 0, "invalid_entry": 0, "resolved": 0,
                        "r_sum": 0.0})
-        direction = 1 if int(cand["direction"]) > 0 else -1
-        entry = float(cand["entry_reference"])
-        stop = float(cand["structural_stop"])
-        target = float(cand["target_reference"])
-        spread = float(cand.get("spread") or 0.0)
-        eff_entry = entry + direction * spread / 2.0
-        trigger = pd.Timestamp(cand["trigger_ts"])
-        horizon_end = trigger + pd.Timedelta(minutes=horizon_minutes)
-        expiry = cand.get("expiry_ts")
-        if expiry:
-            try:
-                horizon_end = min(horizon_end, pd.Timestamp(expiry))
-            except (TypeError, ValueError):
-                pass
-        # Cost-inclusive validity: the adjusted entry must still
-        # sit on the right side of its own stop.
-        if (direction > 0 and eff_entry <= stop) or \
-                (direction < 0 and eff_entry >= stop):
+
+        def _invalid(bucket=bucket, cand=cand):
             _bump(bucket, "invalid_entry", None)
             scored.append({**cand, "outcome": "invalid_entry",
                            "r": None})
+
+        raw_dir = cand.get("direction")
+        if isinstance(raw_dir, bool) or raw_dir not in (1, -1):
+            # direction 0 used to score as a short; 2/"1" likewise.
+            _invalid()
+            continue
+        direction = int(raw_dir)
+        entry = _num(cand.get("entry_reference"))
+        stop = _num(cand.get("structural_stop"))
+        target = _num(cand.get("target_reference"))
+        spread = _num(cand["spread"]) if "spread" in cand else 0.0
+        trigger = _ts(cand.get("trigger_ts"))
+        if entry is None or stop is None or target is None \
+                or spread is None or spread < 0 or trigger is None \
+                or entry <= 0 or stop <= 0 or target <= 0:
+            _invalid()
+            continue
+        eff_entry = entry + direction * spread / 2.0
+        try:
+            horizon_end = trigger + pd.Timedelta(
+                minutes=float(horizon_minutes))
+        except (TypeError, ValueError, OverflowError):
+            _invalid()
+            continue
+        if "expiry_ts" in cand and cand.get("expiry_ts") is not None:
+            expiry = _ts(cand.get("expiry_ts"))
+            if expiry is None:
+                # Junk expiry used to be ignored, scoring the
+                # candidate over the full horizon it never had.
+                _invalid()
+                continue
+            try:
+                horizon_end = min(horizon_end, expiry)
+            except TypeError:
+                _invalid()
+                continue
+        # Cost-inclusive validity: adjusted entry strictly between
+        # stop and target.  A wrong-side target used to mint an
+        # instant win via abs(reward).
+        if direction > 0 and not stop < eff_entry < target:
+            _invalid()
+            continue
+        if direction < 0 and not target < eff_entry < stop:
+            _invalid()
             continue
         risk = abs(eff_entry - stop)
         reward = abs(target - eff_entry)
-        fwd = ticks[(ticks.index > trigger) & (ticks.index <= horizon_end)]
+        if risk < 1e-6 or not math.isfinite(reward / risk):
+            _invalid()
+            continue
+        try:
+            fwd = ticks[(ticks.index > trigger)
+                        & (ticks.index <= horizon_end)]
+        except TypeError:
+            _invalid()
+            continue
         outcome, r = "open", None
         for _, row in fwd.iterrows():
-            bid, ask = float(row["bid"]), float(row["ask"])
+            bid_v, ask_v = float(row["bid"]), float(row["ask"])
             if direction > 0:
-                if bid >= target:
+                if bid_v >= target:
                     outcome, r = "win", reward / risk
                     break
-                if bid <= stop:
+                if bid_v <= stop:
                     outcome, r = "loss", -1.0
                     break
             else:
-                if ask <= target:
+                if ask_v <= target:
                     outcome, r = "win", reward / risk
                     break
-                if ask >= stop:
+                if ask_v >= stop:
                     outcome, r = "loss", -1.0
                     break
         _bump(bucket, outcome, r)
@@ -163,18 +242,40 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("ticks_csv", type=Path)
     parser.add_argument("--horizon-minutes", type=float, default=120.0)
     args = parser.parse_args(argv)
+    if _num(args.horizon_minutes) is None or args.horizon_minutes <= 0:
+        print("--horizon-minutes must be finite and > 0, "
+              f"got {args.horizon_minutes!r}")
+        return 2
     candidates = []
-    for line in args.replay_jsonl.read_text().splitlines():
+    try:
+        lines = args.replay_jsonl.read_text().splitlines()
+    except OSError as exc:
+        print(f"cannot read replay file: {exc}")
+        return 2
+    for line in lines:
         if not line.strip():
             continue
-        row = json.loads(line)
-        event = row.get("event", row)
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        event = row.get("event", row) if isinstance(row, dict) else None
         if isinstance(event, dict) and event.get("event") == "candidate_shadow":
             candidates.append(event)
-    ticks = pd.read_csv(args.ticks_csv, parse_dates=["time"])
-    ticks = ticks.set_index("time").sort_index()
-    result = score_candidates(candidates, ticks,
-                              horizon_minutes=args.horizon_minutes)
+    if not candidates:
+        print("no candidate_shadow events to score")
+        return 2
+    try:
+        ticks = pd.read_csv(args.ticks_csv, parse_dates=["time"])
+        ticks = ticks.set_index("time").sort_index()
+        result = score_candidates(candidates, ticks,
+                                  horizon_minutes=args.horizon_minutes)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot score: {exc}")
+        return 2
+    if not len(ticks):
+        print("no ticks to score against")
+        return 2
     result.pop("scored")
     print(json.dumps(result, indent=2, sort_keys=True, default=str))
     return 0

@@ -78,7 +78,7 @@ def venv_python(repo: Path) -> Path:
     # never run and never repair.
     try:
         repo = Path(repo)
-    except TypeError:
+    except (TypeError, ValueError):
         return Path(sys.executable)
     for cand in (repo / ".venv" / "Scripts" / "python.exe",
                  repo / ".venv" / "bin" / "python"):
@@ -98,7 +98,13 @@ def _task_user(user: str | None) -> str:
 
 def gs_spec(user: str | None = None,
             repo: Path | None = None) -> TaskSpec:
-    repo = repo or repo_root()
+    # Junk repo (int/object/blank) is absent, never a crash in
+    # the supervisor's self-install path.
+    if isinstance(repo, (str, Path)) and str(repo).strip() \
+            and str(repo).strip() != ".":
+        repo = Path(repo)
+    else:
+        repo = repo_root()
     return TaskSpec(
         name="GoldenSwing",
         python=venv_python(repo),
@@ -289,15 +295,43 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         return "skipped-nonwindows"
     try:
         res = runner(query_ps(spec))
+        if getattr(res, "returncode", 1) != 0:
+            # Query failure is UNKNOWN, not drift: registering
+            # blind on a broken CIM/task service fabricates an
+            # install that may never have happened.
+            journal(journal_dir,
+                    f"{spec.name}: query FAILED "
+                    f"(exit {getattr(res, 'returncode', '?')}): "
+                    f"{_result_text(res, 'stderr').strip()[:300]} "
+                    f"— task state unknown, not registering")
+            return "failed"
         current = _result_text(res, "stdout").strip()
         if current == expected_action_line(spec):
             return "present"
+        if not current:
+            journal(journal_dir,
+                    f"{spec.name}: query returned nothing — "
+                    f"task state unknown, not registering")
+            return "failed"
         res = runner(register_ps(spec))
         if getattr(res, "returncode", 1) != 0:
             journal(journal_dir,
                     f"{spec.name}: register FAILED "
                     f"(exit {getattr(res, 'returncode', '?')}): "
                     f"{_result_text(res, 'stderr').strip()[:300]}")
+            return "failed"
+        # Verify, never trust the register exit code alone: a
+        # task that is still missing/drifted on re-query was
+        # NOT installed, whatever Register-ScheduledTask said.
+        verify = runner(query_ps(spec))
+        verified = _result_text(verify, "stdout").strip()
+        if getattr(verify, "returncode", 1) != 0 \
+                or verified != expected_action_line(spec):
+            journal(journal_dir,
+                    f"{spec.name}: register unverified — "
+                    f"re-query exit "
+                    f"{getattr(verify, 'returncode', '?')}, "
+                    f"task reads {verified[:160] or 'unreadable'}")
             return "failed"
         state = "installed" if current == "MISSING" else "repaired"
         journal(journal_dir,
@@ -325,7 +359,16 @@ def self_install(journal_dir: Path, *, runner=run_ps,
         return {"GoldenSwing": "opted-out", "Devon": "opted-out"}
     results = {"GoldenSwing": ensure_installed(
         gs_spec(), journal_dir, runner=runner, platform=platform)}
-    if devon_dir().exists() or (platform or sys.platform) != "win32":
+    d = devon_dir()
+    if (d.exists() or d.is_symlink()) and not d.is_dir():
+        # A FILE at the Devon path is a misconfiguration, not a
+        # Devon install: registering a task whose working
+        # directory is a file can never start anything.
+        journal(journal_dir,
+                f"Devon: refused, {d} exists but is not a "
+                f"directory")
+        results["Devon"] = "skipped-absent"
+    elif d.is_dir() or (platform or sys.platform) != "win32":
         results["Devon"] = ensure_installed(
             devon_spec(), journal_dir, runner=runner,
             platform=platform)

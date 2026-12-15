@@ -4,6 +4,7 @@ Liveness must match the entrypoint, not the directory spelling;
 pid files cross-checked against process identity; ticks locked.
 All process interaction simulated — no Windows."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -84,6 +85,11 @@ def test_scan_parses_powershell_json():
          "CommandLine": "python -m nomorals",
          "CreationDate": "2026-12-12T20:00:00.0000000Z"},
         {"ProcessId": 5, "CommandLine": None,
+         "CreationDate": None},
+        # Own pid present: partial-scan rule (modes4) — a scan
+        # without this watchdog is UNKNOWN, never dead.
+        {"ProcessId": os.getpid(),
+         "CommandLine": "python autostart_watchdog.py",
          "CreationDate": None}])
 
     def runner(script):

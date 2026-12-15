@@ -147,43 +147,120 @@ def _norm(cmdline: str) -> str:
     return (cmdline or "").replace("\\", "/").lower()
 
 
-_PYTHON_TOKEN = re.compile(
-    r"(?:^|[/\s\"'])(?:pythonw?|py)(?:\d+(?:\.\d+)?)?"
-    r"(?:\.exe)?(?:\s|$|[\"'])")
+_PYTHON_EXE = re.compile(
+    r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?)?(?:\.exe)?")
 
 
-def _has_python_token(c: str) -> bool:
-    return bool(_PYTHON_TOKEN.search(c))
+def _is_python_exe(token: str) -> bool:
+    base = _norm(token).rsplit("/", 1)[-1]
+    return bool(_PYTHON_EXE.fullmatch(base))
+
+
+def _executed_script(cmdline) -> tuple[str, list[str]] | None:
+    """(script token, args) when a python interpreter EXECUTES a
+    script: interpreter is the first token, script is its first
+    non-option argument.  ``python -m pytest run_mt5.py``, an
+    editor with run_mt5.py open, ``python editor.py run_mt5.py``
+    and ``echo python run_mt5.py`` execute something else — a
+    substring match read them all as a live engine and the
+    watchdog never started the dead one."""
+    if not isinstance(cmdline, str):
+        return None
+    tokens = _cmdline_tokens(cmdline)
+    if not tokens or not _is_python_exe(tokens[0]):
+        return None
+    i = 1
+    while i < len(tokens) and tokens[i].startswith("-") \
+            and tokens[i] != "-":
+        opt = tokens[i].lower()
+        if opt == "--":
+            i += 1
+            break
+        if opt in ("-m", "-c", "-h", "--help", "-v", "--version"):
+            return None
+        if opt in ("-x", "-w", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if re.fullmatch(r"-[ubesiopq]+", opt) \
+                or re.fullmatch(r"-\d+(?:\.\d+)?", opt) \
+                or opt.startswith(("-x", "-w")):
+            i += 1
+            continue
+        return None
+    if i >= len(tokens):
+        return None
+    return tokens[i], tokens[i + 1:]
+
+
+def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
+    """Executed run_mt5.py SUPERVISOR shape, or None.  The
+    --engine-child is the engine, not the supervisor: counting
+    it alive left a dead supervisor unrestarted.  --help exits
+    immediately and supervises nothing."""
+    got = _executed_script(cmdline)
+    if got is None:
+        return None
+    script, args = got
+    if _norm(script).rsplit("/", 1)[-1] != "run_mt5.py":
+        return None
+    for arg in args:
+        low = arg.lower()
+        if low in ("--help", "-h") or low == "--engine-child" \
+                or low.startswith("--engine-child="):
+            return None
+    return script, args
+
+
+_GS_RELATIVE_OK = {"run_mt5.py", "./run_mt5.py",
+                   "scripts/run_mt5.py", "./scripts/run_mt5.py"}
 
 
 def is_gs_cmdline(cmdline: str) -> bool:
-    """The GS entrypoint actually running: a python interpreter
-    token AND run_mt5.py as a script token.  A bare substring
-    match read an editor with run_mt5.py open, a pytest run of
-    test_run_mt5.py, or run_mt5.py.bak as a live engine — the
-    watchdog then never started the dead one."""
-    c = _norm(cmdline if isinstance(cmdline, str) else "")
-    if "autostart_watchdog" in c:
+    got = _gs_executed(cmdline)
+    if got is None:
         return False
-    return bool(
-        _has_python_token(c)
-        and re.search(r"(?:^|[/\s\"'])run_mt5\.py"
-                      r"(?:\s|$|[\"'])", c))
+    script = _norm(got[0])
+    if re.match(r"^[a-z]:/", script) or script.startswith("/"):
+        return True  # absolute: foreign-copy check decides copy
+    # Relative spellings are this copy only in the shapes a
+    # manual start from the repo root produces; ../other/... or
+    # other/run_mt5.py is a foreign checkout, not alive for us.
+    return script in _GS_RELATIVE_OK
 
 
 def is_devon_cmdline(cmdline: str) -> bool:
-    c = _norm(cmdline if isinstance(cmdline, str) else "")
-    if "autostart_watchdog" in c:
+    if not isinstance(cmdline, str):
         return False
-    if re.search(r"(?:^|[/\s\"'])nomorals\.exe(?:\s|$)", c):
-        return True
-    if not _has_python_token(c):
+    tokens = _cmdline_tokens(cmdline)
+    if not tokens:
         return False
-    if re.search(r"(?:^|\s)-m\s+nomorals(?:\s|$|[\"'])", c):
+    if any(t.lower() in ("--help", "-h") for t in tokens[1:]):
+        return False
+    if _norm(tokens[0]).rsplit("/", 1)[-1] == "nomorals.exe":
         return True
-    return bool(re.search(
-        r"(?:^|[/\s\"'])nomorals/__main__\.py"
-        r"(?:\s|$|[\"'])", c))
+    if not _is_python_exe(tokens[0]):
+        return False
+    i = 1
+    while i < len(tokens) and tokens[i].startswith("-") \
+            and tokens[i] != "-":
+        opt = tokens[i].lower()
+        if opt == "-m":
+            return i + 1 < len(tokens) \
+                and tokens[i + 1].lower() == "nomorals"
+        if opt in ("-c", "-h", "--help", "-v", "--version"):
+            return False
+        if opt in ("-x", "-w", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if re.fullmatch(r"-[ubesiopq]+", opt) \
+                or re.fullmatch(r"-\d+(?:\.\d+)?", opt) \
+                or opt.startswith(("-x", "-w")):
+            i += 1
+            continue
+        return False
+    if i >= len(tokens):
+        return False
+    return _norm(tokens[i]).endswith("nomorals/__main__.py")
 
 
 def scan_processes(runner=lib.run_ps,
@@ -233,7 +310,11 @@ def scan_processes(runner=lib.run_ps,
         # An empty/unreadable table is a failed scan, never
         # proof everything is dead: on a real box the process
         # table is never empty, and a partial CIM answer that
-        # lost every row must not start a duplicate.
+        # lost every row must not start a duplicate.  A scan
+        # that does not even contain THIS watchdog process is
+        # partial by construction — UNKNOWN, never dead.
+        if os.getpid() not in {p["pid"] for p in procs}:
+            return None
         return procs or None
     # POSIX: /proc cmdlines (dev/test boxes; same matchers).
     procs = []
@@ -253,8 +334,11 @@ def scan_processes(runner=lib.run_ps,
             "cmdline": raw.replace(b"\0", b" ").decode(
                 "utf-8", "replace").strip(),
             "created": None})
-    # Same rule as the Windows scan: an empty table is a failed
-    # scan (UNKNOWN), never proof everything is dead.
+    # Same rule as the Windows scan: an empty table, or one
+    # missing this watchdog's own pid, is a partial/failed scan
+    # (UNKNOWN), never proof everything is dead.
+    if os.getpid() not in {p["pid"] for p in procs}:
+        return None
     return procs or None
 
 
@@ -290,18 +374,17 @@ def _cmdline_tokens(cmdline: str) -> list[str]:
 
 
 def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
-    """True when the cmdline carries an ABSOLUTE run_mt5.py path
-    from a different checkout.  Relative/bare spellings are this
-    copy (manual start from the repo root)."""
-    own = _norm(str(repo / "scripts" / "run_mt5.py"))
-    for token in _cmdline_tokens(cmdline):
-        script = _norm(token)
-        if script.rsplit("/", 1)[-1] != "run_mt5.py":
-            continue
-        if re.match(r"^[a-z]:/", script) or script.startswith("/"):
-            return script != own
+    """True when an executed run_mt5.py supervisor belongs to a
+    different checkout: an absolute path that is not ours, or a
+    relative path outside the repo-root spellings (../other/…
+    is foreign, never this copy)."""
+    got = _gs_executed(cmdline)
+    if got is None:
         return False
-    return False
+    script = _norm(got[0])
+    if re.match(r"^[a-z]:/", script) or script.startswith("/"):
+        return script != _norm(str(repo / "scripts" / "run_mt5.py"))
+    return script not in _GS_RELATIVE_OK
 
 
 def _clean_procs(procs) -> list[dict] | None:
@@ -346,7 +429,7 @@ def gs_verdict(procs: list[dict] | None,
     repo = repo or lib.repo_root()
     me = os.getpid()
     foreign = [p for p in procs
-               if p["pid"] != me and is_gs_cmdline(p["cmdline"])
+               if p["pid"] != me
                and _gs_foreign_copy(p["cmdline"], repo)]
     hits = [p for p in procs
             if p["pid"] != me and is_gs_cmdline(p["cmdline"])
@@ -439,12 +522,27 @@ def tick_lock(journal_dir: Path, name: str):
     lock = journal_dir / f"autostart_{safe}.lock"
     token = f"{os.getpid()} {time.time():.0f} {id(object()):x}"
     fd = None
-    for _ in range(2):
+    for _ in range(3):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL
                          | os.O_WRONLY)
             break
         except FileExistsError:
+            if lock.is_dir() and not lock.is_symlink():
+                # A directory at the lock path is never a tick
+                # lock (ticks create files): corruption that
+                # read as "locked" until stale, then left a
+                # trash dir behind.  Break it by rename now.
+                trash = journal_dir / (
+                    f"autostart_{safe}.{os.getpid()}.dirlock")
+                try:
+                    os.rename(lock, trash)
+                except OSError:
+                    yield False
+                    return
+                with contextlib.suppress(OSError):
+                    trash.rmdir()
+                continue
             try:
                 age = time.time() - lock.stat().st_mtime
             except OSError:
@@ -532,10 +630,19 @@ def _load_starts(state: Path) -> list[float]:
         return []
 
 
-def _save_starts(state: Path, starts: list[float]) -> None:
+def _save_starts(state: Path, starts: list[float]) -> bool:
     # Atomic: a torn write read back as [] and reset the
     # crash-loop backoff exactly while the loop was crashing.
+    # Returns False when the record could not persist — the
+    # caller must fail closed, or a state path that can never
+    # be written (e.g. a non-empty directory) resets backoff
+    # every tick and hammers a broken install forever.
     try:
+        state = Path(state)
+        if state.is_dir() and not state.is_symlink():
+            # Empty directory placeholder: remove and write the
+            # real record.  Non-empty: rmdir fails, save fails.
+            state.rmdir()
         clean = [float(t) for t in starts
                  if isinstance(t, (int, float))
                  and not isinstance(t, bool)
@@ -552,8 +659,9 @@ def _save_starts(state: Path, starts: list[float]) -> None:
                 if attempt == 11:
                     raise
                 time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
+        return True
     except (OSError, TypeError, ValueError):
-        pass
+        return False
 
 
 def spawn_detached(argv: list[str], cwd: Path,
@@ -590,8 +698,8 @@ def check_and_start(name: str, alive, argv: list[str],
     on a stale dead verdict after another tick started the
     system.  Returns 'alive', 'started', 'backoff', 'locked',
     or 'unknown'.  Every verdict journaled with evidence."""
-    name = str(name) if isinstance(name, str) and name.strip() \
-        else "System"
+    name = name.strip() if isinstance(name, str) \
+        and name.strip() else "System"
     evidence = " ".join(str(evidence).splitlines())
     with tick_lock(journal_dir, name) as held:
         if not held:
@@ -633,8 +741,10 @@ def check_and_start(name: str, alive, argv: list[str],
             lib.journal(journal_dir,
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
-        if name == "GoldenSwing" and (
-                Path(journal_dir) / "mt5_KILL").exists():
+        if name.casefold() == "goldenswing" and os.path.lexists(
+                Path(journal_dir) / "mt5_KILL"):
+            # lexists, not exists: a dangling-symlink kill
+            # switch is still the owner's stop.
             # Owner's kill switch is a STICKY stop: the engine
             # refuses to start while it exists, and the 5-minute
             # tick resurrecting the supervisor forever was churn
@@ -660,10 +770,22 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"{len(starts)} recent starts) — not "
                         f"starting this tick")
             return "backoff"
+        # Record the attempt BEFORE spawning and require the
+        # record to persist: if backoff state cannot be written
+        # (state path is a non-empty directory, read-only, …)
+        # every tick would read [] and hammer a broken install
+        # every 5 minutes.  Fail closed, loud, no spawn.
+        starts.append(now)
+        if not _save_starts(state, starts):
+            lib.journal(journal_dir,
+                        f"{name}: backoff state unwritable "
+                        f"({state}) — refusing to start "
+                        f"(fail-closed; spawning would hammer "
+                        f"with no crash-loop record) "
+                        f"[evidence: {evidence}]")
+            return "unknown"
         if not isinstance(argv, (list, tuple)) or not argv \
                 or not all(isinstance(a, str) and a for a in argv):
-            starts.append(now)
-            _save_starts(state, starts)
             lib.journal(journal_dir,
                         f"{name}: spawn FAILED (unreadable "
                         f"argv {argv!r:.120}) "
@@ -674,17 +796,22 @@ def check_and_start(name: str, alive, argv: list[str],
                           journal_dir / "autostart_spawn.log")
         except Exception as exc:  # noqa: BLE001 - journal, back off
             # Missing cwd/python must not crash every tick
-            # unjournaled: record the attempt so crash-loop
-            # backoff applies, name the failure, return.
-            starts.append(now)
-            _save_starts(state, starts)
+            # unjournaled: the attempt is already recorded so
+            # crash-loop backoff applies; name the failure.
             lib.journal(journal_dir,
                         f"{name}: spawn FAILED "
                         f"({type(exc).__name__}: {exc}) "
                         f"[evidence: {evidence}]")
             return "spawn-failed"
-        starts.append(now)
-        _save_starts(state, starts)
+        if isinstance(pid, bool) or not isinstance(pid, int) \
+                or pid <= 0:
+            # A spawner returning None started nothing; reading
+            # it as "started (pid None)" hid a dead system.
+            lib.journal(journal_dir,
+                        f"{name}: spawn FAILED (spawner "
+                        f"returned {pid!r:.80}, no pid) "
+                        f"[evidence: {evidence}]")
+            return "spawn-failed"
         lib.journal(journal_dir,
                     f"{name}: was dead — started detached "
                     f"(pid {pid}): {' '.join(argv)} "
@@ -727,7 +854,9 @@ def main(argv: list[str] | None = None) -> int:
             lambda: devon_verdict(scan_processes()),
             start, d, journal_dir)
     print(f"autostart watchdog: {result}")
-    return 0
+    # Task Scheduler must see failure: unknown evidence and a
+    # failed spawn are not a successful tick.
+    return 1 if result in ("unknown", "spawn-failed") else 0
 
 
 if __name__ == "__main__":

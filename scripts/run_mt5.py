@@ -44,6 +44,7 @@ for _stream in (_sys.stdout, _sys.stderr):
 
 import argparse
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -54,7 +55,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -105,9 +106,17 @@ def _resolve_symbol(args_symbol: str | None, environ) -> tuple[str, bool]:
     Explicit = passed on the command line OR set via GS_SYMBOL.
     Only a non-explicit (default) symbol gets auto-detect fallback.
     """
-    explicit = args_symbol is not None or "GS_SYMBOL" in environ
-    symbol = args_symbol or environ.get("GS_SYMBOL") or "XAUUSD"
-    return symbol, explicit
+    # Blank/whitespace is NOT explicit: a whitespace --symbol or
+    # GS_SYMBOL used to ride through as an explicit symbol named
+    # "   ", blocking auto-detect and naming no broker symbol.
+    cli = args_symbol.strip() if isinstance(args_symbol, str) else ""
+    env_raw = environ.get("GS_SYMBOL") if hasattr(environ, "get") else None
+    env = env_raw.strip() if isinstance(env_raw, str) else ""
+    if cli:
+        return cli, True
+    if env:
+        return env, True
+    return "XAUUSD", False
 
 
 def _engine_code_version() -> str:
@@ -534,22 +543,37 @@ def _journal_value_from_argv(argv) -> str | None:
     """The --journal value, or None.  Junk argv items, an empty
     value, or a following flag are absent — Path("") resolved
     to the cwd's parent and the supervisor journaled/pid-filed
-    into a directory nobody watches."""
+    into a directory nobody watches.
+
+    Supervisor/engine agreement: argparse keeps the LAST
+    duplicate, so the last --journal occurrence here is
+    authoritative too — including a last empty/invalid one,
+    which reads as absent (the engine then uses its default),
+    never as the earlier value the engine no longer holds."""
     if not isinstance(argv, (list, tuple)):
         return None
+    value: str | None = None
     for i, arg in enumerate(argv):
         if not isinstance(arg, str):
             continue
-        if arg == "--journal" and i + 1 < len(argv):
-            value = argv[i + 1]
-            if isinstance(value, str) and value.strip() \
-                    and not value.startswith("--"):
-                return value
-        if arg.startswith("--journal="):
-            value = arg.split("=", 1)[1]
-            if value.strip():
-                return value
-    return None
+        if arg == "--journal":
+            nxt = argv[i + 1] if i + 1 < len(argv) else None
+            value = nxt.strip() if isinstance(nxt, str) \
+                and nxt.strip() and not nxt.startswith("--") else None
+        elif arg.startswith("--journal="):
+            value = arg.split("=", 1)[1].strip() or None
+    return value
+
+
+def _engine_journal_path(value) -> Path | None:
+    """The engine child's journal path from --journal: stripped
+    and ~-expanded, agreeing with the supervisor's
+    _journal_dir_from_argv (the engine used Path(value) raw, so
+    --journal ~/j.jsonl journaled into a literal ./~/ directory
+    the supervisor never watched).  Blank is absent."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return Path(value.strip()).expanduser()
 
 
 def _journal_dir_from_argv(argv) -> Path:
@@ -659,14 +683,42 @@ def _read_process_heartbeat(journal_dir: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _read_heartbeat_phase(journal_dir: Path) -> str | None:
+def _read_heartbeat_phase(journal_dir: Path, expected_pid=None,
+                          since_wall_ts=None) -> str | None:
     """The phase the child died in, from mt5_HEARTBEAT
-    (best-effort — a missing/torn heartbeat is no phase)."""
+    (best-effort — a missing/torn heartbeat is no phase).
+
+    When the expected child pid is KNOWN, the heartbeat must
+    prove it is that child's: pid must match exactly and the
+    last beat must fall inside the child's lifetime (not before
+    its start, not future-dated past a small skew) — the shared
+    file is last-writer-wins, so another engine's phase (or a
+    previous run's, pid reused) must not name this death.  When
+    the pid is unknown the old best-effort read stands."""
     data = _read_process_heartbeat(journal_dir)
-    if isinstance(data, dict):
-        phase = data.get("phase")
-        return str(phase) if phase else None
-    return None
+    if not isinstance(data, dict):
+        return None
+    if isinstance(expected_pid, int) \
+            and not isinstance(expected_pid, bool) \
+            and expected_pid > 0:
+        hb_pid = data.get("pid")
+        if isinstance(hb_pid, bool) or not isinstance(hb_pid, int) \
+                or hb_pid != expected_pid:
+            return None
+        beat = data.get("last_beat_at")
+        if isinstance(beat, bool) \
+                or not isinstance(beat, (int, float)) \
+                or not math.isfinite(beat):
+            return None
+        if beat > time.time() + 120.0:
+            return None
+        if isinstance(since_wall_ts, (int, float)) \
+                and not isinstance(since_wall_ts, bool) \
+                and math.isfinite(since_wall_ts) \
+                and beat < since_wall_ts - 120.0:
+            return None
+    phase = data.get("phase")
+    return str(phase) if phase else None
 
 
 def _read_fresh_marker(journal_dir: Path, name: str,
@@ -684,7 +736,14 @@ def _read_fresh_marker(journal_dir: Path, name: str,
         return None
     try:
         path = Path(journal_dir) / Path(str(name)).name
-        if path.stat().st_mtime < since_wall_ts:
+        mtime = path.stat().st_mtime
+        if mtime < since_wall_ts:
+            return None
+        if mtime > time.time() + 120.0:
+            # Future-dated marker (clock skew beyond a small
+            # allowance, a planted/touched file): it was not
+            # written during this child's lifetime in any clock
+            # that matters — never honored as a deliberate stop.
             return None
         with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read(65536)
@@ -699,7 +758,9 @@ def _deliberate_stop_reason(journal_dir: Path,
     child's lifetime count — a stale marker is never honored."""
     stopped = _read_fresh_marker(journal_dir, "mt5_STOPPED",
                                  child_start)
-    if stopped is not None:
+    if stopped is not None and stopped.strip():
+        # An EMPTY stopped marker is a torn/planted file, not a
+        # clean-stop record — never deliberate on its own.
         return f"clean stop (mt5_STOPPED): {stopped.strip()}"
     death = _read_fresh_marker(journal_dir, "mt5_DEATH", child_start)
     if death is not None:
@@ -1086,14 +1147,18 @@ class _ProcRow:
     parent_pid: int | None = None
 
 
-def _parse_sup_cim_datetime(raw: str | None) -> datetime | None:
-    """WMI CreationDate -> aware dt (two shapes: the WMI string
-    ``20261203120000.000000+000`` and PowerShell's
-    ``/Date(<ms>)/``). None when missing/unparseable — a dateless
-    row is still orderable by pid."""
-    if not raw:
+def _parse_sup_cim_datetime(raw) -> datetime | None:
+    """WMI CreationDate -> aware UTC dt.  Shapes: the WMI string
+    ``20261203120000.000000+120`` (offset in MINUTES east of UTC —
+    applied, not ignored: on a non-UTC box every row read hours
+    off and age comparisons inverted), PowerShell's
+    ``/Date(<ms>)/`` (ms is already a UTC epoch; the ±HHMM suffix
+    is display offset only), and ISO-8601 (PowerShell 7
+    ConvertTo-Json).  None when missing/unparseable/junk-typed —
+    a dateless row is still orderable by pid."""
+    if not isinstance(raw, str) or not raw.strip():
         return None
-    text = str(raw).strip()
+    text = raw.strip()
     m = re.match(r"^/Date\((-?\d+)([+-]\d{4})?\)/$", text)
     if m:
         try:
@@ -1101,23 +1166,58 @@ def _parse_sup_cim_datetime(raw: str | None) -> datetime | None:
                                           tz=timezone.utc)
         except (ValueError, OverflowError, OSError):
             return None
-    m = re.match(r"^(\d{14})", text)
-    if not m:
-        return None
+    m = re.match(r"^(\d{14})(?:\.(\d{1,6}))?([+-]\d{3,4})?$", text)
+    if m:
+        try:
+            base = datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
+        except ValueError:
+            return None
+        micros = int((m.group(2) or "0").ljust(6, "0"))
+        offset_min = 0
+        if m.group(3):
+            offset_min = int(m.group(3))
+            if not -12 * 60 <= offset_min <= 14 * 60:
+                return None
+        return (base.replace(microsecond=micros, tzinfo=timezone.utc)
+                - timedelta(minutes=offset_min))
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
-        return datetime.strptime(m.group(1), "%Y%m%d%H%M%S").replace(
-            tzinfo=timezone.utc)
+        parsed = datetime.fromisoformat(iso)
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _valid_pid(value) -> int | None:
+    """A real pid or None: bool/float/negative/zero junk is
+    rejected (True read as pid 1, 123.0 as pid 123 — kill
+    targets manufactured from junk).  A digit string (wmic CSV)
+    still parses."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        pid = int(value.strip())
+        return pid if pid > 0 else None
+    return None
 
 
 def _int_or_none(value) -> int | None:
-    """int(value) when it parses, else None — a missing or unreadable
-    SessionId/ParentProcessId is 'unknown', never an exception."""
+    """A non-negative int field or None — a missing or unreadable
+    SessionId/ParentProcessId is 'unknown', never an exception
+    and never a bool/float coerced into a plausible value."""
+    if isinstance(value, (bool, float)):
+        return None
     try:
-        return int(value)
+        parsed = int(value)
     except (TypeError, ValueError):
         return None
+    if isinstance(value, str) and not value.strip().lstrip("+-").isdigit():
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def _csv_col(header: list[str], name: str) -> int | None:
@@ -1150,13 +1250,19 @@ def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
     for row in data:
         if not isinstance(row, dict):
             continue
-        try:
-            pid = int(row.get("ProcessId"))
-        except (TypeError, ValueError):
+        pid = _valid_pid(row.get("ProcessId"))
+        if pid is None:
+            continue
+        cmdline = row.get("CommandLine")
+        if cmdline is None:
+            cmdline = ""
+        if not isinstance(cmdline, str):
+            # A dict/list cmdline str()-ified could contain
+            # run_mt5.py and classify/kill on junk — reject row.
             continue
         out.append(_ProcRow(
             pid=pid,
-            command_line=str(row.get("CommandLine") or ""),
+            command_line=cmdline,
             created=_parse_sup_cim_datetime(row.get("CreationDate")),
             session_id=_int_or_none(row.get("SessionId")),
             parent_pid=_int_or_none(row.get("ParentProcessId"))))
@@ -1176,7 +1282,8 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
     # wmic redirected output is UTF-16LE; a caller that decoded
     # it as ANSI hands us NUL-interleaved text whose header
     # matches nothing (the fallback silently read empty).
-    text = (text or "").lstrip("\ufeff").replace("\x00", "")
+    text = (text if isinstance(text, str) else "") \
+        .lstrip("\ufeff").replace("\x00", "")
     try:
         rows = list(_csv.reader(_io.StringIO(text)))
     except Exception:  # noqa: BLE001 - unparseable table = no rows
@@ -1193,11 +1300,18 @@ def _parse_wmic_csv_rows(text: str) -> list[_ProcRow]:
     i_session = _csv_col(header, "SessionId")
     i_parent = _csv_col(header, "ParentProcessId")
     for row in rows[1:]:
+        if len(row) > len(header):
+            # Unquoted commas inside CommandLine shifted every
+            # later column: fold the excess back into the
+            # cmdline column so the tail columns realign.
+            excess = len(row) - len(header)
+            row = (row[:i_cmd]
+                   + [",".join(row[i_cmd:i_cmd + excess + 1])]
+                   + row[i_cmd + excess + 1:])
         if len(row) <= max(i_pid, i_cmd, i_created):
             continue
-        try:
-            pid = int(str(row[i_pid]).strip())
-        except (TypeError, ValueError):
+        pid = _valid_pid(row[i_pid])
+        if pid is None:
             continue
         out.append(_ProcRow(
             pid=pid,
@@ -1245,16 +1359,45 @@ def _default_proc_run(argv: list[str]):
         stderr=_decode_proc_output(res.stderr or b""))
 
 
+def _fill_row(primary: _ProcRow, secondary: _ProcRow) -> _ProcRow:
+    """Field-wise fill: primary's present fields win, its empty
+    fields take secondary's (a CIM row with no cmdline/date and
+    a wmic row with both is ONE fully-identified row, not a
+    dateless primary shadowing the evidence)."""
+    return _ProcRow(
+        pid=primary.pid,
+        command_line=(primary.command_line
+                      if isinstance(primary.command_line, str)
+                      and primary.command_line.strip()
+                      else (secondary.command_line
+                            if isinstance(secondary.command_line, str)
+                            else "")),
+        created=primary.created if primary.created is not None
+        else secondary.created,
+        session_id=primary.session_id
+        if primary.session_id is not None else secondary.session_id,
+        parent_pid=primary.parent_pid
+        if primary.parent_pid is not None else secondary.parent_pid)
+
+
 def _merge_proc_rows(primary, secondary):
     """Union of two process tables by pid: primary wins on
-    conflicts; a row only in secondary still counts. A row a
-    source MISSES is not a row that does not exist — the 19:39
-    UTC incident's CIM table missed an 8h-old supervisor wmic
-    saw, so the union is the table every decision runs on."""
-    by_pid = {r.pid: r for r in primary}
-    for r in secondary:
-        if r.pid not in by_pid:
-            by_pid[r.pid] = r
+    conflicts, empty primary fields fill from secondary; a row
+    only in secondary still counts.  Duplicate pids WITHIN one
+    source fold the same way, so the fuller row survives instead
+    of whichever came last.  A row a source MISSES is not a row
+    that does not exist — the 19:39 UTC incident's CIM table
+    missed an 8h-old supervisor wmic saw, so the union is the
+    table every decision runs on."""
+    by_pid: dict[int, _ProcRow] = {}
+    for source in (primary, secondary):
+        for row in source or []:
+            if not isinstance(row, _ProcRow) \
+                    or _valid_pid(row.pid) is None:
+                continue
+            existing = by_pid.get(row.pid)
+            by_pid[row.pid] = row if existing is None \
+                else _fill_row(existing, row)
     return sorted(by_pid.values(), key=lambda r: r.pid)
 
 
@@ -1317,10 +1460,28 @@ def _same_start_time(a, b) -> bool:
     so the same process can differ by sub-second truncation across
     enumerations when one source misses a row. A genuinely different
     start (pid reuse) is minutes apart, never sub-second. A missing
-    start time (dateless row) is no contradiction."""
+    start time (dateless row) proves NOTHING: not the same start."""
     if a is None or b is None:
-        return True
-    return abs((a - b).total_seconds()) <= 1.0
+        return False
+    try:
+        return abs((a - b).total_seconds()) <= 1.0
+    except (TypeError, AttributeError):
+        return False
+
+
+def _row_identified(row) -> bool:
+    """A row proven to be THIS copy's run_mt5.py, dated: executed
+    script token resolving to this file, a fate, and a
+    CreationDate.  Dateless/empty/foreign/editor rows are never
+    identified, hence never match-to-kill."""
+    if not isinstance(row, _ProcRow) or row.created is None:
+        return False
+    if _row_fate(row) is None:
+        return False
+    try:
+        return _row_script_path(row) == Path(__file__).resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
 def _verify_row_identity(pid, run, expected=None) -> str:
@@ -1328,19 +1489,28 @@ def _verify_row_identity(pid, run, expected=None) -> str:
     enumeration must still show this pid as the SAME live run_mt5.py
     row (cmdline + start time). Returns 'match', 'gone' (the pid is
     dead, or reused by another process / a different run_mt5.py
-    start), or 'unknown' (the table is unreadable — identity
-    unverifiable). A kill fires only on 'match': a pid whose
-    identity cannot be proven is never killed blind."""
+    start), or 'unknown' (identity unverifiable). A kill fires
+    only on 'match': expected-None, a dateless/empty expected or
+    fresh row, and a foreign-copy row NEVER match — identity
+    that cannot be proven is never killed blind."""
+    pid = _valid_pid(pid)
+    if pid is None or not isinstance(expected, _ProcRow) \
+            or expected.pid != pid or not _row_identified(expected):
+        return "unknown"
     rows, err = _list_python_processes(run)
     if not rows and err:
         return "unknown"
     for row in rows:
         if row.pid != pid:
             continue
-        if expected is None:
-            return "match"
-        if row.command_line and _ENGINE_SCRIPT not in row.command_line:
-            return "gone"  # pid reused by a non-run_mt5.py process
+        if not isinstance(row.command_line, str) \
+                or not row.command_line.strip() \
+                or row.created is None:
+            return "unknown"  # empty/dateless fresh row: unproven
+        if not _row_identified(row):
+            return "gone"  # reused: other process / foreign copy
+        if _row_fate(row) != _row_fate(expected):
+            return "gone"  # different fate shape: a different start
         if not _same_start_time(expected.created, row.created):
             return "gone"  # pid reused by a different run_mt5.py start
         return "match"
@@ -1359,6 +1529,9 @@ def _pid_still_present(pid, run, expected=None) -> bool:
     An unreadable table (no rows + an error) is UNKNOWN, never
     dead: a broken enumeration must not declare a live twin
     killed."""
+    pid = _valid_pid(pid)
+    if pid is None:
+        return False
     rows, err = _list_python_processes(run)
     if not rows and err:
         return True
@@ -1367,8 +1540,16 @@ def _pid_still_present(pid, run, expected=None) -> bool:
             continue
         if expected is None:
             return True
-        if row.command_line and _ENGINE_SCRIPT not in row.command_line:
-            continue  # pid reused by a non-run_mt5.py process
+        if not _row_identified(expected):
+            return True  # identity unproven: never declare dead
+        if not isinstance(row.command_line, str) \
+                or not row.command_line.strip() \
+                or row.created is None:
+            return True  # empty/dateless: unknown counts present
+        if not _row_identified(row):
+            continue  # pid reused by another process / foreign copy
+        if _row_fate(row) != _row_fate(expected):
+            continue
         if not _same_start_time(expected.created, row.created):
             continue  # pid reused by a different run_mt5.py start
         return True
@@ -1400,11 +1581,19 @@ def _terminate_pid_escalated(pid, run, expected=None,
     A zero returncode is not proof of death, only the table is."""
     run = run or _default_proc_run
     privileged_kill = privileged_kill or _terminate_process_privileged
+    pid = _valid_pid(pid)
+    if pid is None:
+        return _KillOutcome(
+            False, None,
+            [_KillAttempt("identity-gate", None,
+                          "junk pid — identity unverifiable, "
+                          "not killing blind", "", "", True)],
+            skipped="invalid")
     # Self-guard (2026-12-08 self-kill): the killer NEVER kills the
     # invoking process, no matter what list it was handed. The
     # caller's filter excludes own pid; this is the backstop — a
     # kill command for our own pid must not run at all.
-    if int(pid) == os.getpid():
+    if pid == os.getpid():
         return _KillOutcome(
             False, None,
             [_KillAttempt("self-guard", None,
@@ -1418,6 +1607,34 @@ def _terminate_pid_escalated(pid, run, expected=None,
     # killing it would kill a ghost (or a stranger holding a reused
     # pid). A table that cannot be read cannot verify identity, so
     # the kill does not run — never kill blind.
+    if expected is None:
+        # No expected row handed in: establish identity from a
+        # fresh enumeration first, then let the gate re-verify
+        # it on another.  A dateless/empty/foreign fresh row
+        # establishes nothing and is never killed.
+        rows, err = _list_python_processes(run)
+        fresh = next((r for r in rows if r.pid == pid), None)
+        if fresh is None and not err:
+            return _KillOutcome(
+                True, None,
+                [_KillAttempt("identity-gate", None,
+                              "pid is no longer the enumerated "
+                              "run_mt5.py row (dead or reused) — "
+                              "not killed", "", "", False)])
+        if fresh is not None and _row_identified(fresh):
+            expected = fresh
+        elif fresh is not None and isinstance(
+                fresh.command_line, str) \
+                and fresh.command_line.strip() \
+                and fresh.created is not None:
+            # Dated row, but not this copy's executed run_mt5.py:
+            # the pid was reused — the original is gone.
+            return _KillOutcome(
+                True, None,
+                [_KillAttempt("identity-gate", None,
+                              "pid is no longer the enumerated "
+                              "run_mt5.py row (dead or reused) — "
+                              "not killed", "", "", False)])
     gate = _verify_row_identity(pid, run, expected)
     if gate == "gone":
         return _KillOutcome(
@@ -1430,8 +1647,9 @@ def _terminate_pid_escalated(pid, run, expected=None,
         return _KillOutcome(
             False, None,
             [_KillAttempt("identity-gate", None,
-                          "process table unreadable — identity "
-                          "unverifiable, not killing blind",
+                          "identity unverifiable (process table "
+                          "unreadable, or row dateless/empty/"
+                          "foreign) — not killing blind",
                           "", "", True)])
     attempts: list[_KillAttempt] = []
     for label, template in _KILL_METHODS:
@@ -1474,12 +1692,29 @@ def _terminate_pids(pids, run, expected_rows=None,
     presence check verifies identity, not pid alone."""
     killed: list[int] = []
     still: list[int] = []
-    expected_rows = expected_rows or {}
-    for pid in sorted(int(p) for p in pids):
-        if int(pid) == os.getpid():
+    if not isinstance(expected_rows, dict):
+        expected_rows = {}
+    # Junk never raises and never becomes a target: bool is not
+    # pid 1, floats/strings-of-junk/None/zero/negative drop, a
+    # bare string/dict container is not a pid list, duplicates
+    # kill once.
+    if isinstance(pids, (str, bytes, dict)) or pids is None:
+        return killed, still
+    try:
+        raw_pids = list(pids)
+    except TypeError:
+        return killed, still
+    valid = sorted({pid for pid in (_valid_pid(p) for p in raw_pids)
+                    if pid is not None})
+    for pid in valid:
+        if pid == os.getpid():
             continue  # self-guard (2026-12-08 self-kill)
-        outcome = _terminate_pid_escalated(
-            pid, run, expected_rows.get(pid), privileged_kill)
+        try:
+            outcome = _terminate_pid_escalated(
+                pid, run, expected_rows.get(pid), privileged_kill)
+        except Exception:  # noqa: BLE001 - never raises
+            still.append(pid)
+            continue
         if outcome.dead:
             killed.append(pid)
         else:
@@ -1487,20 +1722,79 @@ def _terminate_pids(pids, run, expected_rows=None,
     return killed, still
 
 
+def _cmdline_tokens(cmdline) -> list[str]:
+    """Cmdline tokens, quoted spans whole (a checkout under a
+    path with spaces split into fragments and read as a foreign
+    copy — never cleared, a duplicate trader)."""
+    if not isinstance(cmdline, str):
+        return []
+    return [next(g for g in m.groups() if g is not None)
+            for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'|(\S+)',
+                                 cmdline)]
+
+
+def _basename(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _executed_script(cmdline) -> tuple[str, int] | None:
+    """(script token, token index) when run_mt5.py is the
+    EXECUTED script: a Python interpreter (or the script itself)
+    whose script argument is run_mt5.py.  run_mt5.py merely
+    MENTIONED — an editor opening it, pytest collecting it,
+    another script taking it as an argument — is not a
+    supervisor/engine row and never a kill target.  Interpreter
+    flags before the script (-u, -X utf8, ...) are skipped;
+    -m/-c execute a module/code, not this script."""
+    tokens = _cmdline_tokens(cmdline)
+    if not tokens:
+        return None
+    if _basename(tokens[0]) == _ENGINE_SCRIPT:
+        return tokens[0], 0
+    exe = _basename(tokens[0])
+    if not re.fullmatch(r"(?:pythonw?|py)(?:\d+(?:\.\d+)?)?(?:\.exe)?",
+                        exe):
+        return None
+    i = 1
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            i += 1
+            break
+        if not token.startswith("-") or token == "-":
+            break
+        if token.startswith("--check-hash-based-pycs"):
+            i += 1 if "=" in token else 2
+            continue
+        if token in ("-h", "--help", "-V", "--version"):
+            return None
+        # Short-option cluster: -m/-c take the rest as their
+        # argument (module/code, not a script); -X/-W take a
+        # value (attached or next token); the rest are flags.
+        cluster = token[1:]
+        if not cluster or cluster.startswith("-"):
+            return None
+        consumed_next = False
+        for j, ch in enumerate(cluster):
+            if ch in "mc":
+                return None
+            if ch in "XW":
+                consumed_next = j == len(cluster) - 1
+                break
+            if ch not in "bBEIOqsuvx":
+                return None
+        i += 2 if consumed_next else 1
+    if i >= len(tokens):
+        return None
+    if _basename(tokens[i]) != _ENGINE_SCRIPT:
+        return None
+    return tokens[i], i
+
+
 def _script_path_from_cmdline(cmdline: str) -> str | None:
-    """The script-path token of a run_mt5.py cmdline, or None when no
-    token's last path component is run_mt5.py. Quoted spans stay
-    whole (a checkout under a path with spaces split into
-    fragments and read as a foreign copy — never cleared, a
-    duplicate trader); components split on both separators so a
-    Windows cmdline parses on any box."""
-    for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'|(\S+)',
-                         cmdline or ""):
-        token = next(g for g in m.groups() if g is not None)
-        last = token.replace("\\", "/").rsplit("/", 1)[-1]
-        if last == _ENGINE_SCRIPT:
-            return token
-    return None
+    """The EXECUTED run_mt5.py script-path token, or None."""
+    executed = _executed_script(cmdline)
+    return executed[0] if executed else None
 
 
 def _row_script_path(row: _ProcRow) -> Path | None:
@@ -1518,23 +1812,32 @@ def _row_script_path(row: _ProcRow) -> Path | None:
         return None
 
 
+def _row_fate(row: _ProcRow) -> str | None:
+    """'supervisor' / 'engine' / None by executed script + fate
+    flag position: --engine-child counts ONLY as the first
+    token after the script (the spawn shape) — as a later
+    argument, a flag value, or after -- it is data, not fate."""
+    executed = _executed_script(getattr(row, "command_line", ""))
+    if executed is None:
+        return None
+    tokens = _cmdline_tokens(row.command_line)
+    nxt = tokens[executed[1] + 1] if executed[1] + 1 < len(tokens) \
+        else None
+    return "engine" if nxt == ENGINE_CHILD_FLAG else "supervisor"
+
+
 def _is_supervisor_row(row: _ProcRow) -> bool:
-    """A supervisor row: run_mt5.py in the cmdline, no
-    --engine-child. The plain start IS the supervisor, so a plain
-    row is a supervisor row; an old --mt5-supervisor row is one
-    too (it carries no --engine-child)."""
-    cmd = row.command_line or ""
-    return (_ENGINE_SCRIPT in cmd
-            and ENGINE_CHILD_FLAG not in cmd.split())
+    """A supervisor row: run_mt5.py executed, no --engine-child
+    fate flag. The plain start IS the supervisor; an old
+    --mt5-supervisor row is one too."""
+    return _row_fate(row) == "supervisor"
 
 
 def _is_engine_row(row: _ProcRow) -> bool:
-    """An engine row: run_mt5.py in the cmdline, WITH
-    --engine-child. Engines are only ever spawned with the flag,
-    so this is exact."""
-    cmd = row.command_line or ""
-    return (_ENGINE_SCRIPT in cmd
-            and ENGINE_CHILD_FLAG in cmd.split())
+    """An engine row: run_mt5.py executed WITH --engine-child as
+    the first token after the script. Engines are only ever
+    spawned that way, so this is exact."""
+    return _row_fate(row) == "engine"
 
 
 def _fmt_row_started(created: datetime | None) -> str:
@@ -2386,6 +2689,41 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     _now_injected = now_fn is not None
     if now_fn is None:
         now_fn = time.time
+
+    def _safe_now():
+        """now_fn() or None on junk/raising — EVERY call, not
+        just the first: a junk second reading used to crash the
+        loop in the lived-time subtraction after the death."""
+        try:
+            value = now_fn()
+        except Exception:  # noqa: BLE001 - junk clock, named below
+            return None
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)) \
+                or not math.isfinite(value):
+            return None
+        return float(value)
+
+    # Junk bound = unbounded (production semantics), never a
+    # crash comparing attempt > "2" / NaN looping oddly / True
+    # meaning 1.
+    if isinstance(max_attempts, bool) \
+            or not isinstance(max_attempts, int) \
+            or max_attempts < 0:
+        max_attempts = None
+    # Spawn shape decided by SIGNATURE, before any spawn: the
+    # old except-TypeError retry re-spawned when the spawn
+    # raised TypeError internally (after side effects — a
+    # second engine).  A spawn that cannot take log_path is
+    # called without it, once; any TypeError it then raises is
+    # a spawn failure, never a retry.
+    try:
+        _params = inspect.signature(spawn).parameters
+        _spawn_takes_log = "log_path" in _params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD
+            for p in _params.values())
+    except (TypeError, ValueError):
+        _spawn_takes_log = True
     if alert_fn is None:
         alert_fn = _send_supervisor_alert
     if journal_dir is None:
@@ -2429,10 +2767,8 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 print("MT5 supervisor: max attempts reached — "
                       "stopping", flush=True)
                 return 1
-            child_start = now_fn()
-            if isinstance(child_start, bool) or not isinstance(
-                    child_start, (int, float)) or not math.isfinite(
-                    child_start):
+            child_start = _safe_now()
+            if child_start is None:
                 child_start = time.time()
             child_mono = (child_start if _now_injected
                           else time.monotonic())
@@ -2476,16 +2812,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                     f"\n--- engine attempt {attempt} "
                     f"(code version: {_ver}) ---\n")
             try:
-                try:
+                if _spawn_takes_log:
                     proc = spawn(child_argv, env=env,
                                  log_path=engine_log)
-                except TypeError:
-                    # A test-injected spawn that only takes
-                    # (argv, env) — the production spawn takes
-                    # log_path too. The retry is nested so a
-                    # failure it raises is still caught by the
-                    # spawn-failure handler below (a sibling
-                    # except would NOT catch it).
+                else:
                     proc = spawn(child_argv, env=env)
             except Exception as exc:  # noqa: BLE001 - a spawn
                 # failure is a death, never a supervisor crash:
@@ -2533,8 +2863,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                       f"treating as engine death", flush=True)
                 _terminate_proc(proc)
                 rc = "wait-failed"
-            lived = ((now_fn() - child_mono) if _now_injected
-                     else (time.monotonic() - child_mono))
+            if _now_injected:
+                _now_after = _safe_now()
+                lived = (_now_after - child_mono
+                         if _now_after is not None else 0.0)
+            else:
+                lived = time.monotonic() - child_mono
             if isinstance(lived, bool) or not isinstance(
                     lived, (int, float)) \
                     or not math.isfinite(lived) or lived < 0:
@@ -2542,7 +2876,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 # fail toward give-up, never an infinite
                 # crash loop at minimum backoff.
                 lived = 0.0
-            phase = _read_heartbeat_phase(journal_dir)
+            phase = _read_heartbeat_phase(
+                journal_dir,
+                expected_pid=getattr(proc, "pid", None),
+                since_wall_ts=child_start)
             named = _describe_returncode(rc)
             if phase:
                 named = f"{named} (phase {phase})"
@@ -2601,8 +2938,14 @@ def _engine_arg_parser() -> argparse.ArgumentParser:
     fate can validate argv BEFORE spawning: an unknown flag
     (e.g. the dead --fixed-lots) must reject at the console
     with argparse's error, not die inside the detached engine
-    child and restart-loop on it."""
-    ap = argparse.ArgumentParser(description=__doc__)
+    child and restart-loop on it.
+
+    allow_abbrev=False: --journ used to parse as --journal in
+    the engine while the supervisor's argv scan never saw it —
+    the two journaled to different places.  Abbreviations now
+    reject at the console, loudly, in both fates."""
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 allow_abbrev=False)
     ap.add_argument("--symbol", default=None,
                     help="broker gold symbol (default: XAUUSD with "
                          "auto-detect fallback; explicit --symbol / "
@@ -2617,12 +2960,17 @@ def _engine_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-ticks", type=int, default=None)
     ap.add_argument("--risk-pct", type=float, default=None)
     ap.add_argument("--tick-interval", type=float, default=0.25)
-    ap.add_argument("--allow-live", action="store_true",
+    # Tri-state (default None): absent means the ENV decides
+    # (GS_MT5_POLL_COMMANDS / GS_MT5_ALLOW_LIVE via from_env,
+    # allow-live fail-closed to the exact value "1").  A plain
+    # store_true/default-True here overrode GS_MT5_POLL_COMMANDS=0
+    # back ON — two getUpdates consumers.
+    ap.add_argument("--allow-live", action="store_true", default=None,
                     help="allow trading a REAL MT5 account (demo-only by "
                          "default — do not pass this without thinking)")
     ap.add_argument("--journal", type=str, default=None)
     ap.add_argument("--poll-commands", dest="poll_commands",
-                    action="store_true", default=True,
+                    action="store_true", default=None,
                     help="own Telegram getUpdates (default ON)")
     ap.add_argument("--no-poll-commands", dest="poll_commands",
                     action="store_false",
@@ -2664,9 +3012,9 @@ def _run_engine(argv: list[str]) -> int:
     ap = _engine_arg_parser()
     args = ap.parse_args(argv)
 
-    if args.journal:
-        _enable_faulthandler(
-            Path(args.journal).expanduser().resolve().parent)
+    journal_path = _engine_journal_path(args.journal)
+    if journal_path is not None:
+        _enable_faulthandler(journal_path.resolve().parent)
     else:
         _enable_faulthandler(
             Path(__file__).resolve().parent.parent / "data")
@@ -2702,14 +3050,16 @@ def _run_engine(argv: list[str]) -> int:
         tick_interval=args.tick_interval)
     cfg = MT5RunnerConfig.from_env(
         symbol=symbol,
-        allow_live=args.allow_live,
         tick_interval=args.tick_interval)
+    if args.allow_live:
+        cfg.allow_live = True
     cfg.terminal_path = terminal_path
     if args.risk_pct is not None:
         cfg.risk_pct = args.risk_pct
-    if args.journal:
-        cfg.journal_path = Path(args.journal)
-    cfg.poll_commands = args.poll_commands
+    if journal_path is not None:
+        cfg.journal_path = journal_path
+    if args.poll_commands is not None:
+        cfg.poll_commands = args.poll_commands
     cfg.tick_log = args.tick_log
     # CLI assignments get the same fail-closed validation as env
     # (--risk-pct nan/5, --tick-interval 0 fall back, loudly).
@@ -2788,9 +3138,13 @@ def main(argv: list[str] | None = None) -> int:
     The owner runs the same command as always."""
     if argv is None:
         argv = sys.argv[1:]
-    if ENGINE_CHILD_FLAG in argv:
-        engine_argv = [a for a in argv
-                       if a not in (ENGINE_CHILD_FLAG, "--detach")]
+    argv = list(argv)
+    # Fate flag ONLY as the first argv token (the spawn shape):
+    # --engine-child later, after --, or as a flag value is
+    # data/junk for argparse to reject, never a fate switch
+    # that turns a supervisor start into an unsupervised engine.
+    if argv and argv[0] == ENGINE_CHILD_FLAG:
+        engine_argv = [a for a in argv[1:] if a != "--detach"]
         return _run_engine(engine_argv)
     # Validate the engine argv up front (legacy supervisor
     # flags and --detach are supervisor-fate, not engine args):
