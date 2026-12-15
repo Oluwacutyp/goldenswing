@@ -103,4 +103,7 @@ def test_calibration_validation_total():
          "playbook": "p", "horizon_h": 4,
          "realized_r": math.inf, "hit": "false"}])
     assert pairs[0]["realized_r"] is None
-    assert pairs[0]["hit"] is False
+    # Corrupt outcome (inf R, string hit) is UNKNOWN, not a
+    # recorded miss: hit is derived from realized_r only
+    # (intel4), so an excluded R states no hit at all.
+    assert pairs[0]["hit"] is None

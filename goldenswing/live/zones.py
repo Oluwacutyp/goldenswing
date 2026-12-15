@@ -1683,10 +1683,29 @@ class ZoneStore:
             & (ohlc > 0).all(axis=1) \
             & (high >= np.maximum(ohlc[:, 0], close)) \
             & (low <= np.minimum(ohlc[:, 0], close))
-        sound = valid & np.concatenate(
-            [[valid[0]], valid[:-1]]) if len(valid) else valid
+        # ATR parity with multitf.atr14 (the docstring's
+        # contract): atr14 masks close-geometry bars absent
+        # (high >= close >= low; open is not an ATR input)
+        # before the Wilder recursion, so the bar AFTER a
+        # corrupt one has no true range either (its prev
+        # close is absent).  Feeding atr_series the raw
+        # arrays let that next bar update the recursion off
+        # the corrupt close — prefix ATR diverged from
+        # atr14 from there on.  Mask here too; compute()
+        # already strict-masks, so production is unchanged
+        # and direct callers get the same fail-closed read.
+        valid_close = (np.isfinite(high) & np.isfinite(low)
+                       & np.isfinite(close) & (high > 0)
+                       & (low > 0) & (close > 0)
+                       & (high >= close) & (low <= close))
+        sound = valid_close & np.concatenate(
+            [[valid_close[0]], valid_close[:-1]]) \
+            if len(valid_close) else valid_close
         raw_tr = np.where(sound & np.isfinite(raw_tr),
                           raw_tr, np.nan)
+        atr_high = np.where(valid_close, high, np.nan)
+        atr_low = np.where(valid_close, low, np.nan)
+        atr_close = np.where(valid_close, close, np.nan)
         # perf11: ts/iso precomputed once per TF — compute()
         # reads swing_ts for nearly every bar and _bar_at_ctx
         # boxed frame.index[p] twice per touched bar (47k
@@ -1701,7 +1720,7 @@ class ZoneStore:
             "index": frame.index,
             "ts": ts_list,
             "iso_list": [_ts_iso(ts) for ts in ts_list],
-            "atr": atr_series(high, low, close),
+            "atr": atr_series(atr_high, atr_low, atr_close),
             "raw_tr": raw_tr,
             "valid": valid.tolist(),
             "volume": None,

@@ -100,15 +100,10 @@ def test_apply_bar_junk_types():
                 {"close": None, "high": 4310.0, "low": 4290.0,
                  "ts": "2026-01-02T00:00:00"}):
         z = _zone()
-        if bar["close"] == "4310":
-            # junk-but-convertible keeps the original verdict:
-            # _finite passes, then c > 0 raises (pre-existing)
-            try:
-                zs._apply_bar(z, bar, m15)
-                raise AssertionError("expected TypeError")
-            except TypeError:
-                pass
-            continue
+        # Reader4: a string close is junk, never coerced —
+        # _finite refuses it and the bar abstains like every
+        # other junk type (previously _finite passed it and
+        # c > 0 raised TypeError out of _apply_bar).
         term, _note = zs._apply_bar(z, bar, m15)
         assert term is None and z.touches == 0
         assert z.displacement_atr == 0.0

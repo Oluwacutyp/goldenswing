@@ -16,13 +16,20 @@ def _base(n=300, seed=1):
 
 
 def test_huge_prices_no_inf_ichimoku():
+    # Reader-4 magnitude seam: 1e308 is past the absolute
+    # overflow guard (1e12) — every bar is corrupt, so the
+    # frame is absent data, never a state carrying inf.
     d = _base()
     d[:] = 1e308
+    assert read_and_featurize(d) == []
+    # Huge but accepted prices still featurize without inf.
+    d = _base()
+    d[:] = 1e11
     states = read_and_featurize(d)
     ich = states[-1].features.ichimoku
     for v in (ich.tenkan, ich.kijun, ich.cloud_top, ich.cloud_bottom):
         assert not math.isinf(v)
-    assert ich.tenkan == 1e308
+    assert ich.tenkan == 1e11
 
 
 def test_reader_short_states_no_crash():

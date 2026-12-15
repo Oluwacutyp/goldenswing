@@ -78,9 +78,13 @@ def test_prepared_frame_degenerate_is_absent_not_crash():
         assert ve.sequence_at(prep, 10) is None
         assert prep.squeeze(10) is False
         assert prep.atr(10) is None
-    # Numeric strings are data, coerced — never a crash.
+    # Numeric strings are junk types, never coerced prices
+    # (reader4 features/common: string/bool columns are
+    # corrupt reads) — absent, never a crash, never evidence.
     prep = ve.PreparedFrame(_frame(_BASE).astype(str))
-    assert prep.atr(79) is not None
+    assert prep.atr(79) is None
+    assert prep.squeeze(79) is False
+    assert ve.sequence_at(prep, 79) is None
 
 
 def test_corrupt_bars_never_squeeze_or_atr():

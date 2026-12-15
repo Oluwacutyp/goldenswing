@@ -23,9 +23,11 @@ def test_first_event_matches_scan():
 
 
 def test_finite_fast_path_verdicts():
+    # Reader4: bool/string are junk types, never coerced —
+    # True is not a 1.0 level and "1.5" is not a price.
     for x, want in [(1.5, True), (3, True), (float("nan"), False),
-                    (float("inf"), False), ("1.5", True),
-                    ("x", False), (None, False), (True, True)]:
+                    (float("inf"), False), ("1.5", False),
+                    ("x", False), (None, False), (True, False)]:
         assert _finite(x) is want
 
 

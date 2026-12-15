@@ -115,8 +115,14 @@ def test_quiet_close_through_pivot_does_not_flip_short():
     # step down.  The last confirmed swing high is the mirror of
     # the rising wave's last swing low.
     inv = wave.copy()
-    for col in ("open", "high", "low", "close"):
-        inv[col] = 200.0 - wave[col]
+    # Mirror per field: high/low swap sides.  Inverting each
+    # column in place made high < low on every bar — corrupt
+    # geometry find_swings now (reader4) refuses to confirm
+    # any swing from, so there was no pivot at all.
+    inv["open"] = 200.0 - wave["open"]
+    inv["close"] = 200.0 - wave["close"]
+    inv["high"] = 200.0 - wave["low"]
+    inv["low"] = 200.0 - wave["high"]
     highs, _ = _swings(inv)
     pivot = float(highs[-1][1])
     bar = _quiet_bar(pivot, direction=-1, depth=0.10)

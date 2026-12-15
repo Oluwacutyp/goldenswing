@@ -141,11 +141,17 @@ def _short_frames(h4, h1):
 
 
 def _mirror(frames, k=8300.0):
+    # Price mirror p -> k-p per field (high/low swap sides).
+    # Swapping open/close as well put the mirrored close
+    # outside its own [low, high] whenever the original bar
+    # moved >0.25 — geometrically impossible bars that the
+    # reader4 fail-closed ATR/POI reads rightly treat as
+    # absent (no_atr), so the LONG arm never got evaluated.
     out = {}
     for tf, f in frames.items():
         out[tf] = pd.DataFrame(
-            {"open": k - f["close"], "high": k - f["low"],
-             "low": k - f["high"], "close": k - f["open"],
+            {"open": k - f["open"], "high": k - f["low"],
+             "low": k - f["high"], "close": k - f["close"],
              "volume": f["volume"], "real_volume": f["real_volume"],
              "spread": f["spread"]}, index=f.index)
     return out

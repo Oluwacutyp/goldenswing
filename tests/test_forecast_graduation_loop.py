@@ -589,25 +589,29 @@ def test_runner_audit_cycle_excludes_degenerate(tmp_path):
 
 def _book_view(pool: list[tuple[str, int, float]], base: float,
                ) -> dict:
+    # Real book shape: base n is ALL resolutions (100), the
+    # trust bands are its subset, and every rate is an integer
+    # hit count over its n (12 @ 0.6 = 7.2 hits never happened;
+    # intel4 trust_state rightly calls that unproven).
     bands = [{"band": b, "n": n, "rate": rate,
               "lift": (rate / base if base else None)}
              for b, n, rate in pool]
     return {"horizons": {str(H): {"up": {
-        "n": sum(n for _b, n, _r in pool), "base_rate": base,
+        "n": 100, "base_rate": base,
         "bands": bands}}}}
 
 
 def test_trust_state_surfaces_the_evidence():
-    view = _book_view([("80-90", 12, 0.6), ("90+", 10, 0.55)],
+    view = _book_view([("80-90", 12, 0.5833), ("90+", 10, 0.6)],
                       base=0.4)
     st = fe.trust_state(view, H, "up")
     assert st["state"] == "trusted"
     assert st["n_pool"] == 22 and st["min_n"] == 20
-    assert abs(st["lift"] - 1.4432) < 0.01
+    assert abs(st["lift"] - 1.4773) < 0.01
     assert [b["band"] for b in st["bands"]] == ["80-90", "90+"]
     assert fe.trust_for(view, H, "up") == "trusted"
 
-    thin = _book_view([("80-90", 2, 0.9)], base=0.4)
+    thin = _book_view([("80-90", 2, 1.0)], base=0.4)
     st = fe.trust_state(thin, H, "up")
     assert st["state"] == "unproven" and st["n_pool"] == 2
     lines = fe.render_trust_lines(thin)
@@ -615,7 +619,7 @@ def test_trust_state_surfaces_the_evidence():
     assert fe.render_trust_lines({}) == []
     assert fe.render_trust_lines(None) == []
 
-    anti = _book_view([("80-90", 15, 0.3), ("90+", 10, 0.3)],
+    anti = _book_view([("80-90", 15, 0.2667), ("90+", 10, 0.3)],
                       base=0.5)
     assert fe.trust_state(anti, H, "up")["state"] == \
         "anti_calibrated"
@@ -667,7 +671,7 @@ def _honest_gate():
                 "trend_vol_matched": blocked_entry}}
 
 def test_subthreshold_feed_still_weighs_nothing():
-    thin = _book_view([("80-90", 2, 0.9)], base=0.4)
+    thin = _book_view([("80-90", 2, 1.0)], base=0.4)
     block = fe.forecast_block(ranks=_Ranks(), direction=1,
                               horizon=H, fresh=True,
                               book_view=thin)
@@ -678,7 +682,7 @@ def test_subthreshold_feed_still_weighs_nothing():
         {"supporting": []}
     # The same stance with an earned book DOES weigh — the gate
     # moved nothing; only the evidence crossed it.
-    earned = _book_view([("80-90", 12, 0.6), ("90+", 10, 0.55)],
+    earned = _book_view([("80-90", 12, 0.5833), ("90+", 10, 0.6)],
                         base=0.4)
     block = fe.forecast_block(
         ranks=_Ranks(), direction=1, horizon=H, fresh=True,

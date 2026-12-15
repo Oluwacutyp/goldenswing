@@ -70,8 +70,15 @@ def test_find_swings_matches_brute_force():
         def lev(s, want_high):
             out = []
             for i in range(n, len(s) - n):
-                w = s[i - n:i + n + 1]
-                if not np.all(np.isfinite(w) & (w > 0)):
+                # Reader4 geometry: a corrupt bar (either series
+                # non-finite/non-positive, or high < low) is
+                # absent on BOTH series — no swing confirms on
+                # a window containing one.
+                wh = h[i - n:i + n + 1]
+                wl = l[i - n:i + n + 1]
+                if not (np.all(np.isfinite(wh) & (wh > 0))
+                        and np.all(np.isfinite(wl) & (wl > 0))
+                        and np.all(wh >= wl)):
                     continue
                 if want_high and s[i] > max(s[i - n:i]) \
                         and s[i] > max(s[i + 1:i + n + 1]):
@@ -140,19 +147,31 @@ def test_tag_sessions_matches_scalar_partition():
 def test_zone_of_keeps_compensated_sum():
     # CPython's float sum() is Neumaier-compensated; a hand
     # += loop rounds differently.  Pin the exact values.
+    # The cancellation witness now rides the weights: the
+    # old -1e16 price member is a junk level reader4
+    # excludes from _zone_of (negative price is absent, its
+    # family/score with it), so it can no longer carry the
+    # pin.  Positive weights 1e16/1/1 still separate
+    # compensated sum() (1e16+2) from a += loop (1e16).
     members = [
-        AOCMember(family="pool", price=1e16, weight=1.0,
+        AOCMember(family="pool", price=1.0, weight=1e16,
                   recency=1.0),
-        AOCMember(family="ob", price=1.0, weight=1.0,
+        AOCMember(family="ob", price=2.0, weight=1.0,
                   recency=1.0),
-        AOCMember(family="fib", price=-1e16, weight=1.0,
+        AOCMember(family="fib", price=3.0, weight=1.0,
                   recency=1.0),
     ]
     zone = _zone_of(members)
-    assert zone.score == sum([1.0, 1.0, 1.0])
-    assert zone.center == sum([1e16, 1.0, -1e16]) / 3.0
-    assert zone.top == 1e16 and zone.bottom == -1e16
+    assert zone.score == sum([1e16, 1.0, 1.0])
+    assert zone.score != 1e16  # the += loop's rounded value
+    assert zone.center == sum([1e16, 2.0, 3.0]) / zone.score
+    assert zone.top == 3.0 and zone.bottom == 1.0
     assert zone.families == ("fib", "ob", "pool")
+    # Fail-closed half: a negative-price member is excluded.
+    junk = _zone_of(members + [AOCMember(
+        family="daily", price=-1e16, weight=1.0, recency=1.0)])
+    assert junk.score == zone.score
+    assert "daily" not in junk.families
 
 
 def test_histogram_matches_naive_center_scan():

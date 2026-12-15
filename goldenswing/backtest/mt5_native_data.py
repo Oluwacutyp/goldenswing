@@ -136,6 +136,20 @@ def _clean_numeric(series: pd.Series) -> pd.Series:
     return series.map(_one).astype(float)
 
 
+def _csv_numeric(series: pd.Series) -> pd.Series:
+    """CSV-boundary numeric parse: a tick CSV is text, and one
+    corrupt row (bid=True) poisons pandas dtype inference for
+    the whole column, leaving every sound price a string that
+    _clean_numeric rightly refuses in-memory. Strict numeric
+    strings become floats here; anything else (True, inf,
+    1_000) passes through for _clean_numeric to absent."""
+    if getattr(series.dtype, "kind", "O") in "fiu":
+        return series
+    return series.map(
+        lambda v: float(v.strip()) if isinstance(v, str)
+        and _NUMERIC_STR.match(v.strip()) else v)
+
+
 def _dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Duplicate column names: first wins, never a crash."""
     try:
@@ -896,7 +910,7 @@ def load_native_ticks(data_dir: Path | None = None,
         df["time"] = _parse_times(df["time"])
         for c in ("bid", "ask", "volume", "real_volume"):
             if c in df.columns:
-                df[c] = _clean_numeric(df[c])
+                df[c] = _clean_numeric(_csv_numeric(df[c]))
         df = dedupe_ticks(df)
         ticks = []
         for row in df.itertuples(index=False):

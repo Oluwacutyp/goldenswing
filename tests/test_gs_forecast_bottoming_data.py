@@ -53,9 +53,14 @@ HOLDOUT_BASE = json.loads((PROVE_DIR / "holdout_base.json").read_text())
 # row stamps are H1 bar closes (+1h vs the recorded base) and
 # D1/H4 features land only once those bars close, dropping 34
 # warmup rows (2316 -> 2282). Same bars, honest stamps.
+# Battery29: sub-H1 stale tolerance tightened (a 2-day-dead M5
+# feed no longer fills current rows; max(2*TF, 65min), weekend
+# allowance H4/D1 only). That drops exactly one pre-holdout row
+# (2026-09-07 20:00Z, M5 last close 85min stale, M15 75min);
+# the anchored holdout stays 464 rows from 2026-09-21.
 HOLDOUT_START = pd.Timestamp(HOLDOUT_BASE["holdout_start"]) \
     + pd.Timedelta(hours=1)
-BASE_N_X = 2282
+BASE_N_X = 2281
 FETCHED_MONTHS = ("2025-12", "2026-01", "2026-02", "2026-03")
 M1_END = pd.Timestamp("2026-10-19T13:59:00Z")
 
