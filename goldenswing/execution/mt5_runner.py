@@ -8387,7 +8387,9 @@ class MT5Runner:
                 # named on the record; anything else rejected /
                 # expired / no-setup stays journal-only.
                 _dec = record.get("decision") or {}
-                if _dec.get("order_result") not in (
+                if "accepted" not in (_dec.get("result"),
+                        _dec.get("analytical_result")) or \
+                        _dec.get("order_result") not in (
                         "refused_in_order_path", "rejected",
                         "layer_no_order"):
                     return

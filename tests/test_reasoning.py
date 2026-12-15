@@ -254,13 +254,13 @@ def test_runner_accepted_signal_carries_reasoning_and_study(tmp_path):
     # The Telegram alert carries the reasoning + the chart PNGs.
     # (3-PNG charts, owner order 2026-10-31: each alert sends
     # three panels — H4 carrying the text, H1 context, entry.
-    # The signal alert is photos[0:3], the fill alert
-    # photos[3:6] — six photos, not two.)
+    # Card fires after dispatch (TAKE only when taken), so the
+    # fill alert may precede the signal card — find the card.
     assert len(sender.photos) == 6
-    png, caption = sender.photos[0]
-    assert png  # chart attached
-    assert "Why LONG" in caption
-    assert "DXY correlation -0.85" in caption
+    cards = [(png, cap) for png, cap in sender.photos
+             if "Why LONG" in cap]
+    assert cards and cards[0][0]
+    assert "DXY correlation -0.85" in cards[0][1]
 
 
 def test_runner_shadow_signal_gets_no_reasoning(tmp_path):
