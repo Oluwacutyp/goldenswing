@@ -26,17 +26,38 @@ import json
 import os
 import pickle
 import tempfile
+import threading
 from pathlib import Path
 
 import pandas as pd
 
-from ..state_io import (atomic_write_json, fsync_dir,
-                        replace_with_retry)
-
+from ..state_io import atomic_write_json, fsync_dir, replace_with_retry
 
 #: Bars kept in the rolling buffer.  Must exceed the reader's deepest
 #: lookback (800-bar pools, 252-bar ATR percentile, daily EMA ~1440).
 BUFFER_BARS = 2000
+
+#: One lock per store directory, process-wide (conc4a):
+#: clear() rmtree racing another instance's save deleted its
+#: tmp/dir mid-replace (crash) and load raced partial stores.
+#: Every public op is one critical section per store path.
+_STORE_LOCKS: dict[str, threading.RLock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _store_lock(path: Path) -> threading.RLock:
+    key = str(Path(path).resolve())
+    with _STORE_LOCKS_GUARD:
+        return _STORE_LOCKS.setdefault(key, threading.RLock())
+
+
+def _locked(fn):
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
 
 
 class StateStore:
@@ -51,6 +72,7 @@ class StateStore:
             and not isinstance(buffer_bars, bool)
             and 0 < buffer_bars <= 100_000 else BUFFER_BARS)
         self.load_error: str | None = None
+        self._lock = _store_lock(self.path)
 
     # ---------------------------------------------------------------- paths
     @property
@@ -98,6 +120,7 @@ class StateStore:
         fsync_dir(self.path)
 
     # ----------------------------------------------------------------- bars
+    @_locked
     def save_bars(self, df: pd.DataFrame) -> None:
         """Persist the rolling buffer (tail of ``df``)."""
         if not isinstance(df, pd.DataFrame):
@@ -105,6 +128,7 @@ class StateStore:
         self._atomic_pickle(
             self._bars_path, df.tail(self.buffer_bars))
 
+    @_locked
     def load_bars(self) -> pd.DataFrame | None:
         """The persisted buffer, or None when there is nothing (or it
         is corrupt — corruption is reported, never silently used)."""
@@ -126,6 +150,7 @@ class StateStore:
             return None
 
     # ----------------------------------------------------------------- meta
+    @_locked
     def save_meta(self, meta: dict) -> None:
         if not isinstance(meta, dict):
             raise TypeError("meta must be a dict")
@@ -135,6 +160,7 @@ class StateStore:
                  for k, v in meta.items()}
         atomic_write_json(self._meta_path, clean, indent=1)
 
+    @_locked
     def load_meta(self) -> dict:
         if not self._meta_path.exists():
             return {}
@@ -148,6 +174,7 @@ class StateStore:
             return {}
 
     # ------------------------------------------------------------- playbooks
+    @_locked
     def save_playbook(self, name: str, state: dict) -> None:
         if not isinstance(state, dict):
             raise TypeError("playbook state must be a dict")
@@ -155,6 +182,7 @@ class StateStore:
         p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(p, state, indent=1)
 
+    @_locked
     def load_playbook(self, name: str) -> dict:
         p = self._playbook_path(name)
         if not p.exists():
@@ -176,6 +204,7 @@ class StateStore:
     def _paper_path(self) -> Path:
         return self.path / "paper.json"
 
+    @_locked
     def save_paper(self, state: dict) -> None:
         """Persist the paper executor snapshot (cron --once resume)."""
         if not isinstance(state, dict):
@@ -184,6 +213,7 @@ class StateStore:
         atomic_write_json(self._paper_path, state, indent=1,
                           default=str)
 
+    @_locked
     def load_paper(self) -> dict:
         p = self._paper_path
         if not p.exists():
@@ -202,6 +232,7 @@ class StateStore:
     def _stack_path(self) -> Path:
         return self.path / "stack.pkl"
 
+    @_locked
     def save_stack(self, frames: dict) -> None:
         """Persist the all-timeframe stack (one frame per TF).
 
@@ -225,6 +256,7 @@ class StateStore:
                 tailed[str(tf)] = df.tail(caps.get(str(tf), 2000))
         self._atomic_pickle(self._stack_path, tailed)
 
+    @_locked
     def load_stack(self) -> dict | None:
         """The persisted stack frames, or None when there is nothing
         (pre-MTF store) or it is corrupt — corruption is reported,
@@ -251,6 +283,7 @@ class StateStore:
             return None
 
     # ----------------------------------------------------------------- misc
+    @_locked
     def clear(self) -> None:
         """Wipe the store (fresh cold start)."""
         import shutil

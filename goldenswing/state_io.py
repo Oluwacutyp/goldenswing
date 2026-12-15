@@ -175,18 +175,22 @@ def safe_tmp_prefix(name: str) -> str:
         Path(str(name)).name, fallback="state",
         max_len=48) + "."
 
-_append_locks: dict[str, threading.Lock] = {}
+_append_locks: dict[str, threading.RLock] = {}
 _append_locks_guard = threading.Lock()
 
 
-def _lock_for(path: Path) -> threading.Lock:
+def _lock_for(path: Path) -> threading.RLock:
     # Canonicalize unconditionally: a relative path whose
     # parent does not exist yet and the same file named
     # absolutely after mkdir must share ONE lock, or two
-    # writers interleave lines into torn records.
+    # writers interleave lines into torn records.  RLock: the
+    # seam's own operations (atomic write vs quarantine vs
+    # append on one path) serialize against each other, and a
+    # serializer callback re-entering the seam on the same
+    # thread must not self-deadlock (conc4a).
     key = str(path.resolve())
     with _append_locks_guard:
-        return _append_locks.setdefault(key, threading.Lock())
+        return _append_locks.setdefault(key, threading.RLock())
 
 
 def fsync_dir(path: Path) -> None:
@@ -236,27 +240,31 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
 
 def atomic_write_text(path: str | Path, text: str) -> None:
     path = validate_state_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=safe_tmp_prefix(path.name),
-                               suffix=".tmp",
-                               dir=str(path.parent))
-    try:
-        # Bytes, surrogate-safe: a lone surrogate in state text
-        # (a mangled broker string) degrades to U+FFFD instead
-        # of crashing the write and losing the whole record.
-        data = str(text).encode("utf-8", "replace")
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        replace_with_retry(tmp, path)
-    except BaseException:
+    # Serialize against append/quarantine/other writers on the
+    # same path (conc4a): quarantine's link+unlink racing this
+    # replace could unlink the fresh state just landed.
+    with _lock_for(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=safe_tmp_prefix(path.name),
+                                   suffix=".tmp",
+                                   dir=str(path.parent))
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    fsync_dir(path.parent)
+            # Bytes, surrogate-safe: a lone surrogate in state text
+            # (a mangled broker string) degrades to U+FFFD instead
+            # of crashing the write and losing the whole record.
+            data = str(text).encode("utf-8", "replace")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            replace_with_retry(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        fsync_dir(path.parent)
 
 
 def atomic_write_json(path: str | Path, obj, **kw) -> None:
@@ -275,47 +283,73 @@ def quarantine(path: str | Path) -> Path | None:
         # A device/ADS path has no file to preserve; linking
         # CON.corrupt would write the console.  Refuse.
         return None
-    if not path.exists():
-        return None
-    # Established naming: state.json -> state.corrupt, then
-    # state.corrupt2, ... — never overwriting earlier evidence.
-    n = 1
-    while True:
-        dest = path.with_suffix(
-            ".corrupt" if n == 1 else f".corrupt{n}")
+    # Serialize against the seam's writers on this path, and
+    # verify identity before unlink/rename (conc4a): a writer
+    # in ANOTHER process can still replace the path between
+    # link and unlink — unlinking then deletes the FRESH state,
+    # not the corrupt evidence.  Only the exact inode captured
+    # here may be removed; a different inode at the path is a
+    # new file that stays.
+    with _lock_for(path):
         try:
-            # link+unlink is exclusive: two concurrent
-            # quarantines can never rename over each other's
-            # evidence the way exists-check + rename could.
-            os.link(path, dest)
-        except FileExistsError:
-            n += 1
-            continue
+            identity = _file_identity(path)
         except OSError:
-            # Filesystem without hard links: fall back to
-            # rename, still refusing an occupied dest.
-            if dest.exists():
+            return None
+        # Established naming: state.json -> state.corrupt, then
+        # state.corrupt2, ... — never overwriting earlier evidence.
+        n = 1
+        while True:
+            dest = path.with_suffix(
+                ".corrupt" if n == 1 else f".corrupt{n}")
+            try:
+                # link+unlink is exclusive: two concurrent
+                # quarantines can never rename over each other's
+                # evidence the way exists-check + rename could.
+                os.link(path, dest)
+            except FileExistsError:
                 n += 1
                 continue
-            try:
-                path.rename(dest)
             except OSError:
-                return None
-            break
-        for attempt in range(12):
-            try:
-                path.unlink()
-                break
-            except PermissionError:
-                # Windows: original held open transiently.
-                if attempt == 11:
+                # Filesystem without hard links: fall back to
+                # rename, still refusing an occupied dest.
+                if dest.exists():
+                    n += 1
+                    continue
+                try:
+                    if _file_identity(path) != identity:
+                        return None  # fresh file; not ours to move
+                except OSError:
                     return None
-                time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
+                try:
+                    path.rename(dest)
+                except OSError:
+                    return None
+                break
+            try:
+                replaced = _file_identity(path) != identity
             except OSError:
-                return None
-        break
-    fsync_dir(path.parent)
-    return dest
+                replaced = True  # already gone; evidence is linked
+            if replaced:
+                break  # fresh state at path stays; dest is evidence
+            for attempt in range(12):
+                try:
+                    path.unlink()
+                    break
+                except PermissionError:
+                    # Windows: original held open transiently.
+                    if attempt == 11:
+                        return None
+                    time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
+                except OSError:
+                    return None
+            break
+        fsync_dir(path.parent)
+        return dest
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino)
 
 
 def append_jsonl(path: str | Path, record: dict, *,
@@ -363,6 +397,13 @@ def append_jsonl(path: str | Path, record: dict, *,
             data = (prefix + line).encode("utf-8")
             while data:
                 written = os.write(fd, data)
+                if written <= 0:
+                    # A zero/negative write (full or degenerate
+                    # fd) spun here forever holding the append
+                    # lock, wedging every later writer (conc4a).
+                    raise OSError(
+                        "append_jsonl: os.write made no progress "
+                        f"({written} bytes) writing {path}")
                 data = data[written:]
             if fsync:
                 os.fsync(fd)

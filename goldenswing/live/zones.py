@@ -2344,6 +2344,38 @@ class _Snapshot:
     refreshed_at: str
 
 
+class _FrozenZone(StructuralZone):
+    """A snapshot zone: attribute writes fail closed (conc4c).
+
+    The snapshot claimed immutability while aliasing the store
+    mirror's mutable zones — a later status/level mutation (or a
+    reader mutating a returned zone) rewrote the published
+    snapshot away from its bisect index.  Freezing on publish
+    keeps the tick-path query copy-free: nearby() hands out the
+    frozen objects themselves."""
+
+    def __setattr__(self, name, value):
+        if getattr(self, "_frozen", False):
+            raise AttributeError(
+                f"snapshot zone is immutable: {name!r}")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        if getattr(self, "_frozen", False):
+            raise AttributeError(
+                f"snapshot zone is immutable: {name!r}")
+        super().__delattr__(name)
+
+
+def _freeze_zone(zone) -> _FrozenZone:
+    if isinstance(zone, _FrozenZone):
+        return zone
+    frozen = object.__new__(_FrozenZone)
+    frozen.__dict__.update(zone.__dict__)
+    object.__setattr__(frozen, "_frozen", True)
+    return frozen
+
+
 def _pct(sorted_vals: list[float], p: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -2371,6 +2403,10 @@ class ZoneCache:
         self._lock = threading.Lock()
         self._durations: deque = deque(maxlen=2000)
         self._queries = 0
+        #: Guards durations/queries (conc4c): stats() iterating the
+        #: deque while a query appends, and lost counter increments
+        #: under concurrent readers.
+        self._stats_lock = threading.Lock()
 
     def swap(self, zones, outcomes, tick_id, *,
              reason: str = "bar close") -> int:
@@ -2379,7 +2415,12 @@ class ZoneCache:
         mirror).  Infallible reference swap — the caller persists
         to SQLite BEFORE swapping, so a persist failure never
         leaves a swapped-but-unpersisted cache."""
-        actives = sorted((z for z in zones if z.status == "active"
+        # Freeze on publish (conc4c): the snapshot is immutable,
+        # so it must not alias the caller's mutable zone objects
+        # — the store mirror keeps mutating its zones
+        # (status/touches) after the swap.
+        actives = sorted((_freeze_zone(z) for z in zones
+                          if z.status == "active"
                           and _zone_band_ok(z)),
                          key=lambda z: float(z.level))
         majors = tuple(z for z in actives if z.tier == "MAJOR")
@@ -2391,7 +2432,7 @@ class ZoneCache:
                 prices=tuple(float(z.level) for z in actives),
                 majors=majors,
                 major_prices=tuple(float(z.level) for z in majors),
-                outcomes=tuple(outcomes),
+                outcomes=tuple(copy.copy(o) for o in outcomes),
                 tick_id=str(tick_id),
                 reason=reason,
                 refreshed_at=pd.Timestamp.now(tz="UTC").isoformat())
@@ -2412,11 +2453,13 @@ class ZoneCache:
             hi = price + radius_atr * atr
             i = bisect.bisect_left(snap.prices, lo)
             j = bisect.bisect_right(snap.prices, hi)
+            # Frozen zones (conc4c): safe to hand out directly.
             return snap.version, list(snap.zones[i:j])
         finally:
-            self._durations.append(
-                (time.perf_counter() - t0) * 1000.0)
-            self._queries += 1
+            with self._stats_lock:
+                self._durations.append(
+                    (time.perf_counter() - t0) * 1000.0)
+                self._queries += 1
 
     def major_nearby(self, price: float, atr: float, *,
                      radius_atr: float = MAJOR_PRECOMPUTE_ATR):
@@ -2435,9 +2478,10 @@ class ZoneCache:
             j = bisect.bisect_right(snap.major_prices, hi)
             return snap.version, list(snap.majors[i:j])
         finally:
-            self._durations.append(
-                (time.perf_counter() - t0) * 1000.0)
-            self._queries += 1
+            with self._stats_lock:
+                self._durations.append(
+                    (time.perf_counter() - t0) * 1000.0)
+                self._queries += 1
 
     def last_outcomes_summary(self) -> str:
         """``D1 BROKEN 4227.5, H1 MITIGATED 4210.0`` or ``""``."""
@@ -2455,12 +2499,14 @@ class ZoneCache:
         """Cache stats for /status: version, counts, query p50/p95/
         p99 (ms), last refresh reason/ts, last outcomes."""
         snap = self._current
-        vals = sorted(self._durations)
+        with self._stats_lock:
+            vals = sorted(self._durations)
+            queries = self._queries
         return {
             "version": snap.version,
             "n_zones": len(snap.zones),
             "n_major": len(snap.majors),
-            "queries": self._queries,
+            "queries": queries,
             "p50_ms": _pct(vals, 50),
             "p95_ms": _pct(vals, 95),
             "p99_ms": _pct(vals, 99),

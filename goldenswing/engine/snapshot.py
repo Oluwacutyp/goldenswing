@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 from ..state_io import fsync_dir as _fsync_dir
@@ -123,6 +124,22 @@ def verify_snapshot(meta: dict, pages: list[bytes]) -> bool:
     return root.hex() == meta.get("snapshot_root")
 
 
+#: One manifest lock per store directory, process-wide
+#: (conc4a): the manifest is a read-modify-write, and two
+#: SnapshotStore instances (or threads) on one directory each
+#: read the same manifest and the later flip silently dropped
+#: the other's snapshot from retention.  cleanup_orphans takes
+#: the same lock so it cannot delete a writer's in-flight tmp.
+_STORE_LOCKS: dict[str, threading.RLock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _store_lock(directory: Path) -> threading.RLock:
+    key = str(directory.resolve())
+    with _STORE_LOCKS_GUARD:
+        return _STORE_LOCKS.setdefault(key, threading.RLock())
+
+
 class SnapshotStore:
     """Retains N and N_prev; prunes hot copies only after the safe order."""
 
@@ -130,16 +147,21 @@ class SnapshotStore:
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.dir / "manifest.json"
+        self._lock = _store_lock(self.dir)
 
     # ---------------------------------------------------------- manifest
     def read_manifest(self) -> dict:
-        if not self.manifest_path.exists():
-            return {"snapshots": [], "cold_ranges": []}
-        return json.loads(self.manifest_path.read_text(encoding="utf-8-sig"))
+        with self._lock:
+            if not self.manifest_path.exists():
+                return {"snapshots": [], "cold_ranges": []}
+            return json.loads(
+                self.manifest_path.read_text(encoding="utf-8-sig"))
 
     def write_manifest(self, manifest: dict) -> None:
-        atomic_write(self.manifest_path,
-                     json.dumps(manifest, sort_keys=True).encode("utf-8"))
+        with self._lock:
+            atomic_write(
+                self.manifest_path,
+                json.dumps(manifest, sort_keys=True).encode("utf-8"))
 
     # ---------------------------------------------------------- snapshots
     def write_snapshot(self, watermark: int, chain_n: bytes,
@@ -147,24 +169,27 @@ class SnapshotStore:
         """Write + verify a snapshot, then flip the manifest atomically.
 
         Retains the previous snapshot as N_prev.  Returns the manifest.
+        The whole read-modify-write of the manifest is one
+        critical section (conc4a).
         """
-        meta = build_snapshot(pages, watermark, chain_n)
-        if not verify_snapshot(meta, pages):
-            raise ValueError("snapshot self-verification failed")
-        snap_path = self.dir / f"snapshot-{watermark}.json"
-        atomic_write(snap_path, json.dumps(meta, sort_keys=True).encode("utf-8"))
-        manifest = self.read_manifest()
-        snaps = [s for s in manifest.get("snapshots", [])
-                 if s["watermark"] != watermark]
-        snaps.append({"watermark": watermark,
-                      "path": str(snap_path),
-                      "snapshot_root": meta["snapshot_root"],
-                      "chain_n": meta["chain_n"]})
-        # Retain at most N and N_prev, newest first.
-        snaps.sort(key=lambda s: s["watermark"], reverse=True)
-        manifest["snapshots"] = snaps[:2]
-        self.write_manifest(manifest)
-        return manifest
+        with self._lock:
+            meta = build_snapshot(pages, watermark, chain_n)
+            if not verify_snapshot(meta, pages):
+                raise ValueError("snapshot self-verification failed")
+            snap_path = self.dir / f"snapshot-{watermark}.json"
+            atomic_write(snap_path, json.dumps(meta, sort_keys=True).encode("utf-8"))
+            manifest = self.read_manifest()
+            snaps = [s for s in manifest.get("snapshots", [])
+                     if s["watermark"] != watermark]
+            snaps.append({"watermark": watermark,
+                          "path": str(snap_path),
+                          "snapshot_root": meta["snapshot_root"],
+                          "chain_n": meta["chain_n"]})
+            # Retain at most N and N_prev, newest first.
+            snaps.sort(key=lambda s: s["watermark"], reverse=True)
+            manifest["snapshots"] = snaps[:2]
+            self.write_manifest(manifest)
+            return manifest
 
     def load_snapshot(self, watermark: int) -> dict | None:
         manifest = self.read_manifest()
@@ -188,14 +213,16 @@ class SnapshotStore:
 
     def cleanup_orphans(self) -> list[str]:
         """Delete unreferenced *.tmp/*.part/*.shadow files.  Never
-        deletes a file referenced by the manifest."""
-        manifest = self.read_manifest()
-        referenced = {str(s.get("path")) for s in manifest.get("snapshots", [])}
-        referenced.add(str(self.manifest_path))
-        removed: list[str] = []
-        for suffix in (".tmp", ".part", ".shadow"):
-            for path in self.dir.glob(f"*{suffix}"):
-                if str(path) not in referenced:
-                    path.unlink(missing_ok=True)
-                    removed.append(path.name)
-        return removed
+        deletes a file referenced by the manifest, and never an
+        in-flight writer's tmp (same lock as write_snapshot)."""
+        with self._lock:
+            manifest = self.read_manifest()
+            referenced = {str(s.get("path")) for s in manifest.get("snapshots", [])}
+            referenced.add(str(self.manifest_path))
+            removed: list[str] = []
+            for suffix in (".tmp", ".part", ".shadow"):
+                for path in self.dir.glob(f"*{suffix}"):
+                    if str(path) not in referenced:
+                        path.unlink(missing_ok=True)
+                        removed.append(path.name)
+            return removed

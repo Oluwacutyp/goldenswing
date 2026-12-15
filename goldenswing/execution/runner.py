@@ -571,6 +571,11 @@ class LiveRunner:
         if alert is None:
             return None
         self._alerts[alert.alert_id] = alert
+        # Bounded (conc4b): contexts evict at 256, but the alert
+        # dict grew for the process life — an ancient tap could
+        # still execute with unknown context.  Same bound.
+        while len(self._alerts) > 256:
+            self._alerts.pop(next(iter(self._alerts)))
         prob = rank = None
         if note is not None:
             prob, rank = note.prob_direction, note.rank_pct
@@ -1681,16 +1686,26 @@ class LiveRunner:
             # — the alert recipient's /start welcome must land in
             # THEIR chat, not the configured owner chat.
             def _call(verb, *a, **kw):
+                # Conc4b: kwargs filtered by signature BEFORE the
+                # call — catching TypeError and re-calling resent
+                # a reply whose sender raised after delivering.
+                from ..alerts.commands import call_sender_once
                 fn = getattr(sender, verb)
+                kw = dict(kw)
+                if chat_id is not None:
+                    kw["chat_id"] = chat_id
+                droppable = chat_id is None or str(chat_id) == str(
+                    getattr(sender, "chat_id", chat_id))
                 try:
-                    return fn(*a, chat_id=chat_id, **kw)
-                except TypeError:
-                    if chat_id is None or str(chat_id) == str(
-                            getattr(sender, "chat_id", chat_id)):
-                        return fn(*a, **kw)
-                    raise TypeError(
-                        f"sender cannot target chat {chat_id}") \
-                        from None
+                    return call_sender_once(
+                        fn, a, kw,
+                        required=() if droppable else ("chat_id",))
+                except TypeError as exc:
+                    if not droppable and "chat_id" in str(exc):
+                        raise TypeError(
+                            f"sender cannot target chat {chat_id}") \
+                            from None
+                    raise
             if result.text is not None and result.document is not None:
                 res = _call("send_text", result.text, silent=True)
                 failure = send_failure_detail(res)
@@ -1767,16 +1782,16 @@ class LiveRunner:
             return
         _res = _api("getUpdates", {"offset": self._tg_offset,
                                    "timeout": 0})
-        updates = _res.get("result", []) if isinstance(_res, dict) \
-            else []
-        if not isinstance(updates, list):
-            updates = []
+        # Conc4b: sorted/deduped/confirmed-dropped/capped —
+        # duplicate or out-of-order ids never dispatch twice
+        # or rewind the offset into redelivery.
+        from ..alerts.commands import normalize_updates
+        updates = normalize_updates(
+            _res.get("result", []) if isinstance(_res, dict)
+            else [], self._tg_offset)
         for upd in updates:
-            if not isinstance(upd, dict) \
-                    or not isinstance(upd.get("update_id"), int) \
-                    or isinstance(upd.get("update_id"), bool):
-                continue
-            self._tg_offset = int(upd["update_id"]) + 1
+            self._tg_offset = max(
+                self._tg_offset, int(upd["update_id"]) + 1)
             query = upd.get("callback_query")
             if isinstance(query, dict) and query:
                 # OWNER GATE (telegram-surface lane): Execute /

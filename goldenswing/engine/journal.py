@@ -233,6 +233,7 @@ class DeterministicJournal:
         self._head_chain = _ZERO_CHAIN
         self._idempotency: dict[str, dict] = {}
         self._file_size = 0
+        self._fingerprint: tuple | None = None
         self._poisoned: str | None = None
         os.makedirs(os.path.dirname(os.path.abspath(self.path)),
                     exist_ok=True)
@@ -243,6 +244,7 @@ class DeterministicJournal:
     def _load(self) -> None:
         """Load + verify; truncate ONLY a torn final frame."""
         if not os.path.exists(self.path):
+            self._fingerprint = None
             return
         with open(self.path, "rb") as fh:
             buf = fh.read()
@@ -295,7 +297,15 @@ class DeterministicJournal:
         self._frames = frames
         self._head_chain = prev_chain if frames else _ZERO_CHAIN
         self._file_size = offset
+        self._fingerprint = self._stat_fingerprint()
         self._rebuild_idempotency()
+
+    def _stat_fingerprint(self) -> tuple | None:
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
     def _rebuild_idempotency(self) -> None:
         self._idempotency = {}
@@ -322,7 +332,8 @@ class DeterministicJournal:
     # ---------------------------------------------------------- properties
     @property
     def head(self) -> int:
-        return self._frames[-1]["seq"] if self._frames else 0
+        with _lock_for_path(self.path):
+            return self._frames[-1]["seq"] if self._frames else 0
 
     @property
     def head_chain(self) -> bytes:
@@ -333,12 +344,14 @@ class DeterministicJournal:
         return self._head_chain.hex()
 
     def frames(self) -> list[dict]:
-        return list(self._frames)
+        with _lock_for_path(self.path):
+            return list(self._frames)
 
     # ---------------------------------------------------------- idempotency
     def idempotency_lookup(self, key: str):
         """Committed-only lookup: None, or the committed record."""
-        return self._idempotency.get(str(key))
+        with _lock_for_path(self.path):
+            return self._idempotency.get(str(key))
 
     def check_idempotency(self, key: str, phash: str):
         """Return (action, record).
@@ -489,6 +502,7 @@ class DeterministicJournal:
                     raise
                 self._file_size = size_before + sum(
                     len(b) for b in blobs)
+                self._fingerprint = self._stat_fingerprint()
                 if not existed:
                     fsync_dir(os.path.dirname(
                         os.path.abspath(self.path)))
@@ -531,15 +545,18 @@ class DeterministicJournal:
         Caller holds the path lock."""
         if self._poisoned is not None:
             raise CorruptionError(self._poisoned)
-        try:
-            size = os.path.getsize(self.path)
-        except FileNotFoundError:
+        fingerprint = self._stat_fingerprint()
+        if fingerprint is None:
             if self._file_size or self._frames:
                 self._poisoned = (
                     "journal file vanished under a live handle")
                 raise CorruptionError(self._poisoned)
             return
-        if size == self._file_size:
+        # Fingerprint, not size alone (conc4a): a same-size
+        # foreign chain swapped in (restore/quarantine) was
+        # invisible to the size check and the next append
+        # forked onto it.
+        if fingerprint == self._fingerprint:
             return
         old_head, old_chain = self.head, self._head_chain
         self._load()  # truncates only a torn tail; raises on rot

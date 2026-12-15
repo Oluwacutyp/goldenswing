@@ -41,6 +41,7 @@ the claim file is.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -76,8 +77,14 @@ def _try_lock(fd: int) -> bool:
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-    except OSError:
-        return False
+    except OSError as exc:
+        # Contention only reads as "held elsewhere"; a real
+        # locking failure must fail closed, not wedge the claim
+        # protocol in phantom-contention retries (conc4a).
+        if exc.errno in (errno.EACCES, errno.EAGAIN,
+                         errno.EDEADLK):
+            return False
+        raise
     return True
 
 

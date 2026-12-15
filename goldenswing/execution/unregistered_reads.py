@@ -18,6 +18,8 @@ fail honest ("nothing read"), never invented.
 """
 from __future__ import annotations
 
+import threading
+
 # name -> (measured verdict, lane record, registration shape)
 UNREGISTERED_CATALOG = {
     "macd_momentum": (
@@ -69,9 +71,19 @@ def _dir_word(d: int) -> str:
 
 
 _CACHE: dict = {}
+#: Guards check/compute/publish as one step (conc4c): publishing
+#: key-then-lines let a concurrent reader be served the previous
+#: lines under the new key, and a cold cache stampeded the ~2s
+#: read once per concurrent /status.
+_CACHE_LOCK = threading.RLock()
 
 
 def unregistered_lines(frames: dict) -> list[str]:
+    with _CACHE_LOCK:
+        return _unregistered_lines(frames)
+
+
+def _unregistered_lines(frames: dict) -> list[str]:
     """Standing live reads for the unregistered families.
 
     Evidence only.  Each family degrades to an honest

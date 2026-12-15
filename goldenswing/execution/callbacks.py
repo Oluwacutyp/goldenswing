@@ -23,6 +23,7 @@ for every alert it sends.
 from __future__ import annotations
 
 import math
+import threading
 
 from ..alerts.callbacks import AlertAction
 from .executor import Executor, OrderRequest
@@ -89,6 +90,14 @@ class ExecutionCallbackHandler:
                 raise ValueError(
                     f"fixed_lots must be positive finite: {fixed_lots!r}")
         self._context: dict[str, dict] = {}
+        # Conc4b duplicate-tap claim: (alert_id, action) ->
+        # inflight|done.  A double tap / redelivered
+        # callback placed a second order; the claim is
+        # taken before placing, rolled back on refusal
+        # (a retry after a guard refusal still trades),
+        # kept on success.  Bounded, oldest done evicted.
+        self._acted: dict[tuple[str, str], str] = {}
+        self._acted_lock = threading.Lock()
 
     # ------------------------------------------------------------- context
     def register_context(self, alert_id: str, *, phase: str | None = None,
@@ -123,6 +132,37 @@ class ExecutionCallbackHandler:
         }
 
     # ------------------------------------------------------ CallbackHandler
+    def _claim_action(self, action, alert):
+        """Claim (alert, action) or return a refusal string."""
+        key = (str(getattr(alert, "alert_id", ""))[:128],
+               action.value)
+        with self._acted_lock:
+            state = self._acted.get(key)
+            if state is not None:
+                return key, (
+                    f"⏭ {action.value} already "
+                    f"{'in progress' if state == 'inflight' else 'done'} "
+                    f"for this alert — duplicate tap ignored, "
+                    "nothing acted twice.")
+            if len(self._acted) >= 1024:
+                for old_key, old_state in list(self._acted.items()):
+                    if old_state == "done":
+                        del self._acted[old_key]
+                        break
+                else:
+                    return key, (
+                        f"⛔ {action.value} refused — too many "
+                        "actions in flight; nothing acted.")
+            self._acted[key] = "inflight"
+            return key, None
+
+    def _finish_action(self, key, *, success: bool) -> None:
+        with self._acted_lock:
+            if success:
+                self._acted[key] = "done"
+            elif self._acted.get(key) == "inflight":
+                del self._acted[key]
+
     def handle(self, action: AlertAction, alert) -> str:
         try:
             action = AlertAction(action)
@@ -130,32 +170,59 @@ class ExecutionCallbackHandler:
             return f"unknown action {action!r} — nothing acted"
         if alert is None or not hasattr(alert, "alert_id"):
             return "unknown alert — nothing acted"
-        if action is AlertAction.SKIP:
-            ctx = self._context_for(alert)
-            self.journal.log_skip(
-                alert_id=alert.alert_id, instrument=alert.instrument,
-                mode=alert.mode, direction=alert.direction,
-                score=alert.score, phase=ctx["phase"],
-                playbook=ctx["playbook"])
-            _score = alert.score
-            _score_txt = (f"{float(_score):.0f}"
-                          if isinstance(_score, (int, float))
-                          and not isinstance(_score, bool)
-                          and math.isfinite(float(_score))
-                          else "unknown")
-            return (f"⏭ Skipped {alert.direction_label} {alert.instrument} "
-                    f"(score {_score_txt}) — logged for learning.")
-        if action is AlertAction.EXECUTE:
-            return self._place(self.executor, alert, source="execute",
-                               check_guards=True)
-        if action is AlertAction.PAPER:
-            return self._place(self.paper_executor, alert, source="paper",
-                               check_guards=False)
-        return f"unknown action {action!r}"  # pragma: no cover
+        key, refusal = self._claim_action(action, alert)
+        if refusal is not None:
+            return refusal
+        try:
+            if action is AlertAction.SKIP:
+                ctx = self._context_for(alert)
+                self.journal.log_skip(
+                    alert_id=alert.alert_id,
+                    instrument=alert.instrument,
+                    mode=alert.mode, direction=alert.direction,
+                    score=alert.score, phase=ctx["phase"],
+                    playbook=ctx["playbook"])
+                _score = alert.score
+                _score_txt = (f"{float(_score):.0f}"
+                              if isinstance(_score, (int, float))
+                              and not isinstance(_score, bool)
+                              and math.isfinite(float(_score))
+                              else "unknown")
+                text = (f"⏭ Skipped {alert.direction_label} "
+                        f"{alert.instrument} "
+                        f"(score {_score_txt}) — logged for "
+                        "learning.")
+                self._finish_action(key, success=True)
+                return text
+            if action is AlertAction.EXECUTE:
+                ok, text = self._place_outcome(
+                    self.executor, alert, source="execute",
+                    check_guards=True)
+            elif action is AlertAction.PAPER:
+                ok, text = self._place_outcome(
+                    self.paper_executor, alert, source="paper",
+                    check_guards=False)
+            else:  # pragma: no cover - AlertAction is closed
+                self._finish_action(key, success=False)
+                return f"unknown action {action!r}"
+        except BaseException:
+            # A failed action releases the claim: the owner can
+            # tap again; only a placed order is single-use.
+            self._finish_action(key, success=False)
+            raise
+        self._finish_action(key, success=ok)
+        return text
 
     # ------------------------------------------------------------- pipeline
     def _place(self, executor: Executor, alert, *, source: str,
                check_guards: bool) -> str:
+        return self._place_outcome(
+            executor, alert, source=source,
+            check_guards=check_guards)[1]
+
+    def _place_outcome(self, executor: Executor, alert, *,
+                       source: str,
+                       check_guards: bool) -> tuple[bool, str]:
         label = "EXECUTE" if source == "execute" else "PAPER"
         # Geometry/direction validation BEFORE any sizing: a
         # direction-0 alert once placed as SHORT, an inf stop
@@ -173,30 +240,30 @@ class ExecutionCallbackHandler:
         direction = alert.direction
         entry, stop = _fin(alert.entry_ref), _fin(alert.invalidation)
         if direction not in (1, -1) or isinstance(direction, bool):
-            return self._refuse(alert, label,
+            return False, self._refuse(alert, label,
                                 "alert direction is not exactly +/-1")
         if not isinstance(alert.instrument, str) \
                 or not alert.instrument.strip():
-            return self._refuse(alert, label,
+            return False, self._refuse(alert, label,
                                 "alert carries no instrument")
         if entry is None or stop is None or entry <= 0 or stop <= 0:
-            return self._refuse(alert, label,
+            return False, self._refuse(alert, label,
                                 "alert entry/stop not finite positive")
         if (direction == 1 and stop >= entry) or \
                 (direction == -1 and stop <= entry):
-            return self._refuse(alert, label,
+            return False, self._refuse(alert, label,
                                 "alert stop is on the wrong side "
                                 "(no valid stop distance)")
         targets = alert.targets
         if not isinstance(targets, (list, tuple)):
-            return self._refuse(alert, label,
+            return False, self._refuse(alert, label,
                                 "alert targets are not a list")
         clean_targets = []
         for t in targets:
             ft = _fin(t)
             if ft is None or ft <= 0 or (direction == 1 and ft <= entry) \
                     or (direction == -1 and ft >= entry):
-                return self._refuse(
+                return False, self._refuse(
                     alert, label,
                     "alert target corrupt or on the wrong side")
             clean_targets.append(ft)
@@ -204,7 +271,7 @@ class ExecutionCallbackHandler:
         acct = executor.account_state()
         balance = _fin(getattr(acct, "balance", None))
         if balance is None or balance <= 0:
-            return self._refuse(alert, label,
+            return False, self._refuse(alert, label,
                                 "account balance not finite positive")
         ctx = self._context_for(alert)
         if source == "execute":
@@ -228,7 +295,7 @@ class ExecutionCallbackHandler:
                 balance * float(self.risk_pct),
                 float(risk_distance), self.spec)
             if not result.ok:
-                return self._refuse(alert, label, result.verdict)
+                return False, self._refuse(alert, label, result.verdict)
             sizing = SizingResult(float(result.lots),
                                   float(result.realized_risk), "")
         elif self.fixed_lots is not None:
@@ -239,7 +306,7 @@ class ExecutionCallbackHandler:
             lots = int(self.fixed_lots / step + 1e-9) * step
             lots = round(lots, 10)
             if lots < self.spec.volume_min:
-                return self._refuse(
+                return False, self._refuse(
                     alert, label,
                     f"fixed lots {self.fixed_lots} floors below the "
                     f"broker minimum {self.spec.volume_min}")
@@ -253,7 +320,7 @@ class ExecutionCallbackHandler:
                                    entry=alert.entry_ref, stop=alert.invalidation,
                                    spec=self.spec)
             if not sizing.ok:
-                return self._refuse(alert, label, sizing.reason)
+                return False, self._refuse(alert, label, sizing.reason)
         if check_guards:
             open_risk, unstopped = executor.open_risk(self.spec)
             decision = self.guards.check_new_trade(
@@ -262,7 +329,7 @@ class ExecutionCallbackHandler:
                 open_count=len(executor.positions()),
                 unstopped_positions=unstopped)
             if not decision.allowed:
-                return self._refuse(alert, label, decision.reason)
+                return False, self._refuse(alert, label, decision.reason)
         request = OrderRequest(
             symbol=alert.instrument, direction=alert.direction,
             volume=sizing.lots, stop_loss=stop,
@@ -273,7 +340,7 @@ class ExecutionCallbackHandler:
             comment=f"GS {alert.alert_id} ({source})")
         result = executor.place_order(request)
         if not result.ok:
-            return self._refuse(alert, label,
+            return False, self._refuse(alert, label,
                                 f"executor refused: {result.message}")
         self.journal.log_open(
             alert_id=alert.alert_id, instrument=alert.instrument,
@@ -287,7 +354,7 @@ class ExecutionCallbackHandler:
             risk_atr=(risk_distance / _fin(alert.atr))
             if _fin(alert.atr) else None)
         icon = "✅" if source == "execute" else "📄"
-        return (f"{icon} {label} {alert.direction_label} {alert.instrument}: "
+        return True, (f"{icon} {label} {alert.direction_label} {alert.instrument}: "
                 f"{sizing.lots:.2f} lots @ ~{entry:,.1f}, "
                 f"stop {stop:,.1f}, "
                 f"risk {sizing.risk_money:,.0f} {acct.currency} "

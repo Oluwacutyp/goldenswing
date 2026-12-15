@@ -60,6 +60,7 @@ import hashlib
 import io
 import json
 import math
+import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from itertools import pairwise
@@ -91,6 +92,10 @@ _ENTRY_VIEW_BARS = 44
 _TRADE_ANCHOR_BARS = 46
 
 _GEOMETRY_CACHE: dict = {}
+#: One cold build at a time (conc4c): building geometry drives
+#: matplotlib pyplot's global figure state, which is not
+#: thread-safe — a stampede corrupts figures, not just wastes CPU.
+_GEOMETRY_LOCK = threading.Lock()
 
 
 def _fmt(x: float) -> str:
@@ -253,26 +258,30 @@ def panel_geometry(*, sub: bool = False) -> dict:
     key = "sub" if sub else "plain"
     if key in _GEOMETRY_CACHE:
         return dict(_GEOMETRY_CACHE[key])
-    from .engine import _role_scaffold, _role_scaffold_sub
+    with _GEOMETRY_LOCK:
+        if key in _GEOMETRY_CACHE:
+            return dict(_GEOMETRY_CACHE[key])
+        from .engine import _role_scaffold, _role_scaffold_sub
 
-    if sub:
-        fig, ax, _axsub, _axv, _theme = _role_scaffold_sub(
-            "geometry probe", "")
-    else:
-        fig, ax, _axv, _theme = _role_scaffold("geometry probe", "")
-    try:
-        fig.canvas.draw()
-        bbox = ax.bbox
-        out = {"width_px": float(bbox.width),
-               "height_px": float(bbox.height),
-               "fig_width_px": float(fig.bbox.width),
-               "fig_height_px": float(fig.bbox.height)}
-    finally:
-        import matplotlib.pyplot as plt
+        if sub:
+            fig, ax, _axsub, _axv, _theme = _role_scaffold_sub(
+                "geometry probe", "")
+        else:
+            fig, ax, _axv, _theme = _role_scaffold(
+                "geometry probe", "")
+        try:
+            fig.canvas.draw()
+            bbox = ax.bbox
+            out = {"width_px": float(bbox.width),
+                   "height_px": float(bbox.height),
+                   "fig_width_px": float(fig.bbox.width),
+                   "fig_height_px": float(fig.bbox.height)}
+        finally:
+            import matplotlib.pyplot as plt
 
-        plt.close(fig)
-    _GEOMETRY_CACHE[key] = out
-    return dict(out)
+            plt.close(fig)
+        _GEOMETRY_CACHE[key] = out
+        return dict(out)
 
 
 def _sound_bounds(view):
@@ -1305,23 +1314,26 @@ def panel_geometry_blueprint() -> dict:
     bottom=0.13).  Cached: the geometry is constant."""
     if "blueprint" in _GEOMETRY_CACHE:
         return dict(_GEOMETRY_CACHE["blueprint"])
-    import matplotlib.pyplot as plt
+    with _GEOMETRY_LOCK:
+        if "blueprint" in _GEOMETRY_CACHE:
+            return dict(_GEOMETRY_CACHE["blueprint"])
+        import matplotlib.pyplot as plt
 
-    fig = plt.figure(figsize=(16, 5.6), dpi=100)
-    ax = fig.add_subplot(1, 1, 1)
-    fig.subplots_adjust(left=0.05, right=0.97, top=0.84,
-                        bottom=0.13)
-    try:
-        fig.canvas.draw()
-        bbox = ax.bbox
-        out = {"width_px": float(bbox.width),
-               "height_px": float(bbox.height),
-               "fig_width_px": float(fig.bbox.width),
-               "fig_height_px": float(fig.bbox.height)}
-    finally:
-        plt.close(fig)
-    _GEOMETRY_CACHE["blueprint"] = out
-    return dict(out)
+        fig = plt.figure(figsize=(16, 5.6), dpi=100)
+        ax = fig.add_subplot(1, 1, 1)
+        fig.subplots_adjust(left=0.05, right=0.97, top=0.84,
+                            bottom=0.13)
+        try:
+            fig.canvas.draw()
+            bbox = ax.bbox
+            out = {"width_px": float(bbox.width),
+                   "height_px": float(bbox.height),
+                   "fig_width_px": float(fig.bbox.width),
+                   "fig_height_px": float(fig.bbox.height)}
+        finally:
+            plt.close(fig)
+        _GEOMETRY_CACHE["blueprint"] = out
+        return dict(out)
 
 
 def panels_for_blueprint(*, frames, entry: float, stop: float,

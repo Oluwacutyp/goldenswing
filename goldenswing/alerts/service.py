@@ -301,7 +301,12 @@ class AlertService:
                 continue
             try:
                 result = send(alert)
-            except Exception as exc:  # noqa: BLE001 — isolation
+            except KeyboardInterrupt:
+                raise  # the owner's stop stays a stop
+            except BaseException as exc:  # noqa: BLE001 — isolation:
+                # a sender raising SystemExit (conc4b) blocked
+                # every later sender while the claim stayed
+                # recorded, so no retry could ever deliver.
                 mode_value = single_line_text(
                     _safe_attr(sender, "mode"), "", 32)
                 results.append(SendResult(

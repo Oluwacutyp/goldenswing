@@ -30,10 +30,12 @@ Contract:
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
 import os
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -71,7 +73,14 @@ def _lock_exclusive(f, blocking: bool, _msvcrt=None) -> bool:
             (_msvcrt or msvcrt).locking(
                 f.fileno(), (_msvcrt or msvcrt).LK_NBLCK, 1)
             return True
-        except OSError:
+        except OSError as exc:
+            # Only lock contention is retryable/reportable as
+            # contested; a real failure (EINVAL, bad fd) polled
+            # forever when blocking and masqueraded as a holder
+            # when not (conc4a).
+            if exc.errno not in (errno.EACCES, errno.EAGAIN,
+                                 errno.EDEADLK):
+                raise
             if not blocking:
                 return False
             time.sleep(0.05)
@@ -190,6 +199,12 @@ def journal_transaction(journal_path: str, blocking: bool = True):
             _holds.pop(key, None)
         try:
             _unlock(f)
+        except OSError:
+            # Closing the fd releases the OS lock regardless; an
+            # unlock failure must not mask the body's exception
+            # or fail a successful transaction (conc4a).
+            log.warning("journal unlock failed for %s; "
+                        "close releases it", lock_path)
         finally:
             f.close()
 
@@ -299,12 +314,21 @@ def append_journal_record(journal_path: str, record: dict) -> int:
     seq themselves; any seq-derived content (e.g. default trade_ids) has to be
     resolved inside this critical section too.
     """
+    if not isinstance(record, dict):
+        raise TypeError(
+            f"journal record must be a dict, "
+            f"got {type(record).__name__}")
     os.makedirs(os.path.dirname(os.path.abspath(journal_path)), exist_ok=True)
     with journal_transaction(journal_path):
         seq = _journal_length(journal_path) + 1
         record["seq"] = seq
         with open(journal_path, "a", encoding="utf-8", errors="replace") as f:
-            f.write(json.dumps(record) + "\n")
+            # Strict JSON like every other journal seam: a NaN
+            # field wrote a bare NaN token strict readers reject,
+            # losing the whole record (conc4a).
+            from goldenswing.finite import sanitize_finite
+            f.write(json.dumps(sanitize_finite(record),
+                               allow_nan=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
     return seq
@@ -339,61 +363,105 @@ def _skip_state_path(journal_path: str) -> str:
     return journal_path + ".skips.json"
 
 
+#: Serializes skip-state read-modify-write in-process (conc4a):
+#: concurrent tick threads each loaded, incremented and saved
+#: over each other — counts were lost, and the fixed
+#: "<path>.tmp" name let writers interleave/crash on replace.
+_skip_state_lock = threading.RLock()
+
+
+def _skip_count(value) -> int:
+    """A count from the skip file: exact non-negative int or 0.
+    A corrupt/partial file ("many", null, -3, 1.5) crashed the
+    tick on ``+ 1`` instead of restarting the count."""
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or value < 0:
+        return 0
+    return value
+
+
 def _load_skip_state(path: str) -> dict:
     try:
         with open(path, encoding="utf-8",
                   errors="replace") as f:
             d = json.load(f)
-            return d if isinstance(d, dict) else {}
+            if not isinstance(d, dict):
+                d = {}
     except (OSError, ValueError):
-        return {}
+        d = {}
+    d["consecutive_contention_skips"] = _skip_count(
+        d.get("consecutive_contention_skips"))
+    d["total_contention_skips"] = _skip_count(
+        d.get("total_contention_skips"))
+    d["alerted_for_streak"] = d.get("alerted_for_streak") is True
+    return d
 
 
 def _save_skip_state(path: str, state: dict) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", errors="replace") as f:
-        json.dump(state, f)
-    # Windows refuses replace onto a held-open destination;
-    # ride out the transient instead of losing the skip count.
-    for attempt in range(12):
+    # Unique tmp in the same directory: the fixed "<path>.tmp"
+    # collided between concurrent writers (conc4a).
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".skips.", suffix=".tmp",
+                               dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8",
+                       errors="replace") as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        # Windows refuses replace onto a held-open destination;
+        # ride out the transient instead of losing the skip count.
+        for attempt in range(12):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 11:
+                    raise
+                time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
+    except BaseException:
         try:
-            os.replace(tmp, path)
-            break
-        except PermissionError:
-            if attempt == 11:
-                raise
-            time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _reset_contention_streak(journal_path: str) -> None:
-    st = _load_skip_state(_skip_state_path(journal_path))
-    if st.get("consecutive_contention_skips"):
-        st["consecutive_contention_skips"] = 0
-        st["alerted_for_streak"] = False
-        _save_skip_state(_skip_state_path(journal_path), st)
+    with _skip_state_lock:
+        st = _load_skip_state(_skip_state_path(journal_path))
+        if st.get("consecutive_contention_skips"):
+            st["consecutive_contention_skips"] = 0
+            st["alerted_for_streak"] = False
+            _save_skip_state(_skip_state_path(journal_path), st)
 
 
 def _record_contention_skip(journal_path: str, alert_after: int,
                             on_alert) -> None:
     p = _skip_state_path(journal_path)
-    st = _load_skip_state(p)
-    st["consecutive_contention_skips"] = st.get("consecutive_contention_skips", 0) + 1
-    st["total_contention_skips"] = st.get("total_contention_skips", 0) + 1
-    st["last_skip_ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    n = st["consecutive_contention_skips"]
-    if n >= alert_after and not st.get("alerted_for_streak"):
-        st["alerted_for_streak"] = True
+    msg = None
+    with _skip_state_lock:
+        st = _load_skip_state(p)
+        st["consecutive_contention_skips"] += 1
+        st["total_contention_skips"] += 1
+        st["last_skip_ts"] = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        n = st["consecutive_contention_skips"]
+        if n >= alert_after and not st.get("alerted_for_streak"):
+            st["alerted_for_streak"] = True
+            msg = (f"journal contested for {n} consecutive ticks "
+                   f"({journal_path}): recovery may be stuck")
         _save_skip_state(p, st)
-        msg = (f"journal contested for {n} consecutive ticks "
-               f"({journal_path}): recovery may be stuck")
+    # Alert outside the lock: a callback that re-enters tick
+    # accounting must not queue behind itself.
+    if msg is not None:
         log.warning(msg)
         if on_alert is not None:
             try:
                 on_alert(msg)
             except Exception:
                 log.exception("on_alert failed for contention skip")
-        return
-    _save_skip_state(p, st)
 
 
 def run_tick_guarded(journal_path: str, tick_fn, *,

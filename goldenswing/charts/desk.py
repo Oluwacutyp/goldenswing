@@ -50,6 +50,7 @@ import hashlib
 import io
 import json
 import math
+import threading
 
 from ._mpl import plt as _mpl
 from ._mpl import rect as _rect
@@ -439,6 +440,11 @@ def render_desk_card(stats: dict) -> bytes:
 #: re-rendered whenever its inputs change, and a stale cache
 #: must never outlive the stats it was drawn from.
 _DESK_CARD_CACHE: dict = {"fingerprint": None, "png": None}
+#: Guards check/render/publish as one step (conc4c): the two-field
+#: entry published fingerprint-first let a concurrent reader be
+#: served the previous card under the new fingerprint, and a cold
+#: cache stampeded into N simultaneous renders.
+_DESK_CARD_LOCK = threading.Lock()
 
 
 def _fingerprint(stats) -> str | None:
@@ -527,10 +533,15 @@ def render_desk_card_cached(stats: dict) -> bytes:
     fingerprint = _fingerprint(stats)
     if fingerprint is None:
         return render_desk_card(stats)  # unfingerprintable: no cache
-    if _DESK_CARD_CACHE["fingerprint"] == fingerprint \
-            and _DESK_CARD_CACHE["png"] is not None:
-        return _DESK_CARD_CACHE["png"]
-    png = render_desk_card(stats)
-    _DESK_CARD_CACHE["fingerprint"] = fingerprint
-    _DESK_CARD_CACHE["png"] = png
-    return png
+    with _DESK_CARD_LOCK:
+        if _DESK_CARD_CACHE["fingerprint"] == fingerprint \
+                and _DESK_CARD_CACHE["png"] is not None:
+            return _DESK_CARD_CACHE["png"]
+        png = render_desk_card(stats)
+        if isinstance(png, (bytearray, memoryview)):
+            # Never cache (or hand out) a mutable buffer a caller
+            # can rewrite in place.
+            png = bytes(png)
+        _DESK_CARD_CACHE["png"] = png
+        _DESK_CARD_CACHE["fingerprint"] = fingerprint
+        return png

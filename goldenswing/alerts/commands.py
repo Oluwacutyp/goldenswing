@@ -69,6 +69,77 @@ COMMANDS: dict[str, tuple[str, Callable]] = {}
 _COMMAND_NAME_RE = re.compile(r"^/[a-z0-9_]{1,32}$")
 
 
+
+#: Bot API getUpdates returns at most 100 updates per call.
+_MAX_UPDATES_PER_POLL = 100
+
+
+def normalize_updates(updates, offset) -> list:
+    """One getUpdates batch in dispatch order (conc4b).
+
+    Sorted by update_id, duplicates dropped, ids already
+    confirmed by ``offset`` dropped, capped at the Bot API
+    batch size (the rest stays unconfirmed for the next poll).
+    Before this, a duplicate id in one batch dispatched a
+    mutating command twice, and an out-of-order batch rewound
+    the offset so Telegram redelivered — and re-dispatched —
+    updates already answered.  A junk offset confirms nothing.
+    """
+    if isinstance(offset, bool) or not isinstance(offset, int) \
+            or offset < 0:
+        offset = 0
+    if not isinstance(updates, list):
+        return []
+    seen: set[int] = set()
+    out = []
+    for upd in updates:
+        if not isinstance(upd, dict):
+            continue
+        uid = upd.get("update_id")
+        if isinstance(uid, bool) or not isinstance(uid, int):
+            continue
+        if uid < offset or uid in seen:
+            continue
+        seen.add(uid)
+        out.append(upd)
+    out.sort(key=lambda u: u["update_id"])
+    return out[:_MAX_UPDATES_PER_POLL]
+
+
+def call_sender_once(fn, args, kwargs, *, required=()):
+    """Call a sender verb ONCE with the kwargs it accepts.
+
+    Conc4b: the legacy-sender fallback used to catch TypeError
+    and re-call with fewer kwargs — but a TypeError raised
+    INSIDE the sender, after delivery, resent the whole
+    alert/reply (duplicate send).  The accepted kwargs are now
+    chosen from the signature BEFORE the call; the sender is
+    invoked exactly once and its own errors propagate.
+    ``required`` kwargs (a non-owner chat_id) are never silently
+    dropped: a sender that cannot take one raises before any
+    send, so nothing misdelivers to the configured chat.
+    An unreadable signature calls full, once, fail-closed.
+    """
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(prm.kind is inspect.Parameter.VAR_KEYWORD
+           for prm in params.values()):
+        return fn(*args, **kwargs)
+    accepted = {name for name, prm in params.items()
+                if prm.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                inspect.Parameter.KEYWORD_ONLY)}
+    missing = [k for k in required if k in kwargs
+               and k not in accepted]
+    if missing:
+        raise TypeError(
+            f"sender cannot accept {', '.join(missing)}")
+    return fn(*args, **{k: v for k, v in kwargs.items()
+                         if k in accepted})
+
+
 def _normalize_command_name(name) -> str | None:
     """Canonical ``/name`` for a registry key, else None.
 
@@ -3366,7 +3437,10 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
             document=path, caption=caption,
             reply_markup=fmt_next_keyboard("/backtest_export", "/status",
                                            "/health"))
-    except Exception as exc:  # noqa: BLE001 — a failed run still reports
+    except BaseException as exc:  # noqa: BLE001 — a failed run
+        # still reports: a worker dying with SystemExit (conc4b)
+        # used to vanish with no delivery and status stuck
+        # "running" in a popped job.
         job.status = "failed"
         job.error = _safe_exc(exc)
         if "Backtest data missing:" in str(exc):
@@ -3385,18 +3459,23 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
                      f"({job.days} days, playbook "
                      f"{job.playbook or 'all'}) — the run itself errored, "
                      f"not the engine. Re-run with /backtest.")
+    # Deliver BEFORE releasing the slot (conc4b): popping first
+    # let a new job start during delivery, so its ack/report
+    # could land before this job's report — out-of-order
+    # completion the owner reads as the wrong run's result.
+    try:
+        deliver = getattr(ctx, "deliver", None)
+        if callable(deliver):
+            try:
+                deliver(result)
+            except Exception:
+                pass  # delivery failure must not resurrect the job
     finally:
         with _BACKTEST_LOCK:
             # Pop only OUR job: a reset/new job must not be
             # evicted by a finishing predecessor (races lane).
             if _BACKTEST_JOBS.get("global") is job:
                 _BACKTEST_JOBS.pop("global", None)
-    deliver = getattr(ctx, "deliver", None)
-    if callable(deliver):
-        try:
-            deliver(result)
-        except Exception:
-            pass  # delivery failure must not resurrect the job
 
 
 def start_backtest_job(ctx: CommandContext, *, days: int,
@@ -3405,7 +3484,10 @@ def start_backtest_job(ctx: CommandContext, *, days: int,
     """Start an async backtest job, or (None, reason) if one is running."""
     with _BACKTEST_LOCK:
         existing = _BACKTEST_JOBS.get("global")
-        if existing is not None and existing.status == "running":
+        # Slot held until delivery completes (conc4b): a done
+        # job still delivering owns it — starting the next run
+        # here delivered reports out of order.
+        if existing is not None:
             return None, "already running"
         out_dir = Path(ctx.reports_dir) if ctx.reports_dir else \
             Path.cwd() / "data" / "reports"

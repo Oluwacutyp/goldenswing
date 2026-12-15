@@ -46,6 +46,7 @@ the detector's backing-factor list.
 """
 from __future__ import annotations
 
+import copy
 import io
 import math
 from dataclasses import dataclass
@@ -2979,8 +2980,12 @@ def last_tv_error() -> str | None:
 
 
 def last_chart_provenance() -> dict | None:
-    """Resolver output of the most recent chart render."""
-    return _LAST_CHART_PROVENANCE
+    """Resolver output of the most recent chart render (a copy —
+    conc4c: handing out the module global let a caller mutate
+    what the runner journals, and aliased one render's record
+    into another reader's hands)."""
+    prov = _LAST_CHART_PROVENANCE
+    return copy.deepcopy(prov) if prov is not None else None
 
 
 def _chart_provenance(clocks, context, entry_study, *,

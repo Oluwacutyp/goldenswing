@@ -225,12 +225,29 @@ INDEX_CLOSED_CAP = 5000
 #: Legacy (pre-chain) records anchor the chain: the first
 #: chained record's prev is the hash of the last legacy line.
 _CHAIN_LOCKS: dict[str, threading.Lock] = {}
-_CHAIN_TAILS: dict[str, tuple[int, str]] = {}
+# key -> ((dev, ino, size, mtime_ns) fingerprint, tail ch)
+_CHAIN_TAILS: dict[str, tuple[tuple | None, str]] = {}
 _CHAIN_GUARD = threading.Lock()
 
 
+def _chain_key(path: Path) -> str:
+    # Canonical spelling (conc4a): relative/absolute/symlink
+    # spellings of one journal keyed DIFFERENT chain locks and
+    # tail caches, so concurrent instances forked the chain —
+    # state_io already canonicalized its append lock this way.
+    return str(Path(path).resolve())
+
+
+def _chain_fingerprint(path: Path):
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def _chain_lock_for(path: Path) -> threading.Lock:
-    key = str(path)
+    key = _chain_key(path)
     with _CHAIN_GUARD:
         lock = _CHAIN_LOCKS.get(key)
         if lock is None:
@@ -363,16 +380,14 @@ class TradeJournal:
             return self._append_chained(record)
 
     def _chain_prev(self) -> str:
-        key = str(self.path)
-        try:
-            size = self.path.stat().st_size
-        except OSError:
-            # Missing file, or a parent that is not a directory:
-            # size 0 here, the append itself then fails and is
-            # counted + named in _append_chained (battery8).
-            size = 0
+        key = _chain_key(self.path)
+        # Fingerprint, not size alone (conc4a): a same-size
+        # external replacement (quarantine+recreate, restore)
+        # kept the stale prev and forked the chain.
+        fingerprint = _chain_fingerprint(self.path)
+        size = fingerprint[2] if fingerprint else 0
         cached = _CHAIN_TAILS.get(key)
-        if cached is not None and cached[0] == size:
+        if cached is not None and cached[0] == fingerprint:
             return cached[1]
         prev = "0" * 16
         if size:
@@ -392,7 +407,7 @@ class TradeJournal:
                     prev = rec["ch"]
                 else:
                     prev = hashlib.sha256(last).hexdigest()[:16]
-        _CHAIN_TAILS[key] = (size, prev)
+        _CHAIN_TAILS[key] = (fingerprint, prev)
         return prev
 
     def _append_chained(self, record: dict) -> dict:
@@ -415,13 +430,10 @@ class TradeJournal:
             self.write_failures += 1
             self.last_write_error = (
                 f"{type(exc).__name__}: {exc}")
-            _CHAIN_TAILS.pop(str(self.path), None)
+            _CHAIN_TAILS.pop(_chain_key(self.path), None)
             raise
-        try:
-            size = self.path.stat().st_size
-        except OSError:
-            size = -1
-        _CHAIN_TAILS[str(self.path)] = (size, record["ch"])
+        _CHAIN_TAILS[_chain_key(self.path)] = (
+            _chain_fingerprint(self.path), record["ch"])
         return record
 
     def verify_chain(self) -> tuple[bool, int]:

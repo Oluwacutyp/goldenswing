@@ -30,6 +30,7 @@ connect 180s (the feed's connect retries with backoff).
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import subprocess
@@ -148,7 +149,14 @@ class _WorkerClient:
              "goldenswing.execution.mt5_worker"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=None, cwd=str(REPO_ROOT), env=env)
-        lines: queue.Queue = queue.Queue()
+        # Bounded (conc4b): stray worker prints accumulated in
+        # an unbounded queue between calls — a chatty worker
+        # grew parent memory for the process life.  A full
+        # queue backpressures the reader (and the pipe) instead
+        # of dropping lines: dropping could discard the reply
+        # a call is waiting for.  The next call drains strays
+        # on its way to its reply.
+        lines: queue.Queue = queue.Queue(maxsize=1024)
         self._proc = proc
         self._lines = lines
 
@@ -251,8 +259,14 @@ class _WorkerClient:
         mutates ``feed.cfg`` after connect).  EOF/timeout kills
         the worker and raises :class:`NativeCallKilled`; the
         worker respawns lazily on the next call."""
-        if timeout is None:
+        if timeout is None or isinstance(timeout, bool) \
+                or not isinstance(timeout, (int, float)) \
+                or not math.isfinite(timeout) or timeout <= 0:
+            # Junk timeout (conc4b): NaN raised out of
+            # queue.get, inf waited forever, <=0 killed a
+            # healthy worker.  The per-method bound stands.
             timeout = _TIMEOUTS.get(method, _DEFAULT_TIMEOUT)
+        timeout = min(float(timeout), 600.0)
         with self._lock:
             if feed_cfg is not None:
                 self._feed_cfg = feed_cfg
@@ -302,8 +316,31 @@ class _WorkerClient:
                 pass
 
     def stop(self) -> None:
-        """Terminate the worker (best-effort; tests + shutdown)."""
-        with self._lock:
+        """Terminate the worker (best-effort; tests + shutdown).
+
+        Shutdown with a call pending (conc4b): stop used to
+        queue behind the in-flight call's lock for up to its
+        full timeout (300s).  A pending call is unblocked by
+        terminating the worker under it — it surfaces as the
+        named NativeCallKilled EOF, never a silent hang.
+        """
+        if not self._lock.acquire(timeout=0.25):
+            proc = self._proc
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            # The killed call releases the lock as it raises;
+            # bounded wait, then kill harder and take it.
+            if not self._lock.acquire(timeout=10):
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                self._lock.acquire()
+        try:
             proc, self._proc = self._proc, None
             if proc is None:
                 return
@@ -315,6 +352,8 @@ class _WorkerClient:
                     proc.kill()
                 except Exception:  # noqa: BLE001, S110
                     pass
+        finally:
+            self._lock.release()
 
     @property
     def last_symbol(self) -> str | None:

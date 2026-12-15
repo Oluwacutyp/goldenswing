@@ -75,6 +75,8 @@ from pathlib import Path
 import pandas as pd
 
 from ..alerts.commands import (CommandContext, CommandResult,
+                               call_sender_once as
+                               _call_sender_once,
                                effective_owner_gate,
                                is_owner_callback)
 from ..alerts.model import send_failure_detail
@@ -338,6 +340,13 @@ class _CommandRWLock:
     runner state concurrently.  Writer-preference: a queued
     writer blocks new readers, so a read flood cannot starve
     a Confirm tap.  Re-entrant for the holding writer thread.
+
+    Conc4b: queued writers take the lock FIFO (notify_all
+    thundering let a later /pause overtake a queued Confirm),
+    and a ctx tracks its own enter/exit balance — a reused ctx
+    restored phantom readers from a stale upgrade count, and a
+    double-exit drove the reader count negative, wedging every
+    later writer for the process life.
     """
 
     def __init__(self) -> None:
@@ -346,30 +355,41 @@ class _CommandRWLock:
         self._reader_counts: dict[int, int] = {}
         self._writer: int | None = None
         self._writer_depth = 0
-        self._writers_waiting = 0
+        self._writer_queue: list[int] = []  # FIFO tickets (idents)
+
+    @property
+    def _writers_waiting(self) -> int:
+        return len(self._writer_queue)
 
     def read(self):
         lock = self
 
         class _Ctx:
+            def __init__(self):
+                self._entered: list[int] = []
+
             def __enter__(self):
                 ident = threading.get_ident()
                 with lock._cond:
                     while (lock._writer is not None
                            and lock._writer != ident) or (
-                               lock._writers_waiting
+                               lock._writer_queue
                                and lock._writer != ident
                                and ident not in lock._reader_counts):
                         lock._cond.wait()
                     lock._readers += 1
                     lock._reader_counts[ident] = \
                         lock._reader_counts.get(ident, 0) + 1
+                    self._entered.append(ident)
                 return self
 
             def __exit__(self, *exc):
                 ident = threading.get_ident()
                 with lock._cond:
-                    lock._readers -= 1
+                    if ident not in self._entered:
+                        return False  # double/foreign exit: no-op
+                    self._entered.remove(ident)
+                    lock._readers = max(0, lock._readers - 1)
                     left = lock._reader_counts.get(ident, 1) - 1
                     if left > 0:
                         lock._reader_counts[ident] = left
@@ -385,11 +405,15 @@ class _CommandRWLock:
         lock = self
 
         class _Ctx:
+            def __init__(self):
+                self._entered: list[tuple[int, int]] = []
+
             def __enter__(self):
                 ident = threading.get_ident()
                 with lock._cond:
                     if lock._writer == ident:
                         lock._writer_depth += 1
+                        self._entered.append((ident, 0))
                         return self
                     # Reader->writer upgrade (concurrency lane):
                     # a sole reader converts in place; with
@@ -408,34 +432,42 @@ class _CommandRWLock:
                         lock._reader_counts.pop(ident, None)
                         lock._writer = ident
                         lock._writer_depth = 1
-                        self._upgraded_reads = own_reads
+                        self._entered.append((ident, own_reads))
                         return self
-                    lock._writers_waiting += 1
+                    lock._writer_queue.append(ident)
                     try:
                         while (lock._writer is not None
-                               or lock._readers):
+                               or lock._readers
+                               or not lock._writer_queue
+                               or lock._writer_queue[0] != ident):
                             lock._cond.wait()
                     except BaseException:
                         # An interrupted wait must not fall
                         # through and seize the lock anyway.
-                        lock._writers_waiting -= 1
+                        if ident in lock._writer_queue:
+                            lock._writer_queue.remove(ident)
                         lock._cond.notify_all()
                         raise
-                    lock._writers_waiting -= 1
+                    lock._writer_queue.pop(0)
                     lock._writer = ident
                     lock._writer_depth = 1
+                    self._entered.append((ident, 0))
                 return self
 
             def __exit__(self, *exc):
                 ident = threading.get_ident()
                 with lock._cond:
+                    mine = [e for e in self._entered
+                            if e[0] == ident]
+                    if not mine or lock._writer != ident:
+                        return False  # double/foreign exit: no-op
+                    _ident, upgraded = mine[-1]
+                    self._entered.remove(mine[-1])
                     lock._writer_depth -= 1
                     if lock._writer_depth == 0:
                         lock._writer = None
                         # Restore the reads an upgrade converted,
                         # so the outer read ctx exits balanced.
-                        upgraded = getattr(
-                            self, "_upgraded_reads", 0)
                         if upgraded:
                             lock._readers += upgraded
                             lock._reader_counts[ident] = \
@@ -445,6 +477,7 @@ class _CommandRWLock:
                 return False
 
         return _Ctx()
+
 
 #: Commands whose handlers mutate runner/broker/config state or
 #: write files — dispatched as writers.  Every registered
@@ -486,6 +519,26 @@ def _runner_lock(runner, attr: str) -> threading.RLock:
                 lock = threading.RLock()
                 setattr(runner, attr, lock)
     return lock
+
+
+#: Conc4b backpressure: command workers are bounded.  One
+#: thread per slow command with no cap meant a burst of slow
+#: reads (or writers queued on the RW lock) spawned unbounded
+#: threads; past the cap the owner gets an honest busy reply
+#: instead of a silently queued-forever command.
+_MAX_COMMAND_WORKERS = 8
+
+
+def _command_worker_sem(runner) -> threading.BoundedSemaphore:
+    sem = getattr(runner, "_command_worker_sem", None)
+    if sem is None:
+        with _LOCK_CREATE_GUARD:
+            sem = getattr(runner, "_command_worker_sem", None)
+            if sem is None:
+                sem = threading.BoundedSemaphore(
+                    _MAX_COMMAND_WORKERS)
+                runner._command_worker_sem = sem
+    return sem
 
 
 #: Config lane (2026-12-12): every env/.env value is operator
@@ -33614,7 +33667,7 @@ class MT5Runner:
         from ..alerts.telegram import mirror_worthy
         _mirror = mirror_worthy(
             text, has_chart=bool(chart_png or chart_pngs))
-        for sender in self.senders:
+        for sender in list(self.senders):
             try:
                 if chart_pngs and hasattr(sender, "send_photo"):
                     # 3-PNG charts (owner order 2026-10-31): the
@@ -33623,37 +33676,27 @@ class MT5Runner:
                     _caps = [text, "H1 — context",
                              "Entry timeframe — entry"]
                     for _i, _panel_png in enumerate(chart_pngs):
-                        try:
-                            res = sender.send_photo(
-                                _panel_png,
-                                _caps[_i] if _i < len(_caps) else "",
-                                mirror=_mirror)
-                        except TypeError:
-                            res = sender.send_photo(
-                                _panel_png,
-                                _caps[_i] if _i < len(_caps) else "")
+                        res = _call_sender_once(
+                            sender.send_photo,
+                            (_panel_png,
+                             _caps[_i] if _i < len(_caps) else ""),
+                            {"mirror": _mirror})
                         if not getattr(res, "delivered", False):
                             self._note_tg_failure(
                                 f"alert photo {_i + 1} send failed: "
                                 f"{res.detail}")
                 elif chart_png and hasattr(sender, "send_photo"):
-                    try:
-                        res = sender.send_photo(chart_png, text,
-                                                mirror=_mirror)
-                    except TypeError:
-                        res = sender.send_photo(chart_png, text)
+                    res = _call_sender_once(
+                        sender.send_photo, (chart_png, text),
+                        {"mirror": _mirror})
                     if not getattr(res, "delivered", False):
                         self._note_tg_failure(
                             f"alert photo send failed: {res.detail}")
                 elif hasattr(sender, "send_text"):
-                    try:
-                        res = sender.send_text(
-                            text, reply_markup=reply_markup,
-                            mirror=_mirror)
-                    except TypeError:
-                        # Legacy sender without mirror support.
-                        res = sender.send_text(
-                            text, reply_markup=reply_markup)
+                    res = _call_sender_once(
+                        sender.send_text, (text,),
+                        {"reply_markup": reply_markup,
+                         "mirror": _mirror})
                     if not getattr(res, "delivered", False):
                         self._note_tg_failure(
                             f"alert send failed: {res.detail}")
@@ -33661,15 +33704,11 @@ class MT5Runner:
                     sender.send(text)
                 if html_path is not None and hasattr(sender,
                                                      "send_document"):
-                    try:
-                        res = sender.send_document(
-                            html_path,
-                            caption="Signal view — open in a browser, "
-                                    "switch timeframes",
-                            mirror=_mirror)
-                    except TypeError:
-                        # Legacy sender without caption support.
-                        res = sender.send_document(html_path)
+                    res = _call_sender_once(
+                        sender.send_document, (html_path,),
+                        {"caption": "Signal view — open in a "
+                                    "browser, switch timeframes",
+                         "mirror": _mirror})
                     if not getattr(res, "delivered", False):
                         self._note_tg_failure(
                             f"alert view send failed: {res.detail}")
@@ -33692,28 +33731,16 @@ class MT5Runner:
         """
         if reader_page is None:
             return
-        for sender in self.senders:
+        for sender in list(self.senders):
             try:
                 if not hasattr(sender, "send_document"):
                     continue
-                try:
-                    res = sender.send_document(
-                        reader_page,
-                        caption="Reader chart — Paul-shaped: bars + "
-                                "fib + trendlines + levels + volume "
-                                "+ RSI", mirror=True)
-                except TypeError:
-                    # Sender without mirror support: keep the
-                    # caption, drop only mirror.  Bare only
-                    # when caption itself is unsupported.
-                    try:
-                        res = sender.send_document(
-                            reader_page,
-                            caption="Reader chart — Paul-shaped: "
-                                    "bars + fib + trendlines + "
-                                    "levels + volume + RSI")
-                    except TypeError:
-                        res = sender.send_document(reader_page)
+                res = _call_sender_once(
+                    sender.send_document, (reader_page,),
+                    {"caption": "Reader chart — Paul-shaped: "
+                                "bars + fib + trendlines + levels "
+                                "+ volume + RSI",
+                     "mirror": True})
                 if not getattr(res, "delivered", False):
                     self._note_tg_failure(
                         f"reader chart send failed: {res.detail}")
@@ -34083,13 +34110,15 @@ class MT5Runner:
     def _sender_call(sender, verb, args, kwargs, chat_id=None):
         """One sender verb, targeted at ``chat_id`` when given.
 
-        Legacy senders without reply_markup/chat_id support fall
-        back by dropping reply_markup first; chat_id is dropped
-        ONLY when it names the sender's own configured chat —
-        dropping a different target would misdeliver the reply
-        (the recipient /start welcome landing in the owner's
-        chat), so that case raises instead and the caller
-        surfaces the failure.
+        Legacy senders without reply_markup/chat_id support get
+        only the kwargs their signature accepts — chosen BEFORE
+        the call (conc4b: catching TypeError and re-calling
+        resent a reply whose sender raised after delivering).
+        chat_id is dropped ONLY when it names the sender's own
+        configured chat — dropping a different target would
+        misdeliver the reply (the recipient /start welcome
+        landing in the owner's chat), so that case raises
+        before any send and the caller surfaces the failure.
         """
         fn = getattr(sender, verb)
         kw = dict(kwargs)
@@ -34097,26 +34126,15 @@ class MT5Runner:
             kw["chat_id"] = chat_id
         droppable_chat = chat_id is None or str(chat_id) == str(
             getattr(sender, "chat_id", chat_id))
-        attempts = [kw]
-        if droppable_chat and "chat_id" in kw:
-            attempts.append({k: v for k, v in kw.items()
-                             if k != "chat_id"})
-        attempts.append({k: v for k, v in kw.items()
-                         if k != "reply_markup"})
-        if droppable_chat:
-            attempts.append({k: v for k, v in kw.items()
-                             if k not in ("reply_markup",
-                                          "chat_id")})
-        last = None
-        for attempt in attempts:
-            try:
-                return fn(*args, **attempt)
-            except TypeError as exc:
-                last = exc
-        if not droppable_chat:
-            raise TypeError(
-                f"sender cannot target chat {chat_id}") from None
-        raise last
+        try:
+            return _call_sender_once(
+                fn, args, kw,
+                required=() if droppable_chat else ("chat_id",))
+        except TypeError as exc:
+            if not droppable_chat and "chat_id" in str(exc):
+                raise TypeError(
+                    f"sender cannot target chat {chat_id}") from None
+            raise
 
     def _reply_command(self, result, command=None,
                        chat_id=None) -> None:
@@ -35056,6 +35074,30 @@ class MT5Runner:
                     _log.debug("command dispatch failure note failed",
                                exc_info=True)
             return
+        sem = _command_worker_sem(self)
+        if not sem.acquire(blocking=False):
+            try:
+                self.journal.log_note(
+                    f"mt5: command {command} refused: "
+                    f"{_MAX_COMMAND_WORKERS} command workers busy")
+            except Exception:  # noqa: BLE001 - never breaks
+                _log.debug("busy-command note failed",
+                           exc_info=True)
+            try:
+                _msg = upd.get("message") or \
+                    upd.get("edited_message") or {}
+                _chat = (_msg.get("chat") or {}).get("id") \
+                    if isinstance(_msg, dict) else None
+                self._reply_command(
+                    CommandResult(
+                        text=f"{command} not run: busy — "
+                        f"{_MAX_COMMAND_WORKERS} commands already "
+                        "in flight. Send it again in a moment."),
+                    command=command, chat_id=_chat)
+            except Exception:  # noqa: BLE001 - never breaks
+                _log.debug("busy-command reply failed",
+                           exc_info=True)
+            return
         holder: dict = {}
         delivered = threading.Event()
         acked = [False]
@@ -35069,8 +35111,8 @@ class MT5Runner:
             # Concurrent sends already exist in production
             # (engine-thread alerts + poller replies); each
             # send is an independent Bot API call.
-            self._stamp_live_page_build()
             try:
+                self._stamp_live_page_build()
                 try:
                     _rw = _command_rw(self)
                     _ctx_lock = (_rw.write()
@@ -35085,8 +35127,12 @@ class MT5Runner:
                 latency = time.monotonic() - t0
                 recorder = getattr(self, "_command_latency", None)
                 if "error" in holder:
-                    record_latency(self.journal, recorder, command,
-                                   latency, "error")
+                    try:
+                        record_latency(self.journal, recorder,
+                                       command, latency, "error")
+                    except Exception:  # noqa: BLE001
+                        _log.debug("latency record failed",
+                                   exc_info=True)
                     try:
                         self.journal.log_note(
                             "mt5: command dispatch failed: "
@@ -35110,23 +35156,44 @@ class MT5Runner:
                     # returns (None, None) — gated out. (A known
                     # command from the owner always returns a
                     # result, even on failure.)
-                    record_latency(self.journal, recorder, command,
-                                   latency, "denied")
+                    try:
+                        record_latency(self.journal, recorder,
+                                       command, latency, "denied")
+                    except Exception:  # noqa: BLE001
+                        _log.debug("latency record failed",
+                                   exc_info=True)
                     return
-                record_latency(
-                    self.journal, recorder, command, latency,
-                    "acked_then_answered" if acked[0] else "answered")
+                try:
+                    record_latency(
+                        self.journal, recorder, command, latency,
+                        "acked_then_answered" if acked[0]
+                        else "answered")
+                except Exception:  # noqa: BLE001
+                    _log.debug("latency record failed",
+                               exc_info=True)
                 self._reply_command(
                     result, command=command,
                     chat_id=holder.get("chat_id"))
+            except Exception as exc:  # noqa: BLE001 - a reply /
+                # latency failure must not die as a bare thread
+                # exception with the owner hearing silence.
+                try:
+                    self.journal.log_note(
+                        f"mt5: command reply failed for "
+                        f"{command}: {type(exc).__name__}: {exc}")
+                except Exception:  # noqa: BLE001 - never breaks
+                    _log.debug("reply-failure note failed",
+                               exc_info=True)
             finally:
                 delivered.set()
+                sem.release()
 
         worker = threading.Thread(target=_run, daemon=True,
                                   name="goldenswing-command")
         try:
             worker.start()
         except Exception as exc:  # noqa: BLE001 - honest reply
+            sem.release()
             # The offset already advanced past this update: a
             # spawn failure must answer, never eat the command.
             try:
@@ -35324,12 +35391,13 @@ class MT5Runner:
             self._report_first_poll()
             return
         self._record_poll_success()
-        updates = res.get("result", []) or []
-        if not isinstance(updates, list):
-            updates = []
-        updates = [u for u in updates if isinstance(u, dict)
-                   and isinstance(u.get("update_id"), int)
-                   and not isinstance(u.get("update_id"), bool)]
+        # Conc4b: sorted, deduped, already-confirmed ids
+        # dropped, batch capped — a duplicate/out-of-order
+        # batch must never dispatch a command twice or rewind
+        # the offset into redelivery.
+        from ..alerts.commands import normalize_updates
+        updates = normalize_updates(
+            res.get("result", []) or [], self._tg_offset)
         self._count_poll(len(updates))
         self._report_first_poll(len(updates))
         if not self._tg_synced:
@@ -35346,7 +35414,8 @@ class MT5Runner:
             fresh = [u for u in updates
                      if not self._tg_update_is_stale(u)]
             for upd in stale:
-                self._tg_offset = int(upd["update_id"]) + 1
+                self._tg_offset = max(
+                    self._tg_offset, int(upd["update_id"]) + 1)
             if stale:
                 self.journal.log_note(
                     "mt5: telegram sync: drained "
@@ -35367,7 +35436,8 @@ class MT5Runner:
         router = self._get_command_router()
         ctx = self._command_context()
         for upd in updates:
-            self._tg_offset = int(upd["update_id"]) + 1
+            self._tg_offset = max(
+                self._tg_offset, int(upd["update_id"]) + 1)
             if upd.get("callback_query") is not None:
                 # Button taps share THIS poller (one getUpdates
                 # consumer only — never a second poller).
