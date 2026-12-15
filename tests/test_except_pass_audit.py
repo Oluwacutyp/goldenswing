@@ -207,7 +207,9 @@ def test_except_pass_census_is_the_benign_set_only():
     # reason-carrying, verified below.
     # 43 on df0982f (battery14): +1 reason-carrying guard from
     # lanes since battery12, verified reasoned below.
-    assert len(sites) == 43
+    # 44 on d9875de (battery31): +1 reason-carrying guard,
+    # verified reasoned below.
+    assert len(sites) == 44
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

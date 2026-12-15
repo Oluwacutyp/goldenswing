@@ -1695,7 +1695,11 @@ def _list_wmic_processes(run):
                            f"(rc={getattr(res, 'returncode', 1)})")
     except Exception as exc:  # noqa: BLE001 - report, never raise
         return [], f"wmic enumeration failed: {exc}"
-    return [], "wmic enumeration returned nothing usable"
+    # rc!=0 with no rows: wmic answered unavailable (absent/
+    # deprecated on modern Windows) — the documented CIM-only
+    # shape, not a partial table.  An exception (spawn failure)
+    # or rows+failure above stays degraded/partial.
+    return [], ""
 
 
 def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
@@ -1720,12 +1724,13 @@ def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
         res = run(_PS_LIST)
         cim = _parse_cim_json_rows(getattr(res, "stdout", "") or "")
         rows = cim
-        if getattr(res, "returncode", 1) != 0:
+        # rc!=0 WITH rows: degraded/partial.  rc!=0 with no
+        # rows: answered unavailable, like wmic — single-source
+        # table, not partial.
+        if getattr(res, "returncode", 1) != 0 and cim:
             errors.append(
                 "powershell enumeration degraded "
-                f"(rc={getattr(res, 'returncode', 1)})"
-                if cim else
-                "powershell enumeration returned nothing usable")
+                f"(rc={getattr(res, 'returncode', 1)})")
     except Exception as exc:  # noqa: BLE001 - fall through to wmic
         errors.append(f"powershell enumeration failed: {exc}")
     wmic_rows, wmic_err = _list_wmic_processes(run)

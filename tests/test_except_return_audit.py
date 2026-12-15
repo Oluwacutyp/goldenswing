@@ -224,7 +224,9 @@ def test_except_return_census():
     # statement (64 -> 65) + one surfacing multi-statement
     # (90 -> 91); bare-raise (7) and break (0) unchanged, and
     # the reason/surface assertions below verify every one.
-    assert len(ending) == 170
+    # 172 on d9875de (battery31): +2 net ending handlers,
+    # reason/surface assertions below verify every one.
+    assert len(ending) == 172
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1

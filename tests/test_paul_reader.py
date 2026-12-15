@@ -889,9 +889,9 @@ class _LegacyDocSender:
     def __init__(self):
         self.docs: list = []
 
-    def send_document(self, path, caption=None):
-        if caption is not None:
-            raise TypeError("no caption support")
+    def send_document(self, path):
+        # Real legacy shape: no caption parameter at all — the
+        # signature-filtered sender call drops caption/mirror.
         self.docs.append(path)
         return _NS(delivered=True)
 

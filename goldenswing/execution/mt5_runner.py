@@ -33680,7 +33680,7 @@ class MT5Runner:
             except BaseException:
                 try:
                     os.unlink(tmp)
-                except OSError:
+                except OSError:  # tmp already gone; original raises
                     pass
                 raise
         except Exception:  # noqa: BLE001 - heartbeat never breaks run

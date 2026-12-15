@@ -31,8 +31,7 @@ def test_signal_documents_mirror_to_recipients():
 
     from goldenswing.execution import mt5_runner
     src = inspect.getsource(mt5_runner.MT5Runner._send_alert)
-    assert "send_document(\n                            html_path" in src \
-        or "mirror=_mirror" in src.split("html_path")[1]
+    assert '"mirror": _mirror' in src.rsplit("send_document", 1)[1]
     src2 = inspect.getsource(
         mt5_runner.MT5Runner._send_reader_chart_page)
-    assert "mirror=True" in src2
+    assert '"mirror": True' in src2
