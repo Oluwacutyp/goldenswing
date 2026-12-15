@@ -83,13 +83,15 @@ def test_gate_degenerate_config_and_clock():
         loss_cooldown_sec=NAN, fingerprint_ttl_sec=NAN,
         max_daily_trades=NAN))
     g.record_open(1000.0, "fp", trigger_key="t1")
+    # size4: present-but-unreadable cap reads as 1 (tightest), not
+    # unlimited — cap refusal precedes duplicate.
     assert g.check_new_entry(1001.0, "fp", trigger_key="t1") \
-        == (False, "duplicate")
+        == (False, "cap_daily")
     g.record_close(1002.0, False)
-    assert g.check_new_entry(1003.0, "fp2") == (False, "cooldown")
+    assert g.check_new_entry(1003.0, "fp2") == (False, "cap_daily")
     assert g.check_new_entry(NAN, "fp") == (False, "bad_clock")
-    g.record_close(NAN, True)  # ignored, cooldown stands
-    assert g.check_new_entry(1004.0, "fp3") == (False, "cooldown")
+    g.record_close(NAN, True)  # ignored, cap stands
+    assert g.check_new_entry(1004.0, "fp3") == (False, "cap_daily")
 
 
 def test_session_friday_fingerprint_degenerate():

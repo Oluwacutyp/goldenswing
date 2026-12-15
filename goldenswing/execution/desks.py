@@ -130,6 +130,15 @@ _SWING_N = 3
 #: evidence (10**400 overflowed float(); 1e308 fabricated inf
 #: range_pos and 309-digit renders).
 _PRICE_MAX = 1e15
+#: Below this a price/ATR is corrupt evidence, not a measurement
+#: (size4 slice B: a 1e-300 price universe planned/proposed LOW;
+#: gold prices and ATRs sit orders of magnitude above it).
+_PRICE_MIN = 1e-6
+#: A stop closer than this fraction of the entry price is
+#: sub-tick geometry: sizing divides by the stop distance, so
+#: an epsilon stop mints an astronomical size (size4 slice B:
+#: dist 1e-9 at 4300 sized 5e10 units on a 0.5% risk budget).
+_STOP_REL_MIN = 1e-6
 _R_MAX = 1e6
 
 
@@ -149,7 +158,8 @@ def _fin(v) -> float | None:
 
 def _pos(v) -> float | None:
     f = _fin(v)
-    return f if f is not None and 0 < f <= _PRICE_MAX else None
+    return f if f is not None \
+        and _PRICE_MIN <= f <= _PRICE_MAX else None
 
 
 def _sub(state: dict | None, key: str) -> dict:
@@ -215,7 +225,12 @@ def desk_risk_cap(kelly_fraction: float, risk_pct: float) -> float:
     vals = []
     for v in (kelly_fraction, risk_pct):
         f = _fin(v)  # exact: "0.003"/b"0.003"/10**400 absent
-        if f is None or f <= 0:
+        # A fraction of bankroll above 1 is impossible evidence
+        # (a forged winrate > 1 upstream): it caps at zero, it
+        # does not mint the maximum desk size (size4 slice B:
+        # kelly=5 and kelly=1e308 both returned the 0.5% cap;
+        # size_for_trade already refuses risk_pct > 1).
+        if f is None or f <= 0 or f > 1:
             return 0.0
         vals.append(f)
     return min(vals[0], DESK_RISK_CAP, vals[1])
@@ -281,10 +296,34 @@ class DeskStats:
     wins: int = 0
     sum_r: float = 0.0
 
+    def __post_init__(self) -> None:
+        self._sanitize()
+
+    def _sanitize(self) -> None:
+        """A forged/corrupt aggregate resets to empty: wins > n
+        fabricated a winrate above 1 for Kelly, a NaN/inf sum_r
+        poisoned expectancy forever, and junk types crashed
+        record_close (size4 slice B).  Consistency: counts are
+        bounded integers, wins <= n, |sum_r| within what n
+        bounded-R trades can sum to, and the sign agrees with
+        an all-win / no-win history."""
+        n, wins, sum_r = _fin(self.n), _fin(self.wins), _fin(self.sum_r)
+        ok = (n is not None and wins is not None and sum_r is not None
+              and n == int(n) and wins == int(wins)
+              and 0 <= wins <= n <= 10 ** 9
+              and abs(sum_r) <= min(1e12, n * _R_MAX)
+              and not (n > 0 and wins == n and sum_r <= 0)
+              and not (n > 0 and wins == 0 and sum_r > 0))
+        if ok:
+            self.n, self.wins, self.sum_r = int(n), int(wins), sum_r
+        else:
+            self.n, self.wins, self.sum_r = 0, 0, 0.0
+
     def record_close(self, r: float) -> None:
         f = _fin(r)
         if f is None or abs(f) > _R_MAX:
             return  # corrupt/absurd R absent, never inf sum_r
+        self._sanitize()  # mutation after construction revalidates
         self.n += 1
         if f > 0:
             self.wins += 1
@@ -487,8 +526,12 @@ def _build_plan(desk: str, direction: int, price: float, sl: float,
         return DeskEvaluation(
             None, "desk geometry unreadable — no plan")
     risk = abs(price - sl)
-    if not math.isfinite(risk) or risk <= 0:
-        return DeskEvaluation(None, "desk stop at the entry — no risk")
+    if not math.isfinite(risk) or risk < price * _STOP_REL_MIN:
+        # Sub-tick stop (epsilon ATR clamped the stop onto the
+        # entry): sizing divides by this distance, so the plan
+        # would mint an astronomical size — no plan.
+        return DeskEvaluation(
+            None, "desk stop sub-tick from the entry — no plan")
     tp = price + direction * geo["fallback_rr"] * risk
     tag = "rr"
     pool = _nearest_pool(situation, geo["target_tfs"], direction,

@@ -56,12 +56,27 @@ XAUUSD_OZ_PER_LOT = 100.0
 HALT_ALLOWANCE_PCT = 0.15
 FIXED_LOTS_EQUITY_PCT = 0.10
 UNREALISTIC_TARGET_PCT = 0.50
-FAST_GROWTH_MODES = {"FAST_GROWTH", "FIXED_LOTS"}
+FAST_GROWTH_MODES = frozenset({"FAST_GROWTH", "FIXED_LOTS"})
+
+
+def _finite(v) -> bool:
+    """Finite real number, OverflowError-safe: math.isfinite
+    itself raises on a huge int (10**400), which crashed the
+    shield checks below instead of skipping (size4a)."""
+    try:
+        return isinstance(v, (int, float)) \
+            and not isinstance(v, bool) and math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def min_lot_risk(sl_distance: float) -> float:
-    """$ risk of the minimum 0.01-lot order at this SL."""
-    return MIN_LOT * abs(sl_distance) * XAUUSD_OZ_PER_LOT
+    """$ risk of the minimum 0.01-lot order at this SL.
+    Unreadable distance is inf risk — never a crash, never a
+    small number a caller could size against (size4a)."""
+    if not _finite(sl_distance):
+        return float("inf")
+    return MIN_LOT * abs(float(sl_distance)) * XAUUSD_OZ_PER_LOT
 
 
 def evaluate_min_lot(*, sl_distance: float, target_risk: float,
@@ -79,28 +94,37 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     # Non-finite inputs skip: NaN equity previously read as
     # pct=NaN, exceeds_allowance=False and ACCEPTED the minimum
     # against an unreadable account.
-    mode = str(mode or "").upper()
+    try:
+        # strip: " fixed_lots " (config whitespace) previously
+        # missed FAST_GROWTH_MODES and bypassed the one-trade
+        # guard; a forged mode whose __str__ raises crashed the
+        # order path instead of skipping (size4a).
+        mode = str(mode or "").strip().upper()
+    except Exception:  # noqa: BLE001 - unreadable mode skips below
+        mode = None
     # Margin/open-trade reads are part of the shield: a NaN free
     # margin previously compared False against every threshold
     # and ACCEPTED with the shield unreadable; NaN open_trades
     # bypassed the one-trade fast-growth guard; lowercase mode
-    # bypassed both (sizing lane 2026-12-13).
-    _shield_bad = any(
-        v is not None and (isinstance(v, bool)
-                           or not isinstance(v, (int, float))
-                           or not math.isfinite(v) or v < 0)
+    # bypassed both (sizing lane 2026-12-13).  open_trades is
+    # validated in EVERY mode: the one-trade check below
+    # evaluates `open_trades >= 1` before the mode test, so a
+    # None/str count crashed even in PERCENT mode (size4a).
+    # _finite, never bare math.isfinite: a huge-int read
+    # (10**400) raised OverflowError inside the shield.
+    _shield_bad = mode is None or any(
+        v is not None and (not _finite(v) or float(v) < 0)
         for v in (free_margin, margin_required)) or (
-        mode in FAST_GROWTH_MODES and (
-            isinstance(open_trades, bool)
-            or not isinstance(open_trades, int) or open_trades < 0))
+        isinstance(open_trades, bool)
+        or not isinstance(open_trades, int) or open_trades < 0)
     if _shield_bad or not all(
-            isinstance(v, (int, float)) and not isinstance(v, bool)
-            and math.isfinite(v)
+            _finite(v)
             for v in (sl_distance, target_risk, equity)) \
-            or equity <= 0 or sl_distance <= 0 or target_risk < 0:
+            or float(equity) <= 0 or float(sl_distance) <= 0 \
+            or float(target_risk) < 0:
         return {"decision": "skip", "lots": 0.0, "min_risk": 0.0,
                 "min_risk_pct": float("inf"),
-                "target_risk": target_risk, "mode": mode,
+                "target_risk": target_risk, "mode": mode or "",
                 "guards": {"max_trades": 1, "no_layering": True,
                            "no_scaling_in": True,
                            "margin_shield": True},
@@ -109,6 +133,16 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                 "exceeds_halt_allowance": False,
                 "log": "margin shield: account read unreadable "
                        "(non-finite/nonpositive equity)"}
+    # Plain floats from here: a float subclass with lying
+    # comparisons must not steer the shield (size4a).
+    sl_distance, target_risk, equity = (float(sl_distance),
+                                        float(target_risk),
+                                        float(equity))
+    open_trades = int(open_trades)
+    free_margin = (None if free_margin is None
+                   else float(free_margin))
+    margin_required = (None if margin_required is None
+                       else float(margin_required))
     min_risk = min_lot_risk(sl_distance)
     pct = (min_risk / equity) if equity > 0 else float("inf")
     target_pct = (target_risk / equity) if equity > 0 else 0.0
@@ -149,6 +183,17 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
                         f"insufficient for min lot risk "
                         f"(${free_margin:.2f} < "
                         f"${min_risk:.2f})")}
+    if margin_required is not None and margin_required > 0 \
+            and free_margin is None:
+        # Required margin known, free margin unknown: the
+        # shield cannot verify cover — a partial margin read
+        # previously accepted unverified (size4a).  Both
+        # unknown stays the established no-read accept.
+        return {**base, "decision": "skip", "lots": 0.0,
+                "log": ("margin shield: free margin unknown "
+                        "against margin required "
+                        f"${margin_required:.2f} — cover "
+                        "unverifiable")}
     if margin_required is not None and free_margin is not None \
             and free_margin < margin_required:
         return {**base, "decision": "skip", "lots": 0.0,
@@ -183,19 +228,35 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
 
 
 def describe_min_lot(decision: dict, *, equity: float) -> str:
-    """One /status line for the min-lot decision."""
-    if not decision:
+    """One /status line for the min-lot decision.  A forged or
+    partial decision dict (persisted status state) renders
+    n/a — never a KeyError/format crash on the status path
+    (size4a; callers also guard, this is the pure layer)."""
+    if not isinstance(decision, dict) or not decision \
+            or not _finite(equity):
+        return "Risk: min lot n/a"
+    min_risk = decision.get("min_risk")
+    if not _finite(min_risk) and min_risk != float("inf"):
         return "Risk: min lot n/a"
     if decision.get("decision") == "skip":
+        log = decision.get("log")
         return (f"SKIP: min lot risk "
-                f"${decision['min_risk']:.2f} — "
-                f"{decision['log']}")
+                f"${float(min_risk):.2f} — "
+                f"{log if isinstance(log, str) else 'skipped'}")
+    pct = decision.get("min_risk_pct")
+    target = decision.get("target_risk")
+    mode = decision.get("mode")
+    if decision.get("decision") != "accept" \
+            or not _finite(target) \
+            or not isinstance(mode, str) \
+            or not (_finite(pct) or pct == float("inf")):
+        return "Risk: min lot n/a"
     line = (f"Risk: min lot 0.01 risks "
-            f"${decision['min_risk']:.2f} "
-            f"({decision['min_risk_pct'] * 100:.0f}% equity "
-            f"${equity:.2f}), target "
-            f"${decision['target_risk']:.2f}, mode "
-            f"{decision['mode']}, margin shield ON, max 1 trade")
+            f"${float(min_risk):.2f} "
+            f"({float(pct) * 100:.0f}% equity "
+            f"${float(equity):.2f}), target "
+            f"${float(target):.2f}, mode "
+            f"{mode}, margin shield ON, max 1 trade")
     if decision.get("exceeds_halt_allowance"):
         line += (" — exceeds the 15% halt allowance "
                  "(halt bounds further trading, not this loss)")

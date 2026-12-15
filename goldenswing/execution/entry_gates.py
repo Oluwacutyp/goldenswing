@@ -17,6 +17,7 @@ Also in this module (same order path, same pure-function shape):
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 from dataclasses import dataclass, field
@@ -63,9 +64,21 @@ def _finite_nonneg(value, default: float) -> float:
         return default
     try:
         v = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001 - hostile __float__
         return default
     return v if math.isfinite(v) and v >= 0 else default
+
+
+_MISSING = object()
+
+
+def _cfg_field(cfg, name):
+    """Config field or _MISSING; a raising property is present-
+    but-unreadable (None), never an AttributeError (size4c)."""
+    try:
+        return getattr(cfg, name, _MISSING)
+    except Exception:  # noqa: BLE001 - unreadable config field
+        return None
 
 
 def _cap_value(value) -> int:
@@ -73,10 +86,31 @@ def _cap_value(value) -> int:
     setting, so a fractional cap must never TRUNCATE to it —
     max_daily_trades=0.5/0.9 int()-truncated to 0 and silently
     disabled the cap (exec3).  A positive fractional cap rounds
-    UP to the next whole trade (the nearest enforceable cap);
-    unreadable/negative values fall back to the 0 default."""
-    v = _finite_nonneg(value, 0.0)
+    UP to the next whole trade (the nearest enforceable cap).
+    A PRESENT but unreadable cap (NaN/inf/negative/bool/str)
+    is not the owner's explicit 0: it fell back to unlimited
+    and the cap silently vanished (size4c) — it now reads as
+    the tightest enforceable cap, 1.  Only a missing field
+    (object() config) keeps the unlimited default."""
+    if value is _MISSING:
+        return 0
+    if isinstance(value, (bool, str, bytes)):
+        return 1
+    try:
+        v = float(value)
+    except Exception:  # noqa: BLE001 - unreadable cap
+        return 1
+    if not math.isfinite(v) or v < 0:
+        return 1
     return math.ceil(v) if v > 0 else 0
+
+
+def _cooldown_value(value, default: float,
+                    unreadable: float) -> float:
+    if value is _MISSING:
+        return default
+    v = _finite_nonneg(value, -1.0)
+    return v if v >= 0 else unreadable
 
 
 def _sanitize_config(cfg) -> EntryGateConfig:
@@ -86,20 +120,35 @@ def _sanitize_config(cfg) -> EntryGateConfig:
     (EntryGate(object())) reads as all-defaults via getattr,
     never an AttributeError in the order path (exec3)."""
     d = EntryGateConfig()
-    ttl = _finite_nonneg(getattr(cfg, "fingerprint_ttl_sec", None),
-                         d.fingerprint_ttl_sec)
+    _ttl_raw = _cfg_field(cfg, "fingerprint_ttl_sec")
+    ttl = _finite_nonneg(
+        None if _ttl_raw is _MISSING else _ttl_raw,
+        d.fingerprint_ttl_sec)
     return EntryGateConfig(
         max_daily_trades=_cap_value(
-            getattr(cfg, "max_daily_trades", None)),
+            _cfg_field(cfg, "max_daily_trades")),
         max_hourly_trades=_cap_value(
-            getattr(cfg, "max_hourly_trades", None)),
-        loss_cooldown_sec=_finite_nonneg(
-            getattr(cfg, "loss_cooldown_sec", None),
-            d.loss_cooldown_sec),
-        win_cooldown_sec=_finite_nonneg(
-            getattr(cfg, "win_cooldown_sec", None),
-            d.win_cooldown_sec),
-        fingerprint_ttl_sec=ttl if ttl > 0 else d.fingerprint_ttl_sec)
+            _cfg_field(cfg, "max_hourly_trades")),
+        loss_cooldown_sec=_cooldown_value(
+            _cfg_field(cfg, "loss_cooldown_sec"),
+            d.loss_cooldown_sec, d.loss_cooldown_sec),
+        # Present-but-unreadable win cooldown read as the 0s
+        # default — immediate re-entry after a win (size4c);
+        # unreadable takes the loss cooldown, the safe side.
+        win_cooldown_sec=_cooldown_value(
+            _cfg_field(cfg, "win_cooldown_sec"),
+            d.win_cooldown_sec, d.loss_cooldown_sec),
+        # TTL is retention hygiene: cap it so a huge finite TTL
+        # cannot retain fingerprints (memory) forever.
+        fingerprint_ttl_sec=min(ttl, 7 * 86400.0)
+        if ttl > 0 else d.fingerprint_ttl_sec)
+
+
+def _bounded_identity(text: str) -> str:
+    if len(text) <= 1024:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", "replace"))
+    return f"{text[:1000]}#{digest.hexdigest()[:16]}"
 
 
 def _identity_key(value) -> str:
@@ -107,11 +156,15 @@ def _identity_key(value) -> str:
     record and check sides: record str()-coerced trigger_key=456
     to "456" while check looked up the raw int, so a type-mismatched
     re-fire bypassed dedup; an unhashable fingerprint/trigger
-    raised TypeError (exec3).  Empty/None is identity-less ("")."""
-    if not value:
+    raised TypeError (exec3).  Empty/None is identity-less ("").
+    No truthiness test on the raw value (size4c: a hostile
+    __bool__ raised into the order path), and stored identities
+    are length-bounded with a digest suffix so distinct huge
+    identities stay distinct without unbounded memory."""
+    if value is None or (isinstance(value, str) and not value):
         return ""
     try:
-        return str(value)
+        return _bounded_identity(str(value))
     except Exception:  # noqa: BLE001 - unreadable identity
         return f"<unreadable:{type(value).__name__}>"
 
@@ -120,7 +173,7 @@ def _fingerprint_key(value) -> str:
     if value is None:
         return ""
     try:
-        return str(value)
+        return _bounded_identity(str(value))
     except Exception:  # noqa: BLE001 - unreadable identity
         return f"<unreadable:{type(value).__name__}>"
 
@@ -163,7 +216,8 @@ class EntryGate:
 
     def __init__(self, cfg: EntryGateConfig | None = None, *,
                  clock=None):
-        self.cfg = _sanitize_config(cfg or EntryGateConfig())
+        self.cfg = _sanitize_config(
+            cfg if cfg is not None else EntryGateConfig())
         self._clock = clock or time.time
         self._day_counts: dict[str, int] = {}
         self._hour_counts: dict[str, int] = {}
@@ -311,12 +365,24 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
             return "invalid"
         try:
             f = float(v)
-        except (TypeError, ValueError, OverflowError):
+        except Exception:  # noqa: BLE001 - hostile __float__
             return "invalid"
-        return f"{f:.2f}" if math.isfinite(f) and f > 0 else "invalid"
-    d = direction if direction in (1, -1) \
-        and not isinstance(direction, bool) else 0
-    return f"{playbook}:{d:+d}:{_lvl(entry_ref)}:{_lvl(invalidation)}"
+        return f"{f:.2f}" if math.isfinite(f) \
+            and 1e-4 <= f <= 1e7 else "invalid"
+    # Exact int direction (size4c: a hostile __eq__ raised on
+    # `direction in (1, -1)`; 1.0 read as BUY via ==).
+    d = 0
+    if not isinstance(direction, bool) \
+            and not isinstance(direction, float):
+        try:
+            import operator
+            iv = int(operator.index(direction))
+            d = iv if iv in (1, -1) else 0
+        except Exception:  # noqa: BLE001 - not an exact int
+            d = 0
+    name = playbook if isinstance(playbook, str) \
+        and 0 < len(playbook) <= 128 else "invalid"
+    return f"{name}:{d:+d}:{_lvl(entry_ref)}:{_lvl(invalidation)}"
 
 
 # ------------------------------------------------------------ session / friday
@@ -325,26 +391,37 @@ def session_multiplier(
         multipliers: dict[str, float] | None = None) -> float:
     """Size multiplier for the session ``now`` falls in (DST-aware
     session names from ``reader.session_timeframes``).  Unknown
-    sessions and missing map entries default to 1.0 (no-op); a
+    sessions default to 1.0 (no-op); a missing map entry never
+    sizes above 1.0 or above the session default (size4c); a
     SUPPLIED-but-unreadable multiplier for a known session falls
     back to that session's default — junk for "off" previously
     read 1.0, oversizing against the 0.7 off-hours default
     (exec3)."""
     table = multipliers if isinstance(multipliers, dict) \
         else DEFAULT_SESSION_MULTIPLIERS
+    if not isinstance(now, datetime):
+        return 1.0  # unreadable clock: pinned no-op (exec2)
     try:
         session, _kz = session_of(now)
     except Exception:
         return 1.0
-    if session not in table:
-        return 1.0
     fallback = DEFAULT_SESSION_MULTIPLIERS.get(session, 1.0)
-    raw_mult = table[session]
+    try:
+        present = session in table
+        raw_mult = table[session] if present else None
+    except Exception:  # noqa: BLE001 - hostile mapping
+        return min(fallback, 1.0)
+    if not present:
+        # Missing entry in a supplied map (size4c): read as the
+        # 1.0 no-op even off-hours, oversizing against the 0.7
+        # default.  Never above 1.0 on a missing entry, never
+        # above the session default when that is tighter.
+        return min(fallback, 1.0)
     if isinstance(raw_mult, (bool, str, bytes)):
         return fallback
     try:
         mult = float(raw_mult)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001 - hostile __float__
         return fallback
     return min(mult, 2.0) if math.isfinite(mult) and mult >= 0 \
         else fallback
@@ -381,9 +458,13 @@ def is_friday_close(now: datetime,
         ts = ts.astimezone(ZoneInfo("America/New_York"))
     except Exception:  # noqa: BLE001 — degenerate clock, closed
         return True
-    hour = close_hour if isinstance(close_hour, int) \
-        and not isinstance(close_hour, bool) \
-        and 0 <= close_hour <= 23 else DEFAULT_FRIDAY_CLOSE_HOUR
+    try:
+        hour = close_hour if isinstance(close_hour, int) \
+            and not isinstance(close_hour, bool) \
+            and 0 <= close_hour <= 23 \
+            else DEFAULT_FRIDAY_CLOSE_HOUR
+    except Exception:  # noqa: BLE001 - hostile int subclass
+        hour = DEFAULT_FRIDAY_CLOSE_HOUR
     from datetime import time as _time, timedelta as _td
     day = ts.date()
     try:

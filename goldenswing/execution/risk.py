@@ -87,7 +87,7 @@ def _count_value(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
-        return v if v >= 0 else None
+        return int(v) if int(v) >= 0 else None
     if isinstance(v, float) and math.isfinite(v) and v >= 0 \
             and v == int(v):
         return int(v)
@@ -127,9 +127,11 @@ class SymbolSpec:
         if not all(_finite_num(v)
                    for v in (stop_distance, self.tick_size,
                              self.tick_value)) \
-                or self.tick_size <= 0 or self.tick_value <= 0:
+                or float(self.tick_size) <= 0 \
+                or float(self.tick_value) <= 0:
             return 0.0
-        out = abs(stop_distance) / self.tick_size * self.tick_value
+        out = abs(float(stop_distance)) / float(self.tick_size) \
+            * float(self.tick_value)
         return out if math.isfinite(out) else 0.0
 
     def money_for_move(self, distance: float, volume: float) -> float:
@@ -137,10 +139,12 @@ class SymbolSpec:
         if not all(_finite_num(v)
                    for v in (distance, volume, self.tick_size,
                              self.tick_value)) \
-                or self.tick_size <= 0 or self.tick_value <= 0 \
-                or volume < 0:
+                or float(self.tick_size) <= 0 \
+                or float(self.tick_value) <= 0 \
+                or float(volume) < 0:
             return 0.0
-        out = abs(distance) / self.tick_size * self.tick_value * volume
+        out = abs(float(distance)) / float(self.tick_size) \
+            * float(self.tick_value) * float(volume)
         return out if math.isfinite(out) else 0.0
 
 
@@ -166,7 +170,9 @@ class SizingResult:
 
     @property
     def ok(self) -> bool:
-        return self.lots > 0
+        # Forged lots ("x"/NaN) read not-ok, never a crash or a
+        # NaN comparison leaking downstream (size4a).
+        return _finite_num(self.lots) and float(self.lots) > 0
 
 
 def size_position(*, balance: float, risk_pct: float, entry: float,
@@ -186,18 +192,36 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     # refused with a reason — never an AttributeError in the
     # order path (exec3).  Fields read via getattr so a
     # duck-typed spec with the same fields still sizes.
-    tick_value = getattr(spec, "tick_value", None)
-    tick_size = getattr(spec, "tick_size", None)
-    volume_min = getattr(spec, "volume_min", None)
-    volume_max = getattr(spec, "volume_max", None)
-    volume_step = getattr(spec, "volume_step", None)
-    spec_name = getattr(spec, "name", None) or "unknown"
+    try:
+        tick_value = getattr(spec, "tick_value", None)
+        tick_size = getattr(spec, "tick_size", None)
+        volume_min = getattr(spec, "volume_min", None)
+        volume_max = getattr(spec, "volume_max", None)
+        volume_step = getattr(spec, "volume_step", None)
+        raw_name = getattr(spec, "name", None)
+    except Exception:  # noqa: BLE001 - raising property = unreadable spec
+        return SizingResult(0.0, 0.0, "unreadable symbol spec refused")
+    try:
+        # A name whose __str__/__format__ raises crashed the
+        # refusal reason itself; cap length so a forged name
+        # cannot bloat the order-path log (size4a).
+        spec_name = str(raw_name)[:64] if raw_name else "unknown"
+    except Exception:  # noqa: BLE001
+        spec_name = "unknown"
     if not all(_finite_num(v)
                for v in (balance, risk_pct, entry, stop,
                          tick_value, tick_size,
                          volume_min, volume_max,
                          volume_step)):
         return SizingResult(0.0, 0.0, "non-finite sizing input refused")
+    # Plain floats from here: float subclasses with lying
+    # comparisons must not steer the guards below (size4a).
+    balance, risk_pct, entry, stop = (float(balance), float(risk_pct),
+                                      float(entry), float(stop))
+    tick_value, tick_size = float(tick_value), float(tick_size)
+    volume_min, volume_max, volume_step = (float(volume_min),
+                                           float(volume_max),
+                                           float(volume_step))
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
     if risk_pct <= 0 or risk_pct > 0.25:
@@ -300,15 +324,19 @@ class RiskConfig:
         # semantics); anything unreadable falls back to the
         # calibrated default, never to "off".
         if not _finite_num(self.max_drawdown_pct) \
-                or not 0 <= self.max_drawdown_pct <= 1:
+                or not 0 <= float(self.max_drawdown_pct) <= 1:
             self.max_drawdown_pct = 0.15
+        else:
+            self.max_drawdown_pct = float(self.max_drawdown_pct)
         streak = _count_value(self.max_consecutive_losses)
         self.max_consecutive_losses = 6 if streak is None else streak
         positions = _count_value(self.max_positions)
         self.max_positions = 3 if positions is None else positions
         if not _finite_num(self.max_total_risk_pct) \
-                or not 0 <= self.max_total_risk_pct <= 1:
+                or not 0 <= float(self.max_total_risk_pct) <= 1:
             self.max_total_risk_pct = 0.03
+        else:
+            self.max_total_risk_pct = float(self.max_total_risk_pct)
         if not isinstance(self.require_stops, bool):
             self.require_stops = True
 
@@ -353,13 +381,16 @@ def drawdown_snapshot(*, day_start_balance: float | None, balance: float,
     arithmetic; it is display information only.
     """
     if not _finite_num(day_start_balance) \
-            or day_start_balance <= 0 \
+            or float(day_start_balance) <= 0 \
             or not _finite_num(balance) \
-            or not _finite_num(limit) or not 0 < limit <= 1:
+            or not _finite_num(limit) \
+            or not 0 < float(limit) <= 1:
         # Degenerate display inputs are absent, never a fabricated
         # breach (negative limit) or a crash (string balance).
         return {"drawdown_pct": None, "distance_pct": None,
                 "breached": False}
+    day_start_balance, balance, limit = (float(day_start_balance),
+                                         float(balance), float(limit))
     dd = (day_start_balance - balance) / day_start_balance
     if not math.isfinite(dd):
         # Overflow arithmetic (denormal anchor, huge negative
@@ -381,7 +412,9 @@ class RiskGuards:
                  kill_switch_path: str | Path | None = None,
                  today_fn=None):
         self.state_path = Path(state_path)
-        self.cfg = config or RiskConfig()
+        # `is not None`, never truthiness: a config whose
+        # __bool__ raises crashed construction (size4a).
+        self.cfg = config if config is not None else RiskConfig()
         self.kill_switch_path = (Path(kill_switch_path)
                                  if kill_switch_path else None)
         self._today_fn = today_fn or trading_day
@@ -541,9 +574,10 @@ class RiskGuards:
             if v is None and positive:
                 state[key] = None
                 return
-            if isinstance(v, bool) or not isinstance(
-                    v, (int, float)) or not math.isfinite(v) \
-                    or (positive and v <= 0):
+            # _finite_num, never bare math.isfinite: a huge-int
+            # field (10**400 in the JSON) raised OverflowError
+            # out of the constructor (size4a).
+            if not _finite_num(v) or (positive and float(v) <= 0):
                 invalid.append(key)
                 return
             state[key] = float(v)
@@ -569,6 +603,13 @@ class RiskGuards:
         _num("week_start_balance", positive=True)
         _num("peak_balance", positive=True)
         _num("peak_drawdown_pct")
+        if state["peak_drawdown_pct"] < 0:
+            # A negative peak is junk display state (dd stored
+            # is only ever a new maximum above 0); >1 stays —
+            # a negative-balance day legitimately peaks past
+            # 100% (size4a).
+            state["peak_drawdown_pct"] = 0.0
+            invalid.append("peak_drawdown_pct")
         _num("last_equity", positive=True)
         if isinstance(raw.get("halt_cleared_note"), str):
             state["halt_cleared_note"] = raw["halt_cleared_note"]
@@ -724,8 +765,18 @@ class RiskGuards:
             return bool(self._state["halted"])
 
     def kill_switch_active(self) -> bool:
-        return self.kill_switch_path is not None \
-            and self.kill_switch_path.exists()
+        # Mutated to junk after construction, the switch status
+        # is unknown — fail closed (active), never crash the
+        # order path on .exists (size4a).
+        path = self.kill_switch_path
+        if path is None:
+            return False
+        if isinstance(path, (str, Path)):
+            try:
+                return Path(path).exists()
+            except Exception:  # noqa: BLE001 - unreadable = active
+                return True
+        return True
 
     # ------------------------------------------------------------ checks
     def _maybe_reanchor(self, current: float, source: str) -> bool:
@@ -790,6 +841,7 @@ class RiskGuards:
         if not _finite_num(balance):
             return  # degenerate read is absent, never a crash
                     # and never a bool anchoring the day at 1.0
+        balance = float(balance)  # lying float subclass (size4a)
         changed = False
         if balance > 0 and self._maybe_reanchor(balance, "balance"):
             changed = True
@@ -835,6 +887,11 @@ class RiskGuards:
                 (equity is not None and not _finite_num(equity)):
             return GuardDecision(
                 False, "non-finite account/risk read — new risk refused")
+        balance, open_risk_money, new_risk_money = (
+            float(balance), float(open_risk_money),
+            float(new_risk_money))
+        if equity is not None:
+            equity = float(equity)
         if open_risk_money < 0 or new_risk_money < 0:
             # Negative risk money minted exposure-cap headroom:
             # open 99999 + new -99999 read as zero exposure.
@@ -979,6 +1036,10 @@ class RiskGuards:
         limit = self._cfg().max_drawdown_pct
         return max(0.0, limit - 0.05) if limit else 0.0
 
+    def _peak_dd(self) -> float:
+        peak = self._state.get("peak_drawdown_pct")
+        return float(peak) if _finite_num(peak) else 0.0
+
     def _observe(self, current: float,
                  record_equity: bool = True) -> float | None:
         """Record last equity + peak drawdown; return current dd."""
@@ -991,7 +1052,7 @@ class RiskGuards:
             # Persisted state stays finite: an overflowing dd
             # (denormal anchor, huge current) is never stored.
             if math.isfinite(dd) and \
-                    dd > float(st.get("peak_drawdown_pct") or 0.0):
+                    dd > self._peak_dd():
                 st["peak_drawdown_pct"] = dd
             return dd
         return None
@@ -1021,7 +1082,7 @@ class RiskGuards:
         note = (f"drawdown halt cleared on recovery: equity "
                 f"{current:.2f} vs day start {start:.2f} "
                 f"(drawdown {dd:.1%}, peak "
-                f"{float(st.get('peak_drawdown_pct') or 0):.1%})")
+                f"{self._peak_dd():.1%})")
         st["halt_cleared_note"] = note
         causes.remove("drawdown")
         st["halt_causes"] = causes
@@ -1039,7 +1100,8 @@ class RiskGuards:
         """Latched-halt verdict WITH numbers + clear condition."""
         st = self._state
         start = st["day_start_balance"]
-        cur = current if _finite_num(current) else st.get("last_equity")
+        cur = float(current) if _finite_num(current) \
+            else st.get("last_equity")
         parts = [f"risk halt latched: {st['halt_reason']}"]
         if _finite_num(cur) and _finite_num(start) and start > 0:
             dd = (start - cur) / start
@@ -1047,7 +1109,7 @@ class RiskGuards:
             parts.append(
                 f"equity {cur:.2f}, day start {start:.2f}, "
                 f"current drawdown {shown}, peak drawdown "
-                f"{float(st.get('peak_drawdown_pct') or 0):.1%}")
+                f"{self._peak_dd():.1%}")
         if "drawdown" in (st.get("halt_causes") or []):
             parts.append(
                 f"clears automatically when drawdown recovers "
@@ -1072,8 +1134,11 @@ class RiskGuards:
         cleared the latch, so callers journal the clear once —
         never re-journal a stale halt_cleared_note per restart."""
         self._roll_periods()
-        if not _finite_num(equity) or equity <= 0:
+        if not _finite_num(equity) or float(equity) <= 0:
             return False  # degenerate read is absent, never a clear
+        equity = float(equity)
+        if _finite_num(balance):
+            balance = float(balance)
         # Inflated equity (cents/unit error) is a broken read,
         # uniformly with check_new_trade (exec4 closed check
         # only; risk4): >20x the corroborating balance — or the
@@ -1143,6 +1208,8 @@ class RiskGuards:
             pnl_money = None  # degenerate money is UNKNOWN money
                               # (bool True booked +1 and reset a
                               # loss streak; a string crashed)
+        if pnl_money is not None:
+            pnl_money = float(pnl_money)
         self._book_pnl(pnl_money)
         # Recovery clears only on supplied live EQUITY (rehearse2
         # 2026-12-14): a balance-only outcome (paper/confluence
@@ -1164,15 +1231,16 @@ class RiskGuards:
         # equity >20x the balance (or day anchor) is a broken
         # read — the balance leg is judged instead, so it can
         # neither clear a latch nor prevent one.
-        if _finite_num(equity) and equity > 0:
+        if _finite_num(equity) and float(equity) > 0:
             corroboration = balance if _finite_num(balance) \
-                and balance > 0 else \
+                and float(balance) > 0 else \
                 self._state.get("day_start_balance")
             if not (_finite_num(corroboration)
-                    and corroboration > 0
-                    and equity > 20.0 * corroboration):
+                    and float(corroboration) > 0
+                    and float(equity) > 20.0 * float(corroboration)):
                 return float(equity), True
-        return balance, False
+        return (float(balance) if _finite_num(balance)
+                else balance), False
 
     @_locked
     def record_outcome(self, pnl_money: float | None,
@@ -1193,6 +1261,8 @@ class RiskGuards:
             # booked +1 and reset a loss streak; a string crashed.
             # Degenerate money is UNKNOWN money, same as None.
             pnl_money = None
+        if pnl_money is not None:
+            pnl_money = float(pnl_money)
         self._book_pnl(pnl_money)
         st["trades_today"] += 1
         if pnl_money is not None and pnl_money < 0:

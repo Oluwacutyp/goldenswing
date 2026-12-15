@@ -52,7 +52,7 @@ import math
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..state_io import append_jsonl
@@ -77,6 +77,16 @@ def _locked(fn):
 #: evidence, not a measurement (intel3: 10**400 overflowed every
 #: float() seam; 1e308 sums fabricated inf expectancy).
 _PRICE_MAX = 1e15
+#: Below this a price is corrupt evidence, not a measurement
+#: (size4 slice B: entry 2e-300/stop 1e-300 classified LOW and
+#: proposed; gold prices sit orders of magnitude above it).
+_PRICE_MIN = 1e-6
+#: A stop closer than this fraction of the entry price is
+#: sub-tick geometry: sizing divides by the stop distance, so
+#: an epsilon stop mints an astronomical size (size4 slice B:
+#: dist 1e-9 at 4300 sized 5e10 units on a 0.5% risk budget
+#: and the proposal still proposed).
+_STOP_REL_MIN = 1e-6
 _R_MAX = 1e6
 _COUNT_MAX = 1_000_000
 _LABEL_MAX = 128
@@ -101,7 +111,8 @@ def _fin(v) -> float | None:
 
 def _pos(v) -> float | None:
     f = _fin(v)
-    return f if f is not None and 0 < f <= _PRICE_MAX else None
+    return f if f is not None \
+        and _PRICE_MIN <= f <= _PRICE_MAX else None
 
 
 def _count(v) -> int | None:
@@ -109,6 +120,21 @@ def _count(v) -> int | None:
     if f is None or f < 0 or f > _COUNT_MAX or f != int(f):
         return None
     return int(f)
+
+
+def _agg_consistent(closed, wins, sum_r) -> bool:
+    """A (closed, wins, sum_r) aggregate a real history could
+    produce: bounded counts, wins <= closed (a forged wins >
+    closed fabricated win_rate 2.5 for Kelly), |sum_r| within
+    what closed bounded-R trades can sum to, sign agreeing
+    with an all-win / no-win history (size4 slice B)."""
+    c, w, s = _fin(closed), _fin(wins), _fin(sum_r)
+    return (c is not None and w is not None and s is not None
+            and c == int(c) and w == int(w)
+            and 0 <= w <= c <= 10 ** 9
+            and abs(s) <= min(1e12, c * _R_MAX)
+            and not (c > 0 and w == c and s <= 0)
+            and not (c > 0 and w == 0 and s > 0))
 
 
 _IDENTITY_MAX = 512
@@ -318,8 +344,9 @@ class DeskProposal:
         # compared False against the floor and classified LOW.
         dist = self.risk_distance
         gain = (float(self.tp1) - float(self.entry)) * self.direction
-        if dist <= 0 or not math.isfinite(gain):
-            return 0.0
+        if dist < float(self.entry) * _STOP_REL_MIN \
+                or not math.isfinite(gain):
+            return 0.0  # sub-tick stop: payoff unreadable
         r = gain / dist
         return r if math.isfinite(r) and r <= _R_MAX else 0.0
 
@@ -346,9 +373,9 @@ class DeskProposal:
             gain = (float(v) - float(self.entry)) \
                 * self.direction
             dist = self.risk_distance
-            if dist <= 0 or gain <= 0 \
-                    or not math.isfinite(gain):
-                continue
+            if dist < float(self.entry) * _STOP_REL_MIN \
+                    or gain <= 0 or not math.isfinite(gain):
+                continue  # sub-tick stop: no planned R
             r = gain / dist
             if math.isfinite(r) and r <= _R_MAX:
                 best = r if best is None else max(best, r)
@@ -388,6 +415,10 @@ class DeskProposal:
                 return f"{name} is not a finite positive price"
         if (self.entry - self.stop) * self.direction <= 0:
             return "stop is not on the loss side of entry"
+        if self.risk_distance < float(self.entry) * _STOP_REL_MIN:
+            # Sub-tick stop: sizing divides by this distance and
+            # mints an astronomical size (size4 slice B).
+            return "stop is sub-tick from entry (degenerate R)"
         for name in ("tp1", "tp2", "tp3"):
             v = getattr(self, name)
             if v is not None and \
@@ -415,6 +446,18 @@ class DeskProposal:
             if _count(getattr(self, name)) is None:
                 return f"{name} is not a finite count"
         return ""
+
+
+def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
+    """An independent copy of a proposal.  The desk/ledger never
+    hold the caller's object: mutating it after PROPOSE moved
+    the active entry away, so a duplicate thesis stacked past
+    conflict + cap accounting, and a mutated ledger tp1 forged
+    the missed-review verdict (size4 slice B aliasing)."""
+    snap = replace(proposal)
+    if isinstance(snap.confluence_pieces, (list, tuple)):
+        snap.confluence_pieces = list(snap.confluence_pieces)
+    return snap
 
 
 @dataclass
@@ -502,8 +545,11 @@ def size_for_trade(*, balance: float, risk_pct: float,
     balance, risk_pct = vals
     entry, stop = prices
     dist = abs(entry - stop)
-    if not math.isfinite(dist) or dist <= 0 or balance <= 0 \
+    if not math.isfinite(dist) \
+            or dist < entry * _STOP_REL_MIN or balance <= 0 \
             or balance > _PRICE_MAX or risk_pct <= 0 or risk_pct > 1:
+        # A sub-tick stop distance divides the risk budget into
+        # an astronomical size — refuse, never inflate.
         return 0.0
     size = (balance * risk_pct) / dist
     # A denormal stop distance fabricated size=inf.
@@ -797,6 +843,14 @@ class OpportunityLedger:
         self._apply_outcome(outcome)
 
     def _apply_outcome(self, outcome: TradeOutcome) -> None:
+        # A forged outcome (win with negative/inf R) books
+        # UNKNOWN, never a fabricated win in the aggregates.
+        _r = _fin(getattr(outcome, "r", None))
+        if outcome.result != "unknown" and (
+                _r is None or abs(_r) > _R_MAX or outcome.result != (
+                    "win" if _r > 0 else
+                    "loss" if _r < 0 else "breakeven")):
+            outcome = replace(outcome, r=0.0, result="unknown")
         self._outcomes.append(outcome)
         if outcome.result == "unknown":
             # A non-finite R is booked UNKNOWN, never averaged:
@@ -820,7 +874,8 @@ class OpportunityLedger:
                 key = "__other__"
             agg = agg_map.setdefault(key, [0, 0.0, 0])
             agg[0] += 1
-            agg[1] += outcome.r
+            if abs(agg[1] + outcome.r) <= 1e12:
+                agg[1] += outcome.r
             agg[2] += 1 if outcome.result == "win" else 0
 
     def _trim(self) -> None:
@@ -882,8 +937,8 @@ class OpportunityLedger:
         else:
             persisted["geometry_unreadable"] = True
         entry = LedgerEntry(
-            proposal, decision, reason, risk_class,
-            entry_id=uuid.uuid4().hex, ts=time.time())
+            _snapshot_proposal(proposal), decision, reason,
+            risk_class, entry_id=uuid.uuid4().hex, ts=time.time())
         self._entries.append(entry)
         self._decision_counts[decision] = \
             self._decision_counts.get(decision, 0) + 1
@@ -929,34 +984,55 @@ class OpportunityLedger:
         return outcome
 
     # -- views ------------------------------------------------------
+    # Views are copies: a caller mutating a returned entry /
+    # outcome must not rewrite the ledger's own record (the
+    # review verdict and expectancy read the internal objects).
     @_locked
     def entries(self) -> list[LedgerEntry]:
-        return list(self._entries)
+        return [replace(e, proposal=_snapshot_proposal(e.proposal))
+                for e in self._entries]
 
     @_locked
     def absorbed(self) -> list[LedgerEntry]:
-        return [e for e in self._entries if e.decision == "ABSORBED"]
+        return [replace(e, proposal=_snapshot_proposal(e.proposal))
+                for e in self._entries if e.decision == "ABSORBED"]
 
     @_locked
     def held(self) -> list[LedgerEntry]:
-        return [e for e in self._entries if e.decision == "HOLD"]
+        return [replace(e, proposal=_snapshot_proposal(e.proposal))
+                for e in self._entries if e.decision == "HOLD"]
 
     @_locked
     def rejected(self) -> list[LedgerEntry]:
-        return [e for e in self._entries if e.decision == "REJECT"]
+        return [replace(e, proposal=_snapshot_proposal(e.proposal))
+                for e in self._entries if e.decision == "REJECT"]
 
     @_locked
     def outcomes(self) -> list[TradeOutcome]:
-        return list(self._outcomes)
+        return [replace(o) for o in self._outcomes]
 
     # -- measurement -------------------------------------------------
     @_locked
     def stats(self) -> dict:
         """Coverage, participation and expectancy — measured from
         recorded opportunities, not from win rate alone."""
-        counts = self._decision_counts
+        # Forged aggregates are absent evidence, never a
+        # win_rate outside [0, 1] or a participation above 1
+        # feeding Kelly/coverage (size4 slice B: wins=5/closed=2
+        # read win_rate 2.5, negative counts read evaluated -2).
+        def _big_count(v):
+            f = _fin(v)
+            return int(f) if f is not None and f == int(f) \
+                and 0 <= f <= 10 ** 9 else 0
+        counts = {k: _big_count(v)
+                  for k, v in self._decision_counts.items()
+                  if k in _DECISIONS} \
+            if isinstance(self._decision_counts, dict) else {}
         evaluated = sum(counts.values())
         proposed = counts.get("PROPOSE", 0)
+        agg_ok = _agg_consistent(
+            self._closed, self._wins, self._sum_r)
+        closed = int(self._closed) if agg_ok else 0
         return {
             "evaluated": evaluated,
             "proposed": proposed,
@@ -965,21 +1041,26 @@ class OpportunityLedger:
             "held": counts.get("HOLD", 0),
             "participation_rate": (proposed / evaluated
                                    if evaluated else 0.0),
-            "expectancy": (self._sum_r / self._closed
-                           if self._closed
-                           and math.isfinite(self._sum_r) else
-                           0.0 if not self._closed else None),
-            "win_rate": (self._wins / self._closed
-                         if self._closed else 0.0),
-            "closed": self._closed,
+            "expectancy": (self._sum_r / closed
+                           if agg_ok and closed else
+                           0.0 if agg_ok else None),
+            "win_rate": (self._wins / closed
+                         if agg_ok and closed else
+                         0.0 if agg_ok else None),
+            "closed": closed,
             "by_risk_class": _agg_split(
                 self._outcome_agg["risk_class"]),
             "by_playbook": _agg_split(
                 self._outcome_agg["playbook"]),
-            "unknown_outcomes": self._unknown_outcomes,
-            "dropped_unreviewed": self._dropped_unreviewed,
-            "missed": self._verdict_counts["MISSED"],
-            "justified": self._verdict_counts["JUSTIFIED"],
+            "unknown_outcomes": _big_count(self._unknown_outcomes),
+            "dropped_unreviewed": _big_count(
+                self._dropped_unreviewed),
+            "missed": _big_count(
+                self._verdict_counts.get("MISSED")
+                if isinstance(self._verdict_counts, dict) else None),
+            "justified": _big_count(
+                self._verdict_counts.get("JUSTIFIED")
+                if isinstance(self._verdict_counts, dict) else None),
         }
 
     #: Bars one review call will index.  Beyond this the oldest
@@ -1180,14 +1261,26 @@ def _agg_split(agg: dict) -> dict:
     wins) — same shape as _expectancy_split, survives trimming.
     A non-finite sum is absent, never inf expectancy."""
     out = {}
-    for name, (closed, sum_r, wins) in sorted(agg.items()):
-        finite = _fin(sum_r) is not None
+    if not isinstance(agg, dict):
+        return out
+    for name in sorted(agg, key=lambda n: _label(n)):
+        row = agg[name]
+        closed = sum_r = wins = None
+        if isinstance(row, (list, tuple)) and len(row) == 3:
+            closed, sum_r, wins = row
+        if not _agg_consistent(closed, wins, sum_r):
+            # Forged aggregate: absent, never win_rate 2.5 /
+            # expectancy 5e11 / a crash on junk row shapes.
+            out[_label(name)] = {
+                "closed": 0, "expectancy": None,
+                "win_rate": None, "total_r": None}
+            continue
+        closed, wins = int(closed), int(wins)
         out[_label(name)] = {
             "closed": closed,
-            "expectancy": (sum_r / closed
-                           if closed and finite else None),
+            "expectancy": sum_r / closed if closed else None,
             "win_rate": wins / closed if closed else 0.0,
-            "total_r": sum_r if finite else None}
+            "total_r": float(sum_r)}
     return out
 
 
@@ -1195,20 +1288,35 @@ def _expectancy_split(outcomes, key) -> dict:
     """Expectancy/win-rate per group — risk class must prove it
     separates outcomes, playbook must prove its own edge."""
     groups: dict[str, list] = {}
-    for o in outcomes:
-        name = _label(key(o))
+    seen: set[int] = set()
+    for o in outcomes if isinstance(outcomes, (list, tuple)) else ():
+        if id(o) in seen:
+            continue  # one outcome aliased xN is one trade
+        seen.add(id(o))
+        r = _fin(getattr(o, "r", None))
+        result = getattr(o, "result", None)
+        # Only a self-consistent outcome counts: a "win" with
+        # negative R fabricated win_rate 1.0, junk R/result
+        # crashed or counted as a closed trade.
+        if r is None or abs(r) > _R_MAX or result != (
+                "win" if r > 0 else
+                "loss" if r < 0 else "breakeven"):
+            continue
+        try:
+            name = _label(key(o))
+        except Exception:  # noqa: BLE001,S112 — junk key, no group
+            continue
         if name not in groups and len(groups) >= _AGG_KEY_CAP:
             name = "__other__"
-        groups.setdefault(name, []).append(o)
+        groups.setdefault(name, []).append((r, result))
     out = {}
     for name, rows in sorted(groups.items()):
-        total = sum(r.r for r in rows
-                    if _fin(r.r) is not None and abs(r.r) <= _R_MAX)
+        total = sum(r for r, _ in rows)
         finite = math.isfinite(total)
         out[name] = {
             "closed": len(rows),
             "expectancy": total / len(rows) if finite else None,
-            "win_rate": (sum(1 for r in rows if r.result == "win")
+            "win_rate": (sum(1 for _, res in rows if res == "win")
                          / len(rows)),
             "total_r": total if finite else None}
     return out
@@ -1251,6 +1359,12 @@ class ConsolidatedDesk:
         """Evaluate one proposal.  Returns PROPOSE, REJECT,
         ABSORBED, CONFLICT_LOST or HOLD — with the reason recorded
         in the ledger either way."""
+        # Snapshot first: the decision, active set and ledger
+        # must judge the proposal as evaluated, never as the
+        # caller later mutates it (aliasing stacked a duplicate
+        # thesis past conflict + cap — size4 slice B).
+        if isinstance(proposal, DeskProposal):
+            proposal = _snapshot_proposal(proposal)
         # Canonical identity: an unhashable playbook crashed the
         # active-set insert after assessment, unrecorded.
         risk = classify_trade_risk(proposal)
@@ -1462,8 +1576,10 @@ class ConsolidatedDesk:
             # Better newcomer wins the level: superseded actives
             # leave the active set (their ledger entries stand).
             self._active.pop(_old, None)
-        # Proposed: record it active for future conflict checks.
-        self._active[_key] = proposal
+        # Proposed: record it active for future conflict checks
+        # (its own copy — mutating the decision's proposal must
+        # not move the active entry out of conflict/cap range).
+        self._active[_key] = _snapshot_proposal(proposal)
         decision = DeskDecision("PROPOSE", risk.reason, risk, proposal,
                               ledger=self.ledger,
                               assessment=assessment,

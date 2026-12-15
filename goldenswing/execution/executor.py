@@ -59,19 +59,24 @@ class OrderRequest:
     is_scalp: bool = False          # scalp holding cap applies
 
 
-def _finite_positive(value) -> bool:
-    # bool is not a price/volume: True == 1.0 passed as a 1-lot
-    # volume and a stop-loss of 1.0 (orderpath lane probe).
-    # A numeric string is a corrupt shape, not a producer
-    # price: float("3738") passed validation and the string
-    # rode into the broker dict (exec2 lane).
+def _num(value) -> float | None:
+    """Strict finite float, else None.  bool/str/bytes are corrupt
+    shapes, not producer numbers (True == 1.0 minted a 1-lot
+    volume; float("3738") rode into the broker dict — orderpath /
+    exec2 lanes).  A hostile __float__ raising anything at all is
+    unreadable, never a crash in the order path (size4c)."""
     if isinstance(value, (bool, str, bytes)):
-        return False
+        return None
     try:
         v = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return math.isfinite(v) and v > 0
+    except Exception:  # noqa: BLE001 - unreadable number
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _finite_positive(value) -> bool:
+    v = _num(value)
+    return v is not None and v > 0
 
 
 def _integral(value) -> int | None:
@@ -86,19 +91,40 @@ def _integral(value) -> int | None:
     try:
         import operator
         return int(operator.index(value))
-    except TypeError:
+    except Exception:  # noqa: BLE001,S110 - not an exact integer
         pass
-    try:
-        v = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if isinstance(value, str) or not math.isfinite(v) \
-            or v != int(v):
+    v = _num(value)
+    if v is None or v != int(v):
         return None
     return int(v)
 
 
+# Sane volume envelope for the shared guard (size4c): the broker
+# spec leg (MT5 _volume_refusal, volume_max 50 on gold / 100 spec
+# default) still applies live, but paper has no spec leg at all —
+# volume=1e308 queued and booked there.  The floor is a tenth of
+# the 0.01 broker minimum so ladder split legs stay placeable;
+# below it is epsilon junk that rounds to a zero-lot send.
+_VOLUME_MIN = 0.001
+_VOLUME_MAX = 100.0
+_PRICE_MAX = 1e7
+_PRICE_MIN = 1e-4
+
+
 def validate_order_request(request: OrderRequest) -> OrderResult | None:
+    """Total wrapper: a forged request (None, missing fields,
+    raising properties / __eq__ / __float__) is a named refusal,
+    never an AttributeError/RuntimeError in the order path
+    (size4c probe: validate(None) raised)."""
+    try:
+        return _validate_order_request(request)
+    except Exception:  # noqa: BLE001 - unreadable request shape
+        return OrderResult(
+            False, message="order request unreadable — refused",
+            reason_code="order.invalid_request")
+
+
+def _validate_order_request(request) -> OrderResult | None:
     """Degenerate-request refusal shared by every executor.
 
     Non-finite values fail OPEN through ordinary comparisons
@@ -107,55 +133,67 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
     naked position.  Direction, volume and stop-loss must be
     real; take-profit, when present, must be a real price.
     Returns the refusal, or None when the request is sane.
-    Side-of-entry checks stay with each executor (they need the
-    live tick / pending price)."""
-    if isinstance(request.direction, bool) \
-            or request.direction not in (1, -1):
+    Live-tick side checks stay with each executor; the
+    entry-reference geometry (wrong-side / epsilon stop or TP)
+    is judged here, where every executor shares it."""
+    direction = _integral(getattr(request, "direction", None))
+    # Exact int only: direction=1.0 read as BUY via == and rode
+    # into arithmetic as a float (size4c).
+    if direction not in (1, -1) or isinstance(
+            getattr(request, "direction", None), float):
         return OrderResult(
-            False, message=f"bad direction {request.direction!r}",
+            False, message="bad direction "
+                           f"{getattr(request, 'direction', None)!r}",
             reason_code="order.invalid_request")
-    if not _finite_positive(request.volume):
+    volume = _num(getattr(request, "volume", None))
+    if volume is None or not _VOLUME_MIN <= volume <= _VOLUME_MAX:
         return OrderResult(
-            False, message=f"volume {request.volume!r} is not a "
-                           f"finite positive lot size",
+            False, message=f"volume {request.volume!r} outside sane "
+                           f"lot envelope "
+                           f"[{_VOLUME_MIN}, {_VOLUME_MAX}]",
             reason_code="order.invalid_volume")
     # Price magnitude bound (orderpath2): tp=1e308 passed
     # finite-positive and died at the terminal unknown.  No
     # traded instrument prices near 1e7; beyond is corrupt.
+    # Judged on the converted value: Decimal("2e7") slipped the
+    # old isinstance(int/float) leg (size4c).
     for _pf in ("stop_loss", "take_profit", "entry_ref",
                 "order_price"):
-        _pv = getattr(request, _pf, None)
-        if isinstance(_pv, (int, float)) \
-                and not isinstance(_pv, bool) and _pv > 1e7:
+        _pv = _num(getattr(request, _pf, None))
+        if _pv is not None and _pv > _PRICE_MAX:
             return OrderResult(
                 False, message=f"{_pf} {_pv!r} beyond sane "
                                f"price magnitude 1e7",
                 reason_code="order.invalid_price")
     _targets = getattr(request, "targets", None)
     if isinstance(_targets, (list, tuple)) and any(
-            isinstance(x, (int, float))
-            and not isinstance(x, bool) and x > 1e7
-            for x in _targets):
+            (_num(x) or 0.0) > _PRICE_MAX for x in _targets):
         return OrderResult(
             False, message="targets beyond sane price magnitude 1e7",
             reason_code="order.invalid_price")
-    if not _finite_positive(request.stop_loss):
+    _sl = _num(getattr(request, "stop_loss", None))
+    if _sl is None or _sl < _PRICE_MIN:
         return OrderResult(
             False, message=f"stop_loss {request.stop_loss!r} is not "
                            f"a finite positive price — no naked "
                            f"positions",
             reason_code="order.invalid_stops")
+    _tp = _num(getattr(request, "take_profit", None))
     if request.take_profit is not None and \
-            not _finite_positive(request.take_profit):
+            (_tp is None or _tp < _PRICE_MIN):
         return OrderResult(
             False, message=f"take_profit {request.take_profit!r} "
                            f"is not a finite positive price",
             reason_code="order.invalid_stops")
-    if not isinstance(request.symbol, str) \
-            or not request.symbol.strip():
+    _sym = getattr(request, "symbol", None)
+    if not isinstance(_sym, str) or not 1 <= len(_sym) <= 32 \
+            or any(not (c.isalnum() or c in "._-") for c in _sym):
+        # size4c: "XAU USDm\n;DROP" and a 5000-char symbol passed
+        # the old non-empty check into broker dicts/logs.
         return OrderResult(
-            False, message=f"symbol {request.symbol!r} is not a "
-                           f"usable instrument name",
+            False, message="symbol is not a usable instrument "
+                           f"name ({type(_sym).__name__}, "
+                           f"len {len(_sym) if isinstance(_sym, str) else '-'})",
             reason_code="order.invalid_request")
     # A pending order's price: 0/None is the documented
     # "fall back to entry_ref" shape; a PRESENT but corrupt
@@ -164,13 +202,9 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
     # chose (battery2: NaN/inf order_price placed at entry).
     if getattr(request, "order_kind", "market") in ("limit", "stop"):
         order_price = getattr(request, "order_price", 0.0)
-        is_fallback = order_price is None or (
-            not isinstance(order_price, bool)
-            and isinstance(order_price, (int, float))
-            and order_price == 0)
-        if not is_fallback and not (
-                isinstance(order_price, (int, float))
-                and _finite_positive(order_price)):
+        _op = _num(order_price)
+        is_fallback = order_price is None or _op == 0
+        if not is_fallback and (_op is None or _op < _PRICE_MIN):
             return OrderResult(
                 False, message=f"order_price {order_price!r} is "
                                f"not a finite positive pending "
@@ -188,13 +222,19 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
     # passed validation and died at the broker as
     # order.unknown_broker, or priced a pending at a level
     # nobody chose.  0 stays the documented "absent" shape.
-    for aux in ("entry_ref", "atr", "risk_money"):
+    # Magnitude caps too (size4c): atr/risk_money=1e308 passed
+    # finite-positive and overflowed management/exposure sums.
+    _aux_caps = {"entry_ref": _PRICE_MAX, "atr": _PRICE_MAX,
+                 "risk_money": 1e12}
+    for aux, cap in _aux_caps.items():
         v = getattr(request, aux, 0.0)
-        if (v != 0 or isinstance(v, (bool, str, bytes))) \
-                and not _finite_positive(v):
+        vn = _num(v)
+        if vn is None or vn < 0 or vn > cap or \
+                (aux == "entry_ref" and 0 < vn < _PRICE_MIN):
             return OrderResult(
-                False, message=f"{aux} {v!r} is not a "
-                               f"finite non-negative number",
+                False, message=f"{aux} {v!r} is not a finite "
+                               f"non-negative number within "
+                               f"sane magnitude {cap:g}",
                 reason_code="order.invalid_request")
     if getattr(request, "order_kind", "market") not in (
             "market", "limit", "stop"):
@@ -204,11 +244,11 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
                            f"market/limit/stop",
             reason_code="order.invalid_request")
     targets = getattr(request, "targets", [])
-    if not isinstance(targets, (list, tuple)) or any(
-            not _finite_positive(x) for x in targets):
+    if not isinstance(targets, (list, tuple)) or len(targets) > 64 \
+            or any((_num(x) or 0.0) < _PRICE_MIN for x in targets):
         return OrderResult(
-            False, message=f"targets {targets!r} is not a list "
-                           f"of finite positive prices",
+            False, message="targets is not a short list "
+                           "of finite positive prices",
             reason_code="order.invalid_stops")
     for text_field in ("alert_id", "comment"):
         v = getattr(request, text_field, "")
@@ -229,6 +269,34 @@ def validate_order_request(request: OrderRequest) -> OrderResult | None:
             False, message=f"is_scalp {request.is_scalp!r} is "
                            f"not a bool",
             reason_code="order.invalid_request")
+    # Entry-reference geometry (size4c): a wrong-side stop/TP and
+    # an epsilon stop distance (3738 vs stop 3738-1e-7, R inflated
+    # ~1e8x, lots sized off it) passed the shared guard — paper
+    # checked only the stop side, MT5 only against the live tick.
+    # Effective entry is the pending price when one rests (a
+    # breakout stop legitimately sits beyond entry_ref), else
+    # entry_ref; absent both, side checks stay with the executor.
+    _kind = getattr(request, "order_kind", "market")
+    _op = _num(getattr(request, "order_price", 0.0))
+    _er = _num(getattr(request, "entry_ref", 0.0))
+    _eff = _op if _kind in ("limit", "stop") and _op else _er
+    if _eff:
+        # Relative epsilon floor: 1e-5 of price is 0.037 on gold
+        # (below spread, far below any real scalp stop) and
+        # scales to FX/index prices without an absolute guess.
+        _floor = _eff * 1e-5
+        if (_eff - _sl) * direction <= _floor:
+            return OrderResult(
+                False, message=f"stop_loss {_sl} wrong side of / "
+                               f"epsilon-close to entry {_eff} "
+                               f"for direction {direction}",
+                reason_code="order.invalid_stops")
+        if _tp is not None and (_tp - _eff) * direction <= _floor:
+            return OrderResult(
+                False, message=f"take_profit {_tp} wrong side of / "
+                               f"epsilon-close to entry {_eff} "
+                               f"for direction {direction}",
+                reason_code="order.invalid_stops")
     return None
 
 
@@ -369,13 +437,61 @@ class Executor(ABC):
     def open_risk(self, spec: SymbolSpec | None = None) -> tuple[float, int]:
         """(money lost if every open stop is hit, #positions with no
         stop).  Exposure accounting the ATS way: it is the actual
-        money at the stops, not margin, not notional."""
+        money at the stops, not margin, not notional.
+
+        Fail closed (size4c): an unreadable position/spec read
+        NaN/negative/bool volume, NaN entry/SL, zero/negative SL
+        and overflow money all as 0.0 exposure with unstopped=0 —
+        the exposure cap and require-stops legs both passed on a
+        book nobody could measure.  Unmeasurable now counts as
+        unstopped AND poisons the total to inf, so new risk
+        refuses on either leg; a genuinely unstopped position
+        keeps the old (finite total, unstopped) shape."""
+        try:
+            positions = self.positions()
+        except Exception:  # noqa: BLE001 - book unreadable
+            return math.inf, 1
+        if not isinstance(positions, (list, tuple)):
+            return math.inf, 1
         total = 0.0
         unstopped = 0
-        for p in self.positions():
-            if p.sl is None:
+        _absent = object()
+        for p in positions:
+            sl_raw = getattr(p, "sl", _absent)
+            if sl_raw is _absent:
+                unstopped += 1
+                total = math.inf
+                continue
+            if sl_raw is None:
                 unstopped += 1
                 continue
-            sp = spec or self.symbol_spec(p.symbol)
-            total += sp.money_for_move(abs(p.entry_price - p.sl), p.volume)
+            entry = _num(getattr(p, "entry_price", None))
+            sl = _num(sl_raw)
+            volume = _num(getattr(p, "volume", None))
+            direction = _integral(getattr(p, "direction", None))
+            if entry is None or sl is None or volume is None \
+                    or not _PRICE_MIN <= entry <= _PRICE_MAX \
+                    or not _PRICE_MIN <= sl <= _PRICE_MAX \
+                    or volume <= 0 or direction not in (1, -1) \
+                    or isinstance(getattr(p, "direction", None),
+                                  float):
+                unstopped += 1
+                total = math.inf
+                continue
+            try:
+                sp = spec if spec is not None else \
+                    self.symbol_spec(getattr(p, "symbol", None))
+                money = _num(sp.money_for_move(
+                    abs(entry - sl), volume))
+            except Exception:  # noqa: BLE001 - spec unreadable
+                money = None
+            if money is None or money < 0 or \
+                    (money == 0 and entry != sl):
+                # money_for_move's unreadable return is 0.0
+                # (junk tick fields / overflow): a real stop
+                # distance at real volume never risks 0.
+                unstopped += 1
+                total = math.inf
+                continue
+            total += money
         return total, unstopped
