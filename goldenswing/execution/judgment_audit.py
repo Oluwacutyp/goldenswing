@@ -199,7 +199,9 @@ def calibration_add(buckets: dict, *, confidence: float,
     if slot is None:
         slot = {"n": 0, "hits": 0, "sum_expected_r": 0.0,
                 "sum_realized_r": 0.0, "expected_n": 0}
-    elif not _slot_ok(slot):
+    elif not _slot_ok(slot) or slot["n"] >= 10_000_000:
+        # A fold past the count cap made the whole bucket
+        # unreadable in the view (judge4b): refuse the fold.
         return buckets
     new_realized = slot["sum_realized_r"] + realized
     new_expected = (slot["sum_expected_r"] + expected
@@ -212,10 +214,13 @@ def calibration_add(buckets: dict, *, confidence: float,
     slot["n"] += 1
     if realized > 0:
         slot["hits"] += 1
-    slot["sum_realized_r"] = round(new_realized, 4)
+    # Sums keep full precision: rounding a tiny positive R
+    # to 0.0 made hits==n with sum<=0, so the view dropped
+    # the bucket and every later fold refused (judge4b).
+    slot["sum_realized_r"] = new_realized
     if expected is not None:
         slot["expected_n"] += 1
-        slot["sum_expected_r"] = round(new_expected, 4)
+        slot["sum_expected_r"] = new_expected
     buckets[band] = slot
     return buckets
 

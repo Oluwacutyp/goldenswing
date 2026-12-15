@@ -296,10 +296,26 @@ def apply_platt_calibrator(calibrator, probs):
     # instead of stating nothing for that row.
     clipped = np.clip(p[ok], 1e-6, 1 - 1e-6)
     logit = np.log(clipped / (1 - clipped)).reshape(-1, 1)
-    proba = np.asarray(calibrator.predict_proba(logit), dtype=float)
+    try:
+        raw = np.asarray(calibrator.predict_proba(logit))
+    except Exception:  # noqa: BLE001 — absent, never a crash
+        return out
     classes = list(getattr(calibrator, "classes_", [0, 1]))
-    if proba.ndim != 2 or 1 not in classes \
-            or len(proba) != int(ok.sum()):
+    # Bool/string proba coerced under dtype=float (True->1.0
+    # clipped to a stated 0.99); extra columns / rows not
+    # summing to 1 / duplicate or bool classes are a forged
+    # calibrator, not a probability.
+    if raw.dtype.kind not in "fiu" or raw.ndim != 2 \
+            or len(raw) != int(ok.sum()) \
+            or raw.shape[1] != len(classes) \
+            or sorted(classes, key=str) != [0, 1] \
+            or any(isinstance(c, (bool, np.bool_))
+                   for c in classes):
+        return out
+    proba = raw.astype(float)
+    if not np.all(np.isfinite(proba)) \
+            or np.any(proba < 0.0) or np.any(proba > 1.0) \
+            or np.any(np.abs(proba.sum(axis=1) - 1.0) > 1e-4):
         return out
     out[ok] = np.clip(
         prob_array(proba[:, classes.index(1)]), 0.01, 0.99)
@@ -678,7 +694,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 "void"):
         v = loaded.get(key)
         if isinstance(v, int) and not isinstance(v, bool) \
-                and v >= 0:
+                and 0 <= v <= 10 ** 9:
             state[key] = v
     for key in ("last_summary_day", "last_cycle_bar"):
         if isinstance(loaded.get(key), str):

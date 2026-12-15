@@ -271,6 +271,30 @@ def episode_key(pair: dict) -> str:
     return f"hour:{_word(pair.get('ts'), 64)[:13]}"
 
 
+def _bounded_expected_r(judgment: dict):
+    f = _fin(judgment.get("expected_r"))
+    return f if f is not None and abs(f) <= _R_MAX else None
+
+
+def _scenarios_of(judgment: dict) -> dict:
+    """Journaled scenario probabilities: a duplicated name
+    voids the set (the later copy overwrote the first --
+    forged probabilities by duplication, judge4a)."""
+    out: dict = {}
+    seen: set = set()
+    raw = judgment.get("scenarios")
+    for scen in raw if isinstance(raw, (list, tuple)) else []:
+        if isinstance(scen, dict) \
+                and scen.get("name") in OUTCOMES:
+            if scen["name"] in seen:
+                return {}
+            seen.add(scen["name"])
+            p = _prob(scen.get("p"))
+            if p is not None:
+                out[scen["name"]] = p
+    return out
+
+
 # ------------------------------------------------------------ pairs
 def build_calibration_pairs(records: list[dict],
                             horizon_h: int = HORIZON_H
@@ -293,12 +317,16 @@ def build_calibration_pairs(records: list[dict],
     for row in records:
         key = (_word(row.get("ts") or row.get("judged_ts"), 64),
                _word(row.get("playbook")))
+        if not key[0] or not key[1]:
+            continue  # empty identity joins nothing
         if row.get("type") in ("judgment", "judgment_shadow"):
             shadows.setdefault(key, row)
         elif row.get("type") == "judgment_reconciliation" \
                 and row.get("horizon_h") == horizon_h \
                 and not isinstance(row.get("horizon_h"), bool):
-            directions[key] = row.get("direction")
+            # First reconciliation wins, as in build_pairs:
+            # a later copy must not flip the direction/cell.
+            directions.setdefault(key, row.get("direction"))
     out: list[dict] = []
     for pair in base:
         key = (pair["ts"], pair["playbook"])
@@ -314,26 +342,22 @@ def build_calibration_pairs(records: list[dict],
         structure = _word(market.get("structure"), 128) or "unknown"
         rel = rel_direction(market.get("regime_direction"),
                             direction)
-        scenarios = {}
-        raw_scen = judgment.get("scenarios")
-        for scen in raw_scen if isinstance(
-                raw_scen, (list, tuple)) else []:
-            if isinstance(scen, dict) \
-                    and scen.get("name") in OUTCOMES:
-                _p = _prob(scen.get("p"))
-                if _p is not None:
-                    scenarios[scen["name"]] = _p
+        scenarios = _scenarios_of(judgment)
         out.append({
             **pair,
             "direction": direction,
             "structure": structure,
-            "regime_direction": market.get("regime_direction"),
-            "volatility": market.get("volatility"),
+            "regime_direction": (
+                _word(market.get("regime_direction"), 32)
+                or None),
+            "volatility": (_word(market.get("volatility"), 64)
+                           or None),
             "rel_dir": rel,
             "cell": cell_key(structure, rel),
             "outcome": classify_outcome(pair.get("realized_r")),
-            "mode": judgment.get("mode"),
-            "authority": judgment.get("authority"),
+            "mode": _word(judgment.get("mode"), 64) or None,
+            "authority": (_word(judgment.get("authority"), 64)
+                          or None),
             "shadow_only": (
                 judgment.get("mode") == "shadow"
                 or judgment.get("authority") == "shadow_declared"),
@@ -578,6 +602,24 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     }
 
 
+def _cell_servable(cell) -> tuple:
+    """(priors, eff_n) for a cell whose aggregates are
+    internally possible, else (None, eff_n): a stated raw n
+    below the episode-collapsed eff_n (or junk) is a forged
+    aggregate and never serves measured priors (judge4a)."""
+    if not isinstance(cell, dict):
+        return None, None
+    priors = _priors(cell.get("priors"))
+    eff_n = _eff_n(cell.get("eff_n"))
+    if priors is None or not eff_n:
+        return None, eff_n
+    if "n" in cell and cell.get("n") is not None:
+        n = _eff_n(cell.get("n"))
+        if n is None or n < eff_n:
+            return None, eff_n
+    return priors, eff_n
+
+
 # ------------------------------------------------------------ the provider
 class PriorsProvider:
     """The one priors source the assessor consults.
@@ -603,18 +645,18 @@ class PriorsProvider:
             self._calibration, self._verdict = {}, {}
         self._mode = mode if mode in ("stated", "calibrated") \
             else "stated"
-        self._version = version if isinstance(
-            version, (str, int)) and not isinstance(
-            version, bool) else None
+        self._version = (
+            version[:128] if isinstance(version, str)
+            else version if isinstance(version, int)
+            and not isinstance(version, bool)
+            and abs(version) <= 10 ** 18 else None)
 
     @property
     def in_force(self) -> str:
         cells = self._calibration.get("cells")
         if self._mode == "calibrated" \
                 and isinstance(cells, dict) and any(
-                    isinstance(c, dict)
-                    and _priors(c.get("priors")) is not None
-                    and (_eff_n(c.get("eff_n")) or 0) > 0
+                    _cell_servable(c)[0] is not None
                     for c in cells.values()) \
                 and self._verdict.get("verdict") \
                 == VERDICT_MEASURED_WINS:
@@ -632,8 +674,9 @@ class PriorsProvider:
         cells = cells if isinstance(cells, dict) else {}
         base = cells.get(base_key)
         base = base if isinstance(base, dict) else {}
-        base_priors = _priors(base.get("priors"))
-        base_n = _eff_n(base.get("eff_n"))
+        base_priors, base_n = _cell_servable(base)
+        if base_n is None:
+            base_n = _eff_n(base.get("eff_n"))
         if self.in_force == "measured":
             subs = self._calibration.get("sub_cells")
             subs = subs if isinstance(subs, dict) else {}
@@ -648,8 +691,7 @@ class PriorsProvider:
                 if not isinstance(sub, dict) \
                         or sub.get("cleared") is not True:
                     continue
-                sub_priors = _priors(sub.get("priors"))
-                sub_n = _eff_n(sub.get("eff_n"))
+                sub_priors, sub_n = _cell_servable(sub)
                 if sub_priors is None or sub_n is None \
                         or sub_n < SUBCELL_EFF_N_FLOOR:
                     continue
@@ -721,40 +763,47 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
         elif realized == 0 and move != 0:
             realized = None
             r_excluded = "degenerate_stop_unverifiable"
+        # Same sign fact as build_pairs (judge4a: the fold
+        # path classified a +1R outcome on a -10 move).
+        if realized is not None and move is not None and (
+                (move > 0) != (realized > 0)
+                or (move == 0) != (realized == 0)):
+            realized, r_excluded = None, "sign_mismatch"
     if r_excluded:
         realized = None
     _dir = _fin(recon.get("direction"))
     direction = int(_dir) if _dir in (1.0, -1.0) else None
     structure = _word(market.get("structure"), 128) or "unknown"
     rel = rel_direction(market.get("regime_direction"), direction)
-    scenarios = {}
-    raw_scen = judgment.get("scenarios")
-    for scen in raw_scen if isinstance(
-            raw_scen, (list, tuple)) else []:
-        if isinstance(scen, dict) and scen.get("name") in OUTCOMES:
-            _p = _prob(scen.get("p"))
-            if _p is not None:
-                scenarios[scen["name"]] = _p
+    scenarios = _scenarios_of(judgment)
     return {
         "ts": _word(shadow.get("ts"), 64),
         "playbook": _word(shadow.get("playbook")),
-        "intended_tf": shadow.get("intended_tf"),
+        "intended_tf": (_word(shadow.get("intended_tf"), 16)
+                        or None),
         "direction": direction,
         "structure": structure,
-        "regime_direction": market.get("regime_direction"),
-        "volatility": market.get("volatility"),
+        "regime_direction": (
+            _word(market.get("regime_direction"), 32) or None),
+        "volatility": (_word(market.get("volatility"), 64)
+                       or None),
         "rel_dir": rel,
         "cell": cell_key(structure, rel),
-        "judgment_decision": judgment.get("decision"),
-        "expected_r": judgment.get("expected_r"),
-        "confidence": judgment.get("confidence"),
+        "judgment_decision": (
+            judgment.get("decision")
+            if judgment.get("decision")
+            in ("take", "abstain") else None),
+        "expected_r": _bounded_expected_r(judgment),
+        "confidence": _prob(judgment.get("confidence")),
         "gate": gate_class(shadow),
         "realized_r": realized,
         "r_excluded": r_excluded,
-        "hit": recon.get("hit"),
+        "hit": (realized > 0 if realized is not None
+                else None),
         "outcome": classify_outcome(realized),
-        "mode": judgment.get("mode"),
-        "authority": judgment.get("authority"),
+        "mode": _word(judgment.get("mode"), 64) or None,
+        "authority": (_word(judgment.get("authority"), 64)
+                      or None),
         "shadow_only": (
             judgment.get("mode") == "shadow"
             or judgment.get("authority")
@@ -787,9 +836,15 @@ def _fold(state: dict, records: list[dict]) -> None:
     for row in records:
         if row.get("type") not in ("judgment", "judgment_shadow"):
             continue
+        if not _word(row.get("ts"), 64) \
+                or not _word(row.get("playbook")):
+            continue  # empty identity joins nothing
         key = _fold_key(row.get("ts"), row.get("playbook"))
         if key not in shadows:
-            shadows[key] = copy.deepcopy(row)
+            try:
+                shadows[key] = copy.deepcopy(row)
+            except Exception:  # noqa: BLE001, S112 - uncopyable
+                continue
     done_keys = []
     known = {_fold_key(p.get("ts"), p.get("playbook"))
              for p in state["pairs"]}
@@ -798,6 +853,9 @@ def _fold(state: dict, records: list[dict]) -> None:
             continue
         if row.get("horizon_h") != HORIZON_H or isinstance(
                 row.get("horizon_h"), bool):
+            continue
+        if not _word(row.get("judged_ts"), 64) \
+                or not _word(row.get("playbook")):
             continue
         key = _fold_key(row.get("judged_ts"),
                         row.get("playbook"))
@@ -857,8 +915,10 @@ def cycle(state: dict, records: list[dict], *, now=None,
     records = records if isinstance(records, (list, tuple)) else []
     for key, value in new_state().items():
         state.setdefault(key, value)
-    if isinstance(damaged_lines, int) and not isinstance(
-            damaged_lines, bool) and damaged_lines > 0:
+    # Any stated damage degrades the cycle: a string/float/
+    # bool damaged count was ignored and the damaged window
+    # folded as clean (judge4a).
+    if damaged_lines not in (0, None):
         dc = state.get("damaged_cycles")
         state["damaged_cycles"] = (dc if isinstance(dc, int)
                                    and not isinstance(dc, bool)
@@ -867,6 +927,21 @@ def cycle(state: dict, records: list[dict], *, now=None,
     _fold(state, records)
     if now is not None:
         _prune(state, now)
+    # Stamps are journalable scalars; window is deep-copied
+    # so caller mutation cannot rewrite the record/state.
+    bar = (bar[:128] if isinstance(bar, str)
+           else bar if isinstance(bar, int)
+           and not isinstance(bar, bool)
+           and abs(bar) <= 10 ** 18 else None)
+    run_id = (run_id[:128] if isinstance(run_id, str)
+              else run_id if isinstance(run_id, int)
+              and not isinstance(run_id, bool)
+              and abs(run_id) <= 10 ** 18 else None)
+    try:
+        window = copy.deepcopy(window) \
+            if isinstance(window, dict) else None
+    except Exception:  # noqa: BLE001 - uncopyable window
+        window = None
     state["last_cycle_bar"] = bar
     out: list[dict] = []
     body = calibrate(state["pairs"])

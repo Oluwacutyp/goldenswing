@@ -104,9 +104,11 @@ import math
 from pathlib import Path
 from typing import Any
 
+from ._guard import count as _count
 from ._guard import fin as _fin2
-from ._guard import label01
+from ._guard import label01, pos_int
 from ._guard import unit as _unit
+from .labels import HORIZONS
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
 from .trained import direction_class
 
@@ -281,6 +283,17 @@ def _bar_key(bar: str):
         return ("raw", bar)
 
 
+def _canonical_horizon(key) -> int | None:
+    """Registered horizon under its canonical key only:
+    24/"24", never "024"/24.0/999 — alias keys scored one
+    forecast twice and inflated verdict n."""
+    h = pos_int(key)
+    if h is None and isinstance(key, str) and key.isdigit() \
+            and str(int(key)) == key:
+        h = int(key)
+    return h if h in HORIZONS else None
+
+
 def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                                                     dict]:
     """Join forecasts to their reconciliations on bar_time and
@@ -320,9 +333,10 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         horizons_in = row.get("horizons")
         for key, outcome in (horizons_in if isinstance(
                 horizons_in, dict) else {}).items():
-            if isinstance(outcome, dict) \
-                    and str(key) not in slot:
-                slot[str(key)] = outcome
+            horizon = _canonical_horizon(key)
+            if isinstance(outcome, dict) and horizon is not None \
+                    and str(horizon) not in slot:
+                slot[str(horizon)] = outcome
     rows: list[dict] = []
     n_unresolved = 0
     for key in order:
@@ -336,26 +350,25 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         ranks = record.get("horizons")
         ranks = ranks if isinstance(ranks, dict) else {}
         outlook_h = outlook.get("horizons")
+        seen_horizons: set[int] = set()
         for key, ho in (outlook_h if isinstance(outlook_h, dict)
                         else {}).items():
             if not isinstance(ho, dict):
                 continue
+            horizon = _canonical_horizon(key)
+            if horizon is None or horizon in seen_horizons:
+                if _method_of(ho) is not None:
+                    n_unresolved += 1
+                continue
+            seen_horizons.add(horizon)
             method = _method_of(ho)
-            outcome = outcomes.get(str(key)) or {}
+            outcome = outcomes.get(str(horizon)) or {}
             ret = _f(outcome.get("ret_pct"))
             if method is None or ret is None or close is None \
                     or close <= 0 or ret <= -100.0:
                 if method is not None:
                     n_unresolved += 1
                 continue
-            if not (isinstance(key, str) and key.isdigit()) \
-                    and not (isinstance(key, int)
-                             and not isinstance(key, bool)
-                             and key > 0):
-                if method is not None:
-                    n_unresolved += 1
-                continue
-            horizon = int(key)
             # Backfill guard: a statement generated after its
             # decision bar is not a forecast made at that bar
             # — inside the horizon is already too late, the
@@ -383,7 +396,7 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 if late:
                     n_unresolved += 1
                     continue
-            pair = ranks.get(str(key)) or ranks.get(horizon) \
+            pair = ranks.get(str(horizon)) or ranks.get(horizon) \
                 or {}
             pair = pair if isinstance(pair, dict) else {}
             up_r, dn_r = _f(pair.get("up")), _f(pair.get("dn"))
@@ -413,6 +426,14 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             shadow = ho.get("trained_shadow")
             pp = _f(ho.get("point_price"))
             point_price = pp if pp is not None and pp > 0 else None
+            # The house interval is the 80% interval. A
+            # relabelled coverage (0.01) lowered the verdict's
+            # coverage bar to whatever the journal claimed —
+            # such an interval is unmeasured, never graded
+            # against its own forged target.
+            cov = _unit(interval.get("coverage"))
+            interval_ok = cov is not None and abs(
+                cov - INTERVAL_COVERAGE) <= 1e-9
             rows.append({
                 "bar_time": bar,
                 "generated_at": str(record.get("generated_at")
@@ -423,10 +444,11 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 "close": close,
                 "direction": ho.get("direction"),
                 "point_price": point_price,
-                "interval_low": _f(interval.get("low")),
-                "interval_high": _f(interval.get("high")),
-                "interval_coverage": _unit(
-                    interval.get("coverage")) or INTERVAL_COVERAGE,
+                "interval_low": (_f(interval.get("low"))
+                                 if interval_ok else None),
+                "interval_high": (_f(interval.get("high"))
+                                  if interval_ok else None),
+                "interval_coverage": INTERVAL_COVERAGE,
                 "fav_est": _f(ho.get("fav_excursion_usd")),
                 "adv_est": _f(ho.get("adv_excursion_usd")),
                 "disagreement": _f(ho.get("disagreement")),
@@ -944,7 +966,9 @@ def validate(records: list[dict], *,
     reporting the real journal size.  Defaults to ``len(records)``
     when the caller really did pass the whole journal.
     """
-    rows, coverage = build_scored_rows(records)
+    records = records if isinstance(records, (list, tuple)) \
+        else []
+    rows, coverage = build_scored_rows(list(records))
     segments, boundary = _split_segments(rows)
     edges = _vol_edges(segments["eval"])
     cells: dict[str, dict[str, Any]] = {}
@@ -978,9 +1002,10 @@ def validate(records: list[dict], *,
                       for v in verdicts)
                else "insufficient_data")
     return {
-        "journal_records": (journal_records if journal_records is not None
-                            else len(records)),
-        "malformed_lines": malformed,
+        "journal_records": (
+            _count(journal_records) or 0
+            if journal_records is not None else len(records)),
+        "malformed_lines": _count(malformed) or 0,
         "coverage": coverage,
         "holdout_boundary": boundary,
         "vol_edges_pct": (list(edges) if edges else None),
@@ -1029,6 +1054,40 @@ _METHOD_WINNER = {METHOD_F1: WINNER_BASELINE,
                   METHOD_F2: WINNER_TRAINED}
 
 
+_VERDICT_FAILS = {"coverage", "ece", "direction", "point_skill"}
+
+
+def _verdict_slice(verdict) -> dict | None:
+    """A verdict slice only when internally consistent: exact
+    counts, firm/segment/n agreeing, fails naming real checks
+    (empty exactly when within_band). A forged within_band on
+    n=0 with fails riding along wins nothing."""
+    if not isinstance(verdict, dict):
+        return None
+    state, firm = verdict.get("state"), verdict.get("firm")
+    segment, n, fails = (verdict.get("segment"),
+                         _count(verdict.get("n")),
+                         verdict.get("fails"))
+    if state not in ("within_band", "outside_band",
+                     "insufficient_data") \
+            or not isinstance(firm, bool) or n is None \
+            or not isinstance(fails, list) \
+            or not all(isinstance(f, str) and f in _VERDICT_FAILS
+                       for f in fails) \
+            or len(set(fails)) != len(fails):
+        return None
+    if firm and (segment != "holdout" or n < VERDICT_MIN_N):
+        return None
+    if not firm and segment != "pooled":
+        return None
+    if state == "within_band" and (fails or n < REPORT_MIN_N):
+        return None
+    if state == "outside_band" and not fails:
+        return None
+    return {"state": state, "firm": firm, "segment": segment,
+            "n": n, "fails": list(fails)}
+
+
 def battery_summary(result: dict[str, Any], *,
                     generated_at: Any = None,
                     trigger: str | None = None) -> dict[str, Any]:
@@ -1039,63 +1098,73 @@ def battery_summary(result: dict[str, Any], *,
 
     Winner rule, stated once and applied mechanically: a method
     is a candidate winner for a horizon only when its cell
-    verdict is ``within_band``; exactly one candidate → that
-    method wins; both → the head-to-head leader wins (both
-    verdict-grade cells always contest — see ``_head_to_head``);
-    neither → ``insufficient_data``, with each method's own
-    state riding along so "unmeasured" and "measured and
-    failed" are never confused.  The summary is measurement:
-    it promotes nothing by itself (the graduation gate stays
-    the live probability book — see forecast/trained.py); a
-    FIRM ``outside_band`` verdict for the trained method is
-    the one battery outcome with a consumer — it holds that
-    horizon in shadow until a later battery clears it."""
-    cells = result.get("cells") or {}
-    h2h = result.get("head_to_head") or {}
+    verdict is a CONSISTENT ``within_band``; exactly one
+    candidate → that method wins; both → the head-to-head
+    leader wins when it names a real method (a junk/absent
+    leader crowns nobody — never a default baseline); neither
+    → ``insufficient_data``. The summary is measurement: it
+    promotes nothing by itself; a FIRM ``outside_band``
+    verdict for the trained method is the one battery outcome
+    with a consumer — it holds that horizon in shadow until a
+    later battery clears it."""
+    result = result if isinstance(result, dict) else {}
+    cells = result.get("cells")
+    cells = cells if isinstance(cells, dict) else {}
+    h2h = result.get("head_to_head")
+    h2h = h2h if isinstance(h2h, dict) else {}
     horizons: dict[str, Any] = {}
-    for horizon in sorted({c["horizon"] for c in cells.values()}):
+    cell_horizons = sorted({
+        c["horizon"] for c in cells.values()
+        if isinstance(c, dict)
+        and pos_int(c.get("horizon")) in HORIZONS})
+    for horizon in cell_horizons:
         entry: dict[str, Any] = {}
         within: list[str] = []
         for method, label in ((METHOD_F1, "f1"), (METHOD_F2, "f2")):
             cell = cells.get(f"{horizon}|{method}")
-            if cell is None:
+            if not isinstance(cell, dict) \
+                    or cell.get("horizon") != horizon:
                 entry[label] = None
                 continue
-            verdict = cell.get("verdict") or {}
-            entry[label] = {
-                "state": verdict.get("state"),
-                "firm": verdict.get("firm") is True,
-                "segment": verdict.get("segment"),
-                "n": verdict.get("n"),
-                "fails": list(verdict.get("fails") or []),
-            }
-            if verdict.get("state") == "within_band":
+            verdict = _verdict_slice(cell.get("verdict"))
+            entry[label] = verdict
+            if verdict is not None \
+                    and verdict["state"] == "within_band":
                 within.append(method)
-        head = h2h.get(str(horizon)) or {}
+        head = h2h.get(str(horizon))
+        head = head if isinstance(head, dict) else {}
+        leader = head.get("leader")
+        leader = leader if leader in _METHOD_WINNER else None
         if len(within) == 1:
             winner = _METHOD_WINNER[within[0]]
-        elif len(within) == 2:
-            winner = _METHOD_WINNER.get(
-                str(head.get("leader") or ""), WINNER_BASELINE)
+        elif len(within) == 2 and leader in within:
+            winner = _METHOD_WINNER[leader]
         else:
             winner = WINNER_NONE
         entry.update({
             "winner": winner,
-            "leader": head.get("leader"),
-            "contested": bool(head.get("contested")),
+            "leader": leader,
+            "contested": head.get("contested") is True
+            and leader is not None,
         })
         horizons[str(horizon)] = entry
-    coverage = result.get("coverage") or {}
+    coverage = result.get("coverage")
+    coverage = coverage if isinstance(coverage, dict) else {}
+    overall = result.get("overall")
     return {
         "generated_at": (str(generated_at)
                          if generated_at is not None else None),
-        "trigger": trigger,
-        "overall": result.get("overall"),
-        "journal_records": result.get("journal_records"),
-        "malformed_lines": result.get("malformed_lines"),
-        "scored_rows": coverage.get("scored_rows"),
-        "forecast_bars": coverage.get("forecast_bars"),
-        "holdout_boundary": result.get("holdout_boundary"),
+        "trigger": trigger if isinstance(trigger, str) else None,
+        "overall": (overall if overall in (
+            "report_ready", "insufficient_data") else None),
+        "journal_records": _count(result.get("journal_records")),
+        "malformed_lines": _count(result.get("malformed_lines")),
+        "scored_rows": _count(coverage.get("scored_rows")),
+        "forecast_bars": _count(coverage.get("forecast_bars")),
+        "holdout_boundary": (
+            result.get("holdout_boundary")
+            if isinstance(result.get("holdout_boundary"), str)
+            else None),
         "horizons": horizons,
     }
 
@@ -1103,34 +1172,24 @@ def battery_summary(result: dict[str, Any], *,
 def battery_block_for(summary: dict | None,
                       horizon: int) -> dict[str, Any] | None:
     """Whether the latest battery summary holds one horizon's
-    trained method in shadow: the f2 cell slice when its verdict
-    is a FIRM ``outside_band`` (holdout-grade), else None.  A
-    provisional (pooled, thin-n) failure never blocks — thin
-    evidence is reported as insufficient data everywhere else
-    in this system, and the battery is not exempt."""
-    if not isinstance(summary, dict):
+    trained method in shadow: the f2 cell slice when its
+    verdict is a CONSISTENT FIRM ``outside_band``
+    (holdout-grade, verdict n, named fails), else None. A
+    provisional (pooled, thin-n) failure never blocks, and an
+    inconsistent forged block holds nothing."""
+    if not isinstance(summary, dict) \
+            or pos_int(horizon) not in HORIZONS:
         return None
     horizons = summary.get("horizons")
     if not isinstance(horizons, dict):
         return None
-    try:
-        key = str(int(horizon))
-    except (TypeError, ValueError):
-        return None
-    if isinstance(horizon, bool):
-        return None
-    entry = horizons.get(key)
+    entry = horizons.get(str(horizon))
     if not isinstance(entry, dict):
         return None
-    f2 = entry.get("f2")
-    if not isinstance(f2, dict):
-        return None
-    if f2.get("state") == "outside_band" \
-            and f2.get("firm") is True:
-        return {"state": f2.get("state"), "firm": True,
-                "segment": f2.get("segment"), "n": f2.get("n"),
-                "fails": list(f2.get("fails") or []),
-                "generated_at": summary.get("generated_at")}
+    f2 = _verdict_slice(entry.get("f2"))
+    if f2 is not None and f2["state"] == "outside_band" \
+            and f2["firm"] is True:
+        return {**f2, "generated_at": summary.get("generated_at")}
     return None
 
 

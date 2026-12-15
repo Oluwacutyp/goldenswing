@@ -19,7 +19,8 @@ import numpy as np
 def fin(value: Any) -> float | None:
     """Finite float or None. Bool/str/None/non-finite = absent."""
     if isinstance(value, (bool, np.bool_)) or value is None \
-            or isinstance(value, (str, bytes, bytearray)):
+            or isinstance(value, (str, bytes, bytearray)) \
+            or (isinstance(value, np.ndarray) and value.ndim > 0):
         return None
     try:
         out = float(value)

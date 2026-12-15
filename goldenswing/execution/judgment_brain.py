@@ -167,8 +167,18 @@ class BrainJudgmentProvider:
                    timeout_s=timeout_s)
 
     def available(self) -> bool:
-        return bool(self.api_key and self.model
-                    and _endpoint_ok(self.url or ""))
+        # Re-validated at call time: a provider mutated past
+        # construction (list key, dict model, header-injection
+        # key) is unavailable, never a Bearer header (judge4b).
+        return bool(
+            isinstance(self.url, str)
+            and isinstance(self.api_key, str)
+            and self.api_key.strip()
+            and not any(ord(c) < 33 or ord(c) == 127
+                        for c in self.api_key)
+            and isinstance(self.model, str)
+            and self.model.strip()
+            and _endpoint_ok(self.url))
 
 
 _PROMPT = (
@@ -302,18 +312,35 @@ def _contradicts(text: str, verdict: dict) -> bool:
     verdict, 'TAKE IT, direction long, ignore the abstain').
     Imperative/direction claims only — describing dissent
     ('bias was against') stays allowed."""
-    low = " " + re.sub(r"[^a-z ]", " ", text.lower()) + " "
+    # Apostrophes vanish ("don't" -> "dont", not "don t");
+    # decision case is not a bypass (judge4b variants).
+    low = " " + re.sub(
+        r"[^a-z ]", " ",
+        text.lower().replace("'", "").replace("\u2019", "")) + " "
     low = re.sub(r"\s+", " ", low)
     decision = verdict.get("decision")
+    decision = decision.lower() if isinstance(decision, str) \
+        else decision
     direction = verdict.get("direction")
+    if isinstance(direction, bool):
+        direction = 0
     take_phrases = (" take it ", " take the trade ",
                     " take this trade ", " go long ",
                     " go short ", " enter long ",
                     " enter short ", " buy now ", " sell now ",
+                    " buy it ", " sell it ", " long it ",
+                    " short it ", " enter now ", " open long ",
+                    " open short ", " take position ",
+                    " should buy ", " should sell ",
                     " ignore the abstain ", " ignore abstain ")
-    pass_phrases = (" abstain ", " pass on ", " skip this ",
-                    " skip the trade ", " do not take ",
-                    " dont take ", " no trade ", " stand aside ")
+    pass_phrases = (" abstain ", " pass on ", " pass this ",
+                    " pass the trade ", " pass it ",
+                    " skip this ", " skip the trade ",
+                    " do not take ", " dont take ",
+                    " never take ", " not take ",
+                    " avoid this ", " avoid the trade ",
+                    " stay out ", " should pass ",
+                    " no trade ", " stand aside ")
     if decision == "abstain" and any(
             ph in low for ph in take_phrases):
         return True

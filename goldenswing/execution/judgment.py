@@ -75,7 +75,6 @@ doctrine):
 """
 from __future__ import annotations
 
-import copy
 import math
 from dataclasses import dataclass, field
 
@@ -128,16 +127,17 @@ EXPECTED_R_CAP = 20.0
 
 
 def _f(value, default=None):
-    if isinstance(value, bool):
+    # Exact numbers only (judge4a): a numeric string is not a
+    # measurement the desk made -- "72" asymmetry, "40" ADR and
+    # "10" stop distance were coerced into recorded evidence.
+    # NaN/inf is likewise absent, never a measurement.
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
         return default
     try:
-        if value is None:
-            return default
         out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except OverflowError:
         return default
-    # NaN/inf is absent, never a measurement: a NaN entry
-    # passed trade-existence (``not nan`` is False) and took.
     return out if math.isfinite(out) else default
 
 
@@ -213,13 +213,56 @@ def _clean_reads(reads) -> list:
     return out
 
 
-def _deep(value):
-    """Deep copy for journaled blocks (aliasing: mutating the
-    caller's dict must not rewrite a verdict already made)."""
-    try:
-        return copy.deepcopy(value)
-    except Exception:  # noqa: BLE001 - uncopyable is absent
-        return {} if isinstance(value, dict) else value
+def _deep(value, _depth=0, _seen=None):
+    """Sanitised deep copy for journaled blocks (aliasing:
+    mutating the caller's dict must not rewrite a verdict
+    already made; a cyclic / object-bearing / NaN-bearing
+    block must not poison the journal record -- judge4a).
+    Plain JSON scalars, str keys, bounded depth/size only."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value if abs(value) <= 10 ** 18 else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value.replace("\x00", "")[:4096]
+    if _depth > 12:
+        return {} if isinstance(value, dict) else []
+    _seen = set() if _seen is None else _seen
+    if isinstance(value, dict):
+        if id(value) in _seen:
+            return {}
+        _seen = _seen | {id(value)}
+        return {k.replace("\x00", "")[:256]:
+                _deep(v, _depth + 1, _seen)
+                for k, v in list(value.items())[:1000]
+                if isinstance(k, str)}
+    if isinstance(value, (list, tuple)):
+        if id(value) in _seen:
+            return []
+        _seen = _seen | {id(value)}
+        return [_deep(v, _depth + 1, _seen)
+                for v in list(value)[:1000]]
+    return None
+
+
+def _clean_chart_reads(chart_reads) -> dict:
+    """Per-TF chart reads as plain data: a forged read object
+    whose to_dict raises / returns junk is absent evidence,
+    never a crash and never an unjournalable record."""
+    out = {}
+    for tf, read in _dict(chart_reads).items():
+        if not isinstance(tf, str) or not tf.strip():
+            continue
+        try:
+            plain = read.to_dict() \
+                if hasattr(read, "to_dict") else read
+        except Exception:  # noqa: BLE001, S112 - forged read
+            continue
+        if isinstance(plain, dict):
+            out[tf.strip()[:16]] = _deep(plain)
+    return out
 
 
 _PHASES = ("trend", "range", "compression", "choppy",
@@ -358,21 +401,34 @@ def _confluence_votes(confluence, direction: int) -> int:
         score = None
         if conf.get("score") is not None:
             return 0
-    pieces = conf.get("pieces")
-    if isinstance(pieces, (list, tuple)):
-        uniq = {a for a in pieces
-                if isinstance(a, str) and a.strip()}
-        if len(uniq) != len(pieces):
-            return 0
-        if score is not None and int(score) != len(uniq):
+    def _pieces_of(key):
+        """Normalised unique piece names, or None when the
+        stated aggregate is junk: a bare string / dict / junk
+        entries are stated evidence in an unreadable shape --
+        ignoring them voted through stated opposition, and
+        one piece spelled "a"/" A " counted twice (judge4a)."""
+        raw = conf.get(key)
+        if raw is None:
+            return set()
+        if not isinstance(raw, (list, tuple)):
+            return None
+        out = set()
+        for a in raw:
+            if not isinstance(a, str) or not a.strip():
+                return None
+            out.add(a.strip().lower())
+        return out
+
+    pieces = _pieces_of("pieces")
+    against_set = _pieces_of("against")
+    if pieces is None or against_set is None:
+        return 0
+    if pieces:
+        if score is not None and int(score) != len(pieces):
             return 0
         if score is None:
-            score = float(len(uniq))
-    against = conf.get("against")
-    against_n = 0
-    if isinstance(against, (list, tuple)):
-        against_n = len({a for a in against
-                         if isinstance(a, str) and a.strip()})
+            score = float(len(pieces))
+    against_n = len(against_set)
     if direction and conf_dir == -direction:
         if against_n < 2:
             return 0
@@ -560,11 +616,8 @@ class DecisionStructure:
             "reads": [{"name": r[0], "direction": r[1],
                        "note": r[2]}
                       for r in _clean_reads(self.reads)],
-            "chart_reads": {
-                tf: _deep(read.to_dict()
-                          if hasattr(read, "to_dict") else read)
-                for tf, read in _dict(self.chart_reads).items()
-                if isinstance(tf, str)},
+            "chart_reads": _clean_chart_reads(
+                self.chart_reads),
             "tf_agreement": _deep(_dict(self.tf_agreement)),
             "confluence": _deep(_dict(self.confluence)),
             "anchor": _deep(self.anchor)
@@ -880,11 +933,7 @@ def measure_decision_structure(*, candidate: dict,
         confluence = {}
         confluence_source = "absent"
     chart_reads = _dict(reader.get("chart_reads"))
-    structure.chart_reads = {
-        tf: _deep(read.to_dict() if hasattr(read, "to_dict")
-                  else read)
-        for tf, read in chart_reads.items()
-        if isinstance(tf, str)}
+    structure.chart_reads = _clean_chart_reads(chart_reads)
     structure.tf_agreement = _deep(tf_agreement)
     structure.confluence = _deep(confluence)
     majority = _direction(tf_agreement.get("majority"))
@@ -1033,6 +1082,10 @@ def verdict_from_structure(structure: DecisionStructure,
     calibration, never a verdict input.  It decides nothing.
     """
     candidate = _dict(candidate)
+    if not isinstance(structure, DecisionStructure):
+        # A forged structure object is no measurement at all:
+        # abstain on an empty structure, never crash/take.
+        structure = DecisionStructure()
     direction = _direction(candidate.get("direction"))
     # A reversal candidate (PlaybookSpec.reversal, carried on the
     # candidate by the runner): the trade is entered BECAUSE price
@@ -1122,6 +1175,8 @@ def verdict_from_structure(structure: DecisionStructure,
 
     # 1. Trade-existence: no direction, no entry, no stop,
     # or a zero stop distance — there is no trade to judge.
+    # (A degenerate-but-nonzero stop still judges; its
+    # expected_r caps -- judgment4 core audit.)
     if direction not in (1, -1) or entry is None \
             or stop is None or entry <= 0 or stop <= 0 \
             or not stop_dist or not math.isfinite(stop_dist) \

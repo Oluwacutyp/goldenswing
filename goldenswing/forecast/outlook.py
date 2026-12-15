@@ -286,7 +286,10 @@ def _probs_ok(probs: Any) -> bool:
         if v is not None and (_unit(v) is None
                               or isinstance(v, np.bool_)):
             return False
-    return _count(probs.get("n")) is not None
+    # Calibrated on zero/thin evidence is a claim, not a
+    # measurement: the trust floor applies to the stated n too.
+    n = _count(probs.get("n"))
+    return n is not None and n >= MIN_PROB_N
 
 
 def _trained_fields_ok(fields: Any) -> bool:
@@ -316,7 +319,7 @@ def _trained_fields_ok(fields: Any) -> bool:
             or move_usd is None \
             or deadband is None or deadband < 0 \
             or fav is None or fav < 0 or adv is None or adv < 0 \
-            or _count(fields.get("n")) is None:
+            or not _count(fields.get("n")):
         return False
     # Direction must agree with the stated move vs its deadband
     # (0.01 slack for the estimator's rounding).
@@ -335,8 +338,11 @@ def _trained_fields_ok(fields: Any) -> bool:
         return False
     lo, hi = _f(interval.get("low")), _f(interval.get("high"))
     cov = _f(interval.get("coverage"))
+    # The house interval is the 80% interval; a relabelled
+    # coverage (0.01) lowers the bar the verdict grades against.
     if lo is None or hi is None or cov is None \
-            or not 0 < lo <= point <= hi or not 0 < cov <= 1:
+            or not 0 < lo <= point <= hi \
+            or abs(cov - INTERVAL_COVERAGE) > 1e-9:
         return False
     if not _probs_ok(fields.get("probabilities")):
         return False
@@ -379,30 +385,32 @@ def _shadow_ok(shadow: Any) -> bool:
 
 
 def _graduation_ok(entry: dict) -> bool:
-    """Evidence, when carried, must not contradict the verdict:
-    n below its own min_n or ECE above its own max_ece (or a
-    firm battery block) blocks substitution even if the
-    graduated flag claims otherwise. Absent evidence keeps the
-    legacy shape (the runner always carries it)."""
+    """Evidence, when carried, must earn the verdict whole:
+    corrupt/partial evidence blocks substitution exactly as
+    contradicting evidence does. Absent evidence keeps the
+    legacy shape (the runner always carries it). A battery
+    block carried beside a graduated claim is a contradiction
+    whatever its firm stamp says — the runner only attaches
+    one when it is holding the horizon in shadow."""
     if entry.get("graduated") is not True:
         return False
     battery = entry.get("battery")
-    if isinstance(battery, dict) and battery.get("firm") is True:
+    if battery is not None and not (
+            isinstance(battery, dict)
+            and battery.get("firm") is False):
         return False
     grad = entry.get("graduation")
     if grad is None:
         return True
-    if not isinstance(grad, dict):
-        return False
-    block = grad.get("battery_block")
-    if isinstance(block, dict) and block.get("firm") is True:
+    if not isinstance(grad, dict) \
+            or grad.get("battery_block") is not None:
         return False
     n, min_n = _count(grad.get("n")), _count(grad.get("min_n"))
     ece, max_ece = _f(grad.get("ece")), _f(grad.get("max_ece"))
-    if n is not None and min_n is not None and n < min_n:
-        return False
-    return not (ece is not None and max_ece is not None
-                and ece > max_ece)
+    return not (n is None or not min_n or n < min_n
+                or ece is None or max_ece is None
+                or not 0.0 <= ece <= 1.0
+                or not 0.0 < max_ece <= 1.0 or ece > max_ece)
 
 
 def _apply_trained(out: dict, entry: dict | None) -> None:
@@ -785,31 +793,33 @@ def build_outlook(*, ranks: dict, close: float | None,
         if isinstance(samples, list):
             kept = []
             for s_ in samples:
+                # A sample counts at the cutoff only when its
+                # stamp proves it was not unresolved then: a
+                # missing/unparseable stamp is unprovable and
+                # absent. (Ring stamps after the cutoff keep
+                # the prior bookkeeping semantics: the ring
+                # only ever holds resolved samples.)
+                bt = hh = None
                 if isinstance(s_, dict) and s_.get("bar_time"):
                     try:
                         bt = pd.Timestamp(s_["bar_time"])
                         hh = pos_int(s_.get("horizon")) or (
                             int(s_["horizon"]) if isinstance(
                                 s_.get("horizon"), str)
-                            and s_["horizon"].isdigit() else None)
+                            and s_["horizon"].isdigit()
+                            and str(int(s_["horizon"]))
+                            == s_["horizon"] else None)
                     except Exception:  # noqa: BLE001
                         bt, hh = None, None
-                    if bt is not None and not pd.isna(bt) \
-                            and hh is not None:
-                        a, b = bt, cutoff
-                        if (a.tzinfo is None) != (b.tzinfo is None):
-                            a = a.tz_localize("UTC") \
-                                if a.tzinfo is None \
-                                else a.tz_localize(None)
-                        if a <= b < a + pd.Timedelta(hours=hh):
-                            # Forecast made before the cutoff
-                            # whose window had not elapsed by it:
-                            # it cannot be resolved yet. (Ring
-                            # stamps after the cutoff are the
-                            # resolved ring's own bookkeeping,
-                            # not a resolution claim.)
-                            continue
-                kept.append(s_)
+                if bt is None or pd.isna(bt) or hh is None:
+                    continue
+                a, b = bt, cutoff
+                if (a.tzinfo is None) != (b.tzinfo is None):
+                    a = a.tz_localize("UTC") \
+                        if a.tzinfo is None \
+                        else a.tz_localize(None)
+                if not (a <= b < a + pd.Timedelta(hours=hh)):
+                    kept.append(s_)
             eff_samples = kept
     trained_horizons = (trained or {}).get("horizons") \
         if isinstance(trained, dict) else {}

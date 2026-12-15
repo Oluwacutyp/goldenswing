@@ -258,10 +258,15 @@ def permutation_control(df: pd.DataFrame, probs: pd.DataFrame,
                 "book_pf_mean": float("nan"),
                 "shadow_avg_r_mean": float("nan")}
     books, shadows = [], []
+    seen_seeds: set[int] = set()
     for seed in seeds or ():
         if isinstance(seed, (bool, np.bool_)) or not isinstance(
-                seed, (int, np.integer)) or seed < 0:
+                seed, (int, np.integer)) or seed < 0 \
+                or int(seed) in seen_seeds:
             continue
+        # One permutation counted thrice is one control, not
+        # three independent nulls.
+        seen_seeds.add(int(seed))
         rng = np.random.default_rng(seed)
         shuffled = probs.copy()
         perm = rng.permutation(len(shuffled))

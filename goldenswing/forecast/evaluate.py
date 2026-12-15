@@ -28,15 +28,26 @@ def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
     (score x direction) aligned positionally with ``probs``."""
     from sklearn.metrics import roc_auc_score
 
+    if not isinstance(probs, pd.DataFrame) \
+            or not isinstance(labels, pd.DataFrame) \
+            or probs.columns.duplicated().any() \
+            or labels.columns.duplicated().any():
+        return pd.DataFrame()
     rows = []
     idx = probs.index
     for dname, ycol in (("up", "y_up"), ("dn", "y_dn")):
         if ycol not in labels.columns:
             continue
         y = label_array(labels[ycol].reindex(idx))
-        det_pred = pd.to_numeric(det_signed.reindex(idx),
-                                 errors="coerce") \
-            .to_numpy(dtype=float)
+        # Bool/string detector scores coerced under to_numeric
+        # (True->1, "0.9"->0.9): absent, never a fabricated AUC.
+        if not isinstance(det_signed, pd.Series) \
+                or det_signed.dtype.kind not in "fiu" \
+                or det_signed.index.duplicated().any():
+            det_pred = np.full(len(idx), np.nan)
+        else:
+            det_pred = det_signed.reindex(idx) \
+                .to_numpy(dtype=float)
         det_pred = np.where(np.isfinite(det_pred), det_pred, np.nan)
         det_pred = np.clip(det_pred, 0.0, None) if dname == "up" \
             else np.clip(-det_pred, 0.0, None)
@@ -62,7 +73,12 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     """Precision / recall / alert count at probability thresholds."""
     from sklearn.metrics import precision_score, recall_score
 
-    if column not in probs.columns or ycol not in labels.columns:
+    if not isinstance(probs, pd.DataFrame) \
+            or not isinstance(labels, pd.DataFrame) \
+            or probs.columns.duplicated().any() \
+            or labels.columns.duplicated().any() \
+            or column not in probs.columns \
+            or ycol not in labels.columns:
         return pd.DataFrame()
     idx = probs.index
     y = label_array(labels[ycol].reindex(idx))
@@ -92,7 +108,12 @@ def calibration(probs: pd.DataFrame, labels: pd.DataFrame,
                 column: str, ycol: str, bins: int = 10) -> pd.DataFrame:
     """Reliability by predicted-probability decile: mean predicted vs
     empirical event rate per bin."""
-    if pos_int(bins) is None or column not in probs.columns \
+    if pos_int(bins) is None or bins > 100 \
+            or not isinstance(probs, pd.DataFrame) \
+            or not isinstance(labels, pd.DataFrame) \
+            or probs.columns.duplicated().any() \
+            or labels.columns.duplicated().any() \
+            or column not in probs.columns \
             or ycol not in labels.columns:
         return pd.DataFrame()
     idx = probs.index

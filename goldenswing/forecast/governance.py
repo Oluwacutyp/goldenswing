@@ -388,6 +388,11 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
     }
     blockers = [name for name, g in gates.items()
                 if g["verdict"] != PASS]
+    # A verdict for no named system is not a live verdict:
+    # live_use_decision already refused it, but consumers
+    # reading live_allowed directly saw True on system=""/None.
+    if not isinstance(system, str) or not system.strip():
+        blockers.append("system")
     live = not blockers
     return {
         "system": system,
@@ -423,7 +428,7 @@ def live_use_decision(verdict: dict) -> str:
         return "blocked"
     system = verdict.get("system")
     gates = verdict.get("gates")
-    if not isinstance(system, str) or not system \
+    if not isinstance(system, str) or not system.strip() \
             or not isinstance(gates, dict) or set(gates) != {
                 "out_of_sample", "calibration", "friction",
                 "stability"}:

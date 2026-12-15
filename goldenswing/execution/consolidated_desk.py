@@ -1183,6 +1183,14 @@ class OpportunityLedger:
                     or _pos(lo) is None or hi < lo:
                 continue
             rows.append((float(ts), float(hi), float(lo)))
+        # Duplicate timestamps are contradictory evidence for
+        # one instant (judge4b: a forged twin bar manufactured
+        # MISSED) — neither copy earns a verdict.
+        _seen_ts: set[float] = set()
+        _dup_ts: set[float] = set()
+        for _ts, _hi, _lo in rows:
+            (_dup_ts if _ts in _seen_ts else _seen_ts).add(_ts)
+        rows = [r for r in rows if r[0] not in _dup_ts]
         rows.sort(key=lambda r: r[0])
         rows = rows[-self.REVIEW_BAR_CAP:]
         if not rows:
@@ -1665,7 +1673,14 @@ class TradeLifecycle:
                 RiskAssessment(RISK_HIGH, ["degenerate_geometry"]),
                 proposal)
         self.decision = decision
-        self.proposal = proposal
+        # Snapshot: mutating the caller's proposal after the
+        # decision forged the playbook/session the outcome
+        # booked under (judge4b aliasing).  Only a PROPOSE
+        # decision can book an outcome — a REJECT/HOLD
+        # lifecycle closing manufactured a closed trade.
+        self.proposal = _snapshot_proposal(proposal)
+        self._proposed = getattr(decision, "decision", None) \
+            == "PROPOSE"
         rc = getattr(getattr(decision, "risk", None),
                      "risk_class", None)
         self.risk_class = rc if rc in RISK_CLASSES else RISK_HIGH
@@ -1692,6 +1707,7 @@ class TradeLifecycle:
             # still records the outcome, exactly once (desk lane:
             # close-then-late-r lost the outcome entirely).
             if nxt == "CLOSED" and r is not None \
+                    and self._proposed \
                     and not self._outcome_recorded \
                     and self._ledger is not None:
                 self._outcome_recorded = True
@@ -1717,6 +1733,7 @@ class TradeLifecycle:
             self.risk_class)
         self.notifications.append(note)
         if nxt == "CLOSED" and self._ledger is not None \
+                and self._proposed \
                 and r is not None and not self._outcome_recorded:
             self._outcome_recorded = True
             self._ledger.record_outcome(
@@ -1821,6 +1838,11 @@ class SetupLifecycle:
         if float(ob_bottom) >= float(ob_top):
             raise ValueError("setup OB is inverted")
         _risk = (float(entry) - float(broker_stop)) * d
+        if _risk < float(entry) * _STOP_REL_MIN:
+            # Sub-tick stop: R divides by this distance, so an
+            # epsilon geometry booked a clean 2R target
+            # (judge4b) — same floor as DeskProposal.
+            raise ValueError("setup stop is sub-tick from entry")
         _payoff = (float(target) - float(entry)) * d / _risk
         if not math.isfinite(_payoff) or _payoff > _R_MAX:
             raise ValueError("setup payoff R is unreadable")
@@ -1900,6 +1922,11 @@ class SetupLifecycle:
         if not _sound_bar(bar):
             return self.state  # corrupt bar is no evidence
         conviction = _fin(conviction)
+        if conviction is not None \
+                and not 0.0 <= conviction <= 1.0:
+            # Conviction is a unit score: 5.0 manufactured
+            # permanent health, -5.0 manufactured EXPIRED.
+            conviction = None
         _floor = _fin(kill_floor)
         kill_floor = (_floor if _floor is not None
                       and 0.0 <= _floor <= 1.0 else 0.35)
@@ -1949,12 +1976,19 @@ class SetupLifecycle:
             entry = float(bar["close"])
             sweep = (self._sweep_low if self._sweep_low is not None
                      else float(bar["low"]))
+            if sweep >= self.invalidation:
+                # No bar ever swept past invalidation (e.g.
+                # constructed INVALIDATED): there is no
+                # sweep+reclaim candidate to manufacture.
+                return None
             buffer = 0.30 * self.atr if self.atr > 0 else 1.0
             stop = sweep - buffer
         else:
             entry = float(bar["close"])
             sweep = (self._sweep_high if self._sweep_high is not None
                      else float(bar["high"]))
+            if sweep <= self.invalidation:
+                return None
             buffer = 0.30 * self.atr if self.atr > 0 else 1.0
             stop = sweep + buffer
         if _pos(stop) is None or \
@@ -1964,6 +1998,8 @@ class SetupLifecycle:
         # a reclaim close at/past the old target manufactured
         # a candidate whose payoff was already behind it.
         risk = (entry - stop) * self.direction
+        if risk < entry * _STOP_REL_MIN:
+            return None  # sub-tick reclaim stop: degenerate R
         payoff = (self.target - entry) * self.direction / risk
         if payoff <= 0 or not math.isfinite(payoff) \
                 or payoff > _R_MAX:

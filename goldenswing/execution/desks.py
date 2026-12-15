@@ -244,6 +244,8 @@ def daily_loss_state(day_pnl_pct: float) -> dict:
     recorded here so the desk can warn on it, and the 15% halt is
     the only halt this returns."""
     pct = _fin(day_pnl_pct)
+    if pct is not None and pct > 1e6:
+        pct = None  # 1e308% gain manufactured "healthy"
     if pct is None:
         # Unreadable day P&L halts: NaN previously read as
         # "inside the 3% warning threshold" (sizing lane).
@@ -282,7 +284,9 @@ def effective_max_hold_secs(desk: str,
         # A degenerate cap sanitizes to the 15-min default: NaN
         # raised, negative closed at once, inf/1e308 overflowed
         # int(cap * 60).  A cap past the desk hold never binds.
-        cap = cap if cap is not None else 15.0
+        # A sub-minute cap int()s to a 0s hold and closes
+        # every scalp at once: degenerate, default stands.
+        cap = cap if cap is not None and cap >= 1.0 else 15.0
         hold = min(hold, int(cap * 60)) if cap * 60 < hold else hold
     return hold
 
@@ -348,12 +352,18 @@ class DeskState:
         f, t = _fin(r), _fin(now)
         if f is None or abs(f) > _R_MAX:
             return  # junk R is absent, never a stat or a cooldown
+        if not isinstance(self.stats, DeskStats):
+            self.stats = DeskStats()  # mutated away: no crash
         self.stats.record_close(f)
         if f < 0:
             if t is None or not 0 <= t <= 253402300799:
                 # A loss on an unreadable clock cools down
                 # fail-closed: its start cannot be proven, so
                 # no finite clock can prove it over.
+                self._cooldown_until = math.inf
+            elif self.desk not in _TRIGGER_SECS:
+                # Identity mutated past construction: the
+                # cooldown length is unprovable — fail closed.
                 self._cooldown_until = math.inf
             else:
                 # Monotonic: an older loss never shortens a
@@ -459,7 +469,10 @@ def _breaks_in_dir(state: dict | None, direction: int) -> bool:
 def _momentum(state: dict | None) -> float | None:
     if not state:
         return None
-    return _fin(_sub(state, "momentum").get("velocity_atr"))
+    vel = _fin(_sub(state, "momentum").get("velocity_atr"))
+    # ATR-per-bar velocity: 1e308 is corrupt evidence that
+    # planned as maximal momentum (judge4b), not a reading.
+    return vel if vel is not None and abs(vel) <= 1e6 else None
 
 
 # ------------------------------------------------------------ geometry

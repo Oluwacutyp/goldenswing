@@ -161,7 +161,8 @@ def gate_class(shadow: dict) -> str:
     """What the gate stack actually did with this candidate."""
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
-    order = _word(shadow.get("gate_order_result"), 64)
+    order = _word(shadow.get("gate_order_result"), 64) \
+        .strip().lower()
     category = _category_of(shadow)
     # Contradictory record (filled + hard-risk code): hard
     # risk wins — never scored as an executed decision.
@@ -179,7 +180,8 @@ def gate_class(shadow: dict) -> str:
         return GATE_EXECUTED
     if category is not None:
         return GATE_REFUSED_WEIGHED
-    result = _word(shadow.get("gate_result"), 64).lower()
+    result = _word(shadow.get("gate_result"), 64) \
+        .strip().lower()
     if result in ("accepted", "promoted", "executed", "filled"):
         return GATE_EXECUTED
     if result:
@@ -233,6 +235,7 @@ def build_pairs(records: list[dict],
     # first-seen verdict is the one that grades (intel4c).
     seen_judged: dict = {}
     loser_idx: set = set()
+    duplicate_idx: set = set()
     for idx, row in enumerate(records):
         if row.get("type") not in ("judgment",
                                    "judgment_shadow"):
@@ -248,11 +251,20 @@ def build_pairs(records: list[dict],
         if key in seen_judged:
             if seen_judged[key] != sig:
                 loser_idx.add(idx)
+            elif key[0] and key[1]:
+                # Identical duplicate rows are ONE candidate
+                # (judge4a: copies manufactured coverage and
+                # discrimination -- one outcome funded many
+                # pairs).  Empty-identity rows keep their
+                # pending coverage rows.
+                duplicate_idx.add(idx)
         else:
             seen_judged[key] = sig
     pairs: list[dict] = []
     for idx, row in enumerate(records):
         if row.get("type") not in ("judgment", "judgment_shadow"):
+            continue
+        if idx in duplicate_idx:
             continue
         judgment = row.get("judgment")
         if not isinstance(judgment, dict):
@@ -307,16 +319,30 @@ def build_pairs(records: list[dict],
                          or (move == 0) != (realized_r == 0)):
                 r_excluded = "sign_mismatch"
                 realized_r = None
+        _rc = judgment.get("reason_category")
+        _grc = row.get("gate_reason_code")
         pairs.append({
             "ts": _word(row.get("ts"), 64),
             "playbook": _word(row.get("playbook")),
-            "intended_tf": row.get("intended_tf"),
-            "judgment_decision": judgment.get("decision"),
+            "intended_tf": (_word(row.get("intended_tf"), 16)
+                            or None),
+            "judgment_decision": (
+                judgment.get("decision")
+                if judgment.get("decision")
+                in ("take", "abstain") else None),
             "expected_r": _bounded_r(judgment.get("expected_r")),
             "confidence": _prob01(judgment.get("confidence")),
-            "reason_category": judgment.get("reason_category"),
+            "reason_category": (
+                _rc if isinstance(_rc, int)
+                and not isinstance(_rc, bool)
+                and 0 <= _rc <= 100
+                else _word(_rc, 64) or None),
             "gate": gate_class(row),
-            "gate_reason_code": row.get("gate_reason_code"),
+            "gate_reason_code": (
+                _grc if isinstance(_grc, int)
+                and not isinstance(_grc, bool)
+                and 0 <= _grc <= 100
+                else _word(_grc, 64) or None),
             "realized_r": realized_r,
             "hit": ((realized_r > 0) if realized_r is not None
                     else None),
@@ -343,7 +369,8 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     pairs = [p for p in pairs if isinstance(p, dict)] \
         if isinstance(pairs, (list, tuple)) else []
     done = [p for p in pairs
-            if _fin(p.get("realized_r")) is not None
+            if not p.get("r_excluded")
+            and _fin(p.get("realized_r")) is not None
             and abs(float(p["realized_r"])) <= _R_MAX]
     excluded = [p for p in pairs if p.get("r_excluded")]
     takes = [p for p in done if p.get("judgment_decision") == "take"]
@@ -360,8 +387,13 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
         return {"n": len(rows),
                 "mean_r": _mean([float(p["realized_r"])
                                  for p in rows]),
+                # Hit is derived from realized_r, never the
+                # stated flag (a forged hit=True on -1R
+                # manufactured a 100% hit rate -- judge4a).
                 "hit_rate": (round(
-                    sum(1 for p in rows if p.get("hit") is True) / len(rows), 3)
+                    sum(1 for p in rows
+                        if float(p["realized_r"]) > 0)
+                    / len(rows), 3)
                     if rows else None)}
 
     buckets: dict[str, Any] = {}
@@ -379,14 +411,17 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     return {
         "pairs": len(pairs),
         "with_outcome": len(done),
-        "pending": len(pairs) - len(done) - len(excluded),
+        "pending": max(0, len(pairs) - len(done)
+                       - len(excluded)),
         "excluded_degenerate_r": len(excluded),
         "judgment": {
             "take_n": len(takes),
             "take_mean_r": _mean([float(p["realized_r"])
                                   for p in takes]),
             "take_hit_rate": (round(
-                sum(1 for p in takes if p.get("hit") is True) / len(takes), 3)
+                sum(1 for p in takes
+                    if float(p["realized_r"]) > 0)
+                / len(takes), 3)
                 if takes else None),
             "abstain_n": len(abstains),
             "abstain_mean_r": _mean([float(p["realized_r"])
@@ -581,6 +616,42 @@ def render_markdown(result: dict[str, Any]) -> str:
                 (ho, ("with_outcome",))):
             assert all(k in src for k in keys)
         assert isinstance(result.get("note"), str)
+        # A forged verdict inconsistent with its own bars /
+        # counts renders as insufficient, never as a pass
+        # (judge4a: verdict flipped to ready on empty data).
+        _bars = result["bars"]
+        assert all(v in ("met", "unmet", "insufficient_data")
+                   for v in _bars.values())
+        if result["verdict"] == "ready_for_owner_decision":
+            assert all(_bars.get(k) == "met" for k in (
+                "coverage", "discrimination_eval",
+                "discrimination_holdout", "calibration"))
+        for _src, _keys in (
+                (ej, ("take_n", "abstain_n")),
+                (hj, ("take_n", "abstain_n")),
+                (ev["gates"], ("executed_n",
+                               "refused_weighed_n")),
+                (ev["hard_refusals"],
+                 ("n", "judgment_take_n")),
+                (cells["take_refused_weighed"], ("n",)),
+                (cells["abstain_executed"], ("n",)),
+                (ho, ("with_outcome",))):
+            assert all(isinstance(_src[k], int)
+                       and not isinstance(_src[k], bool)
+                       and 0 <= _src[k] <= 10 ** 9
+                       for k in _keys)
+        for _src, _keys in (
+                (ej, ("take_mean_r", "abstain_mean_r")),
+                (hj, ("take_mean_r", "abstain_mean_r")),
+                (ev["gates"], ("executed_mean_r",
+                               "refused_weighed_mean_r")),
+                (ev["hard_refusals"], ("mean_r",)),
+                (cells["take_refused_weighed"], ("mean_r",)),
+                (cells["abstain_executed"], ("mean_r",))):
+            assert all(_src[k] is None
+                       or (_fin(_src[k]) is not None
+                           and abs(_src[k]) <= _R_MAX)
+                       for k in _keys)
         for v in (result["pairs_total"], result["horizon_h"],
                   result["malformed_lines"]):
             assert _fin(v) is not None and 0 <= v <= 10 ** 9

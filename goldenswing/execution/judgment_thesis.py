@@ -422,7 +422,10 @@ def assess_market(*, context: dict | None,
             r"\b(no|not|never|without|isnt|isn t|dont)\b"
             r"[^,;]{0,24}" + needle, text) is not None
     if smt and not _negated(smt, r"(diverg|confirm)"):
-        evidence_lines += 1
+        # Only a funding SMT read is evidence: junk SMT text
+        # ("hello world") inflated evidence_quality/confidence.
+        if "diverg" in smt or "confirm" in smt:
+            evidence_lines += 1
         if "diverg" in smt:
             _fund(scores, why, "reversal", 0.5,
                   f"SMT divergence ({smt})")
@@ -645,6 +648,8 @@ def _candidate_geometry(cand) -> tuple | None:
         return None
     if (entry - stop) * direction <= 0:
         return None
+    if abs(entry - stop) < 0.0001 * entry:
+        return None  # degenerate stop: not structural geometry
     raw = cand.get("targets")
     targets = []
     if raw is not None:
@@ -655,6 +660,8 @@ def _candidate_geometry(cand) -> tuple | None:
             if tp is None or (tp - entry) * direction <= 0:
                 return None
             targets.append(tp)
+        if len(set(targets)) != len(targets):
+            return None  # duplicate targets: forged geometry
     return entry, stop, targets
 
 
@@ -695,7 +702,11 @@ def build_plan(*, assessment: dict, candidate: dict | None,
         entry, stop, targets = geo
         plan["entry"] = entry
         plan["invalidation_price"] = stop
-        plan["target"] = targets[0] if targets else None
+        # First target is the NEAREST ahead, whatever order
+        # the candidate listed them in.
+        plan["target"] = (min(targets, key=lambda t:
+                              abs(t - entry))
+                          if targets else None)
         plan["playbook"] = _name(playbook) or _name(
             cand.get("playbook"))
         intent = cand.get("intent")
@@ -728,11 +739,13 @@ def _standing_snapshot(assessment: dict) -> dict:
     """The keeper's per-cycle standing read of the market: what
     the fresh assessment says, kept on the thesis so the NEXT
     cycle's revision evidence can quote before/after exactly."""
-    inputs = assessment.get("inputs") or {}
+    inputs = assessment.get("inputs")
+    inputs = inputs if isinstance(inputs, dict) else {}
+    winner = assessment.get("winner")
     return {"scenarios": _scenario_probs(assessment),
-            "winner": assessment.get("winner"),
-            "margin": assessment.get("margin"),
-            "regime": inputs.get("regime")}
+            "winner": winner if winner in SCENARIOS else None,
+            "margin": _prob(assessment.get("margin")),
+            "regime": _word(inputs.get("regime"), 256)}
 
 
 _TRIGGERS = ("regime_direction_down", "regime_direction_up",
@@ -760,6 +773,13 @@ def _valid_assessment(a) -> bool:
         return False
     probs = _scenario_probs(a)
     rows = a.get("scenarios")
+    if isinstance(rows, list) and any(
+            not isinstance(r, dict)
+            or not isinstance(r.get("why"), list)
+            or len(r["why"]) > 16
+            or any(not isinstance(w, str) or len(w) > 512
+                   for w in r["why"]) for r in rows):
+        return False
     if not isinstance(rows, list) or len(rows) != len(SCENARIOS) \
             or set(probs) != set(SCENARIOS):
         return False
@@ -796,6 +816,19 @@ def _valid_assessment(a) -> bool:
     inputs = a.get("inputs")
     if not isinstance(inputs, dict):
         return False
+    if set(inputs) - {"regime", "posture", "day_type",
+                      "adr_pct", "adr_state", "smt", "flow"}:
+        return False
+    for _k in ("regime", "posture", "day_type",
+               "adr_state", "smt"):
+        if inputs.get(_k) is not None and (
+                not isinstance(inputs.get(_k), str)
+                or len(inputs[_k]) > 256):
+            return False
+    _adr = inputs.get("adr_pct")
+    if _adr is not None and (_fin(_adr) is None
+                             or not 0 <= _adr <= 1000):
+        return False
     # Inputs regime must not contradict the winner: a bullish
     # winner stamped on a down/reversal regime is forged.
     # (assess_market can flip on flow, but then winner_p/margin
@@ -825,6 +858,34 @@ def _valid_assessment(a) -> bool:
                 > counts["evaluated_short"]:
             return False
     return True
+
+
+def _active_ok(active) -> bool:
+    """A live thesis record in the shape the keeper itself
+    writes.  A forged/partial active (missing id, junk type)
+    must never flow at the order boundary or crash a cycle."""
+    if not isinstance(active, dict):
+        return False
+    tid = active.get("id")
+    if not isinstance(tid, str) or not tid.startswith(
+            "thesis-") or not tid[7:].isdigit():
+        return False
+    scenario = active.get("scenario")
+    if scenario not in DIRECTIONAL:
+        return False
+    expect = {"bullish": (1,), "bearish": (-1,),
+              "continuation": (1, -1), "reversal": (1, -1)}
+    if active.get("direction") not in expect[scenario] \
+            or isinstance(active.get("direction"), bool):
+        return False
+    return (active.get("state") in ("intact", "weakened")
+            and _count(active.get("version")) is not None
+            and active["version"] >= 1
+            and isinstance(active.get("children"), list)
+            and isinstance(active.get("revisions"), list)
+            and isinstance(active.get("standing"), dict)
+            and _epoch(active.get("created_ts")) is not None
+            and _epoch(active.get("updated_ts")) is not None)
 
 
 @dataclass
@@ -984,9 +1045,16 @@ class ThesisKeeper:
             children = t.get("children")
             if not isinstance(children, list) or len(children) > 10000:
                 gap(f"{where} 'children' is not a bounded list")
+            _child_keys = set()
             for i, child in enumerate(children):
                 check_child(child, tid, direction,
                             f"{where} child #{i}")
+                _ck = (child.get("playbook"),
+                       child.get("direction"),
+                       child.get("entry"), child.get("stop"))
+                if _ck in _child_keys:
+                    gap(f"{where} duplicate child #{i}")
+                _child_keys.add(_ck)
             revisions = t.get("revisions")
             if not isinstance(revisions, list) \
                     or len(revisions) > 10000 or any(
@@ -1005,8 +1073,35 @@ class ThesisKeeper:
                     or any(k not in SCENARIOS or _prob(v) is None
                            for k, v in scen.items())):
                 gap(f"{where} standing scenarios are unreadable")
-            if t.get("supersedes") is not None and not _name(
-                    t.get("supersedes")):
+            if isinstance(scen, dict) and scen and (
+                    len(scen) == len(SCENARIOS)
+                    and abs(sum(scen.values()) - 1.0) > 0.01):
+                gap(f"{where} standing scenarios do not sum")
+            if standing.get("winner") is not None and \
+                    standing.get("winner") not in SCENARIOS:
+                gap(f"{where} standing winner is unreadable")
+            if standing.get("margin") is not None and \
+                    _prob(standing.get("margin")) is None:
+                gap(f"{where} standing margin is unreadable")
+            if standing.get("regime") is not None and \
+                    not _word(standing.get("regime"), 256):
+                gap(f"{where} standing regime is unreadable")
+            _peak, _stand_p = (_prob(t.get("peak_p")),
+                               _prob(t.get("standing_p")))
+            if _peak is not None and _stand_p is not None \
+                    and _peak < _stand_p - 0.002:
+                gap(f"{where} peak_p below standing_p")
+            if isinstance(scen, dict) \
+                    and scenario in scen \
+                    and _stand_p is not None and abs(
+                        scen[scenario] - _stand_p) > 0.002:
+                gap(f"{where} standing_p disagrees with "
+                    "standing scenarios")
+            _sup = t.get("supersedes")
+            if _sup is not None and not (
+                    isinstance(_sup, str)
+                    and _sup.startswith("thesis-")
+                    and _sup[7:].isdigit()):
                 gap(f"{where} supersedes is unreadable")
             _against = t.get("against_direction")
             _exp_against = -direction if scenario == "reversal" \
@@ -1076,19 +1171,30 @@ class ThesisKeeper:
         if not isinstance(close, dict):
             gap("'orphan_close' is not a record")
         if orphans or close:
-            if not _name(close.get("thesis_id")):
+            _ctid = close.get("thesis_id")
+            if not (isinstance(_ctid, str)
+                    and _ctid.startswith("thesis-")
+                    and _ctid[7:].isdigit()):
                 gap("orphan_close.thesis_id is unreadable")
             if close.get("status") not in CLOSED_THESIS_STATUSES:
                 gap("orphan_close.status is unreadable")
             if _epoch(close.get("ts")) is None:
                 gap("orphan_close.ts is unreadable")
+            _orphan_dirs = {
+                _direction(o.get("direction"))
+                for o in orphans if isinstance(o, dict)}
+            if len(_orphan_dirs) > 1:
+                gap("orphans span multiple directions")
             for i, orphan in enumerate(orphans):
                 check_child(orphan, close.get("thesis_id"),
                             _direction(orphan.get("direction"))
                             if isinstance(orphan, dict) else 0,
                             f"orphan #{i}")
         pending = state.get("pending_supersedes")
-        if pending is not None and not _name(pending):
+        if pending is not None and not (
+                isinstance(pending, str)
+                and pending.startswith("thesis-")
+                and pending[7:].isdigit()):
             gap(f"'pending_supersedes' is {pending!r}")
 
     def restore(self, state: dict) -> dict:
@@ -1291,7 +1397,7 @@ class ThesisKeeper:
         same setup refreshes its registration silently.  A
         counter-thesis or directionless candidate is never a
         child (weighed by the desk, not parented)."""
-        if not isinstance(self.active, dict) \
+        if not _active_ok(self.active) \
                 or not isinstance(candidate, dict) \
                 or _epoch(ts) is None:
             return None, False
@@ -1357,7 +1463,7 @@ class ThesisKeeper:
         ``_register_child`` dedupes on (playbook, direction,
         entry, stop).  Returns {"thesis_id", "thesis_version"}
         or None.  Read-only: this never registers anything."""
-        if not isinstance(self.active, dict):
+        if not _active_ok(self.active):
             return None
         name = _name(playbook)
         direction = _direction(direction)
@@ -1578,7 +1684,7 @@ class ThesisKeeper:
           lifecycle abstains; the desk's own path decides.
         """
         direction = _direction(direction)
-        if isinstance(self.active, dict) and direction:
+        if _active_ok(self.active) and direction:
             child = self._match_child(
                 self.active.get("children") or [], playbook,
                 direction, entry, atr)
@@ -1608,7 +1714,7 @@ class ThesisKeeper:
                             "close_status": close.get("status"),
                             "close_reason": close.get("reason"),
                             "child": copy.deepcopy(child)}
-        if isinstance(self.active, dict) and direction \
+        if _active_ok(self.active) and direction \
                 and direction == _direction(
                     self.active.get("direction")):
             return {"verdict": "child",
@@ -1646,6 +1752,13 @@ class ThesisKeeper:
         if ts_f is None:
             return []
         ts = ts_f
+        if self.active is not None \
+                and not _active_ok(self.active):
+            return []  # forged active: keeper does not move
+        if _count(self._seq) is None \
+                or _count(self._range_challenges) is None \
+                or _epoch(self._last_emit) is None:
+            return []
         # Time does not run backwards: a cycle stamped before
         # the live thesis existed cannot close it with
         # closed_ts < created_ts.
@@ -1788,8 +1901,10 @@ class ThesisKeeper:
         return events
 
     def status(self) -> dict:
-        if self.active is None:
-            return {"active": False, "closed_total": len(self.history)}
+        if not _active_ok(self.active):
+            return {"active": False,
+                    "closed_total": len(self.history)
+                    if isinstance(self.history, list) else 0}
         return {"active": True, **{
             k: self.active.get(k) for k in (
                 "id", "scenario", "direction", "winner_p",
@@ -1798,4 +1913,5 @@ class ThesisKeeper:
             "plan": copy.deepcopy(self.active.get("plan")),
             "children_open": len(self.active.get("children")
                                  or []),
-            "closed_total": len(self.history)}
+            "closed_total": len(self.history)
+            if isinstance(self.history, list) else 0}

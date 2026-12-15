@@ -249,6 +249,14 @@ def _standing_of(scenario) -> dict:
     return st if isinstance(st, dict) else {}
 
 
+#: Scenario states that are still live proposals (the book's
+#: own LIVE_STATES vocabulary).  A dead/unknown/missing state
+#: is not a candidate the book may take (judge4a: an
+#: "invalidated" winner and an "expired" lone both took).
+_LIVE_STATES = ("proposed", "forming", "armed", "triggered",
+                "entered", "managing")
+
+
 def _sid_of(scenario):
     sid = scenario.get("scenario_id") \
         if isinstance(scenario, dict) else None
@@ -331,7 +339,16 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
                 f"{_exact_f(standing.get('peak_p'))}) — "
                 f"the assessor's "
                 f"own read of this scenario's thesis")
-    if a_id is None or b_id is None or a_id == b_id:
+    if a.get("state") not in _LIVE_STATES \
+            or b.get("state") not in _LIVE_STATES:
+        verdict = "abstain"
+        verdicts = {x: "abstain"
+                    for x in (a_id, b_id) if x is not None}
+        reasons.append(
+            "a pair side is not in a live scenario state "
+            f"({a.get('state')!r} / {b.get('state')!r}) "
+            "-- abstain")
+    elif a_id is None or b_id is None or a_id == b_id:
         # Self-pair / unreadable identity: one scenario cannot
         # compete with itself and take.
         verdict = "abstain"
@@ -440,13 +457,20 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
     if standing.get("state") in ("weakened", "invalidated"):
         reasons.append(
             f"assessor standing: {sid} {standing['state']} "
-            f"(p {standing.get('p')}, peak "
-            f"{standing.get('peak_p')}) — the assessor's own "
-            f"read of this scenario's thesis")
+            f"(p {_exact_f(standing.get('p'))}, peak "
+            f"{_exact_f(standing.get('peak_p'))}) — the "
+            f"assessor's own read of this scenario's thesis")
     closest_id = None
     if sid is None:
         verdict = "abstain"
         reasons.append("scenario identity unreadable — abstain")
+    elif scenario.get("state") != "triggered":
+        verdict = "abstain"
+        closest_id = sid
+        reasons.append(
+            f"scenario state {scenario.get('state')!r} is not "
+            "triggered — a lone take needs a triggered "
+            "scenario, never a dead or merely proposed one")
     elif view is None:
         verdict = "abstain"
         reasons.append(
@@ -658,8 +682,10 @@ class CoverageTracker:
                 continue
             entry = self._state.get(config["key"])
             if entry is None:
-                entry = {"count": 0, "first_ts": ts,
-                         "first_situation_id": situation_id,
+                entry = {"count": 0,
+                         "first_ts": _stamp_or_none(ts),
+                         "first_situation_id":
+                             _stamp_or_none(situation_id),
                          "fired": False, "config": config}
                 self._state[config["key"]] = entry
             entry["count"] += 1
@@ -689,7 +715,8 @@ class CoverageTracker:
                         entry["first_situation_id"],
                     "cycles": entry["count"],
                     "window": cfg.coverage_window,
-                    "situation_id": situation_id,
+                    "situation_id": _stamp_or_none(
+                        situation_id),
                     "detail": "this configuration has "
                               "persisted uncovered across "
                               "the stated window — no live "
@@ -773,6 +800,12 @@ def evaluate_book(book, *, ts, situation_id=None,
             continue
         pair_key = frozenset((_sid_of(a), _sid_of(b)))
         if len(pair_key) < 2 or pair_key in seen_pairs:
+            # A self-relationship still marks the scenario as
+            # paired: it must never fall through to a lone
+            # take (judge4a).
+            paired_ids.update(
+                x for x in (_sid_of(a), _sid_of(b))
+                if x is not None)
             continue
         seen_pairs.add(pair_key)
         paired_ids.update((_sid_of(a), _sid_of(b)))
@@ -800,10 +833,15 @@ def evaluate_book(book, *, ts, situation_id=None,
     extras: dict = {"judgment": counts}
     if tracker is not None and situation is not None \
             and callable(getattr(tracker, "observe", None)):
-        gap_records, strongest = tracker.observe(
-            situation, live, ts=ts,
-            situation_id=situation_id, cfg=cfg)
-        records += gap_records
-        if strongest is not None:
+        try:
+            gap_records, strongest = tracker.observe(
+                situation, live, ts=ts,
+                situation_id=situation_id, cfg=cfg)
+        except Exception:  # noqa: BLE001 - junk tracker
+            gap_records, strongest = [], None
+        if isinstance(gap_records, (list, tuple)):
+            records += [r for r in gap_records
+                        if isinstance(r, dict)]
+        if isinstance(strongest, dict) and strongest:
             extras["coverage_gap"] = strongest
     return records, extras

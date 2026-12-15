@@ -138,7 +138,8 @@ def trust_state(book_view: dict | None, horizon: int,
     state: dict[str, Any] = {
         "state": "unproven",
         "horizon": horizon if isinstance(horizon, int)
-        and not isinstance(horizon, bool) else 0,
+        and not isinstance(horizon, bool)
+        and horizon in REGISTERED_HORIZONS else 0,
         "direction": direction_word, "base_rate": None,
         "n_pool": 0, "pool_rate": None, "lift": None,
         "bands": [], "min_n": TRUST_MIN_N,
@@ -325,8 +326,13 @@ def forecast_block(*, ranks: Any, direction: int,
         opp_rank = _rank(ranks.rank(horizon, opp))
     except Exception:  # noqa: BLE001 — absent, stated in block
         return block
-    block["bar_time"] = str(getattr(ranks, "bar_time", "") or "") \
-        or None
+    try:
+        _bt = str(getattr(ranks, "bar_time", "") or "")
+    except Exception:  # noqa: BLE001 - junk stamp is absent
+        _bt = ""
+    # A stamp is a short ISO string; a 100k-char or exploding
+    # __str__ bar_time crashed / flooded the journal (judge4b).
+    block["bar_time"] = _bt if 0 < len(_bt) <= 64 else None
     block["dir_rank"] = dir_rank
     block["opp_rank"] = opp_rank
     if dir_rank is None and opp_rank is None:
@@ -433,6 +439,13 @@ def merge_into_evidence(evidence: dict | None,
     evidence["evidence_groups"] = groups
     side = "supporting" if block["stance"] == "supporting" \
         else "contradictory"
+    other = "contradictory" if side == "supporting" \
+        else "supporting"
+    other_in = evidence.get(other)
+    if isinstance(other_in, list) and text in other_in:
+        # One forecast text, one side: a stale copy on the
+        # opposite side voted both ways (judge4b duplicate).
+        evidence[other] = [x for x in other_in if x != text]
     items_in = evidence.get(side)
     items = list(items_in) if isinstance(items_in, list) else []
     if text not in items:

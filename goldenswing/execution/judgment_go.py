@@ -267,6 +267,8 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
     except (TypeError, ValueError, RecursionError) as exc:
         raise JudgmentGoError(
             f"cannot serialize Go request: {exc}") from exc
+    if len(payload) > 16_000_000:
+        raise JudgmentGoError("Go request oversized")
     try:
         proc = subprocess.run(
             [go_bin_path()], input=payload, check=False,
@@ -280,6 +282,8 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
             "Go rung exited "
             f"{proc.returncode}: "
             f"{proc.stderr.decode('utf-8', 'replace').strip()}")
+    if len(proc.stdout) > 4_000_000:
+        raise JudgmentGoError("Go rung output oversized")
     try:
         verdict = json.loads(
             proc.stdout.decode("utf-8"),
@@ -309,6 +313,14 @@ def _validate_go_verdict(verdict) -> None:
     if isinstance(direction, bool) \
             or direction not in (1, -1, 0):
         bad("direction")
+    # The Python rung never emits these shapes (judge4b): a
+    # take with no direction, or a reasonless verdict, is a
+    # rung failure -> Python fallback, never a take.
+    if verdict["decision"] == "take" and direction not in (1, -1):
+        bad("take without direction")
+    reason = verdict.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        bad("reason")
     conf = verdict.get("confidence")
     if isinstance(conf, bool) \
             or not isinstance(conf, (int, float)) \
@@ -321,6 +333,11 @@ def _validate_go_verdict(verdict) -> None:
                             or not math.isfinite(float(exp))
                             or abs(float(exp)) > 20.0):
         bad("expected_r")
+    if verdict["decision"] == "take" and exp is not None \
+            and float(exp) <= 0:
+        # Geometric room/stop is positive on every real take;
+        # a non-positive expected_r take is forged/corrupt.
+        bad("take expected_r")
     for key in ("reason", "confidence_basis",
                 "expected_r_basis"):
         if key in verdict and not isinstance(verdict[key], str):
