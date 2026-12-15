@@ -29,6 +29,7 @@ Rules (all enforced here, nowhere else):
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -63,14 +64,23 @@ def _lock_for_path(path: str) -> threading.RLock:
         return _path_locks.setdefault(key, threading.RLock())
 
 
-def _exact_int(value, name: str) -> int:
-    """Fencing numbers are exact ints: 1.9 truncating to 1 or
-    True reading as epoch 1 is a stale writer passing the
-    fence by coercion."""
+_U64_MAX = 2 ** 64 - 1
+_U32_MAX = 2 ** 32 - 1
+
+
+def _exact_int(value, name: str, maximum: int = _U64_MAX) -> int:
+    """Fencing numbers are exact ints in wire range: 1.9
+    truncating to 1 or True reading as epoch 1 is a stale
+    writer passing the fence by coercion, and a negative or
+    >u64 epoch passed the fence then died in struct.pack —
+    after validation, as an untyped crash."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(
             f"{name} must be an exact int, "
             f"got {type(value).__name__}")
+    if not 0 <= value <= maximum:
+        raise ValueError(
+            f"{name} must be in [0, {maximum}], got {value}")
     return value
 
 
@@ -98,12 +108,45 @@ class IdempotencyConflict(JournalError):
 def fencing_token(secret: bytes, epoch: int, term: int, leader_id: str,
                   token_version: int) -> str:
     """HMAC fencing token for one (epoch, term, leader, version)."""
+    if not isinstance(secret, (bytes, bytearray)) or not secret:
+        raise TypeError("secret must be non-empty bytes")
+    if not isinstance(leader_id, str) or not leader_id:
+        raise TypeError("leader_id must be a non-empty str")
+    epoch = _exact_int(epoch, "epoch")
+    term = _exact_int(term, "term")
+    token_version = _exact_int(token_version, "token_version",
+                               _U32_MAX)
     msg = f"{epoch}|{term}|{leader_id}|{token_version}".encode()
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
 
+def _check_str_keys(value, _seen=None) -> None:
+    """JSON object keys are strings: {1: "a"} and {"1": "a"}
+    hashed identically and replayed as each other, and
+    {1: "a", "1": "b"} wrote duplicate wire keys."""
+    if _seen is None:
+        _seen = set()
+    if id(value) in _seen:
+        return
+    if isinstance(value, dict):
+        _seen.add(id(value))
+        for key, sub in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    "payload keys must be str, got "
+                    f"{type(key).__name__}")
+            _check_str_keys(sub, _seen)
+    elif isinstance(value, (list, tuple)):
+        _seen.add(id(value))
+        for sub in value:
+            _check_str_keys(sub, _seen)
+
+
 def payload_hash(payload: dict) -> str:
     """Canonical payload hash — same payload, same hash."""
+    if not isinstance(payload, dict):
+        raise TypeError("payload must be a dict")
+    _check_str_keys(payload)
     blob = json.dumps(sanitize_finite(payload), sort_keys=True,
                       separators=(",", ":"),
                       allow_nan=False).encode("utf-8")
@@ -117,13 +160,17 @@ def _crc(data: bytes) -> int:
 def encode_frame(seq: int, epoch: int, term: int, token_version: int,
                  payload: bytes, prev_chain: bytes) -> bytes:
     """Encode one frame (caller owns fencing/seq assignment)."""
-    for _name, _value in (("seq", seq), ("epoch", epoch),
-                          ("term", term),
-                          ("token_version", token_version)):
-        if _exact_int(_value, _name) < 0:
-            raise ValueError(f"{_name} must be >= 0")
+    seq = _exact_int(seq, "seq")
+    epoch = _exact_int(epoch, "epoch")
+    term = _exact_int(term, "term")
+    token_version = _exact_int(token_version, "token_version",
+                               _U32_MAX)
     if not isinstance(payload, (bytes, bytearray)):
         raise TypeError("payload must be bytes")
+    if not isinstance(prev_chain, (bytes, bytearray)) \
+            or len(prev_chain) != _CHAIN_LEN:
+        raise ValueError("prev_chain must be 32 bytes")
+    prev_chain = bytes(prev_chain)
     payload = bytes(payload)
     header = _HEADER.pack(MAGIC, len(payload), seq, epoch, term,
                           token_version, len(payload))
@@ -140,6 +187,9 @@ def decode_frame(buf: bytes, offset: int):
     torn tail (fewer bytes than a complete frame).  Raises
     :class:`CorruptionError` for bad magic / CRC / chain.
     """
+    if not isinstance(buf, (bytes, bytearray)):
+        raise CorruptionError("frame buffer must be bytes")
+    buf = bytes(buf)
     if isinstance(offset, bool) or not isinstance(offset, int) \
             or offset < 0 or offset > len(buf):
         raise CorruptionError(f"bad frame offset {offset!r}")
@@ -185,7 +235,7 @@ class FencedAuthority:
             raise TypeError("leader_id must be a non-empty str")
         self.leader_id = leader_id
         self.token_version = _exact_int(token_version,
-                                        "token_version")
+                                        "token_version", _U32_MAX)
         if not isinstance(secret, (bytes, bytearray)) or not secret:
             raise TypeError("secret must be non-empty bytes")
         self.secret = bytes(secret)
@@ -197,22 +247,41 @@ class FencedAuthority:
     def validate(self, epoch: int, term: int, leader_id: str,
                  token_version: int, token: str) -> None:
         """Raise FencingError unless the proposal matches authority."""
-        epoch = _exact_int(epoch, "epoch")
-        term = _exact_int(term, "term")
-        token_version = _exact_int(token_version, "token_version")
+        # Re-validate the authority itself: a mutated field
+        # (epoch="x") crashed the comparison or widened the
+        # fence after construction.
+        try:
+            cur_epoch = _exact_int(self.epoch, "epoch")
+            cur_term = _exact_int(self.term, "term")
+            cur_version = _exact_int(self.token_version,
+                                     "token_version", _U32_MAX)
+            epoch = _exact_int(epoch, "epoch")
+            term = _exact_int(term, "term")
+            token_version = _exact_int(token_version,
+                                       "token_version", _U32_MAX)
+        except ValueError as exc:
+            # Range junk is a fence refusal; type junk keeps
+            # the historical TypeError contract.
+            raise FencingError(str(exc)) from exc
+        if not isinstance(self.leader_id, str) \
+                or not self.leader_id \
+                or not isinstance(self.secret,
+                                  (bytes, bytearray)) \
+                or not self.secret:
+            raise FencingError("authority is corrupt")
         if not isinstance(leader_id, str):
             raise FencingError("leader_id must be a str")
-        if term < self.term or epoch < self.epoch:
+        if term < cur_term or epoch < cur_epoch:
             raise FencingError(
                 f"stale epoch/term: got epoch={epoch} term={term}, "
-                f"current epoch={self.epoch} term={self.term}")
-        if term == self.term and leader_id != self.leader_id:
+                f"current epoch={cur_epoch} term={cur_term}")
+        if term == cur_term and leader_id != self.leader_id:
             raise FencingError(
                 f"wrong leader for term {term}: {leader_id!r} != "
                 f"{self.leader_id!r}")
-        if token_version < self.token_version:
+        if token_version < cur_version:
             raise FencingError(
-                f"stale token_version: {token_version} < {self.token_version}")
+                f"stale token_version: {token_version} < {cur_version}")
         expected = fencing_token(self.secret, epoch, term,
                                  leader_id, token_version)
         if not hmac.compare_digest(str(token), expected):
@@ -223,6 +292,9 @@ class DeterministicJournal:
     """Append-only journal file with fencing + idempotency + chain."""
 
     def __init__(self, path: str, authority: FencedAuthority):
+        if not isinstance(authority, FencedAuthority):
+            raise TypeError(
+                "authority must be a FencedAuthority")
         # Same device/ADS refusal as the legacy journal: a
         # deterministic journal on NUL is silent record loss.
         self.path = str(validate_state_path(
@@ -318,6 +390,14 @@ class DeterministicJournal:
                 continue
             key = payload.get("idempotency_key")
             if isinstance(key, str) and key:
+                if key in self._idempotency:
+                    # Append can never write a second frame
+                    # for a key; one on disk is forged/corrupt
+                    # and last-wins silently rewrote which
+                    # payload the key replays.
+                    raise CorruptionError(
+                        f"duplicate idempotency_key {key!r} "
+                        f"at seq {frame['seq']}")
                 stored = payload.get("payload_hash")
                 self._idempotency[key] = {
                     "payload_hash": stored if isinstance(stored, str)
@@ -345,13 +425,18 @@ class DeterministicJournal:
 
     def frames(self) -> list[dict]:
         with _lock_for_path(self.path):
-            return list(self._frames)
+            # Copy each frame: the list copy alone let a
+            # caller rewrite seq/chain in the live head.
+            return [dict(frame) for frame in self._frames]
 
     # ---------------------------------------------------------- idempotency
     def idempotency_lookup(self, key: str):
         """Committed-only lookup: None, or the committed record."""
         with _lock_for_path(self.path):
-            return self._idempotency.get(str(key))
+            if not isinstance(key, str):
+                return None
+            rec = self._idempotency.get(key)
+            return copy.deepcopy(rec) if rec is not None else None
 
     def check_idempotency(self, key: str, phash: str):
         """Return (action, record).
@@ -359,12 +444,14 @@ class DeterministicJournal:
         action: "new" | "replay" | "conflict".  Conflict raises
         :class:`IdempotencyConflict` (409).
         """
-        rec = self._idempotency.get(str(key))
+        if not isinstance(key, str) or not key:
+            raise TypeError("idempotency key must be a non-empty str")
+        rec = self._idempotency.get(key)
         if rec is None:
             return "new", None
-        if rec["payload_hash"] == phash:
-            return "replay", rec
-        raise IdempotencyConflict(str(key), rec["seq"])
+        if isinstance(phash, str) and rec["payload_hash"] == phash:
+            return "replay", copy.deepcopy(rec)
+        raise IdempotencyConflict(key, rec["seq"])
 
     # ---------------------------------------------------------- append
     def append(self, *, epoch: int, term: int, leader_id: str,
@@ -390,8 +477,15 @@ class DeterministicJournal:
         for item in items:
             if not isinstance(item, dict):
                 raise TypeError("batch items must be dicts")
+            missing = [f for f in ("epoch", "term", "leader_id",
+                                   "token_version", "token",
+                                   "data") if f not in item]
+            if missing:
+                raise TypeError(
+                    f"batch item missing fields: {missing}")
             if not isinstance(item.get("data"), dict):
                 raise TypeError("batch item data must be a dict")
+            _check_str_keys(item["data"])
             key = item.get("idempotency_key")
             if key is not None and not (isinstance(key, str) and key):
                 raise TypeError(
@@ -435,7 +529,7 @@ class DeterministicJournal:
                                      item["token_version"],
                                  "payload": b"",
                                  "chain": self._head_chain,
-                                 "data": item["data"],
+                                 "data": copy.deepcopy(sanitize_finite(item["data"])),
                                  "idempotency_key": key,
                                  "replayed": True}
                 batch_keys[key] = (ph, idx)
@@ -471,7 +565,8 @@ class DeterministicJournal:
                         "term": int(item["term"]),
                         "token_version": int(item["token_version"]),
                         "payload": payload, "chain": prev_chain,
-                        "data": item["data"]}
+                        "data": copy.deepcopy(
+                            sanitize_finite(item["data"]))}
                 if item.get("idempotency_key"):
                     meta["idempotency_key"] = str(item["idempotency_key"])
                 plan[idx] = meta
@@ -589,6 +684,8 @@ class DeterministicJournal:
             offset = 0
             prev = _ZERO_CHAIN
             expect_seq = 1
+            prev_fencing = None
+            seen_keys: set = set()
             while offset < len(buf):
                 frame, nxt = decode_frame(buf, offset)
                 if frame is None:
@@ -598,6 +695,24 @@ class DeterministicJournal:
                                len(frame["payload"]) + 4]).digest()
                 if frame["chain"] != expected or frame["seq"] != expect_seq:
                     return False
+                fencing = (frame["epoch"], frame["term"],
+                           frame["token_version"])
+                if prev_fencing is not None and any(
+                        a < b for a, b in zip(fencing,
+                                              prev_fencing)):
+                    return False
+                prev_fencing = fencing
+                try:
+                    payload = json.loads(
+                        frame["payload"].decode("utf-8-sig"))
+                except (ValueError, UnicodeDecodeError):
+                    payload = None
+                if isinstance(payload, dict):
+                    key = payload.get("idempotency_key")
+                    if isinstance(key, str) and key:
+                        if key in seen_keys:
+                            return False
+                        seen_keys.add(key)
                 prev = frame["chain"]
                 offset = nxt
                 expect_seq += 1

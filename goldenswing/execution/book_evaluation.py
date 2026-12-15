@@ -30,6 +30,9 @@ key).  Findings feed back nowhere.
 """
 from __future__ import annotations
 
+import copy
+import math
+
 from . import evaluation as _eval
 from .playbook_registry import (
     AUCTION_SPECS, NATIVE_SPECS, RANGE_SPECS, REVERSION_SPECS,
@@ -120,6 +123,41 @@ def new_state() -> dict:
     return state
 
 
+def _count(value) -> int:
+    """Exact non-negative count; string/bool/NaN/fraction
+    junk reads 0 (int() coerced "5" and crashed on NaN)."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return min(max(0, value), 10 ** 12)
+    if isinstance(value, float) and math.isfinite(value) \
+            and value.is_integer() and value >= 0:
+        return min(int(value), 10 ** 12)
+    return 0
+
+
+def _finite_rs(values) -> list:
+    out = []
+    if isinstance(values, (list, tuple)):
+        for value in values:
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)):
+                continue
+            try:
+                number = float(value)
+            except OverflowError:
+                continue
+            if math.isfinite(number) and abs(number) <= 1000.0:
+                out.append(number)
+    return out
+
+
+def _damaged(value) -> bool:
+    """Fail closed: anything but an exact zero/empty reads
+    as a damaged window."""
+    return value not in (None, False, 0, 0.0, "")
+
+
 # ------------------------------------------------------------ pooling
 
 def _pooled_slot(route_slots: dict) -> dict:
@@ -131,37 +169,53 @@ def _pooled_slot(route_slots: dict) -> dict:
             "duplicate_key_records": 0,
             "unmeasurable_expired": 0,
             "pending_outcomes": 0}
-    for sub in (route_slots or {}).values():
-        if not isinstance(sub, dict):
+    if not isinstance(route_slots, dict):
+        return slot
+    seen_ids: set = set()
+    for sub in route_slots.values():
+        if not isinstance(sub, dict) or id(sub) in seen_ids:
+            # Same slot object under two routes is aliasing,
+            # not two routes' history.
             continue
-        slot["evaluated"] += int(sub.get("evaluated") or 0)
-        slot["take_r"] += list(sub.get("take_r") or [])
-        slot["take_hits"] += int(sub.get("take_hits") or 0)
-        slot["abstain_r"] += list(sub.get("abstain_r") or [])
-        slot["abstain_hits"] += int(
-            sub.get("abstain_hits") or 0)
-        slot["excluded_degenerate_r"] += int(
-            sub.get("excluded_degenerate_r") or 0)
-        slot["duplicate_key_records"] += int(
-            sub.get("duplicate_key_records") or 0)
-        slot["unmeasurable_expired"] += int(
-            sub.get("unmeasurable_expired") or 0)
+        seen_ids.add(id(sub))
+        slot["evaluated"] += _count(sub.get("evaluated"))
+        slot["take_r"] += _finite_rs(sub.get("take_r"))
+        slot["take_hits"] += _count(sub.get("take_hits"))
+        slot["abstain_r"] += _finite_rs(sub.get("abstain_r"))
+        slot["abstain_hits"] += _count(sub.get("abstain_hits"))
+        slot["excluded_degenerate_r"] += _count(
+            sub.get("excluded_degenerate_r"))
+        slot["duplicate_key_records"] += _count(
+            sub.get("duplicate_key_records"))
+        slot["unmeasurable_expired"] += _count(
+            sub.get("unmeasurable_expired"))
+        slot["pending_outcomes"] += _count(
+            sub.get("pending_outcomes"))
     return slot
 
 
 def _pooled_read(slot: dict, *, family: str) -> dict:
     """The verdict rule over one pooled slot — the same
     verdict_for every route faces, applied to the pool."""
-    verdict, reason = _eval.verdict_for(slot, family=family)
+    if not isinstance(slot, dict):
+        slot = {}
+    clean = {
+        "evaluated": _count(slot.get("evaluated")),
+        "take_r": _finite_rs(slot.get("take_r")),
+        "take_hits": _count(slot.get("take_hits")),
+        "abstain_r": _finite_rs(slot.get("abstain_r")),
+        "abstain_hits": _count(slot.get("abstain_hits")),
+        "excluded_degenerate_r": _count(
+            slot.get("excluded_degenerate_r")),
+    }
+    verdict, reason = _eval.verdict_for(clean, family=family)
     return {
         "binds": False,
-        "evaluated": int(slot.get("evaluated") or 0),
-        "take": _eval._arm(slot.get("take_r") or [],
-                           slot.get("take_hits") or 0),
-        "abstain": _eval._arm(slot.get("abstain_r") or [],
-                              slot.get("abstain_hits") or 0),
-        "excluded_degenerate_r": int(
-            slot.get("excluded_degenerate_r") or 0),
+        "evaluated": clean["evaluated"],
+        "take": _eval._arm(clean["take_r"], clean["take_hits"]),
+        "abstain": _eval._arm(clean["abstain_r"],
+                              clean["abstain_hits"]),
+        "excluded_degenerate_r": clean["excluded_degenerate_r"],
         "verdict": verdict,
         "verdict_reason": reason,
     }
@@ -170,10 +224,14 @@ def _pooled_read(slot: dict, *, family: str) -> dict:
 def _verdict_counts(rows: dict) -> dict:
     counts = {_eval.VERDICT_READY: 0, _eval.VERDICT_NOT_READY: 0,
               _eval.VERDICT_INSUFFICIENT: 0}
-    for row in (rows or {}).values():
-        verdict = (row or {}).get("verdict") \
-            or _eval.VERDICT_INSUFFICIENT
-        counts[verdict] = counts.get(verdict, 0) + 1
+    if not isinstance(rows, dict):
+        return counts
+    for row in rows.values():
+        verdict = row.get("verdict") if isinstance(row, dict) \
+            else None
+        if not isinstance(verdict, str) or verdict not in counts:
+            verdict = _eval.VERDICT_INSUFFICIENT
+        counts[verdict] += 1
     return counts
 
 
@@ -182,14 +240,17 @@ def _group(key: str, label: str, posture: str, snap: dict,
     """One comparison group: the source snapshot's route
     rows verbatim, plus the pooled read over its routes'
     combined paired history."""
-    rows = (snap or {}).get("routes") or {}
+    snap = snap if isinstance(snap, dict) else {}
+    rows = snap.get("routes")
+    rows = rows if isinstance(rows, dict) else {}
     pooled = _pooled_read(_pooled_slot(pool_slots),
                           family=label)
     return {
         "key": key,
         "label": label,
         "authority_posture": posture,
-        "window_start": (snap or {}).get("window_start"),
+        "window_start": snap.get("window_start")
+        if isinstance(snap.get("window_start"), str) else None,
         "routes": rows,
         "route_verdicts": _verdict_counts(rows),
         "pooled": pooled,
@@ -211,17 +272,29 @@ def comparison(*, family_states: dict | None,
     empty snapshot — stated, never invented.  Every group
     is live: the promotion gate is deleted, so no group
     carries a shadow or governing posture anymore."""
-    family_states = family_states or {}
+    if not isinstance(family_states, dict):
+        family_states = {}
+    if not isinstance(governing_state, dict):
+        governing_state = new_state()
+    seen_sub_ids: set = {id(governing_state)}
+
+    def _fresh_sub(sub):
+        if not isinstance(sub, dict) or id(sub) in seen_sub_ids:
+            return None
+        seen_sub_ids.add(id(sub))
+        return sub
+
     groups: list[dict] = []
     for key, label, specs in FAMILY_GROUPS:
-        sub = family_states.get(key)
+        sub = _fresh_sub(family_states.get(key))
         routes_map = _routes_map_for(specs)
         playbooks = _playbooks_for(specs)
         if isinstance(sub, dict):
             snap = _eval.snapshot(
                 sub, routes_map=routes_map, playbooks=playbooks,
                 family=label)
-            pool = sub.get("routes") or {}
+            pool = sub.get("routes")
+            pool = pool if isinstance(pool, dict) else {}
         else:
             snap = _eval.snapshot(
                 _eval.new_state(), routes_map=routes_map,
@@ -231,13 +304,16 @@ def comparison(*, family_states: dict | None,
     connected_map = {"hot_scalp": "hot_scalp_promotion",
                      "arrival_zone": "resting_limit"}
     connected_playbooks = ("hot_scalp", "arrival_zone")
-    connected_sub = family_states.get("connected")
+    connected_sub = _fresh_sub(family_states.get("connected"))
     if isinstance(connected_sub, dict):
         connected_snap = _eval.snapshot(
             connected_sub, routes_map=connected_map,
             playbooks=connected_playbooks,
             family="connected routes")
-        connected_pool = connected_sub.get("routes") or {}
+        connected_pool = connected_sub.get("routes")
+        connected_pool = (connected_pool
+                          if isinstance(connected_pool, dict)
+                          else {})
     else:
         connected_snap = _eval.snapshot(
             _eval.new_state(), routes_map=connected_map,
@@ -256,7 +332,9 @@ def comparison(*, family_states: dict | None,
     groups.append(_group(
         "governing", "governing routes (measured)",
         "live", governing_snap,
-        governing_state.get("routes") or {}))
+        governing_state.get("routes")
+        if isinstance(governing_state.get("routes"), dict)
+        else {}))
     return {
         "horizon_h": _eval.HORIZON_H,
         "floors": {"min_paired_per_arm":
@@ -282,27 +360,38 @@ def cycle(*, state: dict, records: list[dict],
     journals: that record is the deployment marker stating
     the comparison has opened.  A damaged window degrades
     the cycle (counted, nothing folded)."""
+    if not isinstance(state, dict):
+        raise TypeError("state must be a dict")
     for key, value in new_state().items():
         state.setdefault(key, value)
-    if damaged_lines:
-        state["damaged_cycles"] = int(
-            state.get("damaged_cycles") or 0) + 1
+    if _damaged(damaged_lines):
+        state["damaged_cycles"] = _count(
+            state.get("damaged_cycles")) + 1
         return None
+    if not isinstance(records, (list, tuple)):
+        records = []
     _eval.accumulate(
         state, records, now=now,
         routes_map=GOVERNING_JUDGMENT_ROUTES,
         playbooks=GOVERNING_PLAYBOOKS, basis=_GOVERNING_BASIS,
         family="governing routes")
     family_states: dict[str, dict] = {}
+    seen_ids = {id(state)}
     for key, label, specs in FAMILY_GROUPS:
-        sub = state.setdefault(f"family_{key}", _eval.new_state())
+        sub = state.get(f"family_{key}")
+        if not isinstance(sub, dict) or id(sub) in seen_ids:
+            sub = state[f"family_{key}"] = _eval.new_state()
+        seen_ids.add(id(sub))
         _eval.accumulate(
             sub, records, now=now,
             routes_map=_routes_map_for(specs),
             playbooks=_playbooks_for(specs), family=label)
         family_states[key] = sub
-    connected_sub = state.setdefault(
-        "family_connected", _eval.new_state())
+    connected_sub = state.get("family_connected")
+    if not isinstance(connected_sub, dict) \
+            or id(connected_sub) in seen_ids:
+        connected_sub = state["family_connected"] = \
+            _eval.new_state()
     _eval.accumulate(
         connected_sub, records, now=now,
         routes_map={"hot_scalp": "hot_scalp_promotion",
@@ -312,15 +401,18 @@ def cycle(*, state: dict, records: list[dict],
     family_states["connected"] = connected_sub
     table = comparison(family_states=family_states,
                        governing_state=state)
-    state["last_comparison"] = table
-    state["last_cycle_bar"] = bar
+    state["last_comparison"] = copy.deepcopy(table)
+    state["last_cycle_bar"] = bar if isinstance(bar, str) else None
     if table == state.get("last_journaled_comparison"):
         return None
-    state["cycles"] = int(state.get("cycles") or 0) + 1
-    state["last_journaled_comparison"] = table
+    state["cycles"] = _count(state.get("cycles")) + 1
+    state["last_journaled_comparison"] = copy.deepcopy(table)
     return {
-        "type": RECORD_TYPE, "bar": bar, "run_id": run_id,
-        "window": window, **table,
+        "type": RECORD_TYPE,
+        "bar": bar if isinstance(bar, str) else None,
+        "run_id": run_id if isinstance(run_id, str) else None,
+        "window": window if isinstance(window, dict) else None,
+        **copy.deepcopy(table),
         "note": (
             "Whole-book self-evaluation: every family's and "
             "the governing routes' measured history on one "
@@ -338,9 +430,13 @@ def evaluate_records(records: list[dict], *, now=None) -> dict:
     fresh states, the connected routes' accumulate, and the
     governing fold — the same computation the live cycle
     performs."""
+    if not isinstance(records, (list, tuple)):
+        records = []
+    records = [r for r in records if isinstance(r, dict)]
     if now is None:
-        stamps = [str(r.get("ts") or "") for r in records
-                  if r.get("type") in _eval.JUDGMENT_RECORD_TYPES]
+        stamps = [r["ts"] for r in records
+                  if r.get("type") in _eval.JUDGMENT_RECORD_TYPES
+                  and isinstance(r.get("ts"), str)]
         now = max(stamps) if stamps else None
     family_states: dict[str, dict] = {}
     for key, label, specs in FAMILY_GROUPS:
@@ -371,6 +467,17 @@ def evaluate_records(records: list[dict], *, now=None) -> dict:
 
 # ------------------------------------------------------------ rendering
 
+def _finite_or_none(value):
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 _VERDICT_PLAIN = {
     _eval.VERDICT_READY: "ready (measured)",
     _eval.VERDICT_NOT_READY: "not ready",
@@ -382,8 +489,10 @@ def render_lines(state: dict) -> list[str]:
     """The /status block, plain words first: one line per
     group with its pooled read and its routes' verdict
     counts — the comparison on one page."""
+    if not isinstance(state, dict):
+        state = {}
     table = state.get("last_comparison")
-    if not table:
+    if not isinstance(table, dict) or not table:
         return [("book evaluation (Pass 9): no comparison "
                  "cycle has run yet — the whole-book table "
                  "(every family + the governing routes on one "
@@ -395,18 +504,42 @@ def render_lines(state: dict) -> list[str]:
          f"floor {_eval.MIN_PAIRED_PER_ARM} paired outcomes "
          f"per arm, degenerate-R excluded — one instrument, "
          f"no authority moved by this table")]
-    damaged = int(state.get("damaged_cycles") or 0)
+    damaged = _count(state.get("damaged_cycles"))
     if damaged:
         lines.append(
             f"  journal damage degraded {damaged} cycle(s) "
             "— those windows were not graded, never guessed")
-    for group in table.get("groups") or []:
-        pooled = group.get("pooled") or {}
-        take = pooled.get("take") or {}
-        abstain = pooled.get("abstain") or {}
-        counts = group.get("route_verdicts") or {}
-        verdict = pooled.get("verdict") \
-            or _eval.VERDICT_INSUFFICIENT
+    groups = table.get("groups")
+    for group in groups if isinstance(groups, list) else []:
+        if not isinstance(group, dict):
+            continue
+        pooled = group.get("pooled")
+        pooled = pooled if isinstance(pooled, dict) else {}
+        take = pooled.get("take")
+        take = take if isinstance(take, dict) else {}
+        abstain = pooled.get("abstain")
+        abstain = abstain if isinstance(abstain, dict) else {}
+        counts_in = group.get("route_verdicts")
+        counts = {k: _count(counts_in.get(k))
+                  for k in (_eval.VERDICT_READY,
+                            _eval.VERDICT_NOT_READY,
+                            _eval.VERDICT_INSUFFICIENT)} \
+            if isinstance(counts_in, dict) else {}
+        verdict = pooled.get("verdict")
+        if not isinstance(verdict, str) \
+                or verdict not in _VERDICT_PLAIN:
+            verdict = _eval.VERDICT_INSUFFICIENT
+        pooled = {**pooled,
+                  "evaluated": _count(pooled.get("evaluated"))}
+        take = {**take, "paired": _count(take.get("paired")),
+                "median_r": _finite_or_none(take.get("median_r")),
+                "hit_rate": _finite_or_none(take.get("hit_rate"))}
+        abstain = {**abstain,
+                   "paired": _count(abstain.get("paired")),
+                   "median_r": _finite_or_none(
+                       abstain.get("median_r")),
+                   "hit_rate": _finite_or_none(
+                       abstain.get("hit_rate"))}
         head = (f"  {group.get('label')}: pooled "
                 f"{_VERDICT_PLAIN.get(verdict, verdict)}")
         if pooled.get("evaluated"):
@@ -430,14 +563,35 @@ def render_lines(state: dict) -> list[str]:
         # own n — the comparison is per route first, pooled
         # second (routes with no history are counted in the
         # group line, not padded out as empty rows).
-        for name, row in sorted(
-                (group.get("routes") or {}).items()):
-            if not (row or {}).get("evaluated"):
+        routes = group.get("routes")
+        routes = routes if isinstance(routes, dict) else {}
+        for name, row in sorted(routes.items(),
+                                key=lambda kv: str(kv[0])):
+            if not isinstance(row, dict) \
+                    or not _count(row.get("evaluated")):
                 continue
-            r_take = row.get("take") or {}
-            r_abstain = row.get("abstain") or {}
-            r_verdict = row.get("verdict") \
-                or _eval.VERDICT_INSUFFICIENT
+            r_take = row.get("take")
+            r_take = r_take if isinstance(r_take, dict) else {}
+            r_abstain = row.get("abstain")
+            r_abstain = (r_abstain
+                         if isinstance(r_abstain, dict) else {})
+            r_take = {**r_take,
+                      "paired": _count(r_take.get("paired")),
+                      "median_r": _finite_or_none(
+                          r_take.get("median_r")),
+                      "hit_rate": _finite_or_none(
+                          r_take.get("hit_rate"))}
+            r_abstain = {**r_abstain,
+                         "paired": _count(r_abstain.get("paired")),
+                         "median_r": _finite_or_none(
+                             r_abstain.get("median_r")),
+                         "hit_rate": _finite_or_none(
+                             r_abstain.get("hit_rate"))}
+            row = {**row, "evaluated": _count(row.get("evaluated"))}
+            r_verdict = row.get("verdict")
+            if not isinstance(r_verdict, str) \
+                    or r_verdict not in _VERDICT_PLAIN:
+                r_verdict = _eval.VERDICT_INSUFFICIENT
             lines.append(
                 f"    {name}: "
                 f"{_VERDICT_PLAIN.get(r_verdict, r_verdict)}"

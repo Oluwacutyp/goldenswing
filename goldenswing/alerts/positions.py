@@ -22,9 +22,15 @@ from .telegram import TelegramSender
 
 
 def _fmt(x: float) -> str:
-    """A positive sane price or unknown (1e308 never formats)."""
+    """A positive sane price or unknown (1e308 never formats).
+    A small real price keeps enough precision to not read as
+    a fabricated 0.0."""
     f = price_number(x)
-    return f"{f:,.1f}" if f is not None else "unknown"
+    if f is None:
+        return "unknown"
+    if f < 0.05:
+        return f"{f:.4f}".rstrip("0")
+    return f"{f:,.1f}"
 
 
 def _arrow(direction, long: str, short: str) -> str:
@@ -40,6 +46,8 @@ def _lots(x) -> str:
     f = bounded_number(x, 1e6)
     if f is None or f <= 0:
         return "unknown"
+    if f < 0.005:
+        return f"{f:.4f}".rstrip("0")
     return f"{f:.2f}"
 
 
@@ -56,7 +64,7 @@ def _label(value, limit: int = 64) -> str:
 
 def _ticket(value) -> str:
     ticket = exact_int(value)
-    return str(ticket) if ticket is not None and ticket >= 0 \
+    return str(ticket) if ticket is not None and ticket > 0 \
         else "unknown"
 
 

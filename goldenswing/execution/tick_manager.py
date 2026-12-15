@@ -874,7 +874,11 @@ class TickManager:
             # One unknown leg makes the banked total unknown.
             st.pos.banked_pnl = None
         else:
-            st.pos.banked_pnl += pnl
+            total = st.pos.banked_pnl + pnl
+            # Overflow to inf is an unknown total, never a sum
+            # the close book can spend (book4b audit).
+            st.pos.banked_pnl = total if math.isfinite(total) \
+                else None
         st.events.append({
             "kind": "partial", "ts": time.time(),
             "price": px, "volume": vol})
@@ -1731,7 +1735,20 @@ class TickManager:
                     if reason.rsplit("_", 1)[-1].isdigit() else None)
                 done = _integral(pos.tiers_done)
                 base = done if done is not None and done >= 0 else 0
-                pos.tiers_done = max(base + 1, tier_no or 0)
+                # A forged/stale tier number beyond every known
+                # schedule burned all future tiers at once; it
+                # counts as the one partial actually booked.
+                known = max(
+                    len(self._narrative_tiers(st.narrative_plan))
+                    if isinstance(st.narrative_plan, dict) else 0,
+                    len(_clean_tiers(
+                        getattr(st, "ladder_tiers", ()))),
+                    len(_clean_tiers(getattr(
+                        self.tick_cfg, "partial_tiers", ()))),
+                    base + 1)
+                pos.tiers_done = max(base + 1, tier_no or 0) \
+                    if tier_no is not None and tier_no <= known \
+                    else base + 1
             pos.partial_done = True
             # P3/S9: banking TP1 EARNS breakeven (the desk's rule:
             # once the first bank is in, the rest rides free).

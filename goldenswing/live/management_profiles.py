@@ -24,6 +24,40 @@ from dataclasses import dataclass
 #: banks through); the preserve rule is the standing
 #: structure-intact discipline (the through-CHoCH test is
 #: live/management.py's check_invalidation).
+def _fin(value) -> float | None:
+    """Finite float or None — bool/str/bytes/NaN/inf are absent,
+    never coerced (book4b audit)."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _pos(value) -> float | None:
+    out = _fin(value)
+    return out if out is not None and out > 0 else None
+
+
+def _integral(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    out = _fin(value)
+    if out is None or out != int(out) or abs(out) > 2**53:
+        return None
+    return int(out)
+
+
+def _direction(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value in (1, -1) else None
+
+
 REDUCE_RULE = ("profile partial ladder fires on stall evidence "
                "as well as on R targets")
 PRESERVE_RULE = ("runner preserved while structure intact on "
@@ -61,16 +95,35 @@ class ManagementProfile:
     exit_clock: str = ""
 
     def journal(self) -> dict:
-        return {"profile": self.name, "be": self.be_mode,
-                "backstop_r": self.be_backstop_r,
-                "progress": [self.progress_h1_bars,
-                             self.progress_floor_r],
-                "trail": self.trail_method,
-                "partial_style": self.partial_style,
-                "validity_window_bars": self.validity_window_bars,
-                "stall": (dict(self.stall_definition)
-                          if self.stall_definition else None),
-                "exit_clock": self.exit_clock}
+        stall = self.stall_definition \
+            if isinstance(self.stall_definition, dict) else None
+        by_bar = _integral(stall.get("by_bar")) if stall else None
+        below = _fin(stall.get("below_r")) if stall else None
+        backstop = _fin(self.be_backstop_r)
+        floor = _fin(self.progress_floor_r)
+        window = _integral(self.validity_window_bars)
+        progress_bars = _integral(self.progress_h1_bars)
+        return {"profile": self.name if isinstance(self.name, str)
+                else "",
+                "be": self.be_mode if isinstance(self.be_mode, str)
+                else "",
+                "backstop_r": backstop if backstop is not None
+                and backstop >= 0 else 0.0,
+                "progress": [progress_bars
+                             if progress_bars is not None
+                             and progress_bars >= 1 else 1,
+                             floor if floor is not None else 0.0],
+                "trail": self.trail_method
+                if isinstance(self.trail_method, str) else "",
+                "partial_style": self.partial_style
+                if isinstance(self.partial_style, str) else "",
+                "validity_window_bars": window
+                if window is not None and window >= 0 else 0,
+                "stall": ({"by_bar": by_bar, "below_r": below}
+                          if by_bar is not None and by_bar >= 1
+                          and below is not None else None),
+                "exit_clock": self.exit_clock
+                if isinstance(self.exit_clock, str) else ""}
 
 
 #: Trigger bars per H1 bar, by clock.  Slow clocks are FRACTIONS:
@@ -101,7 +154,12 @@ def mgmt_clock_due(*, clock_tf: str, last_mgmt_bar: int | None,
     """
     if last_mgmt_bar is None:
         return True
-    return int(current_mgmt_bar) > int(last_mgmt_bar)
+    last, current = _integral(last_mgmt_bar), \
+        _integral(current_mgmt_bar)
+    # Junk bar indices are not a new close: no management pass
+    # is fabricated off a corrupt clock read.
+    return last is not None and current is not None \
+        and current > last
 
 
 def elapsed_h1_bars(*, clock_tf: str, entry_mgmt_bar: int,
@@ -112,8 +170,13 @@ def elapsed_h1_bars(*, clock_tf: str, entry_mgmt_bar: int,
     a D1 swing 1 D1 bar in has 24).  For H1 positions this
     reproduces the old ``cur_bar - entry_bar`` exactly.
     """
-    bars = max(0, int(current_mgmt_bar) - int(entry_mgmt_bar))
-    minutes = TF_MINUTES.get(str(clock_tf), 60)
+    entry, current = _integral(entry_mgmt_bar), \
+        _integral(current_mgmt_bar)
+    if entry is None or current is None:
+        return 0
+    bars = max(0, current - entry)
+    minutes = TF_MINUTES.get(clock_tf, 60) \
+        if isinstance(clock_tf, str) else 60
     return (bars * minutes) // 60
 
 
@@ -125,7 +188,8 @@ def profile_for(*, style: str = "intraday",
     """The S9 profile table as data.  ``progress`` expectations
     are stated per style in TRIGGER bars in the mining; they are
     converted to H1 bars here (the runner's management clock)."""
-    per_h1 = _BARS_PER_H1.get(clock_tf, 1)
+    per_h1 = _BARS_PER_H1.get(clock_tf, 1) \
+        if isinstance(clock_tf, str) else 1
 
     def h1(trigger_bars: int) -> int:
         return max(1, round(trigger_bars / per_h1))
@@ -149,9 +213,10 @@ def profile_for(*, style: str = "intraday",
             validity_window_bars=2 * int(trigger_bars),
             stall_definition={"by_bar": int(trigger_bars),
                               "below_r": float(floor_r)},
-            exit_clock=str(clock_tf))
+            exit_clock=clock_tf if isinstance(clock_tf, str)
+            else "H1")
 
-    if late_confirm or high_vol:
+    if late_confirm is True or high_vol is True:
         return build("late_high_vol", be_mode="touch",
                      be_backstop_r=0.0, trigger_bars=4,
                      floor_r=0.3, trail_method="atr",
@@ -182,8 +247,11 @@ def progress_due(profile: ManagementProfile, *,
     and has not made the expected progress — it is tying up the
     one position slot and the risk pool on a thesis the tape is
     not paying for."""
-    return elapsed_h1_bars >= profile.progress_h1_bars \
-        and best_r < profile.progress_floor_r
+    elapsed, best = _integral(elapsed_h1_bars), _fin(best_r)
+    window = _integral(getattr(profile, "progress_h1_bars", None))
+    floor = _fin(getattr(profile, "progress_floor_r", None))
+    return None not in (elapsed, best, window, floor) \
+        and window >= 1 and elapsed >= window and best < floor
 
 
 def drift_triggered(profile: ManagementProfile, *,
@@ -194,9 +262,15 @@ def drift_triggered(profile: ManagementProfile, *,
     margin, while price has NOT taken the invalidation (if it
     had, the stop owns the exit — drift is for the slow death,
     not the fast one)."""
-    if through_invalidation:
+    if through_invalidation is True:
         return False
-    return current_total < entry_floor - profile.drift_margin
+    if through_invalidation is not False:
+        return False  # unreadable invalidation state: no exit
+    floor, total = _fin(entry_floor), _fin(current_total)
+    margin = _fin(getattr(profile, "drift_margin", None))
+    # inf floor / -inf total used to trigger a drift exit.
+    return None not in (floor, total, margin) and margin >= 0 \
+        and total < floor - margin
 
 
 def tp_ladder(*, entry: float, stop: float, direction: int,
@@ -338,21 +412,51 @@ def build_management_plan(*, policy_id: str, policy_version: int,
     clock (None for the fixed bracket, which declares no
     profile — the placement bracket is its whole plan).
     Pure and JSON-safe: the plan rides the scenario, the
-    lifecycle store and the journal unchanged."""
-    target_list = [float(t) for t in (targets or ()) if t]
+    lifecycle store and the journal unchanged.  Degenerate
+    inputs (book4b audit: NaN targets/invalidation/tiers were
+    stamped into the frozen plan, junk raised) read as absent
+    — a declared plan never carries a non-finite price."""
+    def clean_prices(raw) -> list:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [t for t in (_pos(x) for x in raw) if t is not None]
+
+    def clean_tiers(raw) -> list:
+        tiers = []
+        if not isinstance(raw, (list, tuple)):
+            return tiers
+        for item in raw:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            trig, frac = _fin(item[0]), _fin(item[1])
+            if trig is None or trig < 0 or frac is None \
+                    or not 0 < frac <= 1:
+                continue
+            tiers.append([trig, frac])
+        return sorted(tiers)
+
+    params = policy_params if isinstance(policy_params, dict) else {}
+    if not isinstance(profile, ManagementProfile):
+        profile = None
+    version = _integral(policy_version)
+    tier_min = _fin(tier_min_volume)
+    tier_min = tier_min if tier_min is not None \
+        and tier_min >= 0 else 0.03
+    terms = [t for t in invalidation_terms if isinstance(t, str)] \
+        if isinstance(invalidation_terms, (list, tuple)) else []
+    target_list = clean_prices(targets)
     base = {
-        "policy_id": str(policy_id),
-        "policy_version": int(policy_version),
-        "horizon": str(horizon),
-        "management_tf": str(management_tf),
+        "policy_id": policy_id if isinstance(policy_id, str) else "",
+        "policy_version": version if version is not None else 0,
+        "horizon": horizon if isinstance(horizon, str) else "",
+        "management_tf": management_tf
+        if isinstance(management_tf, str) else "",
         "invalidation": {
-            "price": (float(invalidation_price)
-                      if invalidation_price is not None
-                      else None),
-            "terms": [str(t) for t in (invalidation_terms or ())],
+            "price": _pos(invalidation_price),
+            "terms": terms,
             "thesis_exit": None},
     }
-    if str(policy_id) == "fixed_bracket_v1" or profile is None:
+    if base["policy_id"] == "fixed_bracket_v1" or profile is None:
         # Step 13 / D7: the placement bracket ONLY — no time
         # stop, no trail, no profit-lock, no thesis exit.  The
         # plan states the bracket so the freeze carries the
@@ -361,42 +465,42 @@ def build_management_plan(*, policy_id: str, policy_version: int,
         base["time_stop"] = None
         base["partial_schedule"] = {
             "source": "placement_bracket", "tiers": [],
-            "tier_min_volume": float(tier_min_volume),
+            "tier_min_volume": tier_min,
             "style": None, "targets": target_list}
         base["trail"] = {"method": "none"}
         base["profit_lock"] = {"mode": "none"}
         return base
-    style = policy_params.get("partial_style_override") \
+    style = params.get("partial_style_override") \
         or profile.partial_style
-    source = str(policy_params.get("partial_source")
-                 or "tick_tiers")
+    source = params.get("partial_source") or "tick_tiers"
+    source = source if isinstance(source, str) else "tick_tiers"
     sched_targets = target_list
     if source == "sleeve_target_hierarchy":
-        sleeve = [float(t) for t in (sleeve_targets or ()) if t]
+        sleeve = clean_prices(sleeve_targets)
         if sleeve:
             sched_targets = sleeve
-    base["profile"] = profile.journal()
+    journal = profile.journal()
+    base["profile"] = journal
     base["time_stop"] = {
-        "validity_window_bars": int(profile.validity_window_bars),
-        "clock": str(management_tf),
-        "progress": (dict(profile.stall_definition)
-                     if profile.stall_definition else None),
+        "validity_window_bars": journal["validity_window_bars"],
+        "clock": base["management_tf"],
+        "progress": journal["stall"],
         "basis": "two full progress windows without progress "
                  "= stale (the desk's standing S10 exit, named "
                  "as the plan's max hold)"}
-    base["invalidation"]["thesis_exit"] = \
-        policy_params.get("thesis_exit")
+    thesis_exit = params.get("thesis_exit")
+    base["invalidation"]["thesis_exit"] = thesis_exit \
+        if isinstance(thesis_exit, str) else None
     base["partial_schedule"] = {
         "source": source,
-        "tiers": [[float(r), float(f)]
-                  for r, f in (partial_tiers or ())],
-        "tier_min_volume": float(tier_min_volume),
-        "style": style,
+        "tiers": clean_tiers(partial_tiers),
+        "tier_min_volume": tier_min,
+        "style": style if isinstance(style, str) else None,
         "targets": sched_targets}
-    base["trail"] = {"method": profile.trail_method}
+    base["trail"] = {"method": journal["trail"]}
+    mode = params.get("profit_lock_mode") or "standard"
     base["profit_lock"] = {
-        "mode": str(policy_params.get("profit_lock_mode")
-                    or "standard")}
+        "mode": mode if isinstance(mode, str) else "standard"}
     return base
 
 
@@ -414,49 +518,74 @@ def structural_verdicts(profile: ManagementProfile, *,
     the runner enacts and journals; nothing here touches a
     broker.  The stall test is the profile's progress rule
     stated in management-clock bars — it agrees with
-    progress_due's H1 form by the XD-4 conversion."""
-    stall_def = profile.stall_definition or {
-        "by_bar": profile.progress_h1_bars,
-        "below_r": profile.progress_floor_r}
-    stall = int(elapsed_mgmt_bars) >= int(stall_def["by_bar"]) \
-        and float(best_r) < float(stall_def["below_r"])
+    progress_due's H1 form by the XD-4 conversion.
+
+    Degenerate reads fail closed (book4b audit): junk profile /
+    direction / elapsed / best_r / tf_state fabricate no stall,
+    no break and no preserve — an unreadable verdict is not
+    evidence to reduce, close, or keep riding."""
+    empty = {"stall": False, "validity_expired": False,
+             "structure_break": False, "preserve": False,
+             "facts": []}
+    if not isinstance(profile, ManagementProfile):
+        return empty
+    d = _direction(direction)
+    elapsed = _integral(elapsed_mgmt_bars)
+    best = _fin(best_r)
+    if d is None or elapsed is None or elapsed < 0 or best is None:
+        return empty
+    stall_def = profile.stall_definition \
+        if isinstance(profile.stall_definition, dict) else {}
+    by_bar = _integral(stall_def.get("by_bar"))
+    below_r = _fin(stall_def.get("below_r"))
+    if by_bar is None or by_bar < 1 or below_r is None:
+        by_bar = _integral(profile.progress_h1_bars)
+        below_r = _fin(profile.progress_floor_r)
+    stall = by_bar is not None and by_bar >= 1 \
+        and below_r is not None \
+        and elapsed >= by_bar and best < below_r
     # Owner 2026-12-12: reaching the validity window is
     # evidence, never an exit by itself.  The close review
     # fires only when the horizon evidence agrees with
     # progress/structure evidence (stall or structure break,
     # computed below) — a position still working past its
     # declared horizon is re-judged, not timed out.
-    horizon_reached = int(profile.validity_window_bars or 0) > 0 \
-        and int(elapsed_mgmt_bars) \
-        >= int(profile.validity_window_bars)
-    event = (tf_state or {}).get("last_structure_event") or {}
-    kind = str(event.get("kind") or "")
-    ev_dir = event.get("direction")
+    window = _integral(profile.validity_window_bars)
+    horizon_reached = window is not None and window > 0 \
+        and elapsed >= window
+    event = tf_state.get("last_structure_event") \
+        if isinstance(tf_state, dict) else None
+    event = event if isinstance(event, dict) else {}
+    kind = event.get("kind") if isinstance(event.get("kind"), str) \
+        else ""
+    ev_dir = _direction(event.get("direction"))
     structure_break = kind in ("choch", "msch") \
-        and ev_dir is not None \
-        and int(ev_dir) == -int(direction)
-    preserve = (not structure_break) and bool(targets_open)
+        and ev_dir is not None and ev_dir == -d
+    preserve = (not structure_break) and targets_open is True
     validity = bool(horizon_reached
                     and (stall or structure_break))
     facts: list[str] = []
     if stall:
         facts.append(
-            f"stall: {int(elapsed_mgmt_bars)} management bars "
-            f">= by_bar {int(stall_def['by_bar'])} with best_r "
-            f"{float(best_r):.2f} < {float(stall_def['below_r'])}R "
+            f"stall: {elapsed} management bars "
+            f">= by_bar {by_bar} with best_r "
+            f"{best:.2f} < {below_r}R "
             "— reduce evidence (plan reduce rule)")
     if horizon_reached:
         facts.append(
-            f"declared horizon reached: {int(elapsed_mgmt_bars)} "
+            f"declared horizon reached: {elapsed} "
             f"management bars >= validity window "
-            f"{int(profile.validity_window_bars)} — evidence "
+            f"{window} — evidence "
             + ("with stall/structure evidence: close review"
                if validity else
                "alone: position re-judged, not timed out"))
     if structure_break:
+        clock = profile.exit_clock \
+            if isinstance(profile.exit_clock, str) \
+            and profile.exit_clock else "its management TF"
         facts.append(
             f"structure break: {kind} against the position on "
-            f"{profile.exit_clock or 'its management TF'} "
+            f"{clock} "
             f"(event ts {event.get('ts')}) — exit review")
     if preserve:
         facts.append(
@@ -488,7 +617,9 @@ def management_census(records) -> dict:
             "structure_break": 0, "thesis_exits": 0,
             "exit_reasons": {}, "validity_window_minutes": None})
 
-    for rec in records or ():
+    if not isinstance(records, (list, tuple)):
+        records = ()
+    for rec in records:
         if not isinstance(rec, dict):
             continue
         rtype = rec.get("type")
@@ -498,16 +629,18 @@ def management_census(records) -> dict:
             c["verdicts"] += 1
             for key in ("stall", "validity_expired",
                         "structure_break"):
-                if rec.get(key):
+                if rec.get(key) is True:
                     c[key] += 1
-            tf = str(rec.get("management_tf") or "")
-            bars = rec.get("validity_window_bars")
-            if tf in TF_MINUTES and bars:
+            tf = rec.get("management_tf")
+            bars = _integral(rec.get("validity_window_bars"))
+            if isinstance(tf, str) and tf in TF_MINUTES \
+                    and bars is not None and bars > 0:
                 windows.setdefault(horizon, []).append(
                     float(bars) * TF_MINUTES[tf])
         elif rtype == "signal" \
                 and rec.get("decision") == "management":
-            ctx = rec.get("context") or {}
+            ctx = rec.get("context")
+            ctx = ctx if isinstance(ctx, dict) else {}
             horizon = str(ctx.get("management_horizon")
                           or "unstamped")
             c = cell(horizon)

@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -165,7 +166,8 @@ class ScenarioBookStore:
         payload = dict(state)
         payload["saved_ts"] = time.time()
         try:
-            text = json.dumps(payload, default=str)
+            text = json.dumps(payload, default=str,
+                              allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ScenarioBookStateError(
                 f"book state is not serializable: {exc}"
@@ -269,7 +271,8 @@ def targets_as_prices(targets) -> list[float]:
         if any(isinstance(x, bool) for x in targets):
             raise TypeError("a target is not a price")
         return [float(x) for x in targets]
-    if isinstance(targets, bool):
+    if isinstance(targets, bool) or isinstance(
+            targets, (str, bytes)):
         raise TypeError("a target is not a price")
     return [float(targets)]
 
@@ -333,21 +336,30 @@ def _span(scenario: dict) -> tuple[float, float] | None:
     """The scenario's price span [lo, hi] over entry, stop and
     targets — the region its trade occupies.  Incomplete
     geometry -> None (the pair is independent unless a parent
-    link declares otherwise; absent stays absent)."""
-    geo = scenario.get("geometry") or {}
+    link declares otherwise; absent stays absent).  Non-finite
+    or non-positive points are corrupt, never span endpoints:
+    a NaN span compares False to everything and would mark
+    every pair independent."""
+    geo = scenario.get("geometry")
+    if not isinstance(geo, dict):
+        return None
     points = [geo.get("entry"), geo.get("stop")]
-    points += list(geo.get("targets") or [])
+    targets = geo.get("targets")
+    if isinstance(targets, (list, tuple)):
+        points += list(targets)
     vals = []
     for raw in points:
-        try:
-            if raw is not None:
-                vals.append(float(raw))
-        except (TypeError, ValueError):
+        if raw is None or isinstance(raw, (bool, str, bytes)):
             continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value) and value > 0:
+            vals.append(value)
     if len(vals) < 2:
         return None
     return (min(vals), max(vals))
-
 
 def _spans_overlap(a: tuple[float, float],
                    b: tuple[float, float]) -> bool:
@@ -361,15 +373,26 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
     geometry; competing (same horizon + same region + opposite
     directions) outranks conflicting (opposite directions,
     shared region, different horizons)."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return "independent", {"reason": "corrupt scenario"}
     span_a, span_b = _span(a), _span(b)
     overlap = bool(span_a and span_b
                    and _spans_overlap(span_a, span_b))
-    zone_a = (a.get("geometry") or {}).get("zone_id")
-    zone_b = (b.get("geometry") or {}).get("zone_id")
+    geo_a = a.get("geometry") if isinstance(
+        a.get("geometry"), dict) else {}
+    geo_b = b.get("geometry") if isinstance(
+        b.get("geometry"), dict) else {}
+    zone_a, zone_b = geo_a.get("zone_id"), geo_b.get("zone_id")
     shared_zone = bool(zone_a) and zone_a == zone_b
     region = overlap or shared_zone
-    dir_a, dir_b = int(a.get("direction") or 0), \
-        int(b.get("direction") or 0)
+
+    def _dir(sc):
+        value = sc.get("direction")
+        if isinstance(value, bool):
+            return 0
+        return value if value in (1, -1) else 0
+
+    dir_a, dir_b = _dir(a), _dir(b)
     evidence = {
         "span_a": list(span_a) if span_a else None,
         "span_b": list(span_b) if span_b else None,
@@ -378,8 +401,10 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
         "directions": [dir_a, dir_b],
         "horizons": [a.get("horizon"), b.get("horizon")],
     }
-    if a.get("parent_scenario_id") == b.get("scenario_id") \
-            or b.get("parent_scenario_id") == a.get("scenario_id"):
+    if a.get("scenario_id") != b.get("scenario_id") and (
+            a.get("parent_scenario_id") == b.get("scenario_id")
+            or b.get("parent_scenario_id")
+            == a.get("scenario_id")):
         return "parent_child", evidence
     if dir_a and dir_b and dir_a == -dir_b:
         if not region:
@@ -390,10 +415,14 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
     if dir_a and dir_a == dir_b:
         if not region:
             return "independent", evidence
-        entry_b = (b.get("geometry") or {}).get("entry")
-        entry_a = (a.get("geometry") or {}).get("entry")
-        clock_a = (a.get("clocks") or {}).get("formation_tf")
-        clock_b = (b.get("clocks") or {}).get("formation_tf")
+        entry_b = geo_b.get("entry")
+        entry_a = geo_a.get("entry")
+        clocks_a = a.get("clocks") if isinstance(
+            a.get("clocks"), dict) else {}
+        clocks_b = b.get("clocks") if isinstance(
+            b.get("clocks"), dict) else {}
+        clock_a = clocks_a.get("formation_tf")
+        clock_b = clocks_b.get("formation_tf")
         nested = False
         try:
             if span_a and entry_b is not None \
@@ -408,6 +437,40 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
             nested = False
         return ("nested" if nested else "aligned"), evidence
     return "independent", evidence
+
+
+#: Extras may enrich a scenario (provenance, strategy, zone)
+#: but never rewrite its identity or lifecycle: an extras dict
+#: carrying state/ticket/scenario_id would fabricate a position
+#: the book never mirrored.
+_RESERVED_SCENARIO_KEYS = frozenset({
+    "scenario_id", "family", "route", "authority", "direction",
+    "horizon", "clocks", "state", "close_reason", "geometry",
+    "invalidation", "validity", "parent_scenario_id",
+    "thesis_id", "thesis_version", "management",
+    "management_context", "thesis_invalidated", "ticket",
+    "alert_id", "setup_stage", "standing", "version",
+    "history", "relationships", "created_ts", "updated_ts"})
+
+_CLOSE_REASONS = frozenset({
+    "rejected", "expired", "invalidated", "filled",
+    "superseded"})
+
+
+def _exact_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) \
+            and value.is_integer():
+        return int(value)
+    return None
+
+
+def _clean_ticket(value) -> int | None:
+    ticket = _exact_int(value)
+    return ticket if ticket is not None and ticket > 0 else None
 
 
 @dataclass
@@ -467,7 +530,8 @@ class ScenarioBook:
         if not isinstance(scenarios, dict):
             gap("'scenarios' is not a mapping")
         for sid, sc in scenarios.items():
-            if not isinstance(sc, dict) \
+            if not isinstance(sid, str) or not sid.strip() \
+                    or not isinstance(sc, dict) \
                     or sc.get("scenario_id") != sid:
                 gap(f"scenario {sid!r} is not a record keyed "
                     "by its own id")
@@ -479,15 +543,46 @@ class ScenarioBook:
             if sc.get("state") not in LIVE_STATES:
                 gap(f"scenario {sid!r} state is "
                     f"{sc.get('state')!r}, not a live state")
+            if not isinstance(sc.get("family"), str) \
+                    or not sc["family"].strip():
+                gap(f"scenario {sid!r} family is corrupt")
+            if sc.get("direction") not in (1, -1, 0) \
+                    or isinstance(sc.get("direction"), bool):
+                gap(f"scenario {sid!r} direction is corrupt")
+            if not isinstance(sc.get("clocks"), dict) \
+                    or not isinstance(sc.get("geometry"), dict) \
+                    or not isinstance(sc.get("standing"), dict):
+                gap(f"scenario {sid!r} clocks/geometry/"
+                    "standing is corrupt")
+            version = _exact_int(sc.get("version"))
+            if version is None or version < 1:
+                gap(f"scenario {sid!r} version is corrupt")
+            if not isinstance(sc.get("history"), list) or any(
+                    not isinstance(h, dict)
+                    for h in sc["history"]):
+                gap(f"scenario {sid!r} history is corrupt")
+            ticket = sc.get("ticket")
+            if ticket is not None \
+                    and _clean_ticket(ticket) is None:
+                gap(f"scenario {sid!r} ticket is corrupt")
         closed = state.get("closed")
         if not isinstance(closed, list) \
                 or any(not isinstance(c, dict)
-                       or not c.get("scenario_id")
+                       or not isinstance(
+                           c.get("scenario_id"), str)
+                       or not c["scenario_id"].strip()
                        for c in closed):
             gap("'closed' is not a list of scenario records")
-        if not isinstance(state.get("relationships"), dict):
-            gap("'relationships' is not a mapping")
-
+        closed_ids = [c["scenario_id"] for c in closed]
+        if len(set(closed_ids)) != len(closed_ids):
+            gap("'closed' carries duplicate scenario ids")
+        if set(closed_ids) & set(scenarios):
+            gap("a scenario is both live and closed")
+        relationships = state.get("relationships")
+        if not isinstance(relationships, dict) or any(
+                not isinstance(v, dict) for v in
+                relationships.values()):
+            gap("'relationships' is not a mapping of records")
     def restore(self, state: dict) -> dict:
         """Rebuild the book from a validated snapshot.  A
         closed scenario restores as HISTORY — it never comes
@@ -533,16 +628,14 @@ class ScenarioBook:
         it enacts what the book knows about a position (the
         frozen management context, a thesis-invalidation mark).
         None when no live position scenario carries it."""
-        try:
-            wanted = int(ticket)
-        except (TypeError, ValueError):
+        wanted = _clean_ticket(ticket)
+        if wanted is None:
             return None
         for sid in sorted(self.scenarios):
             scenario = self.scenarios[sid]
             if scenario["state"] not in POSITION_STATES:
                 continue
-            held = scenario.get("ticket")
-            if held is not None and int(held) == wanted:
+            if _clean_ticket(scenario.get("ticket")) == wanted:
                 return copy.deepcopy(scenario)
         return None
 
@@ -553,7 +646,8 @@ class ScenarioBook:
         """One material change: a new version + a history entry
         (prior versions' facts are never overwritten — the
         history IS the version chain)."""
-        scenario["version"] = int(scenario.get("version") or 1) + 1
+        scenario["version"] = (
+            _exact_int(scenario.get("version")) or 1) + 1
         scenario["updated_ts"] = ts
         entry = {"version": scenario["version"], "ts": ts,
                  "kind": kind, "detail": detail}
@@ -660,6 +754,24 @@ class ScenarioBook:
             # life (the lifecycle store's own rule).
             return []
         spec = spec_for(setup.playbook)
+        if not isinstance(setup.setup_id, str) \
+                or not setup.setup_id.strip() \
+                or _exact_int(setup.direction) not in (1, -1):
+            raise ValueError("setup identity/direction corrupt")
+        try:
+            _score = float(setup.score or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            _score = math.nan
+        if isinstance(setup.score, bool) \
+                or not math.isfinite(_score):
+            return [{
+                "type": "scenario_refused", "ts": ts,
+                "scenario_id": setup.setup_id,
+                "family": setup.playbook, "route": setup.route,
+                "reason": "score is not a finite number",
+                "geometry": {},
+                "note": "corrupt setup refused — never "
+                        "proposed, never orderable"}]
         self._seq += 1
         # Pass 7b: a setup whose SIGNAL declares its own
         # horizon (the trend / momentum family: the horizon
@@ -710,8 +822,7 @@ class ScenarioBook:
             "management": copy.deepcopy(setup.management or {}),
             "management_context": None,
             "thesis_invalidated": None,
-            "ticket": (int(setup.ticket)
-                       if setup.ticket is not None else None),
+            "ticket": _clean_ticket(setup.ticket),
             "alert_id": setup.alert_id,
             "setup_stage": setup.stage,
             "score": float(setup.score or 0.0),
@@ -782,9 +893,10 @@ class ScenarioBook:
             scenario["thesis_version"] = setup.thesis_version
             self._resolve_parent(scenario)
             changed = True
-        if setup.ticket is not None and scenario.get("ticket") \
-                != int(setup.ticket):
-            scenario["ticket"] = int(setup.ticket)
+        clean_ticket = _clean_ticket(setup.ticket)
+        if clean_ticket is not None \
+                and scenario.get("ticket") != clean_ticket:
+            scenario["ticket"] = clean_ticket
             changed = True
         if setup.alert_id is not None \
                 and scenario.get("alert_id") != setup.alert_id:
@@ -810,9 +922,15 @@ class ScenarioBook:
         if scenario is None:
             return self.propose_from_setup(
                 setup, ts=ts, situation_id=situation_id)
+        stage = stage or setup.stage
+        if stage not in STAGE_TO_STATE \
+                and stage not in TERMINAL_STAGES \
+                and stage not in (STAGE_EVALUATED,
+                                  STAGE_SUBMITTED,
+                                  STAGE_TRIGGER_FIRED):
+            return []
         records = self._refresh_from_setup(
             scenario, setup, ts=ts, situation_id=situation_id)
-        stage = stage or setup.stage
         scenario["setup_stage"] = stage
         if stage in TERMINAL_STAGES:
             reason = STAGE_TO_CLOSE_REASON.get(stage)
@@ -902,10 +1020,22 @@ class ScenarioBook:
         refresh, never a duplicate, and of a closed one a
         no-op: a terminal life stays as the audit of the
         first life)."""
+        if not isinstance(scenario_id, str) \
+                or not scenario_id.strip():
+            raise ValueError("scenario_id is not an identity")
+        if initial_state not in LIVE_STATES:
+            raise ValueError(
+                f"initial_state is not a live state: "
+                f"{initial_state!r}")
+        if not isinstance(geometry, dict):
+            raise TypeError("geometry is not a mapping")
+        clean_extras = {
+            k: v for k, v in (extras or {}).items()
+            if k not in _RESERVED_SCENARIO_KEYS}
         existing = self.scenarios.get(scenario_id)
         if existing is not None:
             changed = False
-            for key, value in (extras or {}).items():
+            for key, value in clean_extras.items():
                 if existing.get(key) != value:
                     existing[key] = copy.deepcopy(value)
                     changed = True
@@ -951,7 +1081,11 @@ class ScenarioBook:
             "ticket": None,
             "alert_id": None,
             "setup_stage": None,
-            "score": float(score or 0.0),
+            "score": (float(score)
+                      if not isinstance(score, bool)
+                      and isinstance(score, (int, float))
+                      and math.isfinite(float(score))
+                      else 0.0),
             "standing": {"p": None, "peak_p": None,
                          "state": "intact"},
             "s1": None,
@@ -963,7 +1097,7 @@ class ScenarioBook:
             "created_ts": ts,
             "updated_ts": ts,
         }
-        for key, value in (extras or {}).items():
+        for key, value in clean_extras.items():
             scenario[key] = copy.deepcopy(value)
         _reason = scenario_geometry_reason(
             entry=scenario["geometry"]["entry"],
@@ -1017,23 +1151,50 @@ class ScenarioBook:
         (a sleeve trigger naming its targets), or — with none
         of those — a journal-only history note.  The mirror
         never invents a transition the source did not make:
-        an unknown or already-closed scenario is a no-op."""
+        an unknown or already-closed scenario is a no-op, and
+        a junk state/reason/patch moves nothing."""
         scenario = self.scenarios.get(scenario_id)
         if scenario is None:
             return []
+        if to_state is not None and to_state not in LIVE_STATES:
+            return []
+        if close_reason is not None \
+                and close_reason not in _CLOSE_REASONS:
+            return []
         records: list[dict] = []
         if geometry_patch:
+            if not isinstance(geometry_patch, dict):
+                return []
+            patch = {k: v for k, v in geometry_patch.items()
+                     if k in ("entry", "stop", "targets",
+                              "zone_id")}
+            if not patch:
+                return []
+            merged = {**(scenario.get("geometry") or {}),
+                      **copy.deepcopy(patch)}
+            reason = scenario_geometry_reason(
+                entry=merged.get("entry"),
+                stop=merged.get("stop"),
+                targets=merged.get("targets"),
+                direction=scenario.get("direction"))
+            if reason == "no target" \
+                    and scenario["state"] == "armed" \
+                    and close_reason is None \
+                    and to_state in (None, "armed"):
+                reason = None
+            if reason is not None:
+                # A refinement that makes the geometry insane
+                # is refused whole: the book never carries a
+                # geometry the proposal gate would refuse.
+                return []
             geometry = scenario.setdefault("geometry", {})
             changed = False
-            for key, value in geometry_patch.items():
+            for key, value in patch.items():
                 if geometry.get(key) != value:
                     geometry[key] = copy.deepcopy(value)
                     changed = True
             if changed and to_state is None \
                     and close_reason is None:
-                # A refinement standing alone is its own
-                # version; one riding a transition folds into
-                # the transition's version below.
                 self._bump(scenario, ts, "refreshed",
                            detail or "geometry refined",
                            stage=stage)
@@ -1065,7 +1226,6 @@ class ScenarioBook:
             scenario["updated_ts"] = ts
             self._persist()
         return records
-
     def note_position(self, scenario_id: str, ticket: int, *,
                       ts, situation_id=None) -> list[dict]:
         """Attach a broker ticket the runner resolved for this
@@ -1078,7 +1238,9 @@ class ScenarioBook:
         scenario = self.scenarios.get(scenario_id)
         if scenario is None:
             return []
-        ticket = int(ticket)
+        ticket = _clean_ticket(ticket)
+        if ticket is None:
+            return []
         if scenario.get("ticket") == ticket \
                 and scenario["state"] in POSITION_STATES:
             return []
@@ -1120,10 +1282,17 @@ class ScenarioBook:
         if s1 is not None:
             scenario["s1"] = copy.deepcopy(s1)
         if groups_for is not None:
-            scenario["evidence_groups"] = list(groups_for)
+            if not isinstance(groups_for, (list, tuple)):
+                return []
+            scenario["evidence_groups"] = [
+                g for g in groups_for
+                if isinstance(g, str) and g.strip()]
         if groups_against is not None:
-            scenario["counter_evidence_groups"] = list(
-                groups_against)
+            if not isinstance(groups_against, (list, tuple)):
+                return []
+            scenario["counter_evidence_groups"] = [
+                g for g in groups_against
+                if isinstance(g, str) and g.strip()]
         self._bump(scenario, ts, "judgment_noted",
                    "S1 verdict + evidence groups attached from "
                    "the funnel tap")
@@ -1143,6 +1312,8 @@ class ScenarioBook:
         and how the book's relationships see it."""
         records: list[dict] = []
         for thesis in closed_theses or ():
+            if not isinstance(thesis, dict):
+                continue
             scenario = self.scenarios.get(thesis.get("id"))
             if scenario is None:
                 continue
@@ -1197,19 +1368,25 @@ class ScenarioBook:
                         "detail": str(
                             thesis.get("close_reason") or ""),
                         "situation_id": situation_id})
-        if active is not None:
+        if isinstance(active, dict):
             tid = active.get("id")
+            if not isinstance(tid, str) or not tid.strip():
+                self._persist()
+                return records
             scenario = self.scenarios.get(tid)
             if scenario is None:
                 self._seq += 1
-                plan = active.get("plan") or {}
+                plan = active.get("plan")
+                if not isinstance(plan, dict):
+                    plan = {}
                 scenario = {
                     "scenario_id": tid,
                     "family": THESIS_FAMILY,
                     "route": "judgment_thesis",
                     "authority": "live",
-                    "direction": int(active.get("direction")
-                                     or 0),
+                    "direction": (active.get("direction")
+                                  if active.get("direction")
+                                  in (1, -1) else 0),
                     "horizon": THESIS_HORIZON,
                     "clocks": dict(THESIS_CLOCKS),
                     "state": "forming",
@@ -1223,9 +1400,13 @@ class ScenarioBook:
                         "zone_id": None},
                     "invalidation": {
                         "price": plan.get("invalidation_price"),
-                        "terms": [c.get("text") for c in
-                                  active.get("invalidation")
-                                  or []]},
+                        "terms": [
+                            c.get("text") for c in (
+                                active.get("invalidation")
+                                if isinstance(
+                                    active.get("invalidation"),
+                                    (list, tuple)) else [])
+                            if isinstance(c, dict)]},
                     "validity": {
                         "formed_bar_ts": None,
                         "touch_ts": None,
@@ -1254,10 +1435,11 @@ class ScenarioBook:
                         "state": active.get("state")
                         or "intact"},
                     "s1": None,
-                    "version": int(active.get("version") or 1),
+                    "version": (_exact_int(
+                        active.get("version")) or 1),
                     "history": [{
-                        "version": int(active.get("version")
-                                       or 1),
+                        "version": (_exact_int(
+                            active.get("version")) or 1),
                         "ts": ts, "kind": "proposed",
                         "detail": "S2 market thesis mirrored "
                                   "into the book"}],
@@ -1288,10 +1470,11 @@ class ScenarioBook:
                     or standing.get("state") or "intact"
                 scenario["thesis_version"] = \
                     active.get("version")
-                if int(active.get("version") or 1) \
-                        != int(scenario.get("version") or 1):
-                    scenario["version"] = int(
-                        active.get("version") or 1)
+                if (_exact_int(active.get("version")) or 1) \
+                        != (_exact_int(
+                            scenario.get("version")) or 1):
+                    scenario["version"] = (
+                        _exact_int(active.get("version")) or 1)
                     scenario["history"].append({
                         "version": scenario["version"],
                         "ts": ts, "kind": "thesis_revision",
@@ -1324,6 +1507,8 @@ class ScenarioBook:
                     a_id, b_id, kind, evidence)
         for key, (a_id, b_id, kind, evidence) in current.items():
             previous = self.relationships.get(key)
+            if not isinstance(previous, dict):
+                previous = None
             if previous is None or previous.get("kind") != kind:
                 records.append({
                     "type": "scenario_relationship",
@@ -1338,6 +1523,8 @@ class ScenarioBook:
         for key in list(self.relationships):
             if key not in current:
                 old = self.relationships.pop(key)
+                if not isinstance(old, dict):
+                    old = {}
                 records.append({
                     "type": "scenario_relationship",
                     "ts": ts, "a": old.get("a"),
@@ -1364,17 +1551,23 @@ class ScenarioBook:
     def _note_positions(self, open_tickets, *, ts,
                         situation_id) -> list[dict]:
         records: list[dict] = []
-        open_set = {int(t) for t in open_tickets or ()}
+        # A junk ticket in the broker list means the list
+        # itself cannot be trusted: closing a position because
+        # its ticket failed to parse would fabricate a close.
+        raw_tickets = list(open_tickets or ())
+        if any(_clean_ticket(t) is None for t in raw_tickets):
+            return []
+        open_set = {_clean_ticket(t) for t in raw_tickets}
         for scenario in list(self.scenarios.values()):
             if scenario["state"] not in POSITION_STATES:
                 continue
-            ticket = scenario.get("ticket")
+            ticket = _clean_ticket(scenario.get("ticket"))
             if ticket is None:
                 # No broker identity recorded — the book cannot
                 # verify this position either way, so it does
                 # not move the scenario on absence of evidence.
                 continue
-            if int(ticket) in open_set:
+            if ticket in open_set:
                 if scenario["state"] == "entered":
                     scenario["state"] = "managing"
                     self._bump(scenario, ts, "transition",
@@ -1407,22 +1600,50 @@ class ScenarioBook:
         while another strengthens in the same cycle, and both
         facts land on the record."""
         records: list[dict] = []
-        probs = {s.get("name"): float(s.get("p") or 0.0)
-                 for s in assessment.get("scenarios") or []}
+        if not isinstance(assessment, dict):
+            return []
+        probs: dict = {}
+        for entry in assessment.get("scenarios") or []:
+            if not isinstance(entry, dict):
+                continue
+            name, raw_p = entry.get("name"), entry.get("p")
+            if not isinstance(name, str) or name in probs:
+                continue
+            # A probability outside [0, 1] or non-finite is
+            # corrupt: it must not poison standing/peak (a
+            # NaN peak never recovers, a p=5 peak weakens
+            # every honest later score).
+            if isinstance(raw_p, bool) or not isinstance(
+                    raw_p, (int, float)) \
+                    or not math.isfinite(float(raw_p)) \
+                    or not 0.0 <= float(raw_p) <= 1.0:
+                continue
+            probs[name] = float(raw_p)
         scores = []
         for scenario in sorted(
                 self.scenarios.values(),
                 key=lambda s: s["scenario_id"]):
             if scenario["state"] not in LIVE_STATES:
                 continue
-            direction = int(scenario.get("direction") or 0)
+            direction = scenario.get("direction")
+            direction = direction if direction in (1, -1) \
+                and not isinstance(direction, bool) else 0
             side = scenario.get("thesis_scenario") or (
                 "bullish" if direction > 0
                 else "bearish" if direction < 0
                 else "range")
             p = probs.get(side)
             standing = scenario["standing"]
+            if not isinstance(standing, dict):
+                standing = {"p": None, "peak_p": None,
+                            "state": "intact"}
+                scenario["standing"] = standing
             p_before = standing.get("p")
+            if isinstance(p_before, bool) or not isinstance(
+                    p_before, (int, float)) \
+                    or not math.isfinite(float(p_before)) \
+                    or not 0.0 <= float(p_before) <= 1.0:
+                p_before = None
             trend = "flat"
             if p is not None and p_before is not None:
                 if p > p_before + 1e-9:
@@ -1431,7 +1652,17 @@ class ScenarioBook:
                     trend = "down"
             if p is not None:
                 peak = standing.get("peak_p")
-                peak = p if peak is None else max(peak, p)
+                if isinstance(peak, bool) or not isinstance(
+                        peak, (int, float)) \
+                        or not math.isfinite(float(peak)) \
+                        or not 0.0 <= float(peak) <= 1.0:
+                    peak = None
+                if isinstance(p_before, bool) \
+                        or not isinstance(p_before, (int, float)) \
+                        or not math.isfinite(float(p_before)) \
+                        or not 0.0 <= float(p_before) <= 1.0:
+                    p_before = None
+                peak = p if peak is None else max(float(peak), p)
                 standing["peak_p"] = peak
                 if standing.get("state") == "intact" \
                         and p_before is not None \
@@ -1514,13 +1745,16 @@ class ScenarioBook:
                 slot = exposure.setdefault(
                     scenario.get("horizon"),
                     {"long": 0, "short": 0})
-                if int(scenario.get("direction") or 0) > 0:
+                if scenario.get("direction") == 1:
                     slot["long"] += 1
-                elif int(scenario.get("direction") or 0) < 0:
+                elif scenario.get("direction") == -1:
                     slot["short"] += 1
-            for group in scenario.get("evidence_groups") or []:
-                group_funders.setdefault(group, []).append(
-                    scenario["scenario_id"])
+            groups = scenario.get("evidence_groups")
+            for group in groups if isinstance(
+                    groups, (list, tuple)) else []:
+                if isinstance(group, str) and group.strip():
+                    group_funders.setdefault(group, []).append(
+                        scenario["scenario_id"])
             rows.append({
                 "scenario_id": scenario["scenario_id"],
                 "family": scenario.get("family"),

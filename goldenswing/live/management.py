@@ -63,6 +63,41 @@ UPGRADE_MAX_BARS_M15 = 2
 UPGRADE_VOLUME_MIN = 1.5
 
 
+def _fin(value) -> float | None:
+    """Finite float or None — bool/str/bytes/NaN/inf are absent,
+    never coerced into geometry (book4b audit: float(True) built
+    a ladder off entry 1.0, float("100") off a corrupt shape)."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _pos(value) -> float | None:
+    out = _fin(value)
+    return out if out is not None and out > 0 else None
+
+
+def _direction(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value in (1, -1) else None
+
+
+def _integral(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    out = _fin(value)
+    if out is None or out != int(out) or abs(out) > 2**53:
+        return None
+    return int(out)
+
+
 @dataclass
 class ManagementPlan:
     """Management targets for one filled setup."""
@@ -110,16 +145,17 @@ def plan_management(*, direction: int, entry_price: float,
     exit-all condition on a late confirm.
     """
     plan = ManagementPlan()
-    try:
-        entry_price = float(entry_price)
-        stop = float(stop)
-    except (TypeError, ValueError):
-        entry_price = stop = float("nan")
-    r = abs(entry_price - stop)
-    if not math.isfinite(r) or r <= 0 or direction not in (1, -1):
+    d = _direction(direction)
+    entry_price, stop = _pos(entry_price), _pos(stop)
+    # Signed risk: abs() built a full ladder off a wrong-side
+    # stop (long stop above entry) as if it were protection.
+    r = (entry_price - stop) * d \
+        if None not in (entry_price, stop, d) else None
+    if r is None or not math.isfinite(r) or r <= 0:
         plan.log = "management plan invalid: bad entry/stop"
         return plan
-    if late_confirm:
+    direction = d
+    if late_confirm is True:
         plan.confirm_kind = "late"
         plan.size_mult = 0.5
         plan.tp1_r, plan.tp1_pct = 0.75, 0.50
@@ -132,7 +168,7 @@ def plan_management(*, direction: int, entry_price: float,
         plan.allow_scale_in = False
         plan.allow_runner = False
         plan.max_r = 2.0
-        plan.tp3_exit_all_if_high_vol = bool(high_vol)
+        plan.tp3_exit_all_if_high_vol = high_vol is True
         plan.invalidation = "full_exit"
         plan.be_mode = "touch"      # S9: late profile keeps the
         plan.be_backstop_r = 0.0    # touch (breakeven immediate)
@@ -158,9 +194,12 @@ def plan_management(*, direction: int, entry_price: float,
         plan.log = ("clean confirm, 1.0x size — TP1 +1R / "
                     "TP2 +2R / TP3 +3R, breakeven at +1R, H1 "
                     "trail, time stop 12 H1, runner allowed")
-    plan.tp1 = entry_price + direction * r * plan.tp1_r
-    plan.tp2 = entry_price + direction * r * plan.tp2_r
-    plan.tp3 = entry_price + direction * r * plan.tp3_r
+    tps = [entry_price + direction * r * mult
+           for mult in (plan.tp1_r, plan.tp2_r, plan.tp3_r)]
+    if not all(_pos(tp) is not None for tp in tps):
+        plan.log = "management plan invalid: bad entry/stop"
+        return plan
+    plan.tp1, plan.tp2, plan.tp3 = tps
     return plan
 
 
@@ -168,12 +207,15 @@ def check_upgrade(*, bars_since_entry_m15: int, current_r: float,
                   volume_ratio: float | None) -> bool:
     """Upgrade gate: +1R within <= 2 M15 bars + volume >= 1.5x.
     No volume data -> no upgrade (never assume momentum)."""
-    if current_r < UPGRADE_MIN_R:
+    bars = _integral(bars_since_entry_m15)
+    r, vol = _fin(current_r), _fin(volume_ratio)
+    # NaN current_r slipped `r < 1.0`; inf volume / negative bars
+    # upgraded on corrupt reads.
+    if bars is None or bars < 0 or bars > UPGRADE_MAX_BARS_M15:
         return False
-    if bars_since_entry_m15 > UPGRADE_MAX_BARS_M15:
+    if r is None or r < UPGRADE_MIN_R:
         return False
-    return volume_ratio is not None and \
-        volume_ratio >= UPGRADE_VOLUME_MIN
+    return vol is not None and vol >= UPGRADE_VOLUME_MIN
 
 
 def upgrade_plan(plan: ManagementPlan, *, entry_price: float,
@@ -182,17 +224,25 @@ def upgrade_plan(plan: ManagementPlan, *, entry_price: float,
     +2R/+3R, runner allowed.  Size stays 0.5x (never add),
     time stop stays 6 H1, trailing stays M5 — only the TP
     ladder and the runner change."""
+    if not isinstance(plan, ManagementPlan):
+        return plan
     if plan.confirm_kind != "late" or plan.upgraded:
         return plan
-    r = abs(entry_price - stop)
-    if r <= 0:
+    d = _direction(direction)
+    entry_price, stop = _pos(entry_price), _pos(stop)
+    r = (entry_price - stop) * d \
+        if None not in (entry_price, stop, d) else None
+    if r is None or not math.isfinite(r) or r <= 0:
+        return plan
+    tp2 = entry_price + d * r * 2.0
+    tp3 = entry_price + d * r * 3.0
+    if _pos(tp2) is None or _pos(tp3) is None:
         return plan
     plan.tp2_r, plan.tp3_r = 2.0, 3.0
     plan.max_r = 3.0
     plan.allow_runner = True
     plan.upgraded = True
-    plan.tp2 = entry_price + direction * r * plan.tp2_r
-    plan.tp3 = entry_price + direction * r * plan.tp3_r
+    plan.tp2, plan.tp3 = tp2, tp3
     plan.log = ("late confirm, momentum strong, upgrading to "
                 "clean management — TP2 +2R / TP3 +3R, runner "
                 "allowed, size stays 0.5x")
@@ -242,8 +292,14 @@ def breakeven_threshold_r(plan: dict, atr_ratio: float) -> float:
     """Effective breakeven trigger: the plan's own threshold,
     pulled early to +0.5R when ATR is HIGH (ratio > 1.5).
     Late plans already carry 0.0 (breakeven immediately)."""
-    base = float(plan.get("breakeven_at_r", 1.0))
-    if atr_ratio > HIGH_ATR_RATIO:
+    base = _fin(plan.get("breakeven_at_r", 1.0)) \
+        if isinstance(plan, dict) else None
+    if base is None or base < 0:
+        # Corrupt threshold: breakeven never arms off a plan
+        # nobody can read (missing key keeps the standing 1.0).
+        return float("inf")
+    ratio = _fin(atr_ratio)
+    if ratio is not None and ratio > HIGH_ATR_RATIO:
         return min(base, EARLY_BREAKEVEN_R)
     return base
 
@@ -252,17 +308,25 @@ def should_breakeven(plan: dict, current_r: float,
                      atr_ratio: float = 1.0) -> bool:
     """Breakeven due when current R reaches the effective
     threshold.  Late confirm: threshold 0.0, due at fill."""
-    return current_r >= breakeven_threshold_r(plan, atr_ratio)
+    r = _fin(current_r)
+    return r is not None and r >= breakeven_threshold_r(plan,
+                                                        atr_ratio)
 
 
 def partials_hit(plan: dict, current_r: float) -> list:
     """TPs reached at current R.  TP3 None (opposing GREEN,
     exit all at TP2) is skipped — never a phantom TP."""
+    r = _fin(current_r)
+    if r is None or not isinstance(plan, dict):
+        return []
     hit = []
     for key in ("tp1", "tp2", "tp3"):
-        if plan.get(key) is None:
+        # A TP needs an honest price AND an explicit positive R
+        # rung: a missing tp_r defaulted to 0 and banked at once.
+        if _pos(plan.get(key)) is None:
             continue
-        if current_r >= float(plan.get(f"{key}_r", 0.0)):
+        rung = _fin(plan.get(f"{key}_r"))
+        if rung is not None and rung > 0 and r >= rung:
             hit.append(key)
     return hit
 
@@ -270,16 +334,23 @@ def partials_hit(plan: dict, current_r: float) -> list:
 def remaining_after_partials(plan: dict, taken: list) -> float:
     """Position fraction left after the taken TPs (0.0 when
     TP2 was exit-all: its pct already includes the runner)."""
+    if not isinstance(plan, dict) \
+            or not isinstance(taken, (list, tuple)):
+        return 1.0
     left = 1.0
     for key in taken:
-        left -= float(plan.get(f"{key}_pct", 0.0))
-    return max(0.0, left)
+        pct = _fin(plan.get(f"{key}_pct")) \
+            if isinstance(key, str) else None
+        if pct is not None and 0.0 < pct <= 1.0:
+            left -= pct
+    return min(1.0, max(0.0, left))
 
 
 def compute_trailing_stop(*, direction: int, current_sl: float,
                           structure_level: float, atr: float,
                           trail_step_atr: float,
-                          trail_cap_price: float | None = None) -> float:
+                          trail_cap_price: float | None = None
+                          ) -> float | None:
     """Trailing SL behind structure, never against the trade.
 
     Long: candidate = structure low - step*ATR; the new SL is
@@ -287,26 +358,41 @@ def compute_trailing_stop(*, direction: int, current_sl: float,
     (opposing zone - 0.25 ATR: trail up to just below the
     barrier, never through it).  Short mirrored.  A cap
     that would move the SL against the trade is ignored."""
-    if direction not in (1, -1) or atr <= 0:
-        return current_sl
-    candidate = structure_level - direction * trail_step_atr * atr
-    if direction > 0:
-        new_sl = max(current_sl, candidate)
-        if trail_cap_price is not None and \
-                trail_cap_price >= current_sl:
-            new_sl = min(new_sl, trail_cap_price)
+    d = _direction(direction)
+    cur = _pos(current_sl)
+    if cur is None:
+        return None  # no honest stop on record to tighten
+    structure, step = _pos(structure_level), _fin(trail_step_atr)
+    atr_f = _pos(atr)
+    if d is None or structure is None or atr_f is None \
+            or step is None or step < 0:
+        return cur
+    # Negative step put the stop beyond structure (long 120
+    # behind a 110 swing): an instant stop-out, not a trail.
+    candidate = _pos(structure - d * step * atr_f)
+    if candidate is None:
+        return cur
+    cap = _pos(trail_cap_price)
+    if trail_cap_price is not None and cap is None:
+        return cur  # unreadable barrier: never trail through it
+    if d > 0:
+        new_sl = max(cur, candidate)
+        if cap is not None and cap >= cur:
+            new_sl = min(new_sl, cap)
     else:
-        new_sl = min(current_sl, candidate)
-        if trail_cap_price is not None and \
-                trail_cap_price <= current_sl:
-            new_sl = max(new_sl, trail_cap_price)
+        new_sl = min(cur, candidate)
+        if cap is not None and cap <= cur:
+            new_sl = max(new_sl, cap)
     return new_sl
 
 
 def check_time_stop(elapsed_h1: int, time_stop_h1: int) -> bool:
     """Time-stop due when elapsed H1 bars reach the plan's
     time-stop (tier-scaled, ATR-scaled at fill)."""
-    return elapsed_h1 >= int(time_stop_h1)
+    elapsed, limit = _integral(elapsed_h1), _integral(time_stop_h1)
+    # A 0/negative limit time-stopped a position at entry.
+    return elapsed is not None and limit is not None \
+        and limit >= 1 and elapsed >= limit
 
 
 def check_invalidation(*, through_choch: bool,
@@ -316,7 +402,7 @@ def check_invalidation(*, through_choch: bool,
     noise, not invalidation.  When it fires, the exit is
     the FULL remaining position (late confirm is stricter
     about the exit, not about the trigger)."""
-    if through_choch and fvg_mitigated:
+    if through_choch is True and fvg_mitigated is True:
         return True, ("close back through CHoCH extreme + "
                        "confirm FVG mitigated")
     return False, ""
@@ -359,39 +445,45 @@ def evaluate_management(*, plan: dict, direction: int,
     logic."""
     # Degenerate geometry/price fails closed: NaN r slipped
     # r <= 0 and candidates=[nan] emitted new_sl=nan (live2
-    # audit) — a corrupt read must never move a stop.
+    # audit) — a corrupt read must never move a stop.  Book4b:
+    # bool/str/negative prices, a wrong-side stop (abs() hid
+    # it), junk current_sl (new_sl=nan, or a widen of an owner
+    # stop nobody could read) and a structure read through
+    # price (trail above the market) all read as no action.
     if not isinstance(plan, dict):
         plan = {}
     action = ManagementAction(plan=dict(plan))
-    def _fin(v):
-        try:
-            f = float(v)
-        except (TypeError, ValueError):
-            return None
-        return f if math.isfinite(f) else None
+    d = _direction(direction)
     entry_price, stop, current_price = (
-        _fin(entry_price), _fin(stop), _fin(current_price))
-    atr = _fin(atr) or 0.0
-    if entry_price is None or stop is None or current_price is None:
+        _pos(entry_price), _pos(stop), _pos(current_price))
+    atr = _pos(atr) or 0.0
+    if None in (d, entry_price, stop, current_price):
         action.log.append(
             "STATE 6: unreadable entry/stop/price — no action")
         return action
-    r = abs(entry_price - stop)
-    if r <= 0 or direction not in (1, -1):
+    direction = d
+    r = (entry_price - stop) * direction
+    if not math.isfinite(r) or r <= 0:
         action.log.append("STATE 6: invalid entry/stop — no action")
         return action
-    current_r = (current_price - entry_price) * direction / r
+    current_r = _fin((current_price - entry_price) * direction / r)
+    if current_r is None:
+        action.log.append(
+            "STATE 6: unreadable excursion — no action")
+        return action
+    taken_known = isinstance(already_taken, (list, tuple))
+    taken = tuple(t for t in already_taken if isinstance(t, str)) \
+        if taken_known else ()
     if profile is not None:
         from .management_profiles import structural_verdicts
         verdicts = structural_verdicts(
             profile, direction=direction,
-            elapsed_mgmt_bars=int(
-                elapsed_mgmt_bars
-                if elapsed_mgmt_bars is not None else elapsed_h1),
-            best_r=float(best_r if best_r is not None
-                         else current_r),
+            elapsed_mgmt_bars=(elapsed_mgmt_bars
+                               if elapsed_mgmt_bars is not None
+                               else elapsed_h1),
+            best_r=best_r if best_r is not None else current_r,
             tf_state=tf_state,
-            targets_open=any(plan.get(k) is not None
+            targets_open=any(_pos(plan.get(k)) is not None
                              for k in ("tp1", "tp2", "tp3")))
         action.stall = verdicts["stall"]
         action.validity_expired = verdicts["validity_expired"]
@@ -403,11 +495,12 @@ def evaluate_management(*, plan: dict, direction: int,
             for fact in verdicts["facts"])
 
     # Invalidation first: close back through CHoCH extreme
-    # AND confirm FVG mitigated.
-    through = False
-    if choch_extreme is not None:
-        through = (direction > 0 and current_price < choch_extreme) \
-            or (direction < 0 and current_price > choch_extreme)
+    # AND confirm FVG mitigated.  A junk extreme (inf used to
+    # read as "through" for every long) never invalidates.
+    choch = _pos(choch_extreme)
+    through = choch is not None and (
+        (direction > 0 and current_price < choch)
+        or (direction < 0 and current_price > choch))
     invalid, reason = check_invalidation(
         through_choch=through, fvg_mitigated=fvg_mitigated)
     if invalid:
@@ -421,29 +514,32 @@ def evaluate_management(*, plan: dict, direction: int,
     # doctrine validity by conviction never clock): the clock
     # only arms review — exit only when thesis evidence is
     # absent (no partial banked, price at/below entry).
-    if check_time_stop(elapsed_h1,
-                       int(plan.get("time_stop_h1", 12))) \
-            and current_r <= 0 and not already_taken:
+    if check_time_stop(elapsed_h1, plan.get("time_stop_h1", 12)) \
+            and current_r <= 0 and taken_known and not taken:
         action.exit = "time_stop"
         action.log.append(
             f"STATE 6: time stop — {elapsed_h1} H1 elapsed, "
-            f"plan {int(plan.get('time_stop_h1', 12))} H1 — exit")
+            f"plan {plan.get('time_stop_h1', 12)} H1 — exit")
         return action
 
     # Upgrade (late confirm only): +1R within <= 2 M15 bars
     # + volume >= 1.5x extends TP2/TP3 to +2R/+3R.  Size
     # stays 0.5x (never add).
-    if plan.get("confirm_kind") == "late" and not plan.get("upgraded"):
+    if plan.get("confirm_kind") == "late" \
+            and plan.get("upgraded") is not True:
+        tp2 = entry_price + direction * r * 2.0
+        tp3 = entry_price + direction * r * 3.0
         if bars_since_entry_m15 is not None and check_upgrade(
                 bars_since_entry_m15=bars_since_entry_m15,
-                current_r=current_r, volume_ratio=volume_ratio):
+                current_r=current_r, volume_ratio=volume_ratio) \
+                and _pos(tp2) is not None and _pos(tp3) is not None:
             action.plan["tp2_r"] = 2.0
             action.plan["tp3_r"] = 3.0
             action.plan["max_r"] = 3.0
             action.plan["allow_runner"] = True
             action.plan["upgraded"] = True
-            action.plan["tp2"] = entry_price + direction * r * 2.0
-            action.plan["tp3"] = entry_price + direction * r * 3.0
+            action.plan["tp2"] = tp2
+            action.plan["tp3"] = tp3
             action.upgraded = True
             action.log.append(
                 "STATE 6: late confirm, momentum strong, "
@@ -458,9 +554,12 @@ def evaluate_management(*, plan: dict, direction: int,
         action.log.append(
             f"STATE 6: breakeven due at +{current_r:.2f}R")
 
-    # Partials: newly hit TPs only (caller tracks taken).
+    # Partials: newly hit TPs only (caller tracks taken).  An
+    # unreadable taken-book suppresses partials rather than
+    # re-banking a leg it cannot prove is fresh.
     hit = partials_hit(action.plan, current_r)
-    action.partials = [t for t in hit if t not in already_taken]
+    action.partials = [t for t in hit if t not in taken] \
+        if taken_known else []
     if action.partials:
         action.log.append(
             "STATE 6: partials hit: " + ", ".join(action.partials))
@@ -472,8 +571,15 @@ def evaluate_management(*, plan: dict, direction: int,
     # the opposing barrier.  SL never moves against.
     # Trailing never regresses: candidates compete against
     # the CURRENT stop (breakeven/trailing already applied),
-    # not the original fill stop.
-    cur_sl = stop if current_sl is None else float(current_sl)
+    # not the original fill stop.  A current stop that cannot
+    # be read is never "improved" — the move could widen the
+    # owner's real stop.  A candidate through the current
+    # price is a corrupt structure read, not a trail.
+    cur_sl = stop if current_sl is None else _pos(current_sl)
+    if cur_sl is None:
+        action.log.append(
+            "STATE 6: unreadable current SL — stop not moved")
+        return action
     candidates = [cur_sl]
     if action.breakeven:
         candidates.append(entry_price)
@@ -481,15 +587,17 @@ def evaluate_management(*, plan: dict, direction: int,
         trail = compute_trailing_stop(
             direction=direction, current_sl=cur_sl,
             structure_level=structure_level, atr=atr,
-            trail_step_atr=float(
-                action.plan.get("trail_step_atr", 0.5)),
+            trail_step_atr=action.plan.get("trail_step_atr", 0.5),
             trail_cap_price=action.plan.get("trail_cap_price"))
-        candidates.append(trail)
-    if direction > 0:
-        new_sl = max(candidates)
-    else:
-        new_sl = min(candidates)
-    if new_sl != cur_sl:
+        if trail is not None:
+            candidates.append(trail)
+    candidates = [c for c in candidates
+                  if (direction > 0 and c < current_price)
+                  or (direction < 0 and c > current_price)
+                  or c == cur_sl]
+    new_sl = max(candidates) if direction > 0 else min(candidates)
+    if (direction > 0 and new_sl > cur_sl) \
+            or (direction < 0 and new_sl < cur_sl):
         action.new_sl = new_sl
         action.log.append(f"STATE 6: SL -> {new_sl:.2f}")
     return action

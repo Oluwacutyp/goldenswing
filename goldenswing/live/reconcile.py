@@ -23,6 +23,7 @@ evidence of interaction.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -48,6 +49,44 @@ DIVERGENCE = "divergence_position_mismatch"
 DIVERGENCE_CLEARED = "divergence_cleared"
 
 
+_EVENTS = frozenset({
+    "broker_stop_executed", "broker_target_executed",
+    "broker_amended", "broker_closed_unknown",
+    "divergence_position_mismatch"})
+
+
+def _finite(value, *, positive=False, nonnegative=False):
+    """A finite number or None: bools/strings/NaN/inf are
+    corrupt broker facts, never coerced into a journal fact."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return None
+    out = float(value)
+    if not math.isfinite(out):
+        return None
+    if positive and out <= 0:
+        return None
+    if nonnegative and out < 0:
+        return None
+    return out
+
+
+def _clean_id(value) -> str | None:
+    return value if isinstance(value, str) and value.strip() \
+        else None
+
+
+def _exact_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) \
+            and value.is_integer():
+        return int(value)
+    return None
+
+
 def append_reconciliation_to_journal(
     journal_path: str,
     trade_id: str,
@@ -67,6 +106,34 @@ def append_reconciliation_to_journal(
     the record explicitly states what was NOT seen, so no downstream reader
     can mistake it for normally-observed data.
     """
+    if _clean_id(trade_id) is None:
+        raise ValueError("reconciliation trade_id is corrupt")
+    if event not in _EVENTS:
+        raise ValueError(f"reconciliation event unknown: "
+                         f"{event!r}")
+    if not isinstance(broker_ts, str) or not broker_ts.strip():
+        raise ValueError("reconciliation broker_ts is corrupt")
+    if not isinstance(blind_window, (tuple, list)) \
+            or len(blind_window) != 2 or any(
+                not isinstance(x, str) or not x.strip()
+                for x in blind_window) \
+            or blind_window[0] > blind_window[1]:
+        raise ValueError("reconciliation blind window corrupt")
+    if close_price is not None and _finite(
+            close_price, positive=True) is None:
+        raise ValueError("reconciliation close_price corrupt")
+    if close_qty is not None and _finite(close_qty) is None:
+        raise ValueError("reconciliation close_qty corrupt")
+    clean_range = None
+    if traversed_range is not None:
+        if not isinstance(traversed_range, (tuple, list)) \
+                or len(traversed_range) != 2:
+            raise ValueError("traversed range corrupt")
+        lo = _finite(traversed_range[0], positive=True)
+        hi = _finite(traversed_range[1], positive=True)
+        if lo is None or hi is None or lo > hi:
+            raise ValueError("traversed range corrupt")
+        clean_range = [lo, hi]
     now = now or datetime.now(timezone.utc)
     record = {
         "v": JOURNAL_RECORD_VERSION,
@@ -78,11 +145,11 @@ def append_reconciliation_to_journal(
         "blind_window": list(blind_window),
         "close_price": close_price,
         "close_qty": close_qty,
-        "traversed_range": list(traversed_range) if traversed_range else None,
+        "traversed_range": clean_range,
         "ticks_observed": False,
         "bars_observed": False,
-        "needs_review": needs_review,
-        "note": note,
+        "needs_review": needs_review is True,
+        "note": note if isinstance(note, str) else "",
     }
     return append_journal_record(journal_path, record)
 
@@ -98,16 +165,18 @@ class ReconciliationReport:
     backfill_complete: bool = True
 
     def __post_init__(self):
-        self.events = self.events or []
-        self.trades_closed = self.trades_closed or []
-        self.needs_review = self.needs_review or []
+        self.events = list(self.events or [])
+        self.trades_closed = list(self.trades_closed or [])
+        self.needs_review = list(self.needs_review or [])
 
 
 def _open_trade_ids(journal_path: str) -> dict:
-    """Derive open positions: trade_ids with fills but no trade summary.
-
-    Returns {trade_id: {"fill_seqs": [...], "qty": total, "direction": ...}}.
-    """
+    """Derive open positions: trade_ids with fills but no trade
+    summary.  Corrupt fill rows (junk side/qty/seq/id) are
+    skipped, never coerced: a fabricated direction or qty
+    would size the reconciliation summary.  A skipped fill
+    surfaces downstream as an untracked broker position
+    needing review, not as silence."""
     from goldenswing.live.monitor import upcast_trade_record
     opens: dict = {}
     closed: set = set()
@@ -120,20 +189,94 @@ def _open_trade_ids(journal_path: str) -> dict:
                 continue
             try:
                 d = upcast_trade_record(json.loads(line))
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, TypeError,
+                    AttributeError):
+                continue
+            if not isinstance(d, dict):
                 continue
             t = d.get("type", "trade")
-            tid = d.get("trade_id")
-            if not tid:
+            tid = _clean_id(d.get("trade_id"))
+            if tid is None:
                 continue
             if t == "fill":
-                e = opens.setdefault(tid, {"fill_seqs": [], "qty": 0.0,
-                                           "direction": 1 if d.get("side") == "buy" else -1})
-                e["fill_seqs"].append(d["seq"])
-                e["qty"] += float(d.get("qty", 0) or 0)
+                side = d.get("side")
+                qty = _finite(d.get("qty"), positive=True)
+                seq = _exact_int(d.get("seq"))
+                if side not in ("buy", "sell") or qty is None \
+                        or seq is None:
+                    continue
+                direction = 1 if side == "buy" else -1
+                e = opens.setdefault(
+                    tid, {"fill_seqs": [], "qty": 0.0,
+                          "direction": direction})
+                if e["direction"] != direction:
+                    # Opposite-side fills under one id: corrupt
+                    # identity.  Poison the qty so no summary
+                    # is fabricated from it downstream.
+                    e["qty"] = math.nan
+                    continue
+                if seq in e["fill_seqs"]:
+                    continue  # duplicate fill row: count once
+                e["fill_seqs"].append(seq)
+                e["qty"] += qty
             elif t == "trade":
                 closed.add(tid)
-    return {tid: e for tid, e in opens.items() if tid not in closed}
+    return {tid: e for tid, e in opens.items()
+            if tid not in closed}
+
+def _validate_broker_payload(broker_open, broker_closed,
+                             gap_start, gap_end,
+                             last_observed_price) -> None:
+    """The whole broker payload is validated BEFORE the first
+    journal write: a duplicate or corrupt entry discovered
+    halfway would leave a half-reconciled journal (and a
+    duplicate close would write a duplicate trade summary)."""
+    if not isinstance(broker_open, (list, tuple)) \
+            or not isinstance(broker_closed, (list, tuple)):
+        raise TypeError("broker state is not a list")
+    if not isinstance(gap_start, str) or not gap_start.strip() \
+            or not isinstance(gap_end, str) \
+            or not gap_end.strip() or gap_start > gap_end:
+        raise ValueError("blind window is corrupt")
+    if _finite(last_observed_price, positive=True) is None:
+        raise ValueError("last observed price is corrupt")
+    seen: set = set()
+    for entry in list(broker_open) + list(broker_closed):
+        if not isinstance(entry, dict):
+            raise TypeError("broker entry is not a mapping")
+        tid = _clean_id(entry.get("trade_id"))
+        if tid is None:
+            raise ValueError("broker entry trade_id corrupt")
+        if tid in seen:
+            raise ValueError(
+                f"duplicate broker entry for {tid!r}: a trade "
+                "cannot be both open and closed, or twice")
+        seen.add(tid)
+    for entry in broker_open:
+        if _finite(entry.get("qty"), positive=True) is None:
+            raise ValueError("broker open qty is corrupt")
+        if "risk_pct" in entry and entry["risk_pct"] is not None:
+            risk = _finite(entry["risk_pct"], nonnegative=True)
+            if risk is None or risk > 1000.0:
+                raise ValueError("broker risk_pct is corrupt")
+    for entry in broker_closed:
+        if _finite(entry.get("close_price"),
+                   positive=True) is None:
+            raise ValueError("broker close_price is corrupt")
+        if entry.get("close_qty") is not None and _finite(
+                entry["close_qty"], nonnegative=True) is None:
+            raise ValueError("broker close_qty is corrupt")
+        r_mult = entry.get("r_multiple", 0.0)
+        if _finite(r_mult) is None or abs(float(r_mult)) > 1e6:
+            raise ValueError("broker r_multiple is corrupt")
+        if entry.get("reason", "unknown") not in (
+                "stop", "target", "unknown"):
+            raise ValueError("broker close reason is corrupt")
+        close_time = entry.get("close_time")
+        if close_time is not None and (
+                not isinstance(close_time, str)
+                or not close_time.strip()):
+            raise ValueError("broker close_time is corrupt")
 
 
 def reconcile_positions(journal_path: str,
@@ -159,115 +302,154 @@ def reconcile_positions(journal_path: str,
       journal-open + broker-open, qty differs -> BROKER_AMENDED event.
       journal-closed + broker-open -> DIVERGENCE: needs_review, no auto-action.
       broker-closed + journal never knew the trade -> needs_review.
+      journal-open + broker neither -> needs_review (vanished:
+        never silently dropped).
+      broker-open + journal never knew -> needs_review
+        (untracked exposure: never silently adopted/ignored).
+    A corrupt/duplicate broker payload raises before any write.
     """
+    _validate_broker_payload(broker_open, broker_closed,
+                             gap_start, gap_end,
+                             last_observed_price)
+    last_observed_price = float(last_observed_price)
     now = now or datetime.now(timezone.utc)
     report = ReconciliationReport()
     journal_open = _open_trade_ids(journal_path)
     broker_open_ids = {p["trade_id"]: p for p in broker_open}
+    broker_closed_ids = {p["trade_id"] for p in broker_closed}
     blind = (gap_start, gap_end)
+
+    def flag(tid, event, note, close_price=None,
+             close_qty=None, broker_ts=None):
+        """Journal a needs-review event idempotently; the
+        report names the trade on EVERY run, including a
+        re-run that finds the event already written."""
+        if not _has_reconciliation_event(
+                journal_path, tid, gap_start, event):
+            seq = append_reconciliation_to_journal(
+                journal_path, tid, event,
+                broker_ts or now.isoformat(), blind,
+                close_price=close_price, close_qty=close_qty,
+                needs_review=True, note=note, now=now)
+            report.events.append(seq)
+        if tid not in report.needs_review:
+            report.needs_review.append(tid)
 
     for bc in broker_closed:
         tid = bc["trade_id"]
         if tid not in journal_open:
-            # Broker closed something we never tracked: human must resolve.
-            # Idempotent: skip if a previous partial run already recorded it.
-            if not _has_reconciliation_event(journal_path, tid, gap_start,
-                                             BROKER_CLOSED_UNKNOWN):
-                seq = append_reconciliation_to_journal(
-                    journal_path, tid, BROKER_CLOSED_UNKNOWN,
-                    bc.get("close_time", now.isoformat()), blind,
-                    close_price=bc.get("close_price"),
-                    close_qty=bc.get("close_qty"),
-                    needs_review=True,
-                    note="broker closed an untracked position",
-                    now=now)
-                report.events.append(seq)
-            report.needs_review.append(tid)
+            flag(tid, BROKER_CLOSED_UNKNOWN,
+                 "broker closed an untracked position",
+                 close_price=bc.get("close_price"),
+                 close_qty=bc.get("close_qty"),
+                 broker_ts=bc.get("close_time"))
             continue
 
-        jo = journal_open[tid]
+        jo = journal_open.pop(tid)
+        if _finite(jo["qty"], positive=True) is None:
+            flag(tid, BROKER_CLOSED_UNKNOWN,
+                 "journal fill identity corrupt — no summary "
+                 "fabricated",
+                 close_price=bc.get("close_price"),
+                 close_qty=bc.get("close_qty"),
+                 broker_ts=bc.get("close_time"))
+            continue
         reason = bc.get("reason", "unknown")
         event = STOP_EXECUTED if reason == "stop" else (
-            TARGET_EXECUTED if reason == "target" else BROKER_CLOSED_UNKNOWN)
+            TARGET_EXECUTED if reason == "target"
+            else BROKER_CLOSED_UNKNOWN)
         cp = float(bc["close_price"])
-        lo, hi = (cp, last_observed_price) if cp <= last_observed_price else (last_observed_price, cp)
+        lo, hi = (cp, last_observed_price) \
+            if cp <= last_observed_price \
+            else (last_observed_price, cp)
 
-        # Idempotent: a crashed run may have written the event but not the
-        # trade summary. Never duplicate the event; the summary below is
-        # still needed (journal_open excludes summarized trades, so reaching
-        # here means it is missing).
-        if not _has_reconciliation_event(journal_path, tid, gap_start, event):
+        if not _has_reconciliation_event(
+                journal_path, tid, gap_start, event):
             seq = append_reconciliation_to_journal(
-                journal_path, tid, event, bc.get("close_time", now.isoformat()),
-                blind, close_price=cp, close_qty=bc.get("close_qty"),
+                journal_path, tid, event,
+                bc.get("close_time") or now.isoformat(),
+                blind, close_price=cp,
+                close_qty=bc.get("close_qty"),
                 traversed_range=(lo, hi),
                 needs_review=(event == BROKER_CLOSED_UNKNOWN),
-                note=f"broker {reason} during blind window; ticks not observed",
+                note=f"broker {reason} during blind window; "
+                     "ticks not observed",
                 now=now)
             report.events.append(seq)
 
-        # Zone marking is UNCONDITIONAL (not tied to the event write): a
-        # crashed run may have written the event without persisting the
-        # tracker, losing the in-memory suspect flags. Re-marking is
-        # idempotent — only False->True transitions are counted.
-        for z in tracker.zones:
-            if (z.status != "FILLED" and not z.suspect
-                    and not (z.top < lo or z.bottom > hi)):
+        # Zone marking is UNCONDITIONAL (not tied to the event
+        # write): a crashed run may have written the event
+        # without persisting the tracker.  Corrupt zone bounds
+        # never mark (NaN comparisons would lie either way).
+        for z in getattr(tracker, "zones", None) or []:
+            top = _finite(getattr(z, "top", None),
+                          positive=True)
+            bottom = _finite(getattr(z, "bottom", None),
+                             positive=True)
+            if top is None or bottom is None or bottom > top:
+                continue
+            if (getattr(z, "status", None) != "FILLED"
+                    and not getattr(z, "suspect", False)
+                    and not (top < lo or bottom > hi)):
                 z.suspect = True
                 report.zones_suspected += 1
 
-        # Trade summary: P&L on broker facts, provenance flagged.
-        # exit_provenance="broker_reconciliation" marks the exit price as
-        # broker fact with unobserved path — excluded from execution-cost
-        # stats (unknown, not zero) and visible in audits.
         direction = jo["direction"]
         r_mult = float(bc.get("r_multiple", 0.0))
         append_trade_to_journal(
             journal_path, r_mult, direction=direction,
             entry=last_observed_price, exit_=cp, trade_id=tid,
             qty=jo["qty"], fill_seqs=jo["fill_seqs"],
-            r_theoretical=r_mult,  # unmeasured exit -> no fabricated cost
+            r_theoretical=r_mult,
             state_at_signal="unknown",
             exit_provenance="broker_reconciliation",
             ts_closed=now.isoformat())
         report.trades_closed.append(tid)
-        if event == BROKER_CLOSED_UNKNOWN:
+        if event == BROKER_CLOSED_UNKNOWN \
+                and tid not in report.needs_review:
             report.needs_review.append(tid)
 
     # Amendments: still open but qty changed out-of-band.
     for tid, bo in broker_open_ids.items():
         if tid in journal_open:
             jq = journal_open[tid]["qty"]
-            bq = float(bo.get("qty", 0) or 0)
-            if abs(jq - bq) > 1e-9 and not _has_reconciliation_event(
-                    journal_path, tid, gap_start, BROKER_AMENDED):
-                seq = append_reconciliation_to_journal(
-                    journal_path, tid, BROKER_AMENDED,
-                    now.isoformat(), blind, close_qty=bq - jq,
-                    needs_review=True,
-                    note=f"qty drift: journal {jq} vs broker {bq}",
-                    now=now)
-                report.events.append(seq)
-                report.needs_review.append(tid)
+            bq = float(bo["qty"])
+            if _finite(jq, positive=True) is None:
+                flag(tid, BROKER_AMENDED,
+                     "journal fill identity corrupt")
+            elif abs(jq - bq) > 1e-9:
+                flag(tid, BROKER_AMENDED,
+                     f"qty drift: journal {jq} vs broker {bq}",
+                     close_qty=bq - jq)
 
-    # Divergence: journal thinks closed, broker shows open. This is the one
-    # reconciliation case that blocks engine start until resolved — see
-    # startup.py. Sizing entries against a wrong heat model is overleverage.
+    # Vanished: journal-open, broker neither open nor closed.
+    # Dropping it silently would size new entries against a
+    # heat model missing a position that may still exist.
+    for tid in sorted(journal_open):
+        if tid not in broker_open_ids \
+                and tid not in broker_closed_ids:
+            flag(tid, BROKER_CLOSED_UNKNOWN,
+                 "journal-open position absent from broker "
+                 "open and closed lists — vanished, human "
+                 "must resolve")
+
+    # Divergence + untracked exposure.
     journal_closed_ids = _closed_trade_ids(journal_path)
-    for tid in journal_closed_ids:
-        if tid in broker_open_ids and not _has_reconciliation_event(
-                journal_path, tid, gap_start, DIVERGENCE):
-            seq = append_reconciliation_to_journal(
-                journal_path, tid, DIVERGENCE,
-                now.isoformat(), blind, needs_review=True,
-                note="DIVERGENCE: journal closed but broker shows open — "
-                     "no auto-action, human must resolve before entries resume",
-                now=now)
-            report.events.append(seq)
-            report.needs_review.append(tid)
+    for tid in sorted(broker_open_ids):
+        if tid in journal_open:
+            continue
+        if tid in journal_closed_ids:
+            flag(tid, DIVERGENCE,
+                 "DIVERGENCE: journal closed but broker shows "
+                 "open — no auto-action, human must resolve "
+                 "before entries resume")
+        else:
+            flag(tid, DIVERGENCE,
+                 "broker shows an open position the journal "
+                 "never tracked — untracked exposure, human "
+                 "must resolve before entries resume")
 
     return report
-
 
 def _has_reconciliation_event(journal_path: str, trade_id: str,
                               gap_start: str, event: str) -> bool:
@@ -287,9 +469,11 @@ def _has_reconciliation_event(journal_path: str, trade_id: str,
                 continue
             try:
                 d = upcast_trade_record(json.loads(line))
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, TypeError,
+                    AttributeError):
                 continue
-            if (d.get("type") == "reconciliation"
+            if (isinstance(d, dict)
+                    and d.get("type") == "reconciliation"
                     and d.get("trade_id") == trade_id
                     and d.get("event") == event
                     and isinstance(d.get("blind_window"), list)
@@ -311,9 +495,11 @@ def _has_reconnection_marker(journal_path: str, gap_start: str) -> bool:
                 continue
             try:
                 d = upcast_trade_record(json.loads(line))
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, TypeError,
+                    AttributeError):
                 continue
-            if (d.get("type") == "reconnection"
+            if (isinstance(d, dict)
+                    and d.get("type") == "reconnection"
                     and d.get("event") == "reconnection_complete"
                     and d.get("gap_start") == gap_start):
                 return True
@@ -359,6 +545,9 @@ def resolve_divergence(journal_path: str, trade_id: str, note: str,
     Usage (one-liner for the operator):
         resolve_divergence(jp, "t-0007", "closed stray broker position manually")
     """
+    if _clean_id(trade_id) is None \
+            or not isinstance(note, str) or not note.strip():
+        raise ValueError("divergence clearance is corrupt")
     now = now or datetime.now(timezone.utc)
     record = {
         "v": JOURNAL_RECORD_VERSION,
@@ -387,14 +576,22 @@ def _unresolved_divergences(journal_path: str) -> dict:
                 continue
             try:
                 d = upcast_trade_record(json.loads(line))
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, TypeError,
+                    AttributeError):
+                continue
+            if not isinstance(d, dict):
                 continue
             t = d.get("type")
-            if t == "reconciliation" and d.get("needs_review"):
-                pending[d["trade_id"]] = d
-            elif (t == "review" and d.get("event") == DIVERGENCE_CLEARED
-                    and d.get("trade_id") in pending):
-                del pending[d["trade_id"]]
+            tid = _clean_id(d.get("trade_id"))
+            if tid is None:
+                continue
+            if t == "reconciliation" \
+                    and d.get("needs_review") is True:
+                pending[tid] = d
+            elif (t == "review"
+                    and d.get("event") == DIVERGENCE_CLEARED
+                    and tid in pending):
+                del pending[tid]
     return {tid: d.get("event") for tid, d in pending.items()}
 
 
@@ -410,22 +607,38 @@ def _closed_trade_ids(journal_path: str) -> set:
                 continue
             try:
                 d = upcast_trade_record(json.loads(line))
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, TypeError,
+                    AttributeError):
                 continue
-            if d.get("type", "trade") == "trade" and d.get("trade_id"):
+            if isinstance(d, dict) \
+                    and d.get("type", "trade") == "trade" \
+                    and _clean_id(d.get("trade_id")) is not None:
                 closed.add(d["trade_id"])
     return closed
 
 
 def compute_heat(broker_open: list[dict]) -> float:
-    """Portfolio heat (% risk) from post-reconciliation open positions.
+    """Portfolio heat (% risk) from post-reconciliation opens.
 
-    Each broker position dict should carry its risk_pct (set at entry by the
-    execution layer). Missing risk_pct defaults to 0.0 — we never invent a
-    risk number for a position we didn't size.
-    """
-    return sum(float(p.get("risk_pct", 0) or 0) for p in broker_open)
-
+    Missing risk_pct defaults to 0.0 — we never invent a risk
+    number for a position we didn't size.  A PRESENT but
+    corrupt risk_pct (NaN, negative, junk) raises: NaN heat
+    compares False against every limit and negative heat
+    offsets real exposure, so either would silently
+    over-leverage."""
+    if not isinstance(broker_open, (list, tuple)):
+        raise TypeError("broker_open is not a list")
+    total = 0.0
+    for entry in broker_open:
+        if not isinstance(entry, dict):
+            raise TypeError("broker entry is not a mapping")
+        if entry.get("risk_pct") is None:
+            continue
+        risk = _finite(entry["risk_pct"], nonnegative=True)
+        if risk is None or risk > 1000.0:
+            raise ValueError("risk_pct is corrupt")
+        total += risk
+    return total
 
 def run_reconnection_sequence(journal_path: str,
                               tracker,
@@ -498,12 +711,34 @@ def run_reconnection_sequence(journal_path: str,
         #    write: a fetch failure raises with nothing written.
         broker_open, broker_closed = fetch_broker_state()
         bars, complete = fetch_missing_bars(gap_start, gap_end)
+        # Validate EVERYTHING before the first write: corrupt
+        # bars/heat discovered after the journal appends would
+        # leave a half-committed batch.  Backfill bars are
+        # real broker bars or they do not enter the tracker:
+        # finite, high >= low > 0, strictly increasing idx.
+        if not isinstance(bars, (list, tuple)) \
+                or not isinstance(complete, bool):
+            raise TypeError("backfill result is corrupt")
+        prev_check = None
+        for bar in bars:
+            if not isinstance(bar, (list, tuple)) \
+                    or len(bar) != 3:
+                raise ValueError("backfill bar is corrupt")
+            high = _finite(bar[0], positive=True)
+            low = _finite(bar[1], positive=True)
+            idx = _exact_int(bar[2])
+            if high is None or low is None or high < low \
+                    or idx is None or (prev_check is not None
+                                       and idx <= prev_check):
+                raise ValueError("backfill bar is corrupt")
+            prev_check = idx
+        heat = compute_heat(broker_open)
 
         # 2. Reconcile as one idempotent batch.
         report = reconcile_positions(
             journal_path, broker_open, broker_closed, tracker,
             gap_start, gap_end, last_observed_price, now=now)
-        report.heat_pct = compute_heat(broker_open)
+        report.heat_pct = heat
 
         # 3. Ordered backfill of REAL historical bars. Fresh bars may
         #    re-validate suspect zones via observed touches.
@@ -570,9 +805,22 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
                     e = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if e.get("kind") == "ended" and e.get("started_at"):
+                if not isinstance(e, dict):
+                    continue
+                started, ended_at = (e.get("started_at"),
+                                     e.get("ended_at"))
+                if e.get("kind") == "ended" \
+                        and isinstance(started, str) \
+                        and started.strip() \
+                        and (ended_at is None or (
+                            isinstance(ended_at, str)
+                            and ended_at >= started)):
                     ended.append(e)
     ended.sort(key=lambda e: e["started_at"])
+    seen_gaps: set = set()
+    ended = [e for e in ended
+             if not (e["started_at"] in seen_gaps
+                     or seen_gaps.add(e["started_at"]))]
     results = []
     for g in ended:
         gs = g["started_at"]

@@ -57,6 +57,8 @@ The contract this module owns:
 """
 from __future__ import annotations
 
+import math
+
 #: Evaluation sources.  Only LIVE_CLOSE can produce an
 #: execution-eligible candidate.
 SOURCE_LIVE_CLOSE = "live_close"
@@ -78,6 +80,21 @@ CODE_STALE_CANDIDATE = "gate.data"
 QM_VALIDITY_WINDOW_BARS = 1
 
 
+def _exact_int(value) -> int | None:
+    """An int-valued count or None: bools, strings, non-finite
+    and fractional values are corrupt provenance, never coerced
+    (int(1.9) truncating into the validity window is exactly
+    how a stale touch would wear a fresh stamp)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) \
+            and value.is_integer():
+        return int(value)
+    return None
+
+
 def instance_key(playbook: str, *, pattern_ts, direction: int,
                  level) -> str:
     """A stable identity for ONE setup instance.
@@ -89,8 +106,26 @@ def instance_key(playbook: str, *, pattern_ts, direction: int,
     produces the same key on every rescan, restart and replay,
     which is what makes idempotent routing provable.
     """
-    return (f"{playbook}:{pattern_ts}:{int(direction)}:"
-            f"{float(level):.2f}")
+    if not isinstance(playbook, str) or not playbook.strip():
+        raise ValueError("instance_key playbook is not a name")
+    if pattern_ts is None or isinstance(pattern_ts, bool) \
+            or not str(pattern_ts).strip() \
+            or (isinstance(pattern_ts, float)
+                and not math.isfinite(pattern_ts)):
+        raise ValueError("instance_key pattern_ts is missing")
+    d = _exact_int(direction)
+    if d not in (1, -1):
+        raise ValueError("instance_key direction is not +1/-1")
+    if isinstance(level, (bool, str, bytes)):
+        raise TypeError("instance_key level is not a price")
+    try:
+        level_f = float(level)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "instance_key level is not a price") from exc
+    if not math.isfinite(level_f) or level_f <= 0:
+        raise ValueError("instance_key level is not a price")
+    return (f"{playbook}:{pattern_ts}:{d}:{level_f:.2f}")
 
 
 def assess_eligibility(*, source: str, touch_age_bars,
@@ -111,33 +146,35 @@ def assess_eligibility(*, source: str, touch_age_bars,
                 "close: warmup / catch-up / replay provenance "
                 "is stamped execution-ineligible (survey 4.3: "
                 "the stamp is evidence, the order path decides)")
-    if touch_age_bars is None:
+    age = _exact_int(touch_age_bars)
+    window = _exact_int(validity_window_bars)
+    if age is None or window is None or window < 0:
         return (False, CODE_STALE_CANDIDATE,
-                "candidate age cannot be established (no touch "
-                "bar on record) — stamped ineligible: the age "
-                "is unknown (survey 4.3: evidence, not a "
-                "refusal)")
-    if int(touch_age_bars) < 0:
+                "candidate age/window cannot be established "
+                f"(age {touch_age_bars!r}, horizon "
+                f"{validity_window_bars!r}) — stamped "
+                "ineligible: corrupt provenance is never "
+                "coerced into a fresh stamp")
+    if age < 0:
         return (False, CODE_STALE_CANDIDATE,
-                f"candidate touch is {-int(touch_age_bars)} bars "
+                f"candidate touch is {-age} bars "
                 "in the FUTURE of the evaluated bar — provenance "
                 "is corrupt, stamped ineligible (survey 4.3: "
                 "evidence, not a refusal)")
-    if int(touch_age_bars) > int(validity_window_bars):
+    if age > window:
         return (False, CODE_STALE_CANDIDATE,
                 f"candidate first discovered aged: touch is "
-                f"{int(touch_age_bars)} bars older than the "
+                f"{age} bars older than the "
                 f"evaluated bar (discovery horizon "
-                f"{int(validity_window_bars)} bar(s)) — it was "
+                f"{window} bar(s)) — it was "
                 "never tracked live, so it is observation-only; "
                 "a tracked setup's validity is re-judged by "
                 "conviction, never aged out (owner 2026-12-12)")
     return (True, None,
             f"live-close candidate (touch age "
-            f"{int(touch_age_bars)} bar(s), declared horizon "
-            f"{int(validity_window_bars)} bar(s) — age is "
+            f"{age} bar(s), declared horizon "
+            f"{window} bar(s) — age is "
             "evidence, validity is re-judged, never aged out)")
-
 
 def provenance_block(*, key: str, formation_ts, touch_ts,
                      created_ts, evaluated_bar_ts, evaluation_ts,
@@ -159,6 +196,13 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
     - ``evaluated_bar_ts``: the bar the evaluation ran on;
     - ``evaluation_ts``: when the evaluation happened.
     """
+    window = _exact_int(validity_window_bars)
+    if window is not None and window < 0:
+        window = None
+    # Only a real True is eligible: a junk truthy stamp
+    # ("false") must never upgrade a candidate, and an
+    # eligible stamp carries no refusal code.
+    is_eligible = eligible is True
     return {
         "pattern_formation_ts": (str(formation_ts)
                                  if formation_ts is not None
@@ -174,11 +218,15 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
         "evaluation_ts": (str(evaluation_ts)
                           if evaluation_ts is not None
                           else None),
-        "source": source,
-        "instance_key": key,
-        "touch_age_bars": (int(touch_age_bars)
-                           if touch_age_bars is not None else None),
-        "validity_window_bars": int(validity_window_bars),
-        "execution_eligible": bool(eligible),
-        "eligibility_code": eligibility_code,
+        "source": (source if isinstance(source, str) and source
+                   else "unknown"),
+        "instance_key": key if isinstance(key, str) else "",
+        "touch_age_bars": _exact_int(touch_age_bars),
+        "validity_window_bars": window,
+        "execution_eligible": is_eligible,
+        "eligibility_code": (
+            eligibility_code if not is_eligible
+            and eligibility_code in (
+                CODE_WARMUP_INELIGIBLE, CODE_STALE_CANDIDATE)
+            else None),
     }

@@ -168,12 +168,31 @@ def _s1_view(scenario: dict) -> dict | None:
     expected = _exact_f(s1.get("expected_r"))
     if expected is not None and abs(expected) > 20.0:
         expected = None  # beyond the geometry cap: forged
+    decision = s1.get("decision")
+    reason = s1.get("reason")
     return {
         "expected_r": expected,
         "confidence": confidence,
-        "decision": s1.get("decision"),
-        "reason": s1.get("reason"),
+        "decision": (decision if isinstance(decision, str)
+                     else None),
+        "reason": (reason[:512] if isinstance(reason, str)
+                   else None),
     }
+
+
+def _text_or_none(value, cap=128):
+    return value[:cap] if isinstance(value, str) and value else None
+
+
+def _stamp_or_none(value):
+    """A journalable ts / situation_id: str or exact finite
+    number, else None — an object() ts made the record
+    unjournalable."""
+    if isinstance(value, str):
+        return value[:128]
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return _exact_f(value)
 
 
 def _bars_failed(view: dict, cfg: BookJudgmentConfig) -> list:
@@ -244,18 +263,25 @@ def _inputs_block(scenario: dict) -> dict:
     scenario = scenario if isinstance(scenario, dict) else {}
     view = _s1_view(scenario)
     standing = _standing_of(scenario)
+    version = scenario.get("version")
+    direction = _exact_f(scenario.get("direction"))
+    assessor_p = _exact_f(standing.get("p"))
     return {
         "scenario_id": _sid_of(scenario),
-        "family": scenario.get("family"),
-        "version": scenario.get("version"),
-        "state": scenario.get("state"),
-        "direction": scenario.get("direction"),
+        "family": _text_or_none(scenario.get("family")),
+        "version": (version if isinstance(version, int)
+                    and not isinstance(version, bool)
+                    and 0 <= version <= 10 ** 9 else None),
+        "state": _text_or_none(scenario.get("state")),
+        "direction": (direction if direction in (-1.0, 0.0, 1.0)
+                      else None),
         "expected_r": (view or {}).get("expected_r"),
         "confidence": (view or {}).get("confidence"),
         "s1_decision": (view or {}).get("decision"),
         "assessor_side": _side_of(scenario),
-        "assessor_p": standing.get("p"),
-        "standing_state": standing.get("state"),
+        "assessor_p": (assessor_p if assessor_p is not None
+                       and 0.0 <= assessor_p <= 1.0 else None),
+        "standing_state": _text_or_none(standing.get("state")),
         "evidence_groups": _groups_of(scenario),
     }
 
@@ -301,8 +327,9 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
             reasons.append(
                 f"assessor standing: {_sid_of(sc)} "
                 f"{standing['state']} (p "
-                f"{standing.get('p')}, peak "
-                f"{standing.get('peak_p')}) — the assessor's "
+                f"{_exact_f(standing.get('p'))}, peak "
+                f"{_exact_f(standing.get('peak_p'))}) — "
+                f"the assessor's "
                 f"own read of this scenario's thesis")
     if a_id is None or b_id is None or a_id == b_id:
         # Self-pair / unreadable identity: one scenario cannot
@@ -376,7 +403,7 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
                     f"(competing_pair_lost)")
     return {
         "type": "book_judgment",
-        "ts": ts,
+        "ts": _stamp_or_none(ts),
         "scope": "competing_pair",
         "pair": [a_id, b_id],
         "verdict": verdict,
@@ -393,7 +420,7 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
             "min_expected_r": cfg.min_expected_r,
             "min_confidence": cfg.min_confidence,
             "pair_epsilon": cfg.pair_epsilon},
-        "situation_id": situation_id,
+        "situation_id": _stamp_or_none(situation_id),
     }
 
 
@@ -458,7 +485,7 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
             "closest")
     return {
         "type": "book_judgment",
-        "ts": ts,
+        "ts": _stamp_or_none(ts),
         "scope": "lone_triggered",
         "pair": None,
         "verdict": verdict,
@@ -473,7 +500,7 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
             "min_expected_r": cfg.min_expected_r,
             "min_confidence": cfg.min_confidence,
             "pair_epsilon": cfg.pair_epsilon},
-        "situation_id": situation_id,
+        "situation_id": _stamp_or_none(situation_id),
     }
 
 
@@ -520,10 +547,14 @@ def configurations_of(situation: dict) -> list[dict]:
             continue
         kind = rel.get("kind")
         if not isinstance(kind, str) or not kind.strip() \
-                or kind == "independent" or len(kind) > 64:
+                or len(kind.strip()) > 64:
+            continue
+        kind = kind.strip()
+        if kind == "independent":
             continue
         pair = (rel.get("htf"), rel.get("ltf"))
-        if pair[0] not in _TF_ORDER or pair[1] not in _TF_ORDER:
+        if pair[0] not in _TF_ORDER or pair[1] not in _TF_ORDER \
+                or pair[0] == pair[1]:
             continue
         if pair in seen_pairs:
             continue
@@ -546,7 +577,12 @@ def configuration_covered(config: dict, live: list[dict]
     proposal into a range); for a relationship, a scenario
     whose clocks trade across the pair (formed on the slower
     TF, entered/triggered on the faster)."""
-    if not isinstance(config, dict):
+    if not isinstance(config, dict) \
+            or config.get("kind") not in ("tf", "relationship"):
+        return False
+    if config.get("kind") == "tf" and (
+            isinstance(config.get("bias"), bool)
+            or config.get("bias") not in (-1, 0, 1)):
         return False
     for scenario in live if isinstance(
             live, (list, tuple)) else []:
@@ -643,7 +679,7 @@ class CoverageTracker:
                 entry["fired"] = True
                 records.append({
                     "type": "coverage_gap",
-                    "ts": ts,
+                    "ts": _stamp_or_none(ts),
                     "config_key": key,
                     "configuration": copy.deepcopy(
                         entry["config"]),
@@ -694,9 +730,11 @@ def evaluate_book(book, *, ts, situation_id=None,
         live_raw = book.live()
     except Exception:  # noqa: BLE001 - unreadable book
         live_raw = []
-    live = [sc for sc in live_raw
-            if isinstance(sc, dict)] \
-        if isinstance(live_raw, (list, tuple)) else []
+    if isinstance(live_raw, (str, bytes, dict)) \
+            or live_raw is None \
+            or not hasattr(live_raw, "__iter__"):
+        live_raw = []
+    live = [sc for sc in live_raw if isinstance(sc, dict)]
     by_id: dict = {}
     dup_ids: set = set()
     for sc in live:
@@ -760,7 +798,8 @@ def evaluate_book(book, *, ts, situation_id=None,
         counts["lone_taken" if record["verdict"] == "take"
                else "lone_abstained"] += 1
     extras: dict = {"judgment": counts}
-    if tracker is not None and situation is not None:
+    if tracker is not None and situation is not None \
+            and callable(getattr(tracker, "observe", None)):
         gap_records, strongest = tracker.observe(
             situation, live, ts=ts,
             situation_id=situation_id, cfg=cfg)

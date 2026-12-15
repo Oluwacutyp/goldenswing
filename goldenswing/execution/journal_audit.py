@@ -43,6 +43,8 @@ carry so the renderer can print them truthfully:
 """
 from __future__ import annotations
 
+import math
+
 #: Bar period in seconds per timeframe (MT5 clock: a bar's
 #: close is its open timestamp + one period).
 TF_PERIOD_SECONDS = {
@@ -81,32 +83,45 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
     bar, unknown timeframe) — an unmeasured feed must not
     render as fresh.
     """
-    period = TF_PERIOD_SECONDS.get(str(timeframe or "").upper())
-    if period is None or now is None or last_bar_ts is None:
+    if not isinstance(timeframe, str):
+        return None
+    period = TF_PERIOD_SECONDS.get(timeframe.upper())
+    if period is None or now is None or last_bar_ts is None \
+            or isinstance(now, bool) \
+            or isinstance(last_bar_ts, bool):
         return None
     try:
         import pandas as pd
 
         now_ts = pd.Timestamp(now)
         bar_ts = pd.Timestamp(last_bar_ts)
+        # NaT arithmetic yields NaN and max(0.0, nan) read as
+        # 0.0 — an unmeasured feed rendered "just now".
+        if pd.isna(now_ts) or pd.isna(bar_ts):
+            return None
         if now_ts.tzinfo is None:
             now_ts = now_ts.tz_localize("UTC")
         if bar_ts.tzinfo is None:
             bar_ts = bar_ts.tz_localize("UTC")
         close_ts = bar_ts + pd.Timedelta(seconds=period)
-        return max(0.0, (now_ts - close_ts).total_seconds())
+        seconds = (now_ts - close_ts).total_seconds()
+        if not math.isfinite(seconds):
+            return None
+        return max(0.0, seconds)
     except Exception:
         return None
 
 
 def is_live_decision_source(source) -> bool:
     """True only for evaluations that are live decisions."""
-    return str(source or "") in LIVE_DECISION_SOURCES
+    return isinstance(source, str) \
+        and source in LIVE_DECISION_SOURCES
 
 
 def source_note(source) -> str | None:
     """The analytical-only note for a non-live source, else None."""
-    return NON_LIVE_SOURCE_NOTES.get(str(source or ""))
+    return (NON_LIVE_SOURCE_NOTES.get(source)
+            if isinstance(source, str) else None)
 
 
 def detector_facts(signal, frame=None) -> dict:
@@ -123,18 +138,26 @@ def detector_facts(signal, frame=None) -> dict:
     if not isinstance(ctx, dict):
         return {}
     facts: dict = {}
-    for key in sorted(ctx):
+    # Non-str keys crashed sorted() on mixed types and
+    # collided under str(); NaN/inf/huge facts are not
+    # journalable measurements — they read None (absent).
+    for key in sorted(k for k in ctx if isinstance(k, str)):
         value = ctx[key]
-        if isinstance(value, bool) or isinstance(
-                value, (int, float, str)):
-            facts[str(key)] = value
+        if isinstance(value, bool):
+            facts[key] = value
+        elif isinstance(value, int):
+            facts[key] = value if abs(value) <= 10 ** 15 else None
+        elif isinstance(value, float):
+            facts[key] = value if math.isfinite(value) else None
+        elif isinstance(value, str):
+            facts[key] = value[:512]
         elif value is None:
-            facts[str(key)] = None
+            facts[key] = None
         if isinstance(value, int) and not isinstance(value, bool) \
-                and str(key).endswith("_idx") and frame is not None:
+                and key.endswith("_idx") and frame is not None:
             try:
                 if 0 <= value < len(frame):
-                    facts[str(key) + "_ts"] = str(frame.index[value])
+                    facts[key + "_ts"] = str(frame.index[value])
             except Exception:
                 pass
         if len(facts) >= 32:
@@ -170,10 +193,13 @@ def trigger_decision_block(*, route: str, source: str,
     else:
         eligibility = (source_note(source) or
                        f"source {source!r} — analytical record")
+    def _text(value):
+        return value[:256] if isinstance(value, str) else None
+
     return {
-        "route": route,
+        "route": _text(route),
         "order_authority": authority,
-        "source": source,
+        "source": _text(source),
         "source_is_live_decision": is_live_decision_source(source),
         "source_eligibility": eligibility,
         "trigger_path_evaluated_by_this_scan": False,
@@ -185,6 +211,8 @@ def trigger_decision_block(*, route: str, source: str,
             "on a live close; that verdict, if any, lives on "
             "the trigger record for the same playbook and "
             "instance key"),
-        "reason_code": reason_code,
-        "detector_facts": dict(detector_facts or {}),
+        "reason_code": _text(reason_code),
+        "detector_facts": (dict(detector_facts)
+                           if isinstance(detector_facts, dict)
+                           else {}),
     }

@@ -35,6 +35,33 @@ from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.owner_method import swings
 
 MODES = ("trail", "choch", "trail_choch")
+
+
+def _pos(value) -> float | None:
+    """Positive finite float or None — bool/str/NaN/inf absent."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) and out > 0 else None
+
+
+def _frame_arrays(frame):
+    """(high, low, close) float arrays or None: a corrupt frame
+    (missing columns, string cells, non-frame) is unreadable,
+    never a raise into the management pass (book4b audit)."""
+    try:
+        if frame is None or len(frame) < 1:
+            return None
+        arrays = tuple(frame[col].to_numpy(float)
+                       for col in ("high", "low", "close"))
+    except Exception:  # noqa: BLE001 — any corrupt shape is absent
+        return None
+    if len({len(a) for a in arrays}) != 1:
+        return None
+    return arrays
 TRAIL_BUFFER_ATR = 0.10
 CHOCH_MIN_BARS = 3  # exit bar j must satisfy j > entry + 2
 
@@ -42,14 +69,16 @@ CHOCH_MIN_BARS = 3  # exit bar j must satisfy j > entry + 2
 def confirmed_swings(frame) -> tuple[np.ndarray, np.ndarray]:
     """(last_hi, last_lo) per bar, confirmed-swings only — the same
     causal state TrendContext builds for the measurement."""
-    h = frame["high"].to_numpy(float)
-    lo = frame["low"].to_numpy(float)
-    last_hi = np.full(len(frame), np.nan)
-    last_lo = np.full(len(frame), np.nan)
+    arrays = _frame_arrays(frame)
+    if arrays is None:
+        return np.array([]), np.array([])
+    h, lo = arrays[0], arrays[1]
+    last_hi = np.full(len(h), np.nan)
+    last_lo = np.full(len(h), np.nan)
     hi = lo_ = np.nan
     sw = swings(h, lo)
     si = 0
-    for i in range(len(frame)):
+    for i in range(len(h)):
         while si < len(sw) and sw[si][0] + 2 <= i:
             _idx, price, kind = sw[si]
             if kind > 0:
@@ -72,23 +101,31 @@ def evaluate(frame, *, direction: int, current_stop: float,
     Fail-closed to hold: unknown mode, thin frame or unmeasurable
     swing/ATR never moves a stop and never exits.
     """
-    try:
-        d = int(direction)
-        bars_held = int(bars_since_entry)
-    except (TypeError, ValueError, OverflowError):
-        d, bars_held = 0, 0
+    # Strict reads (book4b audit): int(True)/int("1") acted as a
+    # long, int("10") armed the CHoCH exit, and a junk
+    # current_stop (-5 / True / "95") trailed off a stop nobody
+    # read — that move can widen the owner's real stop.
+    d = direction if isinstance(direction, int) \
+        and not isinstance(direction, bool) \
+        and direction in (1, -1) else 0
+    bars_held = bars_since_entry \
+        if isinstance(bars_since_entry, int) \
+        and not isinstance(bars_since_entry, bool) else -1
+    cur_stop = _pos(current_stop)
     out = {"action": "hold", "mode": str(mode), "new_stop": None,
            "swing": None, "close": None, "atr": None,
            "reason": ""}
-    if mode not in MODES or d not in (1, -1):
+    if mode not in MODES or d == 0:
         out["reason"] = f"unknown trend management mode {mode!r}"
         return out
-    if frame is None or len(frame) < 10:
+    if cur_stop is None:
+        out["reason"] = "current stop unreadable: hold"
+        return out
+    arrays = _frame_arrays(frame)
+    if arrays is None or len(arrays[0]) < 10:
         out["reason"] = "frame too thin to read structure"
         return out
-    h = frame["high"].to_numpy(float)
-    lo = frame["low"].to_numpy(float)
-    c = frame["close"].to_numpy(float)
+    h, lo, c = arrays
     atr = atr_series(h, lo, c)
     last_hi, last_lo = confirmed_swings(frame)
     swing = float(last_lo[-1] if d > 0 else last_hi[-1])
@@ -115,7 +152,10 @@ def evaluate(frame, *, direction: int, current_stop: float,
     if mode in ("trail", "trail_choch") and math.isfinite(a) and a > 0:
         cand = swing - TRAIL_BUFFER_ATR * a if d > 0 \
             else swing + TRAIL_BUFFER_ATR * a
-        cur = float(current_stop)
+        cur = cur_stop
+        if _pos(cand) is None:
+            out["reason"] = "trail candidate unreadable"
+            return out
         if (d > 0 and cand > cur) or (d < 0 and cand < cur):
             out["action"] = "trail"
             out["new_stop"] = float(cand)

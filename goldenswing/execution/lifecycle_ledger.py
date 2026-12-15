@@ -94,9 +94,13 @@ def source_class(record: dict) -> str:
     """``live`` / ``analytical`` / ``unknown`` for one
     evaluation record.  Missing source is "unknown" — never
     guessed, never defaulted to live."""
+    if not isinstance(record, dict):
+        return "unknown"
     src = record.get("evaluation_source")
     if src is None:
         src = record.get("source")
+    if not isinstance(src, str):
+        return "unknown"
     if src in LIVE_DECISION_SOURCES:
         return "live"
     if src in ANALYTICAL_SOURCES:
@@ -146,6 +150,34 @@ def _terminal_total(row: dict) -> int:
     return sum(row["terminal"].values())
 
 
+def _identity(value):
+    """An alert/ticket identity: non-empty str or exact int,
+    normalized to str.  Bool/float/list identities collided
+    with real ones under str() ("True", "1.0")."""
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
+
+
+def _ticket(value):
+    """A broker ticket identity: positive exact int only."""
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value > 0:
+        return value
+    return None
+
+
+def _count(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, float) and math.isfinite(value) \
+                and value.is_integer() and value >= 0:
+            return int(value)
+        return 0
+    return max(0, value)
+
+
 class LedgerFold:
     """Incremental per-record fold for the lifecycle ledger —
     the SAME fold :func:`build_ledger` does, one record at a
@@ -170,7 +202,13 @@ class LedgerFold:
     def __init__(self, registered_names=()):
         if isinstance(registered_names, str):
             registered_names = (registered_names,)
-        self._names = tuple(registered_names or ()) or ALL_ROUTES
+        names: list[str] = []
+        if isinstance(registered_names, (list, tuple, set)):
+            for name in registered_names:
+                if isinstance(name, str) and name \
+                        and name not in names:
+                    names.append(name)
+        self._names = tuple(names) or ALL_ROUTES
         self.reset()
 
     def reset(self) -> None:
@@ -222,6 +260,28 @@ class LedgerFold:
             self._add_trade(rec)
 
     def _add_evaluation(self, rec: dict) -> None:
+        # Corrupt decision shapes crashed the funnel fold
+        # (decision=[...], reason_code=[...] as a dict key).
+        # Fold a sanitized copy: unreadable codes read as
+        # absent/unresolved, never as a crash or a verdict.
+        decision = rec.get("decision")
+        if decision is not None and not isinstance(decision, dict):
+            rec = {**rec, "decision": None}
+        elif isinstance(decision, dict) and any(
+                decision.get(f) is not None
+                and not isinstance(decision.get(f), str)
+                for f in ("result", "order_result",
+                          "reason_code")):
+            clean = dict(decision)
+            for field in ("result", "order_result",
+                          "reason_code"):
+                if clean.get(field) is not None \
+                        and not isinstance(clean.get(field), str):
+                    clean[field] = None
+            rec = {**rec, "decision": clean}
+        if rec.get("reason_code") is not None \
+                and not isinstance(rec.get("reason_code"), str):
+            rec = {**rec, "reason_code": None}
         # The funnel half: the funnel's own per-record fold.
         _funnel.funnel_fold_record(
             self._funnel_by_playbook, self._funnel_state, rec)
@@ -264,18 +324,26 @@ class LedgerFold:
         # rewrites attribution; a fresh open after a close
         # is id reuse and clears close suppression.
         name = str(rec.get("playbook") or "?")
-        alert_key = (str(rec["alert_id"])
-                     if rec.get("alert_id") not in (None, "")
-                     else None)
-        if alert_key is not None and alert_key in self._opens_by_alert:
+        alert_key = _identity(rec.get("alert_id"))
+        ticket = _ticket(rec.get("ticket"))
+        # Duplicate on EITHER identity is a replayed open,
+        # not a second fill: a second open on an outstanding
+        # ticket overwrote attribution and let one ticket
+        # close twice.
+        if alert_key is not None \
+                and alert_key in self._opens_by_alert:
+            return
+        if ticket is not None and ticket in self._opens_by_ticket:
             return
         self._by_route.setdefault(name, _new_row())["filled"] += 1
+        # Copy: caller mutating the record after folding
+        # rewrote attribution ("evil" playbook).
+        stored = dict(rec)
         if alert_key is not None:
-            self._opens_by_alert[alert_key] = rec
+            self._opens_by_alert[alert_key] = stored
             self._seen_close_keys.discard(("alert", alert_key))
-        ticket = rec.get("ticket")
-        if isinstance(ticket, int) and not isinstance(ticket, bool):
-            self._opens_by_ticket[ticket] = rec
+        if ticket is not None:
+            self._opens_by_ticket[ticket] = stored
             self._seen_close_keys.discard(("ticket", ticket))
 
     def _add_management(self, rec: dict) -> None:
@@ -285,17 +353,19 @@ class LedgerFold:
         for flag in row["managed_by_verdict"]:
             if rec.get(flag) is True:
                 row["managed_by_verdict"][flag] += 1
-        if rec.get("ticket") is not None:
+        managed_id = _identity(rec.get("ticket"))
+        if managed_id is not None:
             self._managed_tickets.setdefault(name, set()).add(
-                str(rec["ticket"]))
+                managed_id)
 
     def _close_one(self, *, name, reason, r_value,
                    alert_id, ticket) -> None:
         if name is None:
             self._unattributed["count"] += 1
-            if alert_id is not None:
-                self._unattributed["alert_ids"].append(str(alert_id))
-            if ticket is not None:
+            if _identity(alert_id) is not None:
+                self._unattributed["alert_ids"].append(
+                    _identity(alert_id))
+            if _ticket(ticket) is not None:
                 self._unattributed["tickets"].append(ticket)
             return
         row = self._by_route.setdefault(str(name), _new_row())
@@ -304,13 +374,16 @@ class LedgerFold:
             key = str(reason)
             row["closed_by_reason"][key] = \
                 row["closed_by_reason"].get(key, 0) + 1
-        if r_value is not None and not isinstance(r_value, bool):
+        if isinstance(r_value, (int, float)) \
+                and not isinstance(r_value, bool):
             try:
                 r_float = float(r_value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return
-            if not math.isfinite(r_float):
-                return  # corrupt R is ungraded, never averaged
+            # String R coerced, huge-int R crashed, 1e308 R
+            # summed total_r to inf: corrupt R is ungraded.
+            if not math.isfinite(r_float) or abs(r_float) > 1000.0:
+                return
             row["fully_graded"] += 1
             row["total_r"] += r_float
             if r_float > 0:
@@ -321,10 +394,8 @@ class LedgerFold:
     def _add_close(self, rec: dict) -> None:
         alert_id = rec.get("alert_id")
         ticket = rec.get("ticket")
-        alert_key = (str(alert_id)
-                     if alert_id not in (None, "") else None)
-        ticket_key = (ticket if isinstance(ticket, int)
-                      and not isinstance(ticket, bool) else None)
+        alert_key = _identity(alert_id)
+        ticket_key = _ticket(ticket)
         # Suppress on EITHER identity: a duplicate close
         # carrying only the alert_id after one carrying the
         # ticket (or vice versa) is still the same outcome.
@@ -340,8 +411,7 @@ class LedgerFold:
               if alert_key is not None else None)
         if ticket_key is not None:
             self._opens_by_ticket.pop(ticket_key, None)
-        if op is not None and isinstance(op.get("ticket"), int) \
-                and not isinstance(op.get("ticket"), bool):
+        if op is not None and _ticket(op.get("ticket")) is not None:
             self._opens_by_ticket.pop(op["ticket"], None)
         self._close_one(
             name=(op.get("playbook") if op is not None else None),
@@ -351,21 +421,29 @@ class LedgerFold:
 
     def _add_trade(self, rec: dict) -> None:
         trade_id = rec.get("trade_id")
-        ticket = (trade_id if isinstance(trade_id, int)
-                  and not isinstance(trade_id, bool) else None)
+        ticket = _ticket(trade_id)
         if ticket is None and isinstance(trade_id, str) \
-                and trade_id.strip().lstrip("-").isdigit():
-            ticket = int(trade_id)
-        key = (("ticket", ticket) if ticket is not None
-               else ("trade", str(trade_id)))
-        if key in self._seen_close_keys:
+                and trade_id.strip().isdigit():
+            ticket = _ticket(int(trade_id))
+        # Identityless trades (None/bool/list id) are each
+        # unattributed closes — keying them ("trade","None")
+        # suppressed every one after the first as a duplicate.
+        if ticket is not None:
+            key = ("ticket", ticket)
+        elif isinstance(trade_id, str) and trade_id:
+            key = ("trade", trade_id)
+        else:
+            key = None
+        if key is not None and key in self._seen_close_keys:
             self._duplicates_suppressed += 1
             return
-        self._seen_close_keys.add(key)
+        if key is not None:
+            self._seen_close_keys.add(key)
         op = self._opens_by_ticket.pop(ticket, None) \
             if ticket is not None else None
-        if op is not None and op.get("alert_id") not in (None, ""):
-            self._opens_by_alert.pop(str(op["alert_id"]), None)
+        if op is not None and _identity(op.get("alert_id")):
+            self._opens_by_alert.pop(
+                _identity(op["alert_id"]), None)
         self._close_one(
             name=(op.get("playbook") if op is not None else None),
             reason="broker_close",
@@ -491,9 +569,11 @@ def build_ledger(records: list[dict],
     disagree.
     """
     fold = LedgerFold(registered_names=registered_names)
-    if isinstance(records, (str, bytes, dict)):
+    if isinstance(records, (str, bytes, dict)) \
+            or records is None \
+            or not hasattr(records, "__iter__"):
         records = []
-    for rec in records or []:
+    for rec in records:
         fold.add_record(rec)
     return fold.result()
 
@@ -511,7 +591,52 @@ def render_lines(ledger: dict) -> list[str]:
     warmup/replay candidates are labelled as such on their own
     line — never presented as live trades.
     """
-    totals = ledger["totals"]
+    if not isinstance(ledger, dict):
+        ledger = {}
+    totals_in = ledger.get("totals")
+    totals_in = totals_in if isinstance(totals_in, dict) else {}
+    totals = {k: _count(totals_in.get(k)) for k in
+              ("evaluated", "evaluated_live",
+               "evaluated_analytical", "candidate",
+               "candidates_live", "candidates_analytical",
+               "accepted", "rejected", "submitted", "filled",
+               "managed", "closed", "fully_graded")}
+    total_r = totals_in.get("total_r")
+    totals["total_r"] = (float(total_r) if isinstance(
+        total_r, (int, float)) and not isinstance(total_r, bool)
+        and math.isfinite(float(total_r)) else 0.0)
+    by_route = ledger.get("by_route")
+    by_route = by_route if isinstance(by_route, dict) else {}
+    not_called = ledger.get("not_called")
+    not_called = ([str(n) for n in not_called]
+                  if isinstance(not_called, (list, tuple)) else [])
+    unatt_in = ledger.get("unattributed_closes")
+    unatt = unatt_in if isinstance(unatt_in, dict) else {}
+    unatt = {"count": _count(unatt.get("count")),
+             "tickets": unatt.get("tickets")
+             if isinstance(unatt.get("tickets"), list) else []}
+    violations = ledger.get("isolation_violations")
+    violations = ([v for v in violations if isinstance(v, dict)]
+                  if isinstance(violations, list) else [])
+    gaps = ledger.get("reconciliation_gaps")
+    gaps = ([str(g) for g in gaps]
+            if isinstance(gaps, list) else [])
+    ledger = {**ledger, "by_route": by_route,
+              "not_called": not_called,
+              "unattributed_closes": unatt,
+              "isolation_violations": violations,
+              "reconciliation_gaps": gaps,
+              "close_duplicates_suppressed": _count(
+                  ledger.get("close_duplicates_suppressed")),
+              "filled_without_submission_in_window": _count(
+                  ledger.get(
+                      "filled_without_submission_in_window")),
+              "closed_without_fill_in_window": _count(
+                  ledger.get("closed_without_fill_in_window")),
+              "frame_mismatches": _count(
+                  ledger.get("frame_mismatches")),
+              "reconciles": ledger.get("reconciles") is True
+              and not gaps}
     lines = [
         (f"lifecycle ledger (audit P2): "
          f"{totals['evaluated']} evaluations "
@@ -531,6 +656,23 @@ def render_lines(ledger: dict) -> list[str]:
          f"({totals['total_r']:+.2f}R)"),
     ]
     for name, row in ledger["by_route"].items():
+        if not isinstance(row, dict):
+            continue
+        row = {**{stage: _count(row.get(stage))
+                   for stage in STAGES},
+               "evaluated_live": _count(row.get("evaluated_live")),
+               "evaluated_analytical": _count(
+                   row.get("evaluated_analytical")),
+               "total_r": (float(row["total_r"]) if isinstance(
+                   row.get("total_r"), (int, float))
+                   and not isinstance(row.get("total_r"), bool)
+                   and math.isfinite(float(row["total_r"]))
+                   else 0.0),
+               "refusals_by_code": {
+                   str(k): _count(v) for k, v in
+                   row["refusals_by_code"].items()}
+               if isinstance(row.get("refusals_by_code"), dict)
+               else {}}
         if not any(row[stage] for stage in STAGES):
             continue
         top_refusal = ""
