@@ -8387,7 +8387,9 @@ class MT5Runner:
                 # named on the record; anything else rejected /
                 # expired / no-setup stays journal-only.
                 _dec = record.get("decision") or {}
-                if _dec.get("order_result") != "refused_in_order_path":
+                if _dec.get("order_result") not in (
+                        "refused_in_order_path", "rejected",
+                        "layer_no_order"):
                     return
             text = record.get("assessment_text")
             if not text:
@@ -23404,23 +23406,27 @@ class MT5Runner:
                 if reader_page is not None:
                     _reader_lines += (
                         f"\nchart: {reader_page.name}")
+                _val = (reader_data.get("validity") or {}) \
+                    if isinstance(reader_data, dict) else {}
+                _vm = _val.get("entry_moved_to")
+                _vs = _val.get("stop_belongs_at")
+                if (isinstance(_vm, (int, float))
+                        and abs(float(_vm) - float(sig.entry_ref)) > 1.0) \
+                        or (isinstance(_vs, (int, float))
+                            and abs(float(_vs)
+                                    - float(sig.invalidation)) > 1.0):
+                    _reader_lines += (
+                        "\nvalidity geometry differs from order "
+                        f"geometry (validity entry {_vm}, stop {_vs}; "
+                        f"order entry {sig.entry_ref:,.1f}, stop "
+                        f"{sig.invalidation:,.1f}) — order geometry "
+                        "governs the placed/refused order")
             # Signal card (clarity pass, owner 2026-12-11):
             # verdict first, then the key numbers as an aligned
             # table — a non-technical person reads the verdict
             # and the table, not a figure dump.  Numbers identical.
             from ..execution.clarity import kv_lines
             _side = "LONG" if sig.direction > 0 else "SHORT"
-            _card = [f"✅ TAKE — {pb.name} {_side}"]
-            _card.extend(kv_lines([
-                ("entry", f"{sig.entry_ref:,.1f}"),
-                ("stop", f"{sig.invalidation:,.1f}"),
-                ("confidence", f"{conf:.0f}"),
-            ]))
-            self._send_alert(
-                "\n".join(_card)
-                + (f"\n\n{reasoning}" if reasoning else "")
-                + _reader_lines,
-                chart_pngs=pngs, html_path=view_path)
             # Slice 6 (chart delivery): the alert text only NAMES
             # the reader page (``chart: <alert_id>-reader.html``);
             # a file on the EC2 disk never reaches the owner, who
@@ -23501,6 +23507,26 @@ class MT5Runner:
             _ocode = self._order_outcome(
                 stats, _pre_order,
                 holding=(_branch == "layer"))[1]
+            # TAKE means taken (owner live 2026-12-14 killzone/
+            # inversion): card fires AFTER dispatch, headline
+            # from observed outcome, refusal named in alert.
+            _taken = _ores in ("filled", "placed_pending")
+            _card = [(f"{'✅ TAKE' if _taken else '⛔ NOT TAKEN'}"
+                      f" — {pb.name} {_side}")]
+            _card.extend(kv_lines([
+                ("entry", f"{sig.entry_ref:,.1f}"),
+                ("stop", f"{sig.invalidation:,.1f}"),
+                ("confidence", f"{conf:.0f}"),
+                ("order", _ores + (
+                    f" — {_ocode}"
+                    f"{self._refusal_suffix(_ocode, pb.name)}"
+                    if not _taken and _ocode else "")),
+            ]))
+            self._send_alert(
+                "\n".join(_card)
+                + (f"\n\n{reasoning}" if reasoning else "")
+                + _reader_lines,
+                chart_pngs=pngs, html_path=view_path)
             _terminal_record = _emit_sig(
                 result="accepted", execution_eligible=True,
                 order_result=_ores,

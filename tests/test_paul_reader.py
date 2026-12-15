@@ -797,9 +797,9 @@ def test_runner_alert_discipline(tmp_path):
               index=len(h1) - 1, factors=["stub"])
     _drive_one(runner, _StubPlaybook("order_block", sig), h1,
                verdict=_verdict(1), zone_d=dict(_ZONE_D))
-    signal_alerts = [t for t in sent if t.startswith("✅ TAKE")]
+    signal_alerts = [t for t in sent if t.startswith(("✅ TAKE","⛔ NOT TAKEN"))]
     assert len(signal_alerts) == 1
-    assert "✅ TAKE —" in signal_alerts[0]
+    assert "NOT TAKEN —" in signal_alerts[0]  # stub order refused: TAKE means taken (2026-12-14)
     assert "reader:" in signal_alerts[0]
     # The journal carries the take the alert rode on.
     takes = [r for r in runner.journal.records()
@@ -818,7 +818,7 @@ def test_runner_alert_discipline(tmp_path):
                index=len(h1b) - 1, factors=["stub"])
     _drive_one(runner2, _StubPlaybook("order_block", sig2), h1b,
                verdict=_verdict(-1), zone_d=dict(_ZONE_D))
-    assert [t for t in sent2 if t.startswith("✅ TAKE")] == []
+    assert [t for t in sent2 if t.startswith(("✅ TAKE","⛔ NOT TAKEN"))] == []
     # The refusal IS in the journal.  Since the wait semantics
     # shipped (owner case 2026-12-11, 94231c1) this short —
     # 9 TFs conflicting, no lower TF confirming — is refused
@@ -916,7 +916,7 @@ def test_runner_reader_chart_page_sent_on_take(tmp_path):
     sender = _FakeDocSender()
     runner.senders = [sender]
     _drive_take(runner, h1)
-    signal_alerts = [t for t in sent if t.startswith("✅ TAKE")]
+    signal_alerts = [t for t in sent if t.startswith(("✅ TAKE","⛔ NOT TAKEN"))]
     assert len(signal_alerts) == 1
     assert "chart:" in signal_alerts[0]
     assert len(sender.docs) == 1
@@ -937,7 +937,7 @@ def test_runner_reader_chart_page_not_sent_without_page(tmp_path):
     sender = _FakeDocSender()
     runner.senders = [sender]
     _drive_take(runner, h1)
-    assert len([t for t in sent if t.startswith("✅ TAKE")]) == 1
+    assert len([t for t in sent if t.startswith(("✅ TAKE","⛔ NOT TAKEN"))]) == 1
     assert sender.docs == []
 
 
@@ -953,7 +953,7 @@ def test_runner_reader_chart_failure_does_not_break_alert(tmp_path):
     sender = _FakeDocSender(fail=True)
     runner.senders = [sender]
     _drive_take(runner, h1)
-    assert len([t for t in sent if t.startswith("✅ TAKE")]) == 1
+    assert len([t for t in sent if t.startswith(("✅ TAKE","⛔ NOT TAKEN"))]) == 1
     # The drive reached the order path anyway — the terminal
     # record carries an order outcome (in this harness the
     # friction gate refuses on unmeasurable spread; the point
@@ -987,7 +987,7 @@ def test_runner_reader_chart_page_sent_to_legacy_sender(tmp_path):
     sender = _LegacyDocSender()
     runner.senders = [sender]
     _drive_take(runner, h1)
-    assert len([t for t in sent if t.startswith("✅ TAKE")]) == 1
+    assert len([t for t in sent if t.startswith(("✅ TAKE","⛔ NOT TAKEN"))]) == 1
     assert len(sender.docs) == 1
     assert str(sender.docs[0]).endswith("-reader.html")
 
