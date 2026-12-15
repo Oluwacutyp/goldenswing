@@ -37,7 +37,10 @@ def _day_of(rec: dict) -> str | None:
         ts = rec.get(key)
         if isinstance(ts, datetime):
             parsed = ts
-        elif isinstance(ts, str) and ts:
+        elif isinstance(ts, str) and ts and (
+                "T" in ts or " " in ts.strip()):
+            # A date-only stamp has no time; midnight would be a
+            # fabricated bucket.  Datetime strings only.
             try:
                 parsed = datetime.fromisoformat(
                     ts.replace("Z", "+00:00"))
@@ -99,17 +102,23 @@ def build_daily_summary(*, day: str | None = None,
     if day_unknown:
         return ("📊 DAILY SUMMARY — unknown day\n\n"
                 "⚪ Net: unknown (day is invalid or in the future)")
+    # Junk/absent/torn records are UNKNOWN counts, never a
+    # fabricated empty day of zeros.
+    records_known = True
     if records is None or isinstance(records, (str, bytes, dict)):
         record_list = []
+        records_known = False
     else:
         try:
             record_list = []
             for rec in records:
                 record_list.append(rec)
-                if len(record_list) >= _MAX_RECORDS:
+                if len(record_list) > _MAX_RECORDS:
+                    records_known = False   # truncated: undercount
                     break
-        except TypeError:
+        except Exception:  # noqa: BLE001 — torn journal is unknown
             record_list = []
+            records_known = False
     todays = [r for r in record_list if _day_of(r) == day]
     opens = [r for r in todays if r.get("type") == "open"]
     closes = [r for r in todays if r.get("type") == "close"]
@@ -147,19 +156,31 @@ def build_daily_summary(*, day: str | None = None,
     if pnl is not None and pnl_unknown:
         net_txt += " (partial — PnL unknown excluded)"
     alerts_count = _count(alerts_sent)
-    lines = [
-        f"📊 DAILY SUMMARY — {day}",
-        "",
-        f"{icon} Net: {net_txt}  ({r_txt})",
-        f"Trades closed: {len(closes)} "
-        f"({len(wins)}W / {len(known) - len(wins) - len(breakevens)}L"
-        f" / {len(breakevens)}BE"
-        + (f" / {pnl_unknown} PnL unknown, excluded from net"
-           if pnl_unknown else "") + ")",
-        (f"Opened: {len(opens)} · skipped: {len(skips)} · "
-         f"alerts sent: "
-         f"{alerts_count if alerts_count is not None else 'unknown'}"),
-    ]
+    alerts_txt = (alerts_count if alerts_count is not None
+                  else "unknown")
+    if records_known:
+        lines = [
+            f"📊 DAILY SUMMARY — {day}",
+            "",
+            f"{icon} Net: {net_txt}  ({r_txt})",
+            f"Trades closed: {len(closes)} "
+            f"({len(wins)}W / "
+            f"{len(known) - len(wins) - len(breakevens)}L"
+            f" / {len(breakevens)}BE"
+            + (f" / {pnl_unknown} PnL unknown, excluded from net"
+               if pnl_unknown else "") + ")",
+            (f"Opened: {len(opens)} · skipped: {len(skips)} · "
+             f"alerts sent: {alerts_txt}"),
+        ]
+    else:
+        lines = [
+            f"📊 DAILY SUMMARY — {day}",
+            "",
+            "⚪ Net: unknown (journal records unavailable)",
+            "Trades closed: unknown",
+            (f"Opened: unknown · skipped: unknown · "
+             f"alerts sent: {alerts_txt}"),
+        ]
     positions_count = _count(open_positions)
     if positions_count is None:
         lines.append("Open positions: unknown")
@@ -176,7 +197,9 @@ def build_daily_summary(*, day: str | None = None,
         lines.append("")
         lines.append(f"⛔ RISK HALT ACTIVE — {reason}")
         lines.append("new risk denied until a human resets the halt")
-    elif known:
+    if halted is not True and halted is not False:
+        lines.append("Halt state: unknown")
+    if halted is not True and known and records_known:
         wr = len(wins) / len(known)
         suffix = " (partial — PnL unknown excluded)" \
             if pnl_unknown else ""

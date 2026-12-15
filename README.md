@@ -206,7 +206,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 
 - `scripts/run_mt5.py` — supervisor + engine entry.
 - `goldenswing/execution/mt5_runner.py` — the engine loop.
-- `goldenswing/execution/playbook_registry.py` — the 105.
+- `goldenswing/execution/playbook_registry.py` — the 129.
 - `goldenswing/execution/consolidated_desk.py` — the desk.
 - `goldenswing/execution/judgment.py` — fixed-code judgment.
 - `goldenswing/execution/census_reads.py`, `conviction.py`,
@@ -222,6 +222,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (8,472 test
-functions in 697 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (8,558 test
+functions in 700 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

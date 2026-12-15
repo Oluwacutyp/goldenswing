@@ -50,7 +50,9 @@ from ..alerts.commands import (CommandContext, CommandResult,
                                last_journal_manifest,
                                next_button_rows,
                                write_journal_slice,
-                               _atomic_zip_write, _md, _num,
+                               _ascii_digits_value,
+                               _atomic_zip_write, _md,
+                               _normalize_command_name, _num,
                                _prepare_out_dir)
 from .mt5_config import (EXECUTE_PLAYBOOK_NAMES,
                         describe_change, parse_set)
@@ -60,12 +62,30 @@ MT5_COMMANDS: dict = {}
 
 
 def mt5_command(name: str, description: str):
-    """Register an MT5-engine ``/command`` handler."""
-    if not name.startswith("/"):
-        raise ValueError(f"command name must start with '/': {name!r}")
+    """Register an MT5-engine ``/command`` handler.
+
+    Same registry integrity as the alerts router (tg4b): the name
+    must be a reachable Telegram command in canonical form and a
+    duplicate refuses loudly — the old shape silently overwrote
+    /status and accepted unreachable names no tap could run."""
+    normalized = _normalize_command_name(name)
+    if normalized is None or normalized != name:
+        raise ValueError(
+            f"unreachable MT5 command name: {str(name)[:64]!r} "
+            f"(want /[a-z0-9_]{{1,32}})")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError(
+            f"command {normalized} needs a description for /help")
+    desc = description.strip()[:200]
 
     def deco(fn):
-        MT5_COMMANDS[name] = (description, fn)
+        if not callable(fn):
+            raise TypeError(
+                f"command {normalized} handler is not callable")
+        if normalized in MT5_COMMANDS:
+            raise ValueError(
+                f"duplicate MT5 command registration: {normalized}")
+        MT5_COMMANDS[normalized] = (desc, fn)
         return fn
 
     return deco
@@ -251,8 +271,22 @@ MENU_ALIASES: dict[str, str] = {
 }
 
 
+#: Callback actions with no argument, and with a token argument.
+_MT5_CALLBACK_PLAIN = frozenset({
+    "pause", "resume", "trim", "cancel_pending", "refresh",
+    "status", "config", "assess_all", "health", "forecast_train"})
+_MT5_CALLBACK_TOKEN = frozenset({"confirm", "cancel"})
+_MT5_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+
+
 def parse_mt5_callback(data: str) -> tuple[str, str | None] | None:
-    """Parse ``mt5:<action>[:<arg>]``; None when not an MT5 callback."""
+    """Parse ``mt5:<action>[:<arg>]``; None when not an MT5 callback.
+
+    Strict shape (tg4b): only the actions this engine mints, plain
+    actions carry no argument, confirm/cancel carry a token-shaped
+    argument, cmd carries a slash command, page carries
+    ``<command>:<page>`` with an ASCII page number.  A forged or
+    replayed-with-junk payload is not ours and acts on nothing."""
     if not isinstance(data, str) or not data.startswith("mt5:"):
         return None
     try:
@@ -263,11 +297,49 @@ def parse_mt5_callback(data: str) -> tuple[str, str | None] | None:
     parts = data.split(":", 2)
     if len(parts) < 2 or not parts[1]:
         return None
-    return parts[1], (parts[2] if len(parts) > 2 else None)
+    action = parts[1]
+    arg = parts[2] if len(parts) > 2 else None
+    if action in _MT5_CALLBACK_PLAIN:
+        return (action, None) if arg is None else None
+    if action in _MT5_CALLBACK_TOKEN:
+        if arg is None or not _MT5_TOKEN_RE.match(arg):
+            return None
+        return action, arg
+    if action == "cmd":
+        if not arg or not arg.startswith("/") or not arg[1:].strip():
+            return None
+        return action, arg
+    if action == "page":
+        if not arg:
+            return None
+        cmd_text, sep, page_s = arg.rpartition(":")
+        if not sep or not cmd_text.startswith("/") \
+                or _ascii_digits_value(page_s, 10 ** 6) is None:
+            return None
+        return action, arg
+    return None
 
 
 def _control(ctx: CommandContext):
     return getattr(ctx, "mt5_control", None)
+
+
+def _int_arg(args, default: int, lo: int, hi: int) -> int | None:
+    """One optional bounded count argument, else None (usage).
+
+    ASCII digits only (int() also accepts ``+5``, ``1_0`` and
+    non-ASCII digits), exactly zero or one argument, negative /
+    zero / junk refuse instead of silently clamping to a
+    different export than the owner typed; a huge count clamps
+    to ``hi`` by significant digits, never crashing int()."""
+    if not args:
+        return default
+    if len(args) != 1:
+        return None
+    value = _ascii_digits_value(args[0], hi)
+    if value is None or value < lo:
+        return None
+    return value
 
 
 def _feed_truth(ctx: CommandContext) -> dict:
@@ -1246,6 +1318,8 @@ def _mt5_assess(ctx: CommandContext, args: list[str]) -> CommandResult:
     index; ``/assess <playbook>`` one playbook in full;
     ``/assess all`` the whole roster (a document when the text
     would exceed a Telegram message, the /recap pattern)."""
+    if len(args) > 1:
+        return CommandResult(text="usage: /assess [playbook|all]")
     from .assessment_render import (is_judgment_record,
                                     latest_evaluations,
                                     record_provenance,
@@ -1440,9 +1514,8 @@ def _mt5_set(ctx: CommandContext, args: list[str]) -> CommandResult:
 @mt5_command("/trades", "last N MT5 trades with R multiples (default 5)")
 def _mt5_trades(ctx: CommandContext, args: list[str]) -> CommandResult:
     from ..execution.reporting import recent_trades
-    try:
-        n = max(1, min(20, int(args[0]))) if args else 5
-    except (ValueError, IndexError):
+    n = _int_arg(args, 5, 1, 20)
+    if n is None:
         return CommandResult(text="usage: /trades [n]  (1–20)")
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
@@ -1507,7 +1580,7 @@ def _mt5_report(ctx: CommandContext, args: list[str]) -> CommandResult:
 def _mt5_recap(ctx: CommandContext, args: list[str]) -> CommandResult:
     from ..execution.reporting import recap_for_period
     period = (args[0].lower() if args else "daily")
-    if period not in ("daily", "weekly"):
+    if len(args) > 1 or period not in ("daily", "weekly"):
         return CommandResult(text="usage: /recap [daily|weekly]")
     if ctx.journal is None:
         return CommandResult(text="no journal attached.")
@@ -1766,9 +1839,8 @@ def _mt5_deskdraft(ctx: CommandContext,
 
 @mt5_command("/ticks", "export the last N days of MT5 tick history as CSV (default 1, max 7)")
 def _mt5_ticks(ctx: CommandContext, args: list[str]) -> CommandResult:
-    try:
-        days = max(1, min(7, int(args[0]))) if args else 1
-    except (ValueError, IndexError):
+    days = _int_arg(args, 1, 1, 7)
+    if days is None:
         return CommandResult(text="usage: /ticks [days]  (1–7)")
     if ctx.feed is None:
         return CommandResult(
@@ -1801,13 +1873,9 @@ D1_COLUMNS = ["time", "open", "high", "low", "close", "volume",
 
 @mt5_command("/d1", "export D1 bars as CSV from the live MT5 feed (default 2000, max 5000)")
 def _mt5_d1(ctx: CommandContext, args: list[str]) -> CommandResult:
-    try:
-        bars_n = int(args[0]) if args else D1_DEFAULT_BARS
-    except (ValueError, IndexError):
+    bars_n = _int_arg(args, D1_DEFAULT_BARS, 1, D1_MAX_BARS)
+    if bars_n is None:
         return CommandResult(text="usage: /d1 [bars]  (1–5000, default 2000)")
-    if bars_n <= 0:
-        return CommandResult(text="usage: /d1 [bars]  (1–5000, default 2000)")
-    bars_n = min(bars_n, D1_MAX_BARS)
     if ctx.feed is None or not hasattr(ctx.feed, "bars"):
         return CommandResult(
             text="D1 export needs the live MT5 feed "
@@ -1937,6 +2005,8 @@ def _export_all_parse_args(args: list[str]):
     so the whole ``to`` day is covered; tick_days is clamped to
     the /ticks cap of 7.
     """
+    if len(args) > 3:
+        raise ValueError("too many /export_all args")
     from_s = args[0] if len(args) > 0 else EXPORT_ALL_DEFAULT_FROM
     to_s = args[1] if len(args) > 1 else None
     tick_s = args[2] if len(args) > 2 else None
@@ -1959,13 +2029,10 @@ def _export_all_parse_args(args: list[str]):
     if tick_s is None:
         tick_days = EXPORT_ALL_DEFAULT_TICK_DAYS
     else:
-        try:
-            tick_days = int(tick_s)
-        except ValueError:
+        tick_days = _ascii_digits_value(
+            tick_s, EXPORT_ALL_MAX_TICK_DAYS)
+        if tick_days is None or tick_days < 1:
             raise ValueError("bad tick_days (1–7)")
-        if tick_days <= 0:
-            raise ValueError("tick_days must be 1–7")
-        tick_days = min(tick_days, EXPORT_ALL_MAX_TICK_DAYS)
     return from_dt, to_date + timedelta(days=1), tick_days
 
 
@@ -2845,7 +2912,7 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
 @mt5_command("/harvest", "harvest MT5 journal + state + tick CSVs + results as one ZIP")
 def _mt5_harvest(ctx: CommandContext, args: list[str]) -> CommandResult:
     scope = (args[0].lower() if args else "all")
-    if scope not in MT5_HARVEST_SCOPES:
+    if len(args) > 1 or scope not in MT5_HARVEST_SCOPES:
         return CommandResult(
             text="usage: /harvest [all|journal|state|ticks|results]\n"
                  "all = journal + state + tick CSVs + results (default). "

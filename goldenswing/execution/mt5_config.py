@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 from ..state_io import atomic_write_json
@@ -273,10 +274,13 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
                       f"monthly_target, "
                       f"playbook.<name>.")
     if key == "max_layers":
-        try:
-            val = int(raw_value)
-        except ValueError:
+        # ASCII digits only: int() also accepts "+2", "1_0" and
+        # non-ASCII digits — spellings Telegram never sends.
+        if not raw_value or not all(
+                "0" <= c <= "9" for c in raw_value) \
+                or len(raw_value.lstrip("0")) > 2:
             return None, "max_layers takes a whole number (0–3)."
+        val = int(raw_value)
         if not MAX_LAYERS_MIN <= val <= MAX_LAYERS_MAX:
             return None, (f"max_layers out of range "
                           f"({MAX_LAYERS_MIN}–{MAX_LAYERS_MAX}).")
@@ -298,11 +302,13 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     if key == "monthly_target":
         if raw_value.strip().lower() in ("off", "none", "clear"):
             return {"field": "monthly_target", "value": None}, None
-        try:
-            val = float(raw_value)
-        except ValueError:
+        # Plain ASCII decimal only: float() also accepts "1_000",
+        # "nan"/"inf" spellings and non-ASCII digits.
+        if not re.fullmatch(
+                r"[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?", raw_value):
             return None, ("monthly_target takes a positive amount "
                           "(e.g. 500) or off.")
+        val = float(raw_value)
         if not math.isfinite(val) or not 0 < val <= 1e12:
             return None, ("monthly_target takes a positive amount "
                           "(e.g. 500) or off.")

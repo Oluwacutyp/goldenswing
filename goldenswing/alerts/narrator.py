@@ -184,6 +184,38 @@ class _Facts:
         self.cloud: str | None = None           # "above" | "below" | "inside"
         self.tk = False
         self.twist = False
+        self.conflict = False
+        self._conflicted: set = set()
+
+
+def _set_fact(f: _Facts, name: str, value) -> None:
+    """First value wins; a DIFFERENT later value is a contradiction
+    (fact dropped + flagged), never silent last-wins — duplicate
+    opposing factors once narrated whichever came last as truth."""
+    if name in f._conflicted:
+        return
+    current = getattr(f, name)
+    if current is not None and current != value:
+        f.conflict = True
+        f._conflicted.add(name)
+        setattr(f, name, None)
+        return
+    setattr(f, name, value)
+
+
+def _set_group(f: _Facts, key: str, pairs) -> None:
+    if key in f._conflicted:
+        return
+    current = tuple(getattr(f, name) for name, _ in pairs)
+    values = tuple(value for _, value in pairs)
+    if any(v is not None for v in current) and current != values:
+        f.conflict = True
+        f._conflicted.add(key)
+        for name, _ in pairs:
+            setattr(f, name, None)
+        return
+    for name, value in pairs:
+        setattr(f, name, value)
 
 
 def _parse(factors) -> _Facts:
@@ -200,13 +232,13 @@ def _parse(factors) -> _Facts:
             age = _token_age(m.group(3))
             if level is None or level <= 0 or age is None:
                 continue
-            f.sweep_side = m.group(1)
-            f.sweep_level = level
-            f.sweep_age = age
+            _set_group(f, "sweep", (("sweep_side", m.group(1)),
+                                    ("sweep_level", level),
+                                    ("sweep_age", age)))
             continue
         m = _search(_CONFIRM_SWEEP, s)
         if m:
-            f.confirm = m.group(1)
+            _set_fact(f, "confirm", m.group(1))
             continue
         if _search(_FLIPPED, s):
             f.flipped = True
@@ -216,31 +248,39 @@ def _parse(factors) -> _Facts:
             continue
         m = _search(_CONT, s)
         if m:
-            f.trend = m.group(1)
+            _set_fact(f, "trend", m.group(1))
             continue
         m = _search(_FRESH, s)
         if m:
             age = _token_age(m.group(2), _MAX_FRESH_AGE)
             if age is None:
                 continue
-            f.fresh_kind, f.fresh_age = m.group(1), age
+            _set_group(f, "fresh", (("fresh_kind", m.group(1)),
+                                    ("fresh_age", age)))
             continue
         m = _search(_MOM, s)
         if m:
-            f.momentum = _token_num(m.group(1), _MAX_ATR_MULT)
+            value = _token_num(m.group(1), _MAX_ATR_MULT)
+            if value:
+                _set_fact(f, "momentum", value)
             continue
         m = _search(_DISP, s)
         if m:
-            f.disp_strong = bool(m.group(1))
-            f.disp = _token_num(m.group(2), _MAX_ATR_MULT)
+            value = _token_num(m.group(2), _MAX_ATR_MULT)
+            if value:       # 0.0x ATR displacement is no claim
+                _set_fact(f, "disp", value)
+                if f.disp == value:
+                    f.disp_strong = bool(m.group(1))
             continue
         m = _search(_LEVEL, s)
         if m:
-            f.level = m.group(1)
+            _set_fact(f, "level", m.group(1))
             continue
         m = _search(_ROOM, s)
         if m:
-            f.room_atr = _token_num(m.group(1), _MAX_ATR_MULT)
+            value = _token_num(m.group(1), _MAX_ATR_MULT)
+            if value:       # 0.0x ATR of room is no room claim
+                _set_fact(f, "room_atr", value)
             continue
         m = _search(_COMPRESSED, s)
         if m:
@@ -257,18 +297,18 @@ def _parse(factors) -> _Facts:
             continue
         m = _search(_PENALTY, s)
         if m:
-            f.penalty = m.group(1)
+            _set_fact(f, "penalty", m.group(1))
             continue
         m = _search(_ZONE, s)
         if m:
-            f.zone = m.group(1)
+            _set_fact(f, "zone", m.group(1))
             continue
         m = _search(_KZ, s)
         if m:
             # Session whitelist: "banana killzone" is not a
             # session claim the narrator may repeat.
             if m.group(1).lower() in _SESSION_NAMES:
-                f.killzone = m.group(1)
+                _set_fact(f, "killzone", m.group(1))
             continue
         if _search(_OVERLAP, s):
             f.overlap = True
@@ -295,11 +335,15 @@ def _parse(factors) -> _Facts:
             continue
         m = _search(_FIB_CAP, s)
         if m:
-            f.fib_cap = _token_num(m.group(1), 5.0)
+            value = _token_num(m.group(1), 5.0)
+            if value:
+                _set_fact(f, "fib_cap", value)
             continue
         m = _search(_FIB, s)
         if m:
-            f.fib = _token_num(m.group(1), 5.0)
+            value = _token_num(m.group(1), 5.0)
+            if value:
+                _set_fact(f, "fib", value)
             continue
         if _search(_CLOUD_IN, s):
             f.cloud = "inside" if f.cloud in (None, "inside") \
@@ -344,6 +388,7 @@ def narrate(signal_ctx) -> str:
     missing fields — it narrates what it can and skips the rest.
     """
     score = None
+    has_evidence = False
     try:
         factors = _get(signal_ctx, "factors", default=[])
         direction = _get(signal_ctx, "direction", default=None)
@@ -356,13 +401,25 @@ def narrate(signal_ctx) -> str:
         # "1" are not directions): anything else has no side
         # to claim — the floor narrates, never a fabricated
         # buyers/sellers-in-control story.
+        if score is not None:
+            has_evidence = True
+        if isinstance(factors, (list, tuple)) and any(
+                isinstance(x, str) and x.strip() for x in factors):
+            has_evidence = True
         if type(direction) is not int or direction not in (1, -1):
             raise ValueError("direction unknown")
+        has_evidence = True
         long = direction == 1
         in_control = "buyers" if long else "sellers"
         # Contradictory side facts are dropped and flagged, never
         # narrated as backing for this direction.
-        contradiction = False
+        contradiction = f.conflict
+        if f.flipped and f.awaiting:
+            f.flipped = f.awaiting = False
+            contradiction = True
+        if f.confirm and f.awaiting:
+            f.awaiting = False
+            contradiction = True
         if f.sweep_side is not None and f.sweep_side != (
                 "sell-side" if long else "buy-side"):
             f.sweep_side = f.sweep_level = f.sweep_age = None
@@ -513,6 +570,12 @@ def narrate(signal_ctx) -> str:
     # unknown (never clamped into a fabricated 100).
     value = _num(score)
     if value is not None and 0.0 <= value <= 100.0:
-        return (f"Signal fired with score {value:.0f} — "
+        shown = (f"{value:.0f}" if float(value).is_integer()
+                 else f"{value:.1f}")
+        return (f"Signal fired with score {shown} — "
                 f"see the backing below.")
-    return "Signal fired — see the backing below."
+    if has_evidence:
+        return "Signal fired — see the backing below."
+    # No direction, no factors, no score: nothing fired that this
+    # narrator can claim — empty is unknown, not a signal.
+    return "Signal unknown — no backing recorded."

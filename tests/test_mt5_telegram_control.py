@@ -890,11 +890,14 @@ def test_owner_callback_tap_in_group_acts_with_derived_user_id(tmp_path):
     api = FakeApi([_callback("mt5:refresh", chat_id=int(ALERT_CHAT),
                              from_id=OWNER_INT)])
     _poll_with_chat_only(runner, api, chat_env=OWNER)
-    # The refresh IS delivered — as an in-place edit, not fresh texts:
-    # the live-edit ship re-renders the hub into the tapped message
-    # instead of dumping split messages (the old texts assertion).
+    # The refresh IS delivered — to the owner's DM, not edited
+    # into the group message (tg4b: status substance must not
+    # land where group members can read it; in-DM taps still
+    # edit in place).
     edits = [p for m, p in api.calls if m == "editMessageText"]
-    assert edits and "MT5 ENGINE STATUS" in edits[0]["text"]
+    assert not edits
+    assert any("MT5 ENGINE STATUS" in t
+               for t in runner.senders[0].texts)
     assert any(m == "answerCallbackQuery" for m, _ in api.calls)
 
 
@@ -1030,17 +1033,18 @@ def test_poller_still_silent_for_stranger_tap(tmp_path):
 def test_owner_callback_tap_acts_with_owner_user_id(tmp_path):
     # Live shape: the chat id IS the alert group (forecasts land
     # there), the user id is his.  Tapper matches the user id, the
-    # message's chat matches the chat id.  Live edit (owner order
-    # 2026-12-04): refresh edits the tapped message in place with
-    # the hub — nothing is dumped through the sender anymore.
+    # message's chat matches the chat id.  tg4b: the hub renders
+    # to the owner's DM, never edited into the group message
+    # (status is owner-only; the group may hold the mirror
+    # recipient).  In-DM taps still edit in place.
     runner = _runner(tmp_path)
     api = FakeApi([_callback("mt5:refresh", chat_id=int(ALERT_CHAT),
                              from_id=OWNER_INT)])
     _poll_with_owner_id(runner, api, OWNER, chat_env=ALERT_CHAT)
-    assert not runner.senders[0].texts
     edits = [p for m, p in api.calls if m == "editMessageText"]
-    assert len(edits) == 1
-    assert "MT5 ENGINE STATUS" in edits[0]["text"]
+    assert not edits
+    assert any("MT5 ENGINE STATUS" in t
+               for t in runner.senders[0].texts)
     assert any(m == "answerCallbackQuery" for m, _ in api.calls)
 
 

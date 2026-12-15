@@ -28,23 +28,25 @@ def test_concurrent_mirrored_sends_both_reach_recipient(monkeypatch):
 
     def fake(text, silent=False, reply_markup=None, chat_id=None):
         sent.append((text, chat_id))
-        if chat_id == "999" and text == "A":
+        if chat_id == "999" and text == "MT5 FILL A":
             entered.set()
             gate.wait(5)
         return SendResult("telegram", True, "live", "ok")
 
     sender._primary_send_text = fake
     t = threading.Thread(
-        target=lambda: sender.send_text("A", mirror=True))
+        target=lambda: sender.send_text("MT5 FILL A", mirror=True))
     t.start()
     assert entered.wait(5)
+    # Signal text: the sender enforces mirror scope by content
+    # (tg4b), so placeholder text would rightly stay owner-only.
     # A second mirrored send while the first is fanning out must
     # still mirror — the recursion guard is per-thread, not global.
-    sender.send_text("B", mirror=True)
+    sender.send_text("MT5 FILL B", mirror=True)
     gate.set()
     t.join(5)
-    assert ("A", "999") in sent
-    assert ("B", "999") in sent
+    assert ("MT5 FILL A", "999") in sent
+    assert ("MT5 FILL B", "999") in sent
 
 
 def test_pending_snapshot_survives_concurrent_add():

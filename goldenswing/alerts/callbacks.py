@@ -187,7 +187,9 @@ class CallbackResult:
             self.alert_id = None
         else:
             self.alert_id = _clean_reply_text(self.alert_id, 128) or None
-        self.message = _clean_reply_text(self.message, 1000)
+        self.message = _clean_reply_text(
+            _redact_text(self.message)
+            if isinstance(self.message, str) else self.message, 1000)
 
 
 class CallbackRegistry:

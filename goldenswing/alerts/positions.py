@@ -16,6 +16,7 @@ from .model import (
     direction_value,
     exact_int,
     price_number,
+    send_failure_detail,
     single_line_text,
 )
 from .telegram import TelegramSender
@@ -28,8 +29,10 @@ def _fmt(x: float) -> str:
     f = price_number(x)
     if f is None:
         return "unknown"
+    if f < 0.00005:
+        return f"{f:.4g}"       # never a fabricated "0."
     if f < 0.05:
-        return f"{f:.4f}".rstrip("0")
+        return f"{f:.4f}".rstrip("0").rstrip(".")
     return f"{f:,.1f}"
 
 
@@ -46,8 +49,10 @@ def _lots(x) -> str:
     f = bounded_number(x, 1e6)
     if f is None or f <= 0:
         return "unknown"
+    if f < 0.00005:
+        return f"{f:.4g}"
     if f < 0.005:
-        return f"{f:.4f}".rstrip("0")
+        return f"{f:.4f}".rstrip("0").rstrip(".")
     return f"{f:.2f}"
 
 
@@ -97,26 +102,32 @@ class PositionNotifier:
             detail = single_line_text(
                 f"{type(exc).__name__}: {exc}", "unknown", 300)
             return f"{text}\n[send failed: {detail}]"
-        try:
-            delivered = getattr(res, "delivered", False)
-            detail = getattr(res, "detail", "unknown")
-        except Exception:  # noqa: BLE001 — junk result
-            delivered, detail = False, "unknown"
-        if delivered is True:
+        # One contract (model.send_failure_detail): a sender
+        # returning None reported nothing and counts delivered;
+        # only delivered-is-True or None avoids the failure note.
+        detail = send_failure_detail(res)
+        if detail is None:
             return text
-        return (f"{text}\n[send failed: "
-                f"{single_line_text(detail, 'unknown', 300) or 'unknown'}]")
+        return f"{text}\n[send failed: {detail}]"
 
     # ------------------------------------------------------------------ #
     def on_fill(self, *, ticket: int, alert_id: str, direction: int,
                 fill_price: float, volume: float, stop: float,
                 instrument: str = "XAUUSD") -> str:
         arrow = _arrow(direction, "▲ LONG", "▼ SHORT")
+        # A wrong-side (or at-entry) stop is not a protective
+        # stop: it reads unknown, never presented as placed.
+        side = direction_value(direction)
+        fill = price_number(fill_price)
+        stop_v = price_number(stop)
+        if side is None or fill is None or stop_v is None or (
+                stop_v >= fill if side == 1 else stop_v <= fill):
+            stop_v = None
         text = (
             f"🎯 FILLED {arrow} {_label(instrument)}\n"
             f"ticket {_ticket(ticket)} · alert {_label(alert_id)}\n"
             f"entry {_fmt(fill_price)} · {_lots(volume)} lots\n"
-            f"stop {_fmt(stop)}")
+            f"stop {_fmt(stop_v) if stop_v is not None else 'unknown'}")
         return self._send(text, silent=True)
 
     def on_partial(self, *, ticket: int, direction: int,
@@ -165,6 +176,10 @@ class PositionNotifier:
                           _label(reason))
         pnl_s = _pnl(pnl_money)
         _r = bounded_number(r_net, MAX_R)
+        if _r is not None and _p is not None and (
+                (_p == 0 and _r != 0)
+                or (_p > 0) != (_r > 0) and _r != 0):
+            _r = None       # PnL/R sign contradiction: R unknown
         text = (
             f"{icon} CLOSED {arrow} {_label(instrument)} "
             f"(ticket {_ticket(ticket)})\n"

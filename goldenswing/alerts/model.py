@@ -109,11 +109,15 @@ def clean_multiline_text(value, default: str = "") -> str:
     surrogates dropped so the text always encodes as UTF-8."""
     if not isinstance(value, str):
         return default
-    # isprintable() already drops C0/C1, bidi controls, Zl/Zp and
-    # lone surrogates; NFC so composed/decomposed forms agree.
+    # Line separators become line breaks and other non-printables
+    # (C0/C1, bidi, lone surrogates) become spaces — dropping them
+    # joined words into fabricated tokens.  NFC so composed and
+    # decomposed forms agree.
+    value = (value.replace("\r\n", "\n").replace("\r", "\n")
+             .replace("\u2028", "\n").replace("\u2029", "\n"))
     return unicodedata.normalize("NFC", "".join(
-        ch for ch in value
-        if ch in "\t\n" or (ch.isprintable())))
+        ch if ch in "\t\n" or ch.isprintable() else " "
+        for ch in value))
 
 
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -128,14 +132,19 @@ def safe_filename_component(value, fallback: str = "alert",
     lim = 100 if lim is None else max(1, min(lim, 200))
     raw = value if isinstance(value, str) else (
         str(value) if exact_int(value) is not None else "")
+    # The fallback is confined too: "../../etc" as a fallback once
+    # rode straight through as the component.
+    safe_fallback = _SAFE_COMPONENT_RE.sub(
+        "_", fallback if isinstance(fallback, str) else ""
+    ).strip("_-") or "alert"
     cleaned = _SAFE_COMPONENT_RE.sub("_", raw).strip("_-")
     if not cleaned:
         if raw.strip():
             digest = hashlib.sha256(
                 raw.encode("utf-8", "replace")).hexdigest()[:8]
-            cleaned = f"{fallback}-{digest}"
+            cleaned = f"{safe_fallback}-{digest}"
         else:
-            cleaned = fallback
+            cleaned = safe_fallback
     if len(cleaned) > lim:
         digest = hashlib.sha256(
             raw.encode("utf-8", "replace")).hexdigest()[:12]
@@ -226,8 +235,12 @@ class Alert:
     def risk_distance(self) -> float:
         entry = price_number(self.entry_ref)
         stop = price_number(self.invalidation)
-        if entry is None or stop is None:
+        side = direction_value(getattr(self, "direction", None))
+        if entry is None or stop is None or side is None:
             return float("nan")
+        if (side == 1 and stop > entry) or \
+                (side == -1 and stop < entry):
+            return float("nan")     # wrong-side stop: no risk leg
         distance = bounded_number(abs(entry - stop), MAX_PRICE)
         return distance if distance is not None else float("nan")
 
@@ -242,7 +255,7 @@ def make_alert_id(instrument: str, bar_index: int, direction: int) -> str:
     index = exact_int(bar_index)
     side = {1: "L", -1: "S"}.get(direction_value(direction), "X")
     if index is None:
-        return f"{tag}0{side}"
+        return f"{tag}X{side}"     # unknown index, never bar 0
     digits = str(abs(index))
     prefix = f"{tag}N" if index < 0 else tag
     if len(prefix) + len(digits) + 1 <= 64:
@@ -329,9 +342,14 @@ def build_alert_text(a: Alert) -> str:
         zlo = f"{zlo_v:,.1f}" if zlo_v is not None else "unknown"
         zhi = f"{zhi_v:,.1f}" if zhi_v is not None else "unknown"
     stop_v = _correct_side(getattr(a, "invalidation", None), stop=True)
+    # A fractional score keeps its fraction: 59.6 must not print
+    # as "score 60" beside a missing GOLDEN star.
+    score_txt = (f"{score:.0f}" if score is not None
+                 and float(score).is_integer()
+                 else f"{score:.1f}" if score is not None else "")
     lines = [
         f"{icon} {arrow} {label} {instrument} — "
-        f"score {score:.0f}{star}" if score is not None else
+        f"score {score_txt}{star}" if score is not None else
         f"{icon} {arrow} {label} {instrument} — score unknown",
         (f"Mode: {mode} · Setup: {kind} · "
          f"{_timestamp_text(getattr(a, 'timestamp', None))}"),
@@ -344,8 +362,17 @@ def build_alert_text(a: Alert) -> str:
         getattr(a, "targets", None), (list, tuple)) else []
     if targets:
         shown = []
+        prev = None
         for j, t in enumerate(targets[:MAX_TARGETS]):
             tv = _correct_side(t, stop=False)
+            # A ladder leg must advance past the previous shown
+            # leg; a duplicate/regressing leg is unknown at its
+            # own index, never presented as a real rung.
+            if tv is not None and prev is not None and side is not None \
+                    and not (tv > prev if side == 1 else tv < prev):
+                tv = None
+            if tv is not None:
+                prev = tv
             shown.append(f"T{j + 1} "
                          + (f"{tv:,.1f}" if tv is not None
                             else "unknown"))
@@ -353,11 +380,13 @@ def build_alert_text(a: Alert) -> str:
         if len(targets) > MAX_TARGETS:
             line += f" · … (+{len(targets) - MAX_TARGETS} more)"
         lines.append(line)
+    else:
+        lines.append("Targets: unknown (none recorded)")
     atr = bounded_number(getattr(a, "atr", None), MAX_PRICE)
     risk = None
     if entry is not None and stop_v is not None:
         risk = bounded_number(abs(entry - stop_v), MAX_PRICE)
-    if atr is not None and atr > 0 and risk is not None:
+    if atr is not None and atr > 0 and risk is not None and risk > 0:
         ratio = bounded_number(risk / atr, MAX_R)
         if ratio is not None:
             lines.append(
@@ -380,9 +409,12 @@ def build_alert_text(a: Alert) -> str:
                                    re.IGNORECASE):
         lines.append(narration)
         lines.append("")
-    lines.append("Backing:")
-    for factor in factors:
-        lines.append(f"• {factor}")
+    if factors:
+        lines.append("Backing:")
+        for factor in factors:
+            lines.append(f"• {factor}")
+    else:
+        lines.append("Backing: none recorded")
     note = single_line_text(getattr(a, "forecast_note", None), "", 1000)
     if note:
         lines.append("")

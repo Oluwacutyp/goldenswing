@@ -87,12 +87,39 @@ def _safe_attr(obj, name, default=None):
 
 def _redact(text, token=None) -> str:
     """Bot token never rides in a detail/journal line, whether it
-    arrived via an exception URL or an API description echo."""
-    out = text if isinstance(text, str) else str(text)
-    out = re.sub(r"/bot[^/\s]+/", "/bot<redacted>/", out)
-    if token:
+    arrived via an exception URL or an API description echo.
+    The ``/bot<token>`` segment redacts with or without a trailing
+    slash (an exception URL truncated at the token once leaked
+    any token that was not this sender's own)."""
+    if isinstance(text, str):
+        out = text
+    else:
+        try:
+            out = str(text)
+        except Exception:  # noqa: BLE001 — junk __str__
+            out = ""
+    out = out[:8000]     # details only; never scan megabytes
+    out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
+    out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
+    if isinstance(token, str) and token:
         out = out.replace(token, "<redacted>")
     return out
+
+
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_:\-]{0,127}$")
+
+
+def _valid_token(value) -> str | None:
+    """A bot token that can ride a URL path segment, else None.
+
+    A token carrying ``/``, whitespace, ``?``/``#`` or controls is
+    path injection, not a credential: it once rewrote the API
+    path (``bota/b c?d/sendMessage``).  Shape only — fake tokens
+    in tests (``tok``, ``123:abc``) stay valid."""
+    if not isinstance(value, str):
+        return None
+    token = value.strip()
+    return token if _TOKEN_RE.match(token) else None
 
 
 def _sanitize_filename(filename, fallback="chart.png") -> str:
@@ -233,10 +260,15 @@ class ErrorDeduper:
 MIRROR_PREFIXES = ("MT5 FILL", "MT5 CLOSE", "MT5 LAYER",
                    "MT5 PENDING", "MT5 BREAKEVEN", "MT5 PARTIAL",
                    "MT5 PROFIT LOCK", "MT5 PANIC", "MT5 SCALP CAP",
-                   "MT5 DESK", "GOLD ·", "✅ TAKE",
+                   "MT5 DESK", "✅ TAKE",
                    # AlertService signal header (build_alert_text):
                    # a signal mirrors, UNKNOWN (⚪) never does.
-                   "🟢 ▲ LONG", "🔴 ▼ SHORT")
+                   "🟢 ▲ LONG", "🔴 ▼ SHORT",
+                   # Desk lifecycle header mirrors only with a
+                   # real direction: ``GOLD · UNKNOWN`` (direction
+                   # junk/0 at the desk) once mirrored on the
+                   # bare ``GOLD ·`` prefix.
+                   "GOLD · BUY", "GOLD · SELL")
 
 
 def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
@@ -263,6 +295,24 @@ def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
     return False
 
 
+#: Owner-only caption headlines: a photo/document whose caption
+#: itself announces status/warning/recap/UNKNOWN never mirrors,
+#: even when a caller passes mirror=True.  Signal attachments
+#: (chart panels, signal-view/reader documents) carry neutral
+#: captions and still mirror — the attachment assertion stands
+#: unless the caption contradicts it.
+_MIRROR_BLOCKED_HEADLINES = (
+    "⚠️", "⛔", "📅", "🛑", "⚪", "status", "warning", "recap",
+    "summary", "error", "gold · unknown", "unknown")
+
+
+def _mirror_blocked_caption(caption) -> bool:
+    if not isinstance(caption, str) or not caption.strip():
+        return False
+    head = caption.strip().split("\n", 1)[0].strip().lower()
+    return any(head.startswith(marker)
+               for marker in _MIRROR_BLOCKED_HEADLINES)
+
 
 def _markup_json(reply_markup) -> str | None:
     """Serialized reply_markup, or None when it cannot ride.
@@ -279,6 +329,29 @@ def _markup_json(reply_markup) -> str | None:
     if reply_markup is None:
         return None
     if not isinstance(reply_markup, dict):
+        return None
+    # Allowlist, never denylist: a button carrying login_url /
+    # web_app / request_contact alongside (or instead of) its
+    # action once rode to the owner — an action the caller never
+    # declared in the house markup shape.  Unknown top-level keys
+    # and junk-typed flags likewise drop the whole markup (the
+    # API would refuse the message for them anyway).
+    _top_keys = {"inline_keyboard", "keyboard", "resize_keyboard",
+                 "one_time_keyboard", "is_persistent", "selective",
+                 "force_reply", "remove_keyboard",
+                 "input_field_placeholder"}
+    if not set(reply_markup) <= _top_keys:
+        return None
+    for flag in ("resize_keyboard", "one_time_keyboard",
+                 "is_persistent", "selective", "force_reply",
+                 "remove_keyboard"):
+        if flag in reply_markup and not isinstance(
+                reply_markup[flag], bool):
+            return None
+    placeholder = reply_markup.get("input_field_placeholder")
+    if placeholder is not None and (
+            not isinstance(placeholder, str)
+            or len(placeholder) > 64):
         return None
     total_buttons = 0
     saw_keyboard = False
@@ -300,12 +373,33 @@ def _markup_json(reply_markup) -> str | None:
             for btn in row:
                 if not isinstance(btn, dict):
                     return None
+                if not set(btn) <= {"text", "style",
+                                    "callback_data", "url"}:
+                    return None
+                if btn.get("style") is not None and btn.get(
+                        "style") not in ("primary", "success",
+                                         "danger"):
+                    return None
                 text = btn.get("text")
                 if not isinstance(text, str) or not text.strip() \
                         or len(text) > _MAX_MARKUP_TEXT:
                     return None
+                try:
+                    text.encode("utf-8")
+                except UnicodeEncodeError:
+                    # Lone surrogates serialize as \ud800 escapes
+                    # the API refuses — with the whole message.
+                    return None
                 data = btn.get("callback_data")
                 url = btn.get("url")
+                if key == "inline_keyboard" and (
+                        (data is None) == (url is None)):
+                    # An inline button needs exactly one action;
+                    # text-only (or both) refuses the message.
+                    return None
+                if key == "keyboard" and (
+                        data is not None or url is not None):
+                    return None
                 if data is not None and url is not None:
                     return None
                 if data is not None:
@@ -324,6 +418,10 @@ def _markup_json(reply_markup) -> str | None:
                                for c in url)):
                     return None
     if saw_keyboard and total_buttons == 0:
+        return None
+    if not saw_keyboard and not (
+            reply_markup.get("force_reply") is True
+            or reply_markup.get("remove_keyboard") is True):
         return None
     try:
         serialized = json.dumps(reply_markup)
@@ -345,12 +443,12 @@ class TelegramSender:
         # token is an explicit unconfigure — it once silently
         # fell back to the env token and sent live anyway.
         if bot_token is None:
-            self.bot_token = (os.environ.get(
-                "GS_TELEGRAM_BOT_TOKEN") or "").strip() or None
-        elif isinstance(bot_token, str) and bot_token.strip():
-            self.bot_token = bot_token.strip()
+            self.bot_token = _valid_token(os.environ.get(
+                "GS_TELEGRAM_BOT_TOKEN"))
         else:
-            self.bot_token = None
+            # Explicit junk (including path-injection shapes) is
+            # an explicit unconfigure, never an env fallback.
+            self.bot_token = _valid_token(bot_token)
         _chat = chat_id if chat_id is not None else os.environ.get(
             "GS_TELEGRAM_CHAT_ID")
         # A junk chat id ("None", True, 111.0) is unconfigured —
@@ -406,11 +504,31 @@ class TelegramSender:
     def from_env(cls, **kw) -> "TelegramSender":
         return cls(**kw)
 
+    def _owner_chat(self):
+        """Owner chat id revalidated at use: a chat_id mutated
+        after construction (``"junk-id"``, True, a float) once
+        addressed sends at a fake chat in live mode."""
+        from .commands import _valid_tg_id
+        return _valid_tg_id(_safe_attr(self, "chat_id"))
+
+    def _token(self):
+        return _valid_token(_safe_attr(self, "bot_token"))
+
+    def _timeout(self) -> float:
+        """Timeout revalidated at use: a mutated inf/NaN/str
+        timeout once hung (or crashed) the sender thread."""
+        value = _safe_attr(self, "timeout")
+        if isinstance(value, bool) or not isinstance(
+                value, (int, float)) or not math.isfinite(value) \
+                or value <= 0:
+            return 30.0
+        return min(300.0, float(value))
+
     @property
     def mode(self) -> str:
-        if self.bot_token and self.chat_id:
+        if self._token() and self._owner_chat():
             return "live"
-        if self.chat_id and _skill_available():
+        if self._owner_chat() and _skill_available():
             return "skill"
         return "outbox"
 
@@ -427,16 +545,29 @@ class TelegramSender:
         try:
             if files is not None:
                 resp = session.post(url, data=data, files=files,
-                                    timeout=self.timeout)
+                                    timeout=self._timeout())
             else:
-                resp = session.post(url, json=data, timeout=self.timeout)
-        except Exception as exc:  # network down, timeout, DNS — retryable
+                resp = session.post(url, json=data, timeout=self._timeout())
+        except Exception as exc:  # network down, timeout, DNS
             # The exception string carries the request URL — with
             # the bot token in it.  Detail lands in journals and
             # owner messages; the token never rides along.
+            # A READ timeout / broken chunked response is
+            # ambiguous — the request very likely landed, and
+            # retrying duplicates the signal (the 200-bad-body
+            # rule).  Connect failures never sent: retryable.
+            ambiguous = any(
+                cls.__name__ in ("ReadTimeout", "ReadTimeoutError",
+                                 "ChunkedEncodingError")
+                for cls in type(exc).__mro__)
+            detail = _redact(str(exc), self.bot_token)[:200]
+            if ambiguous:
+                return False, _AttemptError(
+                    f"{type(exc).__name__}: {detail} — "
+                    "delivered-unconfirmed, not retried",
+                    retryable=False)
             return False, _AttemptError(
-                f"{type(exc).__name__}: "
-                f"{_redact(str(exc), self.bot_token)}")
+                f"{type(exc).__name__}: {detail}")
         status = _safe_attr(resp, "status_code")
         if isinstance(status, str) and status.strip().isdigit():
             status = int(status.strip())
@@ -483,24 +614,34 @@ class TelegramSender:
                     body = parsed
                 else:
                     bad_json = True
-        if status == 200 and (bad_json or not is_json):
+        if 200 <= status < 300 and (bad_json or not is_json):
             # The request reached the API and came back 200, but
             # the body cannot confirm delivery.  Retrying would
             # duplicate a message that very likely landed:
             # delivered-unconfirmed, NO retry, honest False.
             return False, _AttemptError(
-                "Telegram API 200 with unparseable body — "
+                f"Telegram API {status} with unparseable body — "
                 "delivered-unconfirmed, not retried",
                 retryable=False)
         # ok must be exactly True: ``{"ok": 1}`` / ``"true"``
         # is not a Telegram success body.
-        if status == 200 and body.get("ok") is True:
+        if 200 <= status < 300 and body.get("ok") is True:
             return True, body
+        _desc = body.get("description", "")
         description = _redact(
-            body.get("description", "")
-            if isinstance(body.get("description", ""), str) else "",
+            _desc[:4000] if isinstance(_desc, str) else "",
             self.bot_token)
-        if status in _FATAL_STATUS:
+        if 200 <= status < 300:
+            # 2xx without ok=True: the API accepted something;
+            # retrying risks a duplicate of a landed message.
+            return False, _AttemptError(
+                f"Telegram API {status} without ok — "
+                "delivered-unconfirmed, not retried",
+                retryable=False)
+        if status in _FATAL_STATUS or (
+                400 <= status < 500 and status not in (408, 429)):
+            # Any other 4xx is a client error retrying cannot
+            # fix (409/413/422 once burned every retry).
             return False, _AttemptError(
                 f"fatal Telegram API {status}: {description}"[:200],
                 retryable=False)
@@ -551,12 +692,25 @@ class TelegramSender:
                 tmp_paths.append(tmp.name)
                 cmd += ["--file", f"{field}:{tmp.name}"]
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=self.timeout + 30, encoding="utf-8",
+                                  timeout=self._timeout() + 30, encoding="utf-8",
                                   errors="replace")
+        except (TypeError, ValueError) as exc:
+            # Unserializable data / junk file content: retrying
+            # the same deterministic crash only burns the wait.
+            return False, _AttemptError(
+                f"{type(exc).__name__}: "
+                f"{_redact(str(exc), self.bot_token)[:200]}",
+                retryable=False)
+        except subprocess.TimeoutExpired:
+            # The CLI may have sent before the timeout killed
+            # it — retrying duplicates the signal.
+            return False, _AttemptError(
+                "tg-call timeout — delivered-unconfirmed, "
+                "not retried", retryable=False)
         except Exception as exc:
             return False, _AttemptError(
                 f"{type(exc).__name__}: "
-                f"{_redact(str(exc), self.bot_token)}")
+                f"{_redact(str(exc), self.bot_token)[:200]}")
         finally:
             for p in tmp_paths:
                 try:
@@ -576,15 +730,16 @@ class TelegramSender:
                 # never retried into a duplicate.
                 return False, _AttemptError(
                     "tg-call bad output — delivered-unconfirmed, "
-                    f"not retried: {_redact(stdout or stderr, self.bot_token)[:150]}",
+                    f"not retried: {_redact((stdout or stderr)[:4000], self.bot_token)[:150]}",
                     retryable=False)
             return False, _AttemptError(
                 f"tg-call bad output: "
-                f"{_redact(stdout or stderr, self.bot_token)[:150]}")
+                f"{_redact((stdout or stderr)[:4000], self.bot_token)[:150]}")
         if body.get("ok") is True:
             return True, body
         desc_raw = body.get("description") or body.get("error", "")
-        desc = _redact(desc_raw if isinstance(desc_raw, str) else "",
+        desc = _redact(desc_raw[:4000]
+                       if isinstance(desc_raw, str) else "",
                        self.bot_token)[:200]
         # error_code may ride as a string ("429") — coerce exact
         # digit strings; bool/float junk is no code at all.
@@ -593,7 +748,8 @@ class TelegramSender:
             code = int(code.strip())
         if isinstance(code, bool) or not isinstance(code, int):
             code = 0
-        if code in _FATAL_STATUS:
+        if code in _FATAL_STATUS or (
+                400 <= code < 500 and code not in (408, 429)):
             return False, _AttemptError(
                 f"fatal Telegram API {code}: {desc}", retryable=False)
         if code == 429:
@@ -633,6 +789,12 @@ class TelegramSender:
                     if isinstance(info, dict) else None
                 mid = _result.get("message_id") \
                     if isinstance(_result, dict) else None
+                # Only a real id rides the detail: a junk
+                # message_id once echoed a token-shaped string
+                # into journals/owner messages.
+                if isinstance(mid, bool) or not isinstance(mid, int) \
+                        or not 0 < mid < 2 ** 63:
+                    mid = None
                 return True, f"ok, message_id={mid}"
             last_error = str(info)
             retryable = getattr(info, "retryable", None)
@@ -674,7 +836,7 @@ class TelegramSender:
         owner's DM claiming to be targeted delivery.  Callers
         turn None into an honest non-delivery."""
         if chat_id is None:
-            return self.chat_id
+            return self._owner_chat()
         from .commands import _valid_tg_id
         return _valid_tg_id(chat_id)
 
@@ -702,7 +864,7 @@ class TelegramSender:
             valid = _valid_tg_id(value)
             # Recipients are positive user ids only (no groups).
             if valid is None or valid.startswith("-") \
-                    or valid == self.chat_id or valid in out:
+                    or valid == self._owner_chat() or valid in out:
                 continue
             out.append(valid)
             if len(out) >= _MAX_RECIPIENTS:
@@ -760,6 +922,13 @@ class TelegramSender:
             chat_id=chat_id)
         if mirror is not True or chat_id is not None:
             return result
+        # The SENDER enforces mirror scope, not only the caller:
+        # mirror=True on a status/warning/recap/UNKNOWN text once
+        # fanned it to recipients (send(alert) was gated, the
+        # verbs were not).  Legit callers already compute
+        # mirror=mirror_worthy(text), so this is a no-op for them.
+        if not mirror_worthy(text if isinstance(text, str) else ""):
+            return result
         return self._fan_out(result, "send_text", text,
                              silent=silent)
 
@@ -772,6 +941,8 @@ class TelegramSender:
             path, caption=caption, reply_markup=reply_markup,
             chat_id=chat_id)
         if mirror is not True or chat_id is not None:
+            return result
+        if _mirror_blocked_caption(caption):
             return result
         return self._fan_out(result, "send_document", path,
                              caption=caption)
@@ -786,6 +957,8 @@ class TelegramSender:
             reply_markup=reply_markup, chat_id=chat_id)
         if mirror is not True or chat_id is not None:
             return result
+        if _mirror_blocked_caption(caption):
+            return result
         return self._fan_out(result, "send_photo", png, caption,
                              filename=filename)
 
@@ -795,13 +968,26 @@ class TelegramSender:
         # The recipient copy is gated by mirror_worthy like every
         # other verb — send() once fanned ANY alert text (recap,
         # warning) to recipients, bypassing the mirror scope.
+        # Snapshot text/chart/id ONCE: a flaky alert object once
+        # showed the owner one thesis/chart and mirrored another.
         text = _safe_attr(alert, "text")
-        if alert is None or text is None:
+        chart = _safe_attr(alert, "chart_png", b"")
+        alert_id = _safe_attr(alert, "alert_id", "alert")
+        if alert is None or not isinstance(text, str) \
+                or not text.strip():
+            # No thesis, no send: a bare chart carrying
+            # Execute/Paper/Skip buttons is not an alert.
             return SendResult(
                 "telegram", False, self.mode,
                 f"invalid alert {type(alert).__name__} — "
                 "nothing to send")
-        result = self._primary_send(alert)
+        if len(text) > _MAX_TEXT_CHARS:
+            return SendResult(
+                "telegram", False, self.mode,
+                f"alert text too long: {len(text)} chars — "
+                "refused, nothing sent")
+        result = self._primary_send(
+            alert, _snapshot=(text, chart, alert_id))
         # Mirror ONLY when the owner leg delivered (see _fan_out).
         if _safe_attr(result, "delivered") is not True:
             return result
@@ -810,19 +996,15 @@ class TelegramSender:
         recipients = self._recipients()
         if not recipients or self.mode == "outbox":
             return result
-        if not mirror_worthy(text if isinstance(text, str) else ""):
+        if not mirror_worthy(text):
             return result
-        chart = _safe_attr(alert, "chart_png", b"")
-        filename = _sanitize_filename(
-            f"{_safe_attr(alert, 'alert_id', 'alert')}.png")
+        filename = _sanitize_filename(f"{alert_id}.png")
         self._fan_local.active = True
         try:
             for extra in recipients:
                 try:
                     self._primary_send_photo(
-                        chart,
-                        text if isinstance(text, str) else "",
-                        filename=filename,
+                        chart, text, filename=filename,
                         chat_id=extra)
                 except Exception:  # noqa: BLE001 - best-effort copy
                     pass
@@ -872,6 +1054,9 @@ class TelegramSender:
                 f"{_MAX_TEXT_PARTS}-part send cap — refused, "
                 "nothing sent")
         parts = render_messages(text)
+        if not parts:
+            return SendResult("telegram", False, "live",
+                              "empty text — nothing to send")
         if len(parts) > _MAX_TEXT_PARTS:
             # Refuse BEFORE the first part: a 100-message flood
             # (or a partial send the mirror then skips) is worse
@@ -891,7 +1076,7 @@ class TelegramSender:
                 if _mj is not None:
                     payload["reply_markup"] = _mj
             ok, detail = self._post_with_retry(
-                _API_MESSAGE.format(token=self.bot_token), payload)
+                _API_MESSAGE.format(token=self._token()), payload)
             if not ok:
                 return SendResult(
                     "telegram", False, "live",
@@ -915,19 +1100,35 @@ class TelegramSender:
         if _junk is not None:
             return _junk
         from pathlib import Path as _Path
-        if not isinstance(path, (str, _Path)) or not str(path):
+        if not isinstance(path, (str, _Path)) or not str(path) \
+                or "\x00" in str(path) or len(str(path)) > 4096:
             return SendResult("telegram", False, self.mode,
-                              f"document path invalid: {path!r}")
+                              "document path invalid — refused")
+        if isinstance(caption, str) \
+                and len(caption) > _MAX_TEXT_CHARS:
+            # Refuse BEFORE uploading: the file once went bare
+            # and the caption follow-up then refused, leaving a
+            # partial send a retry would duplicate.
+            return SendResult(
+                "telegram", False, self.mode,
+                f"caption too long: {len(caption)} chars — "
+                "refused, nothing sent")
         p = _Path(path)
         if self.mode == "outbox":
             return SendResult(
                 "telegram", False, "outbox",
                 "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — "
                 f"document {p.name} not sent")
-        if not p.is_file():
-            return SendResult("telegram", False, "live",
-                              f"document not found: {p}")
-        size_mb = p.stat().st_size / 1e6
+        try:
+            if not p.is_file():
+                return SendResult("telegram", False, "live",
+                                  f"document not found: {p.name}")
+            size_mb = p.stat().st_size / 1e6
+        except OSError as exc:
+            return SendResult(
+                "telegram", False, "live",
+                f"document unreadable: {p.name} "
+                f"({type(exc).__name__})")
         if size_mb > _DOCUMENT_LIMIT_MB:
             return SendResult(
                 "telegram", False, "live",
@@ -944,10 +1145,25 @@ class TelegramSender:
             _mj = _markup_json(reply_markup)
             if _mj is not None:
                 data["reply_markup"] = _mj
-        with p.open("rb") as fh:
-            content = fh.read()
+        try:
+            with p.open("rb") as fh:
+                # Capped read: a file growing between stat and
+                # read once loaded unbounded bytes into memory.
+                content = fh.read(
+                    int(_DOCUMENT_LIMIT_MB * 1_000_000) + 1)
+        except OSError as exc:
+            return SendResult(
+                "telegram", False, "live",
+                f"document unreadable: {p.name} "
+                f"({type(exc).__name__})")
+        if len(content) > _DOCUMENT_LIMIT_MB * 1_000_000:
+            return SendResult(
+                "telegram", False, "live",
+                f"{p.name} grew over Telegram's "
+                f"{_DOCUMENT_LIMIT_MB}MB bot document limit — "
+                "nothing sent")
         ok, detail = self._post_with_retry(
-            _API_DOCUMENT.format(token=self.bot_token), data,
+            _API_DOCUMENT.format(token=self._token()), data,
             files={"document": (_sanitize_filename(
                                     p.name, "document.bin"), content,
                                 "application/octet-stream")})
@@ -984,6 +1200,12 @@ class TelegramSender:
         _junk = self._junk_target(chat_id)
         if _junk is not None:
             return _junk
+        if isinstance(caption, str) \
+                and len(caption) > _MAX_TEXT_CHARS:
+            return SendResult(
+                "telegram", False, self.mode,
+                f"caption too long: {len(caption)} chars — "
+                "refused, nothing sent")
         if not isinstance(png, (bytes, bytearray, memoryview)) \
                 or not png:
             # No photo bytes: the caption is the message (same
@@ -995,7 +1217,6 @@ class TelegramSender:
             return SendResult("telegram", False, self.mode,
                               "empty photo and no caption — "
                               "nothing to send")
-        png = bytes(png)
         filename = _sanitize_filename(filename)
         if len(png) > _PHOTO_LIMIT_BYTES:
             # Over Telegram's 10MB sendPhoto limit: fall back to
@@ -1015,6 +1236,17 @@ class TelegramSender:
                 "telegram", False, self.mode,
                 f"photo {len(png) / 1e6:.1f}MB over the 10MB "
                 "sendPhoto limit and no caption — nothing sent")
+        try:
+            png = bytes(png)
+        except (ValueError, BufferError):
+            # Released memoryview: caption is the message.
+            if isinstance(caption, str) and caption.strip():
+                return self._primary_send_text(
+                    caption, reply_markup=reply_markup,
+                    chat_id=chat_id)
+            return SendResult("telegram", False, self.mode,
+                              "photo bytes unreadable and no "
+                              "caption — nothing to send")
         if self.mode == "outbox":
             return SendResult(
                 "telegram", False, "outbox",
@@ -1031,7 +1263,7 @@ class TelegramSender:
             if _mj is not None:
                 data["reply_markup"] = _mj
         ok, detail = self._post_with_retry(
-            _API_PHOTO.format(token=self.bot_token),
+            _API_PHOTO.format(token=self._token()),
             data=data,
             files={"photo": (filename, png, "image/png")})
         if ok:
@@ -1061,14 +1293,26 @@ class TelegramSender:
             f"{'sent' if text_res.delivered else 'failed'}: "
             f"{text_res.detail}")
 
-    def _primary_send(self, alert: Alert) -> SendResult:
-        text = _safe_attr(alert, "text")
-        if alert is None or text is None:
+    def _primary_send(self, alert: Alert, _snapshot=None
+                      ) -> SendResult:
+        if _snapshot is not None:
+            text, _snap_chart, _snap_id = _snapshot
+        else:
+            text = _safe_attr(alert, "text")
+            _snap_chart = _safe_attr(alert, "chart_png")
+            _snap_id = _safe_attr(alert, "alert_id", "alert")
+        if alert is None or not isinstance(text, str) \
+                or not text.strip():
             return SendResult(
                 "telegram", False, self.mode,
                 f"invalid alert {type(alert).__name__} — "
                 "nothing to send")
-        _text = text if isinstance(text, str) else ""
+        if len(text) > _MAX_TEXT_CHARS:
+            return SendResult(
+                "telegram", False, self.mode,
+                f"alert text too long: {len(text)} chars — "
+                "refused, nothing sent")
+        _text = text
         if self.mode == "outbox":
             # Junk/conflicting alerts are an honest non-delivery,
             # never a crash out of send() — the outbox contract
@@ -1101,14 +1345,14 @@ class TelegramSender:
                 "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — wrote "
                 + ", ".join(p.name for p in paths))
         from .markup import caption_parts
-        chart = _safe_attr(alert, "chart_png")
-        _kb = inline_keyboard(alert)
+        chart = _snap_chart
+        from types import SimpleNamespace as _NS
+        _kb = inline_keyboard(_NS(alert_id=_snap_id))
         keyboard = _kb if _kb.get("inline_keyboard") else None
         if not isinstance(chart, (bytes, bytearray, memoryview)) \
                 or not chart:
             return self._primary_send_text(
                 _text, reply_markup=keyboard)
-        chart = bytes(chart)
         if len(chart) > _PHOTO_LIMIT_BYTES:
             # Pre-upload fallback, owner keyboard preserved.
             text_res = self._primary_send_text(
@@ -1119,16 +1363,21 @@ class TelegramSender:
                 f"sendPhoto limit; text fallback "
                 f"{'sent' if text_res.delivered else 'failed'}: "
                 f"{text_res.detail}")
+        try:
+            chart = bytes(chart)
+        except (ValueError, BufferError):
+            return self._primary_send_text(
+                _text, reply_markup=keyboard)
         cap_html, cap_overflow = caption_parts(_text)
-        data: dict = {"chat_id": self.chat_id, "caption": cap_html}
+        data: dict = {"chat_id": self._owner_chat(),
+                      "caption": cap_html}
         if keyboard is not None:
             data["reply_markup"] = json.dumps(keyboard)
         if cap_html:
             data["parse_mode"] = "HTML"
-        filename = _sanitize_filename(
-            f"{_safe_attr(alert, 'alert_id', 'alert')}.png")
+        filename = _sanitize_filename(f"{_snap_id}.png")
         ok, detail = self._post_with_retry(
-            _API_PHOTO.format(token=self.bot_token),
+            _API_PHOTO.format(token=self._token()),
             data=data,
             files={"photo": (filename, chart, "image/png")})
         if ok:

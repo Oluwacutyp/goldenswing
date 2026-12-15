@@ -18,6 +18,7 @@ others and never propagates.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 
 from .. import charts
@@ -55,6 +56,25 @@ def _sender_channel(sender) -> str:
     return single_line_text(name, "sender", 64) or "sender"
 
 
+_DETAIL_CAP = 1000
+_MAX_SENDERS = 16
+
+
+def _clean_detail(detail) -> str:
+    """Sender detail as journal-safe text: bot-token segments
+    redacted (a junk sender's exception once carried the full
+    ``/bot<token>/`` URL into the result), controls dropped,
+    length capped (a 5MB detail once rode the alert forever)."""
+    if not isinstance(detail, str):
+        return ""
+    out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>",
+                 detail[:4000])
+    out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
+    out = "".join(ch if ch.isprintable() or ch in "\n\t" else " "
+                  for ch in out)
+    return out[:_DETAIL_CAP]
+
+
 def _normalize_result(sender, result) -> SendResult:
     """A sender's answer as a strict SendResult: only
     ``delivered is True`` delivered; junk answers are failures."""
@@ -73,7 +93,7 @@ def _normalize_result(sender, result) -> SendResult:
         single_line_text(result_channel, "", 64) or channel,
         delivered is True,
         single_line_text(mode, "", 32) or "error",
-        detail if isinstance(detail, str) else "")
+        _clean_detail(detail))
 
 
 def _exc_detail(exc) -> str:
@@ -81,7 +101,8 @@ def _exc_detail(exc) -> str:
         text = str(exc)
     except Exception:  # noqa: BLE001 — junk __str__ must not crash
         text = ""
-    return f"send failed: {type(exc).__name__}: {text}"
+    return _clean_detail(
+        f"send failed: {type(exc).__name__}: {text}")
 
 
 class AlertService:
@@ -102,6 +123,12 @@ class AlertService:
         except TypeError:
             raise TypeError(
                 "senders is not a list of senders") from None
+        if len(sender_list) > _MAX_SENDERS:
+            # A runaway sender list is a flood, not a config:
+            # every sender gets every alert.
+            raise TypeError(
+                f"too many senders ({len(sender_list)} > "
+                f"{_MAX_SENDERS})")
         # The same sender OBJECT listed twice sends once — dedupe
         # by identity, order preserved.
         deduped: list = []
@@ -124,6 +151,11 @@ class AlertService:
         self.senders = deduped
         self.cooldown_bars = cooldown
         self.chart_style = chart_style
+        # Private snapshots: a mutated public cooldown_bars
+        # ("junk") once crashed the duplicate check, and a
+        # mutated chart_style broke rendering mid-claim.
+        self._cooldown_bars = cooldown
+        self._chart_style = chart_style
         # injectable for tests; default is the real chart engine
         self._render = chart_renderer or charts.render
         self._lock = threading.Lock()
@@ -153,7 +185,7 @@ class AlertService:
             return True
         last = self._last_alert_bar.get((identity[0], identity[2]))
         return last is not None and \
-            0 <= identity[1] - last < self.cooldown_bars
+            0 <= identity[1] - last < self._cooldown_bars
 
     def is_duplicate(self, instrument: str, direction: int,
                      bar_index: int, alert_id: str = "") -> bool:
@@ -259,6 +291,10 @@ class AlertService:
                 "index, direction +/-1)")
         if chart_style is not None and chart_style not in charts.STYLES:
             raise ValueError(f"unknown chart style {chart_style!r}")
+        if not isinstance(mode, str) or not mode.strip() \
+                or len(mode) > 32 or any(
+                    not ch.isprintable() for ch in mode):
+            raise ValueError("mode is not a short printable string")
         base_alert_id = make_alert_id(
             instrument, identity[1], identity[2])
         claim = self._claim(identity, base_alert_id)
@@ -267,7 +303,7 @@ class AlertService:
         alert_id, prev_last = claim
         try:
             png = self._render(df, state, signal,
-                               style=chart_style or self.chart_style,
+                               style=chart_style or self._chart_style,
                                features=features, forecast=forecast,
                                instrument=instrument, mode=mode)
             if not isinstance(png, (bytes, bytearray, memoryview)):
@@ -289,7 +325,17 @@ class AlertService:
         # a sender that delivered is never duplicated by a retry.
         results: list[SendResult] = []
         dispatched: set[int] = set()
-        for sender in list(self.senders):
+        # A senders attribute mutated to a string/dict/huge list
+        # after construction must not flood dispatch: only a
+        # bounded list/tuple of senders dispatches at all.
+        _senders = _safe_attr(self, "senders")
+        if not isinstance(_senders, (list, tuple)):
+            results.append(SendResult(
+                "sender", False, "error",
+                "senders is not a list — nothing dispatched"))
+            alert.send_results = results
+            return alert
+        for sender in list(_senders)[:_MAX_SENDERS]:
             if id(sender) in dispatched:
                 continue
             dispatched.add(id(sender))

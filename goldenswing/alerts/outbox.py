@@ -58,7 +58,10 @@ def _safe(obj, name, default=None):
 
 def _usable_path(value) -> Path | None:
     if isinstance(value, Path):
-        text = str(value)
+        try:
+            text = str(value)
+        except Exception:  # noqa: BLE001 — junk Path subclass
+            return None
         return value if text.strip() and "\x00" not in text else None
     if isinstance(value, str) and value.strip() \
             and "\x00" not in value:
@@ -126,15 +129,23 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
         chart = b""
     if not isinstance(chart, (bytes, bytearray, memoryview)):
         raise TypeError("alert chart_png is not bytes")
-    chart = bytes(chart)
     if len(chart) > _MAX_CHART_BYTES:
+        # Length BEFORE the copy: bytes() on a huge memoryview
+        # once duplicated it whole before the cap could refuse.
         raise TypeError("alert chart_png is oversized")
+    try:
+        chart = bytes(chart)
+    except (ValueError, BufferError) as exc:
+        raise TypeError("alert chart_png is unreadable") from exc
     factors = _safe(alert, "factors", None)
-    if not isinstance(factors, (list, tuple)) or any(
-            not isinstance(f, str) for f in factors):
+    if not isinstance(factors, (list, tuple)):
         raise TypeError("alert factors is not a list/tuple of strings")
     if len(factors) > _MAX_FACTORS:
+        # Count before scanning members: a million-entry list
+        # was walked whole before the cap refused it.
         raise TypeError("alert factors holds too many values")
+    if any(not isinstance(f, str) for f in factors):
+        raise TypeError("alert factors is not a list/tuple of strings")
     bar_index = exact_int(_safe(alert, "bar_index", None))
     if bar_index is not None and abs(bar_index) > 10 ** 18:
         bar_index = None
@@ -192,7 +203,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_name, 0o644)
+        # Alert theses are owner-private, never world-readable.
+        os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -336,13 +348,26 @@ def _write_alert_locked(out, safe_id, safe_channel, payloads):
                 meta_state = "corrupt"
 
     written: list[Path] = []
-    if chart and existing_png is None:
-        _atomic_write(png_path, chart)
-        written.append(png_path)
-    if existing_txt is None:
-        _atomic_write(txt_path, txt_bytes)
-        written.append(txt_path)
-    if meta_state != "current":
-        _atomic_write(meta_path, meta_bytes)
-        written.append(meta_path)
+    try:
+        if chart and existing_png is None:
+            _atomic_write(png_path, chart)
+            written.append(png_path)
+        if existing_txt is None:
+            _atomic_write(txt_path, txt_bytes)
+            written.append(txt_path)
+        if meta_state != "current":
+            _atomic_write(meta_path, meta_bytes)
+            written.append(meta_path)
+    except BaseException:
+        # Roll back THIS call's new files: a half-written alert
+        # (png without txt/meta) once sat in the outbox and
+        # conflicted with every later same-id write.  Files that
+        # already existed are never touched.  (A replaced corrupt
+        # meta is written last, so rollback never deletes it.)
+        for path in written:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
     return written

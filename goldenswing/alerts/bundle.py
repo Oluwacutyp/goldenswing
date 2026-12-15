@@ -170,10 +170,17 @@ def file_member(name: str, path: str | Path) -> dict:
     if not isinstance(path, (str, Path)) or not str(path).strip():
         raise TypeError("file_member path is not a usable path")
     p = Path(path)
-    if not p.is_file():
+    if p.is_symlink() or not p.is_file():
         raise ValueError(f"file_member path {p} is not a regular file")
-    return member_entry(name, size=p.stat().st_size,
-                        sha256=sha256_file(p))
+    # Size and hash from ONE read: stat-then-hash recorded a size
+    # the hashed bytes never had when the file changed between.
+    digest = hashlib.sha256()
+    size = 0
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return member_entry(name, size=size, sha256=digest.hexdigest())
 
 
 def bundle_manifest(members, *, created_by: str, kind: str = "",
@@ -215,12 +222,16 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     entries = []
     seen: set[str] = set()
     file_paths: set[str] = set()
+    prefixes: set[str] = set()
     for member in member_list:
         if not isinstance(member, dict):
             raise TypeError("bundle member is not a dict")
         if not {"name", "size", "sha256"} <= set(member):
             raise ValueError(
                 "bundle member lacks name/size/sha256")
+        if set(member) - {"name", "size", "sha256", "is_dir"}:
+            raise ValueError(
+                "bundle member carries unknown fields")
         entry = member_entry(
             member["name"], size=member["size"],
             sha256=member["sha256"],
@@ -238,12 +249,12 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
         if any(a in file_paths for a in ancestors):
             raise ValueError(
                 f"bundle member {entry['name']!r} sits under a file")
-        if not entry["is_dir"] and any(
-                other.startswith(key + "/") for other in seen):
+        if not entry["is_dir"] and key in prefixes:
             raise ValueError(
                 f"bundle member {entry['name']!r} prefixes another "
                 "member")
         seen.add(key)
+        prefixes.update(ancestors)
         if not entry["is_dir"]:
             file_paths.add(key)
         entries.append(entry)

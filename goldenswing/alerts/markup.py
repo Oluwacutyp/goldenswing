@@ -74,9 +74,11 @@ _SPAN_RE = re.compile(r"\*\*([^*`\n]+)\*\*|`([^`\n]+)`")
 # surrogates: none may ride into a Telegram message (bidi
 # spoofing / fake line breaks / transport poison).
 _UNCLEAN_RE = re.compile(
-    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e"
-    "\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069"
-    "\ufeff\ud800-\udfff]")
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f"
+    "\u061c\u115f\u17b4\u17b5\u180e\u200b\u200e\u200f"
+    "\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f"
+    "\u2800\u3164"
+    "\ufeff\uffa0\ud800-\udfff\U000e0000-\U000e007f]")
 
 
 def _clean_text(text) -> str:
@@ -92,6 +94,10 @@ def _clean_text(text) -> str:
     substitution drops exactly the same character set."""
     if not isinstance(text, str):
         return ""
+    # Line separators are line breaks, never word-joiners:
+    # "alpha\rbeta" must not render as the fabricated "alphabeta".
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
     if _UNCLEAN_RE.search(text) is None:
         return text
     return _UNCLEAN_RE.sub("", text)
@@ -210,7 +216,10 @@ def _render_line(line: str, *, header: bool) -> str:
     for match in _SPAN_RE.finditer(line):
         parts.append(escape_html(line[pos:match.start()]))
         if match.group(1) is not None:
-            parts.append(f"<b>{escape_html(match.group(1))}</b>")
+            # A header is already bold: a nested <b> inside <b>
+            # is invalid Telegram HTML, so the span stays plain.
+            parts.append(escape_html(match.group(1)) if header
+                         else f"<b>{escape_html(match.group(1))}</b>")
         else:
             parts.append(
                 f"<code>{escape_html(match.group(2))}</code>")
@@ -403,8 +412,11 @@ def render_messages(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     blockquote is closed/reopened across such a seam.
     """
     limit = _sane_limit(limit)
+    cleaned = _clean_text(text)
+    if not cleaned:
+        return []               # empty is no message, not success
     raw_lines: list[str] = []
-    for line in _clean_text(text).split("\n"):
+    for line in cleaned.split("\n"):
         raw_lines.extend(_wrap_long_line(line, limit - 64))
     detail = _detail_child_flags(raw_lines)
     headers = [_is_header(line) for line in raw_lines]

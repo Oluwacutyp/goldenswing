@@ -74,11 +74,15 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..alerts.commands import (CommandContext, CommandResult,
+from ..alerts.callbacks import _redact_text, _safe_exc
+from ..alerts.commands import (READ_ONLY_COMMANDS, CommandContext,
+                               CommandResult,
                                call_sender_once as
                                _call_sender_once,
                                effective_owner_gate,
-                               is_owner_callback)
+                               is_owner_callback, is_owner_message,
+                               reply_chat_for_command)
+from ..alerts.commands import _norm_bot_username, _valid_tg_id
 from ..alerts.model import send_failure_detail
 from ..backtest.data import REPO_ROOT
 from ..charts.engine import (build_context_study, build_entry_study,
@@ -24775,13 +24779,28 @@ class MT5Runner:
                 self._signal_ctx.pop(next(iter(self._signal_ctx)))
 
     def request_confirm(self, action: str, arg=None) -> str:
-        """Stage a mutating action; returns the Confirm token."""
-        token = secrets.token_hex(4)
-        # Control tokens never expire by clock: the only consumer
-        # is the owner's Confirm/Cancel tap.  Bounded by count
-        # (memory lane): untapped stagings evict oldest-first, so
-        # the dict cannot grow for the process life.
+        """Stage a mutating action; returns the Confirm token.
+
+        A duplicate staging of the SAME action+arg reuses the
+        outstanding token (tg4b): a double-tap on Trim once minted
+        two confirm messages and confirming both closed two
+        layers.  One staging, one token, single-use — the second
+        Confirm tap finds it consumed.  Tokens are 64-bit (the
+        old 32-bit token was guessable-shaped and collided into
+        overwriting a live staging)."""
         with _runner_lock(self, "_token_lock"):
+            for existing, staged in self._confirm_tokens.items():
+                if staged.get("action") == action \
+                        and staged.get("arg") == arg:
+                    return existing
+            token = secrets.token_hex(8)
+            while token in self._confirm_tokens:
+                token = secrets.token_hex(8)
+            # Control tokens never expire by clock: the only
+            # consumer is the owner's Confirm/Cancel tap.  Bounded
+            # by count (memory lane): untapped stagings evict
+            # oldest-first, so the dict cannot grow for the
+            # process life.
             self._confirm_tokens[token] = {
                 "action": action, "arg": arg}
             while len(self._confirm_tokens) > 64:
@@ -24816,10 +24835,13 @@ class MT5Runner:
             elif action == "set":
                 ok, text = self.set_live_config(arg or {})
             else:
-                return False, f"unknown staged action {action!r} — not acted"
+                return False, ("unknown staged action "
+                               f"{str(action)[:32]!r} — not acted")
         except Exception as exc:
-            # benign: command failure returned to the owner WITH its reason
-            return False, (f"{action} FAILED: {type(exc).__name__}: {exc}")
+            # Failure returned to the owner WITH its reason,
+            # redacted + bounded (a transport exception can carry
+            # the bot-token URL into the reply and the journal).
+            return False, f"{action} FAILED: {_safe_exc(exc)}"
         if ok:
             # A mutating action changed the state the cached live
             # pages show — the next tap rebuilds instead of
@@ -34237,7 +34259,8 @@ class MT5Runner:
         try:
             self.journal.log_note(
                 "mt5: command gated out (not owner): chat="
-                f"{chat_id} sender={sender_id} text={str(text)[:80]}")
+                f"{chat_id} sender={sender_id} "
+                f"text={_redact_text(str(text))[:80]}")
         except Exception:  # noqa: BLE001 — journaling never breaks
             _log.debug("denied-command journal note failed",
                        exc_info=True)
@@ -34265,16 +34288,26 @@ class MT5Runner:
                 _gate_user + " (from owner chat)"
                 if _gate_source == "derived" else
                 _gate_user if _gate_user is not None else "unset")
-            self._send_alert(
+            _notice = (
                 "⚠️ MT5 command refused — sender "
                 f"{sender_id} in chat {chat_id} sent "
-                f"{str(text)[:40]!r} but is not the configured owner "
+                f"{_redact_text(str(text))[:40]!r} but is not the "
+                "configured owner "
                 "(owner chat "
                 f"{_gate_chat or 'unset'}, "
                 "owner user "
                 f"{_gate_user_text}). "
                 "If that sender is you, set GS_TELEGRAM_OWNER_ID to "
                 "your Telegram user id and restart.")
+            if _gate_user is not None:
+                # Owner DM, never the configured group chat: the
+                # notice names the owner ids and the refused text,
+                # which group members (mirror recipient included)
+                # must not read (tg4b).
+                self._reply_command(
+                    CommandResult(text=_notice), chat_id=_gate_user)
+            else:
+                self._send_alert(_notice)
         except Exception:  # noqa: BLE001 — notice never breaks dispatch
             _log.debug("denied-command notice failed", exc_info=True)
 
@@ -35440,23 +35473,47 @@ class MT5Runner:
         """The typed command line for one update, as the router
         resolves it (reply-keyboard alias -> slash command, ``@bot``
         stripped, name lowercased) — the command a live-page tap
-        re-renders.  None when the update is not a command."""
+        re-renders.  None when the update is not a command.
+
+        Mirrors the router exactly (tg4b): alias keys whitespace-
+        fold (a double-spaced menu tap once dispatched /pause
+        under the READ lock), a ``@OtherBot`` suffix is not ours
+        (it once earned an ack/busy reply in another bot's chat),
+        and an edited mutating command does not resolve (the
+        router refuses it; acking it leaked engine state)."""
         if not isinstance(upd, dict):
             return None
+        edited = not isinstance(upd.get("message"), dict) \
+            and isinstance(upd.get("edited_message"), dict)
         msg = upd.get("message") or upd.get("edited_message") or {}
         if not isinstance(msg, dict):
             return None
         _raw = msg.get("text")
         text = _raw.strip() if isinstance(_raw, str) else ""
         if not text.startswith("/"):
-            alias = router.aliases.get(text.lower())
+            alias = router.aliases.get(
+                " ".join(text.lower().split()))
             if alias is None:
                 return None
             text = alias
         if not text.startswith("/"):
             return None
         parts = text.split()
-        name = parts[0].split("@")[0].lower()
+        token = parts[0]
+        if "@" in token:
+            name, suffix = token.split("@", 1)
+            configured = _norm_bot_username(
+                router.bot_username
+                if getattr(router, "bot_username", None) is not None
+                else os.environ.get("GS_TELEGRAM_BOT_USERNAME"))
+            if configured is None \
+                    or _norm_bot_username(suffix) != configured:
+                return None
+        else:
+            name = token
+        name = name.lower()
+        if edited and name not in READ_ONLY_COMMANDS:
+            return None
         rest = " ".join(parts[1:])
         return name + (" " + rest if rest else "")
 
@@ -35529,6 +35586,20 @@ class MT5Runner:
                     _log.debug("command dispatch failure note failed",
                                exc_info=True)
             return
+        # Ack/busy/error routing (tg4b): only the owner ever gets
+        # one, and a non-public command's goes to his DM — the old
+        # shape acked engine state into the asking group and
+        # answered strangers (confirming the bot) when busy.
+        _owner_ok = is_owner_message(
+            upd, getattr(router, "owner_chat_id", None), getattr(router, "owner_user_id", None))
+        _msg0 = upd.get("message") or upd.get("edited_message") or {}
+        _chat0 = _valid_tg_id(
+            (_msg0.get("chat") or {}).get("id")
+            if isinstance(_msg0, dict)
+            and isinstance(_msg0.get("chat"), dict) else None)
+        _reply_chat = reply_chat_for_command(
+            command.split()[0], _chat0, getattr(router, "owner_chat_id", None),
+            getattr(router, "owner_user_id", None))
         sem = _command_worker_sem(self)
         if not sem.acquire(blocking=False):
             try:
@@ -35539,16 +35610,13 @@ class MT5Runner:
                 _log.debug("busy-command note failed",
                            exc_info=True)
             try:
-                _msg = upd.get("message") or \
-                    upd.get("edited_message") or {}
-                _chat = (_msg.get("chat") or {}).get("id") \
-                    if isinstance(_msg, dict) else None
-                self._reply_command(
-                    CommandResult(
-                        text=f"{command} not run: busy — "
-                        f"{_MAX_COMMAND_WORKERS} commands already "
-                        "in flight. Send it again in a moment."),
-                    command=command, chat_id=_chat)
+                if _owner_ok:
+                    self._reply_command(
+                        CommandResult(
+                            text=f"{command} not run: busy — "
+                            f"{_MAX_COMMAND_WORKERS} commands already "
+                            "in flight. Send it again in a moment."),
+                        command=command, chat_id=_reply_chat)
             except Exception:  # noqa: BLE001 - never breaks
                 _log.debug("busy-command reply failed",
                            exc_info=True)
@@ -35591,19 +35659,19 @@ class MT5Runner:
                     try:
                         self.journal.log_note(
                             "mt5: command dispatch failed: "
-                            f"{holder['error']}")
+                            f"{_safe_exc(holder['error'])}")
                     except Exception:  # noqa: BLE001 - never breaks
                         _log.debug("command dispatch failure note "
                                    "failed", exc_info=True)
                     # Honest error reply, in the router's own
                     # shape — a dispatch-level failure used to
                     # end in silence (journal note only).
-                    self._reply_command(
-                        CommandResult(
-                            text=f"{command} failed: "
-                            f"{type(holder['error']).__name__}: "
-                            f"{holder['error']}"),
-                        command=command)
+                    if _owner_ok:
+                        self._reply_command(
+                            CommandResult(
+                                text=f"{command} failed: "
+                                f"{_safe_exc(holder['error'])}"),
+                            command=command, chat_id=_reply_chat)
                     return
                 result = holder.get("result")
                 if result is None:
@@ -35657,11 +35725,12 @@ class MT5Runner:
             except Exception:  # noqa: BLE001
                 _log.debug("worker-start note failed",
                            exc_info=True)
-            self._reply_command(
-                CommandResult(
-                    text=f"{command} failed: worker thread "
-                    f"could not start ({exc})"),
-                command=command)
+            if _owner_ok:
+                self._reply_command(
+                    CommandResult(
+                        text=f"{command} failed: worker thread "
+                        f"could not start ({_safe_exc(exc)})"),
+                    command=command, chat_id=_reply_chat)
             return
         # A degenerate ack threshold must not wedge the poll
         # loop: join(inf) blocks forever, join(nan) raises.
@@ -35685,9 +35754,7 @@ class MT5Runner:
             # RETURNS — the worker delivers when the job finishes
             # and the poll loop (and the lock) stay free.
             try:
-                msg = upd.get("message") or \
-                    upd.get("edited_message") or {}
-                chat_id = (msg.get("chat") or {}).get("id")
+                chat_id = _reply_chat if _owner_ok else None
                 state = state_line(
                     feed_status=getattr(ctx, "feed_status", None),
                     last_price=getattr(ctx, "last_price", None),
@@ -35922,24 +35989,21 @@ class MT5Runner:
                                stats: dict | None = None):
         _query = upd.get("callback_query") \
             if isinstance(upd, dict) else None
-        _data = str(_query.get("data") or "") \
-            if isinstance(_query, dict) else ""
-        _parts = _data.split(":", 2)
-        _action = _parts[1] if len(_parts) > 1 else ""
+        _parsed = parse_mt5_callback(
+            _query.get("data") if isinstance(_query, dict) else None)
+        _action, _arg = _parsed if _parsed else ("", None)
         # forecast_train STARTS a training thread — a mutation,
         # not a read (concurrency lane: it ran under the read
         # lock, concurrent with other readers and writers).
         _writer = _action in (
             "pause", "resume", "trim", "cancel_pending",
             "confirm", "cancel", "forecast_train")
-        if _action == "cmd" and len(_parts) > 2:
-            _inner = _parts[2].strip().split()
+        if _action == "cmd" and _arg:
+            _inner = _arg.strip().split()
             _writer = bool(_inner) and \
                 _inner[0] in _WRITE_COMMANDS
-        if _action == "page" and len(_parts) > 2:
-            # A page tap on a cache miss RE-RUNS the handler:
-            # mt5:page:/pause:0 mutated under the read lock.
-            _cmd_text, _, _page_s = _parts[2].rpartition(":")
+        if _action == "page" and _arg:
+            _cmd_text, _, _page_s = _arg.rpartition(":")
             _inner = _cmd_text.strip().split()
             _writer = bool(_inner) and \
                 _inner[0] in _WRITE_COMMANDS
@@ -35948,6 +36012,29 @@ class MT5Runner:
         with (_rw.write() if _writer else _rw.read()):
             return self.__handle_callback_query_locked(upd, stats)
 
+    def _claim_write_tap(self, key: str) -> bool:
+        """Claim one mutating button tap; False = duplicate.
+
+        A double-tap (two update ids, so batch dedupe cannot see
+        it) on a write button — /harvest, /export_all,
+        forecast_train — ran the job twice.  The same payload is
+        claimed for 60s; a typed command always bypasses, so a
+        retry after a failure is one typed line away."""
+        now = time.monotonic()
+        with _runner_lock(self, "_tap_claim_lock"):
+            claims = getattr(self, "_tg_write_tap_claims", None)
+            if claims is None:
+                claims = self._tg_write_tap_claims = {}
+            for old in [k for k, ts in claims.items()
+                        if now - ts >= 60.0]:
+                del claims[old]
+            if key in claims:
+                return False
+            claims[key] = now
+            while len(claims) > 128:
+                claims.pop(next(iter(claims)))
+            return True
+
     def __handle_callback_query_locked(self, upd: dict,
                                stats: dict | None = None) -> None:
         """One button tap: owner-gated, answered, acted on.
@@ -35955,36 +36042,51 @@ class MT5Runner:
         Flow: a tap on Pause / Resume / Trim / Cancel pending only
         STAGES a confirmation (a "confirm?" message with Confirm /
         Cancel buttons) — the action runs only on the Confirm tap.
-        Refresh / Config re-render the message in place.  A tap from
-        anyone but the owner is refused and acts on nothing.
+        Refresh / Config re-render in place ONLY in the owner's
+        DM: a tap in a group chat delivers every render, staging
+        message (confirm token included), document and result to
+        the owner's DM instead of editing the group message —
+        status/config/trades substance and confirm tokens must
+        not land where group members (mirror recipient included)
+        can read them (tg4b; typed commands already routed so).
+        A tap from anyone but the owner is refused and acts on
+        nothing, and never consumes a staged token.
         """
         import json as _json
+        from dataclasses import replace as _dc_replace
 
         query = upd.get("callback_query") \
             if isinstance(upd, dict) else None
         if not isinstance(query, dict):
             return
-        query_id = query.get("id", "")
+        _qid = query.get("id")
+        query_id = _qid if isinstance(_qid, str) and _qid \
+            and len(_qid) <= 128 else None
         router = self._get_command_router()
 
         def _answer(text: str) -> None:
+            if query_id is None:
+                return
             try:
                 self._tg_api("answerCallbackQuery",
                              {"callback_query_id": query_id,
-                              "text": (text or "")[:200]})
+                              "text": _redact_text(
+                                  str(text or ""))[:200]})
             except Exception:  # noqa: BLE001, S110 — callback ack is best-effort
                 pass
 
-        if not is_owner_callback(upd, router.owner_chat_id,
-                                 router.owner_user_id):
+        if not is_owner_callback(upd, getattr(router, "owner_chat_id", None),
+                                 getattr(router, "owner_user_id", None)):
             # Journaled, not silent: a refused tap is a command that
             # arrived and was not answered — the owner check is the
             # only gate on this path, so a wrong id reads as a
-            # journal line, never as "no new commands".
+            # journal line, never as "no new commands".  The data
+            # echo is redacted: a forged payload can carry a
+            # token shape into the journal.
             _q = query
             _from = (_q.get("from") or {}).get("id") \
                 if isinstance(_q.get("from"), dict) else None
-            _data = str(_q.get("data") or "")[:40]
+            _data = _redact_text(str(_q.get("data") or ""))[:40]
             self.journal.log_note(
                 "mt5: callback tap refused (not owner): sender "
                 f"{_from} data {_data!r}")
@@ -36001,19 +36103,63 @@ class MT5Runner:
         chat = msg.get("chat") or {}
         if not isinstance(chat, dict):
             chat = {}
-        _from = query.get("from")
-        chat_id = chat.get("id") or (
-            _from.get("id") if isinstance(_from, dict) else None)
-        message_id = msg.get("message_id")
+        chat_id = _valid_tg_id(chat.get("id"))
+        _owner_dm = effective_owner_gate(
+            getattr(router, "owner_chat_id", None), getattr(router, "owner_user_id", None))[1]
+        target = _owner_dm or chat_id
+        in_dm = _owner_dm is not None and chat_id == _owner_dm
+        _mid = msg.get("message_id")
+        message_id = _mid if isinstance(_mid, int) \
+            and not isinstance(_mid, bool) and _mid > 0 else None
+
+        def _deliver(result, command=None, fallback_markup=None,
+                     page=0):
+            """Edit in place in the DM; anywhere else, send fresh
+            to the DM (a group edit would publish the render)."""
+            if in_dm and message_id is not None \
+                    and result.document is None \
+                    and result.photo is None:
+                return self._edit_command_result(
+                    chat_id, message_id, result, command=command,
+                    page=page, fallback_markup=fallback_markup)
+            if fallback_markup is not None \
+                    and getattr(result, "reply_markup", None) is None:
+                try:
+                    result = _dc_replace(
+                        result, reply_markup=fallback_markup)
+                except Exception:  # noqa: BLE001, S110 — best-effort
+                    pass
+            self._reply_command(result, command=command,
+                                chat_id=target)
+            return None
+
+        def _deliver_text(text, markup=None):
+            if in_dm and message_id is not None:
+                payload = {"chat_id": chat_id,
+                           "message_id": message_id, "text": text}
+                if markup:
+                    payload["reply_markup"] = _json.dumps(markup)
+                self._tg_api("editMessageText", payload)
+            elif target is not None:
+                payload = {"chat_id": target, "text": text}
+                if markup:
+                    payload["reply_markup"] = _json.dumps(markup)
+                self._tg_api("sendMessage", payload)
+
         try:
-            if action in ("pause", "resume", "trim", "cancel_pending"):
+            if action in ("pause", "resume", "trim",
+                          "cancel_pending"):
+                if target is None:
+                    _answer("cannot deliver confirmation")
+                    return
                 labels = {"pause": "⏸ Pause engine",
                           "resume": "▶ Resume engine",
                           "trim": "✂️ Trim top layer",
-                          "cancel_pending": "❌ Cancel ALL pending orders"}
+                          "cancel_pending":
+                              "❌ Cancel ALL pending orders"}
                 token = self.request_confirm(action)
                 self._tg_api("sendMessage", {
-                    "chat_id": chat_id,
+                    "chat_id": target,
                     "text": f"{labels[action]} — tap Confirm to act, "
                             f"Cancel to abort.",
                     "reply_markup": _json.dumps(
@@ -36023,46 +36169,33 @@ class MT5Runner:
             if action == "confirm":
                 ok, text = self.confirm_pending(
                     arg or "", stats if stats is not None else {})
-                if message_id is not None:
-                    self._tg_api("editMessageText", {
-                        "chat_id": chat_id, "message_id": message_id,
-                        "text": text,
-                        "reply_markup": _json.dumps(
-                            mt5_control_keyboard())})
+                _deliver_text(text, mt5_control_keyboard())
                 _answer(text)
                 return
             if action == "cancel":
                 text = self.cancel_confirm(arg or "")
-                if message_id is not None:
-                    self._tg_api("editMessageText", {
-                        "chat_id": chat_id, "message_id": message_id,
-                        "text": text})
+                _deliver_text(text)
                 _answer(text)
                 return
             if action in ("refresh", "status"):
                 from .mt5_commands import _mt5_status
                 result = _mt5_status(self._command_context(), [])
-                if message_id is not None:
-                    self._edit_command_result(
-                        chat_id, message_id, result,
-                        command="/status",
-                        fallback_markup=mt5_control_keyboard())
+                _deliver(result, command="/status",
+                         fallback_markup=mt5_control_keyboard())
                 _answer("refreshed")
                 return
             if action == "config":
                 from .mt5_commands import _mt5_config
                 result = _mt5_config(self._command_context(), [])
-                if message_id is not None:
-                    self._edit_command_result(
-                        chat_id, message_id, result,
-                        command="/config",
-                        fallback_markup=mt5_control_keyboard())
+                _deliver(result, command="/config",
+                         fallback_markup=mt5_control_keyboard())
                 _answer("config")
                 return
             if action in ("assess_all", "health", "forecast_train"):
-                # Read-only navigation: re-render in place for text,
-                # send as a new message for documents (a document
-                # cannot edit a message in place).
+                if action == "forecast_train" and not \
+                        self._claim_write_tap("mt5:forecast_train"):
+                    _answer("already started — duplicate tap ignored")
+                    return
                 from .mt5_commands import (
                     _mt5_assess, _mt5_forecast_train, _mt5_health)
                 _nav = {
@@ -36077,30 +36210,16 @@ class MT5Runner:
                 _nav_cmd = {"assess_all": "/assess all",
                             "health": "/health",
                             "forecast_train": "/forecast_train"}[action]
-                if result.document is not None or \
-                        result.photo is not None:
-                    self._reply_command(result, command=_nav_cmd,
-                                        chat_id=chat_id)
-                elif message_id is not None:
-                    self._edit_command_result(
-                        chat_id, message_id, result,
-                        command=_nav_cmd,
-                        fallback_markup=mt5_nav_keyboard())
+                _deliver(result, command=_nav_cmd,
+                         fallback_markup=mt5_nav_keyboard())
                 _answer(action.replace("_", " "))
                 return
             if action == "cmd":
                 # Generic next-button routing: the button payload
                 # is the typed command itself (``mt5:cmd:/pending``).
-                # Dispatch through the same registry typed
-                # commands use; re-render in place for text,
-                # new message for documents (cannot edit in
-                # place).  Results without a keyboard fall back
-                # to a bare Back row so navigation never strands.
                 cmd_text = (arg or "").strip()
-                if not cmd_text.startswith("/"):
-                    _answer("unknown button")
-                    return
-                parts = cmd_text[1:].split()
+                parts = cmd_text[1:].split() \
+                    if cmd_text.startswith("/") else []
                 if not parts:
                     _answer("unknown button")
                     return
@@ -36109,41 +36228,34 @@ class MT5Runner:
                 if entry is None:
                     _answer("unknown button")
                     return
+                _staging = {"/pause", "/resume", "/trim",
+                            "/cancel_pending", "/set"}
+                if "/" + parts[0] in _WRITE_COMMANDS \
+                        and "/" + parts[0] not in _staging \
+                        and not self._claim_write_tap(
+                            f"mt5:cmd:{cmd_text}"):
+                    _answer("already running/done — duplicate tap "
+                            "ignored; type the command to re-run")
+                    return
                 result = entry[1](self._command_context(), parts[1:])
-                if result.document is not None or \
-                        result.photo is not None:
-                    # A photo/document cannot edit a text message
-                    # in place — send it (the /desk button shape;
-                    # editing result.text=None showed nothing).
-                    self._reply_command(result, command=cmd_text,
-                                        chat_id=chat_id)
-                elif message_id is not None:
-                    self._edit_command_result(
-                        chat_id, message_id, result,
-                        command=cmd_text,
-                        fallback_markup=mt5_back_keyboard())
+                _deliver(result, command=cmd_text,
+                         fallback_markup=mt5_back_keyboard())
                 _answer(parts[0].replace("_", " "))
                 return
             if action == "page":
                 # Live-page tap (mt5:page:<command>:<n>).  Cache
-                # first: a tap within the window edits the cached
-                # pages — the handler (and its runner calls) never
-                # runs, so the poller thread never blocks behind a
-                # status render.  A miss rebuilds exactly as
-                # before, so a tap works after a restart and always
-                # shows fresh data then.  An unknown command
-                # answers honestly with no edit; a page past the
-                # end clamps to the hub.
+                # first.  A cache miss re-renders READ commands
+                # only: a page tap is navigation, never execution
+                # intent — re-running /harvest or /export_all
+                # because a page expired duplicated the job (tg4b).
                 cmd_text, _, page_s = (arg or "").rpartition(":")
                 try:
                     page = int(page_s)
                 except (TypeError, ValueError):
                     page = 0
                 cmd_text = (cmd_text or "").strip()
-                if not cmd_text.startswith("/"):
-                    _answer("unknown button")
-                    return
-                parts = cmd_text[1:].split()
+                parts = cmd_text[1:].split() \
+                    if cmd_text.startswith("/") else []
                 if not parts:
                     _answer("unknown button")
                     return
@@ -36151,9 +36263,22 @@ class MT5Runner:
                 if pages:
                     page = page if 0 <= page < len(pages) else 0
                     view = pages[page]
-                    if message_id is not None:
-                        self._edit_live_page(chat_id, message_id, view)
+                    if in_dm and message_id is not None:
+                        self._edit_live_page(
+                            chat_id, message_id, view)
+                    elif target is not None:
+                        payload = {"chat_id": target,
+                                   "text": view.html,
+                                   "parse_mode": "HTML"}
+                        if view.reply_markup:
+                            payload["reply_markup"] = _json.dumps(
+                                view.reply_markup)
+                        self._tg_api("sendMessage", payload)
                     _answer(view.title or "refreshed")
+                    return
+                if "/" + parts[0] in _WRITE_COMMANDS:
+                    _answer("page expired — send the command again "
+                            "to re-run it")
                     return
                 from .mt5_commands import MT5_COMMANDS as _MT5_REG
                 entry = _MT5_REG.get("/" + parts[0])
@@ -36161,21 +36286,13 @@ class MT5Runner:
                     _answer("unknown button")
                     return
                 result = entry[1](self._command_context(), parts[1:])
-                if result.document is not None or \
-                        result.photo is not None:
-                    self._reply_command(result, command=cmd_text,
-                                        chat_id=chat_id)
-                elif message_id is not None:
-                    title = self._edit_command_result(
-                        chat_id, message_id, result,
-                        command=cmd_text, page=page,
-                        fallback_markup=mt5_back_keyboard())
-                    _answer(title or "refreshed")
-                    return
-                _answer("refreshed")
+                title = _deliver(
+                    result, command=cmd_text, page=page,
+                    fallback_markup=mt5_back_keyboard())
+                _answer(title or "refreshed")
                 return
             _answer("unknown button")
         except Exception as exc:  # noqa: BLE001 — callback handler logs and continues
             self.journal.log_note(
-                f"mt5: callback handling failed: {exc}")
+                f"mt5: callback handling failed: {_safe_exc(exc)}")
             _answer("button failed — try the command again")

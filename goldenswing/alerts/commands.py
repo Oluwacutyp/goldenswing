@@ -223,7 +223,8 @@ def _clean_reply_markup(markup) -> dict | None:
                 text = btn.get("text")
                 if not isinstance(text, str) or not text.strip():
                     continue
-                clean_btn = {"text": _bounded_clean(text, 64)}
+                clean_btn = {"text": _redact_text(
+                    _bounded_clean(text, 64))}
                 if btn.get("style") in ("danger", "primary", "success"):
                     clean_btn["style"] = btn["style"]
                 clean_row.append(clean_btn)
@@ -258,7 +259,10 @@ def _clean_reply_markup(markup) -> dict | None:
                     continue
             except UnicodeEncodeError:
                 continue
-            clean_btn = {"text": _bounded_clean(text, 64),
+            if _redact_text(data) != data:
+                continue      # a secret shape never rides a button
+            clean_btn = {"text": _redact_text(
+                             _bounded_clean(text, 64)),
                          "callback_data": data}
             style = btn.get("style")
             if style in ("danger", "primary", "success"):
@@ -292,7 +296,8 @@ class CommandResult:
                 f"invalid text ({type(self.text).__name__})")
             self.text = None
         if isinstance(self.text, str):
-            self.text = _bounded_clean(self.text, _RESULT_TEXT_MAX)
+            self.text = _redact_text(
+                _bounded_clean(self.text, _RESULT_TEXT_MAX))
             if not self.text.strip():
                 self.text = None
         if self.caption is not None \
@@ -301,8 +306,8 @@ class CommandResult:
                 f"invalid caption ({type(self.caption).__name__})")
             self.caption = None
         if isinstance(self.caption, str):
-            self.caption = _bounded_clean(
-                self.caption, _RESULT_CAPTION_MAX)
+            self.caption = _redact_text(_bounded_clean(
+                self.caption, _RESULT_CAPTION_MAX))
             if not self.caption.strip():
                 self.caption = None
         if self.document is not None:
@@ -913,6 +918,30 @@ _READ_ONLY_COMMANDS = frozenset({
 })
 
 
+#: Public aliases for the MT5 runner's ack/busy/callback routing —
+#: one classification, shared, never re-derived at a call site.
+PUBLIC_COMMANDS = _PUBLIC_COMMANDS
+READ_ONLY_COMMANDS = _READ_ONLY_COMMANDS
+
+
+def is_owner_message(update, owner_chat_id, owner_user_id=None) -> bool:
+    """Public owner gate for a message update (see _is_owner)."""
+    return _is_owner(update, owner_chat_id, owner_user_id)
+
+
+def reply_chat_for_command(name, chat_id, owner_chat_id,
+                           owner_user_id=None):
+    """Where a command reply may land: public navigation stays in
+    the asking chat; everything else goes to the owner's DM when
+    his id is known (the router's routing, shared with ack/busy/
+    callback paths so they cannot leak around it)."""
+    if name in _PUBLIC_COMMANDS:
+        return chat_id
+    _chat, user, _source = effective_owner_gate(
+        owner_chat_id, owner_user_id)
+    return user if user is not None else chat_id
+
+
 class CommandRouter:
     """Parse + gate + dispatch one raw getUpdates update.
 
@@ -1082,12 +1111,8 @@ class CommandRouter:
         # owner's DM when his id is known (explicit user id, else
         # a positive owner chat id IS his DM).  Unknown owner id
         # keeps the asking chat — there is nowhere safer known.
-        reply_chat = chat_id
-        if name not in _PUBLIC_COMMANDS:
-            _chat, _user, _source = effective_owner_gate(
-                self.owner_chat_id, self.owner_user_id)
-            if _user is not None:
-                reply_chat = _user
+        reply_chat = reply_chat_for_command(
+            name, chat_id, self.owner_chat_id, self.owner_user_id)
         entry = self._registry_entry(name)
         if entry is None:
             # Echo bounded + sendable + redacted: a 5k-char /

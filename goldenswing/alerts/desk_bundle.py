@@ -63,17 +63,27 @@ MAX_PNG_DIMENSION = 8192
 MAX_PNG_PIXELS = 40_000_000
 
 
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_PNG_BIT_DEPTHS = {0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8},
+                   4: {8, 16}, 6: {8, 16}}
+
+
 def _valid_png(png: bytes) -> bool:
-    """Structural PNG: signature, IHDR first (13 bytes, sane
-    dimensions, good CRC), at least one IDAT (image data — a
-    header-only shell is not a card), chunk lengths inside the
-    buffer, and IEND exactly at the end — no trailing payload.
-    A magic prefix on junk is not a card."""
+    """Structural PNG: signature, ONE IHDR first (13 bytes, sane
+    dimensions/fields, good CRC), contiguous IDAT whose zlib
+    stream decompresses to exactly the scanlines IHDR promises
+    (filter bytes valid), and IEND exactly at the end — no
+    trailing payload.  A magic prefix, a duplicate IHDR, or
+    CRC-correct junk IDAT is not a card."""
     if len(png) < 8 + 25 + 12 or not png.startswith(_PNG_MAGIC):
         return False
     pos = 8
     first = True
     seen_idat = False
+    idat_done = False
+    seen_plte = False
+    idat = bytearray()
+    width = height = bit_depth = color_type = interlace = 0
     while pos + 12 <= len(png):
         (length,) = struct.unpack(">I", png[pos:pos + 4])
         kind = png[pos + 4:pos + 8]
@@ -88,20 +98,76 @@ def _valid_png(png: bytes) -> bool:
             if kind != b"IHDR" or length != 13:
                 return False
             width, height = struct.unpack(">II", data[:8])
+            bit_depth, color_type = data[8], data[9]
+            compression, filter_method, interlace = data[10:13]
             if width == 0 or height == 0 \
                     or width > MAX_PNG_DIMENSION \
                     or height > MAX_PNG_DIMENSION \
-                    or width * height > MAX_PNG_PIXELS:
+                    or width * height > MAX_PNG_PIXELS \
+                    or color_type not in _PNG_CHANNELS \
+                    or bit_depth not in _PNG_BIT_DEPTHS[color_type] \
+                    or compression != 0 or filter_method != 0 \
+                    or interlace not in (0, 1):
                 return False
             first = False
+        elif kind == b"IHDR":
+            return False            # exactly one IHDR, first
+        if kind == b"PLTE":
+            if seen_idat or color_type in (0, 4) or length % 3:
+                return False
+            seen_plte = True
         if kind == b"IDAT":
-            if length == 0:
+            if length == 0 or idat_done:
                 return False
             seen_idat = True
+            idat.extend(data)
+        elif seen_idat and kind != b"IEND":
+            idat_done = True        # IDAT chunks are contiguous
+            return False
         if kind == b"IEND":
-            return seen_idat and length == 0 and end == len(png)
+            if not seen_idat or length != 0 or end != len(png):
+                return False
+            if color_type == 3 and not seen_plte:
+                return False
+            return _valid_idat(bytes(idat), width, height,
+                               bit_depth, color_type, interlace)
         pos = end
     return False
+
+
+def _valid_idat(idat: bytes, width: int, height: int,
+                bit_depth: int, color_type: int,
+                interlace: int) -> bool:
+    """The IDAT zlib stream must decode to exactly the promised
+    scanlines (Adam7 passes when interlaced), each row opening
+    with a real filter byte 0-4, with nothing left over."""
+    bits_per_pixel = _PNG_CHANNELS[color_type] * bit_depth
+    if interlace:
+        passes = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+                  (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2),
+                  (0, 1, 1, 2))
+    else:
+        passes = ((0, 0, 1, 1),)
+    rows = []
+    for x0, y0, dx, dy in passes:
+        pw = max(0, (width - x0 + dx - 1) // dx)
+        ph = max(0, (height - y0 + dy - 1) // dy)
+        if pw and ph:
+            rows.extend([1 + (pw * bits_per_pixel + 7) // 8] * ph)
+    expected = sum(rows)
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(idat, expected + 1)
+    except zlib.error:
+        return False
+    if len(raw) != expected or not decomp.eof or decomp.unused_data:
+        return False
+    offset = 0
+    for row_len in rows:
+        if raw[offset] > 4:
+            return False
+        offset += row_len
+    return True
 
 
 def _valid_day(day) -> str:
@@ -192,7 +258,11 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             f"desk bundle caption exceeds {MAX_CAPTION_CHARS} chars")
     # Surrogates/controls dropped so caption.txt, the family
     # manifest and the returned dict all carry the same clean text.
-    caption = clean_multiline_text(caption)
+    # Caption is DATA crossing to Devon's draft queue: span
+    # markers are neutralised so it cannot inject bold/code
+    # into whatever renders it there.
+    caption = clean_multiline_text(caption).replace(
+        "`", "'").replace("**", "* *")
     if not caption.strip():
         raise ValueError("desk bundle caption is empty")
     if stats is not None and not isinstance(stats, dict):
@@ -231,6 +301,16 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     win_rate = _stat_num(stats.get("win_rate"))
     if win_rate is not None and not 0.0 <= win_rate <= 100.0:
         win_rate = None
+    pnl = _stat_num(stats.get("pnl"))
+    equity = _stat_num(stats.get("equity"))
+    if equity is not None and equity < 0:
+        equity = None
+    trades = _stat_count(stats.get("trades"))
+    if trades == 0:
+        # No closed trades cannot carry a PnL or a win rate.
+        if pnl not in (None, 0.0):
+            pnl = None
+        win_rate = None
     currency = stats.get("currency")
     family = {
         "bundle": "goldenswing desk card",
@@ -238,12 +318,12 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         "exported_utc": datetime.now(timezone.utc).isoformat(),
         "caption": caption,
         "stats": {
-            "pnl": _stat_num(stats.get("pnl")),
+            "pnl": pnl,
             "currency": (single_line_text(currency, "", 16)
                          or None),
-            "trades": _stat_count(stats.get("trades")),
+            "trades": trades,
             "win_rate": win_rate,
-            "equity": _stat_num(stats.get("equity")),
+            "equity": equity,
             # Unknown halted is None, never a fabricated False
             # ("not halted" is a claim; absent data cannot make it).
             "halted": (stats.get("halted")
