@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import html
 import math
+from datetime import date
+from itertools import islice
 
 from .safe_json import dumps_strict
 
@@ -110,6 +112,25 @@ def _rate(value):
     return v if v is not None and 0.0 <= v <= 1.0 else None
 
 
+#: The ledger caps one trade at 1e6R, so a mean beyond that is
+#: corrupt, never a verdict (1e12R rendered as fact).
+MAX_ABS_EXPECTANCY = 1e6
+
+
+def _expectancy(value):
+    v = _num(value, None)
+    return v if v is not None and abs(v) <= MAX_ABS_EXPECTANCY else None
+
+
+def _label(value):
+    """A split name or None: junk labels (None/True/huge int —
+    str(10**5000) crashed) are unnamed rows, never rendered."""
+    if not isinstance(value, str):
+        return None
+    label = value.strip()[:128]
+    return label or None
+
+
 def _cls(v: float) -> str:
     return "up" if v > 0 else "down" if v < 0 else ""
 
@@ -117,17 +138,23 @@ def _cls(v: float) -> str:
 def _split_table(title: str, split) -> str:
     if not isinstance(split, dict):
         return ""
-    rows = [(k, v) for k, v in sorted(
-        split.items(), key=lambda kv: str(kv[0])[:128])
-        if isinstance(v, dict) and _count_or_none(v.get("closed"))]
-    rows = rows[:500]  # flood bound on rendered labels
+    # Scan-bounded: sorting a flood split was unbounded work.
+    rows = [(_label(k), v) for k, v in islice(split.items(), 5000)
+            if isinstance(v, dict)
+            and _count_or_none(v.get("closed"))]
+    rows = sorted((r for r in rows if r[0] is not None),
+                  key=lambda kv: kv[0])[:500]
     if not rows:
         return ""
     def _row(k, v):
-        exp = _num(v.get("expectancy"), None)
+        exp = _expectancy(v.get("expectancy"))
         win = _rate(v.get("win_rate"))
+        if exp is not None and win is not None and (
+                (win == 0.0 and exp > 0)
+                or (win == 1.0 and exp < 0)):
+            exp = win = None  # impossible pair, never dressed
         return (
-            f"<tr><td>{html.escape(str(k)[:128])}</td>"
+            f"<tr><td>{html.escape(k)}</td>"
             f"<td>{_count_or_none(v.get('closed'))}</td>"
             f"<td class='{_cls(exp or 0.0)}'>"
             f"{'—' if exp is None else f'{exp:+.3f}R'}</td>"
@@ -139,24 +166,36 @@ def _split_table(title: str, split) -> str:
             f"</tr>{body}</table>")
 
 
-def _payload(obj, depth=0):
-    """Bounded strict-JSON payload: huge ints/strings/labels
-    flood-capped before embedding."""
-    if depth > 8:
+def _payload(obj, depth=0, _budget=None):
+    """Bounded strict-JSON payload: huge ints/strings/labels and
+    branching floods (1000x1000 nested rendered 4.9MB) are capped
+    by a total node budget before embedding."""
+    if _budget is None:
+        _budget = [5000]
+    if depth > 8 or _budget[0] <= 0:
         return None
+    _budget[0] -= 1
     if isinstance(obj, bool) or obj is None:
         return obj
     if isinstance(obj, int):
-        return obj if abs(obj) <= 10 ** 15 else None
+        return obj if abs(obj) <= 10 ** 9 else None
     if isinstance(obj, float):
-        return obj if math.isfinite(obj) and abs(obj) <= 1e15 else None
+        return obj if math.isfinite(obj) and abs(obj) <= 1e9 else None
     if isinstance(obj, str):
         return obj[:512]
     if isinstance(obj, dict):
-        return {str(k)[:128]: _payload(v, depth + 1)
-                for k, v in list(obj.items())[:1000]}
+        out = {}
+        for k, v in islice(obj.items(), 1000):
+            key = _label(k) if isinstance(k, str) else (
+                str(k) if isinstance(k, int)
+                and not isinstance(k, bool)
+                and abs(k) <= 10 ** 9 else None)
+            if key is not None and key not in out:
+                out[key] = _payload(v, depth + 1, _budget)
+        return out
     if isinstance(obj, (list, tuple)):
-        return [_payload(v, depth + 1) for v in obj[:1000]]
+        return [_payload(v, depth + 1, _budget)
+                for v in obj[:1000]]
     return None
 
 
@@ -165,7 +204,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     if not isinstance(stats, dict):
         stats = {}
     closed = _count_or_none(stats.get("closed"))
-    exp = _num(stats.get("expectancy"), None)
+    exp = _expectancy(stats.get("expectancy"))
     # Contradiction check: readable numbers that cannot all be
     # true (closed=0 beside a playbook split closing 3 and a
     # +1.5R expectancy; proposed > evaluated; participation
@@ -191,18 +230,66 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     if closed == 0 and exp not in (None, 0.0):
         contradictions.append(
             "expectancy with no closed trades")
+    if closed is not None and proposed is not None \
+            and closed > proposed:
+        contradictions.append("closed exceeds proposed")
+    if closed is not None and evaluated is not None \
+            and closed > evaluated:
+        contradictions.append("closed exceeds evaluated")
+    if part not in (None, 0.0) and (not evaluated
+                                    or proposed is None):
+        contradictions.append(
+            "participation without its counts")
+    win_rate = _rate(stats.get("win_rate"))
+    if closed and win_rate is not None and exp is not None and (
+            (win_rate == 0.0 and exp > 0)
+            or (win_rate == 1.0 and exp < 0)):
+        contradictions.append(
+            "win rate and expectancy disagree in sign")
+    if closed is None and exp not in (None, 0.0) and stats:
+        contradictions.append(
+            "expectancy without a closed count")
     for split_key in ("by_risk_class", "by_playbook"):
         split = stats.get(split_key)
         if closed is None or not isinstance(split, dict) or not split:
             continue
-        counts = [_count_or_none(v.get("closed"))
-                  for v in split.values() if isinstance(v, dict)]
+        rows = [v for v in islice(split.values(), 5000)
+                if isinstance(v, dict)]
+        counts = [_count_or_none(v.get("closed")) for v in rows]
+        readable = [c for c in counts if c is not None]
         # A split may be partial (sum < closed is a shown
-        # subset); sum > closed cannot be true at all.
-        if counts and all(c is not None for c in counts) \
-                and sum(counts) > closed:
+        # subset); sum > closed cannot be true at all — even
+        # when some rows are unreadable.
+        if readable and sum(readable) > closed:
             contradictions.append(
                 f"{split_key} closed sum disagrees with closed")
+            continue
+        # A complete split's weighted expectancy IS the desk
+        # expectancy; a split row with no wins cannot average
+        # positive (nor all wins negative).
+        complete = (readable and len(readable) == len(counts)
+                    and sum(readable) == closed and closed > 0)
+        weighted = 0.0
+        for v, c in zip(rows, counts):
+            if not c:
+                continue
+            e = _expectancy(v.get("expectancy"))
+            w = _rate(v.get("win_rate"))
+            if e is not None and w is not None and (
+                    (w == 0.0 and e > 0) or (w == 1.0 and e < 0)):
+                contradictions.append(
+                    f"{split_key} win rate and expectancy "
+                    f"disagree in sign")
+                break
+            if complete and e is not None:
+                weighted += c * e
+            elif complete:
+                complete = False
+        if complete and exp is not None and abs(
+                weighted / closed - exp) > 0.01:
+            contradictions.append(
+                f"{split_key} expectancy disagrees with "
+                f"desk expectancy")
     if contradictions:
         verdict = ("Desk stats contradict themselves ("
                    + "; ".join(contradictions)
@@ -231,10 +318,14 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         v = _count_or_none(stats.get(key))
         return "—" if v is None else f"{v}"
 
+    part_ok = part is not None and (
+        (evaluated and proposed is not None
+         and abs(part - proposed / evaluated) <= 0.01)
+        or (part == 0.0 and not evaluated))
     kpis = [
         ("Evaluated", _kpi_count("evaluated")),
         ("Proposed", _kpi_count("proposed")),
-        ("Participation", "—" if part is None else f"{part:.0%}"),
+        ("Participation", f"{part:.0%}" if part_ok else "—"),
         ("Closed", "—" if closed is None else f"{closed}"),
         ("Missed", _kpi_count("missed")),
         ("Justified", _kpi_count("justified")),
@@ -250,8 +341,17 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                        stats.get("by_playbook") or {}))
     payload = html.escape(dumps_strict(
         _payload(stats), sort_keys=True))
-    day_line = (f" · {html.escape(str(day)[:64])}"
-                if day else "")
+    # Only a real past/present calendar day rides the brand:
+    # "LIVE"/True/a future date dressed stale stats as current.
+    day_ok = ""
+    if isinstance(day, str):
+        try:
+            parsed = date.fromisoformat(day.strip())
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed <= date.today():
+            day_ok = parsed.isoformat()
+    day_line = f" · {day_ok}" if day_ok else ""
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

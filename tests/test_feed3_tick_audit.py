@@ -322,7 +322,9 @@ def test_webterminal_bars_contract():
     with pytest.raises(MT5Unavailable):
         corrupt.bars("H1", 5)  # all-corrupt never silently empty
     gen_feed = WebTerminalFeed(
-        _Client(iter(candles[:3])), "XAUUSDm")
+        # Latest bars: candles[:3] ends ~48h ago, a stale
+        # latest bar bars() now refuses (web4c).
+        _Client(iter(candles[-3:])), "XAUUSDm")
     assert len(gen_feed.bars("H1", 3)) == 3
     df_feed = WebTerminalFeed(_Client(pd.DataFrame({"a": [1]})),
                               "XAUUSDm")

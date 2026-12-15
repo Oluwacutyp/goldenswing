@@ -149,7 +149,15 @@ function setTheme(name){PAL=PALETTES[name];UP=PAL.UP;DN=PAL.DN;GOLD=PAL.GOLD;TXT
   document.body.dataset.theme=name;
   document.getElementById('theme-btn').textContent=name==='dark'?'Light theme':'Dark theme';draw();}
 let tf='H1',bars=[],sessions=[],studies=null,status=null,structure=null,mtf=null;
-let start=0,end=0,hover=-1,dragX=null,before=null,xDiv=1;
+let start=0,end=0,hover=-1,dragX=null,before=null,xDiv=1,loadSeq=0;
+async function fetchT(url,opts){const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(),10000);
+  try{return await fetch(url,Object.assign({},opts,{signal:ctl.signal}));}
+  finally{clearTimeout(timer);}}
+function cleanBars(rows){return arr(rows).filter(b=>Array.isArray(b)&&b.length>=5
+  &&typeof b[0]==='string'&&fin(b[1])&&fin(b[2])&&fin(b[3])&&fin(b[4])
+  &&b[1]>0&&b[2]>=Math.max(b[1],b[4])&&b[3]<=Math.min(b[1],b[4])&&b[3]>0)
+  .slice(-500);}
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -217,10 +225,10 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
     if(ov('ov-vol')&&vol&&vol.regime==='expansion'&&vol.run_start_bar!=null){
       const a=Math.max(vol.run_start_bar,lo),b=hi;
       if(b>a){ctx.fillStyle='rgba(239,83,80,0.06)';ctx.fillRect(X(a)-W/(2*n2),0,(b-a)*W/n2,priceH);}}
-    if(ov('ov-srange')&&structure.session_range&&structure.session_range.prior){
+    if(ov('ov-srange')&&structure.session_range&&structure.session_range.prior&&fin(structure.session_range.prior.top)&&fin(structure.session_range.prior.bottom)){
       const r=structure.session_range.prior;
       ctx.fillStyle='rgba(37,99,235,0.18)';ctx.fillRect(0,Y(r.top),W,Y(r.bottom)-Y(r.top));
-      lab(r.label+' '+fmt(r.bottom)+' – '+fmt(r.top),Y(r.top)+14,'#1a5fd7',true);}
+      lab((r.label||'session range')+' '+fmt(r.bottom)+' – '+fmt(r.top),Y(r.top)+14,'#1a5fd7',true);}
     if(ov('ov-fvg')){arr(structure.fvgs).forEach(g=>{if(!g||!fin(g.top)||!fin(g.bottom))return;
       const a=Math.max(g.created_bar,lo),b=Math.min(g.mitigated_bar!=null?g.mitigated_bar:hi-1,hi-1);
       if(b<a)return;
@@ -231,13 +239,13 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
       ctx.beginPath();ctx.moveTo(0,Y(l.high));ctx.lineTo(W,Y(l.high));ctx.stroke();
       ctx.strokeStyle='#555555';
       ctx.beginPath();ctx.moveTo(0,Y(l.low));ctx.lineTo(W,Y(l.low));ctx.stroke();ctx.setLineDash([]);
-      lab(l.label_high+' '+fmt(l.high),Y(l.high)-3,TXT);
-      lab(l.label_low+' '+fmt(l.low),Y(l.low)+13,TXT);});}
+      lab((l.label_high||'session high')+' '+fmt(l.high),Y(l.high)-3,TXT);
+      lab((l.label_low||'session low')+' '+fmt(l.low),Y(l.low)+13,TXT);});}
     if(ov('ov-swings')){arr(structure.swings).forEach(s=>{if(!s||!fin(s.price))return;
       const x=s.bar;if(x<lo||x>=hi)return;
       const above=s.kind==='high';
       ctx.fillStyle=TXT;ctx.beginPath();ctx.arc(X(x),Y(s.price),3,0,7);ctx.fill();
-      ctx.font='11px monospace';ctx.fillText(s.label,X(x)-8,Y(s.price)+(above?-8:16));});}
+      ctx.font='11px monospace';ctx.fillText(s.label||'',X(x)-8,Y(s.price)+(above?-8:16));});}
     if(ov('ov-breaks')){arr(structure.breaks).forEach(b=>{if(!b||!fin(b.level))return;
       const x=b.bar;if(x<lo||x>=hi)return;
       const up=b.direction>0;
@@ -269,7 +277,7 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
       ctx.fillStyle='#2e7d32';ctx.font='bold 13px monospace';
       ctx.fillText('$',Math.min(last.x+4,W-20),last.y-6);
       ctx.fillStyle=TXT;ctx.font='11px monospace';
-      ctx.fillText(p.target_label+' '+fmt(p.target_price),Math.max(8,Math.min(last.x-140,W-170)),last.y+16);}}}
+      ctx.fillText(fin(p.target_price)?((p.target_label||'target')+' '+fmt(p.target_price)):'',,Math.max(8,Math.min(last.x-140,W-170)),last.y+16);}}}
   if(hasVol){let vmax=0;for(let i=lo;i<hi;i++)vmax=Math.max(vmax,bars[i][5]||0);
     const vTop=priceH+6,vH=H-vTop-4;
     for(let i=lo;i<hi;i++){const b=bars[i];if(!b[5]||!vmax)continue;
@@ -303,13 +311,13 @@ function showFresh(){const el=document.getElementById('fresh');
   const s=(status.tfs&&typeof status.tfs==='object')?status.tfs[tf]:null;
   let hist='';
   if(before){hist=' · viewing up to '+esc(before.replace('T',' '))+' (historical)';}
-  if(!status.market_open){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
-  else if(!s||s.age_s==null||!isFinite(s.age_s)||!s.last_bar){
+  if(status.market_open!==true){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
+  else if(!s||s.age_s==null||!isFinite(s.age_s)||s.age_s<0||!s.last_bar){
     el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar unknown (age unknown)</span>'+hist;}
   else if(s.stale){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   else{el.innerHTML='<span class="live">LIVE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   const pv=document.getElementById('prov');
-  if(studies&&studies.signal){pv.textContent='Studies from latest signal '+studies.signal+' at '+studies.signal_time+'.';}
+  if(studies&&studies.signal){pv.textContent='Studies from latest signal '+studies.signal+(studies.signal_time?' at '+studies.signal_time:'')+'.';}
   else{pv.textContent='No signal studies yet — candles + sessions only.';}
   const ms=document.getElementById('missing');
   if(structure&&Array.isArray(structure.missing)&&structure.missing.length){
@@ -318,8 +326,8 @@ function showFresh(){const el=document.getElementById('fresh');
   const hist_el=document.getElementById('hist');
   if(before){hist_el.textContent='Historical view — bars up to '+before.replace('T',' ')+'. Structure measured on those bars only.';}
   else{hist_el.textContent='';}}
-function showMtf(){const el=document.getElementById('mtf');if(!mtf)return;
-  el.innerHTML='';
+function showMtf(){const el=document.getElementById('mtf');
+  el.innerHTML='';if(!mtf)return;
   Object.keys((mtf.tfs&&typeof mtf.tfs==='object')?mtf.tfs:{}).forEach(t=>{
     const s=mtf.tfs[t];const chip=document.createElement('span');
     chip.className='chip'+(t===tf?' on':'');
@@ -327,26 +335,39 @@ function showMtf(){const el=document.getElementById('mtf');if(!mtf)return;
     else{chip.innerHTML='<span class="t">'+esc(t)+'</span> · '+esc(s.trend)+' · '+esc(s.regime);}
     chip.addEventListener('click',()=>loadTF(t,false));
     el.appendChild(chip);});}
-async function loadTF(t,keepWin){tf=t;
+async function loadTF(t,keepWin){tf=t;const seq=++loadSeq;
   document.querySelectorAll('button.tf').forEach(b=>b.classList.toggle('on',b.dataset.tf===t));
   try{let url='/api/frames?tf='+t+'&overlays='+encodeURIComponent(overlayParam());
     if(before)url+='&before='+encodeURIComponent(before);
-    const r=await fetch(url);
-    if(!r.ok){document.getElementById('fresh').textContent='Engine returned '+r.status+' for '+t+'.';return;}
-    const d=await r.json();bars=arr(d.bars);sessions=arr(d.sessions);studies=(d.studies&&typeof d.studies==='object')?d.studies:null;structure=(d.structure&&typeof d.structure==='object')?d.structure:null;
+    const r=await fetchT(url);
+    // A slow response for a previous TF/overlay set must not
+    // overwrite the current one: its bars under the new TF's
+    // LIVE banner are stale data presented as current.
+    if(seq!==loadSeq)return;
+    if(!r.ok){bars=[];sessions=[];studies=null;structure=null;draw();
+      document.getElementById('fresh').textContent='Engine returned '+r.status+' for '+t+'.';return;}
+    const d=await r.json();if(seq!==loadSeq)return;
+    bars=cleanBars(d.bars);
+    sessions=arr(d.sessions).filter(s=>Array.isArray(s)&&fin(s[0])&&fin(s[1]));
+    studies=(d.studies&&typeof d.studies==='object')?d.studies:null;structure=(d.structure&&typeof d.structure==='object')?d.structure:null;
     if(!keepWin)resetWin();draw();showFresh();}
-  catch(e){document.getElementById('fresh').textContent='Cannot reach the engine: '+e;}}
+  catch(e){if(seq!==loadSeq)return;
+    bars=[];sessions=[];studies=null;structure=null;draw();
+    document.getElementById('fresh').textContent='Cannot reach the engine.';}}
 async function showDivergences(){
   const box=document.getElementById('divergences');
-  let rows=[];
-  try{const r=await fetch('/api/divergences');
+  let rows=[],total=0,truncated=false;
+  try{const r=await fetchT('/api/divergences');
     if(!r.ok){box.style.display='none';return;}
-    rows=(await r.json()).divergences||[];}
+    const d=await r.json();
+    rows=arr(d.divergences).filter(x=>x&&typeof x==='object'
+      &&typeof x.trade_id==='string').slice(0,500);
+    total=fin(d.total)?d.total:rows.length;truncated=d.truncated===true;}
   catch(e){box.style.display='none';return;}
   if(!rows.length){box.style.display='none';box.innerHTML='';return;}
   box.style.display='block';box.innerHTML='';
   const title=document.createElement('div');title.className='dtitle';
-  title.textContent='⚠ '+rows.length+' divergence(s) need review — journal and broker disagree; entries stay blocked until cleared.';
+  title.textContent='⚠ '+total+' divergence(s) need review'+(truncated?' (showing first '+rows.length+')':'')+' — journal and broker disagree; entries stay blocked until cleared.';
   box.appendChild(title);
   rows.forEach(d=>{
     const row=document.createElement('div');row.className='drow';
@@ -357,7 +378,7 @@ async function showDivergences(){
     const reason=document.createElement('input');
     reason.placeholder='What did you do? (reason)';reason.size=34;
     const token=document.createElement('input');
-    token.type='password';token.placeholder='Dashboard token';token.size=16;
+    token.type='password';token.placeholder='Dashboard token';token.size=16;token.autocomplete='off';
     const btn=document.createElement('button');btn.textContent='Resolve';
     const msg=document.createElement('span');
     btn.addEventListener('click',async()=>{
@@ -365,7 +386,7 @@ async function showDivergences(){
         msg.className='derr';msg.textContent='Reason and token are required.';return;}
       btn.disabled=true;btn.textContent='Resolving…';msg.textContent='';
       try{
-        const r=await fetch('/api/divergences/resolve',{method:'POST',
+        const r=await fetchT('/api/divergences/resolve',{method:'POST',
           headers:{'Content-Type':'application/json',
                    'Authorization':'Bearer '+token.value.trim()},
           body:JSON.stringify({trade_id:d.trade_id,
@@ -385,12 +406,16 @@ async function showDivergences(){
     row.append(note,reason,token,btn,msg);box.appendChild(row);});
 }
 async function poll(){showDivergences();
-  try{const r=await fetch('/api/status');
-    if(r.ok){status=await r.json();showFresh();}}
-  catch(e){}
-  try{const r=await fetch('/api/mtf');
-    if(r.ok){mtf=await r.json();showMtf();}}
-  catch(e){}
+  // A failed status poll must not freeze the last LIVE age on
+  // screen forever: unreachable is stale, named.
+  try{const r=await fetchT('/api/status');
+    if(r.ok){status=await r.json();showFresh();}
+    else{status=null;document.getElementById('fresh').innerHTML='<span class="stale">STALE · engine status unavailable</span>';}}
+  catch(e){status=null;document.getElementById('fresh').innerHTML='<span class="stale">STALE · cannot reach the engine</span>';}
+  try{const r=await fetchT('/api/mtf');
+    if(r.ok){mtf=await r.json();showMtf();}
+    else{mtf=null;showMtf();}}
+  catch(e){mtf=null;showMtf();}
   loadTF(tf,true);}
 document.querySelectorAll('button.tf').forEach(b=>b.addEventListener('click',()=>loadTF(b.dataset.tf,false)));
 ['ov-sess','ov-nearby','ov-fib','ov-prem','ov-zone','ov-slevels','ov-srange','ov-swings','ov-breaks','ov-fvg','ov-liq','ov-vol','ov-path'].forEach(id=>
@@ -418,6 +443,12 @@ def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
     """The terminal page with the instrument baked into the title."""
     # The instrument is config text interpolated into HTML: an
     # unescaped "</span><script>…" symbol was stored XSS on the
-    # owner's own terminal page.
+    # owner's own terminal page. A megabyte symbol bloated the
+    # page and lone surrogates crashed its utf-8 encode into
+    # a 500 — cap and strip controls/surrogates first.
+    raw = instrument if isinstance(instrument, str) else ""
+    clean = "".join(
+        c for c in raw[:64]
+        if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
     return TERMINAL_PAGE.replace(
-        "__INSTRUMENT__", html.escape(str(instrument)))
+        "__INSTRUMENT__", html.escape(clean.strip()[:32]))

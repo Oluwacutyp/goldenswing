@@ -71,9 +71,10 @@ from __future__ import annotations
 import json
 import math
 import numbers
+import socket
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import BoundedSemaphore, Thread
 from urllib.parse import parse_qs, urlparse
 
 from ..reader import session_timeframes as sessions
@@ -163,6 +164,33 @@ def _clean_studies(raw):
     return out
 
 
+def _bounded_payload(value, _depth: int = 0):
+    """Deep-copy a measured payload into bounded JSON shape.
+
+    Structure groups are dicts the page iterates; a junk group
+    carrying a 10**5000 int crashed ``dumps_strict`` (int digit
+    limit) into a 500, a megabyte string rode to the browser,
+    and extra top-level keys (paths, secrets a measure bug
+    attached) passed through untouched. Strings cap at 256,
+    lists at 1000, depth at 6, numbers must be finite and
+    plausible, anything else is absent (None)."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value[:256]
+    if isinstance(value, numbers.Real):
+        return _finite_num(value)
+    if _depth > 6:
+        return None
+    if isinstance(value, dict):
+        return {str(k)[:64]: _bounded_payload(v, _depth + 1)
+                for k, v in list(value.items())[:64]}
+    if isinstance(value, (list, tuple)):
+        return [_bounded_payload(v, _depth + 1)
+                for v in value[:1000]]
+    return None
+
+
 def filter_structure(structure, overlays) -> dict:
     """Return the structure payload carrying only `overlays` groups.
 
@@ -176,28 +204,41 @@ def filter_structure(structure, overlays) -> dict:
     """
     wanted = set(overlays or ()) if isinstance(
         overlays, (list, tuple, set, frozenset)) else set()
-    out = dict(structure) if isinstance(structure, dict) else {}
+    src = structure if isinstance(structure, dict) else {}
+    # Whitelist: only the measured keys ride along. Copying the
+    # whole dict passed any extra key a measure bug attached
+    # (a path, a token) straight to the browser.
+    as_of = src.get("as_of")
+    bars = src.get("bars")
+    out = {"as_of": as_of[:64] if isinstance(as_of, str) else None,
+           "bars": bars if isinstance(bars, int)
+           and not isinstance(bars, bool) and 0 <= bars <= 10 ** 7
+           else 0}
     for key in ("swings", "breaks", "liquidity", "fvgs",
                 "session_levels"):
-        group = out.get(key)
-        out[key] = [g for g in group[:1000] if isinstance(g, dict)] \
+        group = src.get(key)
+        out[key] = [_bounded_payload(g) for g in group[:1000]
+                    if isinstance(g, dict)] \
             if isinstance(group, (list, tuple)) and key in wanted \
             else []
-    rng = out.get("session_range")
+    rng = src.get("session_range")
     if "session_range" in wanted and isinstance(rng, dict):
         out["session_range"] = {
-            k: rng.get(k) if isinstance(rng.get(k), dict) else None
+            k: _bounded_payload(rng.get(k))
+            if isinstance(rng.get(k), dict) else None
             for k in ("prior", "current")}
     else:
         out["session_range"] = {"prior": None, "current": None}
-    vol = out.get("volatility")
-    out["volatility"] = vol if "volatility" in wanted \
+    vol = src.get("volatility")
+    out["volatility"] = _bounded_payload(vol) \
+        if "volatility" in wanted \
         and isinstance(vol, dict) else {"regime": "unknown"}
-    path = out.get("expected_path")
-    out["expected_path"] = path if "expected_path" in wanted \
+    path = src.get("expected_path")
+    out["expected_path"] = _bounded_payload(path) \
+        if "expected_path" in wanted \
         and isinstance(path, dict) else None
-    missing = out.get("missing")
-    out["missing"] = [m for m in missing[:50]
+    missing = src.get("missing")
+    out["missing"] = [_bounded_payload(m) for m in missing[:50]
                       if isinstance(m, dict)] \
         if isinstance(missing, (list, tuple)) else []
     return out
@@ -223,13 +264,42 @@ def _clean_positions(view) -> list:
                     ("open", "high", "low", "close")]
         except Exception:  # noqa: BLE001, S112
             continue
-        if _parse_iso(iso) is None or any(
+        # Key by the INSTANT, not the ISO string: the same moment
+        # in two offsets ("12:00+02:00" vs "10:00Z") is one bar,
+        # and lexical order across a DST offset change is not
+        # chronological order.
+        instant = _parse_iso(iso)
+        if instant is None or any(
                 v is None or v <= 0 for v in ohlc) \
                 or ohlc[1] < max(ohlc[0], ohlc[3]) \
                 or ohlc[2] > min(ohlc[0], ohlc[3]):
             continue
-        by_key[iso] = pos
+        by_key[instant] = pos
     return [by_key[k] for k in sorted(by_key)]
+
+
+def _tail_view(frame, cap: int):
+    """The newest ``cap`` rows of a frame, or None.
+
+    A positional tail is only the newest bars when the index
+    ascends: a descending frame's tail is its OLDEST bars,
+    which the page then drew as the live edge. Descending
+    takes the head; a shuffled frame is sorted when small
+    enough to bound the work, and refused when huge (the
+    provider contract is an ascending stack frame — guessing
+    which 500 of a huge shuffled frame are newest is how
+    stale bars get presented as live)."""
+    try:
+        index = frame.index
+        if index.is_monotonic_increasing:
+            return frame.iloc[-cap:]
+        if index.is_monotonic_decreasing:
+            return frame.iloc[:cap]
+        if len(frame) > 50000:
+            return None
+        return frame.sort_index().iloc[-cap:]
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _cleaned_view(frame):
@@ -238,7 +308,9 @@ def _cleaned_view(frame):
             or not hasattr(frame, "columns"):
         return None
     try:
-        view = frame.iloc[-_BARS_CAP:]
+        view = _tail_view(frame, _BARS_CAP)
+        if view is None:
+            return None
         positions = _clean_positions(view)
         return view.iloc[positions] if positions else None
     except Exception:  # noqa: BLE001
@@ -295,12 +367,19 @@ def session_spans(frame) -> list:
 
 
 def _parse_iso(value):
-    if not isinstance(value, str) or not value:
+    # Length-capped and plausibility-windowed: a megabyte
+    # "timestamp" from provider junk, a year-9999 bar drawn as
+    # the live edge, and a year-0001 last-bar age are corrupt
+    # timing, named absent — never parsed at unbounded cost
+    # or presented as a real moment.
+    if not isinstance(value, str) or not value or len(value) > 64:
         return None
     try:
         dt = datetime.fromisoformat(
-            value.replace("Z", "+00:00"))
+            value.replace("Z", "+00:00").replace("z", "+00:00"))
     except ValueError:
+        return None
+    if not 1900 <= dt.year <= 2100:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
@@ -336,7 +415,12 @@ def compute_status(*, server_time: str, market_open: bool,
         stale = bool(market_open and (age is None
                                       or age > 2 * TF_INTERVALS[tf]))
         tfs[tf] = {"last_bar": last, "age_s": age, "stale": stale}
-    return {"server_time": server_time, "market_open": market_open,
+    # A junk server_time (int, NaN, a megabyte string, lone
+    # surrogates) rode straight into the payload; only a real
+    # ISO stamp is a server time, anything else is absent.
+    clean_time = server_time if isinstance(server_time, str) \
+        and _parse_iso(server_time) is not None else ""
+    return {"server_time": clean_time, "market_open": market_open,
             "tfs": tfs}
 
 
@@ -397,6 +481,49 @@ def _host_allowed(host_header, bound_host: str) -> bool:
     return host in _LOOPBACK_HOSTS or host == bound_host.lower()
 
 
+_DIVERGENCE_CAP = 500
+
+
+def _clean_divergences(rows):
+    """Provider divergence rows -> the dashboard's exact shape.
+
+    Raw rows rode to the browser whole: any extra field a
+    provider attached (journal path, token) was disclosed to
+    every terminal reader, a megabyte note was unbounded, and
+    a 100k-row list was an unbounded response. Whitelist the
+    five rendered fields with caps. A row that cannot name
+    its trade/seq is provider corruption — return None so
+    the endpoint answers 500 rather than silently showing
+    fewer divergences than exist (a hidden divergence reads
+    as "all clear", the one lie this banner must never tell).
+    Truncation is named via total/truncated, never silent."""
+    if rows is None:
+        rows = []
+    if not isinstance(rows, (list, tuple)):
+        return None
+    out = []
+    for row in rows[:_DIVERGENCE_CAP]:
+        if not isinstance(row, dict):
+            return None
+        trade_id = row.get("trade_id")
+        seq = row.get("divergence_seq")
+        if not isinstance(trade_id, str) or not trade_id \
+                or isinstance(seq, bool) \
+                or not isinstance(seq, int) or seq < 0:
+            return None
+        out.append({
+            "trade_id": trade_id[:128],
+            "divergence_seq": seq,
+            "event": row.get("event")[:64]
+            if isinstance(row.get("event"), str) else None,
+            "note": row.get("note")[:512]
+            if isinstance(row.get("note"), str) else "",
+            "detected_at": row.get("detected_at")[:64]
+            if isinstance(row.get("detected_at"), str) else None})
+    return {"divergences": out, "total": len(rows),
+            "truncated": len(rows) > _DIVERGENCE_CAP}
+
+
 def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
     """Build the request handler class bound to one provider."""
 
@@ -416,42 +543,71 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self.close_connection = True
                 self._send_json(414, {"error": "path too long"})
                 return False
+            # Duplicate Host / Content-Length is a smuggling
+            # shape: different parsers pick different copies.
+            # This server reads one; refuse the ambiguity.
+            for name in ("Host", "Content-Length"):
+                if len(self.headers.get_all(name) or []) > 1:
+                    self.close_connection = True
+                    self._send_json(400, {"error": "duplicate header"})
+                    return False
             if not _host_allowed(self.headers.get("Host"), bound_host):
                 self.close_connection = True
                 self._send_json(403, {"error": "host not allowed"})
                 return False
             return True
 
+        def send_error(self, code, message=None, explain=None):
+            # Malformed request lines, unknown methods (TRACE,
+            # BREW, lowercase get) and oversized headers land
+            # here: stdlib's default is an HTML page echoing
+            # the method/path. Answer the same generic JSON as
+            # every other refusal, echo nothing, close.
+            self.close_connection = True
+            try:
+                self._send_json(code if isinstance(code, int)
+                                and 400 <= code <= 599 else 400,
+                                {"error": "bad request"})
+            except Exception:  # noqa: BLE001, S110 — socket gone
+                pass
+
         def _send(self, code: int, data: bytes,
-                  content_type: str) -> None:
+                  content_type: str, extra=()) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             for name, value in _SECURITY_HEADERS:
                 self.send_header(name, value)
+            for name, value in extra:
+                self.send_header(name, value)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
 
-        def _send_json(self, code: int, payload: dict) -> None:
+        def _send_json(self, code: int, payload: dict,
+                       extra=()) -> None:
             self._send(code, dumps_strict(payload).encode("utf-8"),
-                       "application/json")
+                       "application/json", extra)
 
         def _send_html(self, code: int, body: str) -> None:
             self._send(code, body.encode("utf-8"),
                        "text/html; charset=utf-8")
 
         def do_GET(self):  # noqa: N802 - stdlib handler name
-            if not self._guard():
-                return
-            # A GET body is never read; leftover bytes would poison
-            # the next request on a keep-alive connection.
             try:
-                if int(self.headers.get("Content-Length") or 0) > 0:
+                if not self._guard():
+                    return
+                # A GET body is never read; leftover bytes would
+                # poison the next request on a keep-alive
+                # connection. A chunked body (Transfer-Encoding)
+                # has no Content-Length to notice — same close.
+                if self.headers.get("Transfer-Encoding") is not None:
                     self.close_connection = True
-            except ValueError:
-                self.close_connection = True
-            try:
+                try:
+                    if int(self.headers.get("Content-Length") or 0) > 0:
+                        self.close_connection = True
+                except ValueError:
+                    self.close_connection = True
                 self._do_get()
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -468,6 +624,14 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
         def _do_get(self):
             parsed = urlparse(self.path)
             path = parsed.path
+            # Origin-form only: an absolute-form target
+            # ("GET http://evil/api/frames") is a proxy shape,
+            # and "//host/path" smuggles a netloc past a naive
+            # path check. This server serves its own paths.
+            if parsed.scheme or parsed.netloc \
+                    or not path.startswith("/"):
+                self._send_json(400, {"error": "bad path"})
+                return
             if path == "/":
                 self._send_html(200, build_terminal_page(
                     instrument=instrument))
@@ -496,24 +660,35 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                                   "unavailable"})
                 return
             if path == "/api/frames":
-                tf = (parse_qs(parsed.query).get("tf") or [None])[0]
-                if tf is None:
+                # keep_blank_values: parse_qs drops "overlays="
+                # by default, so unchecking every overlay on the
+                # page silently re-enabled the default set, and
+                # "before=" silently became the live view. A
+                # blank value is a stated value. Duplicates are
+                # ambiguous (first-wins here, last-wins in other
+                # parsers) — refused, never guessed. Error
+                # bodies never reflect the junk back.
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                for name in ("tf", "before", "overlays"):
+                    if len(query.get(name) or []) > 1:
+                        self._send_json(
+                            400, {"error": f"duplicate {name}"})
+                        return
+                tf = (query.get("tf") or [None])[0]
+                if not tf:
                     self._send_json(400, {"error": "tf is required"})
                     return
                 if tf not in TF_INTERVALS:
-                    self._send_json(400, {"error": f"unknown tf {tf!r}"})
+                    self._send_json(400, {"error": "unknown tf"})
                     return
-                before_raw = (parse_qs(parsed.query).get("before")
-                              or [None])[0]
+                before_raw = (query.get("before") or [None])[0]
                 before = None
                 if before_raw is not None:
                     before = _parse_iso(before_raw)
                     if before is None:
-                        self._send_json(
-                            400, {"error": f"bad before {before_raw!r}"})
+                        self._send_json(400, {"error": "bad before"})
                         return
-                overlays_raw = (parse_qs(parsed.query).get("overlays")
-                                or [None])[0]
+                overlays_raw = (query.get("overlays") or [None])[0]
                 if overlays_raw is None:
                     overlays = set(DEFAULT_OVERLAYS)
                 elif overlays_raw.strip().lower() == "all":
@@ -521,11 +696,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 else:
                     overlays = {o.strip() for o in
                                 overlays_raw.split(",") if o.strip()}
-                    unknown = overlays - set(ALL_OVERLAYS)
-                    if unknown:
+                    if overlays - set(ALL_OVERLAYS):
                         self._send_json(
-                            400, {"error": "unknown overlays "
-                                           f"{sorted(unknown)!r}"})
+                            400, {"error": "unknown overlays"})
                         return
                 try:
                     frame = provider.frames(tf)
@@ -554,7 +727,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     if len(frame) == 0:
                         self._send_json(
                             404, {"error": f"no bars for {tf} "
-                                          f"before {before_raw}"})
+                                          "before then"})
                         return
                 # One cap for every consumer: bars, session spans
                 # and the structure payload must share bar
@@ -564,8 +737,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # (swings, breaks, sweeps, FVGs, vol run, expected
                 # path) outside the drawn window, so none of them
                 # ever rendered — the levels (price-based) were the
-                # only overlays that showed.
-                frame = frame.iloc[-_BARS_CAP:]
+                # only overlays that showed. The cap itself lives
+                # in _cleaned_view/_tail_view: a positional tail
+                # here took a descending frame's OLDEST bars.
                 # Align every consumer to the DRAWN bars: corrupt
                 # and duplicate bars dropped here shift session
                 # spans and structure indices onto the candles
@@ -579,6 +753,17 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     studies = _clean_studies(provider.studies())
                 except Exception:  # noqa: BLE001
                     studies = None
+                if before is not None and studies is not None:
+                    # Historical view = what was knowable then.
+                    # The latest signal's zone/fib drawn on bars
+                    # from before that signal existed is future
+                    # information presented as analysis. Keep
+                    # studies only when the signal itself is not
+                    # after the viewed moment; an unreadable
+                    # signal time cannot prove that, so it drops.
+                    signal_dt = _parse_iso(studies.get("signal_time"))
+                    if signal_dt is None or signal_dt > before:
+                        studies = None
                 try:
                     structure = measure_workspace(frame)
                 except Exception:  # noqa: BLE001
@@ -619,8 +804,20 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "no bars"}
                         continue
+                    # Bounded read: the strip polls every 30s
+                    # across 7 timeframes; handing mtf_state the
+                    # provider's whole frame made each poll sort
+                    # and scan unbounded history (its own cap
+                    # applies only after that copy). Newest
+                    # 50k bars is its measurement window anyway.
+                    bounded = _tail_view(frame, 50000)
+                    if bounded is None:
+                        states[tf] = {"tf": tf, "available": False,
+                                      "reason": "measure failed"}
+                        continue
                     try:
-                        states[tf] = mtf_state(frame, tf=tf)
+                        states[tf] = _bounded_payload(
+                            mtf_state(bounded, tf=tf))
                     except Exception:  # noqa: BLE001
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "measure failed"}
@@ -657,22 +854,21 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 except Exception:  # noqa: BLE001 — provider read
                     self._send_json(500, {"error": "provider error"})
                     return
-                if rows is None:
-                    rows = []
-                if not isinstance(rows, (list, tuple)):
+                payload = _clean_divergences(rows)
+                if payload is None:
                     self._send_json(500, {"error": "provider error"})
                     return
-                self._send_json(200, {"divergences": list(rows)})
+                self._send_json(200, payload)
                 return
             self._send_json(404, {"error": "unknown path"})
 
         def do_POST(self):  # noqa: N802 - stdlib handler name
-            if not self._guard():
-                return
             # The one write is never keep-alive: unread/extra body
             # bytes cannot smuggle a second request.
             self.close_connection = True
             try:
+                if not self._guard():
+                    return
                 self._do_post()
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -687,11 +883,36 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # The one write: divergence clearance, and only when the
             # provider wired the hook. Everything else stays 405 —
             # the read-only boundary is the default, not a promise.
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
             hook = getattr(provider, "divergence_resolve", None)
-            if path != "/api/divergences/resolve" \
+            if parsed.scheme or parsed.netloc \
+                    or parsed.path != "/api/divergences/resolve" \
                     or not callable(hook):
-                self._method_not_allowed()
+                self._method_not_allowed(guarded=True)
+                return
+            # Duplicate Authorization: the headers dict handed
+            # to the hook keeps the LAST copy, so two tokens
+            # made auth depend on header order. Refuse.
+            if len(self.headers.get_all("Authorization") or []) > 1:
+                self._send_json(400, {"status": "error",
+                                      "error": "duplicate header"})
+                return
+            # A stated non-JSON content type is the simple-
+            # request/CSRF shape (form-encoded); the page and
+            # API clients send JSON. Absent stays allowed for
+            # local tooling — the Bearer token is the barrier.
+            ctype = self.headers.get("Content-Type")
+            if ctype is not None and ctype.split(";")[0] \
+                    .strip().lower() != "application/json":
+                self._send_json(415, {"status": "error",
+                                      "error": "body must be JSON"})
+                return
+            if self.headers.get("Transfer-Encoding") is not None:
+                # Chunked bodies are never decoded here; reading
+                # Content-Length bytes of a chunked stream would
+                # parse framing as JSON. Refuse outright.
+                self._send_json(400, {"status": "error",
+                                      "error": "bad body length"})
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -702,9 +923,60 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                       "error": "bad body length"})
                 return
             raw = self.rfile.read(length)
+            if len(raw) != length:
+                self._send_json(400, {"status": "error",
+                                      "error": "bad body length"})
+                return
+
+            # Nesting depth is bounded before the parser: a
+            # 64k body of "[[[[…" builds a structure every
+            # downstream walker recurses into.
+            depth = 0
+            in_string = escaped = False
+            for byte in raw:
+                char = chr(byte)
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                elif char == '"':
+                    in_string = True
+                elif char in "[{":
+                    depth += 1
+                    if depth > 64:
+                        break
+                elif char in "]}":
+                    depth -= 1
+            if depth > 64:
+                self._send_json(400, {"status": "error",
+                                      "error": "body must be JSON"})
+                return
+
+            def _strict_object(pairs):
+                obj = {}
+                for key, value in pairs:
+                    if key in obj:
+                        raise ValueError("duplicate key")
+                    obj[key] = value
+                return obj
+
+            def _reject_constant(name):
+                raise ValueError(f"non-finite {name}")
+
             try:
-                body = json.loads(raw.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+                # Strict JSON: Python's loads accepts bare
+                # NaN/Infinity and duplicate keys (last wins)
+                # — junk a strict parser elsewhere rejects,
+                # and a duplicate trade_id made the cleared
+                # trade depend on parser choice.
+                body = json.loads(
+                    raw.decode("utf-8"),
+                    object_pairs_hook=_strict_object,
+                    parse_constant=_reject_constant)
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 self._send_json(400, {"status": "error",
                                       "error": "body must be JSON"})
                 return
@@ -723,19 +995,79 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 return
             self._send_json(code, payload)
 
-        def _method_not_allowed(self) -> None:
-            if not self._guard():
-                return
+        def _method_not_allowed(self, guarded: bool = False) -> None:
             self.close_connection = True
-            self._send_json(405, {"error": "terminal is read-only"})
+            try:
+                if not guarded and not self._guard():
+                    return
+                self._send_json(
+                    405, {"error": "terminal is read-only"},
+                    extra=(("Allow", "GET, POST"),))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         do_PUT = _method_not_allowed  # noqa: N802
         do_DELETE = _method_not_allowed  # noqa: N802
         do_PATCH = _method_not_allowed  # noqa: N802
         do_HEAD = _method_not_allowed
         do_OPTIONS = _method_not_allowed
+        # TRACE/CONNECT used to fall through to stdlib's HTML
+        # 501 echoing the request; they are read-only refusals
+        # like every other write-shaped method.
+        do_TRACE = _method_not_allowed
+        do_CONNECT = _method_not_allowed
 
     return TerminalHandler
+
+
+def _clean_instrument(instrument) -> str:
+    """Config instrument -> a short printable label.
+
+    A megabyte symbol bloated every page/status response, and
+    lone surrogates crashed the page's utf-8 encode into a
+    500. Cap, strip controls/surrogates; empty stays empty
+    (inventing "XAUUSD" for a junk symbol would be a lie)."""
+    if not isinstance(instrument, str):
+        return ""
+    clean = "".join(
+        c for c in instrument[:64]
+        if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
+    return clean.strip()[:32]
+
+
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    """Threading server with a handler-thread ceiling.
+
+    ThreadingHTTPServer spawns a thread per connection with
+    no cap: a few hundred stalled sockets (slow-drip bodies
+    reset the per-recv timeout) pinned unbounded threads in
+    the engine process. Excess connections close at once."""
+    daemon_threads = True
+    request_queue_size = 64
+    _slots = BoundedSemaphore(32)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class _BoundedHTTPServerV6(_BoundedHTTPServer):
+    address_family = socket.AF_INET6
 
 
 class TerminalServer:
@@ -745,14 +1077,18 @@ class TerminalServer:
                  port: int = 8899, instrument: str = "XAUUSD"):
         # host="" binds EVERY interface in socketserver — a blank
         # config must never silently become LAN exposure.
-        if not isinstance(host, str) or not host.strip():
+        if not isinstance(host, str) or not host.strip() \
+                or len(host.strip()) > 255 \
+                or any(c in host for c in " \t\r\n/@\\"):
             raise ValueError("terminal host must be a non-empty string")
         if isinstance(port, bool) or not isinstance(port, int) \
                 or not 0 <= port <= 65535:
             raise ValueError("terminal port must be an int in [0, 65535]")
         self._provider = provider
-        self._instrument = instrument
-        self.host = host.strip()
+        self._instrument = _clean_instrument(instrument)
+        # "*" is a wildcard intent socketserver cannot bind;
+        # spell it as the v4 wildcard it means.
+        self.host = "0.0.0.0" if host.strip() == "*" else host.strip()
         self._requested_port = port
         self._httpd = self._bind()
         self.port = self._httpd.server_address[1]
@@ -760,11 +1096,14 @@ class TerminalServer:
         self._closed = False
 
     def _bind(self):
-        httpd = ThreadingHTTPServer(
+        # An IPv6 host ("::1", "::") needs AF_INET6:
+        # ThreadingHTTPServer defaults to AF_INET and the bind
+        # died gaierror, so a v6 loopback config never served.
+        server_cls = _BoundedHTTPServerV6 if ":" in self.host \
+            else _BoundedHTTPServer
+        return server_cls(
             (self.host, self._requested_port),
             make_handler(self._provider, self._instrument, self.host))
-        httpd.daemon_threads = True
-        return httpd
 
     @property
     def url(self) -> str:

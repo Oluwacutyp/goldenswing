@@ -102,6 +102,9 @@ import html
 import math
 import numbers
 import re
+import time as _time
+from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 
 import pandas as pd
@@ -160,6 +163,11 @@ MAX_ABS_R = 100.0
 MAX_CANDIDATES = 100_000
 MAX_GROUP_ROWS = 2_000
 MAX_COUNT = 10_000_000
+#: A price beyond this is corrupt data, not gold (1e12 rendered
+#: as the last price and earned a hub row).
+MAX_PRICE = 1e7
+#: Frames beyond this are a flood, not an export.
+MAX_FRAME_ROWS = 1_000_000
 _FINISHED = ("target", "stop", "timeout", "invalidation")
 
 
@@ -175,6 +183,106 @@ def _exact(value):
     return v if math.isfinite(v) and abs(v) < 1e15 else None
 
 
+def _price(value):
+    """A real price or None: positive and plausibly bounded."""
+    v = _exact(value)
+    return v if v is not None and 0.0 < v <= MAX_PRICE else None
+
+
+def _r_value(value):
+    v = _exact(value)
+    return v if v is not None and abs(v) <= MAX_ABS_R else None
+
+
+def _count_or_none(value):
+    """An exact count or None: 2.9/True/"3"/-1/huge is unknown,
+    never a truncation or a cap dressed as measured."""
+    v = _exact(value)
+    if v is None or v < 0 or v > MAX_COUNT or v != int(v):
+        return None
+    return int(v)
+
+
+def _text(value, cap=128):
+    """A bounded plain string or None: junk types (dict/bool/
+    huge int — str() crashed) and control chars never render."""
+    if not isinstance(value, str):
+        return None
+    text = "".join(ch if ch.isprintable() else " "
+                   for ch in value).strip()[:cap]
+    return text or None
+
+
+def _stamp(value):
+    """A real past/present timestamp string or None: "LIVE", a
+    future stamp and junk text are not a bar time."""
+    text = _text(value, 64)
+    if text is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    if parsed.timestamp() > _time.time() + 3600:
+        return None
+    return text
+
+
+def _geometry_ok(c) -> bool:
+    """Entry/stop/target/ATR a real trade could have: positive
+    prices, non-zero risk, target on the profit side of entry
+    (opposite the stop), ATR a volatility not a price. Junk
+    geometry (entry==stop, negative prices, wrong-side target)
+    earned TAKE on its r alone."""
+    entry, stop = _price(c.get("entry")), _price(c.get("stop"))
+    atr = _price(c.get("atr"))
+    if entry is None or stop is None or atr is None:
+        return False
+    if entry == stop or atr >= entry:
+        return False
+    if not entry / 2 <= stop <= entry * 2:
+        return False
+    target = c.get("target")
+    if target is None:
+        return c.get("reason") != "target"
+    target = _price(target)
+    if target is None or not entry / 2 <= target <= entry * 2:
+        return False
+    return (target - entry) * (entry - stop) > 0
+
+
+def _bounded_copy(obj, depth=0, _budget=None):
+    """Deep copy into bounded plain data (aliasing/flood guard
+    for caller-supplied reader/coverage/model sections)."""
+    if _budget is None:
+        _budget = [20000]
+    if depth > 8 or _budget[0] <= 0:
+        return None
+    _budget[0] -= 1
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        return obj if abs(obj) <= 10 ** 15 else None
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) and abs(obj) <= 1e15 else None
+    if isinstance(obj, str):
+        return obj[:512]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in islice(obj.items(), 500):
+            key = _text(k, 128) if isinstance(k, str) else None
+            if key is not None and key not in out:
+                out[key] = _bounded_copy(v, depth + 1, _budget)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_bounded_copy(v, depth + 1, _budget)
+                for v in obj[:2000]]
+    return None
+
+
 def _ts_of(index_value):
     """Unix seconds for a bar timestamp (LWC time), or None for
     bool/string/huge junk — int(True)=1 drew a 1970 bar."""
@@ -186,7 +294,7 @@ def _ts_of(index_value):
         if not isinstance(index_value, numbers.Integral):
             return None
         ts = int(index_value)
-    return ts if 0 <= ts <= 4_102_444_800 else None
+    return ts if 0 <= ts <= _time.time() + 3600 else None
 
 
 def _wilder_atr(frame) -> float:
@@ -246,7 +354,7 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
                 vol = _exact(row.get("volume", 0.0))
             except Exception:  # noqa: BLE001, S112 — corrupt bar
                 continue
-            if any(v is None for v in vals):
+            if any(_price(v) is None for v in vals):
                 continue
             bars.append({
                 "time": t, "open": vals[0], "high": vals[1],
@@ -261,7 +369,8 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
             values = rsi_wilder(closes, RSI_PERIOD)
             rsi = [{"time": b["time"], "value": round(float(v), 1)}
                    for b, v in zip(bars[-len(values):], values)
-                   if _exact(v) is not None]
+                   if _exact(v) is not None
+                   and 0.0 <= float(v) <= 100.0]
         except Exception:  # noqa: BLE001 — no RSI measured
             rsi = []
     return {"tf": tf, "bars": bars, "rsi": rsi,
@@ -281,10 +390,32 @@ def _frame_of(frames, tf):
     try:
         if not {"open", "high", "low", "close"} <= set(frame.columns):
             return None
-        len(frame)
+        if len(frame) > MAX_FRAME_ROWS:
+            return None
     except Exception:  # noqa: BLE001
         return None
     return frame
+
+
+def _clean_levels(levels) -> list:
+    """Named session levels a chart may draw: bounded count,
+    real prices, high above low, plain bounded labels. A junk
+    level (negative price, huge label) is dropped, never drawn."""
+    out = []
+    if not isinstance(levels, (list, tuple)):
+        return out
+    for lv in levels[:20]:
+        if not isinstance(lv, dict):
+            continue
+        high, low = _price(lv.get("high")), _price(lv.get("low"))
+        if high is None or low is None or high < low:
+            continue
+        out.append({
+            "label_high": _text(lv.get("label_high"), 64) or "level",
+            "high": high,
+            "label_low": _text(lv.get("label_low"), 64) or "level",
+            "low": low})
+    return out
 
 
 def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
@@ -300,19 +431,52 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     ``build_signal_web_from_export``). No row is invented, no
     number re-rounded.
     """
-    rows = [dict(c) for c in candidates[:MAX_CANDIDATES]
-            if isinstance(c, dict)] \
+    # Intake is a whitelist copy: extra/nested fields never ride
+    # (payload smuggling, aliasing), and one trade repeated —
+    # same object or same content — is one trade, never ten
+    # copies earning TAKE.
+    raw = candidates[:MAX_CANDIDATES] \
         if isinstance(candidates, (list, tuple)) else []
-    # Corrupt numerics are absent, never a verdict: a NaN r rendered
-    # "+nanR" and an inf r earned TAKE (web2 lane). Non-finite
-    # fields sanitize to None; rows whose r is corrupt are excluded
-    # from the finished-trade math and counted, never judged.
-    for c in rows:
-        for key in ("entry", "stop", "target", "atr", "r"):
-            c[key] = _exact(c.get(key))
-        if c["r"] is not None and abs(c["r"]) > MAX_ABS_R:
-            c["r"] = None  # absurd R is corrupt, never a verdict
-    rows.sort(key=lambda c: str(c.get("time", "")))
+    rows, seen_ids, seen_rows, duplicates = [], set(), set(), 0
+    for c in raw:
+        if not isinstance(c, dict):
+            continue
+        if id(c) in seen_ids:
+            duplicates += 1
+            continue
+        seen_ids.add(id(c))
+        row = {
+            "bar": _count_or_none(c.get("bar")),
+            "time": _stamp(c.get("time")),
+            "entry": _price(c.get("entry")),
+            "stop": _price(c.get("stop")),
+            "target": _price(c.get("target")),
+            "atr": _price(c.get("atr")),
+            "r": _r_value(c.get("r")),
+            "reason": c.get("reason") if isinstance(
+                c.get("reason"), str)
+            and c.get("reason") in OUTCOMES else None,
+            "hold": _count_or_none(c.get("hold")),
+        }
+        key = tuple(row[k] for k in (
+            "bar", "time", "entry", "stop", "target", "atr",
+            "r", "reason", "hold"))
+        if key in seen_rows:
+            duplicates += 1
+            continue
+        seen_rows.add(key)
+        # Corrupt numerics/geometry/sign are absent, never a
+        # verdict: NaN/inf r (web2), entry==stop, wrong-side
+        # target, a "stop" banking +2R or a "target" losing —
+        # the row is excluded from the math and counted.
+        if row["time"] is None or not _geometry_ok(row) or (
+                row["reason"] == "target"
+                and not (row["r"] is not None and row["r"] > 0)) or (
+                row["reason"] == "stop"
+                and not (row["r"] is not None and row["r"] < 0)):
+            row["r"] = None
+        rows.append(row)
+    rows.sort(key=lambda c: c.get("time") or "")
     # Only a KNOWN finished reason closes a trade: an unknown /
     # missing reason with a fat r earned TAKE while appearing in
     # no outcome group — judged nowhere, counted everywhere.
@@ -359,10 +523,11 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             f"trades, {total_r:+.2f}R in total, {exp:+.2f}R per trade "
             f"on average, {win_rate:.0%} winners. Hold — do not take "
             f"the next signal on this route's word alone.")
-    if corrupt_closed:
+    if corrupt_closed or duplicates:
         verdict_line += (
-            f" {corrupt_closed} finished row(s) carried a corrupt "
-            f"result and were excluded, never judged.")
+            f" {corrupt_closed + duplicates} finished row(s) "
+            f"carried a corrupt or duplicate result and were "
+            f"excluded, never judged.")
     # Groups by outcome, in the order a trader reads them; a group
     # with no candidates is left out entirely.
     groups = []
@@ -389,9 +554,11 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             continue
         try:
             st = mtf_state(frame, tf=tf)
-            last_close = _exact(frame["close"].iloc[-1])
-            atr = _exact(_wilder_atr(frame))
-            if not isinstance(st, dict) or last_close is None:
+            last_close = _price(frame["close"].iloc[-1])
+            atr = _price(_wilder_atr(frame))
+            if not isinstance(st, dict) or last_close is None \
+                    or atr is None or atr >= last_close \
+                    or _ts_of(frame.index[-1]) is None:
                 raise ValueError("unmeasurable frame")
         except Exception:  # noqa: BLE001 — named absence
             hub.append({"tf": tf, "available": False,
@@ -399,11 +566,15 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             continue
         hub.append({
             "tf": tf, "available": True,
-            "trend": st.get("trend", "unknown"),
-            "regime": st.get("regime", "unknown"),
+            "trend": st.get("trend") if st.get("trend") in (
+                "up", "down", "mixed", "flat", "unknown")
+            else "unknown",
+            "regime": st.get("regime") if st.get("regime") in (
+                "expansion", "contraction", "normal", "unknown")
+            else "unknown",
             "last_close": last_close,
             "atr": atr,
-            "last_ts": st.get("last_ts"),
+            "last_ts": _stamp(st.get("last_ts")),
             "bars": len(frame),
         })
     # Standing reader state (Paul reader): per-TF bias/phase +
@@ -415,8 +586,10 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     # never conflated.
     try:
         from ..live.tf_reader import TFReader
-        reader_state = TFReader(
-            frames if isinstance(frames, dict) else {}).summary()
+        reader_state = TFReader({
+            tf: f for tf in ("M1", "M3", "M5", "M15", "M30",
+                             "H1", "H2", "H4", "D1")
+            if (f := _frame_of(frames, tf)) is not None}).summary()
     except Exception as exc:  # noqa: BLE001 — honest failure line
         reader_state = {"available": False, "per_tf": {},
                         "majority": 0, "votes": {1: 0, -1: 0},
@@ -428,9 +601,12 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             if h1 is None or not len(h1) else _fib_from_swings(h1)
     except Exception:  # noqa: BLE001
         fib, fib_note = [], "fib not measurable on these bars"
-    fib = [(f, p) for f, p in fib
-           if _exact(f) is not None and _exact(p) is not None] \
+    fib = [(f, _price(p)) for f, p in fib
+           if f in FIB_FRACS and _price(p) is not None] \
         if isinstance(fib, (list, tuple)) else []
+    if not fib and "no swing" not in fib_note \
+            and "no H1" not in fib_note:
+        fib_note = "fib not measurable on these bars"
     rsi_last = None
     h1_chart = _chart_tf_model(h1, tf="H1") if h1 is not None else None
     if h1_chart and h1_chart["rsi"]:
@@ -460,35 +636,41 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
                 and len(src) else ""
         except Exception:  # noqa: BLE001
             as_of = ""
+    as_of = _stamp(as_of) or ""
     h1_atr = None
     if h1 is not None and len(h1):
         try:
-            h1_atr = _exact(_wilder_atr(h1))
+            h1_atr = _price(_wilder_atr(h1))
         except Exception:  # noqa: BLE001
             h1_atr = None
+        last = h1_chart["last_close"] if h1_chart else None
+        if h1_atr is not None and (last is None
+                                   or h1_atr >= last):
+            h1_atr = None
     return {
-        "symbol": symbol, "playbook": playbook, "as_of": as_of,
+        "symbol": _text(symbol, 32) or "unknown",
+        "playbook": _text(playbook, 64) or "unknown",
+        "as_of": as_of,
         "verdict": verdict, "verdict_line": verdict_line,
         "summary": {"n": n, "wins": len(wins), "total_r": total_r,
                     "expectancy": exp, "win_rate": win_rate,
                     "profit_factor": pf},
         "groups": groups,
-        "r_sequence": [c["r"] for c in rows
-                       if c.get("r") is not None][-5000:],
+        "r_sequence": [c["r"] for c in closed][-5000:],
         "hub": hub,
-        "reader_line": (reader_state or {}).get("line")
+        "reader_line": _text((reader_state or {}).get("line"), 256)
         or "reader: not measured in this export",
         "h1": {"atr": h1_atr,
                "rsi": rsi_last,
                "last_close": h1_chart["last_close"]
                if h1_chart else None},
         "fib": [{"frac": f, "price": p} for f, p in fib],
-        "fib_note": fib_note,
-        "session_levels": [lv for lv in
-                           (workspace or {}).get("session_levels")
-                           or [] if isinstance(lv, dict)]
+        "fib_note": _text(fib_note, 256) or "not measured",
+        "session_levels": _clean_levels(
+            (workspace or {}).get("session_levels"))
         if workspace else [],
-        "expected_path": (workspace or {}).get("expected_path")
+        "expected_path": _bounded_copy(
+            workspace.get("expected_path"))
         if workspace and isinstance(
             workspace.get("expected_path"), dict) else None,
         "charts": charts,
@@ -496,7 +678,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         # The Paul reader's evidence (live/reader_surface.py model),
         # measured by the reader itself — never re-measured here.
         # None = the reader did not run; the page says so plainly.
-        "reader": reader,
+        "reader": _bounded_copy(reader)
+        if isinstance(reader, dict) else None,
         # The evidence map (execution/evidence_map.py) on its one
         # human surface — built from the map itself, never copied.
         "evidence": _evidence_model(),
@@ -505,8 +688,12 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         # what they earned there.  A caller-measured full report
         # wins; otherwise measured here from the candidate rows
         # themselves — never invented.
-        "coverage": coverage if coverage is not None
-        else _route_coverage(rows),
+        "coverage": _bounded_copy(coverage)
+        if isinstance(coverage, dict)
+        else _route_coverage([
+            c for c in rows if c.get("reason") == "open"
+            or (c.get("reason") in _FINISHED
+                and c.get("r") is not None)]),
     }
 
 
@@ -711,13 +898,13 @@ footer b{color:var(--hud-text)}
       <p style="margin:0">%%VERDICT_LINE%%</p>
       <div class="metrics">
         <div class="metric"><div class="lbl">Average per trade</div>
-          <div class="val %%EXP_CLASS%%"><span class="ticker" data-value="%%EXP%%" data-decimals="2" data-suffix="R">0</span></div>
+          <div class="val %%EXP_CLASS%%"><span class="ticker" data-value="%%EXP%%" data-decimals="2" data-suffix="R">—</span></div>
           <div class="note">expectancy — R won or lost per trade, on average</div></div>
         <div class="metric"><div class="lbl">Total</div>
-          <div class="val %%TOTAL_CLASS%%"><span class="ticker" data-value="%%TOTAL_R%%" data-decimals="2" data-suffix="R">0</span></div>
+          <div class="val %%TOTAL_CLASS%%"><span class="ticker" data-value="%%TOTAL_R%%" data-decimals="2" data-suffix="R">—</span></div>
           <div class="note">all finished trades added up</div></div>
         <div class="metric"><div class="lbl">Winners</div>
-          <div class="val"><span class="ticker" data-value="%%WIN_PCT%%" data-decimals="0" data-suffix="%">0</span></div>
+          <div class="val"><span class="ticker" data-value="%%WIN_PCT%%" data-decimals="0" data-suffix="%">—</span></div>
           <div class="note">%%WINS%% of %%N%% finished trades won · profit factor %%PF%%</div></div>
       </div>
       <div style="margin-top:12px"><div class="mut">Running total, trade by trade (R)</div>
@@ -728,9 +915,9 @@ footer b{color:var(--hud-text)}
       <h2>Status hub</h2>
       <div class="mut">XAUUSD, measured on each timeframe's own bars</div>
       <div class="kpis" style="margin-top:12px">
-        <div class="kpi"><div class="lbl">Last price (H1)</div><div class="val"><span class="ticker" data-value="%%LAST_CLOSE%%" data-decimals="2">0</span></div></div>
-        <div class="kpi"><div class="lbl">ATR (14, H1)</div><div class="val"><span class="ticker" data-value="%%H1_ATR%%" data-decimals="2">0</span></div></div>
-        <div class="kpi"><div class="lbl">RSI (14, H1)</div><div class="val"><span class="ticker" data-value="%%H1_RSI%%" data-decimals="0">0</span></div></div>
+        <div class="kpi"><div class="lbl">Last price (H1)</div><div class="val"><span class="ticker" data-value="%%LAST_CLOSE%%" data-decimals="2">—</span></div></div>
+        <div class="kpi"><div class="lbl">ATR (14, H1)</div><div class="val"><span class="ticker" data-value="%%H1_ATR%%" data-decimals="2">—</span></div></div>
+        <div class="kpi"><div class="lbl">RSI (14, H1)</div><div class="val"><span class="ticker" data-value="%%H1_RSI%%" data-decimals="0">—</span></div></div>
       </div>
       <table class="hub">
         %%HUB_ROWS%%
@@ -805,7 +992,8 @@ document.querySelectorAll('[data-spot]').forEach(el=>{
 document.querySelectorAll('.ticker').forEach(el=>{
   const target=parseFloat(el.dataset.value), dec=parseInt(el.dataset.decimals||'0',10), suf=el.dataset.suffix||'';
   const fmt=v=>v.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec})+(suf?''+suf:'');
-  if(REDUCED||!isFinite(target)){el.textContent=fmt(isFinite(target)?target:0);return;}
+  if(!isFinite(target)){el.textContent='—';return;}
+  if(REDUCED){el.textContent=fmt(target);return;}
   const t0=performance.now(), dur=900;
   const step=t=>{const k=Math.min(1,(t-t0)/dur), e=1-Math.pow(1-k,3);
     el.textContent=fmt(target*e); if(k<1) requestAnimationFrame(step);};
@@ -813,7 +1001,7 @@ document.querySelectorAll('.ticker').forEach(el=>{
 });
 /* R sparkline: cumulative R, trade by trade (MAHORAGA PositionsPanel sparkline). */
 (function(){const cv=document.getElementById('spark'); if(!cv) return;
-  const g=cv.getContext('2d'), seq=MODEL.r_sequence||[]; if(!seq.length) return;
+  const g=cv.getContext('2d'), seq=(MODEL.r_sequence||[]).filter(v=>typeof v==='number'&&isFinite(v)); if(!seq.length) return;
   let cum=0; const pts=seq.map(v=>cum+=v); const W=cv.width,H=cv.height;
   const lo=Math.min(0,...pts), hi=Math.max(0,...pts), span=(hi-lo)||1;
   const X=i=>8+i*(W-16)/Math.max(1,pts.length-1), Y=v=>H-6-((v-lo)/span)*(H-12);
@@ -849,7 +1037,7 @@ function drawChart(tf){
   }
   fibLines=[];
   if(tf==='H1'){
-    (MODEL.fib||[]).forEach(f=>{ if(!f||!isFinite(f.price)) return;
+    (MODEL.fib||[]).forEach(f=>{ if(!f||typeof f.price!=='number'||!isFinite(f.price)) return;
       const lbl=f.frac===1.2?'1.2 ext':String(f.frac);
       fibLines.push(candle.createPriceLine({price:f.price,color:'#f0b90b',lineWidth:1,
         lineStyle:2,title:'fib '+lbl}));
@@ -895,7 +1083,7 @@ BODY.addEventListener('click',e=>{
   const g=MODEL.groups.find(g=>g.code===c.reason);
   const esc=x=>String(x==null?'':x).replace(/[&<>"']/g,
     ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-  const num=(v,d)=>v==null||!isFinite(Number(v))?'—':Number(v).toFixed(d);
+  const num=(v,d)=>typeof v!=='number'||!isFinite(v)?'—':v.toFixed(d);
   document.getElementById('dlg-body').innerHTML=
     '<h3>'+esc(c.time)+' UTC</h3><p class="mut" style="margin:0">'+(g?esc(g.title)+' — '+esc(g.meaning):'')+'</p>'+
     '<dl>'+
@@ -903,8 +1091,8 @@ BODY.addEventListener('click',e=>{
     '<div><dt>Stop</dt><dd>'+num(c.stop,2)+'</dd></div>'+
     '<div><dt>Target</dt><dd>'+num(c.target,2)+'</dd></div>'+
     '<div><dt>ATR at entry</dt><dd>'+num(c.atr,2)+'</dd></div>'+
-    '<div><dt>Result</dt><dd>'+(c.r==null||!isFinite(Number(c.r))?'—':(Number(c.r)>=0?'+':'')+Number(c.r).toFixed(2)+'R')+'</dd></div>'+
-    '<div><dt>Held</dt><dd>'+esc(c.hold)+' bars</dd></div></dl>';
+    '<div><dt>Result</dt><dd>'+(typeof c.r!=='number'||!isFinite(c.r)?'—':(c.r>=0?'+':'')+c.r.toFixed(2)+'R')+'</dd></div>'+
+    '<div><dt>Held</dt><dd>'+(typeof c.hold==='number'&&isFinite(c.hold)?c.hold+' bars':'—')+'</dd></div></dl>';
   document.getElementById('dlg').showModal();
 });
 </script>
@@ -931,11 +1119,13 @@ def _num(value, default=0.0) -> float:
 
 def _count(value) -> int:
     """A display count, capped: 1e18 / 10**400 rendered as a
-    measured count (and overflowed float())."""
-    v = _exact(value)
-    if v is None:
-        return 0
-    return max(0, min(MAX_COUNT, int(v)))
+    measured count (and overflowed float()). Exact-or-zero:
+    2.9 is unknown, never truncated to a measured 2."""
+    v = _count_or_none(value)
+    if v is not None:
+        return v
+    exact = _exact(value)
+    return MAX_COUNT if exact is not None and exact > MAX_COUNT else 0
 
 
 def _rows(value) -> list:
@@ -943,64 +1133,163 @@ def _rows(value) -> list:
         if isinstance(value, (list, tuple)) else []
 
 
-def _esc(value) -> str:
-    return html.escape(str(value)) if value is not None else ""
+def _esc(value, cap=512) -> str:
+    """Escaped bounded text: junk types render absent, never
+    str(dict)/str(10**5000) (crash) or a megabyte flood."""
+    text = _text(value, cap)
+    return html.escape(text) if text is not None else ""
 
 
 def _fmt(x, digits: int = 2) -> str:
+    """Legacy numeric formatter (finite-or-zero); page sinks
+    use _fmt_price, which dashes absent prices instead."""
     return f"{_num(x):,.{digits}f}"
+
+
+def _fmt_price(value) -> str:
+    v = _price(value)
+    return "—" if v is None else f"{v:,.2f}"
+
+
+def _clean_candidate(c, code) -> dict:
+    row = {
+        "bar": _count_or_none(c.get("bar")),
+        "time": _stamp(c.get("time")),
+        "entry": _price(c.get("entry")),
+        "stop": _price(c.get("stop")),
+        "target": _price(c.get("target")),
+        "atr": _price(c.get("atr")),
+        "r": _r_value(c.get("r")),
+        "reason": code,
+        "hold": _count_or_none(c.get("hold")),
+    }
+    if row["time"] is None or not _geometry_ok(row) or (
+            code == "target"
+            and not (row["r"] is not None and row["r"] > 0)) or (
+            code == "stop"
+            and not (row["r"] is not None and row["r"] < 0)):
+        row["r"] = None
+    return row
+
+
+def _normalized_groups(model) -> list:
+    """Outcome groups a page may show: known codes only (title/
+    meaning from OUTCOMES, never supplied), one group per code,
+    exact counts, total R recomputed or bounded — a forged
+    group/total/count never renders as measured."""
+    groups, seen = [], set()
+    for g in _rows(model.get("groups") if isinstance(model, dict)
+                   else None):
+        code = g.get("code")
+        if not isinstance(code, str) or code not in OUTCOMES \
+                or code in seen:
+            continue
+        seen.add(code)
+        cands = [_clean_candidate(c, code)
+                 for c in _rows(g.get("candidates"))
+                 [:MAX_GROUP_ROWS]]
+        count = _count_or_none(g.get("count"))
+        count = max(count, len(cands)) if count is not None \
+            else len(cands)
+        if count == len(cands) and all(
+                c["r"] is not None for c in cands):
+            total_r = sum(c["r"] for c in cands)
+        elif count > len(cands):
+            total = _exact(g.get("total_r"))
+            total_r = total if total is not None and abs(
+                total) <= MAX_ABS_R * count else None
+        else:
+            total_r = None
+        title, meaning = OUTCOMES[code]
+        groups.append({"code": code, "title": title,
+                       "meaning": meaning, "count": count,
+                       "total_r": total_r, "candidates": cands})
+    order = {code: i for i, code in enumerate(
+        ("target", "stop", "timeout", "invalidation", "open"))}
+    return sorted(groups, key=lambda g: order[g["code"]])
+
+
+def _normalized_hub(model) -> list:
+    hub, seen = [], set()
+    for h in _rows(model.get("hub") if isinstance(model, dict)
+                   else None):
+        tf = h.get("tf")
+        if tf not in ("H1", "M15", "M30", "H4", "D1") \
+                or tf in seen:
+            continue
+        seen.add(tf)
+        last, atr = _price(h.get("last_close")), _price(h.get("atr"))
+        if h.get("available") is not True or last is None \
+                or atr is None or atr >= last:
+            hub.append({"tf": tf, "available": False,
+                        "reason": "no bars in this export"})
+            continue
+        hub.append({
+            "tf": tf, "available": True,
+            "trend": h.get("trend") if h.get("trend") in (
+                "up", "down", "mixed", "flat", "unknown")
+            else "unknown",
+            "regime": h.get("regime") if h.get("regime") in (
+                "expansion", "contraction", "normal", "unknown")
+            else "unknown",
+            "last_close": last, "atr": atr,
+            "last_ts": _stamp(h.get("last_ts")),
+            "bars": _count_or_none(h.get("bars"))})
+    return hub
 
 
 def _hub_rows(model: dict) -> str:
     rows = []
-    for h in _rows(model.get("hub")):
-        if not h.get("available"):
-            rows.append(f"<tr><td>{_esc(h.get('tf'))}</td>"
+    for h in _normalized_hub(model):
+        if not h["available"]:
+            rows.append(f"<tr><td>{h['tf']}</td>"
                         f"<td>No bars in this export</td></tr>")
             continue
-        trend = h.get("trend")
+        trend = h["trend"]
         cls = "up" if trend == "up" else "dn" if trend == "down" else ""
         rows.append(
-            f"<tr><td><b>{_esc(h.get('tf'))}</b> · "
-            f"<span class=\"{cls}\">{_esc(trend)}</span> · "
-            f"{_esc(h.get('regime'))}</td>"
-            f"<td>{_fmt(h.get('last_close'))} · ATR "
-            f"{_fmt(h.get('atr'))}</td></tr>")
+            f"<tr><td><b>{h['tf']}</b> · "
+            f"<span class=\"{cls}\">{trend}</span> · "
+            f"{h['regime']}</td>"
+            f"<td>{h['last_close']:,.2f} · ATR "
+            f"{h['atr']:,.2f}</td></tr>")
     return "\n".join(rows)
 
 
 def _outcome_bars(model: dict) -> str:
-    groups = _rows(model.get("groups"))
-    total = max(1, sum(_count(g.get("count")) for g in groups))
+    groups = _normalized_groups(model)
+    total = max(1, sum(g["count"] for g in groups))
     colors = {"target": "#34c487", "stop": "#ef5350",
               "timeout": "#f0b90b", "invalidation": "#9aa3b2",
               "open": "#38bdf8"}
     rows = []
     for g in groups:
-        pct = 100.0 * _count(g.get("count")) / total
+        pct = 100.0 * g["count"] / total
         rows.append(
-            f"<div class=\"row\"><span>{_esc(g.get('title'))}</span>"
+            f"<div class=\"row\"><span>{_esc(g['title'])}</span>"
             f"<span class=\"bar\"><i style=\"width:{pct:.0f}%;"
-            f"background:{colors.get(g.get('code') if isinstance(g.get('code'), str) else '', '#9aa3b2')}\"></i></span>"
-            f"<span class=\"n\">{_count(g.get('count'))}</span></div>")
+            f"background:{colors[g['code']]}\"></i></span>"
+            f"<span class=\"n\">{g['count']}</span></div>")
     return ("<div class=\"mut\" style=\"margin-top:14px\">Outcomes — "
             "share of all trades</div>" + "\n".join(rows))
 
 
 def _group_cards(model: dict) -> str:
     cards = []
-    for g in _rows(model.get("groups")):
-        total_r = _num(g.get("total_r"))
-        sign = "+" if total_r >= 0 else ""
-        cls = "up" if total_r >= 0 else "dn"
+    for g in _normalized_groups(model):
+        total_r = g["total_r"]
+        if total_r is None:
+            total_html, cls = "— R in total", ""
+        else:
+            cls = "up" if total_r > 0 else "dn" if total_r < 0 else ""
+            total_html = f"{total_r:+.2f}R in total"
         cards.append(
             f"<div class=\"card\" data-spot style=\"margin-bottom:14px\">"
-            f"<h3>{_esc(g.get('title'))} · {_count(g.get('count'))}</h3>"
-            f"<div class=\"mut\">{_esc(g.get('meaning'))}</div>"
+            f"<h3>{_esc(g['title'])} · {g['count']}</h3>"
+            f"<div class=\"mut\">{_esc(g['meaning'])}</div>"
             f"<div style=\"margin-top:8px;font-family:var(--font-num);"
-            f"font-size:18px\" class=\"{cls}\">{sign}"
-            f"{total_r:.2f}R in total</div>"
-            f"<button class=\"cta\" data-filter=\"{_esc(g.get('code'))}\">"
+            f"font-size:18px\" class=\"{cls}\">{total_html}</div>"
+            f"<button class=\"cta\" data-filter=\"{g['code']}\">"
             f"Show these trades →</button></div>")
     return "\n".join(cards)
 
@@ -1008,87 +1297,106 @@ def _group_cards(model: dict) -> str:
 def _cand_rows(model: dict) -> str:
     out = []
     emitted = 0
-    for g in _rows(model.get("groups")):
-        code = _esc(g.get("code"))
+    for g in _normalized_groups(model):
+        code = g["code"]
         out.append(
             f"<tr class=\"grouphead\" data-group=\"{code}\">"
-            f"<td colspan=\"8\">{_esc(g.get('title'))} — "
-            f"{_count(g.get('count'))} trade(s) · "
-            f"{_esc(g.get('meaning'))}</td></tr>")
-        for c in _rows(g.get("candidates")):
+            f"<td colspan=\"8\">{_esc(g['title'])} — "
+            f"{g['count']} trade(s) · "
+            f"{_esc(g['meaning'])}</td></tr>")
+        for c in g["candidates"]:
             if emitted >= MAX_GROUP_ROWS:
                 break
             emitted += 1
-            r = _num(c.get("r"))
-            cls = "up" if r >= 0 else "dn"
+            r = c["r"]
+            cls = ("up" if r > 0 else "dn" if r < 0 else "") \
+                if r is not None else ""
             out.append(
                 f"<tr data-code=\"{code}\" "
-                f"data-time=\"{_esc(c.get('time'))}\">"
-                f"<td>{_esc(c.get('time'))}</td>"
-                f"<td>{_fmt(c.get('entry'))}</td>"
-                f"<td>{_fmt(c.get('stop'))}</td>"
-                f"<td>{'—' if c.get('target') is None else _fmt(c.get('target'))}</td>"
-                f"<td>{_fmt(c.get('atr'))}</td>"
-                f"<td class=\"{cls}\">{r:+.2f}R</td>"
-                f"<td>{_count(c.get('hold'))}</td>"
+                f"data-time=\"{_esc(c['time'], 64)}\">"
+                f"<td>{_esc(c['time'], 64) or '—'}</td>"
+                f"<td>{_fmt_price(c['entry'])}</td>"
+                f"<td>{_fmt_price(c['stop'])}</td>"
+                f"<td>{_fmt_price(c['target'])}</td>"
+                f"<td>{_fmt_price(c['atr'])}</td>"
+                f"<td class=\"{cls}\">"
+                f"{'—' if r is None else f'{r:+.2f}R'}</td>"
+                f"<td>{'—' if c['hold'] is None else c['hold']}</td>"
                 f"<td><span class=\"badge {code}\">"
-                f"{_esc(g.get('title'))}</span></td></tr>")
+                f"{_esc(g['title'])}</span></td></tr>")
     return "\n".join(out)
 
 
 def _reader_section(model: dict) -> str:
     """The reader evidence section, or its named absence."""
     reader = model.get("reader") if isinstance(model, dict) else None
-    if not isinstance(reader, dict) or not reader.get("available"):
-        line = (reader or {}).get(
-            "verdict_line",
-            "Reader: no measurement on this page.") \
-            if isinstance(reader, dict) else \
-            "Reader: no measurement on this page."
-        return f'<p class="reader-verdict">{_esc(line)}</p>'
+    if not isinstance(reader, dict) \
+            or reader.get("available") is not True:
+        line = _text(reader.get("verdict_line"), 512) \
+            if isinstance(reader, dict) else None
+        return ('<p class="reader-verdict">'
+                + html.escape(line or
+                              "Reader: no measurement on this page.")
+                + "</p>")
     state_word = {"agree": "agrees", "conflict": "fights it",
                   "neutral": "no direction", "missing": "no data"}
     rows = []
-    for r in _rows(reader.get("rows")):
-        poc = f"{_num(r.get('poc')):,.1f}" \
-            if r.get("poc") is not None else "—"
+    seen_tf = set()
+    for r in _rows(reader.get("rows"))[:20]:
+        tf = _text(r.get("tf"), 16)
+        if tf is None or tf in seen_tf:
+            continue
+        seen_tf.add(tf)
+        poc_v = _price(r.get("poc"))
+        poc = f"{poc_v:,.1f}" if poc_v is not None else "—"
         band = r.get("ote_band")
-        ote = ("–".join(f"{_num(v):,.1f}" for v in band)
-               if isinstance(band, (list, tuple)) and band else "—")
-        bias_cls = ("up" if r.get("bias_word") == "long"
-                    else "dn" if r.get("bias_word") == "short" else "")
-        state = r.get("state") if isinstance(
-            r.get("state"), str) else None
+        ote = "—"
+        if isinstance(band, (list, tuple)) and len(band) == 2:
+            lo, hi = _price(band[0]), _price(band[1])
+            if lo is not None and hi is not None and lo <= hi:
+                ote = f"{lo:,.1f}–{hi:,.1f}"
+        bias = r.get("bias_word") if r.get("bias_word") in (
+            "long", "short", "flat", "no data") else "no data"
+        bias_cls = ("up" if bias == "long"
+                    else "dn" if bias == "short" else "")
+        state = r.get("state") if isinstance(r.get("state"), str) \
+            and r.get("state") in state_word \
+            else "missing"
         rows.append(
-            f"<tr><td>{_esc(r.get('tf'))}</td>"
-            f"<td class=\"{bias_cls}\">{_esc(r.get('bias_word'))}</td>"
-            f"<td>{_esc(r.get('phase') or '—')}</td>"
-            f"<td><span class=\"pillstate {_esc(state)}\">"
-            f"{_esc(state_word.get(state, state))}</span></td>"
+            f"<tr><td>{_esc(tf, 16)}</td>"
+            f"<td class=\"{bias_cls}\">{bias}</td>"
+            f"<td>{_esc(r.get('phase'), 64) or '—'}</td>"
+            f"<td><span class=\"pillstate {state}\">"
+            f"{state_word[state]}</span></td>"
             f"<td>{poc}</td><td>{ote}</td>"
-            f"<td>{_esc(r.get('reaction') or '—')}</td></tr>")
+            f"<td>{_esc(r.get('reaction'), 128) or '—'}</td></tr>")
     lines = "".join(
-        f"<p>{_esc(reader[k])}</p>"
+        f"<p>{_esc(reader[k], 512)}</p>"
         for k in ("confluence_line", "entry_line", "validity_line")
-        if reader.get(k))
-    as_of = (f'<p class="mut">Read on closed bars as of '
-             f"{_esc(reader.get('as_of'))} UTC.</p>"
-             if reader.get("as_of") else "")
+        if _text(reader.get(k), 512))
+    as_of = _stamp(reader.get("as_of"))
+    as_of_html = (f'<p class="mut">Read on closed bars as of '
+                  f"{html.escape(as_of)} UTC.</p>" if as_of else "")
     return (
         f'<p class="reader-verdict">'
-        f"{_esc(reader.get('verdict_line'))}</p>"
+        f"{_esc(reader.get('verdict_line'), 512)}</p>"
         f'<div class="reader-lines">{lines}</div>'
         f'<div class="tblwrap"><table class="reader"><thead><tr>'
         f"<th>Timeframe</th><th>Bias</th><th>Phase</th><th>State</th>"
         f"<th>Point of control</th><th>OTE band</th>"
         f"<th>Reaction at the level</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table></div>{as_of}")
+        f"<tbody>{''.join(rows)}</tbody></table></div>{as_of_html}")
 
 
 _SESSION_COLORS = {
     "asia": "#38bdf8", "london": "#f0b90b",
     "overlap": "#a78bfa", "newyork": "#34c487",
     "off": "#9aa3b2", "unknown": "#64748b",
+}
+_SESSION_PLAIN = {
+    "asia": "Asia", "london": "London",
+    "overlap": "London/New York overlap", "newyork": "New York",
+    "off": "off-hours", "unknown": "session not stamped",
 }
 
 
@@ -1097,46 +1405,61 @@ def _coverage_section(model: dict) -> str:
     (serif), a KPI strip, a Tremor CategoryBar of candidate
     share, a Tremor Tracker strip in day order (blind sessions
     named in place), then the exact table with a DeltaBar for
-    total R. Presentation only — every number is the model's,
-    unchanged; shares/widths are proportions of those numbers.
-    Only present sessions get table rows; absent sessions
-    collapse into the tracker cells + one named line."""
+    total R. Only self-consistent sessions render: known code,
+    exact counts, finished <= candidates, bounded total R —
+    expectancy and absent/blind are derived, never supplied
+    (a junk verdict_line crashed; finished=99 of 2 fabricated)."""
     cov = model.get("coverage") if isinstance(model, dict) else None
     if not isinstance(cov, dict) or not cov:
         return ('<p class="reader-verdict">Coverage: no '
                 'measurement on this page.</p>')
-    # Normalize once: every sink below reads plain/counts/total_r
-    # directly, so junk here crashed or printed NaN in the table.
-    sessions = [{
-        **row,
-        "plain": str(row.get("plain") or row.get("session") or ""),
-        "candidates": _count(row.get("candidates")),
-        "finished": _count(row.get("finished")),
-        "total_r": _num(row.get("total_r")),
-        "expectancy": (None if row.get("expectancy") is None
-                       else _num(row.get("expectancy"))),
-    } for row in _rows(cov.get("sessions"))]
-    present = [s for s in sessions if s.get("present")]
-    absent = cov.get("absent_sessions")
-    absent = absent if isinstance(absent, (list, tuple)) else []
-    total = sum(_count(s.get("candidates")) for s in sessions)
-    finished = sum(_count(s.get("finished")) for s in sessions)
-    canonical = [s for s in sessions
-                 if isinstance(s.get("session"), str)
-                 and s.get("session") in _SESSION_COLORS
-                 and s.get("session") != "unknown"]
-    present_canonical = sum(1 for s in canonical
-                            if s.get("present"))
+    sessions, seen = [], set()
+    for row in _rows(cov.get("sessions")):
+        code = row.get("session")
+        if not isinstance(code, str) \
+                or code not in _SESSION_COLORS or code in seen:
+            continue
+        seen.add(code)
+        cand = _count_or_none(row.get("candidates"))
+        fin = _count_or_none(row.get("finished"))
+        total_r = _exact(row.get("total_r"))
+        if cand is None or fin is None or fin > cand \
+                or total_r is None \
+                or abs(total_r) > MAX_ABS_R * fin:
+            continue
+        sessions.append({
+            "session": code, "plain": _SESSION_PLAIN[code],
+            "candidates": cand, "finished": fin,
+            "total_r": total_r,
+            "expectancy": total_r / fin if fin else None,
+            "present": cand > 0})
+    order = {c: i for i, c in enumerate(_SESSION_COLORS)}
+    sessions.sort(key=lambda s: order[s["session"]])
+    present = [s for s in sessions if s["present"]]
+    canonical = [s for s in sessions if s["session"] != "unknown"]
+    absent = [s for s in canonical if not s["present"]]
+    total = sum(s["candidates"] for s in sessions)
+    finished = sum(s["finished"] for s in sessions)
+    present_canonical = sum(1 for s in canonical if s["present"])
+    if not total:
+        verdict_text = ("No candidate constructed in any session — "
+                        "this route's session coverage is empty.")
+    elif absent:
+        verdict_text = (
+            f"{total} candidates, none in "
+            + ", ".join(s["plain"] for s in absent)
+            + " — the route is blind there on this replay.")
+    else:
+        verdict_text = (f"{total} candidates across all "
+                        f"{len(canonical)} sessions on this replay.")
     verdict = (f'<p class="reader-verdict">'
-               f"{html.escape(cov.get('verdict_line') or '')}</p>")
+               f"{html.escape(verdict_text)}</p>")
 
-    # Tracker: every canonical session in day order, blind named.
     cells = []
     for s in canonical:
         name = html.escape(s["plain"])
-        if s.get("present"):
-            share = (100.0 * s["candidates"] / total
-                     if total else 0.0)
+        if s["present"]:
+            share = 100.0 * s["candidates"] / total if total else 0.0
             cells.append(
                 f'<div class="cell" style="border-top:3px solid '
                 f'{_SESSION_COLORS[s["session"]]}">'
@@ -1152,14 +1475,11 @@ def _coverage_section(model: dict) -> str:
                 f'</div></div>')
     tracker = ""
     if cells:
-        blind_names = ", ".join(
-            s["plain"] for s in canonical
-            if not s.get("present"))  # label escapes the whole attr
+        blind_names = ", ".join(s["plain"] for s in absent)
         label = html.escape(
             f"Session tracker: {present_canonical} of "
-                 f"{len(canonical)} sessions have candidates"
-                 + (f"; blind in {blind_names}" if blind_names
-                    else ""))
+            f"{len(canonical)} sessions have candidates"
+            + (f"; blind in {blind_names}" if blind_names else ""))
         tracker = (f'<div class="tracker" role="img" '
                    f'aria-label="{label}">'
                    + "".join(cells) + "</div>")
@@ -1186,13 +1506,10 @@ def _coverage_section(model: dict) -> str:
         f'<div class="val">{len(absent)}</div>'
         f'<div class="note">{blind_note}</div></div></div>')
 
-    # CategoryBar: share of candidates, present sessions only.
     segs, legend = [], []
     for s in present:
         share = 100.0 * s["candidates"] / total if total else 0.0
-        color = _SESSION_COLORS.get(
-            s["session"] if isinstance(s.get("session"), str)
-            else "", "#9aa3b2")
+        color = _SESSION_COLORS[s["session"]]
         segs.append(
             f'<i style="width:{share:.1f}%;background:{color}" '
             f'title="{html.escape(s["plain"])}: '
@@ -1208,17 +1525,16 @@ def _coverage_section(model: dict) -> str:
         'share by session">' + "".join(segs) + "</div>"
         '<div class="catlegend">' + "".join(legend) + "</div>")
 
-    # Exact table; DeltaBar scales to the largest |total R|.
     max_abs = max((abs(s["total_r"]) for s in present),
                   default=0.0) or 1.0
     rows = []
     for s in present:
-        exp = s.get("expectancy")
-        cls = "up" if (exp or 0) >= 0 else "dn"
+        exp = s["expectancy"]
+        cls = ("up" if exp > 0 else "dn" if exp < 0 else "") \
+            if exp is not None else ""
         share = 100.0 * s["candidates"] / total if total else 0.0
         width = 50.0 * abs(s["total_r"]) / max_abs
-        side = "left:50%" if s["total_r"] >= 0 else \
-            "right:50%"
+        side = "left:50%" if s["total_r"] >= 0 else "right:50%"
         bar_color = "var(--hud-up)" if s["total_r"] >= 0 \
             else "var(--hud-dn)"
         rows.append(
@@ -1241,98 +1557,309 @@ def _coverage_section(model: dict) -> str:
         f"<tbody>{''.join(rows)}</tbody></table></div>")
     absent_line = ""
     if absent:
-        from ..execution.coverage_depth import SESSION_PLAIN
         absent_line = (
             '<p class="mut">No candidate constructed in '
-            + html.escape(", ".join(
-                str(SESSION_PLAIN.get(s, s))
-                if isinstance(s, str) else str(s) for s in absent))
+            + html.escape(", ".join(s["plain"] for s in absent))
             + " — blind there on this replay.</p>")
     return verdict + kpis + catbar + tracker + table + absent_line
+
+
+def _clean_reader(reader):
+    """Reader model as embedded/rendered: whitelisted fields,
+    known bias/state words, real prices — junk never rides the
+    JSON even where the visible section already dashed it."""
+    if not isinstance(reader, dict):
+        return None
+    if reader.get("available") is not True:
+        return {"available": False,
+                "verdict_line": _text(reader.get("verdict_line"), 512)}
+    rows, seen = [], set()
+    for r in _rows(reader.get("rows"))[:20]:
+        tf = _text(r.get("tf"), 16)
+        if tf is None or tf in seen:
+            continue
+        seen.add(tf)
+        band = r.get("ote_band")
+        ote = None
+        if isinstance(band, (list, tuple)) and len(band) == 2:
+            lo, hi = _price(band[0]), _price(band[1])
+            if lo is not None and hi is not None and lo <= hi:
+                ote = [lo, hi]
+        rows.append({
+            "tf": tf,
+            "bias_word": r.get("bias_word")
+            if r.get("bias_word") in ("long", "short", "flat",
+                                      "no data") else "no data",
+            "phase": _text(r.get("phase"), 64) or "",
+            "state": r.get("state") if r.get("state") in (
+                "agree", "conflict", "neutral", "missing")
+            else "missing",
+            "poc": _price(r.get("poc")), "ote_band": ote,
+            "reaction": _text(r.get("reaction"), 128) or ""})
+    out = {"available": True,
+           "verdict_line": _text(reader.get("verdict_line"), 512),
+           "rows": rows, "as_of": _stamp(reader.get("as_of"))}
+    for k in ("confluence_line", "entry_line", "validity_line"):
+        out[k] = _text(reader.get(k), 512)
+    return out
+
+
+def _clean_coverage(cov):
+    if not isinstance(cov, dict):
+        return None
+    sessions, seen = [], set()
+    for row in _rows(cov.get("sessions")):
+        code = row.get("session")
+        if not isinstance(code, str) \
+                or code not in _SESSION_COLORS or code in seen:
+            continue
+        seen.add(code)
+        cand = _count_or_none(row.get("candidates"))
+        fin = _count_or_none(row.get("finished"))
+        total_r = _exact(row.get("total_r"))
+        if cand is None or fin is None or fin > cand \
+                or total_r is None \
+                or abs(total_r) > MAX_ABS_R * fin:
+            continue
+        sessions.append({
+            "session": code, "plain": _SESSION_PLAIN[code],
+            "candidates": cand, "finished": fin,
+            "total_r": total_r,
+            "expectancy": total_r / fin if fin else None,
+            "present": cand > 0})
+    return {"sessions": sessions,
+            "absent_sessions": [s["session"] for s in sessions
+                                if s["session"] != "unknown"
+                                and not s["present"]],
+            "candidates": sum(s["candidates"] for s in sessions),
+            "verdict_line": _text(cov.get("verdict_line"), 512)}
+
+
+def _normalized_summary(model):
+    """Summary numbers that can all be true, or Nones: wins<=n,
+    win_rate in [0,1] agreeing with wins/n, total agreeing with
+    expectancy*n, PF non-negative. A contradictory summary
+    (TAKE on n=0, 500% winners) never renders as measured."""
+    s = model.get("summary") if isinstance(model, dict) else None
+    s = s if isinstance(s, dict) else {}
+    n = _count_or_none(s.get("n"))
+    wins = _count_or_none(s.get("wins"))
+    exp = _r_value(s.get("expectancy"))
+    total = _exact(s.get("total_r"))
+    win_rate = _exact(s.get("win_rate"))
+    pf = _exact(s.get("profit_factor"))
+    if pf is not None and pf < 0:
+        pf = None
+    ok = n is not None and wins is not None and wins <= n
+    if ok and n == 0:
+        ok = wins == 0 and exp in (None, 0.0) \
+            and total in (None, 0.0) and win_rate in (None, 0.0)
+    if ok and n:
+        ok = exp is not None and total is not None \
+            and win_rate is not None and 0.0 <= win_rate <= 1.0 \
+            and abs(total) <= MAX_ABS_R * n \
+            and abs(total - exp * n) <= 0.01 * max(1, n) \
+            and abs(win_rate - wins / n) <= 0.01
+    if not ok:
+        return {"n": None, "wins": None, "expectancy": None,
+                "total_r": None, "win_rate": None,
+                "profit_factor": None}, False
+    return {"n": n, "wins": wins, "expectancy": exp,
+            "total_r": total, "win_rate": win_rate,
+            "profit_factor": pf}, True
+
+
+def _clean_charts(model) -> dict:
+    """Chart payload LWC can draw: known TFs, cleaned bars
+    (finite positive OHLC, unique ascending non-future times),
+    RSI in [0,100] at bar times. Junk bars blanked the chart."""
+    charts = model.get("charts") if isinstance(model, dict) else None
+    charts = charts if isinstance(charts, dict) else {}
+    out = {}
+    for tf in CHART_TFS:
+        entry = charts.get(tf)
+        if not isinstance(entry, dict):
+            continue
+        bars = [b for b in clean_bar_dicts(
+            entry.get("bars") if isinstance(
+                entry.get("bars"), (list, tuple)) else [])
+            if _price(b["close"]) is not None
+            and b["time"] <= _time.time() + 3600][-MAX_BARS:]
+        times = {b["time"] for b in bars}
+        rsi, seen = [], set()
+        raw_rsi = entry.get("rsi")
+        for point in raw_rsi[:5000] if isinstance(
+                raw_rsi, (list, tuple)) else []:
+            if not isinstance(point, dict):
+                continue
+            t, v = point.get("time"), _exact(point.get("value"))
+            if t in times and t not in seen and v is not None \
+                    and 0.0 <= v <= 100.0:
+                seen.add(t)
+                rsi.append({"time": t, "value": v})
+        rsi.sort(key=lambda p: p["time"])
+        out[tf] = {"tf": tf, "bars": bars, "rsi": rsi,
+                   "last_close": bars[-1]["close"] if bars else None,
+                   "last_time": bars[-1]["time"] if bars else None}
+    return out
 
 
 def build_signal_web_page(model) -> str:
     """The self-contained signal-web page for a model dict.
 
-    Total on a degenerate model (absent sections read as their
-    named absence, numbers finite or zero) and single-pass
-    placeholder substitution: sequential ``str.replace`` let a
-    payload string containing e.g. ``%%N%%`` be rewritten by a
-    later replacement — placeholder injection corrupting the
-    embedded model JSON.
+    Total on a degenerate model and fail-closed: every section
+    is normalized before rendering (known outcomes, exact
+    counts, dash for absent numbers, TAKE only when the summary
+    itself earns it), the embedded JSON is the cleaned model —
+    never the caller's unbounded/junk payload — and placeholder
+    substitution is single-pass (a payload %%N%% stays literal).
     """
     if not isinstance(model, dict):
         model = {}
     lwc = _LWC_BUNDLE.read_text(encoding="utf-8")
-    summary = model.get("summary")
-    s = summary if isinstance(summary, dict) else {}
+    summary, summary_ok = _normalized_summary(model)
+    groups = _normalized_groups(model)
+    hub = _normalized_hub(model)
+    charts = _clean_charts(model)
     h1_raw = model.get("h1")
     h1 = h1_raw if isinstance(h1_raw, dict) else {}
-    groups = _rows(model.get("groups"))
-    candidate_count = _count(model.get("candidate_count"))
-    playbook = _esc(model.get("playbook"))
-    as_of = _esc(model.get("as_of"))
-    exp = _num(s.get("expectancy"))
-    total_r = _num(s.get("total_r"))
-    pf = _exact(s.get("profit_factor"))
-    pf_text = "—" if pf is None else f"{pf:.2f}"
-    levels = model.get("session_levels")
-    fib_note = ("Fib 0–1.2 " + _esc(model.get("fib_note"))
-                if model.get("fib") else "No fib: " +
-                _esc(model.get("fib_note")))
+    last_close = _price(h1.get("last_close"))
+    h1_atr = _price(h1.get("atr"))
+    if h1_atr is not None and (last_close is None
+                               or h1_atr >= last_close):
+        h1_atr = None
+    rsi_v = _exact(h1.get("rsi"))
+    h1_rsi = rsi_v if rsi_v is not None and 0.0 <= rsi_v <= 100.0 \
+        else None
+    group_total = sum(g["count"] for g in groups)
+    candidate_count = _count_or_none(model.get("candidate_count"))
+    candidate_count = max(candidate_count, group_total) \
+        if candidate_count is not None else group_total
+    symbol = _text(model.get("symbol"), 32) or "unknown"
+    playbook = _text(model.get("playbook"), 64) or "unknown"
+    as_of = _stamp(model.get("as_of")) or "unknown"
+    exp, total_r = summary["expectancy"], summary["total_r"]
+    win_rate, pf = summary["win_rate"], summary["profit_factor"]
+    n, wins = summary["n"], summary["wins"]
+    earns = bool(summary_ok and n and n >= 10
+                 and exp is not None and exp >= VERDICT_MIN_EXP
+                 and win_rate is not None
+                 and win_rate >= VERDICT_MIN_WIN_RATE
+                 and (pf is None or pf >= VERDICT_MIN_PF))
+    verdict = "TAKE" if model.get("verdict") == "TAKE" \
+        and earns else "HOLD"
+    if model.get("verdict") == "TAKE" and not earns:
+        verdict_line = ("The summary does not earn a TAKE on this "
+                        "replay — hold, and do not take the next "
+                        "signal on this route's word alone.")
+    elif not summary_ok:
+        verdict_line = ("The summary numbers contradict each "
+                        "other — nothing here is trusted as "
+                        "measured.")
+    else:
+        verdict_line = _text(model.get("verdict_line"), 512) or \
+            "No verdict measured on this replay."
+    fib_raw = model.get("fib")
+    fib = [{"frac": f["frac"], "price": _price(f.get("price"))}
+           for f in fib_raw[:len(FIB_FRACS)]
+           if isinstance(f, dict) and f.get("frac") in FIB_FRACS
+           and _price(f.get("price")) is not None] \
+        if isinstance(fib_raw, (list, tuple)) else []
+    levels = _clean_levels(model.get("session_levels"))
+    r_seq_raw = model.get("r_sequence")
+    r_sequence = [v for v in (_r_value(x) for x in
+                              r_seq_raw[-5000:])
+                  if v is not None] \
+        if isinstance(r_seq_raw, (list, tuple)) else []
+    fib_note_text = _text(model.get("fib_note"), 256) \
+        or "not measured"
+    fib_note = ("Fib 0–1.2 " + html.escape(fib_note_text) if fib
+                else "No fib: " + html.escape(fib_note_text))
+    reader = _clean_reader(model.get("reader"))
+    coverage = _clean_coverage(model.get("coverage"))
+    embedded = {
+        "symbol": symbol, "playbook": playbook, "as_of": as_of,
+        "verdict": verdict, "verdict_line": verdict_line,
+        "summary": summary, "groups": groups,
+        "r_sequence": r_sequence, "hub": hub,
+        "reader_line": _text(model.get("reader_line"), 256)
+        or "reader: not measured in this export",
+        "h1": {"atr": h1_atr, "rsi": h1_rsi,
+               "last_close": last_close},
+        "fib": fib, "fib_note": fib_note_text,
+        "session_levels": levels,
+        "expected_path": _bounded_copy(model.get("expected_path"))
+        if isinstance(model.get("expected_path"), dict) else None,
+        "charts": charts, "candidate_count": candidate_count,
+        "reader": reader,
+        "evidence": _bounded_copy(model.get("evidence"))
+        if isinstance(model.get("evidence"), dict) else None,
+        "coverage": coverage,
+    }
+    page_model = dict(embedded)
+    if isinstance(model.get("evidence"), dict):
+        page_model["evidence"] = embedded["evidence"]
+    else:
+        page_model.pop("evidence", None)
+
+    def _ticker(value, digits=2):
+        return "" if value is None else f"{value:.{digits}f}"
+
     values = {
-        "MODEL_JSON": dumps_for_html(model, separators=(",", ":")),
+        "MODEL_JSON": dumps_for_html(embedded,
+                                    separators=(",", ":")),
         "LWC": lwc,
-        "SYMBOL": _esc(model.get("symbol")),
-        "PLAYBOOK": playbook,
-        "AS_OF": as_of,
-        "N": str(_count(s.get("n"))),
-        "WINS": str(_count(s.get("wins"))),
-        "VERDICT": _esc(model.get("verdict")),
-        "VERDICT_CLASS": "take" if model.get("verdict") == "TAKE"
-                         else "hold",
-        "VERDICT_LINE": _esc(model.get("verdict_line")),
-        "EXP": f"{exp:.2f}",
-        "EXP_CLASS": "up" if exp >= 0 else "dn",
-        "TOTAL_R": f"{total_r:.2f}",
-        "TOTAL_CLASS": "up" if total_r >= 0 else "dn",
-        "WIN_PCT": f"{100.0 * _num(s.get('win_rate')):.0f}",
-        "PF": pf_text,
-        "LAST_CLOSE": f"{_num(h1.get('last_close')):.2f}"
-                      if h1.get("last_close") is not None else "0",
-        "H1_ATR": f"{_num(h1.get('atr')):.2f}"
-                  if h1.get("atr") is not None else "0",
-        "H1_RSI": f"{_num(h1.get('rsi')):.0f}"
-                  if h1.get("rsi") is not None else "0",
-        "HUB_ROWS": _hub_rows(model),
-        "READER_LINE": _esc(model.get("reader_line")
-                            or "reader: not measured in this export"),
-        "READER_SECTION": _reader_section(model),
-        "EVIDENCE_SECTION": _evidence_section(model),
-        "COVERAGE_SECTION": _coverage_section(model),
-        "OUTCOME_BARS": _outcome_bars(model),
-        "GROUP_CARDS": _group_cards(model),
-        "CAND_ROWS": _cand_rows(model),
+        "SYMBOL": html.escape(symbol),
+        "PLAYBOOK": html.escape(playbook),
+        "AS_OF": html.escape(as_of),
+        "N": "—" if n is None else str(n),
+        "WINS": "—" if wins is None else str(wins),
+        "VERDICT": verdict,
+        "VERDICT_CLASS": "take" if verdict == "TAKE" else "hold",
+        "VERDICT_LINE": html.escape(verdict_line),
+        "EXP": _ticker(exp),
+        "EXP_CLASS": ("up" if exp > 0 else "dn" if exp < 0 else "")
+        if exp is not None else "",
+        "TOTAL_R": _ticker(total_r),
+        "TOTAL_CLASS": ("up" if total_r > 0
+                        else "dn" if total_r < 0 else "")
+        if total_r is not None else "",
+        "WIN_PCT": _ticker(100.0 * win_rate, 0)
+        if win_rate is not None else "",
+        "PF": "—" if pf is None else f"{pf:.2f}",
+        "LAST_CLOSE": _ticker(last_close),
+        "H1_ATR": _ticker(h1_atr),
+        "H1_RSI": _ticker(h1_rsi, 0),
+        "HUB_ROWS": _hub_rows(page_model),
+        "READER_LINE": html.escape(embedded["reader_line"]),
+        "READER_SECTION": _reader_section(page_model),
+        "EVIDENCE_SECTION": _evidence_section(page_model),
+        "COVERAGE_SECTION": _coverage_section(page_model),
+        "OUTCOME_BARS": _outcome_bars(page_model),
+        "GROUP_CARDS": _group_cards(page_model),
+        "CAND_ROWS": _cand_rows(page_model),
         "TF_BUTTONS": "".join(
             f"<button class=\"tf{' on' if tf == 'H1' else ''}\" "
             f"data-tf=\"{tf}\">{tf}</button>" for tf in CHART_TFS),
         "FILTER_BUTTONS": "".join(
             [(f"<button class=\"flt on\" data-code=\"all\">All "
               f"({candidate_count})</button>")] +
-            [f"<button class=\"flt\" data-code=\"{_esc(g.get('code'))}\">"
-             f"{_esc(g.get('title'))} ({_count(g.get('count'))})</button>"
+            [f"<button class=\"flt\" data-code=\"{g['code']}\">"
+             f"{html.escape(g['title'])} ({g['count']})</button>"
              for g in groups]),
         "TABLE_CAPTION": (
-            f"{candidate_count} trades from the {playbook} route, "
-            f"grouped by outcome, oldest first inside each group."),
+            f"{candidate_count} trades from the "
+            f"{html.escape(playbook)} route, grouped by outcome, "
+            f"oldest first inside each group."),
         "FIB_NOTE": fib_note,
         "LEVEL_NOTE": (f"{len(levels)} named session level(s) drawn"
-                       if isinstance(levels, (list, tuple)) and levels
+                       if levels
                        else "no named session level measured"),
         "DATA_LINE": (
-            f"Replay of the {playbook} route on the export ending "
-            f"{as_of} UTC — {candidate_count} trades, "
-            f"{_count(s.get('n'))} finished. "),
+            f"Replay of the {html.escape(playbook)} route on the "
+            f"export ending {html.escape(as_of)} UTC — "
+            f"{candidate_count} trades, "
+            f"{'—' if n is None else n} finished. "),
     }
     return re.sub(r"%%([A-Z0-9_]+)%%",
                   lambda m: values.get(m.group(1), m.group(0)),
@@ -1356,8 +1883,12 @@ def load_export_frames(export_dir) -> dict:
             path = next(Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
         if path is None:
             continue
-        frame = pd.read_csv(path, parse_dates=["time"],
-                            index_col="time")
+        try:
+            frame = pd.read_csv(path, parse_dates=["time"],
+                                index_col="time",
+                                nrows=MAX_FRAME_ROWS)
+        except Exception:  # noqa: BLE001, S112 — corrupt export
+            continue
         frames[tf] = frame[
             ~frame.index.duplicated(keep="last")].sort_index()
     return frames
@@ -1405,16 +1936,23 @@ def build_signal_web_from_export(export_dir, *, out_path,
     for tf in ("H2", "M30", "M3", "M1"):
         extra = next(Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
         if extra is not None and tf not in reader_frames:
-            reader_frames[tf] = pd.read_csv(
-                extra, parse_dates=["time"], index_col="time")
+            try:
+                reader_frames[tf] = pd.read_csv(
+                    extra, parse_dates=["time"], index_col="time",
+                    nrows=MAX_FRAME_ROWS)
+            except Exception:  # noqa: BLE001, S110 — corrupt export
+                pass
     last = rows[-1] if rows else {}
-    direction = (1 if float(last["entry"]) > float(last["stop"])
-                 else -1) if last else 0
+    # Direction only from real geometry: entry==stop / junk
+    # prices fabricated a short read against the majority.
+    entry, stop = _price(last.get("entry")), _price(last.get("stop"))
+    if entry is None or stop is None or entry == stop:
+        direction, entry, stop = 0, None, None
+    else:
+        direction = 1 if entry > stop else -1
     reader_data = measure_reader_on_frames(
         reader_frames, direction=direction,
-        level=float(last["entry"]) if last else None,
-        stop=float(last["stop"]) if last else None,
-        playbook=playbook)
+        level=entry, stop=stop, playbook=playbook)
     as_of = str(frames["M15"].index[-1]) if len(frames["M15"]) else ""
     reader_model = reader_surface_model(
         reader_data, direction=direction, as_of=as_of)

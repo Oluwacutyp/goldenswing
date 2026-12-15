@@ -120,7 +120,11 @@ def test_tick_to_dict_matches_mt5feed_contract():
 
 
 def test_feed_bars_and_tick_cache():
-    client = FakeClient([_candle(1700000000), _candle(1700003600)])
+    # bars() is the latest history: the fixture must be fresh,
+    # a 2023 latest bar is a dead feed, not history (web4c).
+    import time as _time
+    base = int(_time.time()) // 3600 * 3600
+    client = FakeClient([_candle(base - 3600), _candle(base)])
     feed = WebTerminalFeed(client, "XAUUSDm")
     assert feed.tick() is None
     frame = feed.bars("H1", 2)
@@ -129,7 +133,6 @@ def test_feed_bars_and_tick_cache():
     # Ticks for other symbols never pollute the cache.  Live
     # tick stamps must be fresh: a 2023-stamped print served as
     # the current quote is impossible data (expiry audit).
-    import time as _time
     now_s = int(_time.time())
     client.tick_callback(FakeTick("EURUSDm", 1.1, 1.1002,
                                   now_s, 2))

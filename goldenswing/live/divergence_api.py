@@ -140,31 +140,69 @@ class BrokerUnavailable(DivergenceApiError):
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _safe_repr(value, cap: int = 80) -> str:
+    """Bounded repr for error messages: a junk field (a 1MB dict,
+    a 100k-digit int) must not be reflected whole into the HTTP
+    response or the log."""
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 — evil __repr__ is still junk
+        return f"<{type(value).__name__}>"
+    if len(text) > cap:
+        text = text[:cap] + "..."
+    # Control characters in a reflected value are log/terminal
+    # injection; keep the error one printable line.
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
 def _fingerprint(trade_id: str, divergence_seq: int, reason: str,
                  actor: str, channel: str) -> str:
-    payload = "|".join([trade_id, str(divergence_seq), reason, actor, channel])
+    # JSON list encoding: the old "|".join let field boundaries
+    # shift (reason "a" + actor "b|c" == reason "a|b" + actor
+    # "c"), so a different payload under the same idempotency
+    # key read as a duplicate instead of key reuse (web4c).
+    payload = json.dumps(
+        [trade_id, divergence_seq, reason, actor, channel],
+        ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _legacy_fingerprint(trade_id: str, divergence_seq: int,
+                        reason: str, actor: str, channel: str) -> str:
+    """Pre-web4c fingerprint, accepted only when matching a prior
+    clearance so a retry across the upgrade still reads as a
+    duplicate; new records never store it."""
+    payload = "|".join(
+        [trade_id, str(divergence_seq), reason, actor, channel])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+_MAX_SEQ = 2 ** 63 - 1
+
+
 def _normalize_divergence_seq(value) -> int:
-    """Accept an int, or a digit string; anything else is a validation error."""
+    """Accept an int, or an ASCII digit string; anything else is a
+    validation error.  Unicode digits are junk here: "²".isdigit()
+    is True but int() raises on it, and "١٢٣" silently meant 123;
+    a 5000-digit string crashed int() outright (web4c)."""
     if isinstance(value, bool):
         raise ValidationError("field 'divergence_seq': must be an integer seq, "
-                              f"got {value!r}")
+                              f"got {_safe_repr(value)}")
     if isinstance(value, int):
-        if value < 1:
+        if not 1 <= value <= _MAX_SEQ:
             raise ValidationError(
-                f"field 'divergence_seq': must be >= 1, got {value}")
+                "field 'divergence_seq': must be in "
+                f"[1, {_MAX_SEQ}], got {_safe_repr(value)}")
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        n = int(value.strip())
-        if n < 1:
-            raise ValidationError(
-                f"field 'divergence_seq': must be >= 1, got {value!r}")
-        return n
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit() and len(text) <= 19:
+            n = int(text)
+            if 1 <= n <= _MAX_SEQ:
+                return n
     raise ValidationError(
         "field 'divergence_seq': must be an integer seq, got "
-        f"{value!r}")
+        f"{_safe_repr(value)}")
 
 
 _FIELD_CAPS = {"reason": 2000}
@@ -173,32 +211,95 @@ _FIELD_CAPS = {"reason": 2000}
 def _validate_str_field(name: str, value) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(
-            f"field '{name}': must be a non-empty string, got {value!r}")
+            f"field '{name}': must be a non-empty string, "
+            f"got {_safe_repr(value)}")
     cap = _FIELD_CAPS.get(name, 256)
     if len(value) > cap:
         raise ValidationError(
             f"field '{name}': longer than {cap} characters")
-    return value
+    # Control characters / lone surrogates are injection or a
+    # crash, never provenance: ESC/NUL/newline in a trade_id or
+    # actor lands in the journal, dashboard and logs verbatim,
+    # and a surrogate dies in the fingerprint's utf-8 encode
+    # as a 500 (web4c).  A reason may keep \n/\t.
+    allowed = "\n\t" if name == "reason" else ""
+    for c in value:
+        if (ord(c) < 32 or 127 <= ord(c) <= 159
+                or 0xD800 <= ord(c) <= 0xDFFF) and c not in allowed:
+            raise ValidationError(
+                f"field '{name}': control characters are not allowed")
+    return value.strip()
+
+
+_MAX_JOURNAL_LINE = 4_000_000
+
+
+def _validate_journal_path(journal_path) -> str:
+    if not isinstance(journal_path, str) or not journal_path.strip() \
+            or "\x00" in journal_path:
+        raise ValidationError(
+            f"journal_path must be a non-empty string, "
+            f"got {_safe_repr(journal_path)}")
+    return journal_path
 
 
 def _read_journal_records(journal_path: str) -> list[dict]:
     """Raw journal records in file order. No upcasting: upcast rewrites v1
-    record types, which would misclassify reconciliation/review records."""
+    record types, which would misclassify reconciliation/review records.
+
+    Corrupt lines are skipped, never a crash: invalid UTF-8 used
+    to raise UnicodeDecodeError out of the list/resolve path and
+    a deeply nested line raised RecursionError from json.loads
+    (web4c).  Skipping a clearance leaves its divergence active
+    (fail-closed); the startup gate reads the same journal."""
+    _validate_journal_path(journal_path)
     if not os.path.exists(journal_path):
         return []
     out = []
-    with open(journal_path, encoding="utf-8-sig") as f:
+    with open(journal_path, encoding="utf-8-sig",
+              errors="replace") as f:
         for line in f:
+            if len(line) > _MAX_JOURNAL_LINE:
+                continue  # unbounded line: corrupt, not a record
             line = line.strip()
             if not line:
                 continue
             try:
                 d = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError, ValueError):
                 continue
             if isinstance(d, dict):
                 out.append(d)
     return out
+
+
+def _record_seq(value) -> int | None:
+    """A journal record's seq as an int, or None when corrupt.
+    An integral float (5.0) is the same seq identity; bool,
+    NaN/inf, negative, zero and absurd magnitudes are not."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 1 <= value <= _MAX_SEQ else None
+    if isinstance(value, float) and math.isfinite(value) \
+            and value == int(value) and 1 <= value <= _MAX_SEQ:
+        return int(value)
+    return None
+
+
+def _closes_active(rec: dict, active_seq: int | None) -> bool:
+    """Whether a divergence_cleared review closes the active
+    divergence.  A clearance carrying a divergence_seq closes
+    only that seq — a stale/foreign clearance for seq 99 must
+    not clear the active seq 1 (web4c).  A legacy clearance
+    with no divergence_seq (old resolve_divergence) still
+    closes, matching reconcile._unresolved_divergences; a
+    junk divergence_seq closes nothing (fail-closed)."""
+    if active_seq is None:
+        return False
+    if "divergence_seq" not in rec:
+        return True
+    return _record_seq(rec.get("divergence_seq")) == active_seq
 
 
 def _find_prior_resolution(journal_path: str, idempotency_key: str) -> dict | None:
@@ -221,12 +322,14 @@ def _find_active_divergence_seq(journal_path: str, trade_id: str) -> int | None:
     for rec in _read_journal_records(journal_path):
         if rec.get("trade_id") != trade_id:
             continue
-        if rec.get("type") == "reconciliation" and rec.get("needs_review"):
-            seq = rec.get("seq")
-            if isinstance(seq, int) and not isinstance(seq, bool):
+        if rec.get("type") == "reconciliation" \
+                and rec.get("needs_review") is True:
+            seq = _record_seq(rec.get("seq"))
+            if seq is not None:
                 active = seq
         elif (rec.get("type") == "review"
-                and rec.get("event") == DIVERGENCE_CLEARED):
+                and rec.get("event") == DIVERGENCE_CLEARED
+                and _closes_active(rec, active)):
             active = None
     return active
 
@@ -242,42 +345,127 @@ def list_active_divergences(journal_path: str) -> list[dict]:
     ``note``, ``detected_at``. No active divergence -> ``[]``; the
     dashboard shows nothing rather than an empty-state banner.
     """
+    def _display(value, cap: int):
+        """A bounded printable string for the dashboard, or None:
+        journal junk (a dict note, a NaN detected_at, a 1MB
+        string) must not ride into the JSON response (web4c)."""
+        if not isinstance(value, str):
+            return None
+        text = "".join(
+            c if c.isprintable() or c in "\n\t" else "?"
+            for c in value[:cap])
+        return text
+
     active: dict[str, dict] = {}
     for rec in _read_journal_records(journal_path):
         trade_id = rec.get("trade_id")
-        if not isinstance(trade_id, str) or not trade_id:
+        if not isinstance(trade_id, str):
             continue
-        if rec.get("type") == "reconciliation" and rec.get("needs_review"):
-            seq = rec.get("seq")
-            if isinstance(seq, int) and not isinstance(seq, bool):
+        try:
+            if _validate_str_field("trade_id", trade_id) != trade_id:
+                continue  # padded id never matches the CAS lookup
+        except ValidationError:
+            continue  # unresolvable id: never rendered as a row
+        if rec.get("type") == "reconciliation" \
+                and rec.get("needs_review") is True:
+            seq = _record_seq(rec.get("seq"))
+            if seq is not None:
                 active[trade_id] = {
                     "trade_id": trade_id,
                     "divergence_seq": seq,
-                    "event": rec.get("event"),
-                    "note": rec.get("note") or "",
-                    "detected_at": rec.get("detected_at"),
+                    "event": _display(rec.get("event"), 128),
+                    "note": _display(rec.get("note"), 2000) or "",
+                    "detected_at": _display(
+                        rec.get("detected_at"), 64),
                 }
         elif (rec.get("type") == "review"
-                and rec.get("event") == DIVERGENCE_CLEARED):
+                and rec.get("event") == DIVERGENCE_CLEARED
+                and trade_id in active
+                and _closes_active(
+                    rec, active[trade_id]["divergence_seq"])):
             active.pop(trade_id, None)
     return sorted(active.values(), key=lambda r: r["divergence_seq"])
 
 
-def _json_safe(value):
-    """Best-effort JSON-safety for broker_state: never let an exotic
-    broker payload fail the journal append."""
-    try:
-        json.dumps(value)
-        return value
-    except (TypeError, ValueError):
-        return {"_unserializable": repr(value)}
+_BROKER_MAX_DEPTH = 8
+_BROKER_MAX_NODES = 10000
+_BROKER_MAX_STR = 2000
+
+
+def _validate_broker_state(value) -> dict:
+    """The broker recheck payload, cleaned — or BrokerUnavailable.
+
+    A recheck that returns None / "ok" / NaN prices / a 100k
+    string / a circular structure is not a recheck: the old
+    _json_safe appended it anyway (NaN sanitized into the
+    journal as fabricated state, an exotic object as its
+    unbounded repr), clearing the divergence blind (web4c).
+    Junk here is retryable exactly like a broker outage: no
+    clearance, claim removed, key stays usable."""
+    if not isinstance(value, dict):
+        raise BrokerUnavailable(
+            "broker recheck returned no state object "
+            f"(got {type(value).__name__})")
+    nodes = 0
+
+    def clean(item, depth: int):
+        nonlocal nodes
+        nodes += 1
+        if nodes > _BROKER_MAX_NODES or depth > _BROKER_MAX_DEPTH:
+            raise BrokerUnavailable(
+                "broker recheck payload is unbounded")
+        if item is None or isinstance(item, bool):
+            return item
+        if isinstance(item, int):
+            if abs(item) > _MAX_SEQ:
+                raise BrokerUnavailable(
+                    "broker recheck payload has an absurd integer")
+            return item
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise BrokerUnavailable(
+                    "broker recheck payload has a non-finite number")
+            return item
+        if isinstance(item, str):
+            if len(item) > _BROKER_MAX_STR or any(
+                    ord(c) < 32 or 127 <= ord(c) <= 159
+                    or 0xD800 <= ord(c) <= 0xDFFF for c in item):
+                raise BrokerUnavailable(
+                    "broker recheck payload has a corrupt string")
+            return item
+        if isinstance(item, (list, tuple)):
+            return [clean(v, depth + 1) for v in item]
+        if isinstance(item, dict):
+            out = {}
+            for k, v in item.items():
+                if not isinstance(k, str) or len(k) > 128 or any(
+                        ord(c) < 32 or 127 <= ord(c) <= 159
+                        or 0xD800 <= ord(c) <= 0xDFFF for c in k):
+                    raise BrokerUnavailable(
+                        "broker recheck payload has a corrupt key")
+                out[k] = clean(v, depth + 1)
+            return out
+        raise BrokerUnavailable(
+            "broker recheck payload has an unserializable "
+            f"{type(item).__name__}")
+
+    return clean(value, 0)
 
 
 # ---------------------------------------------------------------------------
 # Claim protocol
 # ---------------------------------------------------------------------------
 
-_SAFE_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
+# Lowercase only: the live box is Windows, whose filesystem is
+# case-insensitive — "Key-1" and "key-1" are distinct
+# idempotency keys that used to share one claim/lock file, and
+# a reserved device stem (CON, NUL, COM1...) names a device,
+# not a file, even with an extension (web4c).
+_SAFE_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)})
 
 
 def _claim_paths(claims_dir: str, idempotency_key: str) -> tuple[str, str]:
@@ -285,9 +473,12 @@ def _claim_paths(claims_dir: str, idempotency_key: str) -> tuple[str, str]:
     to their sha256 so a key can never escape claims_dir."""
     # Long keys hash too: a 300-char safe key overflowed the
     # filesystem's filename limit and 500'd the resolve.
+    stem = idempotency_key.split(".", 1)[0]
     name = idempotency_key if (
         len(idempotency_key) <= 64
-        and _SAFE_KEY.match(idempotency_key)) else \
+        and _SAFE_KEY.match(idempotency_key)
+        and not idempotency_key.endswith(".")
+        and stem not in _RESERVED_STEMS) else \
         hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
     return (os.path.join(claims_dir, name + ".json"),
             os.path.join(claims_dir, name + ".lock"))
@@ -343,16 +534,32 @@ def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
     (holder died — flock is OS-released on death): delete and proceed.
     Raises PendingOperation if a live holder still holds the flock when
     the deadline expires."""
+    if not isinstance(claims_dir, str) or not claims_dir.strip() \
+            or "\x00" in claims_dir:
+        raise ValidationError(
+            f"claims_dir must be a non-empty string, "
+            f"got {_safe_repr(claims_dir)}")
     os.makedirs(claims_dir, exist_ok=True)
     claim_path, lock_path = _claim_paths(claims_dir, idempotency_key)
     try:
-        wait = float(timeout_s)
-    except (TypeError, ValueError):
+        wait = float(timeout_s) \
+            if not isinstance(timeout_s, (bool, str)) else 0.0
+    except (TypeError, ValueError, OverflowError):
         wait = 0.0
     if not math.isfinite(wait) or wait < 0:
         wait = 0.0  # a corrupt timeout never wedges a worker forever
     deadline = time.monotonic() + min(wait, 60.0)
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    # A pre-planted symlink at the lock path must never
+    # redirect the flock onto another file (the journal):
+    # O_NOFOLLOW fails closed instead.  Unlinking it would be
+    # worse — a live holder may hold the flock through that
+    # link, and a fresh lock file would admit a second worker
+    # (web4c).  The claim path is O_EXCL, which already
+    # refuses a symlink, and orphan reclaim removes the link
+    # itself, never its target.
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path,
+                      os.O_CREAT | os.O_RDWR | nofollow, 0o644)
     acquired = False
     try:
         while True:
@@ -363,8 +570,8 @@ def _acquire_claim(claims_dir: str, idempotency_key: str, fingerprint: str,
                 if time.monotonic() >= deadline:
                     raise PendingOperation(
                         f"resolution for idempotency_key "
-                        f"{idempotency_key!r} is already in progress "
-                        f"(claim held by a live holder)")
+                        f"{_safe_repr(idempotency_key)} is already "
+                        f"in progress (claim held by a live holder)")
                 time.sleep(0.02)
         # Flock held: any existing claim file is an orphan — its holder is
         # gone, because a live holder holds this flock. Reclaim it.
@@ -432,6 +639,7 @@ def resolve_divergence_provenance(
     is supplied the recheck cannot run -> BrokerUnavailable.
     """
     # (a) Validate.
+    journal_path = _validate_journal_path(journal_path)
     trade_id = _validate_str_field("trade_id", trade_id)
     reason = _validate_str_field("reason", reason)
     idempotency_key = _validate_str_field("idempotency_key", idempotency_key)
@@ -439,6 +647,27 @@ def resolve_divergence_provenance(
     channel = _validate_str_field("channel", channel)
     seq = _normalize_divergence_seq(divergence_seq)
     fingerprint = _fingerprint(trade_id, seq, reason, actor, channel)
+    legacy_fingerprint = _legacy_fingerprint(
+        trade_id, seq, reason, actor, channel)
+    if now is not None:
+        # A junk/naive/ancient stamp is fabricated provenance:
+        # it used to crash on .isoformat() after the broker
+        # recheck (claim left behind) or land tz-less (web4c).
+        try:
+            aware = isinstance(now, datetime) \
+                and now.tzinfo is not None \
+                and now.utcoffset() is not None \
+                and 2000 <= now.year <= 2100
+        except Exception:  # noqa: BLE001 — evil tzinfo is junk
+            aware = False
+        if not aware:
+            raise ValidationError(
+                "field 'now': must be a timezone-aware datetime "
+                f"in [2000, 2100], got {_safe_repr(now)}")
+    if fetch_broker_state is not None \
+            and not callable(fetch_broker_state):
+        raise BrokerUnavailable(
+            "broker recheck source is not callable")
 
     def _idempotency_outcome():
         """(b) Idempotency-first check. Returns a result dict, or None
@@ -448,20 +677,23 @@ def resolve_divergence_provenance(
         if prior is None:
             return None
         prior_fp = prior.get("fingerprint")
-        if prior_fp is not None and prior_fp != fingerprint:
+        if prior_fp is not None and prior_fp not in (
+                fingerprint, legacy_fingerprint):
             raise IdempotencyKeyReused(
-                f"idempotency_key {idempotency_key!r} was already used "
-                f"with a different payload (fingerprint mismatch)")
+                f"idempotency_key {_safe_repr(idempotency_key)} was "
+                f"already used with a different payload "
+                f"(fingerprint mismatch)")
         if prior_fp is None:
             # Legacy clearance without a fingerprint (e.g. the old
             # resolve_divergence()): same key cannot be proven identical,
             # so refuse rather than risk a double-clear.
             raise IdempotencyKeyReused(
-                f"idempotency_key {idempotency_key!r} was already used "
-                f"(prior clearance carries no fingerprint)")
+                f"idempotency_key {_safe_repr(idempotency_key)} was "
+                f"already used (prior clearance carries no "
+                f"fingerprint)")
         return {
             "status": "duplicate",
-            "journal_seq": prior.get("seq"),
+            "journal_seq": _record_seq(prior.get("seq")),
             "trade_id": trade_id,
             "divergence_seq": seq,
             "idempotency_key": idempotency_key,
@@ -493,22 +725,35 @@ def resolve_divergence_provenance(
         if active_seq is None:
             claim.release(remove_claim=True)
             raise NoActiveDivergence(
-                f"no active divergence for trade_id {trade_id!r}")
+                f"no active divergence for trade_id "
+                f"{_safe_repr(trade_id)}")
         if active_seq != seq:
             claim.release(remove_claim=True)
             raise StaleDivergence(
-                f"stale divergence_seq for trade_id {trade_id!r}: "
-                f"active divergence is seq {active_seq}, got {seq}")
+                f"stale divergence_seq for trade_id "
+                f"{_safe_repr(trade_id)}: active divergence is "
+                f"seq {active_seq}, got {seq}")
 
-        # (e) Broker recheck.
+        # (e) Broker recheck.  Any fetch failure is an outage,
+        # not an unknown outcome: a raw RuntimeError used to
+        # escape as a 500 with the claim file left behind,
+        # instead of the retryable 503 (web4c).
         if fetch_broker_state is not None:
-            broker = fetch_broker_state()
+            try:
+                broker = fetch_broker_state()
+            except BrokerUnavailable:
+                raise
+            except Exception as exc:
+                raise BrokerUnavailable(
+                    "broker recheck failed: "
+                    f"{type(exc).__name__}") from exc
         elif broker_state is not None:
             broker = broker_state
         else:
             claim.release(remove_claim=True)
             raise BrokerUnavailable(
                 "no broker state source provided for recheck")
+        broker = _validate_broker_state(broker)
 
         # (f) Append the clearance. The claim file STAYS if this raises
         # (unknown outcome — a retry reclaims it and idempotency decides).
@@ -526,7 +771,7 @@ def resolve_divergence_provenance(
             "actor": actor,
             "channel": channel,
             "cleared_at": now.isoformat(),
-            "broker_state": _json_safe(broker),
+            "broker_state": broker,
         }
         journal_seq = append_journal_record(journal_path, record)
         claim.release(remove_claim=True)
@@ -570,29 +815,48 @@ def _resolve_actor(actor_from_token, token: str) -> str | None:
       - a single expected-token string (actor becomes "dashboard"),
       - None (no verifier configured -> every token is invalid).
     """
-    if not token:
+    if not token or not isinstance(token, str) \
+            or len(token) > 4096:
         return None  # an empty token never authenticates, any config
+    try:
+        token_bytes = token.encode("utf-8")
+    except UnicodeEncodeError:
+        return None  # lone surrogates are not a credential
+
+    def _actor(value):
+        try:
+            return _validate_str_field("actor", value)
+        except ValidationError:
+            return None
+
     if callable(actor_from_token):
         try:
             actor = actor_from_token(token)
         except Exception:
             return None
-        return actor if isinstance(actor, str) and actor.strip() else None
+        return _actor(actor)
     if isinstance(actor_from_token, dict):
         # Constant-time per entry: dict lookup leaks match length
         # through timing on a network-facing compare.
         for configured, actor in actor_from_token.items():
-            if isinstance(configured, str) and configured and \
-                    hmac.compare_digest(
-                        configured.encode("utf-8"), token.encode("utf-8")):
-                return actor if isinstance(actor, str) \
-                    and actor.strip() else None
+            if not isinstance(configured, str) or not configured:
+                continue
+            try:
+                configured_bytes = configured.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+            if hmac.compare_digest(configured_bytes, token_bytes):
+                return _actor(actor)
         return None
     if isinstance(actor_from_token, str):
         if not actor_from_token:
             return None
+        try:
+            configured_bytes = actor_from_token.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
         return "dashboard" if hmac.compare_digest(
-            actor_from_token.encode("utf-8"), token.encode("utf-8")) else None
+            configured_bytes, token_bytes) else None
     return None
 
 
@@ -620,8 +884,13 @@ def handle_resolve_request(
             for key, value in headers.items():
                 if isinstance(key, str) and \
                         key.lower() == "authorization":
+                    if auth is not None and value != auth:
+                        # Two different Authorization values under
+                        # different cases: ambiguous credential,
+                        # never first-wins (web4c).
+                        return 401, {"status": "error",
+                                     "error": "unauthorized"}
                     auth = value
-                    break
         actor = None
         if isinstance(auth, str):
             scheme, _, rest = auth.partition(" ")
@@ -641,7 +910,8 @@ def handle_resolve_request(
         extra = [k for k in body_json if k not in REQUIRED_FIELDS]
         if extra:
             return 400, {"status": "error",
-                         "error": f"field '{extra[0]}': unexpected field"}
+                         "error": f"field {_safe_repr(extra[0], 40)}: "
+                                  "unexpected field"}
 
         result = resolve_divergence_provenance(
             journal_path,
