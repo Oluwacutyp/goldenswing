@@ -56,7 +56,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -95,7 +97,8 @@ def ha_close(df):
     return pd.Series((o+h+l+c)/4,index=df.index)
 def bias(df,ha=False):
     close=ha_close(df) if ha else df["close"].astype(float)
-    return np.sign(close-close.ewm(span=200,adjust=False).mean())
+    # shift: asof(bar open) must read the last CLOSED bar
+    return np.sign(close-close.ewm(span=200,adjust=False).mean()).shift(1)
 def main():
     raw={tf:obd.load(tf) for tf in ("M5","M15","H4","D1")}
     F={tf:df.set_index(pd.DatetimeIndex(df["time"])) for tf,df in raw.items()}
@@ -125,11 +128,14 @@ def main():
                _fin(cd.r_net) is not None) for cd in cands
               if _idx_ok(cd.signal_index,len(df))
               and _dir_ok(cd.direction)]
+        _seen=set(); rows=[r for r in rows if not (r in _seen or _seen.add(r))]
         dropped=len(cands)-len(rows)
         if name=="qm_m15_daily":
             d1f=F["D1"]
             bias_at=[d1_bias_from_frame(d1f.iloc[:i+1]) for i in range(len(d1f))]
-            bser=pd.Series(bias_at,index=d1f.index)
+            # bias_at[i] reads D1 bar i whole; known only at its
+            # close, so shift before asof(touch time).
+            bser=pd.Series(bias_at,index=d1f.index).shift(1)
             rows=[r for r in rows if bser.asof(r[2])==r[1]]
         results[name]={
           "dropped_out_of_range":dropped,
@@ -141,9 +147,24 @@ def main():
           "dirs":{str(k):int(v) for k,v in pd.Series([d for _,d,_,_ in rows]).value_counts().items()} if rows else {},
         }
         print(name,results[name],flush=True)
-    if Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").parent.is_symlink():
+    if not sum(v.get("base", {}).get("n", 0) for v in results.values() if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero measured sample — "
+              "report not overwritten")
+        return 3
+    if Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").parent.is_symlink() or (Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").exists() and not Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_file()):
         raise SystemExit("refusing symlinked report path")
-    if Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").parent.is_symlink():
+    if Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").parent.is_symlink() or (Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").exists() and not Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_file()):
         raise SystemExit("refusing symlinked report path")
     Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False))
-if __name__=="__main__": main()
+    return 0
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: qmlevels_hier_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: qmlevels_hier_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

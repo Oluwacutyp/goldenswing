@@ -130,7 +130,7 @@ def simulate_hierarchical(sig, df_h1) -> object | None:
 def main() -> int:
     pkl = REPO / "experiments" / "hierarchical_outcomes.pkl"
     for dest in (OUT, pkl):
-        if dest.is_symlink() or dest.is_dir():
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
             print(f"refusing to write through symlink/dir: {dest}")
             return 2
     print("loading OANDA H1/H4 ...", flush=True)
@@ -215,7 +215,7 @@ touched the zone (no trade — by design).
 ## Read
 {'TBD — fill after run.'}
 """
-    if OUT.is_symlink():
+    if OUT.is_symlink() or (OUT.exists() and not OUT.is_file()):
         raise SystemExit(f"refusing symlinked report path: {OUT}")
     OUT.write_text(md)
     print(md)
@@ -224,4 +224,11 @@ touched the zone (no trade — by design).
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_hierarchical_entry.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_hierarchical_entry.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
     raise SystemExit(main())

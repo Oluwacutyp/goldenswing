@@ -52,6 +52,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PosixPath, WindowsPath
@@ -107,7 +108,11 @@ def _valid_task_user(value) -> str | None:
     if not user or user in (".", ".."):
         return None
     if any(ord(c) < 32 or ord(c) == 127 or c.isspace()
-           or c in _USER_BAD for c in user):
+           or unicodedata.category(c) == "Cf"
+           or c in _USER_BAD or c in "／＼" for c in user):
+        # Zero-width/bidi/fullwidth-separator respellings
+        # register a principal Windows resolves differently
+        # (or not at all) at every boot.
         return None
     parts = user.split("\\")
     if len(parts) > 2 or any(
@@ -158,7 +163,10 @@ def _clean_path_text(value) -> str:
     """Path spelling normalized: padding and pairs of
     surrounding quotes stripped, env vars and ~ expanded.
     Junk (non-str/Path, blank) reads as '' = absent."""
-    if not isinstance(value, (str, Path)):
+    if type(value) is not str and type(value) not in (
+            Path, PosixPath, WindowsPath):
+        # A str/Path subclass lies through __str__ between the
+        # ghost check and the registration.
         return ""
     text = str(value).strip()
     while len(text) >= 2 and text[0] == text[-1] \
@@ -415,7 +423,7 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
     the shared t3.small must never block supervisor startup or
     a watchdog tick forever.  Timeout reads as a failed call
     (rc 124), which callers already handle as unknown/failed."""
-    if not isinstance(script, str) or "\x00" in script:
+    if type(script) is not str or "\x00" in script:
         return subprocess.CompletedProcess(
             ["powershell"], 127, stdout="",
             stderr="powershell script unreadable")
@@ -466,7 +474,16 @@ def append_regular(path: Path, text: str) -> bool:
     import stat as _stat
 
     try:
+        if type(path) is not str and type(path) not in (
+                Path, PosixPath, WindowsPath):
+            return False
         path = Path(path)
+        absolute = path if path.is_absolute() \
+            else Path.cwd() / path
+        if any(a.is_symlink() for a in absolute.parents):
+            # A symlinked ancestor appends into the link target
+            # exactly like a symlinked final component.
+            return False
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
@@ -494,12 +511,27 @@ def append_regular(path: Path, text: str) -> bool:
 
 def journal(journal_dir: Path, text: str) -> None:
     try:
+        if type(journal_dir) is not str and type(journal_dir) \
+                not in (Path, PosixPath, WindowsPath):
+            return
         journal_dir = Path(journal_dir)
+        absolute = journal_dir if journal_dir.is_absolute() \
+            else Path.cwd() / journal_dir
+        if journal_dir.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            return  # never mkdir/append through a link
         journal_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).isoformat()
         # One decision, one line: embedded newlines in evidence
-        # (cmdlines, stderr) must not forge journal entries.
-        line = " ".join(str(text).splitlines())[:2000]
+        # (cmdlines, stderr) must not forge journal entries;
+        # ANSI/bidi format chars must not forge them visually.
+        line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "",
+                      str(text))
+        line = re.sub(r"\x1b.", "", line)
+        line = "".join(
+            ch if unicodedata.category(ch) != "Cf" else " "
+            for ch in line)
+        line = " ".join(line.splitlines())[:2000]
         line = line.replace("\r", " ").replace("\n", " ")
         append_regular(journal_dir / "autostart.log",
                        f"{stamp} {line}\n")
@@ -509,9 +541,9 @@ def journal(journal_dir: Path, text: str) -> None:
 
 def _result_text(res, attr: str) -> str:
     value = getattr(res, attr, "")
-    if isinstance(value, bytes):
+    if type(value) is bytes:
         value = value.decode("utf-8-sig", errors="replace")
-    if not isinstance(value, str):
+    if type(value) is not str:
         return ""
     # str.strip() does not remove a BOM.
     return value.lstrip("\ufeff")
@@ -528,16 +560,22 @@ def _duration_days(value: str) -> float | None:
     if not text:
         return float("inf")
     m = re.fullmatch(
-        r"P(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\d+)?)D)?"
-        r"(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?"
-        r"(?:(\d+(?:\.\d+)?)S)?)?", text, re.IGNORECASE)
+        r"P(?:([0-9]+(?:\.[0-9]+)?)W)?(?:([0-9]+(?:\.[0-9]+)?)D)?"
+        r"(?:T(?:([0-9]+(?:\.[0-9]+)?)H)?(?:([0-9]+(?:\.[0-9]+)?)M)?"
+        r"(?:([0-9]+(?:\.[0-9]+)?)S)?)?", text, re.IGNORECASE)
+    if m and any(g and len(g) > 15 for g in m.groups()):
+        # Fullwidth digits matched \d, and a 400-digit duration
+        # overflowed to inf and read as indefinite-healthy:
+        # unreadable is drift, never conforming.
+        return None
     if m and any(m.groups()):
         weeks, days, hours, minutes, seconds = (
             float(g) if g else 0.0 for g in m.groups())
         return (weeks * 7 + days + hours / 24
                 + minutes / 1440 + seconds / 86400)
     m = re.fullmatch(
-        r"(?:(\d+)\.)?(\d+):(\d+):(\d+)(?:\.\d+)?", text)
+        r"(?:([0-9]+)\.)?([0-9]+):([0-9]+):([0-9]+)"
+        r"(?:\.[0-9]+)?", text)
     if m:
         if any(g and len(g) > 15 for g in m.groups()):
             # Astronomically long (unsigned digits only): a
@@ -695,7 +733,8 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         return "failed"
     try:
         res = runner(query_ps(spec))
-        if getattr(res, "returncode", 1) != 0:
+        if type(getattr(res, "returncode", 1)) is not int \
+                or getattr(res, "returncode", 1) != 0:
             # Query failure is UNKNOWN, not drift: registering
             # blind on a broken CIM/task service fabricates an
             # install that may never have happened.
@@ -715,7 +754,8 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
                     f"task state unknown, not registering")
             return "failed"
         res = runner(register_ps(spec))
-        if getattr(res, "returncode", 1) != 0:
+        if type(getattr(res, "returncode", 1)) is not int \
+                or getattr(res, "returncode", 1) != 0:
             journal(journal_dir,
                     f"{spec.name}: register FAILED "
                     f"(exit {getattr(res, 'returncode', '?')}): "
@@ -726,7 +766,8 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         # NOT installed, whatever Register-ScheduledTask said.
         verify = runner(query_ps(spec))
         verified = _clean_line(_result_text(verify, "stdout"))
-        if getattr(verify, "returncode", 1) != 0 \
+        if type(getattr(verify, "returncode", 1)) is not int \
+                or getattr(verify, "returncode", 1) != 0 \
                 or _normalize_action_line(verified, spec) != \
                 _normalize_action_line(expected_action_line(spec), spec):
             journal(journal_dir,
@@ -754,18 +795,22 @@ OPT_IN_VALUES = ("", "1", "true", "yes", "on", "enable",
 
 def opted_out(env: dict | None = None) -> bool:
     env = os.environ if env is None else env
-    if not hasattr(env, "get"):
+    if type(env) is not dict and not hasattr(env, "get"):
         return True  # unreadable env: fail closed, do not install
+    if isinstance(env, dict) and type(env) is not dict:
+        return True  # a dict subclass lies through get()
     try:
         value = env.get("GS_AUTOSTART_SELF_INSTALL", "")
     except Exception:  # noqa: BLE001 - unreadable env, fail closed
         return True
-    if isinstance(value, bytes):
+    if type(value) is bytes:
         value = value.decode("utf-8", errors="replace")
-    if isinstance(value, bool):
+    if type(value) is bool:
         return not value
-    if not isinstance(value, (str, int)):
-        return True  # None/NaN/junk: not an enable spelling
+    if type(value) not in (str, int):
+        # None/NaN/junk and lying str subclasses (strip/lower
+        # flipping "0" to "1") are not an enable spelling.
+        return True
     # Only a recognized enable spelling installs: an owner who
     # wrote "none"/"never"/"stop" (or any junk) meant off, and
     # reading unknown values as ON installed against that stop.

@@ -91,14 +91,17 @@ def uninstall() -> int:
         verify = lib.run_ps(lib.query_ps(spec))
         current = lib._clean_line(lib._result_text(verify,
                                                    "stdout"))
-        if getattr(verify, "returncode", 1) != 0:
+        if type(getattr(verify, "returncode", 1)) is not int \
+                or getattr(verify, "returncode", 1) != 0:
             print(f"{spec.name}: verify FAILED "
                   f"(exit {getattr(verify, 'returncode', '?')}): "
                   f"{lib._result_text(verify, 'stderr').strip()[:200]}")
             failed = True
         elif current == "MISSING":
             state = ("already absent"
-                     if getattr(res, "returncode", 1) != 0
+                     if type(getattr(res, "returncode", 1))
+                     is not int
+                     or getattr(res, "returncode", 1) != 0
                      else "uninstalled")
             print(f"{spec.name}: {state} (verified missing)")
         else:
@@ -125,7 +128,8 @@ def status() -> int:
     bad = False
     for spec in _specs():
         res = lib.run_ps(lib.query_ps(spec))
-        if getattr(res, "returncode", 1) != 0:
+        if type(getattr(res, "returncode", 1)) is not int \
+                or getattr(res, "returncode", 1) != 0:
             print(f"{spec.name}: query FAILED "
                   f"(exit {getattr(res, 'returncode', '?')}): "
                   f"{lib._result_text(res, 'stderr').strip()[:200]}")

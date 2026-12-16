@@ -100,7 +100,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -460,7 +462,7 @@ def main() -> int:
     print(json.dumps({k: v for k, v in out.items()
                       if k != "rows"}, indent=2, allow_nan=False))
     fout = tmp / "store_trigger_counts.json"
-    if fout.is_symlink():
+    if fout.is_symlink() or (fout.exists() and not fout.is_file()):
         raise SystemExit(f"refusing symlinked report path: {fout}")
     fout.write_text(json.dumps(out, indent=2, allow_nan=False))
     print(f"wrote {fout}")

@@ -86,8 +86,13 @@ def _mix_row(name: str, m: dict) -> str:
             f"{m['wicked_inv_rate'] * 100:.1f}% |")
 
 
-def main() -> None:
+def main() -> int:
     res = E.run_experiment()
+    if not res.get("bars") or not any(
+            res[m]["shadow"]["n"] for m in E.VARIANTS):
+        print("INCONCLUSIVE: zero bars/shadow sample — "
+              "report not overwritten")
+        return 3
     print(f"bars={res['bars']} years={res['years']:.2f} "
           f"{res['start']} -> {res['end']}")
     for mode in E.VARIANTS:
@@ -190,11 +195,19 @@ def main() -> None:
              "indicative; the book return is the bottom line.")
     L.append("- Entry at next-bar-open (harness convention).")
     out = REPO / "experiments" / "BODY_STOP.md"
-    if out.is_symlink():
+    if out.is_symlink() or (out.exists() and not out.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text("\n".join(L) + "\n")
     print(f"wrote {out}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_body_stop.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_body_stop.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

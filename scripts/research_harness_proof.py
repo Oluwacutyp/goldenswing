@@ -50,7 +50,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("export_dir", nargs="?", default=EXPORT,
                     help="MT5 export directory")
     args = ap.parse_args(argv)
-    if not Path(args.export_dir).is_dir():
+    if Path(args.export_dir).is_symlink() \
+            or not Path(args.export_dir).is_dir():
         print(f"export dir {args.export_dir} not found",
               file=sys.stderr)
         return 2
@@ -76,13 +77,28 @@ def main(argv: list[str] | None = None) -> int:
         for col in cols:
             values = frame[col]
             if not values.map(
-                    lambda v: isinstance(v, (int, float))
-                    and not isinstance(v, bool)
+                    lambda v: type(v) in (int, float)
                     and math.isfinite(float(v))
                     and float(v) > 0).all():
                 print(f"INCONCLUSIVE: {label} {col} carries "
                       "non-finite/non-positive bars.")
                 return 3
+        if (frame["high"] < frame["low"]).any() \
+                or (frame["open"] > frame["high"]).any() \
+                or (frame["open"] < frame["low"]).any() \
+                or (frame["close"] > frame["high"]).any() \
+                or (frame["close"] < frame["low"]).any():
+            print(f"INCONCLUSIVE: {label} carries impossible OHLC.")
+            return 3
+        from datetime import datetime, timedelta, timezone
+        last = frame.index[-1]
+        last = last.to_pydatetime() if hasattr(
+            last, "to_pydatetime") else last
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        if last > datetime.now(timezone.utc) + timedelta(days=1):
+            print(f"INCONCLUSIVE: {label} is future-stamped.")
+            return 3
     if "spread_usd" not in m15.columns:
         print("INCONCLUSIVE: M15 export carries no spread_usd — "
               "friction cannot be proven from this export.")

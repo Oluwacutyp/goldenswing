@@ -45,7 +45,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from remeasure_m1bos import load_frames, summarize
+from remeasure_m1bos import _graded, load_frames, summarize
 
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.paul_setups import FreshLevelH4Playbook
@@ -82,12 +82,12 @@ def measure(frames, label, overrides):
         df=m5.set_index(pd.DatetimeIndex(m5["time"])),
         states=[], years=1.0, instrument="XAUUSD")
     cands = pb.candidates(ctx)
-    graded = [c for c in cands
-              if c.outcome.exit_reason != "open"]
+    graded, open_n, invalid = _graded(cands, len(m5))
     out = summarize([c.outcome.r_net for c in graded])
     out.update({
         "variant": label,
-        "open": len(cands) - len(graded),
+        "open": open_n,
+        "invalid_candidates": invalid,
         "first": (str(m5["time"].iloc[graded[0].entry_index])
                   if graded else None),
         "last": (str(m5["time"].iloc[graded[-1].entry_index])
@@ -100,6 +100,10 @@ def main(argv) -> int:
     if len(argv) < 1 or argv[0].startswith("-"):
         print("usage: remeasure_fresh_level.py <export_dir> "
               "[variant ...]", file=sys.stderr)
+        return 2
+    if len(argv[1:]) != len(set(argv[1:])):
+        print("duplicate variants: each measures once",
+              file=sys.stderr)
         return 2
     want = set(argv[1:])
     known = {label for label, _ in VARIANTS}

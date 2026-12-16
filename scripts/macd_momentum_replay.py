@@ -33,9 +33,11 @@ from goldenswing.playbooks.macd_momentum import (
 )
 from goldenswing.reader.session_timeframes import session_of
 
-EXPORT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(
-    "~/workspace/gs-mt5-export-20261211").expanduser()
-OUT = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+# Defaults only: argv is parsed in main(), never captured at
+# import time (under pytest argv[1] is a test path, and a later
+# main() would have written to a pytest argument).
+EXPORT = Path("~/workspace/gs-mt5-export-20261211").expanduser()
+OUT = None
 
 
 def load(tf: str) -> pd.DataFrame:
@@ -70,7 +72,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -147,8 +151,27 @@ def split(trades, key):
     return {k: cells(v) for k, v in sorted(groups.items())}
 
 
-def main() -> None:
+def main(argv=None) -> int:
+    global EXPORT, OUT
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="MACD momentum replay [export_dir] [out_json]")
+    ap.add_argument("export_dir", nargs="?", type=Path,
+                    default=EXPORT)
+    ap.add_argument("out_json", nargs="?", type=Path, default=None)
+    args = ap.parse_args(argv)
+    if args.out_json is not None and (
+            args.out_json.is_symlink()
+            or (args.out_json.exists()
+                and not args.out_json.is_file())):
+        print(f"out {args.out_json} is a symlink/non-regular "
+              "file — refusing", file=sys.stderr)
+        return 2
+    EXPORT, OUT = args.export_dir, args.out_json
     frames = {tf: load(tf) for tf in ("M1", "M5", "M15", "H1")}
+    if any(not len(df) for df in frames.values()):
+        print("INCONCLUSIVE: an export frame is empty")
+        return 3
     h1, m15 = frames["H1"], frames["M15"]
     report: dict = {
         "export": str(EXPORT),
@@ -261,11 +284,12 @@ def main() -> None:
     print("floor:", report["primary_floor"])
     print("character:", report["primary_character"])
     if OUT:
-        if OUT.is_symlink():
+        if OUT.is_symlink() or (OUT.exists() and not OUT.is_file()):
             raise SystemExit(f"refusing symlinked report path: {OUT}")
         OUT.write_text(json.dumps(report, indent=1, default=str, allow_nan=False))
         print("wrote", OUT)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

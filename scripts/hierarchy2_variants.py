@@ -146,6 +146,42 @@ def collect_registry(fr):
     return out
 
 
+def _earners(shape_out, variants):
+    """Wireable variants beating a MEASURED solo baseline
+    (n>=30, finite).  A one-trade solo at -5R used to make
+    every positive variant an earner."""
+    import math as _math
+
+    def _fin(x):
+        if isinstance(x, (bool, str)) or x is None:
+            return None
+        try:
+            v = float(x)
+        except (TypeError, ValueError):
+            return None
+        return v if _math.isfinite(v) else None
+
+    def _n(x):
+        return (int(x) if type(x).__name__ in
+                ("int", "int64", "int32") else None)
+
+    solo = shape_out.get("solo") or {}
+    solo_exp, solo_n = _fin(solo.get("exp")), _n(solo.get("n"))
+    if solo_exp is None or solo_n is None or solo_n < 30:
+        return []
+    out = []
+    for v in variants[1:]:
+        s = shape_out.get(v) or {}
+        exp, h1, h2, n = (_fin(s.get("exp")), _fin(s.get("h1")),
+                          _fin(s.get("h2")), _n(s.get("n")))
+        if (n is not None and n >= 30 and exp is not None
+                and h1 is not None and h2 is not None
+                and exp > 0 and h1 > 0 and h2 > 0
+                and exp > solo_exp):
+            out.append(v)
+    return out
+
+
 def main():
     fr = {tf: Frame(tf) for tf in
           ("M1", "M5", "M15", "H1", "H4", "D1")}
@@ -178,6 +214,8 @@ def main():
             (ha_c[i] - f.ema200[i]) * d > 0
 
     def trigger_bos(t, d, stop, tf):
+        if type(tf) is not str or tf not in bos:
+            raise ValueError(f"trigger tf unknown: {tf!r}")
         f = fr[tf]
         events, times = bos[tf], bos_t[tf]
         deadline = t + np.timedelta64(4, "h")
@@ -276,25 +314,31 @@ def main():
         out[shape] = {v: summ(res[v]) for v in VARIANTS}
         out[shape]["_setups"] = len(rows)
         out[shape]["_funnel"] = funnel
-        solo = out[shape]["solo"].get("exp")
-        earners = [v for v in VARIANTS[1:]
-                   if out[shape][v].get("n", 0) >= 30
-                   and (out[shape][v].get("exp") or 0) > 0
-                   and (out[shape][v].get("h1") or 0) > 0
-                   and (out[shape][v].get("h2") or 0) > 0
-                   and solo is not None
-                   and out[shape][v]["exp"] > solo]
+        earners = _earners(out[shape], VARIANTS)
         out[shape]["_earners"] = earners
         print(shape, "setups", len(rows), "solo",
               out[shape]["solo"], "EARNERS", earners,
               {v: out[shape][v] for v in earners}, flush=True)
+    if not sum(v.get("_setups", 0) for v in out.values()
+               if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero setups — report not "
+              "overwritten")
+        return 3
     dest = Path("/home/hatch/workspace/gs-hierarchy2-verify")
-    if dest.is_symlink():
+    if dest.is_symlink() or (dest / "hierarchy2.json").is_symlink() or ((dest / "hierarchy2.json").exists() and not (dest / "hierarchy2.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "hierarchy2.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     print("WROTE", dest / "hierarchy2.json")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: hierarchy2_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: hierarchy2_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

@@ -73,12 +73,32 @@ def _validate_ohlc(df: pd.DataFrame, label: str) -> pd.DataFrame:
         raise ValueError(f"{label}: non-positive prices")
     if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
         raise ValueError(f"{label}: high<low or negative volume")
+    if (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any():
+        raise ValueError(f"{label}: open/close outside high/low")
+    from datetime import datetime, timedelta, timezone
+    if len(df) and df.index[-1].to_pydatetime() > \
+            datetime.now(timezone.utc) + timedelta(days=1):
+        raise ValueError(f"{label}: future-stamped bars")
     return df
 
 
+
+def _input_refusal(path) -> None:
+    """Symlink/FIFO/non-regular input is not the data file it
+    claims to be (stale cache redirected, FIFO blocks)."""
+    import stat as _stat
+    p = Path(path)
+    if p.is_symlink() or not _stat.S_ISREG(p.lstat().st_mode):
+        raise ValueError(f"{p.name}: not a regular file")
+
 def load() -> pd.DataFrame:
+    _input_refusal(DATA)
     df = pd.read_csv(DATA, parse_dates=["ts"])
-    df = df.set_index("ts").sort_index()
+    df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+    df = df.set_index("ts")  # no silent sort of a shuffled export
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     return _validate_ohlc(
@@ -112,7 +132,15 @@ def main(argv: list[str] | None = None) -> int:
     total_trades = 0
     for cls in PLAYBOOKS:
         pb = cls()
-        cands = pb.candidates(ctx)
+        raw_cands = pb.candidates(ctx)
+        seen, cands = set(), []
+        for c in raw_cands:
+            if id(c) in seen:
+                continue
+            seen.add(id(c))
+            if type(getattr(c, "signal_index", None)) is int \
+                    and 0 <= c.signal_index < len(df):
+                cands.append(c)
         rs = [c.outcome.r_net for c in cands]
         s = summarize(rs)
         # Halves (by signal bar): stability check, not part of the rule.
@@ -129,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         verdicts[pb.name] = ok
         total_trades += s["trades"]
         print(f"{pb.name}: trades={s['trades']} win={s['win_rate']:.0%} "
-              f"total_R={s['total_r']:+.1f} PF={s['pf']:.2f} "
+              f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.2f}" if np.isfinite(s['pf']) else 'n/a')} "
               f"avg_R={s['avg_r']:+.2f} maxDD={s['max_dd_r']:.1f}R "
               f"first_half_R={sum(first):+.1f} "
               f"second_half_R={sum(second):+.1f} -> "

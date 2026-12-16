@@ -134,7 +134,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -181,8 +183,21 @@ def _total_r(m: dict) -> float:
     return m["avg_r"] * m["trades"]
 
 
+def _trades(m: dict):
+    n = m.get("trades")
+    return (int(n) if type(n).__name__ in
+            ("int", "int64", "int32") else None)
+
+
 def _row(label: str, m: dict) -> str:
-    return (f"| {label} | {m['trades']} | {_total_r(m):+.1f} | "
+    n = _trades(m)
+    if n == 0:
+        return f"| {label} | 0 | INCONCLUSIVE (no sample) |"
+    vals = [_fin(m.get(k)) for k in
+            ("win_rate", "avg_r", "max_dd_pct", "return_pct")]
+    if n is None or n < 0 or any(v is None for v in vals):
+        return f"| {label} | invalid |"
+    return (f"| {label} | {n} | {_total_r(m):+.1f} | "
             f"{_fmt(m['pf'])} | {m['win_rate']:.1f} | "
             f"{m['avg_r']:+.3f} | {m['max_dd_pct']:.2f} | "
             f"{m['return_pct']:+.2f} |")
@@ -200,6 +215,13 @@ def verdict(b: dict, f: dict) -> tuple[str, str]:
     if any(v is None for v in vals):
         return "INVALID", ("non-finite/negative book metric: "
                             f"base={b!r} filtered={f!r}")[:200]
+    if (("trades" in b and not _trades(b))
+            or ("trades" in f and not _trades(f))):
+        # Zero-trade baseline/filtered is missing evidence, not
+        # a book the other side "improves" on.
+        return "INCONCLUSIVE", (
+            f"trades base={b.get('trades')!r} "
+            f"filtered={f.get('trades')!r}: no measured book")
     d_ret = vals[1] - vals[0]
     d_pf = vals[5] - vals[4]
     if d_ret >= 1.0 and d_pf >= -0.05:
@@ -347,6 +369,13 @@ def _check_baseline(name: str, m: dict, trades: int, ret: float,
 
 
 def main(argv: list[str] | None = None) -> dict:
+    if argv:
+        if list(argv) in (["-h"], ["--help"]):
+            print("usage: experiment_costgate.py (no arguments)")
+            raise SystemExit(0)
+        print("usage: experiment_costgate.py (no arguments)",
+              file=sys.stderr)
+        return 2
     cfg = ConfluenceConfig()  # pine defaults — untuned, by doctrine
     ctx, playbooks, _raw = load_ctx_and_candidates()
     gated = engine_gated_candidates(ctx, playbooks)
@@ -376,7 +405,7 @@ def main(argv: list[str] | None = None) -> dict:
                         tgt["return_pct"])
     print("baselines reproduce the known books (canary + shadow targets)")
 
-    if REPORT_PATH.is_symlink():
+    if REPORT_PATH.is_symlink() or (REPORT_PATH.exists() and not REPORT_PATH.is_file()):
 
         raise SystemExit(f"refusing symlinked report path: {REPORT_PATH}")
 

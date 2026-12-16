@@ -95,7 +95,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -121,7 +123,7 @@ def _idx_ok(i, n):
     return (type(i).__name__ in ("int", "int64", "int32")
             and 0 <= int(i) < n)
 
-def main() -> None:
+def main() -> int:
     print("loading H1 ...", flush=True)
     df = load_oanda("H1", START, END)
     states = read_and_featurize(df, {})
@@ -133,6 +135,9 @@ def main() -> None:
             # sweep just happened (age 0 = this bar)
             sweeps.append((s, sw))
     print(f"{len(sweeps)} H1 buy-side sweeps", flush=True)
+    if not sweeps:
+        print("INCONCLUSIVE: no sweeps")
+        return 3
 
     for ltf in ["M15", "M5"]:
         entries = []
@@ -211,7 +216,15 @@ def main() -> None:
                   f"avgR={rs.mean():.3f}", flush=True)
         else:
             print(f"  {ltf}: no trades", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_mtf_turtle_soup.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_mtf_turtle_soup.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

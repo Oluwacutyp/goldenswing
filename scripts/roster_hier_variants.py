@@ -53,7 +53,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -102,6 +104,7 @@ def bias_series(frames, ha=False):
         ema=close.ewm(span=200,adjust=False).mean()
         b=np.sign(close-ema)
         b.index=df.index
+        b=b.shift(1)  # asof(open) = last CLOSED HTF bar
         out=b if out is None else out
         if tf=="H4": h4=b
         else: d1=b
@@ -138,6 +141,7 @@ def main():
                 dropped+=1; continue
             t=use_ctx.df.index[int(cd.signal_index)]
             rows.append((cd.r_net,cd.direction,t))
+        _seen=set(); rows=[r for r in rows if not (r in _seen or _seen.add(r))]
         results[s.name]={
           "dropped_out_of_range":dropped,
           "base":summ([r for r,_,_ in rows]),
@@ -146,10 +150,24 @@ def main():
           "counter":summ([r for r,d,t in rows if aligned(t,-d,d1,h4)]),
         }
         print(s.name,results[s.name],flush=True)
-    if Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").parent.is_symlink():
+    if not sum(v.get("base", {}).get("n", 0) for v in results.values() if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero measured sample — "
+              "report not overwritten")
+        return 3
+    if Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").parent.is_symlink() or (Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").exists() and not Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_file()):
         raise SystemExit("refusing symlinked report path")
-    if Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").parent.is_symlink():
+    if Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").parent.is_symlink() or (Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").exists() and not Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_file()):
         raise SystemExit("refusing symlinked report path")
     Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False))
+    return 0
 
-if __name__=="__main__": main()
+
+if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: roster_hier_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: roster_hier_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

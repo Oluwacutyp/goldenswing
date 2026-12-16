@@ -164,10 +164,14 @@ def _journal_last_line_parses(path: Path, n_lines: int) -> bool:
     """
     if n_lines <= 0:
         return True
+    # The n-th line specifically: later partial-day lines may
+    # parse while the kept line is torn (and vice versa).
     last = None
     with path.open("rb") as fh:
-        for line in fh:
-            last = line
+        for i, line in enumerate(fh, 1):
+            if i == n_lines:
+                last = line
+                break
     if last is None:
         return False
     try:
@@ -179,6 +183,15 @@ def _journal_last_line_parses(path: Path, n_lines: int) -> bool:
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
+    if tmp.is_symlink() or (tmp.exists() and not tmp.is_file()):
+        # Pre-planted symlink/FIFO at the tmp path: writing
+        # would follow it out of the tmpdir or block forever.
+        raise CheckpointError(
+            f"refusing non-regular checkpoint tmp path {tmp}")
+    if path.is_symlink() or (path.exists()
+                             and not path.is_file()):
+        raise CheckpointError(
+            f"refusing non-regular checkpoint path {path}")
     with tmp.open("wb") as fh:
         fh.write(data)
         fh.flush()
@@ -297,6 +310,10 @@ def _copy_tmpdir_state(tmp: Path, dest: Path) -> None:
     The checkpoint runs between ticks in a single-threaded loop, so no
     file is mid-write.  The journal is handled by truncation, not copy.
     """
+    if dest.is_symlink() or (dest.exists()
+                             and not dest.is_dir()):
+        raise CheckpointError(
+            f"refusing non-directory ckpt dest {dest}")
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -310,10 +327,16 @@ def _copy_tmpdir_state(tmp: Path, dest: Path) -> None:
         if entry.suffix == ".tmp":
             continue
         target = dest / entry.name
+        if entry.is_symlink():
+            raise CheckpointError(
+                f"refusing symlinked state entry {entry}")
         if entry.is_dir():
             shutil.copytree(entry, target)
-        else:
+        elif entry.is_file():
             shutil.copy2(entry, target)
+        else:
+            raise CheckpointError(
+                f"refusing non-regular state entry {entry}")
 
 
 def write_checkpoint(tmp: Path, bundle: dict) -> dict:
@@ -325,6 +348,17 @@ def write_checkpoint(tmp: Path, bundle: dict) -> dict:
     intact.  Older day sets are removed only after the commit.
     """
     day = bundle["next_day"]
+    if (type(day) is not str or len(day) != 10
+            or day[4] != "-" or day[7] != "-"
+            or not (day[:4] + day[5:7] + day[8:]).isdigit()):
+        # A traversal day ("../../x") would write/rmtree
+        # outside the tmpdir.
+        raise CheckpointError(f"invalid checkpoint day {day!r}")
+    for _k in ("next_index", "journal_lines"):
+        _v = bundle.get(_k)
+        if type(_v) is not int or _v < 0:
+            raise CheckpointError(
+                f"invalid checkpoint {_k} {_v!r}")
     pkl_name = f"checkpoint_{day}.pkl"
     ckpt_dir_name = f"ckpt_files_{day}"
     pkl_path = tmp / pkl_name
@@ -365,7 +399,10 @@ def remove_checkpoint_files(tmp: Path) -> None:
     for old in tmp.glob("checkpoint_*.pkl"):
         old.unlink()
     for old in tmp.glob("ckpt_files_*"):
-        shutil.rmtree(old, ignore_errors=True)
+        if old.is_symlink() or not old.is_dir():
+            old.unlink()
+        else:
+            shutil.rmtree(old, ignore_errors=True)
     manifest = tmp / MANIFEST_NAME
     if manifest.exists():
         manifest.unlink()
@@ -465,7 +502,11 @@ def prepare_tmpdir(tmp) -> Path:
             if parent.exists():
                 break
         p.mkdir(parents=True)
-    (p / WIPE_MARKER).write_text("gs replay tmpdir\n", encoding="utf-8")
+    marker = p / WIPE_MARKER
+    if marker.is_symlink() or (marker.exists()
+                               and not marker.is_file()):
+        raise ValueError(f"refusing non-regular marker {marker}")
+    marker.write_text("gs replay tmpdir\n", encoding="utf-8")
     return p
 
 
@@ -531,7 +572,20 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
             flush=True,
         )
         return None
-    if manifest.get("params") != params:
+    def _strict_eq(a, b):
+        # 1 == True == 1.0 in Python; a respelled-typed params
+        # dict is a different run, not a resume match.
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            return (a.keys() == b.keys() and all(
+                _strict_eq(a[k], b[k]) for k in a))
+        if isinstance(a, (list, tuple)):
+            return len(a) == len(b) and all(
+                _strict_eq(x, y) for x, y in zip(a, b))
+        return a == b
+
+    if not _strict_eq(manifest.get("params"), params):
         print(
             "[ckpt] params mismatch: "
             f"manifest {manifest.get('params')!r} != current {params!r}; "
@@ -550,6 +604,11 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
                   f"name; treating as absent", flush=True)
             return None
     pkl_path = tmp / manifest.get("pickle_file", "")
+    if pkl_path.is_symlink() or (pkl_path.exists()
+                                 and not pkl_path.is_file()):
+        print("[ckpt] pickle is a symlink/non-regular file; "
+              "treating as absent", flush=True)
+        return None
     if not pkl_path.exists():
         print(f"[ckpt] pickle {pkl_path.name} missing; treating as absent", flush=True)
         return None
@@ -569,12 +628,30 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
         print("[ckpt] bundle format mismatch; treating as absent", flush=True)
         return None
 
+    # Manifest and bundle must agree on the resume point; a
+    # mismatched pair resumes at a fabricated index/journal.
+    for _k in ("next_index", "next_day", "journal_lines",
+               "params"):
+        if not _strict_eq(manifest.get(_k), bundle.get(_k)):
+            print(f"[ckpt] manifest/bundle {_k} mismatch; "
+                  "treating as absent", flush=True)
+            return None
+    if type(bundle.get("next_index")) is not int \
+            or bundle["next_index"] < 0:
+        print("[ckpt] bundle next_index invalid; treating "
+              "as absent", flush=True)
+        return None
     ckpt_dir = tmp / manifest.get("ckpt_dir", "")
-    if not ckpt_dir.is_dir():
+    if ckpt_dir.is_symlink() or not ckpt_dir.is_dir():
         print(f"[ckpt] ckpt dir {ckpt_dir.name} missing; treating as absent", flush=True)
         return None
 
     journal_path = tmp / "mt5_journal.jsonl"
+    if journal_path.is_symlink() or (journal_path.exists()
+                                     and not journal_path.is_file()):
+        print("[ckpt] journal is a symlink/non-regular file; "
+              "treating as absent", flush=True)
+        return None
     if not journal_path.exists():
         print("[ckpt] journal missing; treating as absent", flush=True)
         return None
@@ -604,6 +681,9 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
 
 def _truncate_journal(journal_path: Path, n_lines: int) -> None:
     """Truncate the journal in place to exactly n_lines lines."""
+    if journal_path.is_symlink() or not journal_path.is_file():
+        raise CheckpointError(
+            f"refusing non-regular journal {journal_path}")
     offset = 0
     seen = 0
     with journal_path.open("rb") as fh:
@@ -627,12 +707,26 @@ def _restore_tmpdir_files(tmp: Path, ckpt_dir: Path) -> None:
     """Copy the checkpoint's state files back over the tmpdir."""
     for entry in sorted(ckpt_dir.iterdir()):
         target = tmp / entry.name
+        if entry.is_symlink() or target.is_symlink():
+            # copy2 would write through a target symlink
+            # outside the tmpdir.
+            raise CheckpointError(
+                f"refusing symlinked restore entry {entry}")
         if entry.is_dir():
             if target.exists():
+                if not target.is_dir():
+                    raise CheckpointError(
+                        f"restore target not a dir: {target}")
                 shutil.rmtree(target)
             shutil.copytree(entry, target)
-        else:
+        elif entry.is_file():
+            if target.exists() and not target.is_file():
+                raise CheckpointError(
+                    f"restore target non-regular: {target}")
             shutil.copy2(entry, target)
+        else:
+            raise CheckpointError(
+                f"refusing non-regular restore entry {entry}")
 
 
 def restore_runner(bundle: dict, *, cfg, feed, journal_path: Path) -> MT5Runner:
@@ -795,3 +889,13 @@ def resume_checkpoint(tmp: Path, params: dict, *, cfg, feed, journal_path: Path)
         flush=True,
     )
     return runner, script_state, manifest["next_index"]
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("replay_checkpoint is a library; import it")
+        raise SystemExit(0)
+    print("replay_checkpoint is a library; import it",
+          file=_sys.stderr)
+    raise SystemExit(2)

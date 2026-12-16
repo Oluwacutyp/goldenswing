@@ -94,7 +94,7 @@ def _shadow_row(label: str, s: dict) -> str:
             f"{s['avg_r']:+.3f} |")
 
 
-def main() -> None:
+def main() -> int:
     res = T.run_experiment()
     print(f"bars: {res['bars']}  {res['start']} -> {res['end']}")
 
@@ -104,6 +104,10 @@ def main() -> None:
     ok = (abs(a["return_pct"] - 28.92) < 0.05 and a["trades"] == 199
           and abs(a["pf"] - 1.25) < 0.01)
     print("anchor reproduces:", "YES" if ok else "NO — STOP, CHECK FEED")
+    if not ok:
+        # Continuing past a failed anchor used to print claims
+        # on an unverified feed and exit 0.
+        return 1
 
     c29 = res["c29"]
     print("\n== CLAIM #29a: touch quality (shadow vs body anchors) ==")
@@ -155,7 +159,15 @@ def main() -> None:
     print(_book_row("book_h1", c31["book_h1"]))
     print(_book_row("book_h2", c31["book_h2"]))
     print("exit mix:", c31["exit_mix"])
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_trendline_claims.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_trendline_claims.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

@@ -73,8 +73,11 @@ def _ctx_row(label: str, s: dict) -> str:
             f"{s['win']:.3f} | {_pf(s['pf'])} |")
 
 
-def main() -> None:
+def main() -> int:
     df = load_gold_h1()
+    if len(df) < 2:
+        print("INCONCLUSIVE: fewer than 2 bars")
+        return 3
     print(f"bars: {len(df)}  {df.index[0]} -> {df.index[-1]}")
     peers = load_peers()
     print(f"peers: {sorted(peers) if peers else None}")
@@ -112,7 +115,15 @@ def main() -> None:
         print(f"-- {name} --")
         for bucket, s in D.context_table(states, outcomes).items():
             print(_ctx_row(bucket, s))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_divergence.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_divergence.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

@@ -19,8 +19,11 @@ import argparse
 import json
 import math
 import os
+import re
+import stat
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -32,7 +35,14 @@ DEFAULT_M1_DIR = Path(
 
 
 def _one_line(value) -> str:
-    return " ".join(str(value).splitlines()).strip()[:500]
+    text = str(value)
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"\x1b.", "", text)
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    return " ".join(text.split())[:500]
 
 
 #: The checks a PASS must prove (module docstring).  A verdict
@@ -45,22 +55,44 @@ REQUIRED_CHECKS = (
     "provenance_complete")
 
 _SECRET_KEY_PARTS = ("token", "secret", "password", "passwd",
-                     "api_key", "apikey", "authorization",
-                     "credential", "private_key")
+                     "passphrase", "apikey", "authorization",
+                     "credential", "privatekey", "bearer",
+                     "cookie", "sessionid", "pwd")
+
+# Cyrillic/Greek lookalikes that respell a secret key past a
+# substring check ("t\u043eken" is not "token" to `in`).
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
+    "\u03c1": "p", "\u03b5": "e", "\u0455": "s",
+})
+
+
+def _secret_key(key) -> bool:
+    """Secret-named under any respelling: fullwidth, zero-width,
+    separators, camelCase and homoglyphs all normalize away
+    before the substring check (api-key / privateKey /
+    \uff54\uff4f\uff4b\uff45\uff4e leaked verbatim before)."""
+    text = unicodedata.normalize("NFKC", str(key))
+    text = text.translate(_HOMOGLYPHS).casefold()
+    text = "".join(ch for ch in text if ch.isalnum())
+    return any(part in text for part in _SECRET_KEY_PARTS)
 
 
 def _redact(value, depth=0):
     """Secret-named fields never reach the verdict record,
-    however they arrived in the cycle's verdict dict."""
+    however they arrived in the cycle's verdict dict.  Exact
+    container types only: a dict/list subclass can lie about
+    its items between the check and the write."""
     if depth > 20:
         return "[truncated]"
-    if isinstance(value, dict):
-        return {str(k): ("[redacted]" if any(
-                    part in str(k).lower()
-                    for part in _SECRET_KEY_PARTS)
+    if type(value) is dict:
+        return {str(k): ("[redacted]" if _secret_key(k)
                 else _redact(v, depth + 1))
                 for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
+    if type(value) in (list, tuple):
         return [_redact(v, depth + 1) for v in value]
     return value
 
@@ -68,32 +100,41 @@ def _redact(value, depth=0):
 def _strict_jsonable(value, depth=0):
     """Non-finite floats become named strings — the record is
     strict JSON (allow_nan=False), never an Infinity literal."""
-    if isinstance(value, float) and not math.isfinite(value):
+    if type(value) is float and not math.isfinite(value):
         return "inf" if value > 0 else "-inf" if value < 0 else "nan"
+    if type(value) is int and abs(value) > 10 ** 18:
+        # A 5000-digit int crashed json.dumps on the digit cap
+        # and the FAIL record was never written.
+        return "[huge-int]"
     if depth > 20:
         return "[truncated]"
-    if isinstance(value, dict):
+    if type(value) is dict:
         return {str(k): _strict_jsonable(v, depth + 1)
                 for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
+    if type(value) in (list, tuple):
         return [_strict_jsonable(v, depth + 1) for v in value]
-    return value
+    if type(value) in (str, int, float, bool) or value is None:
+        return value
+    return "[truncated]"
 
 
 def _derive_verdict(verdict) -> tuple[str, dict]:
     """PASS is derived, never trusted: the claimed verdict must
     say PASS *and* checks must be a non-empty dict whose every
     ``ok`` is exactly True (the string "false" is not ok)."""
-    if not isinstance(verdict, dict):
+    if type(verdict) is not dict:
         return "FAIL", {}
     checks = verdict.get("checks")
-    if not isinstance(checks, dict) or not checks:
-        return "FAIL", checks if isinstance(checks, dict) else {}
-    all_ok = all(isinstance(c, dict) and c.get("ok") is True
+    if type(checks) is not dict or not checks:
+        return "FAIL", checks if type(checks) is dict else {}
+    # Exact types: a lying str/dict subclass forged PASS over
+    # checks whose real ok was False.
+    all_ok = all(type(c) is dict and c.get("ok") is True
                  for c in checks.values()) \
         and all(name in checks for name in REQUIRED_CHECKS)
     claimed = verdict.get("verdict")
-    return ("PASS" if claimed == "PASS" and all_ok else "FAIL"), checks
+    return ("PASS" if type(claimed) is str
+            and claimed == "PASS" and all_ok else "FAIL"), checks
 
 
 def _write_record_atomic(out: Path, record: dict) -> None:
@@ -107,6 +148,12 @@ def _write_record_atomic(out: Path, record: dict) -> None:
                 f"{ancestor}")
     if out.is_symlink() or out.is_dir():
         raise ValueError(f"refusing to write through symlink: {out}")
+    try:
+        mode = os.lstat(out).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        raise ValueError(f"refusing to replace non-regular {out}")
     text = json.dumps(_strict_jsonable(record), indent=2,
                       allow_nan=False, default=str)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -154,6 +201,9 @@ def main(argv: list[str] | None = None) -> int:
     tree = Path(__file__).resolve().parent.parent
     if args.work_dir is not None and (
             args.work_dir.is_symlink()
+            or any(a.is_symlink() for a in
+                   (args.work_dir if args.work_dir.is_absolute()
+                    else Path.cwd() / args.work_dir).parents)
             or (args.work_dir.exists()
                 and not args.work_dir.is_dir())):
         # The cycle writes its journal into the work dir; a
@@ -168,6 +218,22 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = args.work_dir or Path(
         tempfile.mkdtemp(prefix="gs-acceptance-"))
     out = args.out or (work_dir / "acceptance_verdict.json")
+    # The verdict must never overwrite the cycle's own evidence
+    # (journal / risk state / KILL in the work dir), by spelling
+    # or by hardlink alias.
+    for evidence in ("mt5_journal.jsonl", "mt5_risk.json",
+                     "mt5_KILL"):
+        target = work_dir / evidence
+        try:
+            alias = out.resolve() == target.resolve() or (
+                out.exists() and target.exists()
+                and os.path.samefile(out, target))
+        except OSError:
+            alias = False
+        if alias:
+            print(f"--out aliases the cycle's {evidence}; "
+                  "refusing to overwrite evidence")
+            return 2
     try:
         verdict = run_acceptance_cycle(
             data_dir=tree / "data", m1_dir=args.m1_dir,
@@ -176,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
         verdict = {"verdict": "FAIL", "checks": {},
                    "error": _one_line(exc)}
     derived, checks = _derive_verdict(verdict)
-    if isinstance(verdict, dict):
+    if type(verdict) is dict:
         record = _redact({k: v for k, v in verdict.items()
                           if k != "runner"})
     else:
@@ -188,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"acceptance record not written: {_one_line(exc)}")
         print(f"ACCEPTANCE: FAIL — record: {_one_line(out)}")
         return 1
-    shown = verdict if isinstance(verdict, dict) else {}
+    shown = verdict if type(verdict) is dict else {}
     dirty = shown.get("dirty_tree")
     print(f"acceptance run {_one_line(shown.get('as_of'))} "
           f"run {_one_line(shown.get('run_id'))} "
@@ -201,8 +267,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  [FAIL] {_one_line(name)}: check missing — "
                   "a PASS must prove it")
     for name, check in checks.items():
-        ok = isinstance(check, dict) and check.get("ok") is True
-        detail = check.get("detail") if isinstance(check, dict) \
+        ok = type(check) is dict and check.get("ok") is True
+        detail = check.get("detail") if type(check) is dict \
             else check
         mark = "ok " if ok else "FAIL"
         print(f"  [{mark}] {_one_line(name)}: {_one_line(detail)}")

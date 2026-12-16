@@ -64,11 +64,17 @@ def main(argv: list[str] | None = None) -> int:
         print("--out must not be empty", file=sys.stderr)
         return 2
     if args.out is not None and (Path(args.out).is_symlink()
-                                  or Path(args.out).parent.is_symlink()):
-        # A symlinked --out (or parent) silently redirected the
-        # report write onto whatever it pointed at.
-        print("--out is a symlink (or under a symlinked "
+                                  or any(p.is_symlink() for p in
+                                         Path(args.out).parents)
+                                  or (Path(args.out).exists()
+                                      and not Path(args.out).is_file())):
+        print("--out is a symlink/FIFO (or under a symlinked "
               "directory) — refusing", file=sys.stderr)
+        return 2
+    _journal = Path(args.journal)
+    if _journal.is_symlink() or (_journal.exists()
+                                  and not _journal.is_file()):
+        print("--journal is not a regular file", file=sys.stderr)
         return 2
     if args.out is not None and _same_path(args.out, args.journal):
         # --out == --journal overwrote the source journal with the

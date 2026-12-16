@@ -62,11 +62,28 @@ def _fmt_row(name: str, st: dict) -> str:
             f"{st['avg_r']:+.3f} | {_pf(st['pf'])} |")
 
 
-def main() -> None:
+def _earn_verdict(best_n, best_r, ov_n, ov_r) -> bool:
+    """Finite, counted evidence only: inf avg-R used to earn."""
+    def _n(x):
+        return (int(x) if type(x).__name__ in
+                ("int", "int64", "int32") else None)
+    bn, on = _n(best_n), _n(ov_n)
+    br, orr = _fin(best_r), _fin(ov_r)
+    return bool((bn is not None and bn >= 30
+                 and br is not None and br >= 0.10)
+                or (on is not None and on >= 50
+                    and orr is not None and orr >= 0.05))
+
+
+def main() -> int:
     res = C.run_experiment()
     outcomes = res["outcomes"]
     table = res["map"]
     print(f"setups={res['setups']} outcomes={len(outcomes)}")
+    if not outcomes:
+        print("INCONCLUSIVE: zero outcomes — report not "
+              "overwritten")
+        return 3
 
     lines = []
     lines.append("# CANDLES — the how/where/when map")
@@ -161,27 +178,40 @@ def main() -> None:
         ov = rows.get("overall", {})
         best_cell, best_r, best_n = "overall", ov.get("avg_r", -9), \
             ov.get("n", 0)
+        if _fin(best_r) is None:
+            best_r = -9
         for name, st in rows.items():
             if name == "overall":
                 continue
-            if st["n"] >= 30 and st["avg_r"] > best_r:
+            if (type(st.get("n")).__name__ in
+                    ("int", "int64", "int32")
+                    and st["n"] >= 30
+                    and _fin(st.get("avg_r")) is not None
+                    and st["avg_r"] > best_r):
                 best_cell, best_r, best_n = name, st["avg_r"], st["n"]
-        verdict = " earns a place" if (
-            (best_n >= 30 and best_r >= 0.10)
-            or (ov.get("n", 0) >= 50 and ov.get("avg_r", -9) >= 0.05)
+        verdict = " earns a place" if _earn_verdict(
+            best_n, best_r, ov.get("n", 0), ov.get("avg_r", -9)
         ) else " does NOT earn a place"
         earned.append((sig, best_cell, best_r, best_n, verdict))
         lines.append(f"- **{sig}**: best cell `{best_cell}` "
                      f"(n={best_n}, avg R={best_r:+.3f}){verdict}.")
     lines.append("")
     out = REPO / "experiments" / "CANDLES.md"
-    if out.is_symlink():
+    if out.is_symlink() or (out.exists() and not out.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text("\n".join(lines))
     print(f"wrote {out}")
     for sig, cell, r, n, v in earned:
         print(f"{sig}: {cell} n={n} avgR={r:+.3f}{v}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_candles.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_candles.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

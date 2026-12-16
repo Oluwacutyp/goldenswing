@@ -83,7 +83,7 @@ def _earns(solo: dict, s: dict) -> bool:
     import math as _math
 
     def _fin(x):
-        if isinstance(x, bool) or x is None:
+        if isinstance(x, (bool, str)) or x is None:
             return None
         try:
             v = float(x)
@@ -91,11 +91,16 @@ def _earns(solo: dict, s: dict) -> bool:
             return None
         return v if _math.isfinite(v) else None
 
+    def _n(x):
+        return (int(x) if type(x).__name__ in
+                ("int", "int64", "int32") else None)
     solo_exp = _fin(solo.get("exp"))
+    solo_n = _n(solo.get("n"))
     exp, h1, h2 = _fin(s.get("exp")), _fin(s.get("h1")), _fin(s.get("h2"))
-    n = _fin(s.get("n"))
+    n = _n(s.get("n"))
     return bool(solo_exp is not None and exp is not None
                 and h1 is not None and h2 is not None
+                and solo_n is not None and solo_n >= 30
                 and n is not None and n >= 30
                 and exp > 0 and h1 > 0 and h2 > 0
                 and exp >= solo_exp)
@@ -198,6 +203,8 @@ def main():
         return (price - mid) * d < 0
 
     def trigger_bos(t, d, stop, tf):
+        if type(tf) is not str or tf not in ("M5", "M1"):
+            raise ValueError(f"trigger tf must be M5/M1: {tf!r}")
         f = fr[tf]
         events = bos5 if tf == "M5" else bos1
         times = bos5_t if tf == "M5" else bos1_t
@@ -279,8 +286,13 @@ def main():
                 busy[v] = exit_t
         out[shape] = {v: summ(res[v]) for v in VARIANTS}
         out[shape]["_setups"] = len(rows)
+    if not sum(v.get("_setups", 0) for v in out.values()
+               if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero setups — report not "
+              "overwritten")
+        return 3
     dest = Path("/home/hatch/workspace/gs-candle-hier-verify")
-    if dest.is_symlink():
+    if dest.is_symlink() or (dest / "candle_hier.json").is_symlink() or ((dest / "candle_hier.json").exists() and not (dest / "candle_hier.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "candle_hier.json").write_text(json.dumps(out, indent=2, allow_nan=False))
@@ -293,7 +305,15 @@ def main():
                 print("EARN", shape, v, s, "solo", r["solo"],
                       flush=True)
     print("shapes", len(out))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: candle_hier_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: candle_hier_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

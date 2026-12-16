@@ -243,9 +243,10 @@ def _symbol_refusal(symbol) -> str | None:
     """Broker symbol becomes cache filenames downstream: junk
     (empty/path separators/newlines) is refused, never
     sanitised into a different symbol's data."""
-    if not isinstance(symbol, str) or not symbol.strip() \
-            or symbol != symbol.strip() \
-            or any(c in symbol for c in "/\\\n\r\x00"):
+    if not isinstance(symbol, str) or not symbol \
+            or symbol[0] in "._-" \
+            or any(not (c.isascii() and (c.isalnum()
+                        or c in "._-")) for c in symbol):
         return f"--symbol {symbol!r} is not a broker symbol"
     return None
 
@@ -253,8 +254,11 @@ def _symbol_refusal(symbol) -> str | None:
 def _chat_refusal(chat) -> str | None:
     if chat is None:
         return None
-    if not isinstance(chat, str) \
-            or not chat.lstrip("-").isdigit():
+    digits = chat[1:] if isinstance(chat, str) \
+        and chat.startswith("-") else chat
+    if not isinstance(chat, str) or not digits \
+            or not digits.isascii() or not digits.isdigit() \
+            or (len(digits) > 1 and digits.startswith("0")):
         return f"--telegram-chat {chat!r} is not a chat id"
     return None
 
@@ -288,14 +292,38 @@ def build_telegram_summary(report: dict) -> str:
         f"{tf}:{m['rows']}" for tf, m in prov.items()
         if isinstance(m, dict) and "rows" in m)
     tp = report.get("tp_hit_rates", {})
-    tp_line = " | ".join(
-        f"{k.upper()} {v['hits']}/{v['denominator']} ({v['rate']:.0%})"
-        for k, v in tp.items()) or "n/a"
+    def _tp(k, v):
+        if not isinstance(v, dict):
+            return f"{str(k).upper()} n/a"
+        hits, den, rate = (v.get("hits"), v.get("denominator"),
+                           v.get("rate"))
+        if type(hits) is not int or type(den) is not int \
+                or not 0 <= hits <= den or den <= 0 \
+                or type(rate) not in (int, float) \
+                or not math.isfinite(rate) or not 0 <= rate <= 1:
+            return f"{str(k).upper()} n/a"
+        return f"{str(k).upper()} {hits}/{den} ({rate:.0%})"
+    tp_line = " | ".join(_tp(k, v) for k, v in tp.items()) \
+        if isinstance(tp, dict) else "n/a"
+    tp_line = tp_line or "n/a"
     reg = report.get("regime_breakdown", {})
-    reg_line = "\n".join(
-        f"{r}: {d['trades']} trades, {d['total_r']:+.2f}R, "
-        f"WR {d['win_rate']:.0%}" for r, d in sorted(reg.items())) \
-        or "n/a"
+    def _reg(r, d):
+        name = " ".join(str(r).splitlines())[:40]
+        if not isinstance(d, dict):
+            return f"{name}: n/a"
+        trades, total, wr = (d.get("trades"), d.get("total_r"),
+                             d.get("win_rate"))
+        if type(trades) is not int or trades < 0 \
+                or type(total) not in (int, float) \
+                or not math.isfinite(total) or abs(total) > 1e12 \
+                or type(wr) not in (int, float) \
+                or not math.isfinite(wr) or not 0 <= wr <= 1:
+            return f"{name}: n/a"
+        return f"{name}: {trades} trades, {total:+.2f}R, WR {wr:.0%}"
+    reg_line = "\n".join(_reg(r, d) for r, d in sorted(
+        reg.items(), key=lambda kv: str(kv[0]))) \
+        if isinstance(reg, dict) else "n/a"
+    reg_line = reg_line or "n/a"
     return (
         "📊 GoldenSwing FULL-ENGINE BACKTEST — complete\n"
         "Full engine, full window, full ticks. Live code as-is: "
@@ -358,9 +386,12 @@ def write_data_report(report: dict, out: Path) -> dict:
     ``out/results.json``. Returns the paths written."""
     import datetime as _dt
 
-    ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    ts = _dt.datetime.now(_dt.timezone.utc).strftime(
+        "%Y%m%d_%H%M%S_%f")
     data_dir = REPO_ROOT / "data"
-    if data_dir.is_symlink() or out.is_symlink():
+    if data_dir.is_symlink() or out.is_symlink() \
+            or any(a.is_symlink() for a in out.parents) \
+            or any(a.is_symlink() for a in data_dir.parents):
         raise ValueError(
             "data/ or --out is a symlink — refusing to write "
             "the backtest report through it")
@@ -368,8 +399,8 @@ def write_data_report(report: dict, out: Path) -> dict:
     json_path = data_dir / f"mt5_backtest_results_{ts}.json"
     md_path = data_dir / f"mt5_backtest_report_{ts}.md"
     for _p in (json_path, md_path, out / "results.json"):
-        if _p.is_symlink():
-            raise ValueError(f"{_p} is a symlink — refusing "
+        if _p.is_symlink() or (_p.exists() and not _p.is_file()):
+            raise ValueError(f"{_p} is a symlink/FIFO — refusing "
                              "to write through it")
     json_path.write_text(json.dumps(bfe._json_safe(report), indent=2,
                                     default=str, allow_nan=False))
@@ -462,13 +493,19 @@ def _check_tick_window(provenance: dict, manifest: dict,
     try:
         t_start = pd.Timestamp(tick_win["start"])
         t_end = pd.Timestamp(tick_win["end"])
+        if t_start.tzinfo is None:
+            t_start = t_start.tz_localize("UTC")
+        if t_end.tzinfo is None:
+            t_end = t_end.tz_localize("UTC")
         days = (t_end - t_start).total_seconds() / 86400.0
     except Exception:
         days = float("nan")
     if not isinstance(tick_win, dict) or pd.isna(t_start) \
             or pd.isna(t_end) or not math.isfinite(days) or days <= 0 \
             or isinstance(rows, bool) or not isinstance(rows, int) \
-            or rows <= 0:
+            or rows <= 0 \
+            or t_end > pd.Timestamp.now(tz="UTC") \
+            + pd.Timedelta(days=1):
         # Corrupt window (junk dates, end <= start, NaT, no rows)
         # blocks even under --allow-short-tick-window: a SHORT
         # label cannot be honestly attached to a window that

@@ -54,10 +54,42 @@ TRAIN_END = pd.Timestamp("2026-09-21 11:00", tz="UTC")
 A_END = pd.Timestamp("2026-10-20", tz="UTC")
 
 
+
+def _check_frame(df, name):
+    """Corrupt/shuffled/future OHLCV is not a forecast sample:
+    sorting hid shuffles, NaN/high<low flowed into features."""
+    import math as _math
+    from datetime import datetime, timedelta, timezone
+    if not df.index.is_monotonic_increasing:
+        raise ValueError(f"{name}: timestamps not increasing")
+    if len(df) and df.index[-1].to_pydatetime() > \
+            datetime.now(timezone.utc) + timedelta(days=1):
+        raise ValueError(f"{name}: future-stamped bars")
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in df.columns:
+            raise ValueError(f"{name}: missing {col}")
+        vals = pd.to_numeric(df[col], errors="coerce")
+        if vals.isna().any() or not vals.map(_math.isfinite).all():
+            raise ValueError(f"{name}: corrupt {col}")
+        df[col] = vals
+    if (df[["open", "high", "low", "close"]] <= 0).any().any() \
+            or (df["volume"] < 0).any() \
+            or (df["high"] < df["low"]).any() \
+            or (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any():
+        raise ValueError(f"{name}: impossible OHLCV")
+    return df
+
 def load_frames() -> dict:
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
         path = EXPORT / f"mt5-{tf}-20251201-20261211.csv"
+        import stat as _stat
+        if path.is_symlink() or not _stat.S_ISREG(
+                path.lstat().st_mode):
+            raise ValueError(f"{path.name}: not a regular file")
         df = pd.read_csv(path)
         if "time" not in df.columns \
                 or any(str(c).startswith("time.")
@@ -78,7 +110,7 @@ def load_frames() -> dict:
         df.index = pd.DatetimeIndex(df.index)
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
-        frames[tf] = df.sort_index()
+        frames[tf] = _check_frame(df, path.name)
     return frames
 
 
@@ -195,6 +227,14 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
                 "aligned with X")
     train_mask = np.asarray(train_mask)
     hold_mask = np.asarray(hold_mask)
+    if (train_mask & hold_mask).any():
+        # Overlapping train/holdout is leakage by construction:
+        # the gate would grade rows the fit already saw.
+        raise ValueError("measure: train/holdout masks overlap")
+    if isinstance(X.index, pd.DatetimeIndex) and len(X) \
+            and (X.index.has_duplicates
+                 or not X.index.is_monotonic_increasing):
+        raise ValueError("measure: X index is not a clean timeline")
     if _strict_floats(atr_row) is None \
             or len(_strict_floats(atr_row)) != len(X) \
             or _strict_floats(spread_row) is None \
@@ -211,6 +251,8 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             raise ValueError(
                 f"measure: {name} does not align with X")
     Xv = X.to_numpy(dtype=float)
+    if np.isinf(Xv).any():
+        raise ValueError("measure: X carries infinite features")
     if not np.asarray(train_mask).sum() \
             or not np.asarray(hold_mask).sum():
         # Zero-sample side: UNMEASURED verdict, never a crash
@@ -384,8 +426,11 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     if args.out is not None and (args.out.is_symlink()
-                                  or args.out.parent.is_symlink()):
-        print("--out is a symlink (or under a symlinked "
+                                  or any(a.is_symlink() for a in
+                                         args.out.parents)
+                                  or (args.out.exists()
+                                      and not args.out.is_file())):
+        print("--out is a symlink/FIFO (or under a symlinked "
               "directory) — refusing", file=sys.stderr)
         return 2
     try:

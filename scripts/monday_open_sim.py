@@ -116,4 +116,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: monday_open_sim.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: monday_open_sim.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
     raise SystemExit(main())

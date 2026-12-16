@@ -326,7 +326,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -441,6 +443,8 @@ def main():
         return (price - mid) * d < 0
 
     def trigger_bos(t, d, stop, tf):
+        if type(tf) is not str or tf not in ("M5", "M1"):
+            raise ValueError(f"trigger tf must be M5/M1: {tf!r}")
         f = fr[tf]
         events = bos5 if tf == "M5" else bos1
         times = bos5_t if tf == "M5" else bos1_t
@@ -593,13 +597,26 @@ def main():
         {v: out["fib_ext_on_hier_m1"][v] for v in arms}, allow_nan=False),
         flush=True)
 
+    if not sum(v.get("_setups", 0) for v in out.values()
+               if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero setups — report not "
+              "overwritten")
+        return 3
     dest = Path("/home/hatch/workspace/gs-deadcensus-verify")
-    if dest.is_symlink():
+    if dest.is_symlink() or (dest / "deadcensus.json").is_symlink() or ((dest / "deadcensus.json").exists() and not (dest / "deadcensus.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "deadcensus.json").write_text(
         json.dumps(out, indent=2, default=str, allow_nan=False))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: deadcensus_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: deadcensus_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
                     default=Path("/tmp/breadth_results.json"),
                     help="JSON results path")
     args = ap.parse_args(argv)
-    if args.out.is_symlink() or args.out.is_dir():
+    if args.out.is_symlink() or (args.out.exists() and not args.out.is_file()):
         print(f"--out {args.out} is a symlink/directory — refusing",
               file=sys.stderr)
         return 2

@@ -77,22 +77,48 @@ def _validate_frame(df: pd.DataFrame, label: str) -> pd.DataFrame:
         raise ValueError(f"{label}: non-positive prices")
     if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
         raise ValueError(f"{label}: high<low or negative volume")
+    if (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any():
+        raise ValueError(f"{label}: open/close outside high/low")
+    from datetime import datetime, timedelta, timezone
+    if len(df) and df.index[-1].to_pydatetime() > \
+            datetime.now(timezone.utc) + timedelta(days=1):
+        raise ValueError(f"{label}: future-stamped bars")
     return df
 
+
+
+def _input_refusal(path) -> None:
+    """Symlink/FIFO/non-regular input is not the data file it
+    claims to be (stale cache redirected, FIFO blocks)."""
+    import stat as _stat
+    p = Path(path)
+    if p.is_symlink() or not _stat.S_ISREG(p.lstat().st_mode):
+        raise ValueError(f"{p.name}: not a regular file")
 
 def load_h1(paths: list[Path]) -> pd.DataFrame:
     frames = []
     for path in paths:
+        _input_refusal(path)
         df = pd.read_csv(path, parse_dates=["ts"])
-        df = df.set_index("ts").sort_index()
+        df["ts"] = pd.to_datetime(df["ts"], utc=True,
+                                  errors="coerce")
+        df = df.set_index("ts")  # shuffled export refuses below
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
         frames.append(_validate_frame(
             df[["open", "high", "low", "close", "volume"]],
             f"H1 {path.name}"))
     # The two H1 files abut at the seam stamp; duplicates WITHIN a
-    # file already raised above, so dedupe only that seam.
+    # file already raised above, so dedupe only that seam — and
+    # only when the seam prints agree.  A divergent seam silently
+    # kept the stale first print as measured.
     joined = pd.concat(frames).sort_index()
+    dup = joined[joined.index.duplicated(keep=False)]
+    if len(dup) and dup.groupby(level=0).nunique().max().max() > 1:
+        raise ValueError("H1 seam stamps diverge between files")
     joined = joined[~joined.index.duplicated(keep="first")]
     return _validate_frame(joined, "H1")
 
@@ -100,10 +126,15 @@ def load_h1(paths: list[Path]) -> pd.DataFrame:
 def to_daily(h1: pd.DataFrame) -> pd.DataFrame:
     """H1 -> D1 (UTC calendar days).  Days with no H1 bars (weekends /
     holidays) produce no bar — the D1 frame is trading days only."""
-    d1 = h1.resample("1D").agg(
+    grouped = h1.resample("1D")
+    d1 = grouped.agg(
         {"open": "first", "high": "max", "low": "min", "close": "last",
          "volume": "sum"}).dropna()
-    return d1
+    # A partial/forming day (1 H1 bar) is not a D1 bar: its
+    # high/low/close are intraday-so-far, lookahead dressed as a
+    # daily print.  Gold trades ~23 H1 bars/day; require >= 20.
+    counts = grouped.size()
+    return d1[counts.reindex(d1.index).fillna(0) >= 20]
 
 
 def _atr_series(df: pd.DataFrame, n: int = 14) -> pd.Series:
@@ -120,7 +151,7 @@ def _breakdown(label: str, cands) -> None:
         return
     s = summarize([c.outcome.r_net for c in cands])
     print(f"  {label}: trades={s['trades']} win={s['win_rate']:.0%} "
-          f"total_R={s['total_r']:+.1f} PF={s['pf']:.2f} "
+          f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.2f}" if np.isfinite(s['pf']) else 'n/a')} "
           f"avg_R={s['avg_r']:+.2f}")
 
 
@@ -139,27 +170,42 @@ def report(label: str, d1: pd.DataFrame) -> dict:
                         instrument="XAUUSD")
     pb = QMD1Playbook()
     raw_cands = pb.candidates(ctx)
-    cands = [c for c in raw_cands
-             if isinstance(c.signal_index, int)
-             and not isinstance(c.signal_index, bool)
-             and 0 <= c.signal_index < len(d1)
-             and c.direction in (1, -1)
-             and isinstance(c.context, dict)
-             and isinstance(c.context.get("tags"), (list, tuple, set))]
+    seen, cands = set(), []
+    for c in raw_cands:
+        if id(c) in seen:
+            continue
+        seen.add(id(c))
+        if type(c.signal_index) is int \
+                and 0 <= c.signal_index < len(d1) \
+                and type(c.direction) is int \
+                and c.direction in (1, -1) \
+                and isinstance(c.context, dict) \
+                and isinstance(c.context.get("tags"),
+                               (list, tuple, set)):
+            cands.append(c)
     if len(cands) != len(raw_cands):
         print(f"  dropped {len(raw_cands) - len(cands)} forged/"
               "out-of-range candidates (never booked)")
     rs = [c.outcome.r_net for c in cands]
     s = summarize(rs)
     mid = len(d1) // 2
-    first = [c.outcome.r_net for c in cands if c.signal_index < mid]
-    second = [c.outcome.r_net for c in cands if c.signal_index >= mid]
+    # Halves sum the SAME finite sample summarize() books:
+    # raw sums let a censored inf/NaN R print as the half total
+    # while trades/PF silently excluded it.
+    def _finite(c):
+        r = c.outcome.r_net
+        return float(r) if type(r) in (int, float) \
+            and abs(r) <= 1e6 and np.isfinite(r) else None
+    first = [r for c in cands if c.signal_index < mid
+             for r in [_finite(c)] if r is not None]
+    second = [r for c in cands if c.signal_index >= mid
+              for r in [_finite(c)] if r is not None]
     ok, reason = promotion_verdict(s)
     print(f"{label}: daily bars={len(d1)} window: "
           f"{d1.index[0].date()} -> {d1.index[-1].date()} "
           f"({years:.2f} years)")
     print(f"  qm_d1: trades={s['trades']} win={s['win_rate']:.0%} "
-          f"total_R={s['total_r']:+.1f} PF={s['pf']:.2f} "
+          f"total_R={s['total_r']:+.1f} PF={(f"{s['pf']:.2f}" if np.isfinite(s['pf']) else 'n/a')} "
           f"avg_R={s['avg_r']:+.2f} maxDD={s['max_dd_r']:.1f}R "
           f"first_half_R={sum(first):+.1f} "
           f"second_half_R={sum(second):+.1f} -> "
@@ -193,7 +239,8 @@ def report(label: str, d1: pd.DataFrame) -> dict:
     _breakdown("against 50-bar drift", against_drift)
     # ATR regime: touch-bar ATR vs the median touch-bar ATR.
     atrs = _atr_series(d1).to_numpy(dtype=float)
-    touch_atrs = [atrs[c.signal_index] for c in cands]
+    touch_atrs = [atrs[c.signal_index] for c in cands
+                  if np.isfinite(atrs[c.signal_index])]
     med = float(np.median(touch_atrs)) if touch_atrs else 0.0
     _breakdown("ATR >= median (expanded)",
                [c for c in cands if atrs[c.signal_index] >= med])
@@ -203,8 +250,10 @@ def report(label: str, d1: pd.DataFrame) -> dict:
     # invalidation / timeout).
     reasons: dict[str, list[float]] = {}
     for c in cands:
-        reasons.setdefault(c.outcome.exit_reason, []).append(
-            c.outcome.r_net)
+        r = _finite(c)
+        if r is not None:
+            reasons.setdefault(str(c.outcome.exit_reason),
+                               []).append(r)
     for reason_name, rlist in sorted(reasons.items()):
         print(f"  exit {reason_name}: n={len(rlist)} "
               f"total_R={sum(rlist):+.1f}")
@@ -214,8 +263,11 @@ def report(label: str, d1: pd.DataFrame) -> dict:
 
 def load_native_d1(path: Path) -> pd.DataFrame:
     """Native MT5 D1 export: time,open,high,low,close,volume,..."""
+    _input_refusal(path)
     df = pd.read_csv(path, parse_dates=["time"])
-    df = df.set_index("time").sort_index()
+    df["time"] = pd.to_datetime(df["time"], utc=True,
+                                errors="coerce")
+    df = df.set_index("time")  # shuffled export refuses below
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     return _validate_frame(

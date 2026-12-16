@@ -46,7 +46,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat as _stat
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -127,6 +129,17 @@ def _aggregate(m1: pd.DataFrame) -> dict[str, pd.DataFrame]:
 from math import isfinite as _isfinite
 
 
+def _exact_number(x) -> bool:
+    """Exact int/float (or a numpy scalar): a float subclass
+    lies through __float__ (NaN reading as 0.5 fabricated an
+    AUC), and bool/str are never coerced."""
+    if type(x) in (int, float):
+        return True
+    return (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32"))
+
+
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
@@ -139,7 +152,7 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        if not _exact_number(r):
             nonfinite += 1
             continue
         try:
@@ -155,8 +168,8 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite float or None; bool/str/subclass never coerced."""
+    if not _exact_number(x):
         return None
     try:
         v = float(x)
@@ -261,6 +274,15 @@ def _load_tick_spreads(paths: list[Path]) -> pd.Series:
             print(f"tick file missing (skipped): {path}")
             continue
         try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            mode = None
+        if mode is None or not _stat.S_ISREG(mode):
+            # FIFO blocks read_csv forever; a symlink reads its
+            # target as tick evidence; a directory is not ticks.
+            print(f"tick file not a regular file (skipped): {path}")
+            continue
+        try:
             header = pd.read_csv(path, nrows=0)
             if header.columns.duplicated().any():
                 print(f"tick file duplicate columns (skipped): "
@@ -292,26 +314,44 @@ def _load_tick_spreads(paths: list[Path]) -> pd.Series:
     return ticks.groupby("hour")["spread"].median()
 
 
+def _path_arg(value: str) -> Path:
+    if not value.strip():
+        # Blank spelled Path("."): the cwd silently became the
+        # M1 dir / tick file / verdict destination.
+        raise argparse.ArgumentTypeError("path must not be blank")
+    return Path(value)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--m1-dir", type=Path, default=M1_DIR_DEFAULT)
+    ap.add_argument("--m1-dir", type=_path_arg,
+                    default=M1_DIR_DEFAULT)
     # default=None + resolve in main: action="append" with a
     # list default ADDED operator files to the defaults, so
     # --tick-file only.csv silently also read every default
     # harvest file.
-    ap.add_argument("--tick-file", type=Path, action="append",
+    ap.add_argument("--tick-file", type=_path_arg, action="append",
                     default=None)
-    ap.add_argument("--bar-spread-file", type=Path,
+    ap.add_argument("--bar-spread-file", type=_path_arg,
                     default=BAR_SPREAD_DEFAULT)
-    ap.add_argument("--out", type=Path, default=OUT_DEFAULT)
+    ap.add_argument("--out", type=_path_arg, default=OUT_DEFAULT)
     return ap
 
 
 def _out_refused(out: Path, inputs) -> bool:
     """True when --out would overwrite an input — directly,
     via symlink, or via a hardlink alias."""
+    absolute = out if out.is_absolute() else Path.cwd() / out
     if out.is_symlink() or out.is_dir() \
-            or out.parent.is_symlink():
+            or any(a.is_symlink() for a in absolute.parents):
+        return True
+    try:
+        mode = os.lstat(out).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not _stat.S_ISREG(mode):
+        # write_text on a FIFO blocks forever; replacing it
+        # destroys the node under a success verdict.
         return True
     input_paths = list(inputs)
     if out.resolve() in {p.resolve() for p in input_paths}:
@@ -324,6 +364,34 @@ def _out_refused(out: Path, inputs) -> bool:
     return False
 
 
+def _write_verdict(out: Path, verdict) -> None:
+    """Atomic strict-JSON verdict, never through a symlink
+    (target or ancestor) and never replacing a FIFO/device."""
+    if _out_refused(out, []):
+        raise ValueError(f"refusing to write verdict to {out}")
+    text = json.dumps(verdict, indent=2, default=str,
+                      allow_nan=False)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if _out_refused(out, []):
+        raise ValueError(f"refusing to write verdict to {out}")
+    fd, tmp = tempfile.mkstemp(dir=out.parent,
+                               prefix=out.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if out.is_symlink():
+            raise ValueError(f"refusing to write verdict to {out}")
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.tick_file is None:
@@ -333,6 +401,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--out {args.out} is a symlink/directory/input "
               "file (or under a symlinked directory) — refusing",
               file=sys.stderr)
+        return 2
+    try:
+        out_resolved = args.out.resolve()
+        m1_resolved = args.m1_dir.resolve()
+        under_m1 = (out_resolved == m1_resolved
+                    or m1_resolved in out_resolved.parents)
+    except OSError:
+        under_m1 = False
+    if under_m1:
+        # The verdict overwriting an M1 bar file destroys the
+        # input the gate measured (the tick/bar-spread inputs
+        # were already alias-checked; the M1 dir was not).
+        print(f"--out {args.out} is inside the M1 data dir "
+              f"{args.m1_dir} — refusing", file=sys.stderr)
         return 2
 
     m1 = _load_m1(args.m1_dir, TRAIN_START,
@@ -542,10 +624,16 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  live use decision: "
           f"{governance.live_use_decision(verdict)}")
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(verdict, indent=2, default=str, allow_nan=False))
+    try:
+        _write_verdict(args.out, verdict)
+    except (ValueError, OSError) as exc:
+        print(f"verdict not written: {exc}", file=sys.stderr)
+        return 1
     print(f"verdict written to {args.out}")
-    return 0 if verdict["live_allowed"] else 1
+    # A FAILED look-ahead guard is a failed gate run even when
+    # the gates themselves read live_allowed: rc0 there told
+    # automation the forecast was proven on leaked data.
+    return 0 if verdict["live_allowed"] and guard_ok else 1
 
 
 if __name__ == "__main__":

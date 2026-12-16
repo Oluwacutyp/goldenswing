@@ -132,22 +132,57 @@ def _poll_with(runner, api):
 
 
 def _latency_records(path):
+    """Strict-JSON latency records, streamed bounded: duplicate
+    keys (last-wins forged the record type), NaN/Infinity and
+    1e999 (inf without spelling it) are not evidence."""
+    def reject_constant(token):
+        raise ValueError(token)
+
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(key)
+            obj[key] = value
+        return obj
+
+    def bounded_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(token)
+        return value
+
+    def bounded_int(token):
+        if len(token.lstrip("-")) > 18:
+            raise ValueError(token)
+        return int(token)
+
     out = []
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return out
-    for line in path.read_text(errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if len(line) > 1_000_000:
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(rec, dict) \
-                and rec.get("type") == "command_latency":
-            out.append(rec)
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        while True:
+            line = fh.readline(1_000_001)
+            if not line:
+                break
+            if len(line) > 1_000_000:
+                while line and not line.endswith("\n"):
+                    line = fh.readline(1_000_001)
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(
+                    line, parse_constant=reject_constant,
+                    object_pairs_hook=no_duplicates,
+                    parse_float=bounded_float,
+                    parse_int=bounded_int)
+            except ValueError:
+                continue
+            if type(rec) is dict \
+                    and rec.get("type") == "command_latency":
+                out.append(rec)
     return out
 
 
@@ -164,9 +199,11 @@ def _wait_for(predicate, wait_s: float) -> bool:
     the evidence instead of asserting in the same instant.
     A NaN/inf wait is no wait at all — deadline arithmetic on
     NaN never expires and the demo would hang forever."""
-    if isinstance(wait_s, bool) \
-            or not isinstance(wait_s, (int, float)) \
-            or not math.isfinite(float(wait_s)) or wait_s < 0:
+    if type(wait_s) not in (int, float) \
+            or not 0 <= wait_s <= 3600 \
+            or not math.isfinite(float(wait_s)):
+        # Bound before float(): a huge int OverflowError'd the
+        # conversion instead of reading as no wait.
         return bool(predicate())
     deadline = time.monotonic() + float(wait_s)
     while True:
@@ -179,14 +216,16 @@ def _wait_for(predicate, wait_s: float) -> bool:
 
 def _record_for(recs, command, outcome):
     for rec in recs:
-        if rec.get("command") != command \
+        if type(rec) is not dict \
+                or type(rec.get("command")) is not str \
+                or rec.get("command") != command \
+                or type(rec.get("outcome")) is not str \
                 or rec.get("outcome") != outcome:
             continue
         latency = rec.get("latency_s")
-        if isinstance(latency, bool) \
-                or not isinstance(latency, (int, float)) \
-                or not math.isfinite(float(latency)) \
-                or float(latency) < 0 or float(latency) > 3600:
+        if type(latency) not in (int, float) \
+                or not 0 <= latency <= 3600 \
+                or not math.isfinite(float(latency)):
             continue
         return rec
     return None
@@ -200,10 +239,9 @@ def main(wait_s: float = 15.0, argv=None) -> int:
     green print over zero evidence."""
     argparse.ArgumentParser(
         description="Command latency + ack demo.").parse_args(argv if argv is not None else [])
-    if isinstance(wait_s, bool) \
-            or not isinstance(wait_s, (int, float)) \
-            or not math.isfinite(float(wait_s)) \
-            or not 0 < float(wait_s) <= 120:
+    if type(wait_s) not in (int, float) \
+            or not 0 < wait_s <= 120 \
+            or not math.isfinite(float(wait_s)):
         print(f"wait_s must be finite in (0, 120], got {wait_s!r}")
         return 2
     failures: list[str] = []

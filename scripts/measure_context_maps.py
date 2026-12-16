@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         REPO_ROOT / "goldenswing" / "playbooks" / "context_maps.json"))
     args = ap.parse_args(argv)
     out_path = Path(args.out)
-    if out_path.is_symlink() or out_path.is_dir():
+    if out_path.is_symlink() or (out_path.exists() and not out_path.is_file()):
         print(f"--out {out_path} is a symlink/directory — refusing",
               file=sys.stderr)
         return 2
@@ -128,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         print("INCONCLUSIVE: no trades for any playbook — "
               "maps not overwritten")
         return 3
-    if out_path.is_symlink():
+    if out_path.is_symlink() or (out_path.exists() and not out_path.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out_path}")
     out_path.write_text(json.dumps(all_maps, indent=1,
                                    allow_nan=False))

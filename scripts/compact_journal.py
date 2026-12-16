@@ -36,10 +36,12 @@ for _stream in (_sys.stdout, _sys.stderr):
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
 import time
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -50,11 +52,37 @@ DROP_TYPES = {
     b"scenario_book",
 }
 TYPE_RE = re.compile(rb'"type":\s*"([^"]+)"')
-TS_RE = re.compile(rb'"ts":\s*"(\d{4}-\d{2}-\d{2})')
+# A single journal line past this is streamed verbatim and
+# never dropped: loading a multi-GB torn line whole to decide
+# its fate is the memory failure compaction exists to avoid.
+_MAX_LINE_BYTES = 16_000_000
 
 
-def _is_droppable(line: bytes, cutoff: str) -> bool:
-    """Strict top-level check for a regex drop candidate."""
+def _label(raw: bytes) -> str:
+    """Display-only type label, terminal-safe: ANSI/bidi/
+    zero-width bytes in a journal type must not forge the
+    compaction report."""
+    text = raw.decode("utf-8", "replace")
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"\x1b.", "", text)
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    return " ".join(text.split())[:80] or "?"
+
+
+def _keep_days_arg(value: str) -> int:
+    # int() accepts unicode digits, underscores and signs
+    # ("\u0663", "1_0", "+3"): a respelled keep window is not
+    # the window the operator typed.  ASCII digits only.
+    if not re.fullmatch(r"-?[0-9]+", value):
+        raise argparse.ArgumentTypeError(
+            f"--keep-days must be an ASCII integer, got {value!r}")
+    return int(value)
+
+
+def _strict_loads(line: bytes):
     def reject_constant(token):
         raise ValueError(token)
 
@@ -66,6 +94,22 @@ def _is_droppable(line: bytes, cutoff: str) -> bool:
             obj[key] = value
         return obj
 
+    def bounded_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite float")
+        return value
+
+    return json.loads(line.decode("utf-8-sig"),
+                      parse_constant=reject_constant,
+                      object_pairs_hook=no_duplicates,
+                      parse_float=bounded_float)
+
+TS_RE = re.compile(rb'"ts":\s*"(\d{4}-\d{2}-\d{2})')
+
+
+def _is_droppable(line: bytes, cutoff: str) -> bool:
+    """Strict top-level check for a regex drop candidate."""
     # Depth prescan: json.loads recursion behaviour varies
     # with the caller's stack; a deeply nested line is kept,
     # never dropped on a parse that may crash elsewhere.
@@ -89,9 +133,10 @@ def _is_droppable(line: bytes, cutoff: str) -> bool:
         elif byte in (0x5D, 0x7D):  # ] }
             depth -= 1
     try:
-        rec = json.loads(line.decode("utf-8-sig"),
-                         parse_constant=reject_constant,
-                         object_pairs_hook=no_duplicates)
+        # 1e999 is inf without spelling Infinity: a record
+        # carrying it is kept, never dropped on a parse that
+        # silently manufactured a non-finite value.
+        rec = _strict_loads(line)
     except (ValueError, UnicodeDecodeError, RecursionError):
         return False
     if not isinstance(rec, dict):
@@ -131,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--keep-days", type=int, default=None,
+    ap.add_argument("--keep-days", type=_keep_days_arg, default=None,
                     help="keep bulky types newer than this many days (default 3)")
     ap.add_argument("--cutoff", default=None,
                     help="YYYY-MM-DD: bulky types strictly older than this are dropped")
@@ -147,6 +192,13 @@ def main(argv: list[str] | None = None) -> int:
     src, dst = Path(args.src), Path(args.dst)
     if not src.is_file():
         print(f"source not found: {src}")
+        return 2
+    dst_absolute = dst if dst.is_absolute() else Path.cwd() / dst
+    if any(a.is_symlink() for a in dst_absolute.parents):
+        # Writing through a symlinked ancestor creates the
+        # compacted journal in the link target, not where the
+        # operator named it.
+        print(f"destination is under a symlinked ancestor: {dst}")
         return 2
     if os.path.lexists(dst):
         # lexists, not exists: a DANGLING symlink dst used to be
@@ -196,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     total = src.stat().st_size
     print(f"source {src}  {total/1e6:,.0f} MB; dropping bulky types older than {cutoff}")
     kept_n = dropped_n = blank_n = 0
+    valid_kept = False
     kept_b = dropped_b = 0
     drop_by_type: Counter = Counter()
     keep_by_type: Counter = Counter()
@@ -210,7 +263,33 @@ def main(argv: list[str] | None = None) -> int:
         dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                          0o600)
         with open(src, "rb") as fin, os.fdopen(dst_fd, "wb") as fout:
-            for line in fin:
+            while True:
+                line = fin.readline(_MAX_LINE_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > _MAX_LINE_BYTES \
+                        and not line.endswith(b"\n"):
+                    # Oversized line: stream it verbatim in
+                    # chunks, never loaded whole, never dropped
+                    # (its type/ts were never proven).
+                    head = line[:160]
+                    m = TYPE_RE.search(head)
+                    label = _label(m.group(1) if m else b"?")
+                    if line.strip():
+                        kept_n += 1
+                        if line.lstrip().startswith(b"{"):
+                            valid_kept = True
+                    while True:
+                        read += len(line)
+                        kept_b += len(line)
+                        keep_by_type[label] += len(line)
+                        fout.write(line)
+                        if line.endswith(b"\n"):
+                            break
+                        line = fin.readline(1_000_000)
+                        if not line:
+                            break
+                    continue
                 read += len(line)
                 if not line.strip():
                     blank_n += 1
@@ -237,9 +316,7 @@ def main(argv: list[str] | None = None) -> int:
                             # before dropping anything; unparseable
                             # lines are kept.
                             drop = _is_droppable(line, cutoff)
-                # Non-UTF8 type bytes crashed the counters
-                # (journal4a); the label is display-only.
-                label = typ.decode("utf-8", "replace")
+                label = _label(typ)
                 if drop:
                     dropped_n += 1
                     dropped_b += len(line)
@@ -248,6 +325,13 @@ def main(argv: list[str] | None = None) -> int:
                     fout.write(line)
                     if line.strip():
                         kept_n += 1
+                        if not valid_kept:
+                            try:
+                                valid_kept = isinstance(
+                                    _strict_loads(line), dict)
+                            except (ValueError, UnicodeDecodeError,
+                                    RecursionError):
+                                valid_kept = False
                     kept_b += len(line)
                     keep_by_type[label] += len(line)
                 if read >= next_report:
@@ -256,14 +340,18 @@ def main(argv: list[str] | None = None) -> int:
                           f"{time.monotonic()-t0:.0f}s")
             fout.flush()
             os.fsync(fout.fileno())
-        if kept_n == 0:
-            # Blank-only source, or every record droppable:
-            # an empty result renamed over the journal erases
-            # it under a "done" success.  Refuse both.
+        if kept_n == 0 or not valid_kept:
+            # Blank/garbage-only source, or every record
+            # droppable: an empty (or record-free) result
+            # renamed over the journal erases it under a
+            # "done" success.  Refuse all of them.
             os.unlink(dst)
-            if dropped_n:
+            if dropped_n and kept_n == 0:
                 print("every record is droppable; refusing to "
                       f"write an empty journal: {src}")
+            elif not valid_kept:
+                print("source holds no valid records "
+                      f"(blank/garbage lines only): {src}")
             else:
                 print("source holds no records (blank lines "
                       f"only): {src}")

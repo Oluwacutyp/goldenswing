@@ -8,7 +8,9 @@ Stop-first, $0.24 spread cost as spread/risk, halves reported.
 """
 from __future__ import annotations
 
+import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -25,6 +27,7 @@ from goldenswing.reader.reader import MarketReader
 
 SPREAD=0.24
 NAMES={"order_block"}
+OUT=Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json")
 
 
 from math import isfinite as _isfinite
@@ -42,15 +45,21 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        # Exact plain numbers, |R| capped: a lying float subclass
+        # minted via __float__, Decimal/str coerced, 1e308s
+        # overflowed exp/total to inf in the JSON.
+        if type(r).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             nonfinite += 1
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -58,14 +67,16 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite plain float or None; bool/str/lying subclass and
+    absurd magnitudes never coerced into geometry."""
+    if type(x).__name__ not in ("int", "float", "int64", "int32",
+                                "float64", "float32"):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return v if _isfinite(v) else None
+    return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
@@ -80,10 +91,15 @@ def summ(rs):
     rs, _nf, _cen = _finite_rs(rs)
     if not rs: return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h=len(rs)//2
-    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,"exp":round(float(np.mean(rs)),4),
-            "total":round(float(np.sum(rs)),2),
-            "h1":round(float(np.mean(rs[:h])),4) if h else None,
-            "h2":round(float(np.mean(rs[h:])),4) if h else None}
+    def _stat(values, fn, digits):
+        if not values: return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            v=float(fn(values))
+        return round(v,digits) if math.isfinite(v) else None
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,
+            "exp":_stat(rs,np.mean,4),"total":_stat(rs,np.sum,2),
+            "h1":_stat(rs[:h],np.mean,4),
+            "h2":_stat(rs[h:],np.mean,4)}
 
 def simulate(direction, entry, stop, inval, target_r, h,l,c, start, max_hold=96):
     if (not _dir_ok(direction) or _fin(entry) is None
@@ -92,6 +108,17 @@ def simulate(direction, entry, stop, inval, target_r, h,l,c, start, max_hold=96)
             or not _idx_ok(start, len(c))
             or type(max_hold).__name__ not in ("int", "int64", "int32")
             or int(max_hold) <= 0):
+        return None
+    # NaN bars: every comparison is False, so a corrupt window
+    # read as a timeout (censored) instead of refusing.
+    try:
+        h, l, c = (np.asarray(x, dtype=float) for x in (h, l, c))
+    except (TypeError, ValueError):
+        return None
+    if not (h.ndim == l.ndim == c.ndim == 1
+            and len(h) == len(l) == len(c)
+            and np.isfinite(h).all() and np.isfinite(l).all()
+            and np.isfinite(c).all()):
         return None
     direction = int(direction)
     entry, stop, inval = float(entry), float(stop), float(inval)
@@ -110,7 +137,35 @@ def simulate(direction, entry, stop, inval, target_r, h,l,c, start, max_hold=96)
             if l[k]<=target: return target_r-SPREAD/risk
     return None
 
-def main():
+def _h4_closed(h4, t):
+    """Last H4 row CLOSED by the H1 bar opening at t closes
+    (t+1h): H4 bars are open-stamped, so index+4h <= t+1h.
+    Reading h4[h4.index<=t] read the forming H4 bar — its
+    close/EMA are future information at entry."""
+    closed = h4[h4.index + pd.Timedelta(hours=4)
+                <= t + pd.Timedelta(hours=1)]
+    return closed.iloc[-1] if len(closed) else None
+
+
+def _out_refusal(path) -> str | None:
+    path = Path(path)
+    if path.is_symlink() or any(a.is_symlink()
+                                for a in path.parents):
+        return f"refusing symlinked report path {path}"
+    if path.exists() and not path.is_file():
+        return f"refusing non-regular report path {path}"
+    return None
+
+
+def main(argv=None) -> int:
+    # --help used to run the full replay and overwrite the report.
+    ap = argparse.ArgumentParser(
+        description="Predeclared variant replay (quality lane).")
+    ap.parse_args(argv)
+    refusal = _out_refusal(OUT)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 2
     raw={tf:obd.load(tf) for tf in ("M15","H1","H4","D1")}
     frames={tf:df.set_index(pd.DatetimeIndex(df["time"])) for tf,df in raw.items()}
     h1=frames["H1"];  _o,h,l,c=[h1[x].to_numpy(float) for x in ("open","high","low","close")]
@@ -119,29 +174,57 @@ def main():
     h4["ema200"]=h4["close"].ewm(span=200,adjust=False).mean()
     states=MarketReader().read(h1)
     months=(raw["M15"]["time"].iloc[-1]-raw["M15"]["time"].iloc[0]).days/30.44
+    if not math.isfinite(months) or months <= 0:
+        print("INCONCLUSIVE: export span is not positive",
+              file=sys.stderr)
+        return 3
     out={}
     for spec in PLAYBOOK_REGISTRY:
         if spec.name not in NAMES: continue
+        if spec.name in out: continue  # duplicate registry name
         pb=spec.playbook_class()
         ctx=EngineContext(df=h1,states=states,years=months/12,instrument="XAUUSD")
         cands=pb.candidates(ctx)
         V={k:[] for k in ("base","target2R","target3R","htf_aligned","session","confirm_close","retest_mid","long_only","short_only")}
+        seen=set()
         for cand in cands:
+            if id(cand) in seen: continue
+            seen.add(id(cand))
             sig=cand.outcome.signal
             try: ok,_=pb.check_context(cand,ctx)
             except Exception:  # noqa: BLE001
                 ok=False
-            entry=sig.entry_ref or (sum(sig.entry_zone)/2 if sig.entry_zone else 0)
-            geo=assess_geometry(entry=entry,invalidation=sig.invalidation,targets=sig.targets,direction=sig.direction,atr=sig.atr)
-            fric=assess_entry_friction(entry=entry,stop=sig.broker_stop or sig.invalidation,spread_price=SPREAD)
+            # Forged index/direction/geometry never books: a
+            # negative entry_index wrapped to the last bar, bool
+            # direction read as long, junk entry minted buckets.
+            idx=getattr(cand,"entry_index",None)
+            d=getattr(sig,"direction",None)
+            entry=_fin(sig.entry_ref)
+            if entry is None and sig.entry_zone \
+                    and len(sig.entry_zone)==2 \
+                    and all(_fin(v) is not None
+                            for v in sig.entry_zone):
+                entry=sum(float(v) for v in sig.entry_zone)/2
+            stop=_fin(sig.broker_stop) or _fin(sig.invalidation)
+            inval=_fin(sig.invalidation)
+            if (not _idx_ok(idx,len(c)) or not _dir_ok(d)
+                    or entry is None or stop is None
+                    or inval is None
+                    or _fin(cand.base_score) is None
+                    or _fin(pb.live_threshold) is None):
+                continue
+            idx=int(idx); d=int(d)
+            geo=assess_geometry(entry=entry,invalidation=inval,targets=sig.targets,direction=d,atr=sig.atr)
+            fric=assess_entry_friction(entry=entry,stop=stop,spread_price=SPREAD)
             if not (ok and cand.base_score>=pb.live_threshold and not geo.refused and not getattr(fric,"refused",False)): continue
-            idx=cand.entry_index; d=sig.direction; stop=sig.broker_stop or sig.invalidation; inval=sig.invalidation
             V["base"].append(cand.r_net)
             V["target2R"].append(simulate(d,entry,stop,inval,2.0,h,l,c,idx))
             V["target3R"].append(simulate(d,entry,stop,inval,3.0,h,l,c,idx))
             t=times[idx]
-            h4row=h4[h4.index<=t]
-            if len(h4row) and ((h4row["close"].iloc[-1]>h4row["ema200"].iloc[-1])==(d==1)):
+            h4row=_h4_closed(h4,t)
+            if h4row is not None and _fin(h4row["close"]) is not None \
+                    and _fin(h4row["ema200"]) is not None \
+                    and ((h4row["close"]>h4row["ema200"])==(d==1)):
                 V["htf_aligned"].append(cand.r_net)
             if 7<=t.hour<21: V["session"].append(cand.r_net)
             V["long_only" if d==1 else "short_only"].append(cand.r_net)
@@ -157,9 +240,20 @@ def main():
                     V["retest_mid"].append(simulate(d,mid,stop,inval,1.5,h,l,c,k)); break
         out[spec.name]={k:summ(v) for k,v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
-    if Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").is_symlink() or Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").parent.is_symlink():
-        raise SystemExit("refusing symlinked report path")
-    if Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").is_symlink() or Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").parent.is_symlink():
-        raise SystemExit("refusing symlinked report path")
-    Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").write_text(json.dumps(out,indent=2, allow_nan=False))
-if __name__=="__main__": main()
+    if not out or not sum(
+            v.get("base", {}).get("n", 0)
+            for v in out.values() if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero measured sample — "
+              "report not overwritten", file=sys.stderr)
+        return 3
+    refusal = _out_refusal(OUT)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 2
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(json.dumps(out,indent=2, allow_nan=False))
+    return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main(sys.argv[1:]))

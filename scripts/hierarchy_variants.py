@@ -106,7 +106,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -352,6 +354,8 @@ def main():
     def trigger_bos(t, d, stop, tf):
         """First BOS in 4h after t; opposite first or stop-close
         kills.  Returns (m5_entry_idx, entry_price) or None."""
+        if type(tf) is not str or tf not in ("M5", "M1"):
+            raise ValueError(f"trigger tf must be M5/M1: {tf!r}")
         f = fr[tf]
         events = bos5 if tf == "M5" else bos1
         times = bos5_t if tf == "M5" else bos1_t
@@ -441,12 +445,25 @@ def main():
         out[shape]["_funnel"] = funnel
         print(shape, json.dumps(
             {v: out[shape][v] for v in VARIANTS}, allow_nan=False), flush=True)
+    if not sum(v.get("_setups", 0) for v in out.values()
+               if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero setups — report not "
+              "overwritten")
+        return 3
     dest = Path("/home/hatch/workspace/gs-hierarchy-verify")
-    if dest.is_symlink():
+    if dest.is_symlink() or (dest / "hierarchy.json").is_symlink() or ((dest / "hierarchy.json").exists() and not (dest / "hierarchy.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "hierarchy.json").write_text(json.dumps(out, indent=2, allow_nan=False))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: hierarchy_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: hierarchy_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

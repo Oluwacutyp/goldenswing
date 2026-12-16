@@ -76,7 +76,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -136,7 +138,12 @@ def build_population(h1, h4, atr_h1):
     last_placed = {}
     for i in range(300, len(h1) - MAX_WAIT, 6):
         t = h1["time"].iloc[i]
-        h4_upto = int(np.searchsorted(h4_times, np.datetime64(t)))
+        # Decision at H1 close (t+1h): only H4 bars CLOSED by
+        # then (open+4h <= t+1h); the forming H4 bar's future
+        # OHLC must not build the POI zone.
+        h4_upto = int(np.searchsorted(
+            h4_times, np.datetime64(t - pd.Timedelta(hours=3)),
+            side="right"))
         if h4_upto < 60:
             continue
         frame_h4 = h4.iloc[:h4_upto]
@@ -179,9 +186,15 @@ def build_population(h1, h4, atr_h1):
 def frames_at(h1, h4, d1, j):
     t = h1["time"].iloc[j]
     out = {}
+    # Decision at H1 bar j's close (t+1h).  HTF bars count only
+    # once CLOSED by then: H4 open <= t-3h, D1 open <= t-23h.
+    # searchsorted(open < t) used to include the forming HTF bar.
+    _lag = {"H4": pd.Timedelta(hours=3),
+            "D1": pd.Timedelta(hours=23)}
     for tf, df in (("H1", h1), ("H4", h4), ("D1", d1)):
         upto = j + 1 if tf == "H1" else int(np.searchsorted(
-            df["time"].values, np.datetime64(t)))
+            df["time"].values, np.datetime64(t - _lag[tf]),
+            side="right"))
         sub = df.iloc[max(0, upto - 300):upto]
         out[tf] = {k: sub[k].values
                    for k in ("open", "high", "low", "close")}
@@ -194,6 +207,13 @@ def simulate(h1, h4, d1, atr_h1, setups, rule, *,
     hi, lo, cl = h1["high"].values, h1["low"].values, \
         h1["close"].values
     hours = h1["time"].dt.hour.values
+    if type(rule) is not str or rule not in (
+            "old4", "old6", "validity", "never"):
+        # A respelled/unknown rule used to fall through every
+        # branch and silently behave as the "never" control.
+        raise ValueError(f"unknown validity rule {rule!r}")
+    if kill_floor is not None and _fin(kill_floor) is None:
+        raise ValueError(f"kill_floor must be finite: {kill_floor!r}")
     weights = weights or V.EvidenceWeights()
     pending_learn = []   # (resolve_bar, evidence, conviction, y)
     rows = []
@@ -250,7 +270,8 @@ def simulate(h1, h4, d1, atr_h1, setups, rule, *,
                 ev = V.gather_evidence(ctx)
                 verdict = V.rejudge(state, ev, weights)
                 last_evidence, last_conv = ev, verdict.conviction
-                floor = kill_floor or V.KILL_CONVICTION
+                floor = (V.KILL_CONVICTION if kill_floor is None
+                         else float(kill_floor))
                 if verdict.conviction < floor:
                     killed, kill_bar = "conviction_collapse", j
                     break
@@ -391,13 +412,25 @@ def main():
         out[f"validity_floor_{floor}"] = stats(rows_f)
         print(f"validity_floor_{floor}",
               out[f"validity_floor_{floor}"])
+    if not len(setups):
+        print("INCONCLUSIVE: zero measured sample — "
+              "report not overwritten")
+        return 3
     dest = Path.home() / "workspace/gs-validity-verify"
-    if dest.is_symlink():
+    if dest.is_symlink() or (dest / "replay.json").is_symlink() or ((dest / "replay.json").exists() and not (dest / "replay.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "replay.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     print("wrote", dest / "replay.json")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: validity_replay.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: validity_replay.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

@@ -85,8 +85,12 @@ def _fmt_shadow(name, s):
             f"{s['avg_r']:+.3f} |")
 
 
-def main() -> None:
+def main() -> int:
     df = load_gold_h1()
+    if len(df) < 2:
+        print("INCONCLUSIVE: fewer than 2 bars — report not "
+              "overwritten")
+        return 3
     years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
     mid_bar = len(df) // 2
 
@@ -210,7 +214,7 @@ def main() -> None:
     out_path = (Path(__file__).resolve().parents[1] / "experiments"
                 / "CHoCH_FVG_MID_OB.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.is_symlink():
+    if out_path.is_symlink() or (out_path.exists() and not out_path.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out_path}")
     out_path.write_text("\n".join(lines))
     print(f"setups={res.n_setups} fills={res.n_fills} "
@@ -223,7 +227,15 @@ def main() -> None:
     print(f"detector CHoCH slice book: {choch_book['return_pct']:+.2f}% "
           f"n={choch_book['trades']}")
     print(f"wrote {out_path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_choch_fvg.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_choch_fvg.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

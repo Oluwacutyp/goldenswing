@@ -100,6 +100,8 @@ def score_candidates(candidates, ticks: pd.DataFrame,
     ticks = ticks[sound].assign(bid=bid[sound], ask=ask[sound])
     per_strategy: dict[str, dict] = {}
     scored: list[dict] = []
+    duplicates = 0
+    _seen: set = set()
 
     def _bump(bucket: dict, outcome: str, r: float | None) -> None:
         bucket["candidates"] += 1
@@ -119,6 +121,17 @@ def score_candidates(candidates, ticks: pd.DataFrame,
     for cand in candidates or []:
         if not isinstance(cand, dict):
             cand = {"_corrupt": repr(cand)}
+        # Exact duplicate emissions count once: replaying the
+        # same candidate 30x must not mint n=30 expectancy.
+        try:
+            _key = json.dumps(cand, sort_keys=True, default=str,
+                              allow_nan=False)
+        except (TypeError, ValueError):
+            _key = repr(sorted(cand.items()))
+        if _key in _seen:
+            duplicates += 1
+            continue
+        _seen.add(_key)
         strategy = str(cand.get("strategy") or "unknown")
         bucket = per_strategy.setdefault(
             strategy, {"candidates": 0, "wins": 0, "losses": 0,
@@ -131,7 +144,7 @@ def score_candidates(candidates, ticks: pd.DataFrame,
                            "r": None})
 
         raw_dir = cand.get("direction")
-        if isinstance(raw_dir, bool) or raw_dir not in (1, -1):
+        if type(raw_dir) is not int or raw_dir not in (1, -1):
             # direction 0 used to score as a short; 2/"1" likewise.
             _invalid()
             continue
@@ -225,6 +238,7 @@ def score_candidates(candidates, ticks: pd.DataFrame,
         for key in totals:
             totals[key] += bucket[key]
     return {
+        "duplicates": duplicates,
         "totals": _finish(totals),
         "per_strategy": {name: _finish(bucket)
                          for name, bucket in sorted(per_strategy.items())},

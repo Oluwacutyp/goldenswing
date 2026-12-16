@@ -64,7 +64,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -135,6 +137,26 @@ def simulate(direction, entry, stop, inval, target_r, h, l, c, start,
     return None
 
 
+def _htf_aligned(h4, t, d):
+    """True/False from the last H4 bar CLOSED by the H1 signal
+    bar's close (t+1h); None when no closed H4 / bad direction.
+    The forming H4 bar (open <= t < close) never aligns."""
+    if not _dir_ok(d):
+        return None
+    try:
+        closed = h4[h4.index + pd.Timedelta(hours=4)
+                    <= pd.Timestamp(t) + pd.Timedelta(hours=1)]
+    except Exception:  # noqa: BLE001 - degenerate time/index
+        return None
+    if not len(closed):
+        return None
+    close = _fin(closed["close"].iloc[-1])
+    ema = _fin(closed["ema200"].iloc[-1])
+    if close is None or ema is None or close == ema:
+        return None
+    return (close > ema) == (int(d) == 1)
+
+
 def main():
     raw = {tf: obd.load(tf) for tf in ("M15", "H1", "H4", "D1")}
     frames = {tf: df.set_index(pd.DatetimeIndex(df["time"]))
@@ -181,6 +203,8 @@ def main():
                 continue
             idx = cand.entry_index
             d = sig.direction
+            if not _idx_ok(idx, len(times)) or not _dir_ok(d):
+                continue
             stop = sig.broker_stop or sig.invalidation
             inval = sig.invalidation
             V["base"].append(cand.r_net)
@@ -189,10 +213,8 @@ def main():
             V["target2R"].append(
                 simulate(d, entry, stop, inval, 2.0, h, l, c, idx))
             t = times[idx]
-            h4row = h4[h4.index <= t]
-            if len(h4row):
-                aligned = ((h4row["close"].iloc[-1]
-                            > h4row["ema200"].iloc[-1]) == (d == 1))
+            aligned = _htf_aligned(h4, t, d)
+            if aligned is not None:
                 V["htf_aligned" if aligned
                   else "htf_counter"].append(cand.r_net)
             if 7 <= t.hour < 21:
@@ -218,7 +240,7 @@ def main():
                     break
         out[spec.name] = {k: summ(v) for k, v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
-    if Path("/home/hatch/workspace/gs-weakest-verify/variants.json").is_symlink() or Path("/home/hatch/workspace/gs-weakest-verify/variants.json").parent.is_symlink():
+    if Path("/home/hatch/workspace/gs-weakest-verify/variants.json").is_symlink() or Path("/home/hatch/workspace/gs-weakest-verify/variants.json").parent.is_symlink() or (Path("/home/hatch/workspace/gs-weakest-verify/variants.json").exists() and not Path("/home/hatch/workspace/gs-weakest-verify/variants.json").is_file()):
         raise SystemExit("refusing symlinked report path")
     Path("/home/hatch/workspace/gs-weakest-verify/variants.json").write_text(json.dumps(out, indent=2, allow_nan=False))
 
@@ -268,11 +290,25 @@ def main_multitf():
             out[f"{spec.name}@{tf}"] = summ(rs)
             print(tf, spec.name, json.dumps(out[f"{spec.name}@{tf}"], allow_nan=False),
                   flush=True)
-    if Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").is_symlink() or Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").parent.is_symlink():
+    if Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").is_symlink() or Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").parent.is_symlink() or (Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").exists() and not Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").is_file()):
         raise SystemExit("refusing symlinked report path")
     Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").write_text(json.dumps(out, indent=2, allow_nan=False))
 
 
+def _cli(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv in (["-h"], ["--help"]):
+        print("usage: weakest_variants.py [multitf]")
+        raise SystemExit(0)
+    if argv == ["multitf"]:
+        return main_multitf()
+    if argv:
+        print("usage: weakest_variants.py [multitf]",
+              file=sys.stderr)
+        raise SystemExit(2)
+    return main()
+
+
 if __name__ == "__main__":
-    import sys as _s
-    main_multitf() if len(_s.argv)>1 and _s.argv[1]=="multitf" else main()
+    import sys as _sys
+    _cli(_sys.argv[1:])

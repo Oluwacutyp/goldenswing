@@ -57,7 +57,7 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=0,
                     help="cap M15 steps (0 = whole window)")
     args = ap.parse_args()
-    if Path(args.out).is_symlink() or Path(args.out).is_dir():
+    if Path(args.out).is_symlink() or (Path(args.out).exists() and not Path(args.out).is_file()):
         print(f"--out {args.out} is a symlink/directory — refusing",
               flush=True)
         return 2

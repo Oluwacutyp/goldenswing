@@ -74,13 +74,25 @@ from goldenswing.playbooks.range_regime import (  # noqa: E402
     RangeQMPlaybook, RangeSweepReclaimPlaybook)
 
 
+# Resampled frames are OPEN-stamped (floor of the open).  Passing
+# stamps="close" told evaluate_hierarchy the forming HTF bar had
+# already closed — regime verdicts read future bars.
+STAMPS = {"H4": "open", "D1": "open", "W1": "open",
+          "MN1": "open", "M30": "open"}
+
+
+def _h4_closed_at(h4, t):
+    """H4 rows closed by the H1 bar opening at t closes (t+1h)."""
+    return h4[h4.index + pd.Timedelta(hours=4)
+              <= t + pd.Timedelta(hours=1)]
+
+
 def _r_stats(rs: list[float]) -> dict:
-    # Non-finite R is not a trade result: NaN used to poison every
-    # total and inf minted PF=inf.  Drop and count them, never
-    # let them into the stats or the JSON report.
+    # Non-finite/lying/absurd R is not a trade result: NaN
+    # poisoned totals, inf minted PF=inf, 1e308s overflowed.
     clean = [float(r) for r in rs
-             if isinstance(r, (int, float))
-             and not isinstance(r, bool) and math.isfinite(r)]
+             if type(r) in (int, float) and abs(r) <= 1e6
+             and math.isfinite(r)]
     dropped = len(rs) - len(clean)
     rs = clean
     wins = [r for r in rs if r > 0]
@@ -190,8 +202,7 @@ def main(argv=None) -> int:
     # flat + defined range) / hold (D1 flat + no defined range).
     # Resampled frames are stamped at their CLOSE (backtest
     # convention); OANDA frames at their OPEN.
-    stamps = {"H4": "close", "D1": "close", "W1": "close",
-              "MN1": "close", "M30": "close"}
+    stamps = STAMPS
     walk_frames = {tf: frames[tf] for tf in
                    ("H1", "H4", "D1", "W1", "MN1", "M30")}
     regime_counts: Counter = Counter()
@@ -214,6 +225,8 @@ def main(argv=None) -> int:
             verdict = {"regime": "error", "allowed": False,
                        "blocked_leg": "exception", "bias_d1": 0}
         regime = verdict.get("regime", "hold")
+        if not isinstance(regime, str):
+            regime = "error"
         # Early return (insufficient closed bars) leaves the
         # verdict's DEFAULT regime "trend" — not an evaluation.
         # Count it separately, never as trend.
@@ -222,9 +235,11 @@ def main(argv=None) -> int:
             regime = "insufficient_data"
         regime_counts[regime] += 1
         regime_by_bar.append(regime)
-        allowed_counts[bool(verdict.get("allowed"))] += 1
-        blocked_counts[str(verdict.get("blocked_leg", ""))] += 1
-        bias_d1_counts[int(verdict.get("bias_d1", 0))] += 1
+        allowed_counts[verdict.get("allowed") is True] += 1
+        blocked_counts[str(verdict.get("blocked_leg", ""))[:40]] += 1
+        _bias = verdict.get("bias_d1", 0)
+        bias_d1_counts[_bias if type(_bias) is int
+                       and _bias in (1, -1, 0) else 0] += 1
         if regime == "range":
             if cur_start is None:
                 cur_start = i
@@ -279,7 +294,8 @@ def main(argv=None) -> int:
             # Live gate 0b: range playbooks fire ONLY when the
             # hierarchy verdict regime == "range".  candidates()
             # does not apply that gate, so split raw vs gated here.
-            j = int(getattr(getattr(oc, "signal", None), "index", -1))
+            j = getattr(getattr(oc, "signal", None), "index", -1)
+            j = j if type(j) is int else -1
             if 0 <= j < len(regime_by_bar) \
                     and regime_by_bar[j] == "range":
                 gated_rs.append(oc.r_net)
@@ -311,7 +327,7 @@ def main(argv=None) -> int:
     breakouts = 0
     sweeps = 0
     for (a, b) in range_stretches:
-        h4_at_start = frames["H4"][frames["H4"].index <= h1.index[a]]
+        h4_at_start = _h4_closed_at(frames["H4"], h1.index[a])
         try:
             rng = detect_range(None, h4_at_start, h1.iloc[:a + 1])
         except Exception:  # noqa: BLE001 - stretch skipped
@@ -349,7 +365,7 @@ def main(argv=None) -> int:
     warm_events: Counter = Counter()
     warm_sweeps = warm_breakouts = warm_false = 0
     for (a, b) in range_stretches:
-        h4_at_start = frames["H4"][frames["H4"].index <= h1.index[a]]
+        h4_at_start = _h4_closed_at(frames["H4"], h1.index[a])
         try:
             rng = detect_range(None, h4_at_start, h1.iloc[:a + 1])
         except Exception:  # noqa: BLE001

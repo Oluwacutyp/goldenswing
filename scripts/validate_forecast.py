@@ -80,6 +80,11 @@ def main(argv: list[str] | None = None) -> int:
         # report, destroying the evidence being validated.
         print("--out must not be the journal itself", file=sys.stderr)
         return 2
+    _journal = Path(args.journal)
+    if _journal.is_symlink() or (_journal.exists()
+                                  and not _journal.is_file()):
+        print("--journal is not a regular file", file=sys.stderr)
+        return 2
     try:
         records, malformed = read_journal(args.journal)
     except OSError as exc:

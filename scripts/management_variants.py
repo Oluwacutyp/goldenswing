@@ -179,7 +179,7 @@ def _summarize(v):
 
 def main() -> int:
     dest_file = DEST / "variants.json"
-    if DEST.is_symlink() or dest_file.is_symlink():
+    if DEST.is_symlink() or dest_file.is_symlink() or (dest_file.exists() and not dest_file.is_file()):
         print(f"refusing to write through symlink: {dest_file}")
         return 2
     H, L, C = load_rows()
@@ -198,4 +198,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: management_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: management_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
     raise SystemExit(main())

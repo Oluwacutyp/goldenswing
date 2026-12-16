@@ -14,6 +14,8 @@ Run:  python3 scripts/alert_demo.py
 import argparse
 import math
 import os
+import re
+import stat
 import sys
 from pathlib import Path
 
@@ -46,10 +48,26 @@ SAMPLES = REPO / "samples"
 OUTBOX = SAMPLES / "outbox"
 
 
+def _sample_path(style) -> Path:
+    """Chart sample path for a registered style.  A style
+    spelling with separators/traversal ("../../victim") wrote
+    the render outside samples/; only a plain identifier is a
+    style name."""
+    if type(style) is not str or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]*", style):
+        raise ValueError(f"unreadable chart style: {style!r}")
+    return SAMPLES / f"chart_{style}.png"
+
+
 def forecast_note_for(signal, probs: pd.DataFrame | None) -> charts.ForecastNote | None:
     """Ensemble context from the Phase-6 OOF probabilities, if the
     signal bar has an out-of-fold row."""
     if probs is None or signal.index not in probs.index:
+        return None
+    if probs.columns.duplicated().any() \
+            or probs.index.duplicated().any():
+        # Duplicate ens_up columns / duplicate bar rows make
+        # the probability ambiguous, never a forecast note.
         return None
     if type(signal.direction) is not int \
             or signal.direction not in (1, -1):
@@ -147,7 +165,7 @@ def _main_inner() -> int:
 
     probs = None
     probs_path = REPO / "data" / "forecast_oof_probs.csv"
-    if probs_path.is_file():
+    if probs_path.is_file() and not probs_path.is_symlink():
         try:
             probs = pd.read_csv(probs_path, index_col=0)
         except Exception as exc:  # noqa: BLE001 - optional context
@@ -163,9 +181,24 @@ def _main_inner() -> int:
         print("no chart styles registered — demo cannot proceed")
         return 1
     for style in charts.STYLES:
-        path = SAMPLES / f"chart_{style}.png"
+        try:
+            path = _sample_path(style)
+        except ValueError as exc:
+            print(f"sample style refused: {exc}")
+            return 1
         if path.is_symlink():
             print(f"sample path is a symlink — refusing: {path}")
+            return 1
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and (not stat.S_ISREG(mode)
+                                 or os.lstat(path).st_nlink > 1):
+            # FIFO blocks the render; a hardlink render writes
+            # through into the victim file's other name.
+            print(f"sample path is not a plain file — "
+                  f"refusing: {path}")
             return 1
         charts.render_to_file(
             path, df, states[best.index], best, style=style,
@@ -195,7 +228,9 @@ def _main_inner() -> int:
             print(f"  alert bar {sig.index}: SUPPRESSED by cooldown")
             continue
         results = list(alert.send_results or [])
-        if not results or any(r.mode != "outbox" for r in results):
+        if not results or any(type(r.mode) is not str
+                              or r.mode != "outbox"
+                              for r in results):
             # The demo is offline by design: a live "sent" mode
             # (or no send result at all) is a failed demo, not
             # a delivered alert.

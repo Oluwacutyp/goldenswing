@@ -158,19 +158,53 @@ BACKTEST_DATA_MISSING_MSG = (
 def missing_backtest_data(data_dir: Path | None = None) -> list[str]:
     """Names of backtest CSVs absent from ``data_dir`` (default DATA_DIR)."""
     base = Path(data_dir) if data_dir is not None else DATA_DIR
-    return [name for name in BACKTEST_CSVS if not (base / name).is_file()]
+    # A symlinked/FIFO feed file is not the shipped CSV: stale
+    # cache redirected in, or a FIFO that blocks the load.
+    import stat as _stat
+    def _present(name):
+        p = base / name
+        return not p.is_symlink() and p.exists() \
+            and _stat.S_ISREG(p.lstat().st_mode)
+    return [name for name in BACKTEST_CSVS if not _present(name)]
 
 
-def _json_safe(obj):
-    """Recursively map non-finite floats to None so a report can
-    always be dumped with allow_nan=False (strict JSON)."""
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
+def _json_safe(obj, _seen=None, _depth=0):
+    """Strict-JSON copy: non-finite/lying/Decimal/set values
+    become None or plain, cycles/depth bombs become None —
+    never NaN/Infinity tokens or a RecursionError at write."""
+    if _depth > 50:
+        return None
+    if type(obj) is bool:
+        return obj
+    if type(obj) is int or type(obj).__name__ in (
+            "int64", "int32", "uint64"):
+        return int(obj) if abs(int(obj)) <= 10 ** 15 else None
+    if type(obj) is float or type(obj).__name__ in (
+            "float64", "float32"):
+        v = float(obj)
+        return v if math.isfinite(v) else None
+    if type(obj) is str:
+        return obj
     if isinstance(obj, dict):
-        return {k: _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        out = {str(k)[:128]: _json_safe(v, _seen, _depth + 1)
+               for k, v in obj.items()}
+        _seen.discard(id(obj))
+        return out
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        items = sorted(obj, key=repr) if isinstance(
+            obj, (set, frozenset)) else obj
+        out = [_json_safe(v, _seen, _depth + 1) for v in items]
+        _seen.discard(id(obj))
+        return out
+    return None
 
 
 def _out_refusal(out: Path) -> str | None:
@@ -178,10 +212,10 @@ def _out_refusal(out: Path) -> str | None:
     state into this run (stale trades analysed as fresh, a latched
     kill switch silently halting the engine).  Refuse a non-empty
     out dir; a fresh subdir is the operator's explicit choice."""
-    if out.is_symlink():
-        # A symlinked --out (to an empty dir, or dangling)
-        # silently redirected the whole run's journal/risk/
-        # results writes onto whatever it pointed at.
+    if out.is_symlink() or any(a.is_symlink()
+                               for a in out.parents):
+        # A symlinked --out (or ancestor) silently redirected
+        # the whole run's journal/risk/results writes.
         return f"--out {out} is a symlink: refusing to write through it"
     if out.exists() and not out.is_dir():
         return f"--out {out} exists and is not a directory"
@@ -215,6 +249,8 @@ _LAST_NOTIFY: dict = {}
 
 
 def _progress_bar(rate: float, width: int = 10) -> str:
+    if type(rate) not in (int, float) or not math.isfinite(rate):
+        return "░" * width
     filled = max(0, min(width, round(float(rate) * width)))
     return "▓" * filled + "░" * (width - filled)
 
@@ -236,53 +272,71 @@ def format_notify_message(report: dict | None, out_dir, *, error=None,
     window = report.get("window", {}) or {}
     trades = report.get("trades", {}) or {}
     per_pb = report.get("per_playbook", {}) or {}
-    closed = int(trades.get("closed", 0))
-    win_rate = float(trades.get("win_rate", 0.0))
-    total_r = float(trades.get("total_r", 0.0))
-    total_dollar = float(trades.get("total_dollar", 0.0))
-    try:
-        pf_f = float(trades.get("profit_factor", 0.0))
-    except (TypeError, ValueError):
-        pf_f = 0.0
-    pf_txt = "∞" if pf_f == float("inf") else f"{pf_f:.2f}"
-    pb_txt = window.get("only_playbook") or "all executing"
+    if not isinstance(window, dict):
+        window = {}
+    if not isinstance(trades, dict):
+        trades = {}
+    if not isinstance(per_pb, dict):
+        per_pb = {}
+    # Lying report numbers render n/a, never nan/inf/150%/∞:
+    # a Telegram summary is a measured claim to the owner.
+    def num(src, key, fmt, lo=None, hi=None, cap=1e12):
+        v = src.get(key)
+        if type(v) not in (int, float) or not math.isfinite(v) \
+                or abs(v) > cap or (lo is not None and v < lo) \
+                or (hi is not None and v > hi):
+            return "n/a"
+        return format(v, fmt)
+    def count(src, key):
+        v = src.get(key)
+        return str(v) if type(v) is int and 0 <= v <= 10 ** 9 \
+            else "n/a"
+    def clean(v):
+        return " ".join(str(v).splitlines()).replace("`", "'")[:80]
+    win_rate = trades.get("win_rate")
+    pb_txt = clean(window.get("only_playbook") or "all executing")
     lines = [
         "📊 Backtest done — whole engine",
         "",
-        f"period: `{window.get('start', '?')}` → "
-        f"`{window.get('end_open', '?')}` · "
-        f"days `{window.get('days_requested', '?')}` · "
-        f"playbooks `{pb_txt}` · "
-        f"ticks `{int(window.get('ticks', 0)):,}`",
+        (f"period: `{clean(window.get('start', '?'))}` → "
+         f"`{clean(window.get('end_open', '?'))}` · "
+         f"days `{clean(window.get('days_requested', '?'))}` · "
+         f"playbooks `{pb_txt}` · "
+         f"ticks `{count(window, 'ticks')}`"),
         "",
         "📈 Trades",
-        f"closed: `{closed}` · "
-        f"open at end: `{trades.get('open_at_end', 0)}` "
-        f"(unrealized `{float(trades.get('open_at_end_unrealized_r', 0.0)):+.2f}R`, "
-        f"not in totals)",
-        f"win rate: {_progress_bar(win_rate)} {win_rate:.1%}",
-        f"total: `{total_r:+.2f}R` · `${total_dollar:+,.2f}` · "
-        f"avg `{float(trades.get('avg_r', 0.0)):+.3f}R` · "
-        f"PF `{pf_txt}` · MaxDD `{float(trades.get('max_drawdown_r', 0.0)):.2f}R`",
+        (f"closed: `{count(trades, 'closed')}` · "
+         f"open at end: `{count(trades, 'open_at_end')}` "
+         f"(unrealized "
+         f"`{num(trades, 'open_at_end_unrealized_r', '+.2f')}R`, "
+         f"not in totals)"),
+        (f"win rate: {_progress_bar(win_rate)} "
+         f"{num(trades, 'win_rate', '.1%', 0.0, 1.0)}"),
+        (f"total: `{num(trades, 'total_r', '+.2f')}R` · "
+         f"`${num(trades, 'total_dollar', '+,.2f')}` · "
+         f"avg `{num(trades, 'avg_r', '+.3f')}R` · "
+         f"PF `{num(trades, 'profit_factor', '.2f', 0.0)}` · "
+         f"MaxDD `{num(trades, 'max_drawdown_r', '.2f', 0.0)}R`"),
         "",
         "🎯 Per-Playbook",
     ]
     if per_pb:
-        for name in sorted(per_pb):
-            d = per_pb[name] or {}
+        for name in sorted(per_pb, key=lambda n: clean(n)):
+            d = per_pb[name] if isinstance(per_pb[name], dict) else {}
             lines.append(
-                f"  🎯 `{name}`: {d.get('trades', 0)} trades, "
-                f"`{float(d.get('total_r', 0.0)):+.2f}R` · "
-                f"`${float(d.get('total_dollar', 0.0)):+,.2f}`")
+                f"  🎯 `{clean(name)}`: {count(d, 'trades')} trades, "
+                f"`{num(d, 'total_r', '+.2f')}R` · "
+                f"`${num(d, 'total_dollar', '+,.2f')}`")
     else:
         lines.append("  ➖ (none) — no closed trades")
     lines += [
         "",
-        f"📁 out: `{out_dir}`",
+        f"📁 out: `{clean(out_dir)}`",
         "➡️ Next: drop results.json back to Muse for review",
         "",
-        "⚠️ Limits: sim ticks, zero slippage, spread 0.20 constant, "
-        "resampled HTF, Golden Swing untestable, news pause off.",
+        ("⚠️ Limits: sim ticks, zero slippage, spread 0.20 "
+         "constant, resampled HTF, Golden Swing untestable, "
+         "news pause off."),
     ]
     return "\n".join(lines)
 
@@ -446,6 +500,10 @@ def _load_csv(path: Path) -> pd.DataFrame:
     non-positive/high<low) used to tick through the sim and
     print a results report as if measured; an empty file
     crashed on index[0]."""
+    import stat as _stat
+    if Path(path).is_symlink() or not _stat.S_ISREG(
+            Path(path).lstat().st_mode):
+        raise ValueError(f"{path.name}: not a regular file")
     df = pd.read_csv(path)
     ts_col = "ts" if "ts" in df.columns else "Datetime"
     if ts_col not in df.columns:
@@ -459,7 +517,7 @@ def _load_csv(path: Path) -> pd.DataFrame:
                                      errors="coerce")
     if df["timestamp"].isna().any():
         raise ValueError(f"{path.name}: unparseable timestamps")
-    df = df.set_index("timestamp").sort_index()
+    df = df.set_index("timestamp")  # shuffled export refuses
     if df.empty:
         raise ValueError(f"{path.name}: no bars")
     if df.index.has_duplicates:
@@ -476,6 +534,17 @@ def _load_csv(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path.name}: non-positive prices")
     if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
         raise ValueError(f"{path.name}: high<low or negative volume")
+    if (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any():
+        raise ValueError(f"{path.name}: open/close outside high/low")
+    if not df.index.is_monotonic_increasing:
+        raise ValueError(f"{path.name}: timestamps not increasing")
+    from datetime import timedelta as _td
+    if len(df) and df.index[-1].to_pydatetime() > \
+            datetime.now(timezone.utc) + _td(days=1):
+        raise ValueError(f"{path.name}: future-stamped bars")
     return df
 
 
@@ -533,6 +602,13 @@ class SimBroker:
 
     def __init__(self, *, balance: float = START_BALANCE,
                  leverage: float = LEVERAGE) -> None:
+        if type(balance) not in (int, float) \
+                or not math.isfinite(balance) or balance < 0 \
+                or type(leverage) not in (int, float) \
+                or not math.isfinite(leverage) or leverage <= 0:
+            raise ValueError(
+                "sim broker balance/leverage must be finite, "
+                "balance >= 0, leverage > 0")
         self.balance = float(balance)
         self.leverage = float(leverage)
         self.positions: dict[int, Position] = {}
@@ -548,7 +624,9 @@ class SimBroker:
 
     # ------------------------------------------------------------ settle
     def settle(self) -> None:
-        if self.last_price <= 0:
+        if type(self.last_price) not in (int, float) \
+                or not math.isfinite(self.last_price) \
+                or self.last_price <= 0:
             return
         price = self.last_price
         # Pending fills: price crossed the trigger level.
@@ -624,10 +702,19 @@ class SimFeed:
     def account_state(self) -> dict:
         return self.broker.account()
 
+    _TF_MINUTES = (("M1", 1), ("M5", 5), ("M15", 15),
+                   ("M30", 30), ("H1", 60), ("H4", 240),
+                   ("D1", 1440), ("W1", 10080), ("MN1", 43200))
+
     def warm_start_all(self) -> dict[str, pd.DataFrame]:
+        # Closed bars only: a bar opening before the window but
+        # closing inside it is forming at window start — its
+        # close is future information in the warmup.
         out = {}
         for tf, frame in self.frames.items():
-            out[tf] = frame[frame.index < self.window_start].copy()
+            mins = dict(self._TF_MINUTES).get(tf, 60)
+            cutoff = self.window_start - pd.Timedelta(minutes=mins)
+            out[tf] = frame[frame.index <= cutoff].copy()
         return out
 
     def fetch_new_all(self, cursors) -> dict[str, pd.DataFrame]:
@@ -667,8 +754,13 @@ class SimFeed:
                 f"symbol_select({symbol}) failed — not carried")
         if frame is None:
             raise RuntimeError(f"no frame for {symbol}")
-        sub = frame[frame.index <= self._sim_now]
-        return sub.tail(int(count)).copy()
+        if type(count) is not int or count <= 0:
+            raise RuntimeError("bars_for count must be positive")
+        # H1 bars are open-stamped: index <= now includes the
+        # FORMING bar whose close has not happened (lookahead).
+        cutoff = self._sim_now - pd.Timedelta(minutes=60)
+        sub = frame[frame.index <= cutoff]
+        return sub.tail(count).copy()
 
     def tick(self) -> dict | None:
         if self._tick_idx >= len(self._ticks):
@@ -733,49 +825,102 @@ class SimExecutor:
         return [p for p in self.broker.pendings.values()
                 if symbol is None or p.symbol == symbol]
 
+    @staticmethod
+    def _plain(v):
+        return float(v) if type(v) in (int, float) \
+            and math.isfinite(v) else None
+
     def place_order(self, request) -> OrderResult:
         self.broker.settle()
+        # Degenerate geometry must refuse like a broker, never
+        # book: direction 0/bool, negative/NaN volume, stop or
+        # target on the wrong side, junk symbol/kind, or a
+        # duplicate alert_id double-booking one signal.
+        def refuse(msg):
+            return OrderResult(False, message=msg)
+        kind = getattr(request, "order_kind", None)
+        symbol = getattr(request, "symbol", None)
+        direction = getattr(request, "direction", None)
+        volume = self._plain(getattr(request, "volume", None))
+        sl = self._plain(getattr(request, "stop_loss", None))
+        tp_raw = getattr(request, "take_profit", None)
+        tp = self._plain(tp_raw) if tp_raw else None
+        magic = getattr(request, "magic", 0)
+        alert_id = getattr(request, "alert_id", "")
+        if kind not in ("market", "limit", "stop"):
+            return refuse(f"unknown order_kind {kind!r}")
+        if not isinstance(symbol, str) or not symbol \
+                or any(not (c.isascii() and (c.isalnum()
+                        or c in "._-")) for c in symbol):
+            return refuse(f"junk symbol {symbol!r}")
+        if type(direction) is not int or direction not in (1, -1):
+            return refuse(f"junk direction {direction!r}")
+        if volume is None or volume <= 0 or volume > 1000:
+            return refuse(f"junk volume {volume!r}")
+        if sl is None or sl <= 0 or (tp_raw and tp is None) \
+                or (tp is not None and tp <= 0):
+            return refuse("junk stop/target")
+        if type(magic) is not int:
+            return refuse("junk magic")
+        if alert_id:
+            live = list(self.broker.positions.values()) \
+                + list(self.broker.pendings.values())
+            if any(getattr(o, "alert_id", None) == alert_id
+                   for o in live):
+                return refuse(f"duplicate alert_id {alert_id!r}")
+        if kind == "market":
+            fill = self._plain(self.broker.last_price)
+            if fill is None or fill <= 0:
+                return refuse("no live price for market fill")
+            entry = fill
+        else:
+            entry = self._plain(getattr(request, "order_price", 0)) \
+                or self._plain(getattr(request, "entry_ref", 0))
+            if entry is None or entry <= 0:
+                return refuse("junk pending price")
+        if (sl - entry) * direction >= 0:
+            return refuse("stop on wrong side of entry")
+        if tp is not None and (tp - entry) * direction <= 0:
+            return refuse("target on wrong side of entry")
         ticket = self.broker._next_ticket()
-        if request.order_kind == "market":
-            fill = self.broker.last_price
+        if kind == "market":
             self.broker.positions[ticket] = Position(
-                ticket=ticket, symbol=request.symbol,
-                direction=int(request.direction),
-                volume=float(request.volume), entry_price=float(fill),
-                sl=float(request.stop_loss),
-                tp=float(request.take_profit)
-                if request.take_profit else None,
-                magic=int(request.magic), alert_id=request.alert_id,
+                ticket=ticket, symbol=symbol, direction=direction,
+                volume=volume, entry_price=entry, sl=sl, tp=tp,
+                magic=magic, alert_id=alert_id,
                 open_time=self.broker.last_time, risk_money=0.0)
-            return OrderResult(True, ticket=ticket, price=float(fill),
-                               volume=float(request.volume))
-        # Pending LIMIT / STOP: rest at the order price.
-        price = float(request.order_price) or float(request.entry_ref)
+            return OrderResult(True, ticket=ticket, price=entry,
+                               volume=volume)
         self.broker.pendings[ticket] = PendingOrder(
-            ticket=ticket, symbol=request.symbol,
-            kind=str(request.order_kind),
-            direction=int(request.direction), price=price,
-            volume=float(request.volume),
-            sl=float(request.stop_loss),
-            tp=float(request.take_profit)
-            if request.take_profit else None,
-            magic=int(request.magic), alert_id=request.alert_id)
-        return OrderResult(True, ticket=ticket, price=price,
-                           volume=float(request.volume))
+            ticket=ticket, symbol=symbol, kind=kind,
+            direction=direction, price=entry, volume=volume,
+            sl=sl, tp=tp, magic=magic, alert_id=alert_id)
+        return OrderResult(True, ticket=ticket, price=entry,
+                           volume=volume)
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
+        if type(ticket) is not int:
+            return OrderResult(False, message="junk ticket")
         pos = self.broker.positions.get(ticket)
         if pos is None:
             return OrderResult(False, ticket=ticket,
                                message="unknown ticket")
-        pos.sl = float(sl)
+        sl_v = self._plain(sl)
+        tp_v = self._plain(tp) if tp is not None else None
+        if sl_v is None or sl_v <= 0 \
+                or (tp is not None and (tp_v is None or tp_v <= 0)):
+            return OrderResult(False, ticket=ticket,
+                               message="junk stop/target")
+        pos.sl = sl_v
         if tp is not None:
-            pos.tp = float(tp)
+            pos.tp = tp_v
         return OrderResult(True, ticket=ticket)
 
     def close_position(self, ticket: int,
                        volume: float | None = None) -> OrderResult:
+        if type(ticket) is not int:
+            return OrderResult(False, message="junk ticket")
         pos = self.broker.positions.get(ticket)
         if pos is None:
             # Idempotent: already closed (e.g. TP settled) -- the
@@ -783,9 +928,17 @@ class SimExecutor:
             # this is a race guard, not a fabricated success.
             return OrderResult(True, ticket=ticket,
                                message="already closed")
-        vol = float(volume) if volume is not None else pos.volume
+        vol = self._plain(volume) if volume is not None \
+            else pos.volume
+        if vol is None or vol <= 0:
+            return OrderResult(False, ticket=ticket,
+                               message="junk close volume")
+        price = self._plain(self.broker.last_price)
+        if price is None or price <= 0:
+            return OrderResult(False, ticket=ticket,
+                               message="no live price to close at")
         vol = min(vol, pos.volume)
-        pnl = pos.direction * (self.broker.last_price - pos.entry_price) \
+        pnl = pos.direction * (price - pos.entry_price) \
             * vol * CONTRACT
         self.broker.balance += pnl
         pos.volume -= vol
@@ -809,6 +962,20 @@ class SimExecutor:
 # --------------------------------------------------------------------- run
 def _build_ticks(m5: pd.DataFrame, start: pd.Timestamp,
                  end_open: pd.Timestamp) -> list[dict]:
+    if start is None or end_open is None or start > end_open:
+        raise ValueError("tick window is empty/reversed")
+    if not isinstance(m5, pd.DataFrame) \
+            or m5.index.has_duplicates \
+            or not m5.index.is_monotonic_increasing:
+        raise ValueError("tick frame index is not a clean timeline")
+    for col in ("open", "high", "low", "close"):
+        vals = pd.to_numeric(m5[col], errors="coerce")
+        if vals.isna().any() or not np.isfinite(
+                vals.to_numpy(dtype=float)).all() \
+                or (vals <= 0).any():
+            raise ValueError(f"tick frame corrupt {col}")
+    if (m5["high"] < m5["low"]).any():
+        raise ValueError("tick frame high<low")
     ticks: list[dict] = []
     sub = m5[(m5.index >= start) & (m5.index <= end_open)]
     if sub.empty:
@@ -1042,14 +1209,17 @@ _CLOSE_NOTE_RE = re.compile(
 
 
 def _finite(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
+        return None
+    if abs(value) > 1e12:
         return None
     value = float(value)
-    return value if math.isfinite(value) else None
+    return value if math.isfinite(value) \
+        else None
 
 
 def _ticket(value) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) is not int or value <= 0:
         return None
     return value
 
@@ -1063,6 +1233,7 @@ def _validate_journal(records: list) -> None:
     checked; anything unsound raises ValueError naming the row.
     """
     seen_closes: set[int] = set()
+    seen_opens: dict[int, dict] = {}
     for i, r in enumerate(records):
         if not isinstance(r, dict):
             raise ValueError(  # noqa: TRY004 - journal domain error
@@ -1072,17 +1243,29 @@ def _validate_journal(records: list) -> None:
             entry, stop = _finite(r.get("entry")), _finite(r.get("stop"))
             volume = _finite(r.get("volume"))
             if _ticket(r.get("ticket")) is None \
+                    or type(r.get("direction")) is not int \
                     or r.get("direction") not in (1, -1) \
-                    or isinstance(r.get("direction"), bool) \
                     or entry is None or stop is None or entry == stop \
                     or entry <= 0 or stop <= 0 \
+                    or (stop - entry) * r["direction"] >= 0 \
                     or volume is None or volume <= 0 \
                     or not isinstance(r.get("playbook"), str) \
-                    or not r["playbook"]:
+                    or not r["playbook"].strip():
                 raise ValueError(f"journal open record {i} unsound: {r!r}")
+            # Layer opens share a ticket but must agree on the
+            # trade's identity; a divergent second open rewrites
+            # direction/playbook/entry under the first's totals.
+            first = seen_opens.setdefault(r["ticket"], r)
+            if first is not r and any(
+                    first.get(k) != r.get(k) for k in
+                    ("direction", "entry", "stop", "playbook")):
+                raise ValueError(
+                    f"journal open record {i}: divergent layer "
+                    f"for ticket {r['ticket']}")
         elif kind == "close":
             ticket = _ticket(r.get("ticket"))
-            if ticket is None or _finite(r.get("r_net")) is None \
+            r_net = _finite(r.get("r_net"))
+            if ticket is None or r_net is None or abs(r_net) > 1e6 \
                     or (r.get("pnl_money") is not None
                         and _finite(r.get("pnl_money")) is None) \
                     or not isinstance(r.get("reason"), str):
@@ -1095,6 +1278,13 @@ def _validate_journal(records: list) -> None:
         elif kind in ("note", "signal"):
             if kind == "note" and not isinstance(r.get("text", ""), str):
                 raise ValueError(f"journal note record {i} unsound: {r!r}")
+        else:
+            raise ValueError(
+                f"journal record {i} unknown type {kind!r}")
+    # A close with no open books R from nowhere.
+    orphans = seen_closes - set(seen_opens)
+    if orphans:
+        raise ValueError(f"journal closes without opens: {orphans}")
 
 
 def analyze(journal_path: Path, runner, stats: dict,
@@ -1103,6 +1293,10 @@ def analyze(journal_path: Path, runner, stats: dict,
     def _reject_constant(name):
         raise ValueError(f"journal carries non-JSON constant {name}")
 
+    import stat as _stat
+    if Path(journal_path).is_symlink() or not _stat.S_ISREG(
+            Path(journal_path).lstat().st_mode):
+        raise ValueError("journal is not a regular file")
     records = []
     for line in journal_path.read_text().splitlines():
         if not line.strip():
@@ -1128,12 +1322,24 @@ def analyze(journal_path: Path, runner, stats: dict,
     # Partials per ticket: (price, volume).
     partials: dict[int, list[tuple[float, float]]] = defaultdict(list)
     sl_moves: Counter = Counter()
+    seen_partials = set()
     for n in notes:
         text = n.get("text", "")
         m = _PARTIAL_RE.search(text)
         if m:
-            partials[int(m.group(1))].append(
-                (float(m.group(3)), float(m.group(2))))
+            ticket = int(m.group(1))
+            price, vol = float(m.group(3)), float(m.group(2))
+            # Forged partial notes minted R: unknown ticket,
+            # duplicate note double-banked, volume beyond the
+            # position, or a 400-digit price overflowing to inf.
+            if ticket not in open_by_ticket \
+                    or not math.isfinite(price) or price <= 0 \
+                    or not math.isfinite(vol) or vol <= 0 \
+                    or (ticket, price, vol) in seen_partials:
+                raise ValueError(
+                    f"journal partial note unsound: {text!r}")
+            seen_partials.add((ticket, price, vol))
+            partials[ticket].append((price, vol))
         m = _SL_RE.search(text)
         if m:
             sl_moves[m.group(3)] += 1
@@ -1149,6 +1355,10 @@ def analyze(journal_path: Path, runner, stats: dict,
         ticket_r = 0.0
         ticket_dollar = 0.0
         remaining = total_vol
+        if sum(v for _p, v in partials.get(ticket, [])) \
+                > total_vol + 1e-9:
+            raise ValueError(
+                f"journal partials exceed volume for {ticket}")
         for price, vol in partials.get(ticket, []):
             pr = direction * (price - entry) / risk if risk > 0 else 0.0
             ticket_r += pr * (vol / total_vol)

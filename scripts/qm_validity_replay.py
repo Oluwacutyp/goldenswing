@@ -78,7 +78,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -135,12 +137,12 @@ def stats(trades, n_bars):
            "half2": agg([x for x in kept if x["touch"] >= mid]),
            "raw_touches": len(trades)}
     if kept:
-        out["wait_retrace_max"] = max(x["wait_retrace"] for x in kept)
-        out["wait_pattern_max"] = max(x["wait_pattern"] for x in kept)
-        out["hold_max"] = max(x["hold"] for x in kept)
+        out["wait_retrace_max"] = max((x.get("wait_retrace") or 0) for x in kept)
+        out["wait_pattern_max"] = max((x.get("wait_pattern") or 0) for x in kept)
+        out["hold_max"] = max((x.get("hold") or 0) for x in kept)
         reasons = {}
         for x in kept:
-            reasons[x["reason"]] = reasons.get(x["reason"], 0) + 1
+            reasons[x.get("reason", "?")] = reasons.get(x.get("reason", "?"), 0) + 1
         out["exit_reasons"] = reasons
     return out
 
@@ -164,13 +166,25 @@ def main():
             s["death_stages_journaled_sample"] = death_reasons
             result[f"{tf}_{label}"] = s
             print(tf, label, json.dumps(s, allow_nan=False), flush=True)
+    if not sum(v.get("all", {}).get("n", 0) for v in result.values() if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero measured sample — "
+              "report not overwritten")
+        return 3
     out = Path.home() / "workspace/gs-qm-validity-verify"
-    if out.is_symlink() or (out / "replay.json").is_symlink():
+    if out.is_symlink() or (out / "replay.json").is_symlink() or ((out / "replay.json").exists() and not (out / "replay.json").is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
     out.mkdir(parents=True, exist_ok=True)
     (out / "replay.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     print("wrote", out / "replay.json")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: qm_validity_replay.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: qm_validity_replay.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

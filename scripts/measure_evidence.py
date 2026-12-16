@@ -258,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     if args.out is not None and (args.out.is_symlink()
-                                 or args.out.is_dir()):
+                                 or (args.out.exists() and not args.out.is_file())):
         print(f"--out {args.out} is a symlink/directory — refusing",
               file=sys.stderr)
         return 2

@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import math
+import stat as _stat
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -35,8 +37,11 @@ def summarize(rs):
     # the wire rule could pass on a censored sample.
     clean, invalid = [], 0
     for r in rs:
-        if isinstance(r, bool) or not isinstance(r, (int, float)) \
-                or not math.isfinite(float(r)):
+        # Exact plain numbers only, |R| capped: a lying float
+        # subclass minted 999 via __float__, 1e308s summed to
+        # inf and wired, a huge int crashed float().
+        if type(r) not in (int, float) or abs(r) > 1e6 \
+                or not math.isfinite(r):
             invalid += 1
         else:
             clean.append(float(r))
@@ -64,13 +69,54 @@ def summarize(rs):
     }
 
 
+_TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "H1": 60,
+               "H4": 240, "D1": 1440}
+
+
+def _graded(cands, n_bars):
+    """(graded, open_count, invalid_count): duplicate objects,
+    forged entry_index (bool/negative/wrap/out-of-range) and
+    non-string exit reasons never book; open-at-end counted."""
+    graded, open_n, invalid, seen = [], 0, 0, set()
+    for c in cands or []:
+        if id(c) in seen:
+            invalid += 1
+            continue
+        seen.add(id(c))
+        oc = getattr(c, "outcome", None)
+        idx = getattr(c, "entry_index", None)
+        if oc is None or type(idx) is not int \
+                or not 0 <= idx < n_bars \
+                or not isinstance(getattr(oc, "exit_reason", None),
+                                  str):
+            invalid += 1
+        elif oc.exit_reason == "open":
+            open_n += 1
+        else:
+            graded.append(c)
+    return graded, open_n, invalid
+
+
 def load_frames(export_dir):
     frames = {}
     for tf in TFS:
         hits = sorted(Path(export_dir).glob(f"mt5-{tf}-*.csv"))
         if not hits:
             raise FileNotFoundError(f"no mt5-{tf} csv in {export_dir}")
-        df = pd.read_csv(hits[-1], parse_dates=["time"])
+        if len(hits) > 1:
+            # Lexicographic-last silently measured a backup/stale
+            # export as the fresh one.
+            raise ValueError(
+                f"ambiguous {tf} export in {export_dir}: "
+                f"{[h.name for h in hits]}")
+        if hits[0].is_symlink() or not _stat.S_ISREG(
+                hits[0].lstat().st_mode):
+            raise ValueError(f"{tf}: {hits[0]} is not a regular file")
+        # Raw stamp strings first: exact month-boundary repeats
+        # dedupe below, but a respelled duplicate instant
+        # (+01 spelling) must collide after UTC normalisation,
+        # not dedupe away as if it were the verbatim repeat.
+        df = pd.read_csv(hits[0], dtype={"time": str})
         df = df[["time", "open", "high", "low", "close",
                  "volume"]]
         # the export repeats month-boundary bars verbatim;
@@ -81,23 +127,40 @@ def load_frames(export_dir):
         # NaN OHLC, impossible prints, duplicate/divergent times,
         # or unsorted time all fabricate the remeasure.
         if not len(df):
-            raise ValueError(f"{tf}: empty frame in {hits[-1]}")
+            raise ValueError(f"{tf}: empty frame in {hits[0]}")
+        # parse_dates keeps mixed offsets as objects; normalise
+        # to UTC instants so a respelled duplicate (+01 spelling
+        # of the same moment) collides instead of double-counting.
+        df["time"] = pd.to_datetime(df["time"], utc=True,
+                                    errors="coerce")
         if df["time"].isna().any() \
                 or df["time"].duplicated().any() \
                 or not df["time"].is_monotonic_increasing:
             raise ValueError(
-                f"{tf}: times not strictly increasing in {hits[-1]}")
+                f"{tf}: times not strictly increasing in {hits[0]}")
+        horizon = datetime.now(timezone.utc) + timedelta(days=1)
+        if len(df) and df["time"].iloc[-1].to_pydatetime() \
+                + timedelta(minutes=_TF_MINUTES[tf]) > horizon:
+            # Future/forming last bar: its close has not happened.
+            raise ValueError(f"{tf}: future/forming bar in {hits[0]}")
         for col in ("open", "high", "low", "close"):
             vals = pd.to_numeric(df[col], errors="coerce")
             if vals.isna().any() \
                     or not vals.map(math.isfinite).all() \
                     or (vals <= 0).any():
                 raise ValueError(
-                    f"{tf}: corrupt {col} in {hits[-1]}")
+                    f"{tf}: corrupt {col} in {hits[0]}")
+        vol = pd.to_numeric(df["volume"], errors="coerce")
+        if vol.isna().any() or not vol.map(math.isfinite).all() \
+                or (vol < 0).any():
+            raise ValueError(f"{tf}: corrupt volume in {hits[0]}")
+        df["volume"] = vol
         if (df["high"] < df["low"]).any() \
                 or (df["close"] > df["high"]).any() \
-                or (df["close"] < df["low"]).any():
-            raise ValueError(f"{tf}: impossible OHLC in {hits[-1]}")
+                or (df["close"] < df["low"]).any() \
+                or (df["open"] > df["high"]).any() \
+                or (df["open"] < df["low"]).any():
+            raise ValueError(f"{tf}: impossible OHLC in {hits[0]}")
         frames[tf] = df
     return frames
 
@@ -117,12 +180,12 @@ def measure(spec, frames, trigger=None):
         df=m5.set_index(pd.DatetimeIndex(m5["time"])),
         states=[], years=1.0, instrument="XAUUSD")
     cands = pb.candidates(ctx)
-    graded = [c for c in cands
-              if c.outcome.exit_reason != "open"]
+    graded, open_n, invalid = _graded(cands, len(m5))
     out = summarize([c.outcome.r_net for c in graded])
     out.update({
         "name": spec.name,
-        "open": len(cands) - len(graded),
+        "open": open_n,
+        "invalid_candidates": invalid,
         "registered": getattr(spec.playbook_class, "measured", ""),
         "first": (str(m5["time"].iloc[graded[0].entry_index])
                   if graded else None),
@@ -146,6 +209,10 @@ def main(argv) -> int:
             print(f"junk --trigger={trigger!r}", file=sys.stderr)
             return 2
         rest = rest[1:]
+    if len(rest) != len(set(rest)):
+        print("duplicate names: each playbook measures once",
+              file=sys.stderr)
+        return 2
     want = set(rest)
     eligible = {spec.name for spec in PLAYBOOK_REGISTRY
                 if getattr(spec.playbook_class, "trigger_kind", "")

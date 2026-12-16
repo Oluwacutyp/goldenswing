@@ -86,7 +86,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -168,6 +170,34 @@ def stats(rows):
             "h2": round(float(h2.mean()), 3) if len(h2) else None}
 
 
+def _n_ok(n):
+    return type(n).__name__ in ("int", "int64", "int32") \
+        and int(n) >= 30
+
+
+def _verdict(a, ag, base):
+    """EARNS/INVERTS/noise-thin.  Every leg must be measured:
+    aligned, against AND baseline each n>=30 with finite exp.
+    A missing/thin against used to count as "separated" and a
+    one-trade baseline minted a huge delta -- both fabricated
+    EARNS from absent evidence."""
+    if not (_n_ok(a.get("n")) and _n_ok(ag.get("n"))
+            and _n_ok(base.get("n"))):
+        return "noise/thin"
+    exp, ag_exp, base_exp = (_fin(a.get("exp")),
+                             _fin(ag.get("exp")),
+                             _fin(base.get("exp")))
+    h1, h2 = _fin(a.get("h1")), _fin(a.get("h2"))
+    if None in (exp, ag_exp, base_exp, h1, h2):
+        return "noise/thin"
+    delta = exp - base_exp
+    if delta >= 0.08 and h1 > 0 and h2 > 0 and exp > ag_exp:
+        return "EARNS"
+    if delta <= -0.08:
+        return "INVERTS"
+    return "noise/thin"
+
+
 def measure_tf(tf):
     df = load(tf)
     o, h, l, c = [df[x].to_numpy(float)
@@ -218,19 +248,9 @@ def measure_tf(tf):
         ag = stats(nonoverlap(against.get(name, [])))
         ap = stats(nonoverlap(aligned_pb.get(name, [])))
         delta = (round(a["exp"] - base_s["exp"], 3)
-                 if a["n"] and base_s["n"] else None)
-        verdict = "noise/thin"
-        # Directional separation: aligned must beat against,
-        # else the read is location/indecision, not direction.
-        separated = ag["n"] < 10 or (
-            a["n"] and ag.get("exp") is not None
-            and a["exp"] > ag["exp"])
-        if a["n"] >= 30 and delta is not None:
-            if delta >= 0.08 and (a["h1"] or 0) > 0 \
-                    and (a["h2"] or 0) > 0 and separated:
-                verdict = "EARNS"
-            elif delta <= -0.08:
-                verdict = "INVERTS"
+                 if a.get("exp") is not None
+                 and base_s.get("exp") is not None else None)
+        verdict = _verdict(a, ag, base_s)
         out["patterns"][name] = {
             "aligned": a, "against": ag, "aligned_pullback": ap,
             "delta_vs_baseline": delta, "verdict": verdict}
@@ -238,6 +258,9 @@ def measure_tf(tf):
 
 
 def measure_qm(tf):
+    if type(tf) is not str or tf not in ("M5", "M15"):
+        # Respelled/other TF used to silently take M5 params.
+        raise ValueError(f"measure_qm tf must be M5/M15: {tf!r}")
     from goldenswing.playbooks.qm_m5 import M5_PARAMS, _QMEngine, _simulate
     from goldenswing.playbooks.qm_m15 import M15_PARAMS
     params = M15_PARAMS if tf == "M15" else M5_PARAMS
@@ -322,13 +345,25 @@ def main():
                       f"d={v['delta_vs_baseline']} "
                       f"ag n={v['against']['n']:4d} "
                       f"exp={v['against'].get('exp')}")
+    if not sum(result[tf]["baseline_bias"]["n"] for tf in ("M5", "M15", "H1", "H4", "D1")):
+        print("INCONCLUSIVE: zero measured sample — "
+              "report not overwritten")
+        return 3
     out = Path.home() / "workspace/gs-candles-verify/replay.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.is_symlink():
+    if out.is_symlink() or (out.exists() and not out.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
     print(f"\nwrote {out}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: candles_replay.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: candles_replay.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

@@ -31,6 +31,34 @@ from goldenswing.forecast.fresh_pipeline import evaluate_frames
 EXPORT = Path("/home/hatch/workspace/gs-mt5-export-20261211")
 
 
+
+def _check_frame(df, name):
+    """Corrupt/shuffled/future OHLCV is not a forecast sample:
+    sorting hid shuffles, NaN/high<low flowed into features."""
+    import math as _math
+    from datetime import datetime, timedelta, timezone
+    if not df.index.is_monotonic_increasing:
+        raise ValueError(f"{name}: timestamps not increasing")
+    if len(df) and df.index[-1].to_pydatetime() > \
+            datetime.now(timezone.utc) + timedelta(days=1):
+        raise ValueError(f"{name}: future-stamped bars")
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in df.columns:
+            raise ValueError(f"{name}: missing {col}")
+        vals = pd.to_numeric(df[col], errors="coerce")
+        if vals.isna().any() or not vals.map(_math.isfinite).all():
+            raise ValueError(f"{name}: corrupt {col}")
+        df[col] = vals
+    if (df[["open", "high", "low", "close"]] <= 0).any().any() \
+            or (df["volume"] < 0).any() \
+            or (df["high"] < df["low"]).any() \
+            or (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any():
+        raise ValueError(f"{name}: impossible OHLCV")
+    return df
+
 def load_frames(export: Path) -> dict:
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
@@ -44,6 +72,10 @@ def load_frames(export: Path) -> dict:
             raise ValueError(
                 f"ambiguous {tf} export in {export}: "
                 f"{[m.name for m in matches]}")
+        import stat as _stat
+        if matches[0].is_symlink() or not _stat.S_ISREG(
+                matches[0].lstat().st_mode):
+            raise ValueError(f"{matches[0].name}: not a regular file")
         df = pd.read_csv(matches[0])
         if "time" not in df.columns \
                 or any(str(c).startswith("time.")
@@ -64,7 +96,7 @@ def load_frames(export: Path) -> dict:
         df.index = pd.DatetimeIndex(df.index)
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
-        frames[tf] = df.sort_index()
+        frames[tf] = _check_frame(df, matches[0].name)
     return frames
 
 
@@ -108,7 +140,8 @@ def _out_refused(out: Path, export: Path) -> bool:
     directly, via symlink, or via a hardlink alias whose
     resolved path looks innocent."""
     if out.is_dir() or out.is_symlink() \
-            or out.parent.is_symlink():
+            or any(a.is_symlink() for a in out.parents) \
+            or (out.exists() and not out.is_file()):
         return True
     inputs = list(export.glob("mt5-*.csv")) \
         if export.is_dir() else []
@@ -127,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--export", type=Path, default=EXPORT)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
-    if not args.export.is_dir():
+    if args.export.is_symlink() or not args.export.is_dir():
         print(f"--export {args.export} is not a directory",
               file=sys.stderr)
         return 2

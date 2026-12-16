@@ -16,8 +16,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.playbooks.sweep_reclaim import detect, simulate
 
-EXPORT = Path(sys.argv[1] if len(sys.argv) > 1
-              else Path.home() / "workspace/gs-mt5-export-20261211")
+# Default only: argv parsed in main(), not captured at import.
+EXPORT = Path.home() / "workspace/gs-mt5-export-20261211"
 
 
 def load(tf: str) -> pd.DataFrame:
@@ -49,7 +49,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -90,8 +92,18 @@ def stats(rs) -> dict:
             "h2": round(float(rs[half:].mean()), 3)}
 
 
-def main() -> None:
+def main(argv=None) -> int:
+    global EXPORT
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="Sweep-reclaim replay [export_dir]")
+    ap.add_argument("export_dir", nargs="?", type=Path,
+                    default=EXPORT)
+    EXPORT = ap.parse_args(argv).export_dir
     m15, h1 = load("M15"), load("H1")
+    if not len(m15) or not len(h1):
+        print("INCONCLUSIVE: empty export frame")
+        return 3
     out = {}
     for name, kw in [("his_defaults", {}),
                      ("no_bias", {"bias": False}),
@@ -110,7 +122,11 @@ def main() -> None:
                 out[f"grade_{g}"] = stats(
                     [r for s, r in zip(sigs, rs) if s.grade == g])
     print(json.dumps(out, indent=1, allow_nan=False))
+    if not out["his_defaults"]["n"]:
+        print("INCONCLUSIVE: no sweep-reclaim signals")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

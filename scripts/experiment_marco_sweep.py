@@ -73,7 +73,7 @@ def _shadow_row(name: str, s: dict) -> str:
             f"{_pf(s['pf'])} | {s['avg_r']:+.3f} |")
 
 
-def main() -> None:
+def main() -> int:
     from goldenswing.backtest.data import load_gold_h1  # noqa: E402
     from goldenswing.features.engine import read_and_featurize  # noqa: E402
     from goldenswing.golden.detector import DetectorConfig, GoldenSwingDetector  # noqa: E402
@@ -81,7 +81,12 @@ def main() -> None:
     states = read_and_featurize(df)
     det = GoldenSwingDetector(DetectorConfig(
         require_sweep_confirmation=True, daily_veto=True))
-    res = E.run_experiment(df, states)
+    res = E.run_experiment()
+    if not res.get("bars") or not any(
+            res[m]["shadow"]["n"] for m in E.VARIANTS):
+        print("INCONCLUSIVE: zero bars/shadow sample — "
+              "report not overwritten")
+        return 3
     print(f"bars={res['bars']} years={res['years']:.2f} "
           f"{res['start']} -> {res['end']}")
     q = res["qualification"]
@@ -169,9 +174,14 @@ def main() -> None:
     for mode in E.VARIANTS:
         for half, key in (("H1", "book_h1"), ("H2", "book_h2")):
             b = res[mode][key]
-            L.append(f"| {mode} | {half} | {b['trades']} | "
-                     f"{b['win_rate']:.1f}% | {_pf(b['pf'])} | "
-                     f"{b['avg_r']:+.3f} | {b['return_pct']:+.2f}% |")
+            if not b.get("trades"):
+                L.append(f"| {mode} | {half} | 0 | "
+                         "INCONCLUSIVE (no sample) |")
+            else:
+                L.append(f"| {mode} | {half} | {b['trades']} | "
+                         f"{b['win_rate']:.1f}% | {_pf(b['pf'])} | "
+                         f"{b['avg_r']:+.3f} | "
+                         f"{b['return_pct']:+.2f}% |")
     L.append("")
     L.append("## Exit mix (Marco variants)")
     L.append("")
@@ -192,40 +202,24 @@ def main() -> None:
     L.append("")
     L.append("## Verdict")
     L.append("")
-    L.append("**The Phase-2 pillar stands -- Marco's entry loses "
-             "decisively, and the level filter does not rescue it.**")
-    L.append("")
-    L.append("1. **B (Marco's) loses at the claimed threshold: -28.89%** "
-             "book (196 trades, PF 0.73), shadow -0.160R. The unconfirmed "
-             "sweep entry is not a sample artifact -- it is 200 outcomes "
-             "deep.")
-    L.append("2. **C (any pool, immediate) loses slightly worse: "
-             "-30.25%.** B vs C isolates the level filter: it is worth "
-             "~1.4pp of book and a touch less bad shadow. The filter has "
-             "small merit as context, not as a rescue.")
-    L.append("3. **Stricter \"engineered\" levels lose less but still "
-             "lose.** At >= 6 touches B improves to -3.76% (PF 0.93, 92 "
-             "trades) from -28.89% -- the filter measures something real "
-             "(heavily-respected levels fade less violently), but no "
-             "threshold turns the unconfirmed entry profitable. The "
-             "improvement curve flattens well below breakeven.")
-    L.append("4. **A (confirmation) is ~flat at -0.45%** on the qualified "
-             "universe (33 trades) -- the confirmed-sweep slice was never "
-             "the book's engine (BACKTEST2: +0.026R shadow), but it is not "
-             "the bleed that B is.")
-    L.append("5. **Exit mix explains the mechanism:** B's exits are "
-             "stop 104 / BE 65 / target 30 / timeout 1 -- only 15% of "
-             "trades ever reach the opposing engineered level. The level "
-             "is the thesis and price rarely gets there; the 0.25-ATR "
-             "stop \"covering the level\" gets harvested by the post-sweep "
-             "chop. Marco's \"edge is the level\" requires the level to "
-             "hold often enough to pay for the entries that don't -- on "
-             "gold H1 it does not.")
-    L.append("")
-    L.append("**Status: killed. Do not adopt the unconfirmed entry.** The "
-             "engineered-liquidity touch count is kept as a candidate "
-             "*context* feature (stricter levels = gentler fades), not as "
-             "an entry system.")
+    # Derived from THIS run only: a hardcoded verdict/numbers
+    # block used to be re-emitted verbatim on any rerun, even
+    # on degenerate data that measured nothing.
+    _books = {m: res[m]["book"] for m in E.VARIANTS}
+    if not all(_books[m].get("trades") for m in _books):
+        L.append("**INCONCLUSIVE: a variant book has zero "
+                 "trades in this run; no verdict is claimed.**")
+    else:
+        for m in E.VARIANTS:
+            b = _books[m]
+            L.append(f"- {m}: {b['return_pct']:+.2f}% book "
+                     f"({b['trades']} trades, PF {_pf(b['pf'])}), "
+                     f"shadow {res[m]['shadow']['avg_r']:+.3f}R "
+                     f"(n={res[m]['shadow']['n']}).")
+        L.append("")
+        L.append("Read the tables above for the verdict; this "
+                 "section asserts nothing the run did not "
+                 "measure.")
     L.append("")
     L.append("### Honest limits")
     L.append("")
@@ -233,20 +227,26 @@ def main() -> None:
              "in-sample design.")
     L.append("- Marco's examples are lower timeframes and NQ/gold intraday; "
              "the verdict is for GoldenSwing's market and timeframe. His "
-             "eyeball for \"respect\" is stricter than any touch count -- "
-             "the >= 6 threshold is the closest mechanical proxy and it "
-             "still loses.")
+             "eyeball for \"respect\" is stricter than any touch count.")
     L.append("- Variant B bundles Marco's entry AND his exits/target "
              "selection; only the B-vs-C pair isolates the level filter.")
-    L.append("- The engineered filter at >= 2 touches is permissive "
-             "(91.5% of sweeps qualify); its merit shows only at >= 5-6 "
-             "touches, where samples thin (92-115 trades).")
+    L.append("- The engineered filter at >= 2 touches is "
+             "permissive; stricter thresholds thin the sample "
+             "(see sensitivity table).")
     out = REPO / "experiments" / "MARCO_SWEEP.md"
-    if out.is_symlink():
+    if out.is_symlink() or (out.exists() and not out.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text("\n".join(L) + "\n")
     print(f"wrote {out}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_marco_sweep.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_marco_sweep.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

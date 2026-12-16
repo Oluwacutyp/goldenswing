@@ -59,7 +59,11 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        # Exact plain numbers, |R| capped: a lying float subclass
+        # minted via __float__, Decimal/str coerced, 1e308s
+        # overflowed exp/total to inf in the JSON.
+        if type(r).__name__ not in ("int", "float", "int64",
+                                    "int32", "float64", "float32"):
             nonfinite += 1
             continue
         try:
@@ -67,7 +71,7 @@ def _finite_rs(rs):
         except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
             nonfinite += 1
             continue
         clean.append(v)
@@ -75,14 +79,16 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite plain float or None; bool/str/lying subclass and
+    absurd magnitudes never coerced into geometry."""
+    if type(x).__name__ not in ("int", "float", "int64", "int32",
+                                "float64", "float32"):
         return None
     try:
         v = float(x)
     except (TypeError, ValueError, OverflowError):
         return None
-    return v if _isfinite(v) else None
+    return v if _isfinite(v) and abs(v) <= 1e12 else None
 
 
 def _dir_ok(d):
@@ -111,7 +117,7 @@ def _summ(rs):
             "exp_r": _stat(rs, np.mean, 4),
             "total_r": _stat(rs, np.sum, 2),
             "h1_exp": _stat(rs[:h], np.mean, 4) if h else None,
-            "h2_exp": _stat(rs[h:], np.mean, 4) if h else None,
+            "h2_exp": _stat(rs[h:], np.mean, 4),
             "win_rate": round(float(np.mean(
                 [r > 0 for r in rs])), 3)}
 
@@ -142,6 +148,10 @@ def _write_out(path, payload) -> None:
                 f"{ancestor}")
     if path.is_symlink() or path.is_dir():
         raise ValueError(f"refusing to write through symlink: {path}")
+    if path.exists() and not path.is_file():
+        # FIFO/device: replace would swap the node, a reader
+        # waiting on it would hang or eat the report.
+        raise ValueError(f"refusing non-regular output: {path}")
     text = json.dumps(payload, indent=2, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
@@ -277,7 +287,11 @@ def _audit_one(spec, frames, states, months) -> dict:
     cands = pb.candidates(ctx)
     gate, low_r, high_r = [], [], []
     excluded_nonfinite = 0
+    seen_cands = set()
     for c in cands:
+        if id(c) in seen_cands:
+            continue  # same candidate object twice double-counts
+        seen_cands.add(id(c))
         sig = c.outcome.signal
         try:
             ok_ctx, _ = pb.check_context(c, ctx)
@@ -309,13 +323,14 @@ def _audit_one(spec, frames, states, months) -> dict:
             excluded_nonfinite += 1
             continue
         gate.append(c.r_net)
-        targets = [float(t) for t in (sig.targets or [])
-                   if _fin(t) is not None]
+        # First target only: filtering junk targets promoted the
+        # SECOND target into the first-target bucket.
+        raw_targets = list(sig.targets or [])
+        first = (_fin(raw_targets[0]) if raw_targets else None)
         risk = (abs(entry - float(sig.invalidation))
                 if _fin(sig.invalidation) is not None else 0.0)
-        bucket = (_net_r_bucket(entry, sig.direction,
-                                targets[0], risk)
-                  if targets else None)
+        bucket = (_net_r_bucket(entry, sig.direction, first, risk)
+                  if first is not None else None)
         if bucket == "low_r":
             low_r.append(c.r_net)
         elif bucket == "high_r":

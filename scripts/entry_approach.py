@@ -27,7 +27,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from remeasure_m1bos import load_frames, summarize
+from remeasure_m1bos import _graded, load_frames, summarize
 
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.playbooks.base import EngineContext
@@ -65,14 +65,14 @@ def measure(spec, frames, approach):
         df=scan.set_index(pd.DatetimeIndex(scan["time"])),
         states=[], years=1.0, instrument="XAUUSD")
     cands = pb.candidates(ctx)
-    graded = [c for c in cands
-              if c.outcome.exit_reason != "open"]
+    graded, open_n, invalid = _graded(cands, len(scan))
     out = summarize([c.outcome.r_net for c in graded])
     stats = getattr(pb, "_entry_stats", {})
     out.update({
         "name": spec.name,
         "approach": approach,
-        "open": len(cands) - len(graded),
+        "open": open_n,
+        "invalid_candidates": invalid,
         "triggered": stats.get("triggered"),
         "filled": stats.get("filled"),
         "registered": getattr(spec.playbook_class,
@@ -88,6 +88,10 @@ def measure(spec, frames, approach):
 def main(argv) -> int:
     if len(argv) < 2 or argv[1].startswith("-"):
         print("usage: entry_approach.py <export_dir> [name ...]",
+              file=sys.stderr)
+        return 2
+    if len(argv[2:]) != len(set(argv[2:])):
+        print("duplicate names: each playbook measures once",
               file=sys.stderr)
         return 2
     want = set(argv[2:]) or set(WIRE_FAIL_28)

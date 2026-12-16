@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -44,6 +46,27 @@ def default_state_path(repo: Path | None = None) -> Path:
     return root / "data" / DEFAULT_RISK_STATE
 
 
+def _clean(value) -> str:
+    """One terminal/journal-safe line: ANSI escapes and
+    bidi/zero-width format chars in a reason or halt_reason
+    must not forge terminal output or journal text."""
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(value))
+    text = re.sub(r"\x1b.", "", text)
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    return " ".join(text.split())
+
+
+def _ancestor_symlink(path: Path) -> Path | None:
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            return ancestor
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--reason", required=True,
@@ -70,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         print("--kill-path without --kill-switch does nothing; "
               "refusing to report success for an action not taken")
         return 2
-    reason = " ".join(args.reason.split())
+    reason = _clean(args.reason)
     if not reason:
         # A blank rationale defeats the journaled-reason contract.
         print("--reason must say why the halt is being cleared")
@@ -103,6 +126,29 @@ def main(argv: list[str] | None = None) -> int:
                   f"path ({path}); refusing")
             return 2
         resolved[key] = label
+    for label, path in named:
+        # A symlinked ANCESTOR writes/unlinks through the link
+        # exactly like a symlinked final component: the KILL
+        # removal and journal append landed in the link target.
+        ancestor = _ancestor_symlink(path)
+        if ancestor is not None:
+            print(f"--{label} path is under symlinked ancestor "
+                  f"{ancestor}; refusing")
+            return 2
+    for i, (label_a, path_a) in enumerate(named):
+        for label_b, path_b in named[i + 1:]:
+            # Hardlink aliases share an inode under different
+            # resolved spellings: journal==state appends the
+            # rationale into the state file itself.
+            try:
+                same = (path_a.exists() and path_b.exists()
+                        and os.path.samefile(path_a, path_b))
+            except OSError:
+                same = False
+            if same:
+                print(f"--{label_b} path is a hardlink alias of "
+                      f"the {label_a} path; refusing")
+                return 2
     if state_path.is_symlink():
         # Reading one file and atomically replacing the link
         # would report "halt cleared" while the real state
@@ -138,8 +184,8 @@ def main(argv: list[str] | None = None) -> int:
               f"{st.get('halted')!r}; refusing to guess")
         return 2
     print(f"halted: {st.get('halted')}")
-    halt_reason = " ".join(
-        str(st.get("halt_reason") or "(none)").splitlines())[:300]
+    halt_reason = _clean(
+        st.get("halt_reason") or "(none)")[:300]
     print(f"halt_reason: {halt_reason}")
     actions: list[str] = []
     if st.get("halted"):

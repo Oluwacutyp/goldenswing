@@ -534,7 +534,7 @@ def main() -> int:
     print(json.dumps({k: v for k, v in out.items()
                       if k != "exemplars"}, indent=2, allow_nan=False))
     fout = tmp / "refusal_split_counts.json"
-    if fout.is_symlink():
+    if fout.is_symlink() or (fout.exists() and not fout.is_file()):
         raise SystemExit(f"refusing symlinked report path: {fout}")
     fout.write_text(json.dumps(out, indent=2, allow_nan=False))
     print(f"wrote {fout}")
@@ -543,7 +543,7 @@ def main() -> int:
     # journal's takes (one alert per take, naming TAKE; none
     # for an abstain / refusal).
     afout = tmp / "alerts.json"
-    if afout.is_symlink():
+    if afout.is_symlink() or (afout.exists() and not afout.is_file()):
         raise SystemExit(f"refusing symlinked report path: {afout}")
     afout.write_text(json.dumps(sent_alerts, indent=2, allow_nan=False))
     print(f"wrote {afout} ({len(sent_alerts)} alerts)")

@@ -43,11 +43,13 @@ def main(argv: list[str] | None = None) -> int:
     from goldenswing.execution.learning import TradeJournal
     journal = TradeJournal(path)
     stats = paper_book_stats(journal)
-    per_pb = stats["per_playbook"]
-    if not isinstance(per_pb, dict) or not any(
-            isinstance(s, dict)
-            and isinstance(s.get("trades"), int)
-            and not isinstance(s.get("trades"), bool)
+    per_pb = stats.get("per_playbook") \
+        if type(stats) is dict else None
+    # Exact types: a lying dict subclass values()/items()
+    # fabricated closed trades over an empty journal.
+    if type(per_pb) is not dict or not any(
+            type(s) is dict
+            and type(s.get("trades")) is int
             and s["trades"] > 0 for s in per_pb.values()):
         print(f"no paper opens in {_md(path)}")
         return 1
@@ -56,9 +58,8 @@ def main(argv: list[str] | None = None) -> int:
           f"{'avgR':>8}{'PF':>7}{'pnl':>12}")
     total = 0
     for pb, s in sorted(per_pb.items(), key=lambda kv: str(kv[0])):
-        if not isinstance(s, dict) or not isinstance(
-                s.get("trades"), int) \
-                or isinstance(s.get("trades"), bool) \
+        if type(s) is not dict \
+                or type(s.get("trades")) is not int \
                 or s["trades"] <= 0:
             continue
         total += s["trades"]

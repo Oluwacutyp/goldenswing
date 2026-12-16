@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import stat
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +40,14 @@ OUT = Path(__file__).resolve().parents[1] / "experiments" / "ANCHOR_AUTOPSY.md"
 from math import isfinite as _isfinite
 
 
+def _exact_number(x) -> bool:
+    if type(x) in (int, float):
+        return True
+    return (type(x).__module__ == "numpy"
+            and type(x).__name__ in (
+                "float64", "float32", "int64", "int32"))
+
+
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
@@ -49,7 +60,7 @@ def _finite_rs(rs):
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
+        if not _exact_number(r):
             nonfinite += 1
             continue
         try:
@@ -65,8 +76,8 @@ def _finite_rs(rs):
 
 
 def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+    """Finite float or None; bool/str/subclass never coerced."""
+    if not _exact_number(x):
         return None
     try:
         v = float(x)
@@ -96,14 +107,30 @@ def _pct(values) -> str:
     vals = list(values)
     if not vals:
         return "n/a"
-    return f"{sum(1 for v in vals if v) / len(vals) * 100:.0f}"
+    # Only a real flag counts: the strings "false"/"0" are
+    # truthy and read as wins before.
+    hits = sum(1 for v in vals
+               if v is True or (type(v) in (int, float)
+                                and v == 1)
+               or (type(v).__module__ == "numpy"
+                   and type(v).__name__ == "bool_" and bool(v)))
+    return f"{hits / len(vals) * 100:.0f}"
 
 
 def _cell(value) -> str:
     """One markdown table cell: data-born labels (exit reasons,
     context levels) must not inject rows or forge sections."""
-    text = " ".join(str(value).splitlines()).strip()[:120]
-    return text.replace("|", "\\|")
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(value))
+    text = re.sub(r"\x1b.", "", text)
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
+        for ch in text)
+    text = " ".join(text.split()).strip()[:120]
+    text = text.replace("|", "\\|").replace("`", "'")
+    # A cell opening =/+/-/@ is a spreadsheet formula when the
+    # table is pasted into a sheet, never a label.
+    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
 
 
 def _write_out(path, text: str) -> None:
@@ -117,6 +144,12 @@ def _write_out(path, text: str) -> None:
                 f"{ancestor}")
     if path.is_symlink() or path.is_dir():
         raise ValueError(f"refusing to write through symlink: {path}")
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        raise ValueError(f"refusing to replace non-regular {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent,
                                prefix=path.name + ".", suffix=".tmp")
@@ -141,9 +174,20 @@ def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(
         description="Anchor autopsy (diagnosis only).").parse_args(argv if argv is not None else [])
     df = load_gold_h1()
-    if df is None or len(df) < 2 or not all(
-            c in df.columns for c in ("open", "high", "low", "close")) \
-            or not df.index.is_monotonic_increasing:
+    try:
+        ohlc = (df[["open", "high", "low", "close"]]
+                .to_numpy(dtype=float)
+                if df is not None and all(
+                    c in df.columns
+                    for c in ("open", "high", "low", "close"))
+                and not df.columns.duplicated().any()
+                else None)
+    except (ValueError, TypeError, AttributeError):
+        ohlc = None
+    if df is None or len(df) < 2 or ohlc is None \
+            or not df.index.is_monotonic_increasing \
+            or not np.all(np.isfinite(ohlc)) \
+            or not np.all(ohlc > 0):
         print("INCONCLUSIVE: H1 data missing/short/non-monotonic — "
               "no autopsy is stated and the previous report is "
               "left untouched.")
@@ -193,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     m = book_metrics(book, years)
     if _fin(m.get("return_pct")) is None \
-            or not isinstance(m.get("trades"), int) \
+            or type(m.get("trades")) is not int \
             or m["trades"] <= 0:
         print("INCONCLUSIVE: book metrics are not finite/positive.")
         return 3

@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 from dataclasses import replace
@@ -51,6 +52,12 @@ def _write_summary(path, summary: dict) -> None:
                 f"{ancestor}")
     if path.is_symlink() or path.is_dir():
         raise ValueError(f"refusing to write through symlink: {path}")
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        raise ValueError(f"refusing to replace non-regular {path}")
     text = json.dumps(summary, indent=2, default=str,
                       allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,11 +109,20 @@ def _prepare_work(out: Path) -> Path:
     if marker.is_symlink():
         raise ValueError(f"demo work marker is a symlink: {marker}")
     try:
-        if work.exists() and any(work.iterdir()) \
-                and not marker.is_file():
-            raise ValueError(
-                f"{work} holds files this demo did not write "
-                f"(no {_MARKER} marker) — refusing to delete them")
+        if work.exists() and any(work.iterdir()):
+            # Presence of the marker NAME is not proof this demo
+            # wrote the dir: an empty/forged marker beside victim
+            # files cleared them.  Exact marker content only.
+            try:
+                marker_text = marker.read_text(
+                    encoding="utf-8") if marker.is_file() else None
+            except OSError:
+                marker_text = None
+            if marker_text != "chart_artifact demo scratch\n":
+                raise ValueError(
+                    f"{work} holds files this demo did not write "
+                    f"(no valid {_MARKER} marker) — refusing to "
+                    "delete them")
         shutil.rmtree(work, ignore_errors=True)
         if work.exists():
             raise ValueError(f"could not clear demo work dir {work}")
@@ -144,6 +160,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     out = args.out
     m1_dir = args.m1_dir
+    try:
+        out_resolved = out.resolve()
+        m1_resolved = m1_dir.resolve()
+        overlap = (out_resolved == m1_resolved
+                   or m1_resolved in out_resolved.parents
+                   or out_resolved in m1_resolved.parents)
+    except OSError:
+        overlap = False
+    if overlap:
+        # --out overlapping the data dir clears/writes inside
+        # the very bars the demo claims to measure.
+        print(f"demo out dir overlaps m1 data dir: {out}")
+        return 1
     # Refuse missing data BEFORE touching any output: a demo
     # without its real M1/cycle data proves nothing.
     data_dir = TREE / "data"
@@ -279,9 +308,26 @@ def main(argv: list[str] | None = None) -> int:
     for sc in sidecars:
         def _reject(token):
             raise ValueError(token)
+
+        def _no_dup(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(key)
+                obj[key] = value
+            return obj
+
+        def _bounded_float(token):
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError(token)
+            return value
+
         try:
             record = json.loads(sc.read_text(),
-                                parse_constant=_reject)
+                                parse_constant=_reject,
+                                object_pairs_hook=_no_dup,
+                                parse_float=_bounded_float)
         except ValueError as exc:
             return _fail(f"sidecar {sc.name} is not strict "
                          f"JSON: {exc}")

@@ -52,12 +52,35 @@ def _validate_ohlc(df: pd.DataFrame, label: str) -> pd.DataFrame:
         raise ValueError(f"{label}: non-positive prices")
     if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
         raise ValueError(f"{label}: high<low or negative volume")
+    if (df["open"] > df["high"]).any() \
+            or (df["open"] < df["low"]).any() \
+            or (df["close"] > df["high"]).any() \
+            or (df["close"] < df["low"]).any():
+        raise ValueError(f"{label}: open/close outside high/low")
+    from datetime import datetime, timedelta, timezone
+    if len(df) and df.index[-1].to_pydatetime() > \
+            datetime.now(timezone.utc) + timedelta(days=1):
+        raise ValueError(f"{label}: future-stamped bars")
     return df
 
 
+
+def _input_refusal(path) -> None:
+    """Symlink/FIFO/non-regular input is not the data file it
+    claims to be (stale cache redirected, FIFO blocks)."""
+    import stat as _stat
+    p = Path(path)
+    if p.is_symlink() or not _stat.S_ISREG(p.lstat().st_mode):
+        raise ValueError(f"{p.name}: not a regular file")
+
 def load(path: Path) -> pd.DataFrame:
+    _input_refusal(path)
     df = pd.read_csv(path, parse_dates=["ts"])
-    df = df.set_index("ts").sort_index()
+    # No silent sort: a shuffled export is corrupt, sorting it
+    # fabricates a causal sample.  Mixed-offset respellings
+    # normalise to UTC so duplicate instants collide.
+    df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+    df = df.set_index("ts")
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     return _validate_ohlc(
@@ -65,12 +88,24 @@ def load(path: Path) -> pd.DataFrame:
 
 
 def _row(label: str, s: dict) -> str:
-    pf = "inf" if s["profit_factor"] == float("inf") \
-        else f"{s['profit_factor']:.2f}"
-    return (f"  {label}: trades={s['total_trades']} "
-            f"win={s['win_rate']:.1f}% total_R={s['total_R']:+.1f} "
-            f"PF={pf} avg_R={s['avg_R']:+.2f} "
-            f"maxDD={s['max_drawdown_R']:.1f}R")
+    # PF inf (wins-only) / NaN / win>100% are unmeasured, never
+    # printed as a perfect score.
+    import math as _math
+    def num(key, fmt, lo=None, hi=None):
+        v = s.get(key)
+        if type(v) not in (int, float) or not _math.isfinite(v) \
+                or (lo is not None and v < lo) \
+                or (hi is not None and v > hi):
+            return "n/a"
+        return format(v, fmt)
+    trades = s.get("total_trades")
+    trades = trades if type(trades) is int and trades >= 0 else "n/a"
+    return (f"  {label}: trades={trades} "
+            f"win={num('win_rate', '.1f', 0.0, 100.0)}% "
+            f"total_R={num('total_R', '+.1f')} "
+            f"PF={num('profit_factor', '.2f', 0.0)} "
+            f"avg_R={num('avg_R', '+.2f')} "
+            f"maxDD={num('max_drawdown_R', '.1f', 0.0)}R")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -115,18 +150,30 @@ def main(argv: list[str] | None = None) -> int:
               f"is built and annotated, but NOT validated.")
     for direction, label in ((1, "WITH long"), (-1, "WITH short")):
         sub = [t for t in trades
-               if t["candle_confirmed"] and t["direction"] == direction]
+               if t["candle_confirmed"]
+               and type(t["direction"]) is int
+               and t["direction"] == direction]
         if not sub:
             print(f"  {label}: no trades")
             continue
-        rs = [t["r_net"] for t in sub]
+        import math as _math
+        rs = [float(t["r_net"]) for t in sub
+              if type(t["r_net"]) in (int, float)
+              and abs(t["r_net"]) <= 1e6
+              and _math.isfinite(t["r_net"])]
+        censored = len(sub) - len(rs)
+        if not rs:
+            print(f"  {label}: trades=0 censored={censored} "
+                  f"(no finite R measured)")
+            continue
         wins = [r for r in rs if r > 0]
         losses = [r for r in rs if r <= 0]
         pf = (sum(wins) / abs(sum(losses))) if losses and sum(losses) \
-            else (float("inf") if wins else 0.0)
-        print(f"  {label}: trades={len(sub)} "
-              f"win={100.0 * len(wins) / len(sub):.1f}% "
-              f"total_R={sum(rs):+.1f} PF={pf:.2f} "
+            else None  # wins-only PF is undefined, never inf
+        pf_txt = f"{pf:.2f}" if pf is not None else "n/a"
+        print(f"  {label}: trades={len(rs)} censored={censored} "
+              f"win={100.0 * len(wins) / len(rs):.1f}% "
+              f"total_R={sum(rs):+.1f} PF={pf_txt} "
               f"avg_R={sum(rs) / len(rs):+.2f}")
     return 3 if n < 30 else 0
 

@@ -117,6 +117,13 @@ def walkforward(pb: Playbook, ctx: EngineContext,
             f"got {train_months!r}/{step_months!r}")
     if ctx is None or pb is None:
         raise ValueError("walkforward needs a playbook + context")
+    from datetime import datetime, timedelta, timezone
+    _df = getattr(ctx, "df", None)
+    if isinstance(_df, pd.DataFrame) and len(_df) \
+            and isinstance(_df.index, pd.DatetimeIndex) \
+            and _df.index[-1].to_pydatetime() > \
+            datetime.now(timezone.utc) + timedelta(days=1):
+        raise ValueError("walkforward frame is future-stamped")
     states, df = ctx.states, ctx.df
     if not isinstance(df, pd.DataFrame) or len(df) < 2 \
             or not isinstance(df.index, pd.DatetimeIndex) \
@@ -145,7 +152,11 @@ def walkforward(pb: Playbook, ctx: EngineContext,
     # These are firing rules, not fit knobs.
     hg = pb.hunting_ground
     scoped = []
+    seen_cands = set()
     for c in cands:
+        if id(c) in seen_cands:
+            continue  # duplicate candidate double-books OOS
+        seen_cands.add(id(c))
         if not _sound_candidate(c, len(df)):
             continue  # forged index/outcome: never booked, never crash
         if pb.session_scope != "any":

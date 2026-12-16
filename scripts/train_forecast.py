@@ -91,7 +91,25 @@ def _fit_entry(df, Xv, atr, horizon: int) -> dict:
     }
 
 
-def _validate_features(Xv, atr) -> None:
+def _validate_frame_index(df) -> None:
+    """Training on a shuffled/duplicate/future timeline fits a
+    bundle to bars that never happened in that order."""
+    import pandas as _pd
+    idx = getattr(df, "index", None)
+    if not isinstance(idx, _pd.DatetimeIndex) or len(idx) == 0 \
+            or idx.isna().any() or idx.has_duplicates \
+            or not idx.is_monotonic_increasing:
+        raise ValueError("training frame index is not a clean "
+                         "timeline")
+    from datetime import datetime, timedelta, timezone
+    last = idx[-1].to_pydatetime()
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    if last > datetime.now(timezone.utc) + timedelta(days=1):
+        raise ValueError("training frame is future-stamped")
+
+
+def _validate_features(Xv, atr, columns=None) -> None:
     """Feature/ATR matrix must be an aligned, sane sample.
 
     NaN is the feature frame's designed absent marker (the
@@ -102,6 +120,12 @@ def _validate_features(Xv, atr) -> None:
     models from the bundle's feature list.  Refuse both."""
     # Bool/string matrices coerced under dtype=float into a
     # training sample that was never measured.
+    if columns is not None:
+        cols = list(columns)
+        if len(cols) != len(set(cols)) \
+                or any(not isinstance(c, str) or not c
+                       for c in cols):
+            raise ValueError("feature columns are duplicated/junk")
     Xv = _numeric_array(Xv)
     atr = _numeric_array(atr)
     if Xv.ndim != 2 or Xv.shape[0] == 0 or Xv.shape[1] == 0:
@@ -144,6 +168,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--out {exc} — refusing", file=sys.stderr)
         return 2
     df = load_gold_h1()
+    try:
+        _validate_frame_index(df)
+    except ValueError as exc:
+        print(f"INCONCLUSIVE: {exc}", file=sys.stderr)
+        return 3
     if len(df) < MIN_LABELLED_BARS:
         print(f"INCONCLUSIVE: {len(df)} bars below the "
               f"{MIN_LABELLED_BARS}-bar floor — not training",
@@ -157,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     X = build_feature_frame(states)
     Xv = X.to_numpy(dtype=float)
     try:
-        _validate_features(Xv, atr)
+        _validate_features(Xv, atr, columns=list(X.columns))
     except ValueError as exc:
         print(f"INCONCLUSIVE: {exc}", file=sys.stderr)
         return 3

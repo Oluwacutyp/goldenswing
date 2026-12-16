@@ -176,27 +176,25 @@ def main() -> None:
     A("")
     A("## Verdict")
     A("")
-    A("**KILLED as an entry-mechanic replacement — with a clean mechanism.**")
-    A("")
-    A("The MMXM promise is real: the resting OTE limit gets dramatically "
-      "better prices on fills (+0.84R at 62%, +1.21R at 70%, +2.09R at "
-      "79% vs the anchor's next-bar-open entry). But the runners that "
-      "never pull back are where the money was: the setups OTE never "
-      "filled averaged +0.53R for the anchor entry (+8.0R total at 62/70%, "
-      "+12.9R at 79%). The missed winners cost more than the price "
-      "improvement earns, at every fib level, in both window halves "
-      "combined. Entry mechanic vs entry mechanic, same setups, same "
-      "exits: resting at OTE loses to chasing the confirmation.")
-    A("")
-    A("Secondary read: the 70% level is the best of the three (book "
-      "-0.45%, shadow +0.053R) and the 79% level is the worst (book "
-      "-3.20%, fill rate 34%) — deep pullbacks after displacement tend "
-      "to keep going. The zone placement rhymes with the model, but "
-      "best-of-three-losers is not an adoption.")
-    A("")
-    A("What survives: nothing as an entry mechanic. The OTE zone keeps "
-      "its existing role as a context gate (Fib/OTE family); this kill "
-      "is about the resting-limit entry only.")
+    # Derived from THIS run only (see marco_sweep note).
+    if not res.n_setups or not anchor_same_book.get("trades"):
+        A("**INCONCLUSIVE: no OTE setups / anchor trades in "
+          "this run; no verdict is claimed.**")
+    else:
+        A(f"- Anchor on OTE setups: "
+          f"{anchor_same_book['return_pct']:+.2f}% "
+          f"({anchor_same_book['trades']} trades).")
+        for fib in FIB_LEVELS:
+            fr = res.fib[fib]
+            A(f"- OTE {int(fib*100)}%: "
+              f"{fr['book']['return_pct']:+.2f}% "
+              f"({fr['book']['trades']} trades), fill "
+              f"improvement {fr['fill_improve_avg_r']:+.3f}R, "
+              f"missed {fr['missed_n']} setups averaging "
+              f"{fr['missed_avg_r']:+.3f}R.")
+        A("")
+        A("Read the tables above for the verdict; this section "
+          "asserts nothing the run did not measure.")
     A("")
     A("## Honest limits")
     A("")
@@ -209,7 +207,7 @@ def main() -> None:
       "do not model; this tests the OTE entry mechanic alone.")
 
     out = Path(__file__).resolve().parents[1] / "experiments" / "OTE_ENTRY.md"
-    if out.is_symlink():
+    if out.is_symlink() or (out.exists() and not out.is_file()):
         raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text("\n".join(lines) + "\n")
     print(f"wrote {out}")
@@ -218,4 +216,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: experiment_ote_entry.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: experiment_ote_entry.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
     main()

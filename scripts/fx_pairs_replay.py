@@ -18,7 +18,7 @@ def main() -> int:
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     if args.out and (Path(args.out).is_symlink()
-                     or Path(args.out).is_dir()):
+                     or (Path(args.out).exists() and not Path(args.out).is_file())):
         print(f"--out {args.out} is a symlink/directory — refusing")
         return 2
     result = measure_export(args.path)

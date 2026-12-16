@@ -308,13 +308,26 @@ def main():
         out[shape] = {v: summ(res[v]) for v in variants}
         out[shape]["_setups"] = len(rows)
         print(shape, json.dumps(out[shape], allow_nan=False), flush=True)
+    if not sum(v.get("_setups", 0) for v in out.values()
+               if isinstance(v, dict)):
+        print("INCONCLUSIVE: zero setups — report not "
+              "overwritten")
+        return 3
     dest = Path("/home/hatch/workspace/gs-indicators-verify")
-    if dest.is_symlink():
+    if dest.is_symlink() or (dest / "indicators2.json").is_symlink() or ((dest / "indicators2.json").exists() and not (dest / "indicators2.json").is_file()):
         raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "indicators2.json").write_text(
         json.dumps(out, indent=2, default=str, allow_nan=False))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    import sys as _sys
+    if _sys.argv[1:] in (["-h"], ["--help"]):
+        print("usage: indicator2_variants.py (no arguments)")
+        raise SystemExit(0)
+    if len(_sys.argv) > 1:
+        print("usage: indicator2_variants.py (no arguments)", file=_sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main())

@@ -176,7 +176,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -316,6 +318,13 @@ def main(argv: list[str] | None = None) -> dict:
     experiments/COSTGATE.md); this demo must print the same numbers —
     the two paths agree by construction (same keep_fn, same harness).
     """
+    if argv:
+        if list(argv) in (["-h"], ["--help"]):
+            print("usage: experiment_salvage.py (no arguments)")
+            raise SystemExit(0)
+        print("usage: experiment_salvage.py (no arguments)",
+              file=sys.stderr)
+        return 2
     from goldenswing.confluence import ConfluenceConfig
     ctx, playbooks, _raw = load_ctx_and_candidates()
     gated = engine_gated_candidates(ctx, playbooks)

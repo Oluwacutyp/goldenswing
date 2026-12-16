@@ -37,8 +37,10 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -58,8 +60,11 @@ def _one_line(value) -> str:
     text = str(value)
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"\x1b.", "", text)
+    # Format/bidi/zero-width characters (Cf) visually forge
+    # verdict lines without a newline ever appearing.
     text = "".join(
-        ch if ch >= " " and ch != "\x7f" else " "
+        ch if ch >= " " and ch != "\x7f"
+        and unicodedata.category(ch) != "Cf" else " "
         for ch in text)
     text = text.replace("`", "'")
     return " ".join(text.split())[:300]
@@ -109,6 +114,15 @@ def _read_journal_stream(path) -> tuple[list[dict], int]:
             raise ValueError("int too large")
         return int(token)
 
+    def bounded_float(token):
+        # 1e999 parses to inf without ever spelling Infinity:
+        # a non-finite (or absurd-magnitude) float is malformed,
+        # never graded as a measurement.
+        value = float(token)
+        if not math.isfinite(value) or abs(value) > 1e15:
+            raise ValueError("float out of range")
+        return value
+
     records: list[dict] = []
     malformed = 0
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -135,7 +149,8 @@ def _read_journal_stream(path) -> tuple[list[dict], int]:
                 row = json.loads(line,
                                  parse_constant=reject_constant,
                                  object_pairs_hook=no_duplicates,
-                                 parse_int=bounded_int)
+                                 parse_int=bounded_int,
+                                 parse_float=bounded_float)
             except (ValueError, RecursionError):
                 malformed += 1
                 continue
@@ -158,6 +173,14 @@ def _write_json_atomic(path, payload) -> None:
                 f"{ancestor}")
     if path.is_symlink() or path.is_dir():
         raise ValueError(f"refusing to write through symlink: {path}")
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        # A FIFO/device/socket at --json was silently replaced
+        # by the atomic rename (node destroyed, rc success).
+        raise ValueError(f"refusing to replace non-regular {path}")
     text = json.dumps(payload, indent=1, allow_nan=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
@@ -182,7 +205,9 @@ def _write_json_atomic(path, payload) -> None:
 
 
 def _finite(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    # Exact types only: a float/int subclass can lie through
+    # __float__/__eq__ between the check and the render.
+    if type(value) not in (int, float):
         return None
     try:
         v = float(value)
@@ -219,7 +244,8 @@ def _honest_verdict(row, take, abstain) -> tuple[str, str]:
     zero paired outcomes."""
     verdict = row.get("verdict")
     reason = _one_line(row.get("verdict_reason") or "unknown")
-    if verdict not in ("ready", "not_ready", "insufficient_data"):
+    if type(verdict) is not str or verdict not in (
+            "ready", "not_ready", "insufficient_data"):
         return "unknown", "unknown"
     if verdict == "insufficient_data":
         return verdict, reason
@@ -255,9 +281,9 @@ def _honest_verdict(row, take, abstain) -> tuple[str, str]:
 
 def render(snapshot: dict, *, journal: str, records: int,
            malformed: int) -> str:
-    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    snapshot = snapshot if type(snapshot) is dict else {}
     routes = snapshot.get("routes")
-    routes = routes if isinstance(routes, dict) else {}
+    routes = routes if type(routes) is dict else {}
     rec_n, mal_n = _count(records), _count(malformed)
     lines = [
         "# §G Range Family — Promotion Evaluation",
@@ -276,15 +302,15 @@ def render(snapshot: dict, *, journal: str, records: int,
     ]
     for playbook in RANGE_PLAYBOOKS:
         row = routes.get(playbook)
-        if not isinstance(row, dict):
+        if type(row) is not dict:
             lines += [f"## {_one_line(playbook)} — unknown", "",
                       ("- route row unknown (absent or corrupt); "
                        "no verdict is stated for it"), ""]
             continue
-        take = row.get("take") if isinstance(
-            row.get("take"), dict) else {}
-        abstain = row.get("abstain") if isinstance(
-            row.get("abstain"), dict) else {}
+        take = row.get("take") if type(
+            row.get("take")) is dict else {}
+        abstain = row.get("abstain") if type(
+            row.get("abstain")) is dict else {}
         verdict, verdict_reason = _honest_verdict(row, take, abstain)
         lines += [
             f"## {_one_line(playbook)} — {verdict}",
@@ -317,6 +343,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", default=None,
                         help="also write the snapshot JSON here")
     args = parser.parse_args(argv)
+    if args.json is not None and not args.json.strip():
+        # A blank --json was silently ignored: the operator
+        # asked for a snapshot that was never written.
+        print("--json path must not be blank")
+        return 1
     journal_path = Path(args.journal)
     if not journal_path.is_file():
         # Missing, a directory, or a FIFO (open would block
@@ -357,12 +388,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nJSON not written: {_one_line(exc)}")
             return 1
         print(f"\nwrote {_one_line(args.json)}")
-    routes = snapshot.get("routes") if isinstance(snapshot, dict) \
+    routes = snapshot.get("routes") if type(snapshot) is dict \
         else None
     evaluated = 0
-    if isinstance(routes, dict):
+    if type(routes) is dict:
         for row in routes.values():
-            if isinstance(row, dict):
+            if type(row) is dict:
                 n = _count(row.get("evaluated"))
                 evaluated += n or 0
     if evaluated == 0:

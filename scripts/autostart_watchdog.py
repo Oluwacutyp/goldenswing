@@ -56,6 +56,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path, PosixPath, WindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -96,8 +97,7 @@ def _pid_alive_windows(pid: int) -> bool:
 def _valid_pid(pid) -> bool:
     # Win32 pid range: a pid at/above 2**31 truncated in the
     # DWORD OpenProcess call and probed a DIFFERENT process.
-    return isinstance(pid, int) and not isinstance(pid, bool) \
-        and 0 < pid < 2 ** 31
+    return type(pid) is int and 0 < pid < 2 ** 31
 
 
 def pid_alive(pid: int, *, killer=None) -> bool:
@@ -129,6 +129,17 @@ def _read_regular_capped(path, cap: int = 65536) -> str | None:
     import stat as _stat
 
     try:
+        if type(cap) is not int or not 0 < cap <= 10_000_000:
+            return None
+        if type(path) is not str and type(path) not in (
+                Path, PosixPath, WindowsPath):
+            return None
+        absolute = Path(path) if Path(path).is_absolute() \
+            else Path.cwd() / Path(path)
+        if any(a.is_symlink() for a in absolute.parents):
+            # Identity evidence read through a symlinked
+            # ancestor is the link target's evidence.
+            return None
         if not _stat.S_ISREG(os.lstat(path).st_mode):
             return None
         fd = os.open(path, os.O_RDONLY
@@ -159,7 +170,24 @@ def _loads_no_dup(text):
                 raise ValueError(f"duplicate key {key!r}")
             obj[key] = value
         return obj
-    return json.loads(text, object_pairs_hook=hook)
+    def reject_constant(token):
+        raise ValueError(token)
+
+    def bounded_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(token)
+        return value
+
+    def bounded_int(token):
+        if len(token.lstrip("-")) > 18:
+            raise ValueError(token)
+        return int(token)
+
+    return json.loads(text, object_pairs_hook=hook,
+                      parse_constant=reject_constant,
+                      parse_float=bounded_float,
+                      parse_int=bounded_int)
 
 
 def gs_pid_record(journal_dir: Path) -> dict | None:
@@ -169,7 +197,7 @@ def gs_pid_record(journal_dir: Path) -> dict | None:
         if text is None:
             return None
         rec = _loads_no_dup(text)
-        pid = rec.get("pid") if isinstance(rec, dict) else None
+        pid = rec.get("pid") if type(rec) is dict else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None
     # Exact positive int only: int(True)=1, int(1.9)=1 and a
@@ -178,7 +206,7 @@ def gs_pid_record(journal_dir: Path) -> dict | None:
     if not _valid_pid(pid):
         return None
     def _cap(value):
-        return value[:64] if isinstance(value, str) else None
+        return value[:64] if type(value) is str else None
     return {"pid": pid,
             "started_at": _cap(rec.get("started_at")),
             "run_id": _cap(rec.get("run_id"))}
@@ -264,7 +292,7 @@ def _executed_script(cmdline) -> tuple[str, list[str]] | None:
     and ``echo python run_mt5.py`` execute something else — a
     substring match read them all as a live engine and the
     watchdog never started the dead one."""
-    if not isinstance(cmdline, str):
+    if type(cmdline) is not str:
         return None
     tokens = _cmdline_tokens(cmdline)
     if not tokens:
@@ -279,6 +307,28 @@ def _executed_script(cmdline) -> tuple[str, list[str]] | None:
     return tokens[i], tokens[i + 1:]
 
 
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u04bb": "h", "\u03b1": "a", "\u03bf": "o",
+    "\u03c1": "p", "\u03b5": "e", "\u0455": "s",
+})
+
+
+def _arg_norm(arg) -> str:
+    """Argument spelling normalized for vocabulary checks:
+    fullwidth dashes/letters and homoglyphs respell --help /
+    --engine-child past a literal match, and the respelled
+    process (which exits / is the child) read as a live
+    supervisor forever."""
+    text = unicodedata.normalize("NFKC", str(arg))
+    text = text.translate(_HOMOGLYPHS)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cf")
+    return text.casefold()
+
+
 def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
     """Executed run_mt5.py SUPERVISOR shape, or None.  The
     --engine-child is the engine, not the supervisor: counting
@@ -291,7 +341,7 @@ def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
     if _base(script) != "run_mt5.py":
         return None
     for arg in args:
-        low = arg.lower()
+        low = _arg_norm(arg)
         if low in ("--help", "-h") or low == "--engine-child" \
                 or low.startswith("--engine-child="):
             return None
@@ -379,12 +429,13 @@ def is_gs_cmdline(cmdline: str) -> bool:
 
 
 def is_devon_cmdline(cmdline: str) -> bool:
-    if not isinstance(cmdline, str):
+    if type(cmdline) is not str:
         return False
     tokens = _cmdline_tokens(cmdline)
     if not tokens:
         return False
-    if any(t.lower() in ("--help", "-h") for t in tokens[1:]):
+    if any(_arg_norm(t) in ("--help", "-h")
+           for t in tokens[1:]):
         return False
     if _base(tokens[0]) == "nomorals.exe":
         return True
@@ -453,23 +504,24 @@ def scan_processes(runner=lib.run_ps,
         except Exception:  # noqa: BLE001 - scan unknown
             return None
         stdout = getattr(res, "stdout", "")
-        if isinstance(stdout, bytes):
+        if type(stdout) is bytes:
             stdout = stdout.decode("utf-8-sig", errors="replace")
-        if getattr(res, "returncode", 1) != 0 \
-                or not isinstance(stdout, str) \
+        if type(getattr(res, "returncode", 1)) is not int \
+                or getattr(res, "returncode", 1) != 0 \
+                or type(stdout) is not str \
                 or not stdout.strip() or len(stdout) > 64_000_000:
             return None
         try:
             rows = _loads_no_dup(stdout.lstrip("\ufeff"))
         except ValueError:
             return None
-        if isinstance(rows, dict):
+        if type(rows) is dict:
             rows = [rows]
-        if not isinstance(rows, list):
+        if type(rows) is not list:
             return None
         procs = []
         for r in rows:
-            if not isinstance(r, dict):
+            if type(r) is not dict:
                 continue
             pid = r.get("ProcessId")
             if not _valid_pid(pid):
@@ -478,9 +530,9 @@ def scan_processes(runner=lib.run_ps,
             created = r.get("CreationDate")
             procs.append({
                 "pid": pid,
-                "cmdline": cmdline if isinstance(cmdline, str)
+                "cmdline": cmdline if type(cmdline) is str
                            else "",
-                "created": created if isinstance(created, str)
+                "created": created if type(created) is str
                            else None})
         # An empty/unreadable table is a failed scan, never
         # proof everything is dead: on a real box the process
@@ -594,11 +646,11 @@ def _clean_procs(procs) -> list[dict] | None:
     """Sanitized process rows, or None when the scan shape is
     unreadable (unknown — never dead).  Junk rows are dropped,
     never a KeyError out of the watchdog tick."""
-    if not isinstance(procs, list):
+    if type(procs) is not list:
         return None
     clean = []
     for row in procs:
-        if not isinstance(row, dict):
+        if type(row) is not dict:
             continue
         pid = row.get("pid")
         if not _valid_pid(pid):
@@ -606,13 +658,13 @@ def _clean_procs(procs) -> list[dict] | None:
         cmdline = row.get("cmdline")
         clean.append({
             "pid": pid,
-            "cmdline": cmdline if isinstance(cmdline, str) else "",
+            "cmdline": cmdline if type(cmdline) is str else "",
             "created": row.get("created")})
     return clean
 
 
 def _clean_pid_file(pid_file) -> dict | None:
-    if not isinstance(pid_file, dict):
+    if type(pid_file) is not dict:
         return None
     pid = pid_file.get("pid")
     if not _valid_pid(pid):
@@ -717,7 +769,17 @@ def tick_lock(journal_dir: Path, name: str):
     safe = (re.sub(r"[^a-z0-9_-]+", "_", str(name).lower())
             or "tick")[:64]
     try:
+        if type(journal_dir) is not str and type(journal_dir) \
+                not in (Path, PosixPath, WindowsPath):
+            yield False
+            return
         journal_dir = Path(journal_dir)
+        absolute = journal_dir if journal_dir.is_absolute() \
+            else Path.cwd() / journal_dir
+        if journal_dir.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            yield False
+            return
         journal_dir.mkdir(parents=True, exist_ok=True)
     except (OSError, TypeError, ValueError):
         yield False
@@ -731,6 +793,19 @@ def tick_lock(journal_dir: Path, name: str):
                          | os.O_WRONLY)
             break
         except FileExistsError:
+            import stat as _stat
+            try:
+                lock_mode = os.lstat(lock).st_mode
+            except OSError:
+                lock_mode = None
+            if lock_mode is not None and not (
+                    _stat.S_ISREG(lock_mode)
+                    or _stat.S_ISDIR(lock_mode)
+                    or _stat.S_ISLNK(lock_mode)):
+                # A FIFO/device at the lock path is corruption,
+                # never a tick lock to rename away and delete.
+                yield False
+                return
             if lock.is_dir() and not lock.is_symlink():
                 # A directory at the lock path is never a tick
                 # lock (ticks create files): corruption that
@@ -806,16 +881,15 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
     # clock-poisoned state file) must never block a restart
     # forever: inf made the wait inf, a far-future start made it
     # decades.  Only finite starts not ahead of now count.
-    if isinstance(now, bool) or not isinstance(now, (int, float)) \
+    if type(now) not in (int, float) \
             or not -1e11 < now < 1e11 or not math.isfinite(now):
         return 0.0
-    if not isinstance(starts, (list, tuple)):
+    if type(starts) not in (list, tuple):
         starts = []
     # Bound before isfinite/float: a huge int from a poisoned
     # state file raised OverflowError and killed every tick.
     recent = [t for t in starts
-              if isinstance(t, (int, float))
-              and not isinstance(t, bool)
+              if type(t) in (int, float)
               and -1e11 < t < 1e11 and math.isfinite(t)
               and t <= now and now - t < CRASH_WINDOW_S]
     extra = len(recent) - CRASH_FREE_STARTS
@@ -831,11 +905,10 @@ def _load_starts(state: Path) -> list[float]:
         if text is None:
             return []
         raw = json.loads(text)
-        if not isinstance(raw, list):
+        if type(raw) is not list:
             return []
         return sorted(float(t) for t in raw
-                      if isinstance(t, (int, float))
-                      and not isinstance(t, bool)
+                      if type(t) in (int, float)
                       and 0 < t < 1e11 and math.isfinite(t))
     except (OSError, ValueError, TypeError):
         return []
@@ -851,14 +924,32 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
     tmp = None
     replaced = False
     try:
+        if type(state) is not str and type(state) not in (
+                Path, PosixPath, WindowsPath):
+            return False
         state = Path(state)
+        absolute = state if state.is_absolute() \
+            else Path.cwd() / state
+        if state.is_symlink() or any(
+                a.is_symlink() for a in absolute.parents):
+            # Replacing a symlinked state path (or writing
+            # through a symlinked ancestor) splits the backoff
+            # record from the file the next tick reads.
+            return False
+        try:
+            mode = os.lstat(state).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None:
+            import stat as _stat
+            if not (_stat.S_ISREG(mode) or _stat.S_ISDIR(mode)):
+                return False  # FIFO/device: never replaced
         if state.is_dir() and not state.is_symlink():
             # Empty directory placeholder: remove and write the
             # real record.  Non-empty: rmdir fails, save fails.
             state.rmdir()
         clean = sorted(float(t) for t in starts
-                       if isinstance(t, (int, float))
-                       and not isinstance(t, bool)
+                       if type(t) in (int, float)
                        and 0 < t < 1e11
                        and math.isfinite(t))[-20:]
         state.parent.mkdir(parents=True, exist_ok=True)
@@ -893,8 +984,8 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
 
 def spawn_detached(argv: list[str], cwd: Path,
                    log_path: Path) -> int:
-    if not isinstance(argv, (list, tuple)) or not argv \
-            or not all(isinstance(a, str) and a for a in argv):
+    if type(argv) not in (list, tuple) or not argv \
+            or not all(type(a) is str and a for a in argv):
         raise ValueError(f"unreadable argv: {argv!r:.120}")
     argv = list(argv)
     env = dict(os.environ)
@@ -908,6 +999,11 @@ def spawn_detached(argv: list[str], cwd: Path,
     else:
         kwargs["start_new_session"] = True
     log_path = Path(log_path)
+    absolute = log_path if log_path.is_absolute() \
+        else Path.cwd() / log_path
+    if any(a.is_symlink() for a in absolute.parents):
+        raise ValueError(
+            f"spawn log under symlinked ancestor: {log_path}")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     import stat as _stat
 
@@ -1012,7 +1108,7 @@ def check_and_start(name: str, alive, argv: list[str],
             lib.journal(journal_dir,
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
-        if re.sub(r"[^a-z0-9]+", "", name.casefold()) \
+        if re.sub(r"[^a-z0-9]+", "", _arg_norm(name)) \
                 == "goldenswing" and os.path.lexists(
                 Path(journal_dir) / "mt5_KILL"):
             # lexists, not exists: a dangling-symlink kill
@@ -1027,8 +1123,7 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"(mt5_KILL) — owner stop is sticky, "
                         f"not starting")
             return "stopped"
-        if isinstance(now, bool) \
-                or not isinstance(now, (int, float)) \
+        if type(now) not in (int, float) \
                 or now <= 0 or now > time.time() + 300 \
                 or not math.isfinite(now):
             # A far-future now recorded into the starts file is
@@ -1062,8 +1157,8 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"with no crash-loop record) "
                         f"[evidence: {evidence}]")
             return "unknown"
-        if not isinstance(argv, (list, tuple)) or not argv \
-                or not all(isinstance(a, str) and a for a in argv):
+        if type(argv) not in (list, tuple) or not argv \
+                or not all(type(a) is str and a for a in argv):
             lib.journal(journal_dir,
                         f"{name}: spawn FAILED (unreadable "
                         f"argv {argv!r:.120}) "

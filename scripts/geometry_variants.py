@@ -65,7 +65,9 @@ def _finite_rs(rs):
         except (TypeError, ValueError):
             nonfinite += 1
             continue
-        if not _isfinite(v):
+        if not _isfinite(v) or abs(v) > 1e6:
+            # |R|>1e6 is corrupt, not expectancy; it also
+            # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
             continue
         clean.append(v)
@@ -122,7 +124,7 @@ def main() -> int:
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     if args.out and (Path(args.out).is_symlink()
-                     or Path(args.out).is_dir()):
+                     or (Path(args.out).exists() and not Path(args.out).is_file())):
         # Refuse before compute: write_text would follow the link
         # and overwrite the victim after a long measurement.
         print(f"--out {args.out} is a symlink/directory — refusing")
