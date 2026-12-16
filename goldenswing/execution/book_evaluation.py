@@ -190,6 +190,7 @@ def _pooled_slot(route_slots: dict) -> dict:
     if not isinstance(route_slots, dict):
         return slot
     seen_ids: set = set()
+    seen_r_lists: set = set()
     for sub in route_slots.values():
         if not isinstance(sub, dict) or id(sub) in seen_ids:
             # Same slot object under two routes is aliasing,
@@ -197,10 +198,17 @@ def _pooled_slot(route_slots: dict) -> dict:
             continue
         seen_ids.add(id(sub))
         slot["evaluated"] += _count(sub.get("evaluated"))
-        slot["take_r"] += _finite_rs(sub.get("take_r"))
-        slot["take_hits"] += _count(sub.get("take_hits"))
-        slot["abstain_r"] += _finite_rs(sub.get("abstain_r"))
-        slot["abstain_hits"] += _count(sub.get("abstain_hits"))
+        for arm in ("take", "abstain"):
+            values = sub.get(f"{arm}_r")
+            # The same R list object under two routes is
+            # aliasing, not two routes' paired history.
+            if isinstance(values, (list, tuple)) and values \
+                    and id(values) in seen_r_lists:
+                continue
+            if isinstance(values, (list, tuple)) and values:
+                seen_r_lists.add(id(values))
+            slot[f"{arm}_r"] += _finite_rs(values)
+            slot[f"{arm}_hits"] += _count(sub.get(f"{arm}_hits"))
         slot["excluded_degenerate_r"] += _count(
             sub.get("excluded_degenerate_r"))
         slot["duplicate_key_records"] += _count(
@@ -226,7 +234,19 @@ def _pooled_read(slot: dict, *, family: str) -> dict:
         "excluded_degenerate_r": _count(
             slot.get("excluded_degenerate_r")),
     }
+    # Hits may exceed the capped R list in long history
+    # (evaluation._R_CAP); evaluated must still cover every
+    # paired + excluded outcome it claims.
+    inconsistent = (
+        clean["evaluated"] < len(clean["take_r"])
+        + len(clean["abstain_r"])
+        + clean["excluded_degenerate_r"])
     verdict, reason = _eval.verdict_for(clean, family=family)
+    if inconsistent:
+        verdict = _eval.VERDICT_INSUFFICIENT
+        reason = ("inconsistent pooled counts (hits/evaluated "
+                  "cannot cover the paired outcomes) — "
+                  "withheld, never ready")
     return {
         "binds": False,
         "evaluated": clean["evaluated"],
@@ -485,6 +505,26 @@ def evaluate_records(records: list[dict], *, now=None) -> dict:
 
 # ------------------------------------------------------------ rendering
 
+def _label(value, cap=128) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return "?"
+    text = "".join(ch if ch.isprintable() else " "
+                   for ch in value)
+    return " ".join(text.split())[:cap] or "?"
+
+
+def _median_or_none(value):
+    number = _finite_or_none(value)
+    return number if number is not None \
+        and abs(number) <= 1000.0 else None
+
+
+def _rate_or_none(value):
+    number = _finite_or_none(value)
+    return number if number is not None \
+        and 0.0 <= number <= 1.0 else None
+
+
 def _finite_or_none(value):
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
@@ -550,15 +590,18 @@ def render_lines(state: dict) -> list[str]:
         pooled = {**pooled,
                   "evaluated": _count(pooled.get("evaluated"))}
         take = {**take, "paired": _count(take.get("paired")),
-                "median_r": _finite_or_none(take.get("median_r")),
-                "hit_rate": _finite_or_none(take.get("hit_rate"))}
+                "median_r": _median_or_none(take.get("median_r")),
+                "hit_rate": _rate_or_none(take.get("hit_rate"))}
         abstain = {**abstain,
                    "paired": _count(abstain.get("paired")),
-                   "median_r": _finite_or_none(
+                   "median_r": _median_or_none(
                        abstain.get("median_r")),
-                   "hit_rate": _finite_or_none(
+                   "hit_rate": _rate_or_none(
                        abstain.get("hit_rate"))}
-        head = (f"  {group.get('label')}: pooled "
+        if take["paired"] + abstain["paired"] \
+                > pooled["evaluated"]:
+            verdict = _eval.VERDICT_INSUFFICIENT
+        head = (f"  {_label(group.get('label'))}: pooled "
                 f"{_VERDICT_PLAIN.get(verdict, verdict)}")
         if pooled.get("evaluated"):
             head += (
@@ -595,15 +638,15 @@ def render_lines(state: dict) -> list[str]:
                          if isinstance(r_abstain, dict) else {})
             r_take = {**r_take,
                       "paired": _count(r_take.get("paired")),
-                      "median_r": _finite_or_none(
+                      "median_r": _median_or_none(
                           r_take.get("median_r")),
-                      "hit_rate": _finite_or_none(
+                      "hit_rate": _rate_or_none(
                           r_take.get("hit_rate"))}
             r_abstain = {**r_abstain,
                          "paired": _count(r_abstain.get("paired")),
-                         "median_r": _finite_or_none(
+                         "median_r": _median_or_none(
                              r_abstain.get("median_r")),
-                         "hit_rate": _finite_or_none(
+                         "hit_rate": _rate_or_none(
                              r_abstain.get("hit_rate"))}
             row = {**row, "evaluated": _count(row.get("evaluated"))}
             r_verdict = row.get("verdict")
@@ -611,7 +654,7 @@ def render_lines(state: dict) -> list[str]:
                     or r_verdict not in _VERDICT_PLAIN:
                 r_verdict = _eval.VERDICT_INSUFFICIENT
             lines.append(
-                f"    {name}: "
+                f"    {_label(name)}: "
                 f"{_VERDICT_PLAIN.get(r_verdict, r_verdict)}"
                 f" — takes median "
                 f"{_eval._r(r_take.get('median_r'))} "

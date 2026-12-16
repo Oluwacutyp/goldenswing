@@ -173,9 +173,27 @@ def _count(value) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         if isinstance(value, float) and math.isfinite(value) \
                 and value.is_integer() and value >= 0:
-            return int(value)
+            return min(int(value), 10 ** 12)
         return 0
-    return max(0, value)
+    return min(max(0, value), 10 ** 12)
+
+
+def _label(value, cap=128) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return "?"
+    text = "".join(ch if ch.isprintable() else " "
+                   for ch in value)
+    return " ".join(text.split())[:cap] or "?"
+
+
+def _fingerprint(rec: dict):
+    """Exact-record identity for identityless records: a
+    byte-identical re-emit is a replay, not a second trade."""
+    try:
+        return repr(sorted(
+            (str(k), repr(v)) for k, v in rec.items()))
+    except Exception:  # noqa: BLE001 - unrepr-able is unique
+        return None
 
 
 class LedgerFold:
@@ -227,6 +245,8 @@ class LedgerFold:
             "count": 0, "alert_ids": [], "tickets": []}
         self._duplicates_suppressed = 0
         self._seen_close_keys: set = set()
+        self._seen_identityless: set = set()
+        self._seen_management: set = set()
 
     # -- journal-index subscriber interface --
     def index_record(self, rec: dict) -> None:
@@ -289,7 +309,7 @@ class LedgerFold:
             return
         # The P2 splits the funnel does not make (live vs
         # analytical source, accepted vs rejected, submitted).
-        name = str(rec.get("playbook") or "?")
+        name = _label(rec.get("playbook"))
         row = self._by_route.setdefault(name, _new_row())
         cls = source_class(rec)
         row[f"evaluated_{cls}"] += 1
@@ -323,7 +343,7 @@ class LedgerFold:
         # replayed record, not a second fill, and never
         # rewrites attribution; a fresh open after a close
         # is id reuse and clears close suppression.
-        name = str(rec.get("playbook") or "?")
+        name = _label(rec.get("playbook"))
         alert_key = _identity(rec.get("alert_id"))
         ticket = _ticket(rec.get("ticket"))
         # Duplicate on EITHER identity is a replayed open,
@@ -335,6 +355,12 @@ class LedgerFold:
             return
         if ticket is not None and ticket in self._opens_by_ticket:
             return
+        if alert_key is None and ticket is None:
+            fp = _fingerprint(rec)
+            if fp is not None:
+                if fp in self._seen_identityless:
+                    return
+                self._seen_identityless.add(fp)
         self._by_route.setdefault(name, _new_row())["filled"] += 1
         # Copy: caller mutating the record after folding
         # rewrote attribution ("evil" playbook).
@@ -347,7 +373,19 @@ class LedgerFold:
             self._seen_close_keys.discard(("ticket", ticket))
 
     def _add_management(self, rec: dict) -> None:
-        name = str(rec.get("playbook") or "?")
+        fp = _fingerprint(rec)
+        if fp is not None:
+            if fp in self._seen_management:
+                return
+            self._seen_management.add(fp)
+        # A verdict on a known open ticket belongs to that
+        # open's playbook — a forged playbook name on the
+        # verdict cannot mint managed history for another route.
+        ticket = _ticket(rec.get("ticket"))
+        opened = self._opens_by_ticket.get(ticket) \
+            if ticket is not None else None
+        name = _label(opened.get("playbook")) \
+            if opened is not None else _label(rec.get("playbook"))
         row = self._by_route.setdefault(name, _new_row())
         row["management_verdicts"] += 1
         for flag in row["managed_by_verdict"]:
@@ -368,7 +406,7 @@ class LedgerFold:
             if _ticket(ticket) is not None:
                 self._unattributed["tickets"].append(ticket)
             return
-        row = self._by_route.setdefault(str(name), _new_row())
+        row = self._by_route.setdefault(_label(name), _new_row())
         row["closed"] += 1
         if reason:
             key = str(reason)
@@ -399,6 +437,13 @@ class LedgerFold:
         # Suppress on EITHER identity: a duplicate close
         # carrying only the alert_id after one carrying the
         # ticket (or vice versa) is still the same outcome.
+        if alert_key is None and ticket_key is None:
+            fp = _fingerprint(rec)
+            if fp is not None:
+                if fp in self._seen_identityless:
+                    self._duplicates_suppressed += 1
+                    return
+                self._seen_identityless.add(fp)
         keys = [k for k in (("ticket", ticket_key),
                             ("alert", alert_key)) if k[1] is not None]
         if any(k in self._seen_close_keys for k in keys):
@@ -435,8 +480,10 @@ class LedgerFold:
         trade_id = rec.get("trade_id")
         ticket = _ticket(trade_id)
         if ticket is None and isinstance(trade_id, str) \
-                and trade_id.strip().isdigit():
-            ticket = _ticket(int(trade_id))
+                and trade_id.isascii() \
+                and trade_id.strip().isdigit() \
+                and len(trade_id.strip()) <= 19:
+            ticket = _ticket(int(trade_id.strip()))
         # Identityless trades (None/bool/list id) are each
         # unattributed closes — keying them ("trade","None")
         # suppressed every one after the first as a duplicate.
@@ -591,6 +638,18 @@ def build_ledger(records: list[dict],
 
 
 
+def _bounded_r(value) -> float:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return 0.0
+    try:
+        number = float(value)
+    except OverflowError:
+        return 0.0
+    return number if math.isfinite(number) \
+        and abs(number) <= 1e6 else 0.0
+
+
 def render_lines(ledger: dict) -> list[str]:
     """The per-playbook report, plain words first.
 
@@ -626,18 +685,19 @@ def render_lines(ledger: dict) -> list[str]:
     by_route = ledger.get("by_route")
     by_route = by_route if isinstance(by_route, dict) else {}
     not_called = ledger.get("not_called")
-    not_called = ([str(n) for n in not_called]
+    not_called = ([_label(n) for n in not_called[:200]]
                   if isinstance(not_called, (list, tuple)) else [])
     unatt_in = ledger.get("unattributed_closes")
     unatt = unatt_in if isinstance(unatt_in, dict) else {}
     unatt = {"count": _count(unatt.get("count")),
-             "tickets": unatt.get("tickets")
+             "tickets": [t for t in unatt.get("tickets", [])[:20]
+                         if _ticket(t) is not None]
              if isinstance(unatt.get("tickets"), list) else []}
     violations = ledger.get("isolation_violations")
     violations = ([v for v in violations if isinstance(v, dict)]
                   if isinstance(violations, list) else [])
     gaps = ledger.get("reconciliation_gaps")
-    gaps = ([str(g) for g in gaps]
+    gaps = ([_label(g, 256) for g in gaps[:50]]
             if isinstance(gaps, list) else [])
     ledger = {**ledger, "by_route": by_route,
               "not_called": not_called,
@@ -655,24 +715,38 @@ def render_lines(ledger: dict) -> list[str]:
                   ledger.get("frame_mismatches")),
               "reconciles": ledger.get("reconciles") is True
               and not gaps}
-    lines = [
-        (f"lifecycle ledger (audit P2): "
-         f"{totals['evaluated']} evaluations "
-         f"({totals['evaluated_live']} live, "
-         f"{totals['evaluated_analytical']} analytical, "
-         f"{totals['evaluated'] - totals['evaluated_live'] - totals['evaluated_analytical']} unknown source) · "
-         f"{totals['candidate']} candidates "
-         f"({totals['candidates_live']} live, "
-         f"{totals['candidates_analytical']} analytical) · "
-         f"{totals['accepted']} accepted · "
-         f"{totals['rejected']} rejected · "
-         f"{totals['submitted']} submitted · "
-         f"{totals['filled']} filled · "
-         f"{totals['managed']} managed · "
-         f"{totals['closed']} closed · "
-         f"{totals['fully_graded']} graded "
-         f"({totals['total_r']:+.2f}R)"),
-    ]
+    inconsistent = (
+        totals["evaluated_live"] + totals["evaluated_analytical"]
+        > totals["evaluated"]
+        or totals["candidates_live"]
+        + totals["candidates_analytical"] > totals["candidate"]
+        or totals["candidate"] > totals["evaluated"]
+        or totals["fully_graded"] > totals["closed"]
+        or totals["submitted"] > totals["accepted"])
+    if inconsistent:
+        lines = [("lifecycle ledger (audit P2): totals "
+                  "inconsistent — withheld, never rendered as "
+                  "measured (source/graded counts exceed their "
+                  "parent totals)")]
+    else:
+        lines = [
+            (f"lifecycle ledger (audit P2): "
+             f"{totals['evaluated']} evaluations "
+             f"({totals['evaluated_live']} live, "
+             f"{totals['evaluated_analytical']} analytical, "
+             f"{totals['evaluated'] - totals['evaluated_live'] - totals['evaluated_analytical']} unknown source) · "
+             f"{totals['candidate']} candidates "
+             f"({totals['candidates_live']} live, "
+             f"{totals['candidates_analytical']} analytical) · "
+             f"{totals['accepted']} accepted · "
+             f"{totals['rejected']} rejected · "
+             f"{totals['submitted']} submitted · "
+             f"{totals['filled']} filled · "
+             f"{totals['managed']} managed · "
+             f"{totals['closed']} closed · "
+             f"{totals['fully_graded']} graded "
+             f"({totals['total_r']:+.2f}R)"),
+        ]
     for name, row in ledger["by_route"].items():
         if not isinstance(row, dict):
             continue
@@ -681,13 +755,9 @@ def render_lines(ledger: dict) -> list[str]:
                "evaluated_live": _count(row.get("evaluated_live")),
                "evaluated_analytical": _count(
                    row.get("evaluated_analytical")),
-               "total_r": (float(row["total_r"]) if isinstance(
-                   row.get("total_r"), (int, float))
-                   and not isinstance(row.get("total_r"), bool)
-                   and math.isfinite(float(row["total_r"]))
-                   else 0.0),
+               "total_r": _bounded_r(row.get("total_r")),
                "refusals_by_code": {
-                   str(k): _count(v) for k, v in
+                   _label(k): _count(v) for k, v in
                    row["refusals_by_code"].items()}
                if isinstance(row.get("refusals_by_code"), dict)
                else {}}
@@ -699,7 +769,7 @@ def render_lines(ledger: dict) -> list[str]:
                           key=lambda kv: (-kv[1], kv[0]))
             top_refusal = f" · top refusal {code} ×{n}"
         lines.append(
-            f"  {name}: evaluated {row['evaluated']} "
+            f"  {_label(name)}: evaluated {row['evaluated']} "
             f"(live {row['evaluated_live']} / analytical "
             f"{row['evaluated_analytical']}) · "
             f"candidate {row['candidate']} · "
@@ -743,9 +813,9 @@ def render_lines(ledger: dict) -> list[str]:
             f"are outside the folded window, not missing")
     for viol in ledger["isolation_violations"]:
         lines.append(
-            f"  ISOLATION VIOLATION: {viol['playbook']} — "
-            f"analytical ({viol['source']}) candidate reached "
-            f"the broker ({viol['order_result']}) — warmup/replay "
+            f"  ISOLATION VIOLATION: {_label(viol.get('playbook'))} — "
+            f"analytical ({_label(viol.get('source'))}) candidate reached "
+            f"the broker ({_label(viol.get('order_result'))}) — warmup/replay "
             f"candidates must never be submitted")
     if ledger["frame_mismatches"]:
         lines.append(

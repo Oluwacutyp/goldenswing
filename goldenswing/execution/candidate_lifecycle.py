@@ -255,7 +255,8 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
     # provenance that cannot be established — ineligible.
     is_eligible = eligible is True and assessed_ok \
         and isinstance(key, str) and bool(key.strip()) \
-        and _touch is not None and _evaluated is not None
+        and bool(_touch and _touch.strip()) \
+        and bool(_evaluated and _evaluated.strip())
     if is_eligible:
         code = None
     elif not assessed_ok:

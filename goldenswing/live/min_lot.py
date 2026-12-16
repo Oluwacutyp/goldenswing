@@ -115,6 +115,12 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     _shield_bad = mode is None or any(
         v is not None and (not _finite(v) or float(v) < 0)
         for v in (free_margin, margin_required)) or (
+        # Free margin above equity is a fabricated account read
+        # (size5a; preflight flags the same shape): the shield
+        # verified cover against money that cannot exist.
+        free_margin is not None and _finite(free_margin)
+        and _finite(equity) and float(equity) > 0
+        and float(free_margin) > float(equity) + 0.01) or (
         isinstance(open_trades, bool)
         or not isinstance(open_trades, int) or open_trades < 0)
     if _shield_bad or not all(

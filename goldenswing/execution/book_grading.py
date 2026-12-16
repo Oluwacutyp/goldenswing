@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import copy
 import math
+from datetime import datetime, timezone
 
 
 def _exact_sign(value) -> int:
@@ -351,11 +352,44 @@ def _is_degenerate(scenario: dict) -> bool:
     stop_f = _price(geometry.get("stop"))
     if entry_f is None or stop_f is None or entry_f == stop_f:
         return True
+    # Sub-tick risk distance is no measurable geometry
+    # (gold tick 0.01) — excluded, never graded as survival.
+    if abs(entry_f - stop_f) < 0.01:
+        return True
     targets = geometry.get("targets")
     if not isinstance(targets, (list, tuple)) or not targets \
             or len(targets) > 64:
         return True
-    return any(_price(target) is None for target in targets)
+    for target in targets:
+        target_f = _price(target)
+        if target_f is None or abs(target_f - entry_f) < 0.01:
+            return True
+    return False
+
+
+def _instant(value):
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        ts = datetime.fromisoformat(
+            value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts if 1980 <= ts.year <= 2100 else None
+
+
+def _after(snap_ts, closed_ts) -> bool:
+    """Snapshot instant after close instant (lookahead).
+    String order lies across UTC offsets; when both stamps
+    parse, instants decide.  Unparseable stamps keep the old
+    string rule only when both are plain strings."""
+    snap_i, closed_i = _instant(snap_ts), _instant(closed_ts)
+    if snap_i is not None and closed_i is not None:
+        return snap_i > closed_i
+    return isinstance(snap_ts, str) and isinstance(
+        closed_ts, str) and snap_ts > closed_ts
 
 
 def _grade_one(state: dict, scenario: dict) -> None:
@@ -399,10 +433,8 @@ def _grade_one(state: dict, scenario: dict) -> None:
     sid = scenario.get("formed_situation_id")
     snap = state["situations"].get(str(sid)) \
         if _valid_id(sid) else None
-    if isinstance(snap, dict) and isinstance(
-            snap.get("ts"), str) and isinstance(
-            scenario.get("closed_ts"), str) \
-            and snap["ts"] > scenario["closed_ts"]:
+    if isinstance(snap, dict) and _after(
+            snap.get("ts"), scenario.get("closed_ts")):
         # A snapshot timestamped after the scenario closed
         # cannot be the picture it was formed under
         # (journal4c lookahead pairing): unpaired, no cell.
@@ -481,6 +513,22 @@ def _s1_snapshot(slot) -> dict:
     return out
 
 
+def _totals_snapshot(totals_in) -> dict:
+    if not isinstance(totals_in, dict):
+        return {}
+    totals = {k: _count(v) for k, v in totals_in.items()}
+    closed = totals.get("closed_seen", 0)
+    graded = totals.get("graded", 0)
+    degenerate = totals.get("degenerate_excluded", 0)
+    if graded + degenerate != closed \
+            or totals.get("unpaired", 0) > graded \
+            or totals.get("cell_unknown", 0) > graded:
+        # Forged/corrupt totals are withheld, never dressed
+        # as measured counts beside honest family rows.
+        return {k: None for k in totals}
+    return totals
+
+
 def snapshot(state: dict) -> dict:
     """The grading table over the standing state: per
     family (with its S1 cross-tab and pairing counts) and
@@ -519,9 +567,7 @@ def snapshot(state: dict) -> dict:
         "pairing_basis": _PAIRING_BASIS,
         "window_start": window_start
         if isinstance(window_start, str) else None,
-        "totals": {k: _count(v) for k, v in
-                   state["totals"].items()}
-        if isinstance(state.get("totals"), dict) else {},
+        "totals": _totals_snapshot(state.get("totals")),
         "families": families,
         "cells": cells,
     }

@@ -169,6 +169,14 @@ class TrackedPosition:
         stop = _pos_fin(self.stop0)
         trail = _pos_fin(self.trail_level)
         d = _direction(self.direction)
+        # Size5c: a trail locking >50% of entry in favour is
+        # fabricated state (trail=1000 on entry=100 stop-closed
+        # a flat trade); no favourable excursion that size is
+        # a real print in this envelope.
+        entry = _pos_fin(self.entry_price)
+        if trail is not None and d is not None and entry is not None \
+                and (trail - entry) * d > entry * 0.5:
+            trail = None
         if trail is not None and d is not None and (
                 stop is None
                 or (d == 1 and trail > stop)
@@ -219,14 +227,35 @@ class ExitStepper:
         ebar = _integral(entry_bar)
         if ebar is not None and ebar < 0:
             ebar = None
+        # Size5c envelope (executor shape): sub-minimum volume,
+        # epsilon / >50%-of-entry stop distance and sub-envelope
+        # prices are corrupt geometry, not a managed position.
         if tkt is None or tkt <= 0 or d is None or fill is None \
-                or fill > 1e7 or stop_loss is None or stop_loss > 1e7 \
-                or volume is None or volume > 100.0 or ebar is None \
+                or not 1e-4 <= fill <= 1e7 or stop_loss is None \
+                or not 1e-4 <= stop_loss <= 1e7 or volume is None \
+                or not 0.001 <= volume <= 100.0 or ebar is None \
                 or not isinstance(symbol, str) or not symbol.strip() \
-                or not any(c.isascii() and c.isalnum() for c in symbol):
+                or not any(c.isascii() and c.isalnum() for c in symbol) \
+                or (fill - stop_loss) * d <= fill * 1e-5 \
+                or (fill - stop_loss) * d > fill * 0.5:
             return self._degenerate(tkt, symbol, d, ebar)
-        atr = _pos_fin(getattr(request, "atr", None)) or 0.0
-        buffer = _cfg_num(ex, "stop_buffer_atr", 0.0, lo=0.0) * atr
+        raw_atr = getattr(request, "atr", None)
+        atr = _pos_fin(raw_atr) or 0.0
+        buffer_mult = _cfg_num(ex, "stop_buffer_atr", 0.0, lo=0.0)
+        # atr absent / exactly 0.0 is the producers' unknown
+        # shape (buffered stop == raw stop, pinned); a present
+        # but corrupt ATR is different.
+        atr_unknown = raw_atr is None or (
+            isinstance(raw_atr, (int, float))
+            and not isinstance(raw_atr, bool) and raw_atr == 0)
+        if buffer_mult > 0 and not atr_unknown and (
+                atr <= fill * 1e-5 or atr > fill):
+            # Size5c: NaN/epsilon/huge ATR silently dropped the
+            # buffer and booked R on the RAW invalidation — a
+            # tighter stop than the measured one (planned_stop
+            # already fails closed here; the stepper must too).
+            return self._degenerate(tkt, symbol, d, ebar)
+        buffer = buffer_mult * atr
         stop0 = _pos_fin(stop_loss - d * buffer) \
             if math.isfinite(buffer) else None
         risk = _pos_fin((fill - stop0) * d) if stop0 is not None else None
@@ -235,7 +264,10 @@ class ExitStepper:
             # is through the stop (risk <= 0): no honest R basis
             # exists — refuse rather than book unmanaged.
             return self._degenerate(tkt, symbol, d, ebar)
-        targets = _clean_targets(getattr(request, "targets", None))
+        # Size5c: wrong-side targets are not targets — the close
+        # classifier / profit-lock progress read targets[0].
+        targets = tuple(t for t in _clean_targets(
+            getattr(request, "targets", None)) if (t - fill) * d > 0)
         partial_price: float | None = None
         frac = _fin(getattr(ex, "partial_frac", None))
         if frac is not None and frac > 0:
@@ -297,15 +329,38 @@ class ExitStepper:
         h = _pos_fin(bar.get("high"))
         l = _pos_fin(bar.get("low"))
         c = _pos_fin(bar.get("close"))
-        if None in (o, h, l, c) or h < l or max(o, h, l, c) > 1e7:
+        if None in (o, h, l, c) or h < l or max(o, h, l, c) > 1e7 \
+                or min(o, h, l, c) < 1e-4 or not l <= o <= h \
+                or not l <= c <= h \
+                or (h - entry if d == 1 else entry - l) > entry * 0.5:
             # Corrupt bar = absent: no stop/partial/trail read and
-            # it does not count toward the horizon.
+            # it does not count toward the horizon.  Size5c:
+            # open/close outside [low, high] means the extremes
+            # are fabricated (a 130 high on a 100 close minted a
+            # partial + trail), and a >50%-of-entry FAVOURABLE
+            # excursion is a corrupt print, not a bar.  The
+            # adverse side stays live: a real gap through the
+            # stop must still stop-close (protective, capped).
             return []
         ex = self.exits
         best_r = _fin(getattr(pos, "best_r", None))
-        pos.best_r = best_r if best_r is not None and best_r > 0 else 0.0
-        pos.trail_level = _pos_fin(getattr(pos, "trail_level", None))
-        pos.partial_price = _pos_fin(getattr(pos, "partial_price", None))
+        # Size5c: only a real True is a flag — partial_done=
+        # "false" (truthy) blocked the bank forever, the same
+        # shape closed="false" had.  A stored best_r beyond
+        # what a <=50%-of-entry excursion can earn is corrupt.
+        pos.partial_done = getattr(pos, "partial_done", False) is True
+        pos.no_partial = getattr(pos, "no_partial", False) is True
+        pos.wicked_inv = getattr(pos, "wicked_inv", False) is True
+        max_r = entry * 0.5 / risk
+        pos.best_r = best_r if best_r is not None \
+            and 0 < best_r <= max_r else 0.0
+        _trail = _pos_fin(getattr(pos, "trail_level", None))
+        if _trail is not None and (_trail - entry) * d > entry * 0.5:
+            _trail = None   # fabricated trail, never earned
+        pos.trail_level = _trail
+        pp = _pos_fin(getattr(pos, "partial_price", None))
+        pos.partial_price = pp if pp is not None \
+            and (pp - entry) * d > 0 else None
         bars_held = _integral(getattr(pos, "bars_held", None))
         pos.bars_held = bars_held if bars_held is not None \
             and bars_held >= 0 else 0
@@ -365,7 +420,8 @@ class ExitStepper:
         excursion = _fin(d * (fav - entry) / risk)
         if excursion is not None:
             pos.best_r = min(max(pos.best_r, excursion), 1e6)
-        trigger = _cfg_num(ex, "trail_trigger_r", 1.5, lo=0.0)
+        _trig = _fin(getattr(ex, "trail_trigger_r", None))
+        trigger = _trig if _trig is not None and _trig > 0 else 1.5
         if pos.best_r >= trigger:
             dist = _cfg_num(ex, "trail_dist_r", 1.0, lo=0.0)
             lvl = _pos_fin(entry + d * (pos.best_r - dist) * risk)
@@ -395,24 +451,39 @@ class ExitStepper:
     def apply(pos: TrackedPosition, event: ExitEvent) -> None:
         """Reduce the tracked volume after an event was executed."""
         kind = getattr(event, "kind", None)
-        # Exec5 idempotency: same event object applied twice
-        # drained volume twice.
-        seen = getattr(pos, "_applied_event_ids", None)
-        if seen is None:
-            seen = set()
-            try:
-                pos._applied_event_ids = seen
-            except Exception:  # noqa: BLE001
-                seen = None
-        if seen is not None:
-            if id(event) in seen:
-                return
-            seen.add(id(event))
+        # Size5c: no object-id idempotency — a discarded event's
+        # id is reused by the next event, which silently ate a
+        # close apply.  State markers below are the idempotency.
         if kind == "partial":
+            if getattr(pos, "closed", False) is True:
+                return
+            # Size5c idempotency by STATE, not object identity
+            # (a discarded event's id is reused by the next one):
+            # the stepper banks one partial; a second apply —
+            # same or distinct object — never drains again.
+            # no_partial (adopted) and wrong-side levels refuse.
+            # step() burns partial_done at EMIT time, so the
+            # applied marker is separate state.
+            if getattr(pos, "_partial_applied", False) is True \
+                    or getattr(pos, "no_partial", False) is True:
+                return
             vol = _pos_fin(getattr(event, "volume", None))
             current = _pos_fin(getattr(pos, "volume", None))
+            orig = _pos_fin(getattr(pos, "orig_volume", None))
+            level = getattr(event, "level", None)
+            entry = _pos_fin(getattr(pos, "entry_price", None))
+            d = _direction(getattr(pos, "direction", None))
             if vol is None or current is None:
                 return
+            if orig is not None:
+                current = min(current, orig)
+            if level is not None:
+                lvl = _pos_fin(level)
+                if lvl is None or entry is None or d is None \
+                        or (lvl - entry) * d <= 0:
+                    return
+            pos.partial_done = True
+            pos._partial_applied = True
             pos.volume = max(0.0, current - min(vol, current))
         elif kind == "close":
             pos.volume = 0.0

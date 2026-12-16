@@ -86,7 +86,14 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
         return 1e18  # unmeasurable margin = unaffordable, finite
     if lev is None:
         return 0.0
-    return float(e * oz / lev)
+    # Finite leverage past the feed's account cap (100000) is
+    # not unlimited leverage (size5a): 1e308 read as margin ~$0
+    # and skipped the shield.  Explicit inf above stays $0.
+    lev = min(lev, 100000.0)
+    out = float(e * oz / lev)
+    # Overflow notional (1e308 x 1e308) is unaffordable finite,
+    # never inf margin evidence.
+    return out if math.isfinite(out) else 1e18
 
 
 def stop_out_price(entry: float, direction: int, balance_before: float,

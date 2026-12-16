@@ -460,6 +460,20 @@ def _clean_ticket(value) -> int | None:
     return ticket if ticket is not None and ticket > 0 else None
 
 
+def _prob_or_none(value):
+    """Probability in [0, 1] or None — huge/bool/string/NaN
+    is absent, never a rendered 500% (size5b)."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) \
+        and 0.0 <= number <= 1.0 else None
+
+
 @dataclass
 class ScenarioBook:
     """The generalized keeper: many concurrent scenarios,
@@ -552,6 +566,11 @@ class ScenarioBook:
             if ticket is not None \
                     and _clean_ticket(ticket) is None:
                 gap(f"scenario {sid!r} ticket is corrupt")
+        tickets = [_clean_ticket(sc.get("ticket"))
+                   for sc in scenarios.values()
+                   if sc.get("ticket") is not None]
+        if len(set(tickets)) != len(tickets):
+            gap("two live scenarios carry the same ticket")
         closed = state.get("closed")
         if not isinstance(closed, list) \
                 or any(not isinstance(c, dict)
@@ -1148,6 +1167,15 @@ class ScenarioBook:
         if close_reason is not None \
                 and close_reason not in _CLOSE_REASONS:
             return []
+        # A resolved (entered/managing) scenario cannot
+        # regress to a pre-entry state, and its filled
+        # entry/stop cannot be rewritten by a later patch —
+        # that would widen the owner stop on the record
+        # while the frozen management context says otherwise.
+        if scenario["state"] in POSITION_STATES \
+                and to_state is not None \
+                and to_state not in POSITION_STATES:
+            return []
         records: list[dict] = []
         if geometry_patch:
             if not isinstance(geometry_patch, dict):
@@ -1155,6 +1183,11 @@ class ScenarioBook:
             patch = {k: v for k, v in geometry_patch.items()
                      if k in ("entry", "stop", "targets",
                               "zone_id")}
+            if scenario["state"] in POSITION_STATES:
+                current = scenario.get("geometry") or {}
+                if any(k in patch and patch[k] != current.get(k)
+                       for k in ("entry", "stop")):
+                    return []
             if not patch:
                 return []
             merged = {**(scenario.get("geometry") or {}),
@@ -1230,6 +1263,19 @@ class ScenarioBook:
             return []
         if scenario.get("ticket") == ticket \
                 and scenario["state"] in POSITION_STATES:
+            return []
+        # One broker ticket, one scenario: noting a ticket
+        # another live scenario carries would alias the
+        # position (one close, two filled scenarios), and
+        # swapping an entered scenario's ticket re-points
+        # reconciliation at a different trade.
+        for other_id, other in self.scenarios.items():
+            if other_id != scenario_id \
+                    and _clean_ticket(other.get("ticket")) == ticket:
+                return []
+        if scenario["state"] in POSITION_STATES \
+                and _clean_ticket(scenario.get("ticket")) \
+                is not None:
             return []
         scenario["ticket"] = ticket
         if scenario["state"] in ("proposed", "forming",
@@ -1601,11 +1647,16 @@ class ScenarioBook:
             # NaN peak never recovers, a p=5 peak weakens
             # every honest later score).
             if isinstance(raw_p, bool) or not isinstance(
-                    raw_p, (int, float)) \
-                    or not math.isfinite(float(raw_p)) \
-                    or not 0.0 <= float(raw_p) <= 1.0:
+                    raw_p, (int, float)):
                 continue
-            probs[name] = float(raw_p)
+            try:
+                p_value = float(raw_p)
+            except OverflowError:
+                continue
+            if not math.isfinite(p_value) \
+                    or not 0.0 <= p_value <= 1.0:
+                continue
+            probs[name] = p_value
         scores = []
         for scenario in sorted(
                 self.scenarios.values(),
@@ -1625,12 +1676,7 @@ class ScenarioBook:
                 standing = {"p": None, "peak_p": None,
                             "state": "intact"}
                 scenario["standing"] = standing
-            p_before = standing.get("p")
-            if isinstance(p_before, bool) or not isinstance(
-                    p_before, (int, float)) \
-                    or not math.isfinite(float(p_before)) \
-                    or not 0.0 <= float(p_before) <= 1.0:
-                p_before = None
+            p_before = _prob_or_none(standing.get("p"))
             trend = "flat"
             if p is not None and p_before is not None:
                 if p > p_before + 1e-9:
@@ -1638,17 +1684,8 @@ class ScenarioBook:
                 elif p < p_before - 1e-9:
                     trend = "down"
             if p is not None:
-                peak = standing.get("peak_p")
-                if isinstance(peak, bool) or not isinstance(
-                        peak, (int, float)) \
-                        or not math.isfinite(float(peak)) \
-                        or not 0.0 <= float(peak) <= 1.0:
-                    peak = None
-                if isinstance(p_before, bool) \
-                        or not isinstance(p_before, (int, float)) \
-                        or not math.isfinite(float(p_before)) \
-                        or not 0.0 <= float(p_before) <= 1.0:
-                    p_before = None
+                peak = _prob_or_none(standing.get("peak_p"))
+                p_before = _prob_or_none(p_before)
                 peak = p if peak is None else max(float(peak), p)
                 standing["peak_p"] = peak
                 if standing.get("state") == "intact" \
@@ -1703,10 +1740,18 @@ class ScenarioBook:
             "ts": ts,
             "situation_id": situation_id,
             "assessment": {
-                "winner": assessment.get("winner"),
-                "winner_p": assessment.get("winner_p"),
-                "margin": assessment.get("margin"),
-                "direction": assessment.get("direction"),
+                "winner": assessment.get("winner")
+                if isinstance(assessment.get("winner"), str)
+                else None,
+                "winner_p": _prob_or_none(
+                    assessment.get("winner_p")),
+                "margin": _prob_or_none(
+                    assessment.get("margin")),
+                "direction": assessment.get("direction")
+                if assessment.get("direction") in (1, -1, 0)
+                and not isinstance(
+                    assessment.get("direction"), bool)
+                else None,
                 "probabilities": probs},
             "scores": scores})
         self._persist()

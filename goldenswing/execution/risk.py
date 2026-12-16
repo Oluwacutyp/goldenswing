@@ -246,6 +246,13 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
         return SizingResult(
             0.0, 0.0, f"symbol {spec_name} has unusable tick value/size "
                       f"({tick_value}/{tick_size})")
+    if distance < tick_size:
+        # Sub-tick stop (size5a): below one price tick the stop
+        # is unrepresentable and the epsilon denominator minted
+        # VOLUME_MAX lots.  Refuse, never inflate.
+        return SizingResult(
+            0.0, 0.0, f"stop distance {distance} below one tick "
+                      f"({tick_size}) — sub-tick stop refused")
     budget = balance * risk_pct
     raw = budget / per_lot
     # Degenerate volume rules refuse: step=0 with min=0 divided
@@ -268,15 +275,25 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
             0.0, 0.0, f"symbol {spec_name} sizing overflow "
                       f"(budget {budget} per_lot {per_lot} "
                       f"max {volume_max} step {step})")
-    # The 1e-9 epsilon only absorbs binary representation error
-    # (0.29/0.01 == 28.999999999999996); it can never push a size UP
-    # across a real step boundary.
-    lots = math.floor(raw / step + 1e-9) * step
+    # Step-floor in Decimal via str() (size5a): the old +1e-9
+    # float fudge DID push a size up across a real boundary —
+    # raw 0.29-5e-12 lots floored to 0.29, risk past budget, and
+    # a volume_max 5e-12 under a step emitted past the cap.
+    # Decimal(str(x)) keeps the decimal repr exact: an exact
+    # step lands on it, anything below floors down.  Never up.
+    from decimal import ROUND_FLOOR, Decimal
+    def _floor_steps(value):
+        steps = (Decimal(str(value)) / Decimal(str(step))).to_integral_value(
+            rounding=ROUND_FLOOR)
+        return float(steps * Decimal(str(step)))
+    lots = _floor_steps(raw)
     # The volume_max cap is step-floored too: a broker max that is
     # not a step multiple (50.005 at step 0.01) must never emit a
     # non-step size the broker rejects.
-    cap = math.floor(volume_max / step + 1e-9) * step
+    cap = _floor_steps(volume_max)
     lots = round(min(lots, cap), 10)
+    if lots > volume_max:  # float repr guard: cap is a hard line
+        lots = round(cap - step, 10) if cap > volume_max else lots
     if not math.isfinite(lots) or not math.isfinite(lots * per_lot):
         return SizingResult(0.0, 0.0, "sizing overflow refused")
     if lots < volume_min:

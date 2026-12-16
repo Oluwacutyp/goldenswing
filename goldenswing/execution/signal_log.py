@@ -41,6 +41,7 @@ replacement for the live counters).
 """
 from __future__ import annotations
 
+import copy
 import math
 
 
@@ -58,6 +59,35 @@ DECISIONS = (
     "wait_for_confirmation", "judgment_refused",
     "confirmation_blocked",
 )
+
+def _exact_num(value):
+    """Finite exact numeric or None: bool/string/huge/NaN is
+    absent evidence, never a journaled number (size5b)."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _label(value, cap=128) -> str:
+    """One-line label; junk identity reads "?", never str(None)
+    aliasing every missing id into one (size5b)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str) or not value.strip():
+        return "?"
+    text = "".join(ch if ch.isprintable() else " "
+                   for ch in value)
+    return " ".join(text.split())[:cap] or "?"
+
+
+def _copied(value):
+    return copy.deepcopy(value) if isinstance(
+        value, (dict, list, tuple)) else value
 
 
 def log_signal(journal, *, signal_id: str, playbook: str,
@@ -104,6 +134,10 @@ def log_signal(journal, *, signal_id: str, playbook: str,
             decision = "gated"
         if not isinstance(floor_verdict, dict):
             floor_verdict = None
+        else:
+            floor_verdict = copy.deepcopy(floor_verdict)
+        if not isinstance(reason, str):
+            reason = ""
         if floor_verdict and not reason:
             reason = str(floor_verdict.get("line") or "")
         if reason_code is None and floor_verdict:
@@ -111,53 +145,50 @@ def log_signal(journal, *, signal_id: str, playbook: str,
         clean_direction = (direction if isinstance(direction, int)
                            and not isinstance(direction, bool)
                            and direction in (1, -1) else 0)
-        try:
-            clean_score = float(score)
-            if not math.isfinite(clean_score):
-                clean_score = None
-        except (TypeError, ValueError):
-            clean_score = None
+        clean_score = _exact_num(score)
         record = {
             "type": "signal",
-            "signal_id": str(signal_id),
-            "playbook": str(playbook),
+            "signal_id": _label(signal_id),
+            "playbook": _label(playbook),
             "direction": clean_direction,
             "score": clean_score,
             "decision": decision,
             "reason": reason or "",
-            "confluence": confluence,
-            "bar_ts": str(bar_ts) if bar_ts is not None else None,
-            "entry": entry, "stop": stop,
-            "targets": [float(x) for x in targets
-                        if isinstance(x, (int, float))
-                        and not isinstance(x, bool)
-                        and math.isfinite(float(x))]
+            "confluence": _exact_num(confluence),
+            "bar_ts": str(bar_ts) if isinstance(
+                bar_ts, (str, int, float))
+                and not isinstance(bar_ts, bool) else None,
+            "entry": _exact_num(entry),
+            "stop": _exact_num(stop),
+            "targets": [n for n in (
+                        _exact_num(x) for x in targets)
+                        if n is not None]
                        if isinstance(targets, (list, tuple)) else [],
-            "factors": list(factors)
+            "factors": copy.deepcopy(list(factors))
                        if isinstance(factors, (list, tuple)) else [],
-            "dxy_corr": dxy_corr,
-            "urgency": urgency,
-            "hierarchy": hierarchy,
+            "dxy_corr": _exact_num(dxy_corr),
+            "urgency": _exact_num(urgency),
+            "hierarchy": _copied(hierarchy),
             # Dynamic reasoning + study package (accepted signals):
             # the why + the key levels/data behind it, on the record.
-            "reasoning": reasoning,
-            "study": study,
+            "reasoning": reasoning if isinstance(reasoning, str) else None,
+            "study": _copied(study),
             # Rework §6 fields (None on legacy-path records).
-            "score_breakdown": score_breakdown,
-            "trigger_source": trigger_source,
-            "pool": pool,
+            "score_breakdown": _copied(score_breakdown),
+            "trigger_source": trigger_source if isinstance(trigger_source, str) else None,
+            "pool": _copied(pool),
             # P3 scenario context (spec v3 §12 J): regime label +
             # posture, day type, ADR state, session posture, SMT,
             # trigger clock — the scenario the decision was made
             # IN, on the record.  None on legacy-path records.
-            "context": context,
+            "context": _copied(context),
             # Paul-reader measurement block when the reader ran
             # for this signal (execution/reader_record.py shape);
             # None on records where it did not.
-            "reader": reader,
+            "reader": _copied(reader),
         }
-        if reason_code:
-            record["reason_code"] = reason_code
+        if isinstance(reason_code, str) and reason_code:
+            record["reason_code"] = reason_code[:128]
         if floor_verdict:
             record["floor_verdict"] = floor_verdict
         # The common evidence ledger is deliberately a shadow-only addition.
@@ -169,8 +200,8 @@ def log_signal(journal, *, signal_id: str, playbook: str,
             try:
                 record["shared_evidence"] = provider(
                     direction=clean_direction,
-                    playbook=str(playbook),
-                    entry=entry, bar_ts=bar_ts, context=context or {})
+                    playbook=_label(playbook),
+                    entry=_exact_num(entry), bar_ts=bar_ts, context=context or {})
             except Exception as exc:  # observational failure never blocks a signal
                 record["shared_evidence"] = {
                     "status": "unavailable",
@@ -185,7 +216,8 @@ def log_signal(journal, *, signal_id: str, playbook: str,
 
 def signal_records(records: list[dict]) -> list[dict]:
     """All structured signal records in a journal read."""
-    if isinstance(records, (str, bytes, dict)) or records is None:
+    if isinstance(records, (str, bytes, dict)) or records is None \
+            or not hasattr(records, "__iter__"):
         return []
     return [r for r in records
             if isinstance(r, dict) and r.get("type") == "signal"]
@@ -201,13 +233,30 @@ def summarize_signals(records: list[dict]) -> dict:
     by_playbook: dict[str, dict[str, int]] = {}
     by_reason: dict[str, int] = {}
     by_reason_code: dict[str, int] = {}
+    seen = set()
     for r in signal_records(records):
-        pb = str(r.get("playbook") or "?")
-        dec = str(r.get("decision") or "?")
+        pb = _label(r.get("playbook"))
+        dec = r.get("decision")
+        # Unknown/forged decisions (incl. "total", which would
+        # collide with the slot total and double-count) read
+        # "?" — counted, never dressed as a real decision.
+        dec = dec if dec in DECISIONS else "?"
+        sid = r.get("signal_id")
+        if isinstance(sid, (str, int)) \
+                and not isinstance(sid, bool) and str(sid):
+            key = (str(sid), pb, dec,
+                   r.get("reason") if isinstance(
+                       r.get("reason"), str) else "",
+                   str(r.get("bar_ts") or ""))
+            if key in seen:
+                continue  # exact re-emit is one signal
+            seen.add(key)
         slot = by_playbook.setdefault(pb, {})
         slot[dec] = slot.get(dec, 0) + 1
         slot["total"] = slot.get("total", 0) + 1
-        reason = str(r.get("reason") or "")
+        reason = r.get("reason")
+        reason = _label(reason, 256) if isinstance(
+            reason, str) and reason.strip() else ""
         if dec in ("gated", "invalidated", "manipulation_blocked",
                    "below_floor") and reason:
             by_reason[reason] = by_reason.get(reason, 0) + 1
@@ -218,8 +267,8 @@ def summarize_signals(records: list[dict]) -> dict:
         code = r.get("reason_code") or (
             verdict.get("reason_code")
             if isinstance(verdict, dict) else None)
-        if code:
-            code = str(code)
+        if isinstance(code, str) and code.strip():
+            code = _label(code, 128)
             by_reason_code[code] = by_reason_code.get(code, 0) + 1
     return {"by_playbook": by_playbook, "by_reason": by_reason,
             "by_reason_code": by_reason_code}

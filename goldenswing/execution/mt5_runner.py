@@ -21388,7 +21388,11 @@ class MT5Runner:
         except OSError:
             _size = 0
         if _size > 2 * 1024 * 1024:
-            _cold = min(0.01, float(self.cfg.risk_pct))
+            # Mutated risk_pct (nan/str/huge) must not crash the
+            # manifest or raise the cold fraction (size5a).
+            _cap = _finite_float(getattr(self.cfg, "risk_pct", None))
+            _cold = min(0.01, _cap) if _cap is not None \
+                and 0 < _cap <= 0.10 else 0.01
             return _cold, {
                 "fraction": _cold,
                 "manifest_kelly": "skipped_large_journal",
@@ -21434,8 +21438,15 @@ class MT5Runner:
         def _sane_cap(v):
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 return None
-            f = float(v)
-            return f if math.isfinite(f) and f > 0 else None
+            try:
+                f = float(v)
+            except (OverflowError, ValueError):
+                return None
+            # Config caps risk_pct at 0.10 (size5a): a mutated
+            # 0.5 read as a sane cap and quarter-Kelly sized
+            # 25% of equity.  Past the config ceiling = junk,
+            # the documented default cap stands.
+            return f if math.isfinite(f) and 0 < f <= 0.10 else None
         _account_cap = _sane_cap(getattr(self.cfg, "risk_pct", None)) \
             or 0.02
         _cap = _sane_cap(cap) if cap is not None else None
@@ -25505,18 +25516,43 @@ class MT5Runner:
         number the terminal cannot compute refuses the order —
         never a guess.
         """
-        free = float(acct.get("free_margin", 0.0))
-        equity = float(acct.get("equity", 0.0))
-        if not (math.isfinite(free) and math.isfinite(equity)):
+        # Honest-number reads only (size5a): float() on the raw
+        # account dict parsed strings/bools, crashed on huge
+        # ints, and a fabricated free margin above equity (or a
+        # zero broker margin) skipped the gate entirely.
+        # Mutated buffer/shield config (NaN/negative) compared
+        # False and disabled both legs — junk falls back to the
+        # documented defaults (5% buffer, 40% shield), never off.
+        def _pct(name, default):
+            v = _finite_float(getattr(self.cfg, name, None))
+            return v if v is not None and 0.0 <= v <= 100.0 else default
+        buffer_pct = _pct("margin_buffer_pct", 5.0)
+        shield_pct = _pct("margin_shield_pct", 40.0)
+        lots_f = _finite_float(lots)
+        free = _finite_float(acct.get("free_margin")) \
+            if isinstance(acct, dict) else None
+        equity = _finite_float(acct.get("equity")) \
+            if isinstance(acct, dict) else None
+        if lots_f is None or lots_f <= 0 or free is None \
+                or equity is None or equity <= 0 or free < 0 \
+                or free > equity + 0.01:
             self._record_blocked(
-                f"margin: non-finite account read (free {free}, "
-                f"equity {equity}, lots {float(lots):.2f}) — "
+                f"margin: unreadable account/lots read (free {free}, "
+                f"equity {equity}, lots {lots!r}) — no order", pb.name)
+            return False
+        lots = lots_f
+        entry = _finite_float(getattr(sig, "entry_ref", None))
+        direction = getattr(sig, "direction", None)
+        if entry is None or entry <= 0 or isinstance(direction, bool) \
+                or direction not in (1, -1):
+            self._record_blocked(
+                f"margin: unreadable entry/direction (entry {entry}, "
+                f"direction {direction!r}, lots {lots:.2f}) — "
                 "no order", pb.name)
             return False
         try:
             margin_req = self.feed.order_margin(
-                volume=float(lots), price=float(sig.entry_ref),
-                direction=int(sig.direction))
+                volume=lots, price=entry, direction=int(direction))
         except Exception as exc:
             # Lane 29: as with the guard spec above — a margin
             # question the terminal cannot answer refuses with
@@ -25524,33 +25560,32 @@ class MT5Runner:
             # (gate.solvency via _order_outcome).
             self._record_blocked(
                 f"margin: check failed ({exc}) [free {free:.2f}, "
-                f"equity {equity:.2f}, lots {float(lots):.2f}] — "
+                f"equity {equity:.2f}, lots {lots:.2f}] — "
                 "no order without a margin number", pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: margin check failed "
                 f"({exc}) — no order without a margin number")
             return False
-        if margin_req is None:
+        margin_req = _finite_float(margin_req)
+        if margin_req is None or margin_req <= 0:
+            # Zero margin for positive lots is margin skipped,
+            # not margin satisfied (size5a) — same refusal as an
+            # uncomputable number.
             self._record_blocked(
                 f"margin: terminal could not compute margin "
                 f"[free {free:.2f}, equity {equity:.2f}, lots "
-                f"{float(lots):.2f}] — no order without a margin "
+                f"{lots:.2f}] — no order without a margin "
                 "number", pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: terminal could not "
                 "compute margin — no order without a margin number")
             return False
-        if not math.isfinite(margin_req) or margin_req < 0:
-            self._record_blocked(
-                "margin: terminal margin non-finite — no order",
-                pb.name)
-            return False
-        buffered = margin_req * (1.0 + self.cfg.margin_buffer_pct / 100.0)
-        if buffered > free:
+        buffered = margin_req * (1.0 + buffer_pct / 100.0)
+        if not math.isfinite(buffered) or buffered > free:
             self._record_blocked(
                 f"margin: required {buffered:.2f} (buffered, raw "
                 f"{margin_req:.2f}) > free {free:.2f} "
-                f"[equity {equity:.2f}, lots {float(lots):.2f}]",
+                f"[equity {equity:.2f}, lots {lots:.2f}]",
                 pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: margin — required "
@@ -25558,18 +25593,18 @@ class MT5Runner:
             return False
         if is_layer or self._alignment.golden_swing:
             post_free = free - margin_req
-            shield = self.cfg.margin_shield_pct / 100.0
-            if equity <= 0 or post_free / equity < shield:
+            shield = shield_pct / 100.0
+            if post_free / equity < shield:
                 self._record_blocked(
                     f"margin_shield: post-order free {post_free:.2f} "
                     f"/ equity {equity:.2f} < "
-                    f"{self.cfg.margin_shield_pct:g}% [free "
+                    f"{shield_pct:g}% [free "
                     f"{free:.2f}, margin required {margin_req:.2f}, "
-                    f"lots {float(lots):.2f}]", pb.name)
+                    f"lots {lots:.2f}]", pb.name)
                 self.journal.log_note(
                     f"mt5: order refused {pb.name}: margin shield — "
                     f"post-order free {post_free:.2f} / equity "
-                    f"{equity:.2f} < {self.cfg.margin_shield_pct:g}%")
+                    f"{equity:.2f} < {shield_pct:g}%")
                 return False
         return True
 

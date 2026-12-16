@@ -555,7 +555,9 @@ def configurations_of(situation: dict) -> list[dict]:
         if not isinstance(phase, str) or not phase.strip() \
                 or len(phase) > 64:
             continue
-        phase = phase.strip()
+        phase = " ".join(phase.split())
+        if not phase or len(phase) > 64:
+            continue
         out.append({
             "key": f"tf:{tf}:bias={bias:+d}:phase={phase}",
             "kind": "tf",
@@ -573,7 +575,9 @@ def configurations_of(situation: dict) -> list[dict]:
         if not isinstance(kind, str) or not kind.strip() \
                 or len(kind.strip()) > 64:
             continue
-        kind = kind.strip()
+        kind = " ".join(kind.split())
+        if not kind or len(kind) > 64:
+            continue
         if kind == "independent":
             continue
         pair = (rel.get("htf"), rel.get("ltf"))
@@ -661,6 +665,23 @@ class CoverageTracker:
 
     def __init__(self):
         self._state: dict[str, dict] = {}
+        self._last_cycle = None
+
+    def _strongest(self):
+        window = getattr(self, "_window", 3)
+        active = [(_strength(e["config"], e["count"]), e)
+                  for e in self._state.values()
+                  if e["count"] >= window and e.get("fired")]
+        if not active:
+            return None
+        active.sort(key=lambda item: item[0])
+        entry = active[0][1]
+        return {"config_key": entry["config"]["key"],
+                "label": entry["config"]["label"],
+                "first_seen_ts": entry["first_ts"],
+                "first_situation_id":
+                    entry["first_situation_id"],
+                "cycles": entry["count"]}
 
     def observe(self, situation: dict, live: list[dict], *,
                 ts, situation_id,
@@ -671,6 +692,15 @@ class CoverageTracker:
         gap (fired, still persisting) for the book summary —
         or None when no gap is active."""
         cfg = _clean_cfg(cfg)
+        # Re-feeding the same cycle (same ts + situation id)
+        # is one observation, not persistence: it must not
+        # advance the window toward a fabricated gap.
+        cycle_key = (_stamp_or_none(ts),
+                     _stamp_or_none(situation_id))
+        if cycle_key != (None, None) \
+                and cycle_key == self._last_cycle:
+            return [], self._strongest()
+        self._last_cycle = cycle_key
         configs = configurations_of(situation)
         present: dict[str, dict] = {}
         for config in configs:
@@ -698,6 +728,7 @@ class CoverageTracker:
                 self._state.pop(key, None)
         records: list[dict] = []
         active: list[tuple[tuple, dict]] = []
+        self._window = cfg.coverage_window
         for key, entry in present.items():
             if entry["count"] < cfg.coverage_window:
                 continue

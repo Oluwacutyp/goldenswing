@@ -193,7 +193,12 @@ class SizingResult:
 
     @property
     def ok(self) -> bool:
-        return self.verdict == "ok" and self.lots is not None
+        # Forged/mutated lots (inf/NaN/string/bool/float) read
+        # not-ok (size5a): verdict "ok" alone previously licensed
+        # float(inf) lots downstream.
+        return self.verdict == "ok" \
+            and isinstance(self.lots, Decimal) \
+            and self.lots.is_finite() and self.lots > 0
 
     @property
     def estimated_stop_exposure(self) -> Decimal:
@@ -240,7 +245,12 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     # previously floored UP past VOLUME_MAX (60 lots on a 50 cap),
     # inf risk sized at the cap, inf stop floored to the minimum
     # with infinite realized risk (sizing lane 2026-12-13).
-    if risk_money <= 0 or stop_distance <= 0 or tick_size <= 0 \
+    # Sub-tick stop (size5a): a stop distance below one price
+    # tick is unrepresentable geometry — $20 over a 0.001 stop
+    # (tick 0.01) sized VOLUME_MAX while spread alone exceeds
+    # the stop many times over.  Decline, never mint max lots
+    # from an epsilon denominator.  Exactly one tick still sizes.
+    if risk_money <= 0 or stop_distance < tick_size or tick_size <= 0 \
             or tick_value <= 0 or cons.min_volume <= 0 \
             or cons.max_volume < cons.min_volume or cons.step <= 0 \
             or (cons.limit is not None and cons.limit < 0) \

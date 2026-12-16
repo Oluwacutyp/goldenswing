@@ -2415,6 +2415,10 @@ class _LiveManager:
                 f"position notify {method} failed: {exc}")
 
     def _adopt(self, position, bar_index: int) -> None:
+        # Size5c: re-adopting a tracked ticket overwrote its
+        # management state (partial/trail history lost).
+        if getattr(position, "ticket", None) in self.tracked:
+            return
         alert = self.runner._alerts.get(position.alert_id)
         if alert is None:
             return          # not ours to manage beyond its broker SL
@@ -2427,7 +2431,7 @@ class _LiveManager:
         pos = self.stepper.open(
             ticket=position.ticket, request=req,
             fill_price=position.entry_price, entry_bar=bar_index)
-        if getattr(pos, "closed", True) or not pos.volume:
+        if getattr(pos, "closed", True) is True or not pos.volume:
             return      # degenerate geometry: broker SL only
         self.tracked[position.ticket] = pos
         self._notify(
@@ -2437,9 +2441,23 @@ class _LiveManager:
             instrument=position.symbol)
 
     def on_bar(self, bar: dict, df: pd.DataFrame) -> None:
-        bar_index = int(bar["index"])
-        positions = {p.ticket: p for p in self.mt5.positions()
-                     if p.magic == self.mt5.magic}
+        # Size5c: a junk bar crashed management for every
+        # position (KeyError on index); corrupt bar = absent.
+        if not isinstance(bar, dict):
+            return
+        bar_index = _exact_int(bar.get("index"))
+        if bar_index is None or bar_index < 0:
+            return
+        positions = {}
+        for p in self.mt5.positions() or []:
+            ticket = _exact_int(getattr(p, "ticket", None))
+            if ticket is None or ticket <= 0 \
+                    or getattr(p, "magic", None) != self.mt5.magic \
+                    or ticket in positions:
+                # Duplicate ticket rows: first wins, never a
+                # silent overwrite of the live row.
+                continue
+            positions[ticket] = p
         for ticket, p in positions.items():
             if ticket not in self.tracked:
                 self._adopt(p, bar_index)
@@ -2475,13 +2493,39 @@ class _LiveManager:
                             "tracking kept for retry",
                             ticket=ticket,
                             reason_code=getattr(res, "reason_code", None))
-                        continue
-                    filled = res.volume if 0 < res.volume <= ev.volume \
-                        else ev.volume
-                    fill = res.price if res.price > 0 else (ev.level or 0.0)
+                        # Size5c: never fall through to a same-bar
+                        # timeout close — it closed ALL volume
+                        # under the timeout's smaller journal
+                        # volume.  Retry next bar, reconciled.
+                        break
+                    filled = _finite_float(getattr(res, "volume", None))
+                    if filled is None or not 0 < filled <= ev.volume:
+                        # Size5c: ok with unknown/oversize filled
+                        # volume banked the full planned partial
+                        # and its PnL on no broker evidence.
+                        pos.partial_done = False
+                        self.runner.journal.log_note(
+                            "partial close fill UNKNOWN — nothing "
+                            "banked, tracking kept for reconcile",
+                            ticket=ticket)
+                        break
+                    _rp = _finite_float(getattr(res, "price", None))
+                    fill = _rp if _rp is not None and _rp > 0 \
+                        else (ev.level or 0.0)
                     spec = self.runner.spec
-                    pnl = pos.direction * (fill - pos.entry_price) \
-                        / spec.tick_size * spec.tick_value * filled
+                    _ts = _finite_float(getattr(spec, "tick_size", None))
+                    _tv = _finite_float(getattr(spec, "tick_value", None))
+                    pnl = (pos.direction * (fill - pos.entry_price)
+                           / _ts * _tv * filled
+                           if _ts and _ts > 0 and _tv is not None
+                           and math.isfinite(fill) else float("nan"))
+                    if not math.isfinite(pnl):
+                        pos.partial_done = False
+                        self.runner.journal.log_note(
+                            "partial PnL UNKNOWN — nothing banked, "
+                            "tracking kept for reconcile",
+                            ticket=ticket)
+                        break
                     self._banked[ticket] = self._banked.get(ticket, 0.0) \
                         + pnl
                     ev.volume = filled
@@ -2551,23 +2595,53 @@ class _LiveManager:
 
     def _journal_close(self, pos, ev, res, bar: dict) -> None:
         spec = self.runner.spec
-        exit_price = res.price if res and res.price > 0 else float(bar["close"])
-        final = pos.direction * (exit_price - pos.entry_price) \
-            / spec.tick_size * spec.tick_value * ev.volume
-        pnl = self._banked.pop(pos.ticket, 0.0) + final
-        risk_money = spec.money_for_move(pos.risk_price, pos.orig_volume)
-        r_net = pnl / risk_money if risk_money > 0 else 0.0
+        _rp = _finite_float(getattr(res, "price", None)) if res else None
+        _bc = _finite_float(bar.get("close")) \
+            if isinstance(bar, dict) else None
+        exit_price = _rp if _rp is not None and _rp > 0 else (
+            _bc if _bc is not None and _bc > 0 else 0.0)
+        _ts = _finite_float(getattr(spec, "tick_size", None))
+        _tv = _finite_float(getattr(spec, "tick_value", None))
+        _vol = _finite_float(getattr(ev, "volume", None))
+        _orig = _finite_float(getattr(pos, "orig_volume", None))
+        if _vol is not None and _orig is not None:
+            _vol = min(_vol, _orig)
+        final = (pos.direction * (exit_price - pos.entry_price)
+                 / _ts * _tv * _vol
+                 if _ts and _ts > 0 and _tv is not None
+                 and _vol is not None and exit_price > 0
+                 else float("nan"))
+        banked = self._banked.pop(pos.ticket, 0.0)
+        pnl = banked + final
+        if not math.isfinite(pnl):
+            # Size5c: NaN money is UNKNOWN money — journaled as
+            # None and recorded as unknown, never booked $0 or
+            # fed to the loss streak as a fabricated outcome.
+            pnl = None
+        try:
+            risk_money = spec.money_for_move(
+                pos.risk_price, pos.orig_volume)
+        except Exception:  # noqa: BLE001 - corrupt spec
+            risk_money = None
+        risk_money = _finite_float(risk_money)
+        r_net = pnl / risk_money if pnl is not None \
+            and risk_money is not None and risk_money > 0 else 0.0
+        _idx = _exact_int(bar.get("index")) \
+            if isinstance(bar, dict) else None
+        _sig = _exact_int(getattr(pos, "signal_bar", None))
+        hold_bars = max(0, _idx - _sig) if _idx is not None \
+            and _sig is not None else 0
         self.runner.journal.log_close(
             alert_id=pos.alert_id,
             ticket=pos.ticket, exit_price=exit_price, reason=ev.reason,
             pnl_money=pnl,
             r_net=r_net,
-            hold_bars=int(bar["index"]) - pos.signal_bar,
-            partial_taken=pos.partial_done)
+            hold_bars=hold_bars,
+            partial_taken=pos.partial_done is True)
         self._notify(
             "on_close", ticket=pos.ticket, direction=pos.direction,
             exit_price=exit_price, reason=ev.reason, pnl_money=pnl,
-            r_net=r_net, hold_bars=int(bar["index"]) - pos.signal_bar,
+            r_net=r_net, hold_bars=hold_bars,
             instrument=pos.symbol)
         acct = self.mt5.account_state()
         self.runner.guards.record_outcome(pnl, acct.balance)

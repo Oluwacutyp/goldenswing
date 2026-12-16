@@ -315,6 +315,19 @@ class ExecutionCallbackHandler:
             return self._refuse(alert, label,
                                 "account balance not finite positive")
         ctx = self._context_for(alert)
+        # Config re-validated at use (size5a): risk_pct/fixed_lots
+        # mutated after construction (5, "0.01", True, 10**400)
+        # sized at 500% of balance or crashed the order path.
+        # Construction range is the contract; junk refuses named.
+        def _sane_pct(v):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            try:
+                f = float(v)
+            except (OverflowError, ValueError):
+                return None
+            return f if math.isfinite(f) and 0 < f <= 0.10 else None
+        risk_pct = _sane_pct(self.risk_pct)
         if source == "execute":
             # ENFORCEMENT (owner rulings): a live order NEVER uses
             # fixed lots or the retired legacy sizer — only the
@@ -336,8 +349,13 @@ class ExecutionCallbackHandler:
                         action="execute")
                 except Exception:  # noqa: BLE001,S110 — advisory
                     pass
+            if risk_pct is None:
+                return self._refuse(
+                    alert, label,
+                    "risk_pct config unreadable/out of range "
+                    f"({self.risk_pct!r}) — sizing refused")
             result = size_for_risk(
-                balance * float(self.risk_pct),
+                balance * risk_pct,
                 float(risk_distance), self.spec)
             if not result.ok:
                 return self._refuse(alert, label, result.verdict)
@@ -346,22 +364,50 @@ class ExecutionCallbackHandler:
         elif self.fixed_lots is not None:
             # Fixed-size mode: no risk_pct math. Floor to the volume
             # step (never round up); the broker minimum still applies.
-            step = self.spec.volume_step if self.spec.volume_step > 0 \
-                else self.spec.volume_min
-            lots = int(self.fixed_lots / step + 1e-9) * step
-            lots = round(lots, 10)
-            if lots < self.spec.volume_min:
+            # Mutated fixed_lots/spec re-validated (size5a): inf
+            # crashed int(), a huge value emitted past VOLUME_MAX,
+            # a NaN step compared False into nonsense lots.
+            fixed = self.fixed_lots
+            spec_vals = [
+                _fin(v) if isinstance(v, (int, float))
+                and not isinstance(v, bool) else None
+                for v in (getattr(self.spec, f, None) for f in
+                          ("volume_min", "volume_max", "volume_step"))]
+            if isinstance(fixed, bool) \
+                    or not isinstance(fixed, (int, float)) \
+                    or _fin(fixed) is None or float(fixed) <= 0 \
+                    or any(v is None or v <= 0 for v in spec_vals) \
+                    or spec_vals[1] < spec_vals[0]:
                 return self._refuse(
                     alert, label,
-                    f"fixed lots {self.fixed_lots} floors below the "
-                    f"broker minimum {self.spec.volume_min}")
+                    "fixed lots / volume spec unreadable "
+                    f"({fixed!r}) — sizing refused")
+            vol_min, vol_max, step = spec_vals
+            from decimal import ROUND_FLOOR, Decimal
+            def _floor_steps(value):
+                steps = (Decimal(str(value))
+                         / Decimal(str(step))).to_integral_value(
+                             rounding=ROUND_FLOOR)
+                return float(steps * Decimal(str(step)))
+            lots = round(min(_floor_steps(float(fixed)),
+                             _floor_steps(vol_max)), 10)
+            if lots < vol_min:
+                return self._refuse(
+                    alert, label,
+                    f"fixed lots {fixed} floors below the "
+                    f"broker minimum {vol_min}")
             sizing = SizingResult(
                 lots, self.spec.money_for_move(risk_distance, lots), "")
         else:
             # Sizing is the risk rule alone (survey 1.7-remainder):
             # horizon agreement is evidence, never a multiplier.
+            if risk_pct is None:
+                return self._refuse(
+                    alert, label,
+                    "risk_pct config unreadable/out of range "
+                    f"({self.risk_pct!r}) — sizing refused")
             sizing = size_position(balance=balance,
-                                   risk_pct=self.risk_pct,
+                                   risk_pct=risk_pct,
                                    entry=alert.entry_ref, stop=alert.invalidation,
                                    spec=self.spec)
             if not sizing.ok:

@@ -512,6 +512,15 @@ class SetupLifecycleStore:
                     raise ValueError(
                         f"duplicate setup id in state: "
                         f"{s.setup_id!r}")
+                if s.active and s.ticket is not None and any(
+                        o.active and o.ticket == s.ticket
+                        for o in self._setups.values()):
+                    # Size5c: register/transition refuse a second
+                    # active owner of one broker ticket; a
+                    # persisted file must not resurrect one.
+                    raise ValueError(
+                        f"duplicate active ticket in state: "
+                        f"{s.ticket!r}")
                 self._setups[s.setup_id] = s
 
     # -- persistence -------------------------------------------------
@@ -578,7 +587,9 @@ class SetupLifecycleStore:
         or already terminal — a terminal setup never moves
         again)."""
         if not isinstance(setup_id, str) \
-                or not isinstance(stage, str):
+                or not isinstance(stage, str) \
+                or not isinstance(ts, str) \
+                or not isinstance(detail, str):
             return None
         s = self._setups.get(setup_id)
         if s is None or s.stage in TERMINAL_STAGES:
@@ -593,7 +604,8 @@ class SetupLifecycleStore:
                 and not _eff_alert:
             return None
         if ticket is not None and any(
-                o is not s and o.active and o.ticket == ticket
+                o is not s and o.active
+                and o.ticket == _exact_int(ticket)
                 for o in self._setups.values()):
             return None
         if stage not in _ALLOWED_TRANSITIONS.get(s.stage, ()):
@@ -603,7 +615,7 @@ class SetupLifecycleStore:
         clean_ticket = None
         if ticket is not None:
             clean_ticket = _exact_int(ticket)
-            if clean_ticket is None or clean_ticket < 0:
+            if clean_ticket is None or clean_ticket <= 0:
                 return None
         if alert_id is not None and (
                 not isinstance(alert_id, str)
@@ -678,7 +690,7 @@ class SetupLifecycleStore:
 
     def by_ticket(self, ticket: int) -> TrackedSetup | None:
         wanted = _exact_int(ticket)
-        if wanted is None or wanted < 0:
+        if wanted is None or wanted <= 0:
             return None
         for s in self._setups.values():
             if s.ticket is not None and s.ticket == wanted:

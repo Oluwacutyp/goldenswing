@@ -320,7 +320,9 @@ def _pf(gross_win: float, gross_loss: float):
 
 
 def _stats(rows: list[dict]) -> dict:
-    rows = _dict_rows(rows)
+    # Aliased/exact-duplicate rows are one trade (the recap
+    # dedupe rule), never triple-counted totals (size5b).
+    rows = _dedupe_trades(_dict_rows(rows))
     n = len(rows)
     if n == 0:
         return {"trades": 0}
@@ -566,6 +568,32 @@ def _fmt(value, fmt="{:+.2f}", lo=None, hi=None) -> str:
     return "n/a" if v is None else fmt.format(v)
 
 
+def _avg_pf_fmt(s: dict) -> tuple[str, str]:
+    """(avgR, PF) text, n/a when the row contradicts itself:
+    avg != total/known-R trades, or PF vs win% impossible
+    (100% wins with a finite PF, losses with PF infinity)."""
+    n = _count(s.get("trades")) or 0
+    unknown = _count(s.get("r_unknown"))
+    denom = n - unknown if unknown is not None else n
+    total = _bounded(s.get("total_r"))
+    avg = _bounded(s.get("avg_r"))
+    avg_txt = _fmt(s.get("avg_r"))
+    if avg is not None and total is not None and denom > 0 \
+            and abs(avg - total / denom) > 0.011:
+        avg_txt = "n/a"
+    pf_txt = _pf_fmt(s.get("pf"))
+    win = _bounded(s.get("win_rate"), 0, 100)
+    pf = s.get("pf")
+    if win is not None and (
+            (win >= 100 and pf != float("inf"))
+            or (win < 100 and pf == float("inf"))
+            or (win == 0 and isinstance(pf, (int, float))
+                and not isinstance(pf, bool) and pf > 0)
+            or (win > 0 and pf == 0)):
+        pf_txt = "n/a"
+    return avg_txt, pf_txt
+
+
 def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
                            trades: list[dict] | None = None) -> str:
     """The /report document body.  Total on junk stats: a
@@ -591,20 +619,41 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         n = _count(s.get("trades"))
         if not n:
             continue
+        avg_txt, pf_txt = _avg_pf_fmt(s)
         lines.append(
             f"| {_md(pb)} | {n} | "
             f"{_fmt(s.get('win_rate'), '{:.0f}', 0, 100)} | "
-            f"{_fmt(s.get('total_r'))} | {_fmt(s.get('avg_r'))} | "
-            f"{_pf_fmt(s.get('pf'))} | {_fmt(s.get('total_pnl'))} |")
+            f"{_fmt(s.get('total_r'))} | {avg_txt} | "
+            f"{pf_txt} | {_fmt(s.get('total_pnl'))} |")
     b = stats.get("book")
     b = b if isinstance(b, dict) else {}
-    if _count(b.get("trades")):
+    pb_rows = [s for s in per_pb.values()
+               if isinstance(s, dict) and _count(s.get("trades"))]
+    book_inconsistent = False
+    if pb_rows and _count(b.get("trades")):
+        if sum(_count(s.get("trades")) for s in pb_rows) \
+                != _count(b.get("trades")):
+            book_inconsistent = True
+        pb_total = [_bounded(s.get("total_r")) for s in pb_rows]
+        book_total = _bounded(b.get("total_r"))
+        if book_total is not None \
+                and all(v is not None for v in pb_total) \
+                and abs(sum(pb_total) - book_total) > 0.011:
+            book_inconsistent = True
+    if book_inconsistent:
+        lines.append("| **book** | n/a | n/a | n/a | n/a | "
+                     "n/a | n/a |")
+        lines.append("Book totals inconsistent with the "
+                     "per-playbook rows — withheld, never "
+                     "rendered as measured.")
+    elif _count(b.get("trades")):
+        avg_txt, pf_txt = _avg_pf_fmt(b)
         lines.append(
             f"| **book** | **{_count(b.get('trades'))}** | "
             f"**{_fmt(b.get('win_rate'), '{:.0f}', 0, 100)}** | "
             f"**{_fmt(b.get('total_r'))}** | "
-            f"**{_fmt(b.get('avg_r'))}** | "
-            f"**{_pf_fmt(b.get('pf'))}** | "
+            f"**{avg_txt}** | "
+            f"**{pf_txt}** | "
             f"**{_fmt(b.get('total_pnl'))}** |")
     else:
         lines.append("| (no closed paper trades yet) | | | | | | |")
