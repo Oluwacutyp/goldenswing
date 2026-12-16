@@ -31,6 +31,8 @@ finding 2.2).
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ..reader.session_timeframes import session_of
@@ -54,6 +56,37 @@ BREAK_BODY_ATR = 0.5
 CHASE_TOLERANCE_ATR = 0.25
 
 
+def _strict_num(value) -> float | None:
+    """Finite real number or None: bool/str/NaN/inf and hostile
+    __float__ shapes are corrupt, never coerced (geo5b)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float, np.integer,
+                                      np.floating)):
+        return None
+    try:
+        out = float(value)
+    except Exception:  # noqa: BLE001 - hostile __float__
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _cap_ceiling(value, canonical: float) -> float:
+    """Measured cap as a ceiling, re-judged at use (geo5b):
+    tighter honoured, looser/NaN/inf/string mutation falls
+    back to canonical instead of unblocking the chase."""
+    out = _strict_num(value)
+    return out if out is not None and 0.0 < out <= canonical \
+        else canonical
+
+
+def _cap_floor(value, canonical: float, hi: float) -> float:
+    """Measured threshold as a floor: a smaller mutation would
+    lift the block on weaker evidence, so it falls back."""
+    out = _strict_num(value)
+    return out if out is not None and canonical <= out <= hi \
+        else canonical
+
+
 def _asia_range(df) -> tuple[float, float] | None:
     """High/low of the most recent Asia session block in ``df``.
 
@@ -72,7 +105,11 @@ def _asia_range(df) -> tuple[float, float] | None:
     while start - 1 >= 0 and sessions[start - 1] == "asia":
         start -= 1
     block = df.iloc[start:last_asia + 1]
-    return float(block["high"].max()), float(block["low"].min())
+    hi = _strict_num(block["high"].max())
+    lo = _strict_num(block["low"].min())
+    if hi is None or lo is None or hi <= 0 or lo <= 0 or hi < lo:
+        return None
+    return hi, lo
 
 
 def _key_levels(df) -> list[dict]:
@@ -121,19 +158,23 @@ def _latest_test(df, level: float, push: int, atr: float,
     latest: tuple[int, str] | None = None
     for i in range(start, n):
         if push == 1:  # testing a high
-            if h[i] > level + SWEEP_MARGIN_ATR * atr \
+            if h[i] > level + _cap_ceiling(
+                    SWEEP_MARGIN_ATR, 0.10) * atr \
                     and c[i] < level:
                 latest = (i, "sweep_fail")
             if i + 1 < n and c[i] > level \
-                    and abs(c[i] - o[i]) >= BREAK_BODY_ATR * atr \
+                    and atr > 0 and abs(c[i] - o[i]) >= \
+                    _cap_floor(BREAK_BODY_ATR, 0.5, 5.0) * atr \
                     and c[i + 1] > level:
                 latest = (i + 1, "confirmed_break")
         else:  # testing a low
-            if l[i] < level - SWEEP_MARGIN_ATR * atr \
+            if l[i] < level - _cap_ceiling(
+                    SWEEP_MARGIN_ATR, 0.10) * atr \
                     and c[i] > level:
                 latest = (i, "sweep_fail")
             if i + 1 < n and c[i] < level \
-                    and abs(c[i] - o[i]) >= BREAK_BODY_ATR * atr \
+                    and atr > 0 and abs(c[i] - o[i]) >= \
+                    _cap_floor(BREAK_BODY_ATR, 0.5, 5.0) * atr \
                     and c[i + 1] < level:
                 latest = (i + 1, "confirmed_break")
     return latest[1] if latest is not None else None
@@ -148,8 +189,17 @@ def _lookback_bars(tf: str) -> int:
     bar — the most recent test still counts, older ones age out.
     An unknown clock reads as H1.
     """
-    minutes = TF_MINUTES.get(str(tf or "H1"), 60.0) or 60.0
-    return max(1, round(LOOKBACK_BARS * 60.0 / minutes))
+    raw_minutes = TF_MINUTES.get(tf, 60.0) \
+        if isinstance(tf, str) else 60.0
+    minutes = _strict_num(raw_minutes)
+    if minutes is None or not 1.0 <= minutes <= 43200.0:
+        minutes = 60.0
+    lookback = LOOKBACK_BARS
+    if isinstance(lookback, bool) \
+            or not isinstance(lookback, int) \
+            or not 1 <= lookback <= 1000:
+        lookback = 8
+    return max(1, round(lookback * 60.0 / minutes))
 
 
 def chase_blocked(df, direction: int, entry_ref: float,
@@ -165,15 +215,68 @@ def chase_blocked(df, direction: int, entry_ref: float,
     FAILED.  Retest entries (at the level) and opposite-direction
     reversals are never blocked.
     """
-    if df is None or len(df) < 2:
+    # Pinned: no frame = no levels = no block.  Everything
+    # else degenerate fails CLOSED named (geo5b): inf ATR made
+    # the tolerance infinite, string ATR/entry crashed, junk
+    # direction read as "opposite" and passed, NaN bars made
+    # every test comparison False and passed.
+    try:
+        n_bars = len(df) if df is not None else 0
+    except Exception:  # noqa: BLE001 - hostile frame shape
+        n_bars = 0
+    if df is None or n_bars < 2:
         return False, ""
-    atr = float(atr_value) if atr_value and atr_value > 0 else 0.0
-    tol = CHASE_TOLERANCE_ATR * atr
+    if isinstance(direction, bool) \
+            or not isinstance(direction, (int, np.integer)) \
+            or int(direction) not in (1, -1):
+        return True, (f"chase unmeasurable: direction "
+                      f"{direction!r} — waiting, no chase "
+                      "selected blind")
+    direction = int(direction)
+    entry = _strict_num(entry_ref)
+    if entry is None or not 1e-4 <= entry <= 1e7:
+        return True, (f"chase unmeasurable: entry "
+                      f"{entry_ref!r} — waiting, no chase "
+                      "selected blind")
+    entry_ref = entry
     lookback = _lookback_bars(tf)
-    for lv in _key_levels(df):
-        level, push, label = lv["level"], lv["push"], lv["label"]
+    try:
+        cols = df.columns
+        if not all(col in cols for col in
+                   ("open", "high", "low", "close")) \
+                or any(getattr(df[col].dtype, "kind", "")
+                       not in "fiu"
+                       for col in ("open", "high", "low",
+                                   "close")):
+            raise ValueError("corrupt OHLC shape")
+        window = df.iloc[max(0, n_bars - lookback - 1):]
+        o = window["open"].to_numpy(dtype=float)
+        h = window["high"].to_numpy(dtype=float)
+        low = window["low"].to_numpy(dtype=float)
+        c = window["close"].to_numpy(dtype=float)
+        if not all(np.all(np.isfinite(a)) and np.all(a > 0)
+                   and np.all(a <= 1e7)
+                   for a in (o, h, low, c)) \
+                or not np.all(h >= np.maximum(o, c)) \
+                or not np.all(low <= np.minimum(o, c)):
+            raise ValueError("corrupt OHLC bars")
+        levels = _key_levels(df)
+    except Exception:  # noqa: BLE001 - corrupt frame, fail closed
+        return True, ("chase unmeasurable: corrupt entry-clock "
+                      "frame — waiting for the retest / real leg")
+    atr_raw = _strict_num(atr_value)
+    atr = atr_raw if atr_raw is not None \
+        and entry_ref * 1e-5 < atr_raw <= entry_ref * 0.5 else 0.0
+    tol = _cap_ceiling(CHASE_TOLERANCE_ATR, 0.25) * atr
+    for lv in levels:
+        level = _strict_num(lv["level"])
+        push, label = lv["push"], lv["label"]
         if direction != push:
             continue  # opposite direction: reversal, always allowed
+        if level is None or not 1e-4 <= level <= 1e7:
+            return True, (f"chase unmeasurable: {label} level "
+                          "corrupt — waiting for the retest / "
+                          "real leg")
         test = _latest_test(df, level, push, atr, lookback)
         if test != "sweep_fail":
             continue  # no failed test: nothing to protect against

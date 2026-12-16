@@ -39,6 +39,7 @@ not a free pass.
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass
 
 # The owner's bound: refusal is STRICTLY above 0.10 — a ratio of
@@ -58,6 +59,10 @@ _EPSILON_FLOOR = 1e-4
 # (1e-5 of ~3700 = 0.037); forged spread 0.001/stop 0.01 passed.
 _PASS_FLOOR = 0.037
 _PASS_SPREAD_FLOOR = 0.01
+# Geo5 envelope: a stop distance / spread beyond half the
+# entry price is corrupt geometry (spread 270 on a 2700 stop
+# passed at ratio exactly 0.10 on gold).
+_DIST_MAX_REL = 0.5
 
 
 @dataclass(frozen=True)
@@ -96,8 +101,9 @@ class FrictionAssessment:
         # quote-precision junk, never a measured cost.
         ok = self.refused is False and spread is not None \
             and stop is not None and ratio is not None \
-            and spread >= _PASS_SPREAD_FLOOR \
-            and stop >= _PASS_FLOOR \
+            and spread > _PASS_SPREAD_FLOOR \
+            and stop > _PASS_FLOOR \
+            and spread <= 5e6 and stop <= 5e6 \
             and 0 < ratio <= FRICTION_RATIO_LIMIT \
             and abs(ratio - spread / stop) <= 1e-6 * max(1.0, ratio)
         if not ok:
@@ -119,14 +125,25 @@ def _finite(value) -> float | None:
     Bool is not a price (True == 1.0 minted a 1.0 entry) and a
     numeric string is a corrupt shape, not a producer price —
     same contract as geometry_floor._finite (risk/sizing lane
-    2026-12-13: entry=True/stop=0.5/spread=0.01 passed the gate)."""
-    if isinstance(value, (bool, str, bytes)):
+    2026-12-13: entry=True/stop=0.5/spread=0.01 passed the gate).
+    Geo5: only a real number counts — Decimal and a hostile
+    ``__float__`` object passed here while every sibling gate
+    refused them; the hostile hook is never invoked."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         out = float(value)
     except Exception:  # noqa: BLE001 - hostile __float__
         return None
     return out if math.isfinite(out) else None
+
+
+def _safe_repr(value) -> str:
+    try:
+        return repr(value)[:80]
+    except Exception:  # noqa: BLE001 - hostile __repr__
+        return f"<{type(value).__name__}>"
 
 
 def assess_entry_friction(*, entry, stop, spread_price=None,
@@ -157,7 +174,8 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
         return FrictionAssessment(
             refused=True,
             detail="friction gate: entry/stop not measurable "
-                   f"(entry={entry!r}, stop={stop!r}) — fail "
+                   f"(entry={_safe_repr(entry)}, "
+                   f"stop={_safe_repr(stop)}) — fail "
                    "closed, no order")
     stop_distance = abs(entry_f - stop_f)
     if stop_distance <= 0:
@@ -166,6 +184,13 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             detail="friction gate: stop distance is zero "
                    f"(entry {entry_f}, stop {stop_f}) — no risk "
                    "distance to measure friction against, no order")
+    if stop_distance > entry_f * _DIST_MAX_REL:
+        return FrictionAssessment(
+            refused=True, stop_distance=stop_distance,
+            detail="friction gate: stop distance "
+                   f"{stop_distance:.2f} beyond half the entry "
+                   f"price {entry_f:.2f} — corrupt geometry, "
+                   "no order")
     # Supplied-but-unreadable is NOT absent (exec3): a NaN/inf/str
     # spread_price previously fell through to the points fallback
     # and passed on a stale points column.  The points path is
@@ -177,7 +202,7 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             return FrictionAssessment(
                 refused=True, stop_distance=stop_distance,
                 detail="friction gate: supplied spread_price not "
-                       f"measurable ({spread_price!r}) — fail "
+                       f"measurable ({_safe_repr(spread_price)}) — fail "
                        "closed, no order, no points fallback")
     else:
         pts = _finite(spread_points)
@@ -202,9 +227,10 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             return FrictionAssessment(
                 refused=True, stop_distance=stop_distance,
                 detail="friction gate: spread not measurable "
-                       f"(spread_price={spread_price!r}, "
-                       f"spread_points={spread_points!r}, "
-                       f"point={point!r}) — fail closed, no order")
+                       f"(spread_price={_safe_repr(spread_price)}, "
+                       f"spread_points={_safe_repr(spread_points)}, "
+                       f"point={_safe_repr(point)}) — fail closed, "
+                       "no order")
     if spread <= 0:
         # Zero spread is not a measured cost — it is a stale or
         # locked quote (or a points column that never filled);
@@ -215,6 +241,13 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
             spread_price=spread,
             detail=f"friction gate: non-positive spread ({spread}) "
                    "— crossed/invalid/unmeasured quote, no order")
+    if spread > entry_f * _DIST_MAX_REL:
+        return FrictionAssessment(
+            refused=True, stop_distance=stop_distance,
+            spread_price=spread,
+            detail=f"friction gate: spread {spread:.2f} beyond "
+                   f"half the entry price {entry_f:.2f} — "
+                   "corrupt quote, no order")
     ratio = spread / stop_distance
     if not math.isfinite(ratio) or ratio > FRICTION_RATIO_LIMIT:
         # Ratio overflow (huge spread, denormal stop distance):
@@ -239,7 +272,8 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
     # quote-precision junk, and it scales by instrument price.
     _floor = max(entry_f * 1e-5, _EPSILON_FLOOR)
     if stop_distance < _floor or spread < _floor \
-            or stop_distance <= entry_f * 1e-5:
+            or stop_distance <= max(entry_f * 1e-5, _PASS_FLOOR) \
+            or spread <= _PASS_SPREAD_FLOOR:
         return FrictionAssessment(
             refused=True, spread_price=spread,
             stop_distance=stop_distance, ratio=ratio,

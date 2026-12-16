@@ -803,20 +803,45 @@ def session_label(ts) -> dict:
     silver bullet 10:00 NY, London close 11:00 NY, NY close
     15:00 NY, Asia range overnight.  Uses the reader's session
     clock when available, UTC-hour fallback otherwise.
+
+    Fail-closed (geo5c): only an exact datetime/Timestamp is a
+    clock — epoch numbers, bare dates and date strings used to
+    coerce into a fabricated session/killzone.  Unknown time is
+    session "unknown", not in killzone, named.  Weekend-closed
+    bars (Fri 17:00 ET -> Sun 18:00 ET) are never in a killzone:
+    the clock maps, but the market is shut.
     """
+    from datetime import datetime as _dt
+    if not isinstance(ts, _dt) or pd.isna(ts):
+        return {"session": "unknown", "killzone": None,
+                "in_killzone": False,
+                "detail": "session unknown, killzone none "
+                          "(unreadable timestamp)"}
     try:
         from ..reader.session_timeframes import session_of
         sess, _ = session_of(pd.Timestamp(ts))
     except Exception:
         sess = "unknown"
     try:
-        ny = pd.Timestamp(ts).tz_convert("America/New_York") \
-            if pd.Timestamp(ts).tzinfo is not None else \
-            pd.Timestamp(ts).tz_localize("UTC").tz_convert(
-                "America/New_York")
-        hh = ny.hour + ny.minute / 60.0
+        stamp = pd.Timestamp(ts)
+        ny = stamp.tz_convert("America/New_York") \
+            if stamp.tzinfo is not None else \
+            stamp.tz_localize("UTC").tz_convert("America/New_York")
+        hh = (ny.hour + ny.minute / 60.0 + ny.second / 3600.0
+              + ny.microsecond / 3.6e9)
     except Exception:
-        hh = -1.0
+        return {"session": "unknown", "killzone": None,
+                "in_killzone": False,
+                "detail": "session unknown, killzone none "
+                          "(unreadable timestamp)"}
+    # Weekend close: Saturday all day, Sunday before the 18:00 ET
+    # reopen, Friday from the 17:00 ET close.
+    dow = ny.dayofweek  # Mon=0 .. Sun=6
+    if dow == 5 or (dow == 6 and hh < 18.0) or (dow == 4 and hh >= 17.0):
+        return {"session": sess, "killzone": None,
+                "in_killzone": False,
+                "detail": f"session {sess}, killzone none "
+                          "(weekend closed)"}
     killzone = None
     if 2.0 <= hh < 5.0:
         killzone = "london_killzone"

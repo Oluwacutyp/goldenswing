@@ -613,6 +613,26 @@ def _strict_price(value) -> float | None:
     return out if out is not None and 1e-4 <= out <= 1e7 else None
 
 
+def _selection_price(tick) -> float:
+    """Honest current price for chase/order selection (geo5b).
+
+    The tick mid, else the real bid/ask midpoint, else 0.0 —
+    selection then refuses named.  NEVER the verdict entry or
+    entry_ref: a missing/junk tick used to fabricate an
+    at-level reading and market-fill however far price had
+    actually run past the level."""
+    if not isinstance(tick, dict):
+        return 0.0
+    mid = _strict_price(tick.get("mid"))
+    if mid is not None:
+        return mid
+    bid = _strict_price(tick.get("bid"))
+    ask = _strict_price(tick.get("ask"))
+    if bid is not None and ask is not None and ask >= bid:
+        return (bid + ask) / 2.0
+    return 0.0
+
+
 def _strict_volume(value) -> float | None:
     out = _finite_float(value)
     return out if out is not None and 0.001 <= out <= 100.0 else None
@@ -17107,36 +17127,49 @@ class MT5Runner:
         the manipulation chase block on the entry clock.
         """
         zone = state.zone
-        if zone is None:
+        # Degenerate pending geometry (geo5b): inf ATR made the
+        # POI buffer infinite (through-check vanished), junk
+        # zone/level/price crashed or compared False and kept
+        # a pending whose chase distance was unmeasurable.
+        _dir = _exact_direction(getattr(state, "direction", None))
+        _level = _strict_price(getattr(state, "level", None))
+        _bottom = _strict_price(zone.get("bottom")) \
+            if isinstance(zone, dict) else None
+        _top = _strict_price(zone.get("top")) \
+            if isinstance(zone, dict) else None
+        if zone is None or _dir is None or _level is None \
+                or _bottom is None or _top is None \
+                or _top < _bottom:
             return ("stale_poi",
-                    "unverifiable POI (adopted pending, no zone)")
-        buf = 0.5 * atr if atr > 0 else 0.0
-        if price is not None:
-            if state.direction > 0 \
-                    and price < float(zone["bottom"]) - buf:
+                    ("unverifiable POI (adopted pending, no zone "
+                     "or degenerate pending geometry)"))
+        _atr = _finite_float(atr)
+        _price = _strict_price(price)
+        buf = 0.5 * _atr if _atr is not None and _price is not None \
+            and _price * 1e-5 < _atr <= _price * 0.5 else 0.0
+        if _price is not None:
+            price = _price
+            if _dir > 0 and price < _bottom - buf:
                 return ("stale_poi",
-                        f"price {float(price):.2f} through POI "
-                        f"support {float(zone['bottom']):.2f} "
-                        "+ buffer")
-            if state.direction < 0 \
-                    and price > float(zone["top"]) + buf:
+                        f"price {price:.2f} through POI "
+                        f"support {_bottom:.2f} + buffer")
+            if _dir < 0 and price > _top + buf:
                 return ("stale_poi",
-                        f"price {float(price):.2f} through POI "
-                        f"resistance {float(zone['top']):.2f} "
-                        "+ buffer")
+                        f"price {price:.2f} through POI "
+                        f"resistance {_top:.2f} + buffer")
             through = (
-                (state.direction > 0 and state.kind == "limit"
-                 and price <= state.level)
-                or (state.direction > 0 and state.kind == "stop"
-                    and price >= state.level)
-                or (state.direction < 0 and state.kind == "limit"
-                    and price >= state.level)
-                or (state.direction < 0 and state.kind == "stop"
-                    and price <= state.level))
+                (_dir > 0 and state.kind == "limit"
+                 and price <= _level)
+                or (_dir > 0 and state.kind == "stop"
+                    and price >= _level)
+                or (_dir < 0 and state.kind == "limit"
+                    and price >= _level)
+                or (_dir < 0 and state.kind == "stop"
+                    and price <= _level))
             if through:
                 return ("distance",
-                        f"price {float(price):.2f} already "
-                        f"through entry {state.level:.2f} — would "
+                        f"price {price:.2f} already "
+                        f"through entry {_level:.2f} — would "
                         "fill instantly at a bad price")
         # Manipulation re-evaluated on the pending's OWN entry
         # clock (survey finding 2.2): a safety leg, kept.
@@ -17145,18 +17178,18 @@ class MT5Runner:
                        if self._stack is not None else None)
         if entry_frame is not None and len(entry_frame):
             try:
-                atr_entry = float(atr14(entry_frame))
-            except Exception:  # noqa: BLE001 - a failed ATR read
-                # is a skipped check (fail-open), never a crash
+                atr_entry = atr14(entry_frame)
+            except Exception:  # noqa: BLE001 - unreadable ATR:
+                # chase_blocked judges it (tol 0), never a
+                # skipped check and never a crash (geo5b)
                 atr_entry = 0.0
-            if atr_entry > 0:
-                blocked, why = chase_blocked(
-                    entry_frame, state.direction, state.level,
-                    atr_entry, tf=entry_tf)
-                if blocked:
-                    return ("score_drop",
-                            f"manipulation filter ON "
-                            f"[{entry_tf}]: {why}")
+            blocked, why = chase_blocked(
+                entry_frame, state.direction, state.level,
+                atr_entry, tf=entry_tf)
+            if blocked:
+                return ("score_drop",
+                        f"manipulation filter ON "
+                        f"[{entry_tf}]: {why}")
         # Validity re-judgment against current context: the
         # headline.  Downtime age is evidence with value zero;
         # only conviction collapse cancels.
@@ -20178,9 +20211,14 @@ class MT5Runner:
         # MARKET.  Anything else (limit/stop/invalid) is refused
         # rather than leaving a pending whose fill could never
         # resolve this claim.
-        direction = 1 if int(candidate.get("direction", 0)) > 0 else -1
-        entry_ref = float(candidate.get("entry_reference") or 0.0)
-        mid = float(tick.get("mid") or entry_ref)
+        # Exact direction / entry / honest tick (geo5b): junk
+        # direction flipped to short, a missing mid fabricated
+        # at-level from entry_ref, and a missing entry_ref hit
+        # select_order_type's legacy no-level market fallback.
+        direction = _exact_direction(candidate.get("direction")) or 0
+        entry_ref = _strict_price(
+            candidate.get("entry_reference")) or 0.0
+        mid = _selection_price(tick)
         setup_row = None
         try:
             # The candidate's own row, any status: at placement
@@ -20200,14 +20238,16 @@ class MT5Runner:
             except Exception:
                 setup_row = None
         setup = (setup_row or {}).get("payload") or {}
-        atr_m5 = 0.0
-        try:
-            atr_m5 = float(setup.get("atr_m5") or 0.0)
-        except (TypeError, ValueError):
-            atr_m5 = 0.0
-        kind, _level, _why = select_order_type(
-            direction=direction, price=mid, entry_ref=entry_ref,
-            atr=atr_m5)
+        atr_m5 = _finite_float(setup.get("atr_m5")) or 0.0
+        if direction == 0 or entry_ref <= 0 or mid <= 0:
+            kind, _level, _why = (
+                "invalid", 0.0,
+                ("hot scalp chase unmeasurable: direction / "
+                 "entry_reference / tick degenerate"))
+        else:
+            kind, _level, _why = select_order_type(
+                direction=direction, price=mid,
+                entry_ref=entry_ref, atr=atr_m5)
         if kind != "market":
             self.journal.log_note(
                 f"mt5: hot_scalp placement refused {sid}: order "
@@ -24222,9 +24262,8 @@ class MT5Runner:
             # H1.  sig.atr rides that same frame.
             if self.cfg.manipulation_filter:
                 blocked, why = chase_blocked(
-                    frame, int(sig.direction),
-                    float(sig.entry_ref), float(sig.atr),
-                    tf=eval_clock)
+                    frame, sig.direction, sig.entry_ref,
+                    sig.atr, tf=eval_clock)
                 if blocked:
                     stats["manipulation_blocked"] = stats.get(
                         "manipulation_blocked", 0) + 1
@@ -24277,9 +24316,9 @@ class MT5Runner:
             if funding is not None:
                 _action, _code = confirmation_gate_action(
                     funding.confirm_decision,
-                    direction=int(sig.direction),
-                    verdict_direction=int(
-                        (verdict or {}).get("direction", 0) or 0))
+                    direction=sig.direction,
+                    verdict_direction=(verdict or {}).get(
+                        "direction", 0))
                 if _action != "proceed":
                     _dead = _action == "dead"
                     _why = (
@@ -28067,9 +28106,9 @@ class MT5Runner:
         if not self._check_margin(pb, sig, lots, is_layer, acct):
             return
         # Selection: where is price vs the entry level NOW?
-        price = float((self._last_tick or {}).get("mid")
-                      or (verdict or {}).get("entry")
-                      or sig.entry_ref)
+        # Honest tick only (geo5b): no verdict/entry_ref
+        # fallback fabricating an at-level market fill.
+        price = _selection_price(self._last_tick)
         # Placement-time urgency + volume profile (dispatch
         # context): urgency from the live tick (session + ATR
         # velocity + zone distance), profile from the H1 closed
@@ -28099,14 +28138,19 @@ class MT5Runner:
             _intent = (getattr(sig, "execution_intent", None)
                        or execution_intent_for(pb.name, sig))
         _spec = _spec_for(pb.name) if not is_layer else None
+        # Raw atr/entry/declared skip into selection (geo5b):
+        # float() coercion here turned a corrupt declaration
+        # ("0.25"/True/NaN) into a live bucket or crashed;
+        # select_order_type judges the shapes itself.
         kind, level, reason = select_order_type(
             direction=int(sig.direction), price=price,
-            entry_ref=float(sig.entry_ref),
-            zone=(verdict or {}).get("zone"), atr=float(sig.atr),
+            entry_ref=sig.entry_ref,
+            zone=(verdict or {}).get("zone"), atr=sig.atr,
             urgency=_urgency, profile=_profile,
-            intent_family=(_intent or {}).get("family"),
-            chase_skip_atr=float(
-                getattr(_spec, "chase_skip_atr", 0.0) or 0.0))
+            intent_family=(_intent or {}).get("family")
+            if isinstance(_intent, dict) else _intent,
+            chase_skip_atr=getattr(_spec, "chase_skip_atr", 0.0)
+            if _spec is not None else 0.0)
         if _intent is not None:
             self.journal.log_note(
                 f"mt5: execution intent {pb.name}: "

@@ -144,9 +144,34 @@ def _bar_sound(o, h, l, c, t) -> bool:
 
 
 def _clock_ok(df) -> bool:
+    # Duplicated stamps are one bar replayed, never two bars
+    # (geo5c): breakout + retest on the same timestamp minted a
+    # setup from a single bar.  Shared by killzone_open + judas.
     idx = getattr(df, "index", None)
     return isinstance(idx, _pd.DatetimeIndex) and not idx.hasnans \
-        and idx.is_monotonic_increasing
+        and idx.is_monotonic_increasing and not idx.has_duplicates
+
+
+#: A bar gap beyond this is a new epoch (weekend/holiday): the
+#: pre-range / armed setup from before it is stale, never armed
+#: or retested across it.  Normal H1 gaps (daily break) are ~2h.
+MAX_BAR_GAP_SECONDS = 26 * 3600
+
+
+def _stamp_epoch(ts) -> float | None:
+    """Epoch seconds of an exact stamp, else None (absent bar)."""
+    from datetime import datetime as _dt
+    if not isinstance(ts, _dt):
+        return None
+    try:
+        stamp = _pd.Timestamp(ts)
+        if _pd.isna(stamp):
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize("UTC")
+        return float(stamp.timestamp())
+    except Exception:  # noqa: BLE001 — degenerate clock absent
+        return None
 
 
 def _int_or(x, default):
@@ -449,6 +474,55 @@ def absorption_read(o, h, l, c, v, t: int, level: float,
 
 
 
+def _restored_armed(arm, block_session) -> dict | None:
+    """A restored armed setup, coherent or absent (geo5c).
+
+    The breakout edge must BE the pre-range edge for its
+    direction (a restored edge at 50 under a 100-110 pre-range
+    minted a far entry outside the zone), indices exact and
+    ordered, pullback on the loss side of the edge, session the
+    live block session.  Extra keys are stripped."""
+    if not isinstance(arm, dict):
+        return None
+    if arm.get("session") not in OPEN_SESSIONS \
+            or arm.get("session") != block_session:
+        return None
+    pre_high, pre_low = _fin(arm.get("pre_high")), _fin(arm.get("pre_low"))
+    armed_idx = arm.get("armed_idx")
+    if pre_high is None or pre_low is None \
+            or not pre_high > pre_low > 0 \
+            or isinstance(armed_idx, bool) \
+            or not isinstance(armed_idx, (int, np.integer)) \
+            or armed_idx < 0:
+        return None
+    out = {"session": arm["session"], "pre_low": pre_low,
+           "pre_high": pre_high, "armed_idx": int(armed_idx),
+           "breakout": None, "pullback": None}
+    br = arm.get("breakout")
+    if br is None:
+        return out if arm.get("pullback") is None else None
+    if not isinstance(br, dict):
+        return None
+    d, edge, idx = br.get("direction"), _fin(br.get("edge")), br.get("idx")
+    if isinstance(d, bool) or not isinstance(d, (int, np.integer)) \
+            or int(d) not in (1, -1) or edge is None \
+            or isinstance(idx, bool) \
+            or not isinstance(idx, (int, np.integer)) \
+            or idx < armed_idx:
+        return None
+    d = int(d)
+    if edge != (pre_high if d == 1 else pre_low):
+        return None
+    pb = arm.get("pullback")
+    if pb is not None:
+        pb = _fin(pb)
+        if pb is None or pb <= 0 or (edge - pb) * d < 0:
+            return None
+    out["breakout"] = {"direction": d, "edge": edge, "idx": int(idx)}
+    out["pullback"] = pb
+    return out
+
+
 class _Engine:
     """Streaming killzone-open detector: session blocks + armed setups."""
 
@@ -458,12 +532,27 @@ class _Engine:
         self.block_high: float = float("-inf")
         self.block_low: float = float("inf")
         self.armed: dict | None = None
+        self._last_epoch: float | None = None
 
     def process(self, o, h, l, c, t: int, collect: bool,
                 ts=None, v=None) -> list[dict]:
         out: list[dict] = []
         if ts is None:
             return out
+        epoch = _stamp_epoch(ts[t])
+        if epoch is None:
+            return out  # junk stamp: absent bar, no session fact
+        if self._last_epoch is not None and (
+                epoch <= self._last_epoch
+                or epoch - self._last_epoch > MAX_BAR_GAP_SECONDS):
+            # Duplicated/reversed stamp or weekend/holiday gap:
+            # stale block + armed setup die; this bar starts a
+            # fresh block, never arms from the stale pre-range.
+            self.block_session = None
+            self.block_high = float("-inf")
+            self.block_low = float("inf")
+            self.armed = None
+        self._last_epoch = epoch
         sess = session_of(ts[t])[0]
         sound = _bar_sound(o, h, l, c, t)
         # --- session-block bookkeeping (runs on EVERY bar, ATR or
@@ -618,7 +707,8 @@ class _Engine:
         return {"block_session": self.block_session,
                 "block_high": self.block_high,
                 "block_low": self.block_low,
-                "armed": self.armed}
+                "armed": self.armed,
+                "last_epoch": self._last_epoch}
 
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
@@ -629,29 +719,18 @@ class _Engine:
         eng.block_session = sess if sess in (
             "asia", "london", "overlap", "newyork", "off") else None
         bh, bl = _fin(state.get("block_high")), _fin(state.get("block_low"))
-        eng.block_high = bh if bh is not None and bh > 0 else float("-inf")
-        eng.block_low = bl if bl is not None and bl > 0 else float("inf")
+        if bh is not None and bl is not None and bh > bl > 0:
+            eng.block_high, eng.block_low = bh, bl
+        elif bh is not None and bl is None and bh > 0:
+            eng.block_high = bh
+        elif bl is not None and bh is None and bl > 0:
+            eng.block_low = bl
+        # Inverted/zero-width block extremes are absent, never a
+        # pre-range waiting to arm.
+        le = _fin(state.get("last_epoch"))
+        eng._last_epoch = le if le is not None and le > 0 else None
         arm = state.get("armed")
-        if isinstance(arm, dict) and arm.get("session") in OPEN_SESSIONS \
-                and _fin(arm.get("pre_high")) is not None \
-                and _fin(arm.get("pre_low")) is not None \
-                and arm["pre_high"] > arm["pre_low"] > 0 \
-                and isinstance(arm.get("armed_idx"), int) \
-                and not isinstance(arm.get("armed_idx"), bool):
-            br = arm.get("breakout")
-            if br is not None and not (
-                    isinstance(br, dict)
-                    and br.get("direction") in (1, -1)
-                    and _fin(br.get("edge")) is not None
-                    and isinstance(br.get("idx"), int)):
-                arm = None
-            else:
-                pb = arm.get("pullback")
-                arm = {**arm, "pullback": pb if _fin(pb) is not None
-                       else None}
-        else:
-            arm = None
-        eng.armed = arm
+        eng.armed = _restored_armed(arm, eng.block_session)
         return eng
 
 
@@ -840,8 +919,41 @@ class KillzoneOpenPlaybook(Playbook):
             return False, "degenerate setup facts"
         if retest <= breakout:
             return False, "retest must come strictly after breakout"
+        if retest - breakout > RETEST_BARS:
+            return False, "retest outside the 6-bar validity window"
         if retest != signal.index:
             return False, "retest bar != signal bar"
+        # Entry IS the broken pre-range edge (geo5c, owner live:
+        # SHORT entry 3719.9 vs zone 3667.9-3671.5 was a resting
+        # limit dressed as taken).  A far entry rests as a named
+        # limit; it never verifies as a market entry at the edge.
+        d = 1 if signal.direction == 1 else -1
+        edge = pre_high if d == 1 else pre_low
+        for label, value in (("entry fact", c.get("entry")),
+                             ("signal entry", signal.entry_ref)):
+            v = fin_pos(value) if value is not None else None
+            if value is not None and (
+                    v is None or abs(v - edge) > max(1e-9, edge * 1e-9)):
+                return False, (
+                    f"{label} {value!r} is not the broken "
+                    f"pre-range edge {edge} (far entry rests as a "
+                    f"limit, never a taken market entry)")
+        zone = getattr(signal, "entry_zone", None)
+        if zone is not None and (
+                not isinstance(zone, (list, tuple)) or len(zone) != 2
+                or fin_pos(zone[0]) is None
+                or fin_pos(zone[1]) is None
+                or not zone[0] <= edge <= zone[1]):
+            return False, (
+                "entry zone is inverted/degenerate or does "
+                "not contain the broken pre-range edge")
+        # The signal bar's own session is the fact session: a
+        # london-open fact on an off-session bar verifies nothing.
+        epoch = _stamp_epoch(getattr(signal, "timestamp", None))
+        if epoch is None:
+            return False, "signal timestamp unreadable (session unknown)"
+        if session_of(signal.timestamp)[0] != c["session"]:
+            return False, "signal bar session != setup session fact"
         return geometry_facts_ok(c, signal.direction)
 
     # ------------------------------------------------------- live path

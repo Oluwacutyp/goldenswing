@@ -86,13 +86,19 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
 # intrabar targets: killzone 180.3 -> 200.2R, judas 48.2 ->
 # 77.5R, both net of spread.
 RECORDED = {
-    "killzone_open": {"trades": 371, "total_r": 200.2, "pf": 2.40,
-                      "h1": 98.7, "h2": 101.5},
+    # Re-measured 2026-12-16 (geo5c): a >26h bar gap (weekend/
+    # holiday) now resets the session block / armed setup /
+    # pending sweep instead of merging a stale pre-range across
+    # the gap or retesting a days-old sweep.  Killzone 371 -> 374
+    # (fresh post-gap blocks arm legitimately), judas 86 -> 82
+    # (stale sweeps dropped); both halves stay positive.
+    "killzone_open": {"trades": 374, "total_r": 211.8, "pf": 2.51,
+                      "h1": 100.0, "h2": 111.8},
     # judas re-measured 2026-12-15 (play5c): 11 of the 97
     # recorded trades were same-bar/same-entry duplicates from
     # multiple sweeps of one Asia level retesting together.
-    "judas_swing": {"trades": 86, "total_r": 74.5, "pf": 3.68,
-                    "h1": 40.6, "h2": 33.8},
+    "judas_swing": {"trades": 82, "total_r": 73.6, "pf": 3.86,
+                    "h1": 38.7, "h2": 34.8},
 }
 
 

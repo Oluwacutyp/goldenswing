@@ -94,6 +94,12 @@ _PASS_MIN = 0.037
 _PRICE_MAX = 1e7
 # Declared-target bound: 100 rungs passed; a ladder is short.
 _MAX_TARGETS = 64
+# Geo5 envelope: distances beyond half the entry price, an ATR
+# beyond half the entry, or a leg beyond 100x ATR are corrupt
+# geometry (a 1e7 target passed at 768946x ATR; a stop at 1.0
+# on gold passed at 284x ATR) — ratio floors alone mint them.
+_DIST_MAX_REL = 0.5
+_X_MAX = 100.0
 
 
 @dataclass(frozen=True)
@@ -137,22 +143,25 @@ class GeometryAssessment:
 
         def _consistent(dist, x):
             return dist is not None and x is not None \
-                and _PASS_MIN <= dist <= _PRICE_MAX \
+                and _PASS_MIN < dist <= _PRICE_MAX \
+                and x <= _X_MAX \
                 and abs(x - dist / atr) <= 1e-6 * max(1.0, x)
 
         ok = self.refused is False and atr is not None \
-            and _PASS_MIN <= atr <= _PRICE_MAX \
+            and _PASS_MIN < atr <= _PRICE_MAX \
             and inv_x is not None and inv_x >= MIN_INVALIDATION_ATR \
             and _consistent(inv_d, inv_x)
         if ok and tgt_d is None and tgt_x is None:
             # No declared target: range is the invalidation leg.
             ok = rng_d is not None and rng_x is not None \
+                and rng_x <= _X_MAX \
                 and abs(rng_d - inv_d) <= 1e-6 * max(1.0, inv_d) \
                 and abs(rng_x - inv_x) <= 1e-6 * max(1.0, inv_x)
         elif ok:
             ok = tgt_x is not None and tgt_x >= MIN_TARGET_ATR \
                 and _consistent(tgt_d, tgt_x) \
                 and rng_d is not None and rng_x is not None \
+                and rng_x <= 2 * _X_MAX \
                 and abs(rng_d - (inv_d + tgt_d)) \
                 <= 1e-6 * max(1.0, rng_d) \
                 and abs(rng_x - (inv_x + tgt_x)) \
@@ -239,6 +248,9 @@ def _nearest_target(targets, entry: float, direction: int):
         return None, "corrupt"
     if any((v - entry) * direction <= 0 for v in vals):
         return None, "wrong_side"
+    if any((v - entry) * direction > entry * _DIST_MAX_REL
+           for v in vals):
+        return None, "envelope"
     return min(vals, key=lambda v: (v - entry) * direction), "ok"
 
 
@@ -276,7 +288,13 @@ def assess_geometry(*, entry, invalidation, targets=None,
             detail=f"geometry floor: ATR not positive ({atr_f}) — "
                    "no volatility unit to measure geometry "
                    "against, no order")
-    if atr_f < _PRICE_MIN or atr_f <= entry_f * 1e-5:
+    if atr_f > entry_f * _DIST_MAX_REL:
+        return GeometryAssessment(
+            refused=True, atr=atr_f,
+            detail=f"geometry floor: ATR {atr_f:g} beyond half "
+                   f"the entry price {entry_f:g} — corrupt "
+                   "volatility unit, no order")
+    if atr_f <= _PASS_MIN or atr_f <= entry_f * 1e-5:
         # Epsilon ATR (order4a, friction shape): atr=1e-12
         # against a 10-point stop minted inv_x=1e13 and
         # passed — the volatility unit itself inside quote
@@ -300,6 +318,13 @@ def assess_geometry(*, entry, invalidation, targets=None,
                    f"side (entry {entry_f}, invalidation {inv_f}, "
                    f"direction {d:+d}) — the thesis is already "
                    "dead, no order")
+    if inv_signed > entry_f * _DIST_MAX_REL:
+        return GeometryAssessment(
+            refused=True, atr=atr_f, inv_distance=inv_signed,
+            detail="geometry floor: invalidation distance "
+                   f"{inv_signed:.2f} beyond half the entry "
+                   f"price {entry_f:.2f} — corrupt geometry, "
+                   "no order")
     inv_x = inv_signed / atr_f
     tgt_f, declared = _nearest_target(targets, entry_f, d)
     tgt_signed = ((tgt_f - entry_f) * d
@@ -320,6 +345,19 @@ def assess_geometry(*, entry, invalidation, targets=None,
                 "inv_x": inv_x, "tgt_distance": tgt_signed,
                 "tgt_x": tgt_x, "range_distance": range_distance,
                 "range_x": range_x}
+    if declared == "envelope":
+        return GeometryAssessment(
+            refused=True, atr=atr_f, inv_distance=inv_signed,
+            inv_x=inv_x,
+            detail="geometry floor: a declared target is beyond "
+                   "half the entry price — corrupt target "
+                   "geometry, no order")
+    if inv_x > _X_MAX or (tgt_x is not None and tgt_x > _X_MAX):
+        return GeometryAssessment(
+            refused=True, **measured,
+            detail="geometry floor: a geometry leg beyond "
+                   f"{_X_MAX:.0f}x ATR (invalidation {inv_x:.2f}x, "
+                   f"target {tgt_x}) — corrupt geometry, no order")
     if declared == "corrupt":
         return GeometryAssessment(
             refused=True, atr=atr_f, inv_distance=inv_signed,
@@ -327,9 +365,9 @@ def assess_geometry(*, entry, invalidation, targets=None,
             detail="geometry floor: a declared target is not a "
                    "positive finite price — corrupt target "
                    "geometry, no order")
-    if inv_signed < _PRICE_MIN or (
+    if inv_signed <= _PASS_MIN or (
             tgt_signed is not None
-            and 0 < tgt_signed < _PRICE_MIN):
+            and 0 < tgt_signed <= _PASS_MIN):
         return GeometryAssessment(
             refused=True, **measured,
             detail="geometry floor: epsilon stop/target distance "

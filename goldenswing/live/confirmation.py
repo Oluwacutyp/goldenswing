@@ -76,6 +76,7 @@ close).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -114,6 +115,39 @@ CONFIRM_DEAD_DECISIONS = frozenset({
 })
 
 
+def _strict_num(value) -> float | None:
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float, np.integer,
+                                      np.floating)):
+        return None
+    try:
+        out = float(value)
+    except Exception:  # noqa: BLE001 - hostile __float__
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _exact_direction(value) -> int | None:
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, np.integer)):
+        return None
+    return int(value) if int(value) in (1, -1) else None
+
+
+def _cap_ceiling(value, canonical: float) -> float:
+    """Measured chase cap as a ceiling, re-judged at use
+    (geo5b): looser/NaN/inf mutation falls back to canonical."""
+    out = _strict_num(value)
+    return out if out is not None and 0.0 < out <= canonical \
+        else canonical
+
+
+def _cap_floor(value, canonical: float, hi: float) -> float:
+    out = _strict_num(value)
+    return out if out is not None and canonical <= out <= hi \
+        else canonical
+
+
 def confirmation_gate_action(confirm_decision, *, direction: int,
                              verdict_direction: int
                              ) -> tuple[str, str]:
@@ -130,10 +164,19 @@ def confirmation_gate_action(confirm_decision, *, direction: int,
     is still awaited; ``("dead", "path.confirmation_dead")``
     when the chain is dead.
     """
-    decision = str(confirm_decision or "")
+    decision = confirm_decision.strip().lower() \
+        if isinstance(confirm_decision, str) else ""
     if not decision or decision == "confirm":
         return "proceed", ""
-    if int(direction) != int(verdict_direction):
+    cand_dir = _exact_direction(direction)
+    verdict_dir = _exact_direction(verdict_direction)
+    # A verdict in the OTHER direction does not speak to this
+    # candidate.  Junk direction on either side cannot prove
+    # that, so a dead/wait verdict binds (geo5b: NaN crashed,
+    # "MISSED"/"missed " read unknown and proceeded — the
+    # do-not-chase verdict silently dropped).
+    if cand_dir is not None and verdict_dir is not None \
+            and cand_dir != verdict_dir:
         return "proceed", ""
     if decision in CONFIRM_DEAD_DECISIONS:
         return "dead", "path.confirmation_dead"
@@ -266,7 +309,8 @@ def _find_breaks(frame, direction: int, atr: float, *,
                 or not np.isfinite(swing) or swing <= 0:
             continue
         beyond = (close - swing) * direction / atr
-        if not np.isfinite(beyond) or beyond < BREAK_MIN_ATR:
+        if not np.isfinite(beyond) or beyond < _cap_floor(
+                BREAK_MIN_ATR, 0.1, 2.0):
             continue
         if _body_wick(row) < BREAK_BODY_WICK_MIN:
             continue
@@ -282,20 +326,44 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
                           atr: float) -> ConfirmVerdict:
     """STATE 4: CHoCH/BOS + FVG price + time overlap."""
     base = ConfirmVerdict()
-    if frame is None or len(frame) < 2 \
-            or not np.isfinite(atr) or atr <= 0:
+    atr_v = _strict_num(atr)
+    dir_v = _exact_direction(direction)
+    try:
+        n_bars = len(frame) if frame is not None else 0
+    except Exception:  # noqa: BLE001 - hostile frame shape
+        n_bars = 0
+    if frame is None or n_bars < 2 or atr_v is None \
+            or atr_v <= 0 or dir_v is None:
         base.decision = "invalid"
         base.log = "no bars for STATE 4 confirmation"
         return base
-    fvg = dict((displacement or {}).get("fvg") or {})
+    atr, direction = atr_v, dir_v
+    disp = displacement if isinstance(displacement, dict) else {}
+    fvg_raw = disp.get("fvg")
+    fvg = dict(fvg_raw) if isinstance(fvg_raw, dict) else {}
     if not fvg:
         base.decision = "wait_fvg"
         base.log = "FVG without CHoCH/BOS — awaiting FVG"
         return base
+    n = n_bars
+    top = _strict_num(fvg.get("top"))
+    bottom = _strict_num(fvg.get("bottom"))
+    fvg_pos_raw = fvg.get("bar_pos", -1)
+    if top is None or bottom is None or top <= 0 or bottom <= 0 \
+            or top < bottom \
+            or isinstance(fvg_pos_raw, bool) \
+            or not isinstance(fvg_pos_raw, (int, np.integer)) \
+            or not 0 <= int(fvg_pos_raw) < n \
+            or not bottom * 1e-5 < atr <= top * 0.5:
+        # Corrupt FVG reference / degenerate ATR (geo5b): the
+        # overlap and missed distances measured against it are
+        # fiction — invalid, never wait/confirm on junk.
+        base.decision = "invalid"
+        base.log = ("STATE 4: FVG geometry or ATR degenerate — "
+                    "chase distance unmeasurable, invalid")
+        return base
     base.fvg = fvg
-    fvg_pos = int(fvg.get("bar_pos", -1))
-    n = len(frame)
-    top, bottom = float(fvg["top"]), float(fvg["bottom"])
+    fvg_pos = int(fvg_pos_raw)
     # Break events from 1 bar before FVG formation (CHoCH-before-
     # FVG case) to the last bar.
     breaks = _find_breaks(frame, direction, atr,
@@ -370,7 +438,7 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     base.break_pos = first["pos"]
     # CHoCH extreme = the broken swing level (BOS-hold reference).
     base.choch_extreme = float(first["swing"])
-    if overlap > PRICE_FAR_ATR:
+    if overlap > _cap_ceiling(PRICE_FAR_ATR, 0.5):
         base.decision = "wait_retracement"
         base.kind = "msb" if msb else first["kind"]
         base.log = (f"CHoCH far from FVG, no overlap "
@@ -466,7 +534,7 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         base.log = ("complex pullback, FVG unmitigated, BOS "
                     "holds, window extended to 12 M15")
         return base
-    if dist_to_fvg > MISSED_RUNAWAY_ATR:
+    if dist_to_fvg > _cap_ceiling(MISSED_RUNAWAY_ATR, 1.0):
         base.decision = "missed"
         base.log = (f"missed retracement, FVG left behind "
                     f"(price {dist_to_fvg:.1f} ATR away, "

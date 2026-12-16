@@ -8,6 +8,9 @@ bonus; urgency NaN/inf frame granted inside-zone +40 (100) and a
 missing zone bottom read every price as inside; conviction NaN
 binned Q1 with NaN conviction, inf Q4, -20 -> -0.2, 150 -> 1.5.
 Clean parity: the probe frame scores 46.85 before and after.
+Re-measured 2026-12-16 (geo5c): 45.10 — the probe frame ends
+Sunday 07:00 UTC, weekend-closed; it previously earned the
+London-killzone session bonus on a shut market.
 """
 import json
 import math
@@ -50,7 +53,7 @@ def _score(**kw):
 
 def test_clean_parity():
     s = _score()
-    assert s.total == pytest.approx(46.85, abs=0.01)
+    assert s.total == pytest.approx(45.10, abs=0.01)
     assert s.direction == 1 and not s.flipped
     json.dumps(s.breakdown(), allow_nan=False)
 

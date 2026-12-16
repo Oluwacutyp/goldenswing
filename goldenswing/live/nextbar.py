@@ -60,6 +60,7 @@ move is the documented size of it.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 # Next-bar thresholds (spec).
@@ -72,6 +73,36 @@ DOJI_RANGE_ATR = 0.25
 MISSED_FVG_ATR = 1.0
 HIGH_VOL_ATR_MULT = 1.5
 VOTE_ADJUST = 23.0
+
+
+def _strict_num(value) -> float | None:
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except Exception:  # noqa: BLE001 - hostile __float__
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _price(value) -> float | None:
+    out = _strict_num(value)
+    return out if out is not None and 1e-4 <= out <= 1e7 else None
+
+
+def _cap_ceiling(value, canonical: float) -> float:
+    """Measured cap as a ceiling, re-judged at use (geo5b)."""
+    out = _strict_num(value)
+    return out if out is not None and 0.0 < out <= canonical \
+        else canonical
+
+
+def _cap_floor(value, canonical: float, hi: float) -> float:
+    """Measured threshold as a floor, re-judged at use."""
+    out = _strict_num(value)
+    return out if out is not None and canonical <= out <= hi \
+        else canonical
 
 
 @dataclass
@@ -97,7 +128,8 @@ def _is_doji(bar: dict, atr: float) -> bool:
     bw = _body_wick(bar)
     rng = (float(bar["high"]) - float(bar["low"])) / atr \
         if atr > 0 else 0.0
-    return bw < DOJI_BODY_WICK_MAX and rng < DOJI_RANGE_ATR
+    return bw < _cap_ceiling(DOJI_BODY_WICK_MAX, 0.5) \
+        and rng < _cap_ceiling(DOJI_RANGE_ATR, 0.25)
 
 
 def is_high_vol(atr: float, atr_avg: float, *,
@@ -109,7 +141,10 @@ def is_high_vol(atr: float, atr_avg: float, *,
         return True
     if session_killzone == "ny_killzone":
         return True
-    return atr_avg > 0 and atr > HIGH_VOL_ATR_MULT * atr_avg
+    atr_v, avg_v = _strict_num(atr), _strict_num(atr_avg)
+    return atr_v is not None and avg_v is not None \
+        and avg_v > 0 and atr_v > _cap_floor(
+            HIGH_VOL_ATR_MULT, 1.5, 10.0) * avg_v
 
 
 def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
@@ -131,10 +166,80 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     never a 3rd.
     """
     out = NextBarDecision()
-    score = float(attempt.get("score", 55.0))
-    close = float(next_bar["close"])
-    vol_ratio = next_bar.get("volume_ratio")
+    # Degenerate inputs invalidate named (geo5b): inf/NaN ATR
+    # read dist 0 and waited/institutionalised past a runaway,
+    # corrupt FVG top bypassed the missed check entirely,
+    # string shapes crashed, negative waits re-armed forever.
+    score = _strict_num(attempt.get("score", 55.0)) \
+        if isinstance(attempt, dict) else None
+    bar = {}
+    if isinstance(next_bar, dict):
+        bar = {k: _price(next_bar.get(k))
+               for k in ("open", "high", "low", "close")}
+    vol_ratio = next_bar.get("volume_ratio") \
+        if isinstance(next_bar, dict) else None
+    if vol_ratio is not None:
+        vol_ratio = _strict_num(vol_ratio)
+    edge_v, atr_v = _price(edge), _strict_num(atr)
+    dir_ok = not isinstance(breakout_dir, bool) \
+        and isinstance(breakout_dir, int) \
+        and int(breakout_dir) in (1, -1)
+    waits_ok = not isinstance(waits_used, bool) \
+        and isinstance(waits_used, int) and waits_used >= 0
+    zone_ok = (zone_low is None and zone_high is None) or (
+        _price(zone_low) is not None
+        and _price(zone_high) is not None
+        and _price(zone_low) <= _price(zone_high))
+    fvg_top = _price(fvg.get("top")) if isinstance(fvg, dict) \
+        else None
+    fvg_bottom = _price(fvg.get("bottom")) \
+        if isinstance(fvg, dict) else None
+    fvg_ok = fvg is None or (fvg_top is not None
+                             and fvg_bottom is not None
+                             and fvg_bottom <= fvg_top)
+    swing_ok = swing_level is None or _price(swing_level) is not None
+    if score is None or not 0.0 <= score <= 100.0 \
+            or any(v is None for v in bar.values()) \
+            or len(bar) < 4 \
+            or bar["high"] < max(bar["open"], bar["close"]) \
+            or bar["low"] > min(bar["open"], bar["close"]) \
+            or (isinstance(next_bar, dict)
+                and next_bar.get("volume_ratio") is not None
+                and (vol_ratio is None or vol_ratio < 0)) \
+            or edge_v is None or atr_v is None \
+            or not edge_v * 1e-5 < atr_v <= edge_v * 0.5 \
+            or not dir_ok or not waits_ok or not zone_ok \
+            or not fvg_ok or not swing_ok:
+        out.decision, out.reason = "invalidate", \
+            "chase_unmeasurable"
+        out.log = ("next-bar test unmeasurable: degenerate "
+                   "ATR / edge / FVG / direction — invalidate, "
+                   "no chase")
+        return out
+    breakout_dir, edge, atr = int(breakout_dir), edge_v, atr_v
+    if zone_low is not None:
+        zone_low, zone_high = _price(zone_low), _price(zone_high)
+    if swing_level is not None:
+        swing_level = _price(swing_level)
+    if fvg is not None:
+        fvg = {"top": fvg_top, "bottom": fvg_bottom}
+    next_bar = bar
+    close = bar["close"]
     bw = _body_wick(next_bar)
+
+    # Missed move FIRST (geo5b): a doji-shaped runaway bar
+    # used to wait instead of invalidating.  Distance is past
+    # the NEAR FVG edge (top long / bottom short) — measuring
+    # shorts from the top inflated it by the FVG width.
+    if fvg is not None:
+        near_edge = fvg["top"] if breakout_dir > 0 \
+            else fvg["bottom"]
+        dist_fvg = (close - near_edge) * breakout_dir / atr
+        if dist_fvg > _cap_ceiling(MISSED_FVG_ATR, 1.0):
+            out.decision, out.reason = "invalidate", "missed"
+            out.log = ("missed, price ran >1 ATR from FVG, no "
+                       "chase — back to STATE 1")
+            return out
 
     if _is_doji(next_bar, atr):
         if waits_used >= 1:
@@ -176,7 +281,8 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
             out.evidence.append("fvg_mitigated")
         out.decision = "retail"
         out.reason = "close_back_inside"
-        out.score_new = max(0.0, score - VOTE_ADJUST)
+        out.score_new = max(0.0, score - _cap_ceiling(
+            VOTE_ADJUST, 23.0))
         ev = (", " + ", ".join(out.evidence)) if out.evidence \
             else ""
         out.log = (f"ambiguous -> retail, next bar close back "
@@ -184,29 +290,19 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
                    f"{out.score_new:.0f}, sweep arms")
         return out
 
-    # Missed move: close > 1.0 ATR from the FVG -> the entry
-    # level is gone.  No chase, back to STATE 1.
-    if fvg is not None:
-        dist_fvg = (close - float(fvg["top"])) * breakout_dir \
-            / atr if atr > 0 else 0.0
-        if dist_fvg > MISSED_FVG_ATR:
-            out.decision, out.reason = "invalidate", "missed"
-            out.log = ("missed, price ran >1 ATR from FVG, no "
-                       "chase — back to STATE 1")
-            return out
-
     # Decisive condition 2: close BEYOND the edge.  The
     # hierarchical confirms must ALL hold for INSTITUTIONAL;
     # any confirm failing makes it MIXED (wait one more bar).
-    beyond = (close - edge) * breakout_dir / atr if atr > 0 \
-        else 0.0
-    close_beyond = beyond >= NEXT_CLOSE_BEYOND_ATR
+    beyond = (close - edge) * breakout_dir / atr
+    close_beyond = beyond >= _cap_floor(
+        NEXT_CLOSE_BEYOND_ATR, 0.25, 2.0)
     if close_beyond:
-        body_ok = bw >= NEXT_BODY_WICK_MIN and \
+        body_ok = bw >= _cap_floor(NEXT_BODY_WICK_MIN, 1.2, 10.0) and \
             (close - float(next_bar["open"])) * breakout_dir > 0
         bos_ok = swing_level is None or \
             (close - swing_level) * breakout_dir > 0
-        vol_ok = vol_ratio is None or vol_ratio >= NEXT_VOLUME_MIN
+        vol_ok = vol_ratio is None or vol_ratio >= _cap_floor(
+            NEXT_VOLUME_MIN, 1.2, 10.0)
         fvg_ok = True
         fvg_mitigated = False
         if fvg is not None and float(fvg["bottom"]) <= close \
@@ -232,7 +328,8 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
         if body_ok and bos_ok and vol_ok and fvg_ok:
             out.decision = "institutional"
             out.reason = "close_beyond_plus_confirms"
-            out.score_new = min(100.0, score + VOTE_ADJUST)
+            out.score_new = min(100.0, score + _cap_ceiling(
+                VOTE_ADJUST, 23.0))
             out.log = (f"ambiguous -> institutional, next bar "
                        f"close beyond + body + volume + BOS, "
                        f"score {score:.0f} -> {out.score_new:.0f}")
@@ -295,6 +392,19 @@ def tick_reclaim(tick_price: float, *, edge: float,
     this on ticks while a breakout is pending; the bar-close
     decisive test still decides.
     """
+    tick_v, edge_v = _price(tick_price), _price(edge)
+    if tick_v is None or edge_v is None \
+            or isinstance(breakout_dir, bool) \
+            or not isinstance(breakout_dir, int) \
+            or int(breakout_dir) not in (1, -1):
+        return {"early_retail": False,
+                "back_inside": False, "bos_reclaim": False,
+                "log": "tick reclaim unmeasurable: degenerate "
+                       "tick / edge / direction"}
+    tick_price, edge = tick_v, edge_v
+    breakout_dir = int(breakout_dir)
+    if swing_level is not None:
+        swing_level = _price(swing_level)
     back_inside = (edge - tick_price) * breakout_dir > 0
     bos_reclaim = swing_level is not None and \
         (tick_price - swing_level) * breakout_dir < 0

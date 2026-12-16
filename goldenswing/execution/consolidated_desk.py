@@ -377,7 +377,9 @@ class DeskProposal:
     is_first_test: bool = True
     opposing_zone: str = "GREEN"  # GREEN / YELLOW / RED (opposing.py)
     attainable_r: float | None = None  # expected fill R, if assessed
-    in_killzone: bool = True
+    # Unknown killzone is NOT in the killzone (geo5c): defaulting
+    # True classified an unmeasured proposal LOW as if timed.
+    in_killzone: bool = False
     consecutive_losses: int = 0
     open_positions: int = 0
     invalidation: str = ""

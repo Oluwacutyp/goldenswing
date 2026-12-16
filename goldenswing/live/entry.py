@@ -319,6 +319,15 @@ def _strict_num(x) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _cap_ceiling(value, canonical: float) -> float:
+    """Measured chase cap as a ceiling, re-judged at use
+    (geo5b): tighter honoured, looser/NaN/inf mutation falls
+    back to canonical instead of licensing the chase."""
+    out = _strict_num(value)
+    return out if out is not None and 0.0 < out <= canonical \
+        else canonical
+
+
 def _invalidate(plan: EntryPlan, reason: str, log: str) -> EntryPlan:
     """An invalid plan carries NO ladder: tp1/tp2/tp3/rr/lots are
     cleared so no consumer can trade the geometry of a plan the
@@ -408,6 +417,15 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     if last_close is None or last_close <= 0:
         return _invalidate(plan, "corrupt last close",
                            "STATE 5: last close unreadable — no entry")
+    if not last_close * 1e-5 < atr <= last_close * 0.5:
+        # Huge/epsilon ATR (geo5b): the no-chase distance unit
+        # itself is fiction — a market plan minted on it chases
+        # however far price ran.  Fail closed, no plan type.
+        plan.entry_type = "none"
+        return _invalidate(
+            plan, "chase unmeasurable: degenerate ATR",
+            "STATE 5: ATR degenerate vs price — chase distance "
+            "unmeasurable, no entry")
     if breakout_edge is not None:
         breakout_edge = _strict_num(breakout_edge)
         if breakout_edge is None or breakout_edge <= 0:
@@ -434,11 +452,34 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     bars_since = conf.get("bars_since_choch", 0) \
         if isinstance(conf, dict) else getattr(
             conf, "bars_since_choch", 0)
-    retraced = conf.get("retraced", False) if isinstance(
+    if isinstance(bars_since, (bool, np.bool_)) \
+            or not isinstance(bars_since, (int, np.integer)) \
+            or int(bars_since) < 0:
+        # String crashed, NaN/negative/float silently re-armed
+        # the market-confirm window (geo5b).
+        return _invalidate(
+            plan, "corrupt bars_since_choch",
+            "STATE 5: bars since CHoCH unreadable — no entry")
+    bars_since = int(bars_since)
+    retraced_raw = conf.get("retraced", False) if isinstance(
         conf, dict) else getattr(conf, "retraced", False)
+    # Exact True only: "false"/1 read truthy, suppressing the
+    # market confirm and bypassing the no-chase retraced leg.
+    retraced = retraced_raw is True
 
     # --- Entry type. ---
     if breakout_edge is not None:
+        if (direction > 0 and breakout_edge <= last_close) or \
+                (direction < 0 and breakout_edge >= last_close):
+            # Stop-entry already through price fills instantly
+            # at market: the chase already happened and the
+            # planned geometry is fiction (geo5b).
+            plan.entry_type = "none"
+            return _invalidate(
+                plan, "breakout edge already through price, "
+                      "no chase",
+                "STATE 5: breakout edge already through the "
+                "last close — missed, no chase")
         plan.entry_type = "stop"
         plan.entry_price = float(breakout_edge) + direction \
             * STOP_EDGE_BUFFER_ATR * atr
@@ -453,7 +494,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 and conf_decision == "wait_retracement"):
             dist_edge = min(abs(last_close - fvg_top),
                             abs(last_close - fvg_bottom)) / atr
-            if dist_edge <= MARKET_EDGE_MAX_ATR:
+            if dist_edge <= _cap_ceiling(
+                    MARKET_EDGE_MAX_ATR, 0.25):
                 # Leaving? last close farther from the FVG than
                 # the CHoCH-bar close was.
                 plan.entry_type = "market"
@@ -472,7 +514,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             min(abs(last_close - fvg_top),
                 abs(last_close - fvg_bottom)) / atr
         if (not retraced and plan.entry_type == "market"
-                and dist_fvg > NO_CHASE_ATR):
+                and dist_fvg > _cap_ceiling(NO_CHASE_ATR, 1.0)):
             plan.valid = False
             plan.entry_type = "none"
             plan.invalid_reason = "missed, price ran >1 ATR, no chase"

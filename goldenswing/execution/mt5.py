@@ -24,6 +24,7 @@ rejects the request — the standard deviation/filling handling.
 """
 from __future__ import annotations
 
+import math
 from decimal import ROUND_FLOOR, Decimal
 
 from .executor import (
@@ -441,20 +442,36 @@ def _envelope_price(value) -> float | None:
     return out if _PRICE_MIN <= out <= _PRICE_MAX else None
 
 
+def _bounded_cap(value, canonical: float) -> float:
+    """A chase cap constant, re-judged at use (geo5b).
+
+    The measured caps are CEILINGS: a tighter value is honoured,
+    a looser / NaN / inf / string mutation falls back to the
+    canonical cap instead of licensing the chase it exists to
+    refuse (mutated ``_AT_LEVEL_ATR=inf`` read every price as
+    at-level and marketed unlimited past the POI)."""
+    if isinstance(value, bool) or not _finite_positive(value):
+        return canonical
+    out = float(value)
+    return min(out, canonical)
+
+
 def _atr_measurable(atr, price, entry_ref) -> float | None:
-    """ATR usable for chase arithmetic, else None (geo4b).
+    """ATR usable for chase arithmetic, else None (geo4b/geo5b).
 
     A degenerate ATR (NaN/zero/str/negative/1e308) used to make
     the chase cap silently vanish: ``_chase_capped`` read False
     and a market-intent entry chased unlimited past entry_ref.
-    An ATR larger than the price itself is likewise corrupt —
-    no bar range on a positive-price instrument averages more
-    than the price."""
+    An ATR beyond half the price is likewise corrupt — no entry-
+    clock bar range averages half the instrument — and one
+    inside quote precision (<=1e-5 of price, the geometry-floor
+    epsilon) measures nothing: both stretch/shrink the cap to
+    fiction, so both read unmeasurable."""
     out = _envelope_price(atr)
     if out is None:
         return None
     anchor = max(float(price), float(entry_ref))
-    return out if out <= anchor else None
+    return out if anchor * 1e-5 < out <= anchor * 0.5 else None
 
 
 def _chase_capped(direction, price, entry_ref, atr) -> bool:
@@ -465,7 +482,7 @@ def _chase_capped(direction, price, entry_ref, atr) -> bool:
     if measurable is None:
         return direction * (float(price) - float(entry_ref)) > 0
     return direction * (float(price) - float(entry_ref)) \
-        > _MARKET_CHASE_CAP_ATR * measurable
+        > _bounded_cap(_MARKET_CHASE_CAP_ATR, 0.50) * measurable
 
 
 def select_order_type(*, direction: int, price: float,
@@ -531,14 +548,42 @@ def select_order_type(*, direction: int, price: float,
     The zone-failed INVALID verdict binds both families: when the
     premise is gone, no thesis resurrects it.
     """
+    # Exact direction VALUE (geo5b): an int subclass whose
+    # __eq__ claims +/-1 while carrying 999 flipped the chase
+    # side in the QM bucket and marketed past the level.
     if isinstance(direction, bool) \
             or not isinstance(direction, int) \
-            or direction not in (1, -1) \
+            or int(direction) not in (1, -1) \
             or _envelope_price(price) is None:
         return ("invalid", 0.0,
                 (f"degenerate selection inputs: direction "
                  f"{direction!r}, price {price!r}"))
+    direction = int(direction)
     price = float(price)
+    if intent_family not in (None, "market", "limit"):
+        return ("invalid", 0.0,
+                (f"corrupt execution intent {intent_family!r}: "
+                 "thesis unmeasurable — no order selected blind"))
+    # A declared chase-skip bucket that is corrupt (NaN/inf/
+    # string/bool/negative/beyond the registry bound) used to
+    # read as "no skip declared" and rest the measured QM
+    # loser.  0.0 is the only disable; anything else corrupt
+    # refuses named (geo5b).
+    if isinstance(chase_skip_atr, (bool, str, bytes)):
+        return ("invalid", 0.0,
+                ("chase skip declaration corrupt: "
+                 f"{chase_skip_atr!r} — bucket unmeasurable, "
+                 "no order"))
+    try:
+        _skip = float(chase_skip_atr)
+    except Exception:  # noqa: BLE001 - unreadable declaration
+        _skip = float("nan")
+    if not math.isfinite(_skip) or not 0.0 <= _skip <= 2.0:
+        return ("invalid", 0.0,
+                ("chase skip declaration corrupt: "
+                 f"{chase_skip_atr!r} — bucket unmeasurable, "
+                 "no order"))
+    chase_skip_atr = _skip
     if isinstance(entry_ref, bool) or entry_ref is None \
             or not _finite_positive(entry_ref) and entry_ref != 0:
         return ("invalid", 0.0,
@@ -560,7 +605,7 @@ def select_order_type(*, direction: int, price: float,
                  "level to select against"))
     entry_ref = float(entry_ref)
     atr_measurable = _atr_measurable(atr, price, entry_ref)
-    tol = (_AT_LEVEL_ATR * atr_measurable
+    tol = (_bounded_cap(_AT_LEVEL_ATR, 0.25) * atr_measurable
            if atr_measurable is not None else 0.0)
     if zone is not None:
         if not isinstance(zone, dict) \

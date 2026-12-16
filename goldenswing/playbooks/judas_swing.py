@@ -109,11 +109,13 @@ from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
 from .common import STOP_BUFFER_ATR, TARGET_R, simulate_exit
 from .killzone_open import (
+    MAX_BAR_GAP_SECONDS,
     LadderDeclaration,
     _bar_sound,
     _clock_ok,
     _fin,
     _int_or,
+    _stamp_epoch,
     absorption_read,
     declare_nina_ladder,
     simulate_ladder_exit,
@@ -216,6 +218,21 @@ class SweepRecord:
                 if v is None or v <= 0:
                     raise ValueError("degenerate sweep record")
                 setattr(rec, f, v)
+        # Sweep-bar geometry must cohere (geo5c): trigger is the
+        # sweep close, extremes bracket open/close, the swept
+        # extreme is beyond the level on the adverse side and is
+        # the bar extreme it claims to be.
+        d0 = rec.direction
+        if rec.trigger_level != rec.sweep_close \
+                or rec.sweep_high < max(rec.sweep_open, rec.sweep_close) \
+                or rec.sweep_low > min(rec.sweep_open, rec.sweep_close) \
+                or (rec.sweep_level - rec.sweep_extreme) * d0 <= 0 \
+                or rec.sweep_extreme != (rec.sweep_high if d0 == -1
+                                         else rec.sweep_low) \
+                or rec.opp_extreme != (rec.sweep_low if d0 == -1
+                                       else rec.sweep_high) \
+                or rec.expiry_bar < rec.sweep_idx:
+            raise ValueError("sweep record geometry degenerate")
         if rec.phase in ("triggered", "armed") \
                 and rec.trigger_idx is None:
             raise ValueError("triggered record without trigger bar")
@@ -246,12 +263,26 @@ class _Engine:
         self.asia_low: float | None = None
         self.asia_session: str | None = None
         self.frozen_asia: tuple[float, float] | None = None
+        self._last_epoch: float | None = None
 
     def process(self, o, h, l, c, t: int, collect: bool,
                 ts=None, v=None) -> list[dict]:
         out: list[dict] = []
         if ts is None:
             return out
+        epoch = _stamp_epoch(ts[t])
+        if epoch is None:
+            return out  # junk stamp: absent bar, no session fact
+        if self._last_epoch is not None and (
+                epoch <= self._last_epoch
+                or epoch - self._last_epoch > MAX_BAR_GAP_SECONDS):
+            # Weekend/holiday gap or replayed stamp: pending
+            # sweeps and the frozen Asia range are stale (geo5c).
+            self.pending = {}
+            self.asia_high = self.asia_low = None
+            self.asia_session = None
+            self.frozen_asia = None
+        self._last_epoch = epoch
         sess = session_of(ts[t])[0]
         sound = _bar_sound(o, h, l, c, t)
         # --- Asia-range bookkeeping (runs on EVERY bar, ATR or not —
@@ -427,7 +458,8 @@ class _Engine:
                 "asia_high": self.asia_high,
                 "asia_low": self.asia_low,
                 "asia_session": self.asia_session,
-                "frozen_asia": self.frozen_asia}
+                "frozen_asia": self.frozen_asia,
+                "last_epoch": self._last_epoch}
 
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
@@ -438,12 +470,23 @@ class _Engine:
         if isinstance(pending, dict):
             for k, v in pending.items():
                 try:
-                    eng.pending[int(k)] = SweepRecord.from_dict(v)
+                    key = int(k)
+                    rec = SweepRecord.from_dict(v)
                 except (TypeError, ValueError, OverflowError):
                     continue  # degenerate record is absent
+                # Key IS the sweep bar; a mismatched/duplicate key
+                # double-counts one sweep as two setups (geo5c).
+                if key != rec.sweep_idx or key in eng.pending:
+                    continue
+                eng.pending[key] = rec
         for attr in ("asia_high", "asia_low"):
             v = _fin(state.get(attr))
             setattr(eng, attr, v if v is not None and v > 0 else None)
+        if eng.asia_high is not None and eng.asia_low is not None \
+                and not eng.asia_high > eng.asia_low:
+            eng.asia_high = eng.asia_low = None  # inverted range absent
+        le = _fin(state.get("last_epoch"))
+        eng._last_epoch = le if le is not None and le > 0 else None
         sess = state.get("asia_session")
         eng.asia_session = sess if sess in (
             "asia", "london", "overlap", "newyork", "off") else None

@@ -424,6 +424,19 @@ class SessionMapping:
     playbook: str | None = None       # e.g. "qm_m5" — clock override note
     tags: tuple[str, ...] = field(default_factory=tuple)
 
+    def __post_init__(self) -> None:
+        # Junk/alias facts never read as in-killzone (geo5c):
+        # canonical session/killzone names only, anything else is
+        # absent ("off" / None), named by the values themselves.
+        sess = self.session.strip().lower() \
+            if isinstance(self.session, str) else ""
+        object.__setattr__(
+            self, "session", sess if sess in SESSIONS else "off")
+        kz = self.killzone.strip().lower() \
+            if isinstance(self.killzone, str) else None
+        object.__setattr__(
+            self, "killzone", kz if kz in KILLZONES else None)
+
     @property
     def entry_clock(self) -> str:
         """The clock that may fire: the session trigger, unless the
@@ -472,8 +485,17 @@ def mapping_for(ts, *, amd_phase: str | None = None,
     # or a non-JSON-safe value in the journal dict.
     if not isinstance(amd_phase, str) or not amd_phase.strip():
         amd_phase = None
+    else:
+        # Known phases canonicalize across case/whitespace aliasing
+        # (" Manipulation " is manipulation); unknown pass stripped.
+        _p = amd_phase.strip()
+        amd_phase = _p.lower() if _p.lower() in AMD_PHASES else _p
     if not isinstance(playbook, str) or not playbook.strip():
         playbook = None
+    else:
+        _b = playbook.strip()
+        playbook = _b.lower() if _b.lower() in ("qm_m5", "qm_d1") \
+            else _b
     session, killzone = session_of(ts)
     trigger = KILLZONE_TRIGGER_TF if killzone else \
         OFF_KILLZONE_TRIGGER_TF

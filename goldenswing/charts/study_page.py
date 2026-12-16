@@ -153,22 +153,67 @@ def _finish_cfg(cfg: dict, candidates) -> dict:
 
 def _killzone_bands(view) -> list:
     """Killzone session shading as time bands, from the view's
-    own bar timestamps (the matplotlib rule)."""
-    bands, run_start = [], None
-    ts = view.index
-    for i in range(len(view)):
+    own bar timestamps (the matplotlib rule).
+
+    A band is one killzone on one occasion (geo5c): runs split on
+    killzone identity (London KZ never merges into NY KZ across
+    the gap bars), on a time gap over 90 minutes (a Friday band
+    never shades the weekend into Monday), and on invalid /
+    non-increasing stamps (NaT ends, reversed clocks).  Junk
+    views are absent bands, never a crash."""
+    try:
+        ts = view.index
+        n = len(view)
+    except Exception:  # noqa: BLE001 — junk view, no bands
+        return []
+    bands: list = []
+    run_kz = None
+    run_from = None
+    prev_epoch = None
+    prev_kz_epoch = None
+    run_spacing = None
+
+    def _close(end_epoch):
+        if run_kz is not None and run_from is not None \
+                and end_epoch is not None and end_epoch > run_from:
+            bands.append({"from": run_from, "to": end_epoch,
+                          "fill": "rgba(247,185,36,0.07)"})
+
+    for i in range(n):
         try:
             _name, kz = sessions.session_of(ts[i])
+            epoch = _epoch(ts[i])
         except (ValueError, TypeError, KeyError, AttributeError):
-            kz = False
-        if kz and run_start is None:
-            run_start = i
-        if (not kz or i == len(view) - 1) and run_start is not None:
-            run_end = i
-            bands.append({"from": _epoch(ts[run_start]),
-                          "to": _epoch(ts[run_end]),
-                          "fill": "rgba(247,185,36,0.07)"})
-            run_start = None
+            kz, epoch = None, None
+        if not isinstance(epoch, (int, float)) \
+                or not math.isfinite(epoch):
+            epoch = None
+        if epoch is None or (prev_epoch is not None
+                             and epoch <= prev_epoch):
+            # Invalid / duplicated / reversed stamp breaks the
+            # run; close it one bar spacing past its last bar.
+            _close(prev_kz_epoch + (run_spacing or 3600)
+                   if prev_kz_epoch is not None else None)
+            run_kz = run_from = prev_kz_epoch = run_spacing = None
+            prev_epoch = epoch if epoch is not None else prev_epoch
+            continue
+        gap = epoch - prev_epoch if prev_epoch is not None else 0
+        if kz and run_kz == kz and gap <= 5400:
+            run_spacing = gap or run_spacing
+            prev_kz_epoch = epoch
+        elif kz:
+            _close(prev_kz_epoch + (run_spacing or 3600)
+                   if prev_kz_epoch is not None else None)
+            run_kz, run_from, prev_kz_epoch = kz, epoch, epoch
+            run_spacing = None
+        else:
+            _close(epoch)
+            run_kz = run_from = prev_kz_epoch = run_spacing = None
+        prev_epoch = epoch
+    # Run reaching the view end: extend one bar spacing past the
+    # last killzone bar when a spacing is known, else no width.
+    if run_kz is not None and prev_kz_epoch is not None:
+        _close(prev_kz_epoch + (run_spacing or 3600))
     return bands
 
 

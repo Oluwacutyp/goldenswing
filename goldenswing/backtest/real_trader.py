@@ -78,7 +78,12 @@ def killzone_of(ts: pd.Timestamp) -> str:
     """Real killzone label from UTC hour.  Unreadable stamp reads
     "unknown", never a fabricated session.  Epoch numbers/bools are
     not stamps (0 used to read as 1970 Asia)."""
-    if isinstance(ts, (bool, int, float)) or ts is None:
+    # Exact stamps only (geo5c): an epoch number (incl. np.int64),
+    # a bare date, or a date string is not a bar timestamp —
+    # pd.Timestamp() coerced all three into a fabricated session
+    # (0 -> 1970 Asia, "2026-01-05 08:00" -> London KZ).
+    from datetime import datetime as _dt
+    if not isinstance(ts, _dt):
         return "unknown"
     try:
         ts = pd.Timestamp(ts)
