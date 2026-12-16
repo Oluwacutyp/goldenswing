@@ -670,6 +670,13 @@ def test_trim_button_trims_only_on_confirm(tmp_path):
     runner.tick_manager.add_layer(101, entry=2010.0, volume=0.01,
                                   sl=2000.0, alert_id="x",
                                   playbook="judas_swing")
+    # Broker truth (order6c trim reconciliation): the broker
+    # holds the tracked 0.02 lots.
+    from goldenswing.execution.executor import Position
+    runner.executor._positions.append(Position(
+        ticket=101, symbol="XAUUSD", direction=1, volume=0.02,
+        entry_price=2000.0, sl=1987.5, tp=2030.0,
+        magic=runner.cfg.magic, alert_id=""))
     api = FakeApi([_callback("mt5:trim")])
     _poll_with(runner, api)
     assert runner.executor.closes == []  # no Confirm yet

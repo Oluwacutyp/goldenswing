@@ -83,6 +83,25 @@ def _num(value) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _stored_str(value) -> str | None:
+    """Exact stored text of a str (subclass hooks lie: order6a
+    an EvilStr stored "EURUSD"/5000 chars while __len__/__iter__/
+    __eq__ reported a clean "XAUUSD" — validation judged the
+    hooks and the broker received the stored junk)."""
+    return str.__str__(value) if isinstance(value, str) else None
+
+
+def _stored_items(value) -> list | None:
+    """Stored elements of a list/tuple, hooks bypassed (order6a:
+    an EvilList stored 100 wrong-side targets while __len__/
+    __iter__ reported one clean target)."""
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    return None
+
+
 def _finite_positive(value) -> bool:
     v = _num(value)
     return v is not None and v > 0
@@ -174,8 +193,8 @@ def _validate_order_request(request) -> OrderResult | None:
                 False, message=f"{_pf} {_pv!r} beyond sane "
                                f"price magnitude 1e7",
                 reason_code="order.invalid_price")
-    _targets = getattr(request, "targets", None)
-    if isinstance(_targets, (list, tuple)) and any(
+    _targets = _stored_items(getattr(request, "targets", None))
+    if _targets is not None and any(
             (_num(x) or 0.0) > _PRICE_MAX for x in _targets):
         return OrderResult(
             False, message="targets beyond sane price magnitude 1e7",
@@ -194,9 +213,10 @@ def _validate_order_request(request) -> OrderResult | None:
             False, message=f"take_profit {request.take_profit!r} "
                            f"is not a finite positive price",
             reason_code="order.invalid_stops")
-    _sym = getattr(request, "symbol", None)
-    if not isinstance(_sym, str) or not 1 <= len(_sym) <= 32 \
-            or not any(c.isascii() and c.isalnum() for c in _sym) \
+    _sym = _stored_str(getattr(request, "symbol", None))
+    if _sym is None or not 1 <= len(_sym) <= 32 \
+            or not (_sym[0].isascii() and _sym[0].isalnum()) \
+            or ".." in _sym or _sym[-1] in "._-" \
             or any(not (c.isascii() and c.isalnum())
                    and c not in "._-" for c in _sym):
         # size4c: "XAU USDm\n;DROP" and a 5000-char symbol passed
@@ -205,15 +225,15 @@ def _validate_order_request(request) -> OrderResult | None:
         # instrument name; broker symbols are ascii.
         return OrderResult(
             False, message="symbol is not a usable instrument "
-                           f"name ({type(_sym).__name__}, "
-                           f"len {len(_sym) if isinstance(_sym, str) else '-'})",
+                           f"name (len {len(_sym) if _sym else '-'})",
             reason_code="order.invalid_request")
     # A pending order's price: 0/None is the documented
     # "fall back to entry_ref" shape; a PRESENT but corrupt
     # price (NaN/inf/negative/bool/junk) must refuse, never
     # silently substitute entry_ref and rest at a level nobody
     # chose (battery2: NaN/inf order_price placed at entry).
-    if getattr(request, "order_kind", "market") in ("limit", "stop"):
+    _kind0 = _stored_str(getattr(request, "order_kind", "market"))
+    if _kind0 in ("limit", "stop"):
         order_price = getattr(request, "order_price", 0.0)
         _op = _num(order_price)
         is_fallback = order_price is None or _op == 0
@@ -223,7 +243,7 @@ def _validate_order_request(request) -> OrderResult | None:
                                f"not a finite positive pending "
                                f"price",
                 reason_code="order.invalid_price")
-    elif getattr(request, "order_kind", "market") == "market":
+    elif _kind0 == "market":
         # Market order_price junk (order4a): NaN/inf/negative/
         # bool/string rode unchecked because only the pending
         # leg was judged — a corrupt request shape must refuse
@@ -265,26 +285,25 @@ def _validate_order_request(request) -> OrderResult | None:
                                f"non-negative number within "
                                f"sane magnitude {cap:g}",
                 reason_code="order.invalid_request")
-    if getattr(request, "order_kind", "market") not in (
-            "market", "limit", "stop"):
+    if _kind0 not in ("market", "limit", "stop"):
         return OrderResult(
             False, message=f"order_kind "
-                           f"{request.order_kind!r} is not "
+                           f"{_kind0!r} is not "
                            f"market/limit/stop",
             reason_code="order.invalid_request")
-    targets = getattr(request, "targets", [])
-    if not isinstance(targets, (list, tuple)) or len(targets) > 64 \
+    targets = _stored_items(getattr(request, "targets", []))
+    if targets is None or len(targets) > 64 \
             or any((_num(x) or 0.0) < _PRICE_MIN for x in targets):
         return OrderResult(
             False, message="targets is not a short list "
                            "of finite positive prices",
             reason_code="order.invalid_stops")
     for text_field in ("alert_id", "comment"):
-        v = getattr(request, text_field, "")
-        if not isinstance(v, str) or len(v) > 255:
+        v = _stored_str(getattr(request, text_field, ""))
+        if v is None or len(v) > 255:
             return OrderResult(
                 False, message=f"{text_field} is not a short string "
-                               f"({type(v).__name__})",
+                               f"(len {len(v) if v else '-'})",
                 reason_code="order.invalid_request")
     bar_index = _integral(getattr(request, "bar_index", 0))
     if bar_index is None or bar_index < 0 or bar_index >= 2 ** 63:
@@ -305,7 +324,7 @@ def _validate_order_request(request) -> OrderResult | None:
     # Effective entry is the pending price when one rests (a
     # breakout stop legitimately sits beyond entry_ref), else
     # entry_ref; absent both, side checks stay with the executor.
-    _kind = getattr(request, "order_kind", "market")
+    _kind = _kind0
     _op = _num(getattr(request, "order_price", 0.0))
     _er = _num(getattr(request, "entry_ref", 0.0))
     _eff = _op if _kind in ("limit", "stop") and _op else _er
@@ -414,6 +433,118 @@ class OrderResult:
             v = _num(getattr(self, name))
             setattr(self, name, v if v is not None
                     and 0 < v <= _PRICE_MAX else None)
+
+
+def snapshot_order_request(request):
+    """Exact-type copy of a request, read ONCE, validated
+    (order6a TOCTOU/aliasing): a flipping-property request
+    validated as a long and sent as a short, and a targets list
+    mutated after validation rode into the broker dict.  The
+    send seam dispatches this snapshot, never the caller's
+    object.  Returns the snapshot, or the refusal OrderResult."""
+    try:
+        raw = {name: getattr(request, name, default)
+               for name, default in (
+                   ("symbol", None), ("direction", None),
+                   ("volume", None), ("stop_loss", None),
+                   ("entry_ref", 0.0), ("take_profit", None),
+                   ("targets", []), ("atr", 0.0),
+                   ("risk_money", 0.0), ("alert_id", ""),
+                   ("bar_index", 0), ("magic", 0),
+                   ("comment", ""), ("order_kind", "market"),
+                   ("order_price", 0.0), ("is_scalp", False))}
+    except Exception:  # noqa: BLE001 - unreadable request shape
+        return OrderResult(
+            False, message="order request unreadable — refused",
+            reason_code="order.invalid_request")
+
+    def _int_or_raw(v):
+        if isinstance(v, (bool, float)):
+            return v
+        iv = _integral(v)
+        return iv if iv is not None else v
+
+    def _num_or_raw(v):
+        if v is None:
+            return None
+        nv = _num(v)
+        return nv if nv is not None else v
+
+    def _str_or_raw(v):
+        sv = _stored_str(v)
+        return sv if sv is not None else v
+
+    targets = _stored_items(raw["targets"])
+    snap = OrderRequest(
+        symbol=_str_or_raw(raw["symbol"]),
+        direction=_int_or_raw(raw["direction"]),
+        volume=_num_or_raw(raw["volume"]),
+        stop_loss=_num_or_raw(raw["stop_loss"]),
+        entry_ref=_num_or_raw(raw["entry_ref"]),
+        take_profit=_num_or_raw(raw["take_profit"]),
+        targets=([_num_or_raw(x) for x in targets]
+                 if targets is not None else raw["targets"]),
+        atr=_num_or_raw(raw["atr"]),
+        risk_money=_num_or_raw(raw["risk_money"]),
+        alert_id=_str_or_raw(raw["alert_id"]),
+        bar_index=_int_or_raw(raw["bar_index"]),
+        magic=_int_or_raw(raw["magic"]),
+        comment=_str_or_raw(raw["comment"]),
+        order_kind=_str_or_raw(raw["order_kind"]),
+        order_price=_num_or_raw(raw["order_price"]),
+        is_scalp=raw["is_scalp"])
+    refusal = validate_order_request(snap)
+    return refusal if refusal is not None else snap
+
+
+def normalize_order_result(res) -> OrderResult:
+    """Exact OrderResult from whatever the executor returned,
+    read once (order6a forged result: ok="false"/1 read as
+    success at `if not res.ok`, ok=True with ticket="7001"/NaN
+    price crashed int()/format AFTER the fill, None crashed
+    unnamed).  ok is exact True only; ticket/price/volume are
+    sane exact shapes or absent (0/None).  An ok result with no
+    usable ticket STAYS ok — the broker may hold a live fill,
+    and the caller names it taken-but-untracked rather than
+    announcing NOT TAKEN and re-arming a duplicate."""
+    if res is None or isinstance(res, (str, bytes, bool, int,
+                                       float, list, tuple, dict)):
+        return OrderResult(
+            False, message="executor result unreadable — refused",
+            reason_code="order.result_unreadable")
+    try:
+        ok = getattr(res, "ok", None)
+        ticket = _integral(getattr(res, "ticket", None))
+        if isinstance(getattr(res, "ticket", None), (bool, float)):
+            ticket = None
+        price = _num(getattr(res, "price", 0.0))
+        volume = _num(getattr(res, "volume", 0.0))
+        message = _stored_str(getattr(res, "message", ""))
+        retcode = _integral(getattr(res, "retcode", None))
+        reason = _stored_str(getattr(res, "reason_code", None))
+        bid = _num(getattr(res, "bid", None))
+        ask = _num(getattr(res, "ask", None))
+    except Exception:  # noqa: BLE001 - unreadable result shape
+        return OrderResult(
+            False, message="executor result unreadable — refused",
+            reason_code="order.result_unreadable")
+    return OrderResult(
+        ok is True,
+        ticket=ticket if ticket is not None
+        and 0 < ticket < 2 ** 63 else None,
+        price=price if price is not None
+        and 0 <= price <= _PRICE_MAX else 0.0,
+        volume=volume if volume is not None
+        and 0 <= volume <= 10_000 else 0.0,
+        message=(message or "")[:10_000],
+        retcode=retcode if retcode is not None
+        and 0 <= retcode < 2 ** 31 else None,
+        reason_code=reason if reason is not None
+        and 1 <= len(reason) <= 64 else None,
+        bid=bid if bid is not None and 0 < bid <= _PRICE_MAX
+        else None,
+        ask=ask if ask is not None and 0 < ask <= _PRICE_MAX
+        else None)
 
 
 @dataclass

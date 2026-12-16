@@ -110,6 +110,29 @@ def _is_true(value) -> bool:
     return value is True
 
 
+def layer_identity(value) -> str:
+    """Canonical layer/trigger/funding identity (order6c).
+
+    Respellings of one identity — surrounding/internal
+    whitespace, zero-width characters, case, an integral float
+    bar index ("100.0" for 100) — re-armed a consumed trigger,
+    re-funded a funding event and double-booked a layer fill
+    under a fresh-looking alert id.  Stored text only: a str
+    subclass whose strip()/lower() lies cannot mint a new
+    identity.  Non-str reads as no identity."""
+    if not isinstance(value, str):
+        return ""
+    text = "".join(
+        c for c in str.__str__(value)
+        if c not in "\u200b\u200c\u200d\ufeff"
+        and not c.isspace()).lower()
+    parts = text.split("-")
+    return "-".join(
+        part[:-2] if part.endswith(".0")
+        and part[:-2].isdigit() else part
+        for part in parts)
+
+
 # Price/volume magnitude envelope (geo4b): the executor's
 # [1e-4, 1e7] price and [0.001, 100] lot bounds — a 1e308 stop
 # adopted/set/applied here governed as a real stop (instant
@@ -1769,25 +1792,38 @@ class TickManager:
             # tracked volume buried the disagreement under new
             # risk.
             return None
-        alert = alert_id.strip() if isinstance(alert_id, str) else ""
-        if alert:
+        alert = str.__str__(alert_id).strip() \
+            if isinstance(alert_id, str) else ""
+        if alert and layer_identity(alert):
             # Dedupe by alert id (order4c): re-booking the same
             # layer fill doubled volume.  Added layers only —
             # a layer may legitimately share the base alert id.
-            # Whitespace variants are the same identity (order5c).
+            # Whitespace variants are the same identity (order5c);
+            # order6c: case/zero-width/integral-float respellings
+            # are too (layer_identity).
             for existing in st.layers[1:]:
                 if isinstance(existing, Layer) \
-                        and isinstance(existing.alert_id, str) \
-                        and existing.alert_id.strip() == alert:
-                    return existing
+                        and layer_identity(existing.alert_id) \
+                        == layer_identity(alert):
+                    # Copy, never the live book object (order6c:
+                    # mutating the returned layer rewrote the
+                    # booked volume/stop, the layers() aliasing
+                    # shape through the add seam).
+                    return Layer(entry=existing.entry,
+                                 volume=existing.volume,
+                                 sl=existing.sl,
+                                 alert_id=existing.alert_id,
+                                 playbook=existing.playbook)
         layer = Layer(entry=ent, volume=vol, sl=stop,
                       alert_id=alert,
-                      playbook=playbook if isinstance(playbook, str)
-                      else "")
+                      playbook=str.__str__(playbook)
+                      if isinstance(playbook, str) else "")
         st.layers.append(layer)
         st.pos.volume = current + vol
         st.pos.orig_volume = orig + vol
-        return layer
+        return Layer(entry=layer.entry, volume=layer.volume,
+                     sl=layer.sl, alert_id=layer.alert_id,
+                     playbook=layer.playbook)
 
     @_locked
     def close_top_layer(self, ticket: int) -> TickAction | None:

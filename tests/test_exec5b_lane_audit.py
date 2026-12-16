@@ -14,7 +14,7 @@ from types import SimpleNamespace as NS
 import pytest
 from mt5_fakes import FakeMT5
 
-from goldenswing.execution.executor import OrderResult
+from goldenswing.execution.executor import OrderRequest, OrderResult
 from goldenswing.execution.mt5 import MT5Executor
 from goldenswing.execution.mt5_isolated import IsolatedMT5Executor
 from goldenswing.execution.mt5_runner import MT5Runner
@@ -220,13 +220,14 @@ def test_b5b_huge_watchdog_config_still_halts_and_never_raises():
 # (or executor terminal != feed terminal) still places new orders.
 def test_b6_order_boundary_rechecks_demo_gate():
     runner = MT5Runner.__new__(MT5Runner)
-    runner.cfg = NS(paused=False, allow_live=False)
+    runner.cfg = NS(paused=False, allow_live=False, symbol="XAUUSD",
+                    magic=260101)
     runner._regime_pause = None
     runner.feed = NS(account_state=lambda: {"trade_mode": 2})  # real now
     placed = []
     executor = NS(place_order=lambda req: placed.append(req)
                   or OrderResult(True, ticket=1))
-    res = runner._place_order_gated(executor, NS())
+    res = runner._place_order_gated(executor, OrderRequest(symbol="XAUUSD", direction=1, volume=0.04, stop_loss=1990.0, entry_ref=2000.0, targets=[2030.0], magic=260101, alert_id="b6"))
     assert placed == [] and res.ok is False
 
 
@@ -276,11 +277,11 @@ def test_composed_live_shape_rehearsal():
                   or OrderResult(True, ticket=5001, price=2000.0,
                                  volume=0.04),
                   account_state=lambda: NS(trade_mode=0))
-    assert runner._place_order_gated(executor, NS()).ok
+    assert runner._place_order_gated(executor, OrderRequest(symbol="XAUUSD", direction=1, volume=0.04, stop_loss=1990.0, entry_ref=2000.0, targets=[2030.0], magic=260101, alert_id="b6")).ok
     assert len(placed) == 1
     # account flips real mid-run: next send refused at boundary
     runner.feed = NS(account_state=lambda: {"trade_mode": 2})
-    assert not runner._place_order_gated(executor, NS()).ok
+    assert not runner._place_order_gated(executor, OrderRequest(symbol="XAUUSD", direction=1, volume=0.04, stop_loss=1990.0, entry_ref=2000.0, targets=[2030.0], magic=260101, alert_id="b6")).ok
     assert len(placed) == 1
     # partial DONE_PARTIAL books filled leg only
     r2, pos, booked, _reduced, closed = _runner_partial_setup(

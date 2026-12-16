@@ -84,6 +84,8 @@ runner owns submission and journaling.
 from __future__ import annotations
 
 import math
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import ROUND_FLOOR, Decimal
 from fractions import Fraction
@@ -613,9 +615,21 @@ def _layer_key(layer_id) -> str:
     """Stored text of a str layer id (size6a): a str subclass
     whose __str__ claims another id booked under a key the honest
     id could never move/remove.  Non-str ids keep str() coercion
-    (alert ids arrive as ints from some callers)."""
-    return str.__str__(layer_id) if isinstance(layer_id, str) \
+    (alert ids arrive as ints from some callers).
+
+    Order6c: whitespace / zero-width respellings are the SAME
+    identity — " base " and "base" booked two legs for one fill,
+    and a heal that stored " base " could never be synced or
+    trim-released by the honest "base" key.  Case is preserved:
+    alert ids are case-sensitive system ids."""
+    text = str.__str__(layer_id) if isinstance(layer_id, str) \
         else str(layer_id)
+    return "".join(
+        c for c in text.strip()
+        if c not in "\u200b\u200c\u200d\ufeff").strip()
+
+
+_POOL_LOCK_GUARD = threading.Lock()
 
 
 class RiskPool:
@@ -638,6 +652,7 @@ class RiskPool:
         except ValueError:
             self.friction_frac = FRICTION_FRAC
         self._layers: dict[str, _PoolLayer] = {}
+        self._lock = threading.RLock()
 
     # ------------------------------------------------ reads
     def _sane_budget(self) -> Decimal:
@@ -650,7 +665,49 @@ class RiskPool:
         except ValueError:
             return Decimal(0)
 
+    @contextmanager
+    def _locked(self):
+        # Order6c: authorize is check-then-book and move_stop is
+        # read-then-refund; trim (command thread) removes legs
+        # while the tick/signal threads book/sync them.  One
+        # RLock per pool serialises the ledger; lazy creation
+        # under a guard for unpickled/__new__ pools.
+        lock = self.__dict__.get("_lock")
+        if lock is None:
+            with _POOL_LOCK_GUARD:
+                lock = self.__dict__.get("_lock")
+                if lock is None:
+                    lock = self._lock = threading.RLock()
+        with lock:
+            yield
+
+    def _sane_layers(self):
+        """The ledger dict, or None when it is not one (order6c).
+
+        A dict subclass whose __contains__ lies False let a
+        duplicate authorize OVERWRITE the base leg (consumption
+        1250 -> 12.5 under a still-open base); the same layer
+        object aliased under two keys counted twice and one
+        move_stop refunded both.  Exact dict, exact _PoolLayer
+        values, no aliased objects, keys already normalized —
+        anything else is an unreadable ledger, fail-closed."""
+        layers = getattr(self, "_layers", None)
+        if type(layers) is not dict:
+            return None
+        seen = set()
+        for key, layer in dict.items(layers):
+            if type(key) is not str or key != _layer_key(key) \
+                    or type(layer) is not _PoolLayer \
+                    or id(layer) in seen:
+                return None
+            seen.add(id(layer))
+        return layers
+
     def consumption(self) -> Decimal:
+        with self._locked():
+            return self._consumption_locked()
+
+    def _consumption_locked(self) -> Decimal:
         # Per-layer floor is the layer's own raw risk (invariant:
         # accounted >= raw, friction reserve included): an
         # accounted mutated negative/NaN previously zeroed the
@@ -658,10 +715,10 @@ class RiskPool:
         # full budget (size4d).  An unreadable layer books the
         # whole envelope — fail-closed, never headroom.
         budget = self._sane_budget()
-        try:
-            layers = list(self._layers.values())
-        except Exception:  # noqa: BLE001 - mutated ledger container
+        sane = self._sane_layers()
+        if sane is None:
             return budget
+        layers = list(dict.values(sane))
         total = Decimal(0)
         for layer in layers:
             try:
@@ -677,14 +734,15 @@ class RiskPool:
                    max(Decimal(0), total))
 
     def headroom(self) -> Decimal:
-        return max(Decimal(0),
-                   self._sane_budget() - self.consumption())
+        with self._locked():
+            return max(Decimal(0), self._sane_budget()
+                       - self._consumption_locked())
 
     def layer_ids(self) -> list[str]:
-        try:
-            return list(self._layers)
-        except Exception:  # noqa: BLE001 - mutated ledger container
-            return []
+        with self._locked():
+            sane = self._sane_layers()
+            return list(dict.keys(sane)) if sane is not None \
+                else []
 
     def state(self) -> dict:
         """Status/journal shape (floats at the boundary only)."""
@@ -706,22 +764,30 @@ class RiskPool:
             if math.isinf(out):
                 return math.copysign(1.7976931348623157e308, out)
             return out if math.isfinite(out) else 0.0
-        try:
+        with self._locked():
+            sane = self._sane_layers()
             layers = {k: {"lots": _f(v.lots),
                           "entry": _f(v.entry),
                           "stop": _f(v.stop),
                           "accounted": _f(v.accounted)}
-                      for k, v in self._layers.items()}
-        except Exception:  # noqa: BLE001 - mutated ledger container
-            layers = {}
-        return {"budget": _f(self._sane_budget()),
-                "consumed": _f(self.consumption()),
-                "headroom": _f(self.headroom()),
-                "layers": layers}
+                      for k, v in dict.items(sane)} \
+                if sane is not None else {}
+            return {"budget": _f(self._sane_budget()),
+                    "consumed": _f(self._consumption_locked()),
+                    "headroom": _f(max(
+                        Decimal(0), self._sane_budget()
+                        - self._consumption_locked())),
+                    "layers": layers}
 
     # ------------------------------------------------ writes
     def authorize(self, layer_id: str, lots, entry, stop, direction,
                   spec) -> bool:
+        with self._locked():
+            return self._authorize_locked(
+                layer_id, lots, entry, stop, direction, spec)
+
+    def _authorize_locked(self, layer_id: str, lots, entry, stop,
+                          direction, spec) -> bool:
         """Book a layer if its realized risk fits the ceiling.
         Returns False (books nothing) when the position cap would
         be exceeded — the cap is a hard line (spec §4.4)."""
@@ -730,9 +796,12 @@ class RiskPool:
         # both layers were really open — the ceiling undercounted.
         # Invalid layers (nonpositive/NaN lots, direction not
         # +/-1) book nothing.
+        sane = self._sane_layers()
+        if sane is None:
+            return False
         try:
             key = _layer_key(layer_id)
-            if key in self._layers:
+            if dict.__contains__(sane, key):
                 return False
         except Exception:  # noqa: BLE001 - unreadable id/container
             return False
@@ -758,23 +827,32 @@ class RiskPool:
                            tick_value=tick_value,
                            accounted=Decimal(0))
         layer.accounted = layer.raw_risk()
-        if self.consumption() + layer.accounted \
+        if self._consumption_locked() + layer.accounted \
                 > self._sane_budget():
             return False
-        self._layers[key] = layer
+        dict.__setitem__(sane, key, layer)
         return True
 
     def book_filled(self, layer_id: str, lots, entry, stop,
                     direction, spec) -> bool:
+        with self._locked():
+            return self._book_filled_locked(
+                layer_id, lots, entry, stop, direction, spec)
+
+    def _book_filled_locked(self, layer_id: str, lots, entry,
+                            stop, direction, spec) -> bool:
         """Book an already-FILLED layer regardless of ceiling
         (order5c).  Same validation as ``authorize``; the budget
         does NOT widen — consumption may exceed it (headroom 0)
         until stops roll, so a breakeven refund cannot re-spend
         a permanently raised envelope.  Duplicate keys refuse:
         the caller books duplicates under a unique key."""
+        sane = self._sane_layers()
+        if sane is None:
+            return False
         try:
             key = _layer_key(layer_id)
-            if key in self._layers:
+            if dict.__contains__(sane, key):
                 return False
         except Exception:  # noqa: BLE001 - unreadable id/container
             return False
@@ -797,14 +875,23 @@ class RiskPool:
                            tick_value=tick_value,
                            accounted=Decimal(0))
         layer.accounted = layer.raw_risk()
-        self._layers[key] = layer
+        dict.__setitem__(sane, key, layer)
         return True
 
     def move_stop(self, layer_id: str, new_stop) -> Decimal:
+        with self._locked():
+            return self._move_stop_locked(layer_id, new_stop)
+
+    def _move_stop_locked(self, layer_id: str,
+                          new_stop) -> Decimal:
         """Roll a layer's stop; returns the consumption refunded
         (net of the friction reserve).  Tightening only — a stop
         that would WIDEN the layer's risk raises."""
-        layer = self._layers[_layer_key(layer_id)]
+        sane = self._sane_layers()
+        if sane is None:
+            raise ValueError(
+                f"unreadable pool ledger for layer {layer_id}")
+        layer = dict.__getitem__(sane, _layer_key(layer_id))
         new_stop_d = D(new_stop)  # junk stop: ValueError, by contract
         if new_stop_d <= 0:
             # A zero/negative stop is not a price: for a short it
@@ -847,11 +934,30 @@ class RiskPool:
                            max(Decimal(0), D(self.friction_frac)))
         except ValueError:
             friction = FRICTION_FRAC
-        layer.accounted = max(
-            new_risk, new_risk + friction * (old - new_risk))
+        # Order6c: a refund is earned ONLY by a raw-risk
+        # tightening, and only on the raw drop.  The old form
+        # (new + friction*(accounted-new)) refunded on EVERY
+        # sync of the same stop: the breakeven reserve
+        # evaporated geometrically (62.5 -> 3.125 -> 0.156)
+        # each time reconcile re-synced the unchanged broker
+        # stop, minting the reserve as headroom.  A profit-side
+        # epsilon tighten (raw already 0) refunded it too.
+        if new_risk < old_raw:
+            layer.accounted = max(
+                new_risk,
+                old - (Decimal(1) - friction)
+                * (old_raw - new_risk))
+        else:
+            layer.accounted = old
         return old - layer.accounted
 
     def book_external_stop(self, layer_id: str, new_stop) -> Decimal:
+        with self._locked():
+            return self._book_external_stop_locked(
+                layer_id, new_stop)
+
+    def _book_external_stop_locked(self, layer_id: str,
+                                   new_stop) -> Decimal:
         """Book a broker stop the ENGINE did not move (order5c).
 
         ``move_stop`` is tightening-only for engine moves, but an
@@ -864,7 +970,11 @@ class RiskPool:
         more than 50% of entry away on either side is corrupt,
         never a full refund (short stop=1 / long stop=1e308
         released the whole pool)."""
-        layer = self._layers[_layer_key(layer_id)]
+        sane = self._sane_layers()
+        if sane is None:
+            raise ValueError(
+                f"unreadable pool ledger for layer {layer_id}")
+        layer = dict.__getitem__(sane, _layer_key(layer_id))
         new_stop_d = D(new_stop)
         entry = D(layer.entry)
         if new_stop_d <= 0 or entry <= 0 \
@@ -887,9 +997,16 @@ class RiskPool:
         return old_raw - new_risk
 
     def remove(self, layer_id: str) -> Decimal:
+        with self._locked():
+            return self._remove_locked(layer_id)
+
+    def _remove_locked(self, layer_id: str) -> Decimal:
         """Close out a layer; returns the consumption released."""
+        sane = self._sane_layers()
+        if sane is None:
+            return Decimal(0)
         try:
-            layer = self._layers.pop(_layer_key(layer_id), None)
+            layer = dict.pop(sane, _layer_key(layer_id), None)
         except Exception:  # noqa: BLE001 - unreadable id/container
             return Decimal(0)
         if layer is None:
@@ -908,7 +1025,15 @@ class RiskPool:
         return min(Decimal("1.7976931348623157e308"), released)
 
     def resize_stop_distance(self, layer_id: str) -> Decimal:
-        layer = self._layers[_layer_key(layer_id)]
+        with self._locked():
+            return self._resize_stop_distance_locked(layer_id)
+
+    def _resize_stop_distance_locked(self, layer_id: str) -> Decimal:
+        sane = self._sane_layers()
+        if sane is None:
+            raise ValueError(
+                f"unreadable pool ledger for layer {layer_id}")
+        layer = dict.__getitem__(sane, _layer_key(layer_id))
         dist = abs(D(layer.entry) - D(layer.stop))
         if dist > Decimal("1.7976931348623157e308"):
             raise ValueError(f"unreadable layer {layer_id}")

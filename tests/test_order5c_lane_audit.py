@@ -539,6 +539,9 @@ def test_trim_releases_pool_layer(tmp_path):
     # Base refunded to friction reserve at breakeven + $100
     # layer leg.
     assert float(pool.consumption()) == pytest.approx(162.5)
+    # Broker truth (order6c trim reconciliation): the filled
+    # layer grew the broker position to 1.08 lots.
+    runner.executor._positions[0].volume = 1.08
     msg = runner.trim_top_layer()
     assert "trimmed" in msg
     assert float(pool.consumption()) == pytest.approx(62.5)
@@ -572,6 +575,11 @@ def test_trim_picks_the_trimmable_ticket(tmp_path):
     runner.tick_manager.add_layer(
         102, entry=2010.0, volume=0.08, sl=1997.5,
         alert_id="l1")
+    # Broker truth for the trimmable ticket (order6c).
+    runner.executor._positions.append(Position(
+        ticket=102, symbol="XAUUSD", direction=1, volume=1.08,
+        entry_price=2000.0, sl=1987.5, tp=2030.0,
+        magic=runner.cfg.magic, alert_id=""))
     msg = runner.trim_top_layer()
     assert "trimmed" in msg
     assert runner.executor.closes == [(102, 0.08)]

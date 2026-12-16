@@ -220,7 +220,11 @@ def test_layer_volume_reduced_by_partials_and_dedupe():
     assert layer is not None
     again = tm.add_layer(1, entry=102.0, volume=0.02, sl=98.0,
                          alert_id="layer-1")
-    assert again is layer
+    # Order6c premise correction: dedupe returns an equal
+    # COPY, never the live book object (mutating the returned
+    # layer rewrote the booked volume/stop).
+    assert again == layer
+    assert again is not layer
     assert tm.position(1).volume == pytest.approx(0.06)
     assert len(tm.layers(1)) == 2
     tm.apply(1, TickAction("partial", level=110.0, volume=0.03,

@@ -20,45 +20,52 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import math
-import operator
 from typing import Any
 
 
 def _strict_int(value) -> int | None:
     """Exact integer or None: bool/str/float counts are corrupt
     shapes, never coerced (True was one layer, 1.5 layers passed
-    the ceiling, NaN crashed the decision)."""
-    if isinstance(value, bool):
-        return None
-    try:
-        return operator.index(value)
-    except TypeError:
-        return None
+    the ceiling, NaN crashed the decision).
+
+    Order6c: exact type only — an int subclass whose __index__
+    claims 1 while storing 3 read as one active layer at a
+    3-layer ceiling (operator.index dispatched to the lie)."""
+    return value if type(value) is int else None
 
 
 def _strict_num(value) -> float | None:
     """Finite float or None: bool/str/NaN/inf are absent, never
     coerced (parent_r=True read as +1R, a string budget parsed)."""
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
+    # Order6c: exact types, stored value — a float subclass
+    # storing $1 whose __float__ claims $1e12 minted that
+    # budget through float(value).
+    if type(value) not in (int, float):
         return None
     try:
-        out = float(value)
+        out = float.__float__(value) if type(value) is float \
+            else float(value)
     except (OverflowError, ValueError):
         return None
     return out if math.isfinite(out) else None
 
 
 def _strict_id(value) -> str | None:
-    if not isinstance(value, str) or not value.strip():
+    # Order6c: stored text, whitespace/zero-width respellings
+    # are one identity — a str subclass whose strip() claims
+    # another trigger minted a fresh child id for a used one.
+    if not isinstance(value, str):
         return None
-    return value.strip()
+    text = "".join(
+        c for c in str.__str__(value).strip()
+        if c not in "\u200b\u200c\u200d\ufeff").strip()
+    return text or None
 
 
 def _strict_mode(value) -> str | None:
     if not isinstance(value, str):
         return None
-    mode = value.strip().lower()
+    mode = str.__str__(value).strip().lower()
     return mode if mode in {"pyramid", "same_setup"} else None
 
 
@@ -152,8 +159,14 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
             return no("stack.input_invalid",
                       "max_layers is not an integer layer ceiling")
         cfg = StackingConfig(max_layers=min(max(cfg_max, 1), 3))
+        cfg_pyramid = cfg.pyramid_min_favourable_r
+        cfg_same = cfg.same_setup_min_parent_r
     else:
         cfg = config
+        # Order6c: each field read ONCE into a local and the
+        # local governs — a config property that answered 0.5
+        # at validation and -100 at use pyramided a losing
+        # parent past the re-read threshold.
         cfg_max = _strict_int(getattr(cfg, "max_layers", None))
         cfg_pyramid = _strict_num(
             getattr(cfg, "pyramid_min_favourable_r", None))
@@ -201,10 +214,8 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
     unreal_r = _strict_num(parent_unrealized_r)
     if unreal_r is None:
         return no("stack.parent_pnl_unknown", "parent mark-to-market in R is unavailable")
-    threshold = (cfg.pyramid_min_favourable_r
-                 if clean_mode == "pyramid"
-                 else cfg.same_setup_min_parent_r)
-    threshold = _strict_num(threshold)
+    threshold = (cfg_pyramid if clean_mode == "pyramid"
+                 else cfg_same)
     if threshold is None or unreal_r < threshold:
         code = "stack.not_favourable_enough" if clean_mode == "pyramid" else "stack.averaging_down_refused"
         reason = (f"pyramid requires parent >= {threshold:.2f}R favourable progress"
