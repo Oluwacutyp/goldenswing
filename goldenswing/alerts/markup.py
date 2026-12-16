@@ -81,6 +81,21 @@ _UNCLEAN_RE = re.compile(
     "\ufeff\uffa0\ud800-\udfff\U000e0000-\U000e007f]")
 
 
+def _exact_text(text) -> str | None:
+    """The exact underlying str, else None (tg6c).
+
+    A str subclass whose ``__contains__``/``split``/``strip``
+    lie once passed ``escape_html`` unescaped (stored
+    ``<b>hi</b>``, claimed no ``<``) and rendered claimed
+    lines instead of its stored text — every consumer must
+    read the same characters that ride to Telegram."""
+    if type(text) is str:
+        return text
+    if isinstance(text, str):
+        return str.__getitem__(text, slice(None))
+    return None
+
+
 def _clean_text(text) -> str:
     """Coerce to sendable text: non-str is absent (never a crash
     at the Telegram boundary), and characters Telegram/JSON
@@ -92,7 +107,8 @@ def _clean_text(text) -> str:
     case, every status line — returns untouched after one C
     regex scan instead of a per-character Python loop; the
     substitution drops exactly the same character set."""
-    if not isinstance(text, str):
+    text = _exact_text(text)
+    if text is None:
         return ""
     # Line separators are line breaks, never word-joiners:
     # "alpha\rbeta" must not render as the fabricated "alphabeta".
@@ -116,11 +132,24 @@ def _sane_limit(limit, default: int = MESSAGE_LIMIT,
     behavior-identical fold pin)."""
     # Exact int only (4096.9 / "4096" / True are junk, not a
     # limit) and capped at Telegram's hard limit: a 10**30 limit
-    # once produced parts Telegram refuses whole.
+    # once produced parts Telegram refuses whole.  An int
+    # subclass reads as its STORED value (tg6c: a lying
+    # ``__int__`` once crashed the renderer, and a claimed
+    # small limit must not widen past the stored one).
     if isinstance(limit, bool) or not isinstance(
             limit, numbers.Integral):
         return default
-    value = int(limit)
+    if type(limit) is int:
+        value = limit
+    elif isinstance(limit, int):
+        value = int.__add__(limit, 0)
+    else:
+        try:
+            value = limit.__index__()
+        except Exception:  # noqa: BLE001 — junk Integral
+            return default
+        if type(value) is not int:
+            return default
     if value < floor:
         return default
     return min(value, MESSAGE_LIMIT)

@@ -21,16 +21,20 @@ import numbers
 import os
 import tempfile
 import threading
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 
 from .model import (
     Alert,
     clean_multiline_text,
     direction_value,
+    exact_datetime,
     exact_int,
+    exact_sequence,
+    exact_str,
     finite_number,
     safe_filename_component,
     single_line_text,
+    snapshot_bytes,
 )
 
 DEFAULT_OUTBOX = Path(__file__).resolve().parents[2] / "data" / "alert_outbox"
@@ -57,15 +61,15 @@ def _safe(obj, name, default=None):
 
 
 def _usable_path(value) -> Path | None:
-    if isinstance(value, Path):
-        try:
-            text = str(value)
-        except Exception:  # noqa: BLE001 — junk Path subclass
-            return None
+    # Exact Path only (tg6a): a Path subclass whose __str__/
+    # __fspath__ claim a clean directory while its stored parts
+    # join elsewhere is not a path this writer can confine.
+    if type(value) in (Path, PosixPath, WindowsPath):
+        text = str(value)
         return value if text.strip() and "\x00" not in text else None
-    if isinstance(value, str) and value.strip() \
-            and "\x00" not in value:
-        return Path(value.strip())
+    text = exact_str(value)
+    if text is not None and text.strip() and "\x00" not in text:
+        return Path(text.strip())
     return None
 
 
@@ -94,7 +98,8 @@ def _meta_text(value):
 def _numeric_list(value, name, *, exact_len=None):
     """List/tuple of numerics -> [finite-or-None]; structural junk
     (str/dict/wrong length/non-numeric members) is refused."""
-    if not isinstance(value, (list, tuple)):
+    value = exact_sequence(value)
+    if value is None:
         raise TypeError(f"alert {name} is not a list/tuple")
     if len(value) > _MAX_TARGETS:
         raise TypeError(f"alert {name} holds too many values")
@@ -118,8 +123,8 @@ def _numeric_list(value, name, *, exact_len=None):
 def _build_payloads(alert, safe_id: str, safe_channel: str):
     """Validate everything and build all payload bytes up front —
     junk raises here, before the outbox is even created."""
-    text = _safe(alert, "text", None)
-    if not isinstance(text, str):
+    text = exact_str(_safe(alert, "text", None))
+    if text is None:
         raise TypeError("alert text is not a string")
     if len(text) > _MAX_TEXT_CHARS:
         raise TypeError("alert text is oversized")
@@ -127,31 +132,30 @@ def _build_payloads(alert, safe_id: str, safe_channel: str):
     chart = _safe(alert, "chart_png", b"")
     if chart is None:
         chart = b""
-    if not isinstance(chart, (bytes, bytearray, memoryview)):
-        raise TypeError("alert chart_png is not bytes")
-    if len(chart) > _MAX_CHART_BYTES:
-        # Length BEFORE the copy: bytes() on a huge memoryview
-        # once duplicated it whole before the cap could refuse.
-        raise TypeError("alert chart_png is oversized")
-    try:
-        chart = bytes(chart)
-    except (ValueError, BufferError) as exc:
-        raise TypeError("alert chart_png is unreadable") from exc
-    factors = _safe(alert, "factors", None)
-    if not isinstance(factors, (list, tuple)):
+    # Buffer length before the copy, never a lying __len__
+    # (tg6a): a bytes subclass claiming 5 stored megabytes.
+    chart = snapshot_bytes(chart, _MAX_CHART_BYTES)
+    if chart is None:
+        raise TypeError("alert chart_png is not bytes in cap")
+    factors = exact_sequence(_safe(alert, "factors", None))
+    if factors is None:
         raise TypeError("alert factors is not a list/tuple of strings")
     if len(factors) > _MAX_FACTORS:
         # Count before scanning members: a million-entry list
         # was walked whole before the cap refused it.
         raise TypeError("alert factors holds too many values")
-    if any(not isinstance(f, str) for f in factors):
+    if any(exact_str(f) is None for f in factors):
         raise TypeError("alert factors is not a list/tuple of strings")
     bar_index = exact_int(_safe(alert, "bar_index", None))
     if bar_index is not None and abs(bar_index) > 10 ** 18:
         bar_index = None
     timestamp = _safe(alert, "timestamp", None)
-    if isinstance(timestamp, str):
+    exact_stamp = exact_datetime(timestamp)
+    if exact_str(timestamp) is not None:
         stamp = single_line_text(timestamp, "", 200) or None
+    elif exact_stamp is not None:
+        stamp = single_line_text(
+            exact_stamp.isoformat(), "", 200) or None
     elif callable(getattr(timestamp, "isoformat", None)):
         try:
             stamp = single_line_text(timestamp.isoformat(), "", 200) \

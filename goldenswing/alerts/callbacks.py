@@ -35,6 +35,7 @@ pretend a trade happened.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from typing import Mapping, Protocol, runtime_checkable
@@ -42,8 +43,41 @@ from typing import Mapping, Protocol, runtime_checkable
 CALLBACK_PREFIX = "gs"
 
 #: Characters Telegram/JSON cannot carry (C0 controls except tab,
-#: DEL, lone surrogates) — dropped from anything user-visible.
-_UNCLEAN_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]")
+#: DEL, lone surrogates) plus invisible/bidi forgers (zero-width,
+#: BOM, soft hyphen, bidi controls — ZWJ kept for emoji) — dropped
+#: from anything user-visible (tg6b).
+_UNCLEAN_RE = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff\u00ad\u200b\u200c"
+    r"\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+#: Every invisible, ZWJ included — for secret-shape detection: a
+#: respelled "tok\u200den=" is still a token assignment (tg6b).
+_INVISIBLE_RE = re.compile(
+    r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+#: Cyrillic/Greek lookalikes for the letters secret keys are made
+#: of — "t\u043eken=" must redact like "token=" (tg6b).
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u0410": "A",
+    "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M",
+    "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C",
+    "\u0422": "T", "\u0425": "X", "\u03b1": "a", "\u03b5": "e",
+    "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x", "\u0391": "A",
+    "\u0392": "B", "\u0395": "E", "\u0397": "H", "\u0399": "I",
+    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a7": "X", "\u0396": "Z",
+})
+
+
+def _exact_text(value) -> str | None:
+    """A str's stored text, never a subclass override: a lying
+    split()/encode()/__format__ once turned a stored EXECUTE tap
+    into a claimed SKIP and minted buttons for a different alert
+    than the id carried (tg6b)."""
+    if not isinstance(value, str):
+        return None
+    return str.__getitem__(value, slice(None))
 #: Bot-token shapes: the ``/bot<token>/`` URL segment and the bare
 #: ``<bot_id>:<secret>`` token itself.  A transport exception string
 #: can carry either; neither may ride into a reply or journal.
@@ -57,7 +91,8 @@ _SECRET_KV_RE = re.compile(
 def _clean_reply_text(text, limit: int) -> str:
     """Sendable, single-purpose text: non-str is absent, unsendable
     characters drop, and the result is bounded to ``limit``."""
-    if not isinstance(text, str):
+    text = _exact_text(text)
+    if text is None:
         return ""
     cleaned = _UNCLEAN_RE.sub("", text)
     if len(cleaned) > limit:
@@ -65,11 +100,33 @@ def _clean_reply_text(text, limit: int) -> str:
     return cleaned
 
 
-def _redact_text(text: str) -> str:
-    """Strip bot-token / secret shapes from user-visible text."""
+def _redact_raw(text: str) -> str:
     text = _BOT_URL_RE.sub("/bot<redacted>/", text)
     text = _BOT_TOKEN_RE.sub("<redacted>", text)
     return _SECRET_KV_RE.sub(r"\1\2<redacted>", text)
+
+
+def _redact_text(text: str) -> str:
+    """Strip bot-token / secret shapes from user-visible text.
+
+    Respelled secrets redact too (tg6b): zero-width/BOM inside
+    "token=", a Cyrillic lookalike key, fullwidth spelling, a
+    combining mark — the detection pass folds invisibles, NFKD,
+    combining marks and homoglyphs, and only when that pass
+    actually redacts something does its (folded) result replace
+    the text, so ordinary replies keep their exact spelling."""
+    text = _exact_text(text)
+    if text is None:
+        return ""
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
+    folded = _INVISIBLE_RE.sub("", folded).translate(_HOMOGLYPHS)
+    redacted_folded = _redact_raw(folded)
+    if redacted_folded != folded:
+        return redacted_folded
+    return _redact_raw(text)
 
 
 def _safe_exc(exc: BaseException, limit: int = 300) -> str:
@@ -102,20 +159,46 @@ class AlertAction(str, Enum):
 
 
 def _bad_alert_id(alert_id) -> bool:
-    """Whitespace/NUL in an alert id: real ids (``XAU50412L``)
-    never carry them, and a padded/NUL id parses back as a
-    different alert than the button meant."""
-    return not isinstance(alert_id, str) or not alert_id \
-        or any(c.isspace() or c == "\x00" for c in alert_id)
+    """Not a minted alert id: real ids (``XAU50412L``) are plain
+    ASCII printables.  Whitespace/NUL, zero-width/BOM, homoglyph
+    and fullwidth respellings (tg6b) name a different alert than
+    the button meant — or forge a second identity for one alert
+    in the claim/alerts dicts — so anything outside ASCII
+    printable (no space) refuses.  Judged on stored text: a
+    subclass __iter__ once hid the whitespace it carried."""
+    text = _exact_text(alert_id)
+    return text is None or not text \
+        or any(not 33 <= ord(c) <= 126 for c in text)
+
+
+def _exact_action(value) -> AlertAction | None:
+    """An action by its stored value, never a claimed identity:
+    a str subclass stored "skip" with __eq__/__hash__ claiming
+    "execute" once resolved AlertAction(lying) to EXECUTE and
+    minted/acted an execute tap out of a skip (tg6b)."""
+    if isinstance(value, AlertAction):
+        return value
+    text = _exact_text(value)
+    if text is None:
+        return None
+    for action in AlertAction:
+        if action.value == text:
+            return action
+    return None
 
 
 def make_callback_data(action: AlertAction, alert_id: str) -> str:
     # An empty/None/junk id once minted ``gs:skip:`` / ``gs:skip:None``
     # buttons that parse back as unknown alerts — refuse at build.
+    exact_action = _exact_action(action)
+    if exact_action is None:
+        raise ValueError(
+            f"callback needs a real action: {str(action)[:64]!r}")
     if _bad_alert_id(alert_id):
         raise ValueError(
             f"callback needs a real alert_id: {str(alert_id)[:64]!r}")
-    data = f"{CALLBACK_PREFIX}:{AlertAction(action).value}:{alert_id}"
+    alert_id = _exact_text(alert_id)
+    data = f"{CALLBACK_PREFIX}:{exact_action.value}:{alert_id}"
     try:
         size = len(data.encode("utf-8"))
     except UnicodeEncodeError:
@@ -128,10 +211,13 @@ def make_callback_data(action: AlertAction, alert_id: str) -> str:
 
 
 def parse_callback_data(data: str) -> tuple[AlertAction, str]:
-    if not isinstance(data, str):
+    # Stored text only (tg6b): a subclass split()/encode() once
+    # parsed a stored EXECUTE tap as a claimed SKIP.
+    data = _exact_text(data)
+    if data is None:
         # ValueError is the parse contract dispatch catches.
-        raise ValueError(  # noqa: TRY004
-            f"not a GoldenSwing callback: {str(data)[:64]!r}")
+        raise ValueError(
+            "not a GoldenSwing callback: not text")
     try:
         size = len(data.encode("utf-8"))
     except UnicodeEncodeError:
@@ -147,11 +233,10 @@ def parse_callback_data(data: str) -> tuple[AlertAction, str]:
     parts = data.split(":", 2)
     if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
         raise ValueError(f"not a GoldenSwing callback: {data[:64]!r}")
-    try:
-        action = AlertAction(parts[1])
-    except ValueError:
+    action = _exact_action(parts[1])
+    if action is None:
         raise ValueError(
-            f"unknown callback action: {parts[1][:32]!r}") from None
+            f"unknown callback action: {parts[1][:32]!r}")
     if _bad_alert_id(parts[2]):
         raise ValueError("callback carries no usable alert_id")
     return action, parts[2]
@@ -178,18 +263,19 @@ class CallbackResult:
         # handled tap), a real action or None, and a cleaned,
         # bounded message whatever the handler returned.
         self.handled = self.handled is True
-        if not isinstance(self.action, AlertAction):
-            try:
-                self.action = AlertAction(self.action)
-            except (TypeError, ValueError):
-                self.action = None
-        if not isinstance(self.alert_id, str) or not self.alert_id:
+        # Stored-value action (tg6b): a lying str subclass once
+        # reported a skip tap as EXECUTE.
+        self.action = _exact_action(self.action)
+        exact_id = _exact_text(self.alert_id)
+        if not exact_id:
             self.alert_id = None
         else:
-            self.alert_id = _clean_reply_text(self.alert_id, 128) or None
+            self.alert_id = _clean_reply_text(
+                _redact_text(exact_id), 128) or None
+        exact_msg = _exact_text(self.message)
         self.message = _clean_reply_text(
-            _redact_text(self.message)
-            if isinstance(self.message, str) else self.message, 1000)
+            _redact_text(exact_msg) if exact_msg is not None
+            else None, 1000)
 
 
 class CallbackRegistry:
@@ -197,16 +283,25 @@ class CallbackRegistry:
 
     def __init__(self) -> None:
         self._handler: CallbackHandler | None = None
+        self._handle = None
 
     def register(self, handler: CallbackHandler) -> None:
-        if not isinstance(handler, CallbackHandler):
+        # Snapshot the callable once (tg6b): a flipping ``handle``
+        # property must not swap the actor between the register
+        # check and the tap.  A property that raises is no handler.
+        try:
+            handle = handler.handle
+        except Exception:  # noqa: BLE001 — junk handler shape
+            handle = None
+        if not callable(handle):
             raise TypeError("handler must implement CallbackHandler "
                             "(handle(action, alert) -> str)")
         self._handler = handler
+        self._handle = handle
 
     @property
     def has_handler(self) -> bool:
-        return self._handler is not None
+        return self._handle is not None
 
     def dispatch(self, data: str, alerts: Mapping[str, object],
                  *, owner_ok: bool = False) -> CallbackResult:
@@ -230,10 +325,11 @@ class CallbackRegistry:
             action, alert_id = parse_callback_data(data)
         except ValueError as exc:
             return CallbackResult(False, message=str(exc))
-        try:
-            alert = alerts.get(alert_id) if hasattr(alerts, "get") else None
-        except Exception:  # noqa: BLE001 — a junk mapping is unknown-alert
-            alert = None
+        # Exact dict only (tg6b): a dict subclass lying in .get
+        # returned an alert for an unknown id and the tap acted
+        # on an alert nobody sent.  A junk mapping is unknown-alert.
+        alert = dict.get(alerts, alert_id) \
+            if type(alerts) is dict else None
         if alert is None:
             shown = alert_id if len(alert_id) <= 24 \
                 else alert_id[:24] + "…"
@@ -243,14 +339,14 @@ class CallbackRegistry:
         # win5b: snapshot once — a concurrent re-register
         # between the None-check and the call dispatched into
         # None / a different handler than the one checked.
-        handler = self._handler
-        if handler is None:
+        handle = self._handle
+        if handle is None:
             return CallbackResult(
                 False, action, alert_id,
                 "no callback handler registered — the execution phase "
                 "is not wired yet; nothing was executed")
         try:
-            reply = handler.handle(action, alert)
+            reply = handle(action, alert)
         except Exception as exc:  # noqa: BLE001 — a tap never breaks
             # the poll loop; the failure is the reply, named,
             # redacted and bounded (a transport exception can

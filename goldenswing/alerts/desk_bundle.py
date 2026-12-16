@@ -31,10 +31,17 @@ import tempfile
 import zipfile
 import zlib
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 
+from ..live.preflight import _respelled_keys
 from .bundle import BUNDLE_MANIFEST_NAME, bundle_manifest_bytes, bytes_member
-from .model import clean_multiline_text, single_line_text
+from .model import (
+    clean_multiline_text,
+    exact_dict,
+    exact_str,
+    single_line_text,
+    snapshot_bytes,
+)
 
 #: The bundle kind recorded in the contract manifest — one
 #: string, both repos (Devon: agents/desk_drafts.py
@@ -237,7 +244,8 @@ def _valid_day(day) -> str:
     """A real YYYY-MM-DD day or a named refusal: None/traversal/
     long junk days wrote outside out_dir or crashed on the
     filesystem — the day is an identity, never a path."""
-    if not isinstance(day, str) or not _DAY_RE.match(day):
+    day = exact_str(day)
+    if day is None or not _DAY_RE.match(day):
         raise ValueError(f"desk bundle day {day!r} is not YYYY-MM-DD")
     try:
         parsed = date.fromisoformat(day)
@@ -303,19 +311,17 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             datetime.now(timezone.utc).date() - timedelta(days=366):
         raise ValueError(
             f"desk bundle day {day!r} is ancient/stale")
-    if not isinstance(png, (bytes, bytearray, memoryview)) \
-            or not len(png):
-        raise ValueError("desk bundle png is not non-empty bytes")
-    if len(png) > MAX_PNG_BYTES:
+    # Buffer length, never a lying __len__ (tg6a).
+    png = snapshot_bytes(png, MAX_PNG_BYTES)
+    if not png:
         raise ValueError(
-            f"desk bundle png is {len(png)} bytes, over the "
-            f"{MAX_PNG_BYTES}-byte card cap")
-    png = bytes(png)
+            "desk bundle png is not non-empty bytes in cap")
     if not _valid_png(png):
         raise ValueError(
             "desk bundle png is not a structurally valid PNG "
             "(signature/IHDR/IEND)")
-    if not isinstance(caption, str):
+    caption = exact_str(caption)
+    if caption is None:
         raise TypeError("desk bundle caption is not a string")
     if len(caption) > MAX_CAPTION_CHARS:
         raise ValueError(
@@ -325,8 +331,7 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # Caption is DATA crossing to Devon's draft queue: span
     # markers are neutralised so it cannot inject bold/code
     # into whatever renders it there.
-    caption = clean_multiline_text(
-        str.__str__(caption)).replace(
+    caption = clean_multiline_text(caption).replace(
         "`", "'").replace("**", "* *")
     if not caption.strip():
         raise ValueError("desk bundle caption is empty")
@@ -344,9 +349,13 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             "desk bundle caption carries a path/credential")
     if stats is not None and not isinstance(stats, dict):
         raise TypeError("desk bundle stats is not a dict")
-    if not isinstance(out_dir, (str, Path)) or not str(out_dir).strip():
-        raise ValueError(f"desk bundle out_dir {out_dir!r} unusable")
-    out_dir = Path(out_dir)
+    # Exact path only (tg6a Path-subclass stored/claimed split).
+    if type(out_dir) in (Path, PosixPath, WindowsPath):
+        pass
+    elif exact_str(out_dir) is not None and exact_str(out_dir).strip():
+        out_dir = Path(exact_str(out_dir))
+    else:
+        raise ValueError("desk bundle out_dir unusable")
     # Refuse a symlinked out_dir AND any symlinked ancestor:
     # out_dir=<link>/sub writes into the link target just the same.
     for part in (out_dir, *out_dir.parents):
@@ -370,12 +379,20 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         raise ValueError(
             f"desk bundle target {zip_path.name} is not a "
             "regular file")
-    # Snapshot known keys once (lying dict, web5b).
-    _raw_stats = stats or {}
-    stats = {k: _raw_stats.get(k) for k in (
-        "day", "win_rate", "pnl", "equity", "trades", "wins",
-        "losses", "currency", "halted")}
-    if stats.get("day") is not None and stats.get("day") != day:
+    # Stored items win (tg6a): a dict subclass whose get claims
+    # a winning day over stored losses; duplicate exact keys
+    # refuse; a respelled twin ("pnl\u200b" beside pnl) is a
+    # second contradictory read — every stat nulls, fail-closed.
+    _raw_stats = exact_dict(stats) if stats is not None else {}
+    if _raw_stats is None:
+        raise TypeError("desk bundle stats is not a clean dict")
+    _known = ("day", "win_rate", "pnl", "equity", "trades",
+              "wins", "losses", "currency", "halted")
+    _respelled = bool(_respelled_keys(_raw_stats, _known))
+    stats = {k: (None if _respelled else _raw_stats.get(k))
+             for k in _known}
+    if stats.get("day") is not None and \
+            exact_str(stats.get("day")) != day:
         raise ValueError(
             f"desk bundle stats day {stats.get('day')!r} != "
             f"bundle day {day!r}")

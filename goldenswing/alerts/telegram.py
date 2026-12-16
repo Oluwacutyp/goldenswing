@@ -33,6 +33,7 @@ Resilience contract (Phase 11, mined from the v18 bot's notifier):
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -44,6 +45,7 @@ from pathlib import Path
 
 from . import outbox
 from .callbacks import AlertAction, _redact_text, make_callback_data
+from .markup import _exact_text
 from .model import Alert, SendResult, direction_value
 
 _API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
@@ -86,24 +88,116 @@ def _safe_attr(obj, name, default=None):
         return default
 
 
+# ------------------------------------------------------- tg6c canonical
+# Lying subclasses: validation must read the STORED value, and
+# what rides to Telegram / journals must be an exact-type
+# snapshot built from it — never the caller's object, whose
+# __eq__/__len__/__format__/get/keys can claim one thing while
+# json.dumps / the transport sends another.
+def _exact_int(value) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int.__add__(value, 0)
+    return None
+
+
+def _exact_number(value) -> float | None:
+    if type(value) is float:
+        return value
+    if type(value) is int:
+        return float(value)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        return float.__add__(value, 0.0)
+    if isinstance(value, int):
+        return float(int.__add__(value, 0))
+    return None
+
+
+def _dict_snapshot(value, max_keys: int = 64) -> dict | None:
+    """Exact dict from underlying storage; duplicate keys after
+    canonicalisation (respelled ``url`` twins) refuse — the
+    JSON parser downstream would keep only one of them."""
+    if not isinstance(value, dict):
+        return None
+    items = list(dict.items(value))
+    if len(items) > max_keys:
+        return None
+    out: dict = {}
+    for key, item in items:
+        exact_key = _exact_text(key)
+        if exact_key is None or exact_key in out:
+            return None
+        out[exact_key] = item
+    return out
+
+
+def _list_snapshot(value, max_len: int) -> list | None:
+    if isinstance(value, list):
+        snap = list.__getitem__(value, slice(None, max_len + 1))
+    elif isinstance(value, tuple):
+        snap = list(tuple.__getitem__(value, slice(None, max_len + 1)))
+    else:
+        return None
+    return snap if len(snap) <= max_len else None
+
+
+def _exact_bytes(value) -> bytes | None:
+    if type(value) is bytes:
+        return value
+    if isinstance(value, bytes):
+        return bytes.__getitem__(value, slice(None))
+    if isinstance(value, bytearray):
+        return bytes(bytearray.__getitem__(value, slice(None)))
+    if isinstance(value, memoryview):
+        try:
+            if value.itemsize != 1:
+                return None
+            return value.tobytes()
+        except (ValueError, BufferError):
+            return None
+    return None
+
+
 def _redact(text, token=None) -> str:
     """Bot token never rides in a detail/journal line, whether it
     arrived via an exception URL or an API description echo.
     The ``/bot<token>`` segment redacts with or without a trailing
     slash (an exception URL truncated at the token once leaked
     any token that was not this sender's own)."""
-    if isinstance(text, str):
-        out = text
+    exact = _exact_text(text)
+    if exact is not None:
+        out = exact
     else:
         try:
             out = str(text)
         except Exception:  # noqa: BLE001 — junk __str__
             out = ""
+        out = _exact_text(out) or ""
     out = out[:8000]     # details only; never scan megabytes
     out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
     out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
-    if isinstance(token, str) and token:
-        out = out.replace(token, "<redacted>")
+    # Respelled token (tg6c): zero-width / whitespace / newline
+    # threaded through it, or percent-encoded, is still the
+    # token to anyone who copies it out of a journal.
+    out = re.sub(
+        r"\b\d{5,}[\s\u200b\ufeff]*:[\s\u200b\ufeff]*"
+        r"[A-Za-z0-9_\-]{20,}", "<redacted>", out)
+    exact_token = _exact_text(token)
+    if exact_token:
+        out = out.replace(exact_token, "<redacted>")
+    if exact_token and len(exact_token) >= 8:
+        sep = r"[\s\u200b\u200c\u200d\ufeff]{0,3}"
+        pattern = sep.join(re.escape(ch) for ch in exact_token)
+        out = re.sub(pattern, "<redacted>", out)
+        encoded = "".join(
+            ch if ch.isalnum() or ch in "_-"
+            else f"%{ord(ch):02X}" for ch in exact_token)
+        if encoded != exact_token:
+            out = out.replace(encoded, "<redacted>")
+            out = out.replace(encoded.lower(), "<redacted>")
     return out
 
 
@@ -117,9 +211,13 @@ def _valid_token(value) -> str | None:
     path injection, not a credential: it once rewrote the API
     path (``bota/b c?d/sendMessage``).  Shape only — fake tokens
     in tests (``tok``, ``123:abc``) stay valid."""
-    if not isinstance(value, str):
+    exact = _exact_text(value)
+    if exact is None:
         return None
-    token = value.strip()
+    # Stored value decides (tg6c): a subclass whose strip /
+    # __format__ claim a clean token once rewrote the URL path
+    # with its claimed format string.
+    token = exact.strip()
     return token if _TOKEN_RE.match(token) else None
 
 
@@ -127,12 +225,19 @@ def _sanitize_filename(filename, fallback="chart.png") -> str:
     """Bounded printable multipart filename: safe alphabet only,
     no separators/controls/header injection, no dot-dot, <=100
     chars with the extension preserved."""
-    if not isinstance(filename, str) or not filename.strip():
+    fallback = _exact_text(fallback) or "chart.png"
+    exact = _exact_text(filename)
+    if exact is None or not exact.strip():
         return fallback
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", filename.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", exact.strip())
     cleaned = cleaned.strip("._-")
     cleaned = re.sub(r"\.{2,}", ".", cleaned)
     if not cleaned:
+        return fallback
+    if re.search(r"\d{5,}[_:][A-Za-z0-9_\-]{16,}", cleaned) \
+            or _redact(cleaned) != cleaned:
+        # A token-shaped filename keeps its secret segment even
+        # after the colon is sanitised away (tg6c).
         return fallback
     if len(cleaned) > 100:
         stem, dot, ext = cleaned.rpartition(".")
@@ -166,7 +271,10 @@ def inline_keyboard(alert: Alert) -> dict:
     send; a button-build ValueError once killed the whole send.
     The id is read ONCE, guarded: a flaky/raising alert_id
     property must not mint three buttons for different alerts."""
-    alert_id = _safe_attr(alert, "alert_id")
+    # Stored id decides (tg6c): a subclass whose __format__ /
+    # __iter__ claim a clean id once minted buttons for a
+    # different alert than the stored id names.
+    alert_id = _exact_text(_safe_attr(alert, "alert_id"))
     try:
         datas = [make_callback_data(action, alert_id) for action in
                  (AlertAction.EXECUTE, AlertAction.PAPER,
@@ -205,19 +313,15 @@ class ErrorDeduper:
         # Strict: a real finite positive number only.  ``True``
         # (a 1s window), ``"60"`` and friends are junk config,
         # not a window the caller chose.
-        if isinstance(window_seconds, bool) or not isinstance(
-                window_seconds, (int, float)):
-            window = 600.0
-        else:
-            window = float(window_seconds)
+        _w = _exact_number(window_seconds)
+        window = _w if _w is not None else 600.0
         # Floor of 1s: a sub-second window is a flood guard that
         # guards nothing.  Junk/non-positive keeps the 600s
         # default; a valid small window clamps UP to the floor.
         self.window_seconds = max(1.0, window) \
             if math.isfinite(window) and window > 0 else 600.0
-        if isinstance(key_len, bool) or not isinstance(key_len, int):
-            key_len = 80
-        self.key_len = key_len if 8 <= key_len <= 1000 else 80
+        _k = _exact_int(key_len)
+        self.key_len = _k if _k is not None and 8 <= _k <= 1000 else 80
         self._last: dict[str, float] = {}
         # Sends run on engine/poller/worker threads: the
         # check-set-prune sequence raced (duplicate sends, and
@@ -226,30 +330,34 @@ class ErrorDeduper:
         self._lock = threading.Lock()
 
     def should_send(self, message: str, now: float | None = None) -> bool:
-        if now is None or isinstance(now, bool) or not isinstance(
-                now, (int, float)) or not math.isfinite(now):
-            now = time.time()
-        else:
-            now = float(now)
+        _now = _exact_number(now)
+        now = _now if _now is not None and math.isfinite(_now) \
+            else time.time()
         # win5b: revalidate at use — a mutated NaN window made
         # every repeat send (flood), key_len=-1 collapsed keys,
         # a junk cap crashed the prune.
-        window = self.window_seconds
-        if isinstance(window, bool) or not isinstance(
-                window, (int, float)) or not math.isfinite(window) \
-                or window <= 0:
-            window = 600.0
-        window = max(1.0, float(window))
-        key_len = self.key_len
-        if isinstance(key_len, bool) or not isinstance(key_len, int) \
-                or not 8 <= key_len <= 1000:
-            key_len = 80
-        max_keys = self._MAX_KEYS
-        if isinstance(max_keys, bool) or not isinstance(max_keys, int) \
-                or not 1 <= max_keys <= 100_000:
-            max_keys = 512
-        key = (message if isinstance(message, str) else "")[:key_len]
+        # tg6c: stored values decide — lying number/str
+        # subclasses and mutated state revalidate to exact
+        # types, never crash or flood.
+        _w = _exact_number(_safe_attr(self, "window_seconds"))
+        window = max(1.0, _w) if _w is not None \
+            and math.isfinite(_w) and _w > 0 else 600.0
+        _k = _exact_int(_safe_attr(self, "key_len"))
+        key_len = _k if _k is not None and 8 <= _k <= 1000 else 80
+        _m = _exact_int(_safe_attr(type(self), "_MAX_KEYS"))
+        max_keys = _m if _m is not None and 1 <= _m <= 100_000 else 512
+        key = (_exact_text(message) or "")[:key_len]
+        if type(_safe_attr(self, "_lock")) is not type(threading.Lock()):
+            self._lock = threading.Lock()
         with self._lock:
+            if type(_safe_attr(self, "_last")) is not dict:
+                self._last = {}
+            else:
+                self._last = {
+                    k: nv for k, v in list(dict.items(self._last))[:4096]
+                    if type(k) is str
+                    and (nv := _exact_number(v)) is not None
+                    and math.isfinite(nv)}
             last = self._last.get(key)
             if last is not None and now < last:
                 # Clock went backwards: still inside the window,
@@ -343,96 +451,145 @@ _MIRROR_BLOCKED_HEADLINES = (
     "⚠️", "⛔", "📅", "🛑", "⚪", "status", "warning", "recap",
     "summary", "error", "gold · unknown", "unknown")
 
-#: Blocked headline words (tg5a): checked as TOKENS among the
-#: headline's first words after decoration stripping, so
-#: ``📊 MT5 ENGINE STATUS``, ``Daily recap`` and ``Direction:
-#: UNKNOWN`` block like bare ``Status:`` — the old startswith
-#: check let every emoji/qualifier-prefixed owner-only caption
-#: mirror.  Signal headlines (MT5 FILL/TAKE/LONG/GOLD BUY, chart
-#: panels, signal-view/reader captions) carry none of these as
-#: an early token.
+#: Blocked headline words (tg5a, widened tg6a): checked as
+#: TOKENS — and as glued compounds (``DailyRecap``,
+#: ``recap2026``, ``journalexport``) — after decoration
+#: stripping, so ``📊 MT5 ENGINE STATUS``, ``Daily recap`` and
+#: ``Direction: UNKNOWN`` block like bare ``Status:``.
+#: Positions/balance/equity/drawdown/halt are owner account
+#: content of the same class.  Signal headlines (MT5
+#: FILL/TAKE/LONG/GOLD BUY, chart panels, signal-view/reader
+#: captions) carry none of these.
 _MIRROR_BLOCKED_WORDS = frozenset({
     "status", "warning", "recap", "summary", "error", "unknown",
-    "journal", "health", "config"})
+    "journal", "health", "config", "positions", "balance",
+    "equity", "drawdown", "halt", "diagnostic", "diagnostics",
+    "preflight", "export", "backup", "settings"})
 #: Owner-only marker emoji, with or without variation selector.
 _MIRROR_BLOCKED_MARKERS = frozenset({"⚠", "⛔", "📅", "🛑", "⚪"})
-#: Cyrillic/Greek homoglyphs of Latin letters (tg5a): a caption
-#: reading ``Stаtus`` to the recipient must classify as status.
+#: Cyrillic/Greek/small-caps homoglyphs of Latin letters: a
+#: caption reading ``Stаtus``/``SТATUS``/``ꜱᴛᴀᴛᴜꜱ`` to the
+#: recipient must classify as status.  Applied AFTER casefold
+#: (tg6a: uppercase Cyrillic А once slipped past a lowercase-
+#: only map translated before lower()).
 _CONFUSABLES = str.maketrans({
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y",
     "х": "x", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+    "т": "t", "н": "h", "м": "m", "в": "b", "к": "k", "г": "r",
     "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
-    "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w"})
+    "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w", "β": "b",
+    "η": "n", "μ": "u", "π": "n",
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
+    "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+    "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s",
+    "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z"})
+#: Leetspeak digit-for-letter respellings (``5tatus``, ``rec4p``,
+#: ``unkn0wn``): folded only inside mixed alpha/digit tokens.
+_LEET = str.maketrans({"0": "o", "3": "e", "4": "a", "5": "s",
+                       "7": "t", "8": "b"})
 
 
 def _fold_headline(head: str) -> str:
     """Headline as the recipient reads it: markup-cleaned (the
     same zero-width/bidi/BOM stripping rendering applies, so a
     zero-width-prefixed warning cannot classify as neutral and
-    render as a warning), NFKC-folded (fullwidth), confusable-
-    folded, lowercased, variation selectors dropped."""
+    render as a warning), NFKD-folded (fullwidth, accents split
+    and combining marks dropped — ``S\u0301tatus`` is status),
+    casefolded BEFORE confusable folding, variation selectors
+    dropped."""
     from .markup import _clean_text
-    folded = unicodedata.normalize("NFKC", _clean_text(head))
-    return folded.translate(_CONFUSABLES).replace(
-        "\ufe0f", "").lower()
+    folded = unicodedata.normalize("NFKD", _clean_text(head))
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
+    return folded.casefold().translate(_CONFUSABLES).replace(
+        "\ufe0f", "")
+
+
+def _blocked_token(token: str) -> bool:
+    """One folded token announces owner-only content: the word
+    itself, a glued compound containing it (``dailyrecap``,
+    ``statusreport``, ``recap2026``), or a leet respelling."""
+    variants = {token}
+    if any(ch.isdigit() for ch in token) and \
+            any(ch.isalpha() for ch in token):
+        folded = token.translate(_LEET)
+        variants.add(folded.replace("1", "i"))
+        variants.add(folded.replace("1", "l"))
+    return any(word in variant
+               for variant in variants
+               for word in _MIRROR_BLOCKED_WORDS)
 
 
 def _mirror_blocked_caption(caption) -> bool:
     exact = _exact_str(caption)
     if exact is None or not exact.strip():
         return False
-    # First non-empty line after cleaning: a zero-width-only
-    # first line once hid the warning headline on line two.
-    head = ""
-    first_line = ""
+    # Scan headline-shaped lines, not only line one (tg6a): a
+    # neutral title over an owner-only second line, qualifier
+    # stacking past the old first-4-tokens window, and a signal
+    # headline with an owner-only line appended all mirrored.
+    # The first two non-empty lines are scanned whole; later
+    # lines block when they are headline-shaped (marker-led, a
+    # blocked first token, or an owner-only phrase) so a thesis
+    # field line (``Targets: unknown``) still mirrors with its
+    # signal.  A mirror-worthy line exempts only itself.
+    lines = []
     for line in exact[:8192].split("\n"):
         folded = _fold_headline(line).strip()
         if folded:
-            head = folded
-            first_line = line.strip()
+            lines.append((folded, line.strip()))
+        if len(lines) >= 64:
             break
-    if not head:
-        return False
-    # Leading decoration cluster (emoji/markdown/HTML/quote
-    # marks): an owner-only marker anywhere in it blocks, then
-    # the words behind the decoration decide.
-    idx = 0
-    while idx < len(head) and not head[idx].isalnum():
-        if head[idx] in _MIRROR_BLOCKED_MARKERS:
+    signal_headline = bool(lines) and mirror_worthy(lines[0][1])
+    for index, (head, first_line) in enumerate(lines):
+        # Leading decoration cluster (emoji/markdown/HTML/quote
+        # marks): an owner-only marker anywhere in it blocks.
+        idx = 0
+        marker = False
+        while idx < len(head) and not head[idx].isalnum():
+            if head[idx] in _MIRROR_BLOCKED_MARKERS:
+                marker = True
+            if head[idx] == "<":
+                close = head.find(">", idx, idx + 32)
+                if close != -1:
+                    idx = close + 1
+                    continue
+            idx += 1
+        if marker:
             return True
-        if head[idx] == "<":
-            close = head.find(">", idx, idx + 32)
-            if close != -1:
-                idx = close + 1
-                continue
-        idx += 1
-    # A real signal/lifecycle headline mirrors even when it
-    # mentions status/error in passing (``MT5 FILL pb — status
-    # filled``); the marker check above already ran, so a
-    # warning-prefixed lifecycle line still blocks.
-    if mirror_worthy(first_line):
-        return False
-    tokens = re.findall(r"[a-z0-9]+", head[idx:])
-    if any(token in _MIRROR_BLOCKED_WORDS
-           for token in tokens[:4]):
-        return True
-    # Status-list phrases behind any qualifier.
-    return any(tokens[i:i + 2] in (["pending", "orders"],
-                                   ["open", "positions"])
-               for i in range(len(tokens) - 1))
+        if mirror_worthy(first_line):
+            continue
+        tokens = re.findall(r"[a-z0-9]+", head[idx:])
+        if not tokens:
+            continue
+        if index < 2 and not (index == 1 and signal_headline):
+            if any(_blocked_token(token) for token in tokens):
+                return True
+        elif _blocked_token(tokens[0]):
+            return True
+        # Status-list / owner-only phrases behind any qualifier.
+        if any(tokens[i:i + 2] in (["pending", "orders"],
+                                   ["open", "positions"],
+                                   ["daily", "recap"],
+                                   ["weekly", "summary"],
+                                   ["daily", "summary"])
+               for i in range(min(len(tokens) - 1, 4))):
+            return True
+    return False
 
 
 def _mirror_blocked_filename(name) -> bool:
     """A document/photo whose FILENAME announces owner-only
-    content (daily_recap.pdf, journal.db, status.png) never
-    mirrors on a neutral caption (tg5a).  Signal-view/reader
-    names carry no blocked token."""
+    content (daily_recap.pdf, dailyrecap.pdf, journal.db,
+    status.png) never mirrors on a neutral caption (tg5a/tg6a).
+    Signal-view/reader names carry no blocked token."""
     exact = _exact_str(name)
     if exact is None:
         return False
     base = exact.replace("\\", "/").rsplit("/", 1)[-1]
     tokens = re.findall(r"[a-z0-9]+", _fold_headline(base))
-    return any(token in _MIRROR_BLOCKED_WORDS for token in tokens)
+    return any(_blocked_token(token) for token in tokens)
 
 
 def _markup_json(reply_markup) -> str | None:
@@ -446,131 +603,334 @@ def _markup_json(reply_markup) -> str | None:
     Caps: rows/buttons-per-row/total buttons/button text/url
     length/serialized size are all bounded, and a button may
     carry callback_data XOR url, never both (the API refuses
-    the whole message for that too)."""
+    the whole message for that too).
+
+    tg6c: the serialized form is REBUILT from exact-type
+    snapshots of the stored values.  A lying dict/list/str
+    subclass once validated as a benign keyboard while
+    json.dumps sent its stored javascript: button, respelled
+    duplicate keys rode through for the downstream parser to
+    collapse, and combined markup kinds (inline + keyboard +
+    force_reply in one object) made the API refuse the whole
+    message.  Exactly one markup kind, with only the flags
+    that kind carries in the Bot API."""
     if reply_markup is None:
         return None
-    if not isinstance(reply_markup, dict):
+    top = _dict_snapshot(reply_markup, max_keys=16)
+    if top is None:
         return None
-    # Allowlist, never denylist: a button carrying login_url /
-    # web_app / request_contact alongside (or instead of) its
-    # action once rode to the owner — an action the caller never
-    # declared in the house markup shape.  Unknown top-level keys
-    # and junk-typed flags likewise drop the whole markup (the
-    # API would refuse the message for them anyway).
     _top_keys = {"inline_keyboard", "keyboard", "resize_keyboard",
                  "one_time_keyboard", "is_persistent", "selective",
                  "force_reply", "remove_keyboard",
                  "input_field_placeholder"}
-    if not set(reply_markup) <= _top_keys:
+    if not set(top) <= _top_keys:
         return None
     for flag in ("resize_keyboard", "one_time_keyboard",
                  "is_persistent", "selective", "force_reply",
                  "remove_keyboard"):
-        if flag in reply_markup and not isinstance(
-                reply_markup[flag], bool):
+        if flag in top and type(top[flag]) is not bool:
             return None
-    placeholder = reply_markup.get("input_field_placeholder")
+    kinds = [k for k in ("inline_keyboard", "keyboard")
+             if k in top]
+    if top.get("force_reply") is True:
+        kinds.append("force_reply")
+    if top.get("remove_keyboard") is True:
+        kinds.append("remove_keyboard")
+    if len(kinds) != 1:
+        return None
+    kind = kinds[0]
+    _allowed = {
+        "inline_keyboard": {"inline_keyboard"},
+        "keyboard": {"keyboard", "resize_keyboard",
+                     "one_time_keyboard", "is_persistent",
+                     "selective", "input_field_placeholder"},
+        "force_reply": {"force_reply", "selective",
+                        "input_field_placeholder"},
+        "remove_keyboard": {"remove_keyboard", "selective"},
+    }[kind]
+    if not set(top) <= _allowed:
+        return None
+    clean: dict = {}
+    placeholder = top.get("input_field_placeholder")
     if placeholder is not None:
         from .markup import _clean_text as _ct
-        if not isinstance(placeholder, str) \
-                or len(placeholder) > 64 \
+        placeholder = _exact_text(placeholder)
+        if placeholder is None or len(placeholder) > 64 \
                 or _ct(placeholder) != placeholder \
                 or _redact_text(placeholder) != placeholder:
             return None
+        clean["input_field_placeholder"] = placeholder
+    for flag in ("resize_keyboard", "one_time_keyboard",
+                 "is_persistent", "selective", "force_reply",
+                 "remove_keyboard"):
+        if flag in top:
+            clean[flag] = top[flag]
+    if kind in ("force_reply", "remove_keyboard"):
+        serialized = json.dumps(clean)
+        return serialized if len(
+            serialized.encode("utf-8")) <= _MAX_MARKUP_BYTES else None
+    rows = _list_snapshot(top[kind], _MAX_MARKUP_ROWS)
+    if not rows:
+        return None
     total_buttons = 0
-    saw_keyboard = False
-    for key in ("inline_keyboard", "keyboard"):
-        rows = reply_markup.get(key)
-        if rows is None:
-            continue
-        saw_keyboard = True
-        if not isinstance(rows, list) or not rows \
-                or len(rows) > _MAX_MARKUP_ROWS:
+    clean_rows: list = []
+    for raw_row in rows:
+        row = _list_snapshot(raw_row, _MAX_MARKUP_PER_ROW)
+        if not row:
             return None
-        for row in rows:
-            if not isinstance(row, list) or not row \
-                    or len(row) > _MAX_MARKUP_PER_ROW:
+        total_buttons += len(row)
+        if total_buttons > _MAX_MARKUP_BUTTONS:
+            return None
+        clean_row: list = []
+        for raw_btn in row:
+            btn = _dict_snapshot(raw_btn, max_keys=8)
+            if btn is None or not set(btn) <= {
+                    "text", "style", "callback_data", "url"}:
                 return None
-            total_buttons += len(row)
-            if total_buttons > _MAX_MARKUP_BUTTONS:
+            clean_btn: dict = {}
+            text = _exact_text(btn.get("text"))
+            if text is None or not text.strip() \
+                    or len(text) > _MAX_MARKUP_TEXT:
                 return None
-            for btn in row:
-                if not isinstance(btn, dict):
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:
+                return None
+            from .markup import _clean_text as _ct2
+            if _ct2(text) != text or _redact_text(text) != text:
+                return None
+            clean_btn["text"] = text
+            if "style" in btn:
+                style = _exact_text(btn["style"])
+                if style not in ("primary", "success", "danger") \
+                        or kind != "inline_keyboard":
                     return None
-                if not set(btn) <= {"text", "style",
-                                    "callback_data", "url"}:
-                    return None
-                if btn.get("style") is not None and btn.get(
-                        "style") not in ("primary", "success",
-                                         "danger"):
-                    return None
-                text = btn.get("text")
-                if not isinstance(text, str) or not text.strip() \
-                        or len(text) > _MAX_MARKUP_TEXT:
-                    return None
+                clean_btn["style"] = style
+            data = _exact_text(btn.get("callback_data")) \
+                if "callback_data" in btn else None
+            url = _exact_text(btn.get("url")) \
+                if "url" in btn else None
+            if ("callback_data" in btn and data is None) \
+                    or ("url" in btn and url is None):
+                return None
+            if kind == "inline_keyboard" and (
+                    (data is None) == (url is None)):
+                return None
+            if kind == "keyboard" and (
+                    data is not None or url is not None):
+                return None
+            if data is not None:
                 try:
-                    text.encode("utf-8")
+                    size = len(data.encode("utf-8"))
                 except UnicodeEncodeError:
-                    # Lone surrogates serialize as \ud800 escapes
-                    # the API refuses — with the whole message.
                     return None
-                from .markup import _clean_text as _ct2
-                if _ct2(text) != text \
-                        or _redact_text(text) != text:
-                    # Control/bidi chars or a secret shape in a
-                    # button label: refuse the markup, keep text.
+                if not data or size > 64:
                     return None
-                data = btn.get("callback_data")
-                url = btn.get("url")
-                if key == "inline_keyboard" and (
-                        (data is None) == (url is None)):
-                    # An inline button needs exactly one action;
-                    # text-only (or both) refuses the message.
+                from .markup import _clean_text as _ct3
+                if _ct3(data) != data \
+                        or any(c in data for c in "\n\r\t") \
+                        or _redact_text(data) != data:
                     return None
-                if key == "keyboard" and (
-                        data is not None or url is not None):
-                    return None
-                if data is not None and url is not None:
-                    return None
-                if data is not None:
-                    try:
-                        _size = len(data.encode("utf-8")) \
-                            if isinstance(data, str) else 65
-                    except UnicodeEncodeError:
-                        return None
-                    if not isinstance(data, str) or not data \
-                            or _size > 64:
-                        return None
-                    from .markup import _clean_text as _ct3
-                    if _ct3(data) != data \
-                            or any(c in data for c in "\n\r\t") \
-                            or _redact_text(data) != data:
-                        return None
-                if url is not None and (
-                        not isinstance(url, str) or not url.strip()
-                        or len(url) > _MAX_MARKUP_URL
+                clean_btn["callback_data"] = data
+            if url is not None:
+                lowered = url.lower()
+                scheme = next((s for s in
+                               ("https://", "http://", "tg://")
+                               if lowered.startswith(s)), None)
+                host = url[len(scheme):].split("/", 1)[0] \
+                    if scheme else ""
+                if not url.strip() or len(url) > _MAX_MARKUP_URL \
                         or any(c.isspace() or not c.isprintable()
-                               for c in url)
-                        or not url.lower().startswith(
-                            ("https://", "http://", "tg://"))
-                        or len(url.split("://", 1)[-1]) < 1):
-                    # javascript:/data: and friends are not
-                    # Telegram button URLs — the API refuses the
-                    # whole message for them.
+                               for c in url) \
+                        or scheme is None or not host \
+                        or "@" in host \
+                        or _redact_text(url) != url \
+                        or _redact(url) != url:
+                    # javascript:/data:, hostless and
+                    # credential/token-bearing URLs are not
+                    # Telegram button URLs — the API refuses
+                    # the whole message, or the secret rides
+                    # to whoever sees the button.
                     return None
-    if saw_keyboard and total_buttons == 0:
-        return None
-    if not saw_keyboard and not (
-            reply_markup.get("force_reply") is True
-            or reply_markup.get("remove_keyboard") is True):
-        return None
-    try:
-        serialized = json.dumps(reply_markup)
-    except (TypeError, ValueError, RecursionError):
-        return None
-    if len(serialized.encode("utf-8", "replace")) > _MAX_MARKUP_BYTES:
+                clean_btn["url"] = url
+            clean_row.append(clean_btn)
+        clean_rows.append(clean_row)
+    clean[kind] = clean_rows
+    serialized = json.dumps(clean)
+    if len(serialized.encode("utf-8")) > _MAX_MARKUP_BYTES:
         return None
     return serialized
+
+
+_SEND_METHODS = ("sendMessage", "sendPhoto", "sendDocument")
+_AMBIGUOUS_EXC = frozenset({
+    "ReadTimeout", "ReadTimeoutError", "ChunkedEncodingError",
+    "ProtocolError", "IncompleteRead", "RemoteDisconnected",
+    "ConnectionResetError", "BrokenPipeError"})
+
+
+def _snapshot_value(value, depth: int, budget: list):
+    """(ok, exact-type copy) for a payload value (tg6c)."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > 6:
+        return False, None
+    if value is None or type(value) is bool:
+        return True, value
+    exact_int = _exact_int(value)
+    if exact_int is not None:
+        return (abs(exact_int) < 2 ** 63), exact_int
+    exact_num = _exact_number(value)
+    if exact_num is not None:
+        return math.isfinite(exact_num), exact_num
+    exact_str = _exact_text(value)
+    if exact_str is not None:
+        return len(exact_str) <= 250_000, exact_str
+    if isinstance(value, (list, tuple)):
+        items = _list_snapshot(value, 64)
+        if items is None:
+            return False, None
+        out = []
+        for item in items:
+            ok, copied = _snapshot_value(item, depth + 1, budget)
+            if not ok:
+                return False, None
+            out.append(copied)
+        return True, out
+    if isinstance(value, dict):
+        snap = _dict_snapshot(value, max_keys=64)
+        if snap is None:
+            return False, None
+        out = {}
+        for key, item in snap.items():
+            ok, copied = _snapshot_value(item, depth + 1, budget)
+            if not ok:
+                return False, None
+            out[key] = copied
+        return True, out
+    return False, None
+
+
+def _snapshot_payload(data, files):
+    """Exact payload snapshot, or None to refuse pre-send.
+
+    The session/CLI receives a fresh copy per attempt: a
+    transport hook mutating the payload dict (chat_id, text,
+    file bytes) on a 500 once redirected the retry to the
+    mirror recipient with mutated text (tg6c aliasing)."""
+    if not isinstance(data, dict):
+        return None
+    ok, clean_data = _snapshot_value(data, 0, [512])
+    if not ok or not isinstance(clean_data, dict):
+        return None
+    if files is None:
+        return clean_data, None
+    snap = _dict_snapshot(files, max_keys=4)
+    if snap is None:
+        return None
+    clean_files: dict = {}
+    for field, spec in snap.items():
+        if field not in ("photo", "document"):
+            return None
+        parts = _list_snapshot(spec, 3)
+        if parts is None or len(parts) != 3:
+            return None
+        fname, content, ctype = parts
+        content = _exact_bytes(content)
+        ctype = _exact_text(ctype)
+        if content is None or len(content) > 50_000_000 \
+                or ctype not in ("image/png",
+                                 "application/octet-stream"):
+            return None
+        clean_files[field] = (
+            _sanitize_filename(fname, "document.bin"),
+            content, ctype)
+    return clean_data, clean_files
+
+
+def _copy_payload(snapshot):
+    data, files = snapshot
+    _ok, copied = _snapshot_value(data, 0, [512])
+    return copied, (dict(files) if files is not None else None)
+
+
+def _canonical_body(parsed) -> dict | None:
+    """Telegram response body as exact values, or None.
+
+    A dict subclass whose get("ok") claims True over a stored
+    False once turned a refused send into a delivered success
+    (tg6c); respelled duplicate keys refuse the same way."""
+    snap = _dict_snapshot(parsed, max_keys=64)
+    if snap is None:
+        return None
+    body: dict = {}
+    if "ok" in snap:
+        body["ok"] = snap["ok"] is True
+    for key in ("description", "error"):
+        exact = _exact_text(snap.get(key))
+        if exact is not None:
+            body[key] = exact[:4000]
+    code = _exact_int(snap.get("error_code"))
+    if code is None:
+        raw_code = _exact_text(snap.get("error_code"))
+        if raw_code is not None and raw_code.strip().isdigit():
+            code = int(raw_code.strip())
+    if code is not None:
+        body["error_code"] = code
+    if "parameters" in snap:
+        params = _dict_snapshot(snap["parameters"], max_keys=16)
+        if params is None:
+            body["parameters"] = None    # duplicate/junk: fail closed
+        else:
+            wait = _exact_number(params.get("retry_after"))
+            body["parameters"] = {"retry_after": wait} \
+                if "retry_after" in params else {}
+    if "result" in snap:
+        result = _dict_snapshot(snap["result"], max_keys=64)
+        mid = _exact_int(result.get("message_id")) \
+            if result is not None else None
+        if mid is not None and not 0 < mid < 2 ** 63:
+            mid = None
+        body["result"] = {"message_id": mid}
+    return body
+
+
+def _retry_after_wait(body: dict) -> float:
+    params = body.get("parameters")
+    if params is None and "parameters" in body:
+        return 60.0          # duplicate/junk parameters: don't hammer
+    raw = params.get("retry_after", 1) if isinstance(params, dict) else 1
+    if raw is None:
+        return 1.0
+    if not math.isfinite(raw):
+        return 60.0
+    return max(0.0, min(60.0, raw))
+
+
+def _bytes_len(value) -> int | None:
+    """Stored byte length, never a subclass's claimed __len__."""
+    if isinstance(value, bytes):
+        return bytes.__len__(value)
+    if isinstance(value, bytearray):
+        return bytearray.__len__(value)
+    if isinstance(value, memoryview):
+        try:
+            return value.nbytes if value.itemsize == 1 else None
+        except (ValueError, BufferError):
+            return None
+    return None
+
+
+def _markup_snapshot(reply_markup):
+    """(canonical dict, serialized) snapshot taken once, before
+    the first attempt: a hook mutating the caller's markup
+    during part 1 once swapped the buttons on the last part /
+    fallback leg (tg6c TOCTOU)."""
+    if reply_markup is None:
+        return None, None
+    serialized = _markup_json(reply_markup)
+    if serialized is None:
+        return None, None
+    return json.loads(serialized), serialized
 
 
 class TelegramSender:
@@ -617,56 +977,123 @@ class TelegramSender:
         # first send's fan-out as its own recursion and silently
         # drop the recipient copy.
         self._fan_local = threading.local()
+        self._op_local = threading.local()
         self.outbox_dir = outbox.resolve_outbox(outbox_dir)
         self._session = session        # injectable for tests
         # Strict numerics: bool/str/list are junk config, not a
         # timeout the caller chose ("5" once parsed, True was a
         # 1s timeout).  Valid values clamp to sane ceilings.
-        if isinstance(timeout, bool) or not isinstance(
-                timeout, (int, float)) \
-                or not math.isfinite(timeout) or timeout <= 0:
-            self.timeout = 30.0
-        else:
-            self.timeout = min(300.0, float(timeout))
-        if isinstance(max_retries, bool) or not isinstance(
-                max_retries, int):
-            self.max_retries = 3
-        else:
-            self.max_retries = max(0, min(10, max_retries))
-        if isinstance(backoff_base, bool) or not isinstance(
-                backoff_base, (int, float)) \
-                or not math.isfinite(backoff_base) or backoff_base < 0:
-            self.backoff_base = 1.0
-        else:
-            self.backoff_base = min(60.0, float(backoff_base))
+        # tg6c: stored numeric values decide; a lying
+        # __float__/__int__ subclass is not the config.
+        _timeout = _exact_number(timeout)
+        self.timeout = min(300.0, _timeout) if _timeout is not None \
+            and math.isfinite(_timeout) and _timeout > 0 else 30.0
+        _retries = _exact_int(max_retries)
+        self.max_retries = max(0, min(10, _retries)) \
+            if _retries is not None else 3
+        _backoff = _exact_number(backoff_base)
+        self.backoff_base = min(60.0, _backoff) \
+            if _backoff is not None and math.isfinite(_backoff) \
+            and _backoff >= 0 else 1.0
         self._sleeper = sleeper if callable(sleeper) else time.sleep
 
     @classmethod
     def from_env(cls, **kw) -> "TelegramSender":
         return cls(**kw)
 
+    # tg6c operation freeze: one send operation (owner leg,
+    # parts, fallback, mirror legs, retries) reads ONE config
+    # snapshot taken before the first attempt.  A session /
+    # sleeper hook mutating chat_id, token, recipients, session
+    # or mode mid-operation once redirected later parts and
+    # mirror copies to a different chat/bot/recipient set.
+    def _frozen(self):
+        local = _safe_attr(self, "_op_local")
+        return getattr(local, "snapshot", None) \
+            if local is not None else None
+
+    @contextlib.contextmanager
+    def _freeze(self):
+        if self._frozen() is not None:
+            yield
+            return
+        token = _valid_token(_safe_attr(self, "bot_token"))
+        from .commands import _valid_tg_id
+        owner = _valid_tg_id(_safe_attr(self, "chat_id"))
+        if token and owner:
+            mode = "live"
+        elif owner and _skill_available():
+            mode = "skill"
+        else:
+            mode = "outbox"
+        snapshot = {
+            "token": token, "owner": owner, "mode": mode,
+            "recipients": self._recipients(),
+            "session": _safe_attr(self, "_session"),
+            "sleeper": _safe_attr(self, "_sleeper"),
+            "timeout": self._timeout(),
+            "retries": self._retries(),
+            "backoff": self._backoff(),
+            "outbox_dir": _safe_attr(self, "outbox_dir"),
+        }
+        local = _safe_attr(self, "_op_local")
+        if local is None:
+            local = threading.local()
+            self._op_local = local
+        local.snapshot = snapshot
+        try:
+            yield
+        finally:
+            local.snapshot = None
+
     def _owner_chat(self):
         """Owner chat id revalidated at use: a chat_id mutated
         after construction (``"junk-id"``, True, a float) once
         addressed sends at a fake chat in live mode."""
+        frozen = self._frozen()
+        if frozen is not None:
+            return frozen["owner"]
         from .commands import _valid_tg_id
         return _valid_tg_id(_safe_attr(self, "chat_id"))
 
     def _token(self):
+        frozen = self._frozen()
+        if frozen is not None:
+            return frozen["token"]
         return _valid_token(_safe_attr(self, "bot_token"))
 
     def _timeout(self) -> float:
         """Timeout revalidated at use: a mutated inf/NaN/str
         timeout once hung (or crashed) the sender thread."""
-        value = _safe_attr(self, "timeout")
-        if isinstance(value, bool) or not isinstance(
-                value, (int, float)) or not math.isfinite(value) \
-                or value <= 0:
+        frozen = self._frozen()
+        if frozen is not None:
+            return frozen["timeout"]
+        value = _exact_number(_safe_attr(self, "timeout"))
+        if value is None or not math.isfinite(value) or value <= 0:
             return 30.0
-        return min(300.0, float(value))
+        return min(300.0, value)
+
+    def _retries(self) -> int:
+        frozen = self._frozen()
+        if frozen is not None:
+            return frozen["retries"]
+        value = _exact_int(_safe_attr(self, "max_retries"))
+        return max(0, min(10, value)) if value is not None else 3
+
+    def _backoff(self) -> float:
+        frozen = self._frozen()
+        if frozen is not None:
+            return frozen["backoff"]
+        value = _exact_number(_safe_attr(self, "backoff_base"))
+        if value is None or not math.isfinite(value) or value < 0:
+            return 1.0
+        return min(60.0, value)
 
     @property
     def mode(self) -> str:
+        frozen = self._frozen()
+        if frozen is not None:
+            return frozen["mode"]
         if self._token() and self._owner_chat():
             return "live"
         if self._owner_chat() and _skill_available():
@@ -679,29 +1106,67 @@ class TelegramSender:
         """One HTTP attempt.  Returns (ok, body) or (False, error).
 
         Errors are :class:`_AttemptError` — retryable/retry_after
-        ride structurally, never parsed back out of the detail."""
+        ride structurally, never parsed back out of the detail.
+        tg6c: the URL must be this sender's own Bot API send
+        endpoint (a foreign host/method once would have carried
+        the token to it), and status/headers/body read as exact
+        stored values, never a subclass's claimed ones."""
+        with self._freeze():
+            return self._attempt_frozen(url, data, files)
+
+    def _attempt_frozen(self, url, data, files):
         import requests
 
-        session = self._session or requests
+        token = self._token()
+        exact_url = _exact_text(url)
+        match = re.fullmatch(
+            r"https://api\.telegram\.org/bot([^/]+)/"
+            r"(sendMessage|sendPhoto|sendDocument)",
+            exact_url or "")
+        if match is None or token is None \
+                or match.group(1) != token:
+            return False, _AttemptError(
+                "refused non-Bot-API send URL — nothing sent",
+                retryable=False)
+        snapshot = _snapshot_payload(data, files)
+        if snapshot is None:
+            return False, _AttemptError(
+                "invalid payload — refused, nothing sent",
+                retryable=False)
+        data, files = _copy_payload(snapshot)
+        frozen = self._frozen() or {}
+        session = frozen.get("session")
+        if session is None:
+            session = requests
         try:
             if files is not None:
-                resp = session.post(url, data=data, files=files,
+                resp = session.post(exact_url, data=data, files=files,
                                     timeout=self._timeout())
             else:
-                resp = session.post(url, json=data, timeout=self._timeout())
+                resp = session.post(exact_url, json=data,
+                                    timeout=self._timeout())
         except Exception as exc:  # network down, timeout, DNS
             # The exception string carries the request URL — with
             # the bot token in it.  Detail lands in journals and
             # owner messages; the token never rides along.
-            # A READ timeout / broken chunked response is
-            # ambiguous — the request very likely landed, and
-            # retrying duplicates the signal (the 200-bad-body
-            # rule).  Connect failures never sent: retryable.
-            ambiguous = any(
-                cls.__name__ in ("ReadTimeout", "ReadTimeoutError",
-                                 "ChunkedEncodingError")
-                for cls in type(exc).__mro__)
-            detail = _redact(str(exc), self.bot_token)[:200]
+            # A READ timeout / broken response is ambiguous —
+            # the request very likely landed, and retrying
+            # duplicates the signal.  The ambiguity may ride
+            # the cause chain (ConnectionError wrapping a
+            # ReadTimeout once retried into a duplicate).
+            ambiguous = False
+            seen: set = set()
+            current = exc
+            for _ in range(8):
+                if current is None or id(current) in seen:
+                    break
+                seen.add(id(current))
+                if any(cls.__name__ in _AMBIGUOUS_EXC
+                       for cls in type(current).__mro__):
+                    ambiguous = True
+                    break
+                current = current.__cause__ or current.__context__
+            detail = _redact(str(exc), token)[:200]
             if ambiguous:
                 return False, _AttemptError(
                     f"{type(exc).__name__}: {detail} — "
@@ -709,19 +1174,35 @@ class TelegramSender:
                     retryable=False)
             return False, _AttemptError(
                 f"{type(exc).__name__}: {detail}")
-        status = _safe_attr(resp, "status_code")
-        if isinstance(status, str) and status.strip().isdigit():
-            status = int(status.strip())
-        if isinstance(status, bool) or not isinstance(status, int):
+        raw_status = _safe_attr(resp, "status_code")
+        status = _exact_int(raw_status)
+        if status is None:
+            exact_status = _exact_text(raw_status)
+            if exact_status is not None \
+                    and exact_status.strip().isdigit():
+                status = int(exact_status.strip())
+        if status is None:
             return False, _AttemptError(
-                "Telegram API response has no usable status code",
+                "Telegram API response has no usable status code — "
+                "delivered-unconfirmed, not retried",
                 retryable=False)
         # Content-Type is case-insensitive in name AND value, and
-        # JSON may ride a +json suffix type — all three once read
-        # as "not JSON", discarding a real success body.
+        # JSON may ride a +json suffix type.  A dict subclass
+        # reads from stored items; duplicate content-type keys
+        # are ambiguous and fail closed.
         headers = _safe_attr(resp, "headers")
         ctype = ""
-        if headers is not None:
+        if isinstance(headers, dict):
+            found = []
+            for key, value in list(dict.items(headers))[:128]:
+                exact_key = _exact_text(key)
+                exact_value = _exact_text(value)
+                if exact_key is not None \
+                        and exact_key.lower() == "content-type" \
+                        and exact_value:
+                    found.append(exact_value)
+            ctype = found[0] if len(found) == 1 else ""
+        elif headers is not None:
             getter = _safe_attr(headers, "get")
             if callable(getter):
                 for key in ("content-type", "Content-Type",
@@ -730,31 +1211,27 @@ class TelegramSender:
                         value = getter(key, "")
                     except Exception:  # noqa: BLE001
                         value = ""
-                    if isinstance(value, str) and value:
-                        ctype = value
-                        break
-            if not ctype and isinstance(headers, dict):
-                for key, value in headers.items():
-                    if isinstance(key, str) \
-                            and key.lower() == "content-type" \
-                            and isinstance(value, str):
-                        ctype = value
+                    exact_value = _exact_text(value)
+                    if exact_value:
+                        ctype = exact_value
                         break
         media_type = ctype.split(";", 1)[0].strip().lower()
         is_json = media_type == "application/json" \
             or media_type.endswith("+json")
-        body = {}
+        body: dict = {}
         bad_json = False
         if is_json:
+            json_fn = _safe_attr(resp, "json")
             try:
-                parsed = resp.json()
+                parsed = json_fn() if callable(json_fn) else None
             except Exception:  # noqa: BLE001 — bad body, see below
                 bad_json = True
             else:
-                if isinstance(parsed, dict):
-                    body = parsed
-                else:
+                canonical = _canonical_body(parsed)
+                if canonical is None:
                     bad_json = True
+                else:
+                    body = canonical
         if 200 <= status < 300 and (bad_json or not is_json):
             # The request reached the API and came back 200, but
             # the body cannot confirm delivery.  Retrying would
@@ -764,47 +1241,33 @@ class TelegramSender:
                 f"Telegram API {status} with unparseable body — "
                 "delivered-unconfirmed, not retried",
                 retryable=False)
-        # ok must be exactly True: ``{"ok": 1}`` / ``"true"``
-        # is not a Telegram success body.
         if 200 <= status < 300 and body.get("ok") is True:
             return True, body
-        _desc = body.get("description", "")
-        description = _redact(
-            _desc[:4000] if isinstance(_desc, str) else "",
-            self.bot_token)
+        description = _redact(body.get("description", ""), token)
         if 200 <= status < 300:
-            # 2xx without ok=True: the API accepted something;
-            # retrying risks a duplicate of a landed message.
             return False, _AttemptError(
                 f"Telegram API {status} without ok — "
                 "delivered-unconfirmed, not retried",
                 retryable=False)
         if status in _FATAL_STATUS or (
                 400 <= status < 500 and status not in (408, 429)):
-            # Any other 4xx is a client error retrying cannot
-            # fix (409/413/422 once burned every retry).
             return False, _AttemptError(
                 f"fatal Telegram API {status}: {description}"[:200],
                 retryable=False)
         if status == 429:
-            wait = 1.0
-            params = body.get("parameters")
-            raw_wait = params.get("retry_after", 1) \
-                if isinstance(params, dict) else 1
-            if isinstance(raw_wait, bool) or not isinstance(
-                    raw_wait, (int, float)):
-                raw_wait = 1
-            wait = float(raw_wait)
-            # retry_after=inf/1e9 once slept the sender thread
-            # forever; the wait is clamped to a sane ceiling.
-            if not math.isfinite(wait):
-                wait = 60.0
-            wait = max(0.0, min(60.0, wait))
+            wait = _retry_after_wait(body)
             return False, _AttemptError(
                 f"rate-limited, retry_after={wait:.0f}s",
                 retry_after=wait)
+        if status == 408 or 500 <= status < 600:
+            return False, _AttemptError(
+                f"Telegram API {status}: {description}"[:200])
+        # 1xx/3xx/6xx+ is not a Bot API answer: degenerate
+        # transport, fail closed rather than retry blind.
         return False, _AttemptError(
-            f"Telegram API {status}: {description}"[:200])
+            f"Telegram API {status}: {description} — "
+            "delivered-unconfirmed, not retried"[:200],
+            retryable=False)
 
     def _skill_attempt(self, url: str, data: dict,
                        files: dict | None = None
@@ -814,16 +1277,35 @@ class TelegramSender:
         Same (ok, body) contract as :meth:`_attempt`.  File bytes are
         staged to temp files; the CLI authenticates via the vault
         surrogate, so no token ever touches this process.
-        """
+        tg6c: method allowlist (a deleteWebhook URL once rode
+        straight to the CLI) and duplicate JSON keys in the CLI
+        answer fail closed instead of last-wins success."""
+        with self._freeze():
+            return self._skill_attempt_frozen(url, data, files)
+
+    def _skill_attempt_frozen(self, url, data, files):
         import subprocess
         import tempfile
 
-        method = url.rstrip("/").rsplit("/", 1)[-1] or "sendMessage"
+        exact_url = _exact_text(url) or ""
+        method = exact_url.rstrip("/").rsplit("/", 1)[-1]
+        if method not in _SEND_METHODS:
+            return False, _AttemptError(
+                "refused non-send tg-call method — nothing sent",
+                retryable=False)
+        snapshot = _snapshot_payload(data, files)
+        if snapshot is None:
+            return False, _AttemptError(
+                "invalid payload — refused, nothing sent",
+                retryable=False)
+        data, files = _copy_payload(snapshot)
+        token = self._token()
         tmp_paths: list[str] = []
         try:
             cmd = [_TG_CALL, "--method", method,
                    "--data", json.dumps(data)]
-            for field, (fname, content, _ctype) in (files or {}).items():
+            for field, (fname, content, _ctype) in \
+                    (files or {}).items():
                 tmp = tempfile.NamedTemporaryFile(
                     prefix="tgskill_",
                     suffix=f"_{_sanitize_filename(fname)}",
@@ -832,15 +1314,14 @@ class TelegramSender:
                 tmp.close()
                 tmp_paths.append(tmp.name)
                 cmd += ["--file", f"{field}:{tmp.name}"]
-            proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=self._timeout() + 30, encoding="utf-8",
-                                  errors="replace")
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True,
+                timeout=self._timeout() + 30, encoding="utf-8",
+                errors="replace")
         except (TypeError, ValueError) as exc:
-            # Unserializable data / junk file content: retrying
-            # the same deterministic crash only burns the wait.
             return False, _AttemptError(
                 f"{type(exc).__name__}: "
-                f"{_redact(str(exc), self.bot_token)[:200]}",
+                f"{_redact(str(exc), token)[:200]}",
                 retryable=False)
         except subprocess.TimeoutExpired:
             # The CLI may have sent before the timeout killed
@@ -851,110 +1332,137 @@ class TelegramSender:
         except Exception as exc:
             return False, _AttemptError(
                 f"{type(exc).__name__}: "
-                f"{_redact(str(exc), self.bot_token)[:200]}")
+                f"{_redact(str(exc), token)[:200]}")
         finally:
             for p in tmp_paths:
                 try:
                     os.unlink(p)
                 except OSError:
                     pass
-        stdout = proc.stdout if isinstance(proc.stdout, str) else ""
-        stderr = proc.stderr if isinstance(proc.stderr, str) else ""
+        stdout = _exact_text(_safe_attr(proc, "stdout")) or ""
+        stderr = _exact_text(_safe_attr(proc, "stderr")) or ""
+        returncode = _exact_int(_safe_attr(proc, "returncode"))
+
+        def _no_dupes(pairs):
+            out = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError("duplicate key")
+                out[key] = value
+            return out
+
+        duplicate = False
         try:
-            body = json.loads(stdout or "{}")
-            if not isinstance(body, dict):
-                raise TypeError("not an object")
-        except (json.JSONDecodeError, TypeError, RecursionError):
-            if _safe_attr(proc, "returncode") == 0:
-                # CLI exited clean but its answer is unreadable:
-                # the send very likely landed — unconfirmed,
-                # never retried into a duplicate.
+            if len(stdout) > 262_144:
+                raise ValueError("oversized")
+            parsed = json.loads(stdout or "{}",
+                                object_pairs_hook=_no_dupes)
+        except ValueError as exc:
+            duplicate = "duplicate" in str(exc)
+            parsed = None
+        body = _canonical_body(parsed) if parsed is not None else None
+        if body is None:
+            detail = _redact((stdout or stderr)[:4000], token)[:150]
+            if duplicate or returncode == 0:
                 return False, _AttemptError(
                     "tg-call bad output — delivered-unconfirmed, "
-                    f"not retried: {_redact((stdout or stderr)[:4000], self.bot_token)[:150]}",
-                    retryable=False)
+                    f"not retried: {detail}", retryable=False)
             return False, _AttemptError(
-                f"tg-call bad output: "
-                f"{_redact((stdout or stderr)[:4000], self.bot_token)[:150]}")
+                f"tg-call bad output: {detail}")
         if body.get("ok") is True:
             return True, body
-        desc_raw = body.get("description") or body.get("error", "")
-        desc = _redact(desc_raw[:4000]
-                       if isinstance(desc_raw, str) else "",
-                       self.bot_token)[:200]
-        # error_code may ride as a string ("429") — coerce exact
-        # digit strings; bool/float junk is no code at all.
+        desc = _redact(body.get("description")
+                       or body.get("error", ""), token)[:200]
         code = body.get("error_code", 0)
-        if isinstance(code, str) and code.strip().isdigit():
-            code = int(code.strip())
-        if isinstance(code, bool) or not isinstance(code, int):
-            code = 0
         if code in _FATAL_STATUS or (
                 400 <= code < 500 and code not in (408, 429)):
             return False, _AttemptError(
-                f"fatal Telegram API {code}: {desc}", retryable=False)
+                f"fatal Telegram API {code}: {desc}",
+                retryable=False)
         if code == 429:
-            params = body.get("parameters")
-            raw_wait = params.get("retry_after", 1) \
-                if isinstance(params, dict) else 1
-            if isinstance(raw_wait, bool) or not isinstance(
-                    raw_wait, (int, float)) \
-                    or not math.isfinite(raw_wait):
-                raw_wait = 60 if isinstance(raw_wait, float) \
-                    and not math.isfinite(raw_wait) else 1
-            wait = max(0.0, min(60.0, float(raw_wait)))
+            wait = _retry_after_wait(body)
             return False, _AttemptError(
                 f"rate-limited, retry_after={wait:.0f}s",
                 retry_after=wait)
+        if code == 408 or 500 <= code < 600 or code == 0:
+            return False, _AttemptError(
+                f"Telegram API {code or '?'}: {desc}")
         return False, _AttemptError(
-            f"Telegram API {code or '?'}: {desc}")
+            f"Telegram API {code}: {desc} — "
+            "delivered-unconfirmed, not retried",
+            retryable=False)
 
     def _retry_loop(self, attempt_fn, url, data, files):
         """Shared backoff loop.  Retryable/retry_after are read
         STRUCTURALLY from the attempt error — never parsed out of
-        a detail string an API description can spoof."""
+        a detail string an API description can spoof.  tg6c: a
+        degenerate attempt result (truthy non-True ok, plain
+        string error, raising attempt) fails closed with an
+        honest actual-attempt count and a redacted detail;
+        each attempt gets a fresh payload copy."""
+        with self._freeze():
+            return self._retry_loop_frozen(attempt_fn, url, data, files)
+
+    def _retry_loop_frozen(self, attempt_fn, url, data, files):
+        snapshot = _snapshot_payload(data, files)
+        exact_url = _exact_text(url)
+        if snapshot is None or exact_url is None \
+                or not callable(attempt_fn):
+            return False, "invalid payload — refused, nothing sent"
+        attempts = self._retries() + 1
+        backoff = self._backoff()
+        frozen = self._frozen() or {}
+        sleeper = frozen.get("sleeper")
+        if not callable(sleeper):
+            sleeper = time.sleep
         last_error = "no attempts made"
-        retries = self.max_retries
-        if isinstance(retries, bool) or not isinstance(retries, int):
-            retries = 3
-        attempts = max(0, min(10, retries)) + 1
-        backoff = self.backoff_base
-        if isinstance(backoff, bool) or not isinstance(
-                backoff, (int, float)) or not math.isfinite(backoff) \
-                or backoff < 0:
-            backoff = 1.0
+        made = 0
         for attempt in range(attempts):
-            ok, info = attempt_fn(url, data, files)
+            made = attempt + 1
+            fresh_data, fresh_files = _copy_payload(snapshot)
+            try:
+                result = attempt_fn(exact_url, fresh_data, fresh_files)
+            except Exception as exc:  # noqa: BLE001
+                # Unknown whether it landed: never retry blind.
+                last_error = (
+                    f"{type(exc).__name__}: "
+                    f"{_redact(str(exc), self._token())[:200]} — "
+                    "delivered-unconfirmed, not retried")
+                break
+            if type(result) is not tuple or len(result) != 2 \
+                    or type(result[0]) is not bool:
+                last_error = ("degenerate transport result — "
+                              "delivered-unconfirmed, not retried")
+                break
+            ok, info = result
             if ok:
-                _result = info.get("result") \
-                    if isinstance(info, dict) else None
-                mid = _result.get("message_id") \
-                    if isinstance(_result, dict) else None
-                # Only a real id rides the detail: a junk
-                # message_id once echoed a token-shaped string
-                # into journals/owner messages.
-                if isinstance(mid, bool) or not isinstance(mid, int) \
-                        or not 0 < mid < 2 ** 63:
-                    mid = None
+                body = _canonical_body(info)
+                if body is None or body.get("ok") is not True:
+                    last_error = (
+                        "degenerate transport success — "
+                        "delivered-unconfirmed, not retried")
+                    break
+                mid = (body.get("result") or {}).get("message_id")
                 return True, f"ok, message_id={mid}"
-            last_error = str(info)
-            retryable = getattr(info, "retryable", None)
-            if retryable is None:
-                retryable = not last_error.startswith("fatal")
-            if not retryable or attempt == attempts - 1:
+            if type(info) is not _AttemptError \
+                    or type(info.retryable) is not bool:
+                last_error = ("degenerate transport failure — "
+                              "delivered-unconfirmed, not retried")
+                break
+            last_error = _redact(
+                _exact_text(info) or "", self._token())[:300]
+            if not info.retryable or attempt == attempts - 1:
                 break
             wait = backoff * (2 ** attempt)
-            structural = getattr(info, "retry_after", None)
-            if isinstance(structural, (int, float)) \
-                    and not isinstance(structural, bool) \
-                    and math.isfinite(structural):
-                wait = max(wait, float(structural))
+            structural = _exact_number(info.retry_after)
+            if structural is not None and math.isfinite(structural):
+                wait = max(wait, structural)
             try:
-                self._sleeper(max(0.0, min(60.0, wait))
-                              if math.isfinite(wait) else 60.0)
+                sleeper(max(0.0, min(60.0, wait))
+                        if math.isfinite(wait) else 60.0)
             except Exception:  # noqa: BLE001,S110 — broken sleeper
                 pass            # must not kill the send
-        return False, f"gave up after {attempts} attempt(s): {last_error}"
+        return False, f"gave up after {made} attempt(s): {last_error}"
 
     def _skill_retry(self, url: str, data: dict,
                      files: dict | None = None) -> tuple[bool, str]:
@@ -964,9 +1472,10 @@ class TelegramSender:
     def _post_with_retry(self, url: str, data: dict,
                          files: dict | None = None) -> tuple[bool, str]:
         """POST with backoff.  Returns (delivered, detail)."""
-        if self.mode == "skill":
-            return self._skill_retry(url, data, files)
-        return self._retry_loop(self._attempt, url, data, files)
+        with self._freeze():
+            if self.mode == "skill":
+                return self._skill_retry(url, data, files)
+            return self._retry_loop(self._attempt, url, data, files)
 
     def _target_chat(self, chat_id):
         """Explicit target canonicalized; junk target = None.
@@ -984,9 +1493,12 @@ class TelegramSender:
     def _junk_target(self, chat_id) -> SendResult | None:
         """Refusal result for a junk explicit target, else None."""
         if chat_id is not None and self._target_chat(chat_id) is None:
+            shown = _exact_text(chat_id)
+            shown = _redact(shown[:32], self._token()) \
+                if shown is not None else type(chat_id).__name__
             return SendResult(
                 "telegram", False, self.mode,
-                f"invalid explicit chat_id {str(chat_id)[:32]!r} — "
+                f"invalid explicit chat_id {shown!r} — "
                 "refused, not rerouted to the owner chat")
         return None
 
@@ -996,6 +1508,9 @@ class TelegramSender:
         """Extra recipients, re-normalized at fan-out time:
         deduped, owner excluded, junk dropped, capped — even if
         ``extra_chat_ids`` was mutated after construction."""
+        frozen = self._frozen()
+        if frozen is not None:
+            return list(frozen["recipients"])
         raw = _safe_attr(self, "extra_chat_ids")
         if not isinstance(raw, (list, tuple)):
             return []
@@ -1019,6 +1534,18 @@ class TelegramSender:
                 break
         return out
 
+    def _fan_active(self) -> bool:
+        local = _safe_attr(self, "_fan_local")
+        return getattr(local, "active", False) is True \
+            if local is not None else False
+
+    def _set_fan(self, active: bool) -> None:
+        local = _safe_attr(self, "_fan_local")
+        if local is None:
+            local = threading.local()
+            self._fan_local = local
+        local.active = active
+
     def _fan_out(self, primary_result, method_name, *args, **kwargs):
         """Mirror an alert/signal to extra recipients.
 
@@ -1033,12 +1560,12 @@ class TelegramSender:
         saw — the exact inversion of the mirror's purpose."""
         if _safe_attr(primary_result, "delivered") is not True:
             return primary_result
-        if getattr(self._fan_local, 'active', False):
+        if self._fan_active():
             return primary_result
         recipients = self._recipients()
         if not recipients or self.mode == "outbox":
             return primary_result
-        self._fan_local.active = True
+        self._set_fan(True)
         try:
             for extra in recipients:
                 kw = dict(kwargs)
@@ -1050,10 +1577,19 @@ class TelegramSender:
                 except Exception:  # noqa: BLE001 - extra copy is
                     pass           # best-effort, never sinks owner
         finally:
-            self._fan_local.active = False
+            self._set_fan(False)
         return primary_result
 
     def send_text(self, text: str, *, silent: bool = False,
+                  reply_markup: dict | None = None,
+                  mirror: bool = False,
+                  chat_id: str | None = None) -> SendResult:
+        with self._freeze():
+            return self._send_text_op(
+                text, silent=silent, reply_markup=reply_markup,
+                mirror=mirror, chat_id=chat_id)
+
+    def _send_text_op(self, text: str, *, silent: bool = False,
                   reply_markup: dict | None = None,
                   mirror: bool = False,
                   chat_id: str | None = None) -> SendResult:
@@ -1090,9 +1626,26 @@ class TelegramSender:
                       reply_markup: dict | None = None,
                       mirror: bool = False,
                       chat_id: str | None = None) -> SendResult:
+        with self._freeze():
+            return self._send_document_op(
+                path, caption=caption, reply_markup=reply_markup,
+                mirror=mirror, chat_id=chat_id)
+
+    def _send_document_op(self, path: str | Path, *,
+                      caption: str | None = None,
+                      reply_markup: dict | None = None,
+                      mirror: bool = False,
+                      chat_id: str | None = None) -> SendResult:
         exact = _exact_str(caption)
         if exact is not None:
             caption = exact
+        # Stored path decides for gate, primary and mirror leg
+        # alike (tg6c): a subclass __str__ must not name one
+        # file to the mirror gate and open another.
+        if isinstance(path, str):
+            path = _exact_text(path)
+        elif isinstance(path, Path):
+            path = Path.__str__(path)
         result = self._primary_send_document(
             path, caption=caption, reply_markup=reply_markup,
             chat_id=chat_id)
@@ -1100,14 +1653,23 @@ class TelegramSender:
             return result
         if _mirror_blocked_caption(caption) \
                 or _mirror_blocked_filename(
-                    path if isinstance(path, str)
-                    else Path.__str__(path)
-                    if isinstance(path, Path) else None):
+                    path if isinstance(path, str) else None):
             return result
         return self._fan_out(result, "send_document", path,
                              caption=caption)
 
     def send_photo(self, png: bytes, caption: str | None = None, *,
+                   filename: str = "chart.png",
+                   reply_markup: dict | None = None,
+                   mirror: bool = False,
+                   chat_id: str | None = None) -> SendResult:
+        with self._freeze():
+            return self._send_photo_op(
+                png, caption, filename=filename,
+                reply_markup=reply_markup, mirror=mirror,
+                chat_id=chat_id)
+
+    def _send_photo_op(self, png: bytes, caption: str | None = None, *,
                    filename: str = "chart.png",
                    reply_markup: dict | None = None,
                    mirror: bool = False,
@@ -1122,12 +1684,11 @@ class TelegramSender:
         # limit the primary enforces): a bytearray mutated
         # during the owner leg once mirrored a different chart
         # than the owner saw (tg5a aliasing).
-        if isinstance(png, (bytearray, memoryview)) \
-                and len(png) <= _PHOTO_LIMIT_BYTES:
-            try:
-                png = bytes(png)
-            except (ValueError, BufferError):
-                pass    # released view: primary refuses honestly
+        _png_len = _bytes_len(png)
+        if _png_len is not None and _png_len <= _PHOTO_LIMIT_BYTES:
+            snap = _exact_bytes(png)
+            if snap is not None:
+                png = snap
         result = self._primary_send_photo(
             png, caption, filename=filename,
             reply_markup=reply_markup, chat_id=chat_id)
@@ -1140,6 +1701,10 @@ class TelegramSender:
                              filename=filename)
 
     def send(self, alert: Alert) -> SendResult:
+        with self._freeze():
+            return self._send_op(alert)
+
+    def _send_op(self, alert: Alert) -> SendResult:
         # Alert keyboard (Execute/Paper/Skip) is owner-only: extra
         # recipients get the chart + thesis as a photo, no buttons.
         # The recipient copy is gated by mirror_worthy like every
@@ -1149,19 +1714,26 @@ class TelegramSender:
         # showed the owner one thesis/chart and mirrored another.
         text = _exact_str(_safe_attr(alert, "text"))
         chart = _safe_attr(alert, "chart_png", b"")
-        if isinstance(chart, (bytearray, memoryview)) \
-                and len(chart) <= _PHOTO_LIMIT_BYTES:
-            try:
-                chart = bytes(chart)
-            except (ValueError, BufferError):
-                pass
-        alert_id = _safe_attr(alert, "alert_id", "alert")
+        _chart_len = _bytes_len(chart)
+        if _chart_len is not None \
+                and _chart_len <= _PHOTO_LIMIT_BYTES:
+            snap = _exact_bytes(chart)
+            if snap is not None:
+                chart = snap
+        _raw_id = _safe_attr(alert, "alert_id", "alert")
+        alert_id = _exact_text(_raw_id)
+        if alert_id is None:
+            _int_id = _exact_int(_raw_id)
+            alert_id = str(_int_id) if _int_id is not None else "alert"
         # UNKNOWN never mirrors (tg5a): an alert whose direction
         # is junk/0 is UNKNOWN whatever its (forged/mutated) text
         # header claims.  Duck alerts with no direction attr at
         # all keep the text-only gate.
         _missing = object()
         direction = _safe_attr(alert, "direction", _missing)
+        # Direction verdict read once, before the owner leg.
+        direction_ok = direction is _missing \
+            or direction_value(direction) is not None
         if alert is None or not isinstance(text, str) \
                 or not text.strip():
             # No thesis, no send: a bare chart carrying
@@ -1180,18 +1752,17 @@ class TelegramSender:
         # Mirror ONLY when the owner leg delivered (see _fan_out).
         if _safe_attr(result, "delivered") is not True:
             return result
-        if getattr(self._fan_local, 'active', False):
+        if self._fan_active():
             return result
         recipients = self._recipients()
         if not recipients or self.mode == "outbox":
             return result
         if not mirror_worthy(text):
             return result
-        if direction is not _missing \
-                and direction_value(direction) is None:
+        if not direction_ok:
             return result
         filename = _sanitize_filename(f"{alert_id}.png")
-        self._fan_local.active = True
+        self._set_fan(True)
         try:
             for extra in recipients:
                 try:
@@ -1201,10 +1772,18 @@ class TelegramSender:
                 except Exception:  # noqa: BLE001 - best-effort copy
                     pass
         finally:
-            self._fan_local.active = False
+            self._set_fan(False)
         return result
 
     def _primary_send_text(self, text: str, *, silent: bool = False,
+                  reply_markup: dict | None = None,
+                  chat_id: str | None = None) -> SendResult:
+        with self._freeze():
+            return self._primary_send_text_op(
+                text, silent=silent, reply_markup=reply_markup,
+                chat_id=chat_id)
+
+    def _primary_send_text_op(self, text: str, *, silent: bool = False,
                   reply_markup: dict | None = None,
                   chat_id: str | None = None) -> SendResult:
         """A text message (position updates, summaries, errors).
@@ -1224,8 +1803,15 @@ class TelegramSender:
         _junk = self._junk_target(chat_id)
         if _junk is not None:
             return _junk
+        # Stored text/markup/target snapshot before part 1
+        # (tg6c): lying len/strip and mid-send mutation must
+        # not change what later parts carry or where they go.
+        text = _exact_text(text)
+        _markup_dict, _markup_serialized = _markup_snapshot(
+            reply_markup)
+        _target = self._target_chat(chat_id)
         from .markup import _clean_text, render_messages
-        if not isinstance(text, str) or not _clean_text(text).strip():
+        if text is None or not _clean_text(text).strip():
             # Empty text once rode to the API and came back a fatal
             # 400 (or, in fakes, "delivered"); refuse honestly here.
             # Text of only unsendable characters (lone surrogates,
@@ -1259,14 +1845,13 @@ class TelegramSender:
                 f"{_MAX_TEXT_PARTS}-part send cap — refused, "
                 "nothing sent")
         for idx, part in enumerate(parts):
-            payload: dict = {"chat_id": self._target_chat(chat_id),
+            payload: dict = {"chat_id": _target,
                              "text": part,
                              "parse_mode": "HTML",
                              "disable_notification": silent}
-            if reply_markup is not None and idx == len(parts) - 1:
-                _mj = _markup_json(reply_markup)
-                if _mj is not None:
-                    payload["reply_markup"] = _mj
+            if _markup_serialized is not None \
+                    and idx == len(parts) - 1:
+                payload["reply_markup"] = _markup_serialized
             ok, detail = self._post_with_retry(
                 _API_MESSAGE.format(token=self._token()), payload)
             if not ok:
@@ -1282,6 +1867,15 @@ class TelegramSender:
                       caption: str | None = None,
                       reply_markup: dict | None = None,
                       chat_id: str | None = None) -> SendResult:
+        with self._freeze():
+            return self._primary_send_document_op(
+                path, caption=caption, reply_markup=reply_markup,
+                chat_id=chat_id)
+
+    def _primary_send_document_op(self, path: str | Path, *,
+                      caption: str | None = None,
+                      reply_markup: dict | None = None,
+                      chat_id: str | None = None) -> SendResult:
         """Send a file as a Telegram document (reports, the journal DB).
 
         Same retry/backoff contract as the other sends.  Bot API limit
@@ -1292,12 +1886,22 @@ class TelegramSender:
         if _junk is not None:
             return _junk
         from pathlib import Path as _Path
-        if not isinstance(path, (str, _Path)) or not str(path) \
-                or "\x00" in str(path) or len(str(path)) > 4096:
+        # Stored path/caption decide (tg6c): a subclass __str__
+        # claiming a clean short path once hid a stored NUL /
+        # oversized caption past the pre-upload caps.
+        if isinstance(path, str):
+            path = _exact_text(path)
+        elif isinstance(path, _Path):
+            path = _Path.__str__(path)
+        caption = _exact_text(caption)
+        _markup_dict, _markup_serialized = _markup_snapshot(
+            reply_markup)
+        _target = self._target_chat(chat_id)
+        if not isinstance(path, str) or not path \
+                or "\x00" in path or len(path) > 4096:
             return SendResult("telegram", False, self.mode,
                               "document path invalid — refused")
-        if isinstance(caption, str) \
-                and len(caption) > _MAX_TEXT_CHARS:
+        if caption is not None and len(caption) > _MAX_TEXT_CHARS:
             # Refuse BEFORE uploading: the file once went bare
             # and the caption follow-up then refused, leaving a
             # partial send a retry would duplicate.
@@ -1306,37 +1910,38 @@ class TelegramSender:
                 f"caption too long: {len(caption)} chars — "
                 "refused, nothing sent")
         p = _Path(path)
+        # Display name is the sanitised sent name: a token-shaped
+        # filename must not ride the detail/journal (tg6c).
+        display = _sanitize_filename(p.name, "document.bin")
         if self.mode == "outbox":
             return SendResult(
                 "telegram", False, "outbox",
                 "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — "
-                f"document {p.name} not sent")
+                f"document {display} not sent")
         try:
             if not p.is_file():
                 return SendResult("telegram", False, "live",
-                                  f"document not found: {p.name}")
+                                  f"document not found: {display}")
             size_mb = p.stat().st_size / 1e6
         except OSError as exc:
             return SendResult(
                 "telegram", False, "live",
-                f"document unreadable: {p.name} "
+                f"document unreadable: {display} "
                 f"({type(exc).__name__})")
         if size_mb > _DOCUMENT_LIMIT_MB:
             return SendResult(
                 "telegram", False, "live",
-                f"{p.name} is {size_mb:.1f}MB — over Telegram's "
+                f"{display} is {size_mb:.1f}MB — over Telegram's "
                 f"{_DOCUMENT_LIMIT_MB}MB bot document limit")
         from .markup import caption_parts
-        cap_html, cap_overflow = caption_parts(caption if isinstance(caption, str) else "")
-        data: dict = {"chat_id": self._target_chat(chat_id),
+        cap_html, cap_overflow = caption_parts(caption or "")
+        data: dict = {"chat_id": _target,
                       "disable_notification": True}
         if cap_html:
             data["caption"] = cap_html
             data["parse_mode"] = "HTML"
-        if reply_markup is not None:
-            _mj = _markup_json(reply_markup)
-            if _mj is not None:
-                data["reply_markup"] = _mj
+        if _markup_serialized is not None:
+            data["reply_markup"] = _markup_serialized
         try:
             with p.open("rb") as fh:
                 # Capped read: a file growing between stat and
@@ -1346,18 +1951,17 @@ class TelegramSender:
         except OSError as exc:
             return SendResult(
                 "telegram", False, "live",
-                f"document unreadable: {p.name} "
+                f"document unreadable: {display} "
                 f"({type(exc).__name__})")
         if len(content) > _DOCUMENT_LIMIT_MB * 1_000_000:
             return SendResult(
                 "telegram", False, "live",
-                f"{p.name} grew over Telegram's "
+                f"{display} grew over Telegram's "
                 f"{_DOCUMENT_LIMIT_MB}MB bot document limit — "
                 "nothing sent")
         ok, detail = self._post_with_retry(
             _API_DOCUMENT.format(token=self._token()), data,
-            files={"document": (_sanitize_filename(
-                                    p.name, "document.bin"), content,
+            files={"document": (display, content,
                                 "application/octet-stream")})
         if ok and cap_overflow:
             # The caption did not fit the caption limit: the file
@@ -1368,16 +1972,25 @@ class TelegramSender:
             if not text_res.delivered:
                 return SendResult(
                     "telegram", False, "live",
-                    f"sendDocument {p.name}: {detail}; caption text "
+                    f"sendDocument {display}: {detail}; caption text "
                     f"follow-up failed: {text_res.detail}")
             return SendResult(
                 "telegram", True, "live",
-                f"sendDocument {p.name}: {detail}; caption delivered "
+                f"sendDocument {display}: {detail}; caption delivered "
                 f"as follow-up text")
         return SendResult("telegram", ok, "live",
-                          f"sendDocument {p.name}: {detail}")
+                          f"sendDocument {display}: {detail}")
 
     def _primary_send_photo(self, png: bytes, caption: str | None = None, *,
+                   filename: str = "chart.png",
+                   reply_markup: dict | None = None,
+                   chat_id: str | None = None) -> SendResult:
+        with self._freeze():
+            return self._primary_send_photo_op(
+                png, caption, filename=filename,
+                reply_markup=reply_markup, chat_id=chat_id)
+
+    def _primary_send_photo_op(self, png: bytes, caption: str | None = None, *,
                    filename: str = "chart.png",
                    reply_markup: dict | None = None,
                    chat_id: str | None = None) -> SendResult:
@@ -1392,17 +2005,22 @@ class TelegramSender:
         _junk = self._junk_target(chat_id)
         if _junk is not None:
             return _junk
-        if isinstance(caption, str) \
-                and len(caption) > _MAX_TEXT_CHARS:
+        caption = _exact_text(caption)
+        filename = _exact_text(filename) or "chart.png"
+        _markup_dict, _markup_serialized = _markup_snapshot(
+            reply_markup)
+        reply_markup = _markup_dict
+        _target = self._target_chat(chat_id)
+        if caption is not None and len(caption) > _MAX_TEXT_CHARS:
             return SendResult(
                 "telegram", False, self.mode,
                 f"caption too long: {len(caption)} chars — "
                 "refused, nothing sent")
-        if not isinstance(png, (bytes, bytearray, memoryview)) \
-                or not png:
+        _png_len = _bytes_len(png)
+        if _png_len is None or _png_len == 0:
             # No photo bytes: the caption is the message (same
             # fallback as a refused photo), never a junk upload.
-            if isinstance(caption, str) and caption.strip():
+            if caption is not None and caption.strip():
                 return self._primary_send_text(
                     caption, reply_markup=reply_markup,
                     chat_id=chat_id)
@@ -1410,29 +2028,28 @@ class TelegramSender:
                               "empty photo and no caption — "
                               "nothing to send")
         filename = _sanitize_filename(filename)
-        if len(png) > _PHOTO_LIMIT_BYTES:
+        if _png_len > _PHOTO_LIMIT_BYTES:
             # Over Telegram's 10MB sendPhoto limit: fall back to
             # the caption text BEFORE any doomed upload, keeping
             # the owner's reply_markup on the fallback.
-            if isinstance(caption, str) and caption.strip():
+            if caption is not None and caption.strip():
                 text_res = self._primary_send_text(
                     caption, reply_markup=reply_markup,
                     chat_id=chat_id)
                 return SendResult(
                     "telegram", text_res.delivered, self.mode,
-                    f"photo {len(png) / 1e6:.1f}MB over the 10MB "
+                    f"photo {_png_len / 1e6:.1f}MB over the 10MB "
                     f"sendPhoto limit; text fallback "
                     f"{'sent' if text_res.delivered else 'failed'}: "
                     f"{text_res.detail}")
             return SendResult(
                 "telegram", False, self.mode,
-                f"photo {len(png) / 1e6:.1f}MB over the 10MB "
+                f"photo {_png_len / 1e6:.1f}MB over the 10MB "
                 "sendPhoto limit and no caption — nothing sent")
-        try:
-            png = bytes(png)
-        except (ValueError, BufferError):
+        png = _exact_bytes(png)
+        if png is None:
             # Released memoryview: caption is the message.
-            if isinstance(caption, str) and caption.strip():
+            if caption is not None and caption.strip():
                 return self._primary_send_text(
                     caption, reply_markup=reply_markup,
                     chat_id=chat_id)
@@ -1445,15 +2062,13 @@ class TelegramSender:
                 "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — "
                 "photo not queued (outbox is for chart alerts)")
         from .markup import caption_parts
-        cap_html, cap_overflow = caption_parts(caption if isinstance(caption, str) else "")
-        data: dict = {"chat_id": self._target_chat(chat_id),
+        cap_html, cap_overflow = caption_parts(caption or "")
+        data: dict = {"chat_id": _target,
                       "caption": cap_html}
         if cap_html:
             data["parse_mode"] = "HTML"
-        if reply_markup is not None:
-            _mj = _markup_json(reply_markup)
-            if _mj is not None:
-                data["reply_markup"] = _mj
+        if _markup_serialized is not None:
+            data["reply_markup"] = _markup_serialized
         ok, detail = self._post_with_retry(
             _API_PHOTO.format(token=self._token()),
             data=data,
@@ -1487,14 +2102,29 @@ class TelegramSender:
 
     def _primary_send(self, alert: Alert, _snapshot=None
                       ) -> SendResult:
+        with self._freeze():
+            return self._primary_send_op(alert, _snapshot=_snapshot)
+
+    def _primary_send_op(self, alert: Alert, _snapshot=None
+                      ) -> SendResult:
         if _snapshot is not None:
-            text, _snap_chart, _snap_id = _snapshot
+            _snap = _list_snapshot(_snapshot, 3)
+            if _snap is None or len(_snap) != 3:
+                return SendResult(
+                    "telegram", False, self.mode,
+                    "invalid alert snapshot — nothing to send")
+            text, _snap_chart, _snap_id = _snap
         else:
             text = _safe_attr(alert, "text")
             _snap_chart = _safe_attr(alert, "chart_png")
             _snap_id = _safe_attr(alert, "alert_id", "alert")
-        if alert is None or not isinstance(text, str) \
-                or not text.strip():
+        text = _exact_text(text)
+        _id_text = _exact_text(_snap_id)
+        if _id_text is None:
+            _id_int = _exact_int(_snap_id)
+            _id_text = str(_id_int) if _id_int is not None else "alert"
+        _snap_id = _id_text
+        if alert is None or text is None or not text.strip():
             return SendResult(
                 "telegram", False, self.mode,
                 f"invalid alert {type(alert).__name__} — "
@@ -1510,8 +2140,11 @@ class TelegramSender:
             # never a crash out of send() — the outbox contract
             # raises, the sender contract reports.
             try:
+                _frozen = self._frozen() or {}
                 paths = outbox.write_alert(
-                    self.outbox_dir, alert, "telegram")
+                    _frozen.get("outbox_dir",
+                                _safe_attr(self, "outbox_dir")),
+                    alert, "telegram")
             except Exception as exc:  # noqa: BLE001
                 try:
                     detail = str(exc)
@@ -1521,50 +2154,64 @@ class TelegramSender:
                     "telegram", False, "outbox",
                     "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — "
                     f"outbox write failed: {type(exc).__name__}: "
-                    f"{_redact(detail, self.bot_token)}")
-            if not paths:
-                # Identical duplicate already on disk: say so,
-                # never a blank "wrote ".
+                    f"{_redact(detail, self._token())[:300]}")
+            # Degenerate outbox result (tg6c): a string/junk
+            # return once crashed the join or echoed lying
+            # path names into the detail.
+            _paths = _list_snapshot(paths, 16) \
+                if isinstance(paths, (list, tuple)) else None
+            if _paths is None:
+                return SendResult(
+                    "telegram", False, "outbox",
+                    "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — "
+                    "outbox write returned no usable paths")
+            if not _paths:
                 safe_id = _sanitize_filename(
-                    f"{_safe_attr(alert, 'alert_id', 'alert')}",
-                    "alert")
+                    f"{_snap_id}", "alert")
                 return SendResult(
                     "telegram", False, "outbox",
                     "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — "
                     f"already in outbox ({safe_id})")
+            names = []
+            for _p in _paths:
+                _name = Path.__str__(_p).rsplit("/", 1)[-1] \
+                    if isinstance(_p, Path) else _exact_text(_p)
+                names.append(_sanitize_filename(
+                    _name or "", "alert"))
             return SendResult(
                 "telegram", False, "outbox",
                 "no GS_TELEGRAM_BOT_TOKEN/GS_TELEGRAM_CHAT_ID — wrote "
-                + ", ".join(p.name for p in paths))
+                + ", ".join(names))
         from .markup import caption_parts
         chart = _snap_chart
         from types import SimpleNamespace as _NS
         _kb = inline_keyboard(_NS(alert_id=_snap_id))
         keyboard = _kb if _kb.get("inline_keyboard") else None
-        if not isinstance(chart, (bytes, bytearray, memoryview)) \
-                or not chart:
+        _kb_dict, _kb_serialized = _markup_snapshot(keyboard)
+        keyboard = _kb_dict
+        _chart_len = _bytes_len(chart)
+        if _chart_len is None or _chart_len == 0:
             return self._primary_send_text(
                 _text, reply_markup=keyboard)
-        if len(chart) > _PHOTO_LIMIT_BYTES:
+        if _chart_len > _PHOTO_LIMIT_BYTES:
             # Pre-upload fallback, owner keyboard preserved.
             text_res = self._primary_send_text(
                 _text, reply_markup=keyboard)
             return SendResult(
                 "telegram", text_res.delivered, "live",
-                f"chart {len(chart) / 1e6:.1f}MB over the 10MB "
+                f"chart {_chart_len / 1e6:.1f}MB over the 10MB "
                 f"sendPhoto limit; text fallback "
                 f"{'sent' if text_res.delivered else 'failed'}: "
                 f"{text_res.detail}")
-        try:
-            chart = bytes(chart)
-        except (ValueError, BufferError):
+        chart = _exact_bytes(chart)
+        if chart is None:
             return self._primary_send_text(
                 _text, reply_markup=keyboard)
         cap_html, cap_overflow = caption_parts(_text)
         data: dict = {"chat_id": self._owner_chat(),
                       "caption": cap_html}
-        if keyboard is not None:
-            data["reply_markup"] = json.dumps(keyboard)
+        if _kb_serialized is not None:
+            data["reply_markup"] = _kb_serialized
         if cap_html:
             data["parse_mode"] = "HTML"
         filename = _sanitize_filename(f"{_snap_id}.png")

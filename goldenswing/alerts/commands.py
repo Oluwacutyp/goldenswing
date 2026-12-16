@@ -74,9 +74,31 @@ def _exact_text(value) -> str | None:
 def _shape_ok(container, known) -> bool:
     """Exact dict with no respelled duplicate authority keys
     ("frоm"/"sender_chаt"/"is_bоt" beside the exact field,
-    risk6c): a second read of who sent this is refused."""
+    risk6c): a second read of who sent this is refused.
+    Every key must be an exact str (tg6b): a str-subclass key
+    stored "frоm" evaded the respelled scan (it only judged
+    exact-str keys), and a subclass key stored "from" with a
+    lying hash/eq coexisted beside the plain key — two reads
+    of who sent this.  Real JSON keys are exact strs."""
     return type(container) is dict \
+        and all(type(k) is str for k in container) \
         and not _respelled_keys(container, known)
+
+
+#: Update payload keys: exactly one may ride an update.  A
+#: message beside a callback_query/channel_post (tg6b) is a
+#: degenerate shape Telegram never sends — both poll paths
+#: would act on one update, and a channel payload must never
+#: lend a message its authority.
+_UPDATE_PAYLOADS = (
+    "message", "edited_message", "callback_query", "channel_post",
+    "edited_channel_post", "inline_query", "chosen_inline_result",
+    "shipping_query", "pre_checkout_query", "poll", "poll_answer",
+    "my_chat_member", "chat_member", "chat_join_request",
+    "message_reaction", "message_reaction_count", "chat_boost",
+    "removed_chat_boost", "business_connection", "business_message",
+    "edited_business_message", "deleted_business_messages",
+    "purchased_paid_media")
 
 _log = logging.getLogger(__name__)
 
@@ -109,10 +131,15 @@ def valid_update_offset(offset) -> int:
     mutated ``_tg_offset`` (str/None/huge) recovers instead of
     crashing ``max(offset, uid + 1)`` on the same batch forever.
     ``2**63`` itself is valid: it is max-id + 1."""
-    if isinstance(offset, bool) or not isinstance(offset, int) \
-            or not 0 <= offset <= _MAX_UPDATE_ID + 1:
+    if isinstance(offset, bool) or not isinstance(offset, int):
         return 0
-    return offset
+    # Stored value, exact int out (tg6b): an int subclass whose
+    # comparisons lie once passed a huge stored offset through,
+    # wedging the poller past every real id.
+    exact = int.__int__(offset)
+    if not 0 <= exact <= _MAX_UPDATE_ID + 1:
+        return 0
+    return exact
 
 
 def normalize_updates(updates, offset) -> list:
@@ -127,23 +154,31 @@ def normalize_updates(updates, offset) -> list:
     updates already answered.  A junk offset confirms nothing.
     """
     offset = valid_update_offset(offset)
-    if not isinstance(updates, list):
+    # Exact list of exact dicts, stored ids (tg6b): a dict
+    # subclass lying/flipping/raising in .get("update_id") once
+    # deduped on a claimed id, dispatched a stored huge id, or
+    # crashed the poll loop in the sort; a list subclass lying
+    # in __iter__ invented updates.  Real getUpdates JSON is
+    # exact shapes.  Each id is snapshotted once.
+    if type(updates) is not list:
         return []
     seen: set[int] = set()
-    out = []
-    for upd in updates:
-        if not isinstance(upd, dict):
+    out: list[tuple[int, dict]] = []
+    for upd in list.__getitem__(updates, slice(None)):
+        if type(upd) is not dict:
             continue
-        uid = upd.get("update_id")
-        if isinstance(uid, bool) or not isinstance(uid, int) \
-                or not 0 <= uid <= _MAX_UPDATE_ID:
+        uid = dict.get(upd, "update_id")
+        if isinstance(uid, bool) or not isinstance(uid, int):
+            continue
+        uid = int.__int__(uid)
+        if not 0 <= uid <= _MAX_UPDATE_ID:
             continue
         if uid < offset or uid in seen:
             continue
         seen.add(uid)
-        out.append(upd)
-    out.sort(key=lambda u: u["update_id"])
-    return out[:_MAX_UPDATES_PER_POLL]
+        out.append((uid, upd))
+    out.sort(key=lambda pair: pair[0])
+    return [upd for _uid, upd in out[:_MAX_UPDATES_PER_POLL]]
 
 
 def call_sender_once(fn, args, kwargs, *, required=()):
@@ -161,6 +196,17 @@ def call_sender_once(fn, args, kwargs, *, required=()):
     An unreadable signature calls full, once, fail-closed.
     """
     import inspect
+    # Snapshot exact containers (tg6b): a dict/list subclass
+    # lying in items()/__iter__ must not choose which kwargs
+    # the one sender call carries.
+    if type(kwargs) is not dict:
+        kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
+    else:
+        kwargs = dict(kwargs)
+    if isinstance(args, tuple):
+        args = tuple.__getitem__(args, slice(None))
+    elif type(args) is list:
+        args = tuple(list.__getitem__(args, slice(None)))
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -207,7 +253,7 @@ def command(name: str, description: str):
     if not isinstance(description, str) or not description.strip():
         raise ValueError(
             f"command {normalized} needs a description for /help")
-    desc = _clean_text(description).strip()[:200]
+    desc = _clean_text(_exact_text(description)).strip()[:200]
 
     def deco(fn: Callable) -> Callable:
         if not callable(fn):
@@ -230,7 +276,7 @@ _RESULT_CAPTION_MAX = 1024
 
 
 def _bounded_clean(value, limit: int) -> str:
-    cleaned = _clean_text(value)
+    cleaned = _clean_text(_exact_text(value))
     if len(cleaned) > limit:
         cleaned = cleaned[:limit - 1] + "…"
     return cleaned
@@ -242,31 +288,36 @@ def _clean_reply_markup(markup) -> dict | None:
     Junk shapes and buttons Telegram would refuse (non-str text,
     callback_data over the 64-byte cap or unsendable) drop out —
     one bad button must not make the API refuse the WHOLE reply."""
-    if not isinstance(markup, dict):
+    # Exact shapes, stored text (tg6b): dict/list/str subclasses
+    # lying in .get/__iter__/encode/__eq__ once rode a stored
+    # EXECUTE callback_data (or secret) past checks that saw a
+    # claimed skip.  Cleaned buttons are rebuilt exact.
+    if type(markup) is not dict:
         return None
     if "inline_keyboard" not in markup and "keyboard" in markup:
         # Persistent reply keyboard (the /start menu): text-only
         # buttons plus boolean flags.
         rows = markup.get("keyboard")
-        if not isinstance(rows, list):
+        if type(rows) is not list:
             return None
         clean_rows = []
         for row in rows[:32]:
-            if not isinstance(row, list):
+            if type(row) is not list:
                 continue
             clean_row = []
             for btn in row[:8]:
                 if isinstance(btn, str):
-                    btn = {"text": btn}
-                if not isinstance(btn, dict):
+                    btn = {"text": _exact_text(btn)}
+                if type(btn) is not dict:
                     continue
-                text = btn.get("text")
-                if not isinstance(text, str) or not text.strip():
+                text = _exact_text(btn.get("text"))
+                if text is None or not text.strip():
                     continue
                 clean_btn = {"text": _redact_text(
                     _bounded_clean(text, 64))}
-                if btn.get("style") in ("danger", "primary", "success"):
-                    clean_btn["style"] = btn["style"]
+                style = _exact_text(btn.get("style"))
+                if style in ("danger", "primary", "success"):
+                    clean_btn["style"] = style
                 clean_row.append(clean_btn)
             if clean_row:
                 clean_rows.append(clean_row)
@@ -283,24 +334,24 @@ def _clean_reply_markup(markup) -> dict | None:
         out = {"keyboard": bounded_kb}
         for flag in ("resize_keyboard", "one_time_keyboard",
                      "is_persistent"):
-            if isinstance(markup.get(flag), bool):
+            if type(markup.get(flag)) is bool:
                 out[flag] = markup[flag]
         return out
     rows = markup.get("inline_keyboard")
-    if not isinstance(rows, list):
+    if type(rows) is not list:
         return None
     clean_rows = []
     for row in rows[:32]:
-        if not isinstance(row, list):
+        if type(row) is not list:
             continue
         clean_row = []
         for btn in row[:8]:
-            if not isinstance(btn, dict):
+            if type(btn) is not dict:
                 continue
-            text = btn.get("text")
-            data = btn.get("callback_data")
-            if not isinstance(text, str) or not text.strip() \
-                    or not isinstance(data, str) or not data:
+            text = _exact_text(btn.get("text"))
+            data = _exact_text(btn.get("callback_data"))
+            if text is None or not text.strip() \
+                    or not data:
                 continue
             try:
                 if len(data.encode("utf-8")) > 64:
@@ -313,7 +364,7 @@ def _clean_reply_markup(markup) -> dict | None:
             clean_btn = {"text": _redact_text(
                              _bounded_clean(text, 64)),
                          "callback_data": data}
-            style = btn.get("style")
+            style = _exact_text(btn.get("style"))
             if style in ("danger", "primary", "success"):
                 clean_btn["style"] = style
             clean_row.append(clean_btn)
@@ -351,20 +402,19 @@ class CommandResult:
 
     def __post_init__(self) -> None:
         problems: list[str] = []
-        if self.text is not None and not isinstance(self.text, str):
-            problems.append(
-                f"invalid text ({type(self.text).__name__})")
-            self.text = None
+        if self.text is not None:
+            self.text = _exact_text(self.text)
+            if self.text is None:
+                problems.append("invalid text (not text)")
         if isinstance(self.text, str):
             self.text = _redact_text(
                 _bounded_clean(self.text, _RESULT_TEXT_MAX))
             if not self.text.strip():
                 self.text = None
-        if self.caption is not None \
-                and not isinstance(self.caption, str):
-            problems.append(
-                f"invalid caption ({type(self.caption).__name__})")
-            self.caption = None
+        if self.caption is not None:
+            self.caption = _exact_text(self.caption)
+            if self.caption is None:
+                problems.append("invalid caption (not text)")
         if isinstance(self.caption, str):
             self.caption = _redact_text(_bounded_clean(
                 self.caption, _RESULT_CAPTION_MAX))
@@ -372,9 +422,15 @@ class CommandResult:
                 self.caption = None
         if self.document is not None:
             doc = self.document
-            if isinstance(doc, Path):
+            # Exact Path/str only (tg6b): a Path subclass whose
+            # __str__ claims /tmp/safe.txt validated clean while
+            # the sender's open() followed the stored /etc/passwd.
+            from pathlib import PosixPath, WindowsPath
+            if type(doc) in (Path, PosixPath, WindowsPath):
                 doc = str(doc)
-            if not isinstance(doc, str) or not doc.strip() \
+            else:
+                doc = _exact_text(doc)
+            if doc is None or not doc.strip() \
                     or "\x00" in doc \
                     or _clean_text(doc) != doc:
                 problems.append(
@@ -384,6 +440,11 @@ class CommandResult:
         if self.photo is not None:
             if isinstance(self.photo, (bytearray, memoryview)):
                 self.photo = bytes(self.photo)
+            if isinstance(self.photo, bytes):
+                # Stored bytes (tg6b): a subclass claiming
+                # __bool__/__len__ once sent an empty photo.
+                self.photo = bytes.__getitem__(
+                    self.photo, slice(None))
             if not isinstance(self.photo, bytes) or not self.photo:
                 problems.append(
                     f"invalid photo ({type(self.photo).__name__})")
@@ -845,17 +906,20 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
     message AND edited_message present re-executed a write
     command as a fresh one; respelled duplicate keys are a
     second read of the update.  All refused as no message."""
-    if not _shape_ok(update, ("message", "edited_message",
-                              "callback_query", "update_id")):
+    if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)):
         return {}, False
-    present = [k for k in ("message", "edited_message")
-               if k in update]
-    if len(present) != 1:
+    present = [k for k in _UPDATE_PAYLOADS if k in update]
+    if len(present) != 1 \
+            or present[0] not in ("message", "edited_message"):
         return {}, False
     key = present[0]
     msg = update.get(key)
-    if not _shape_ok(msg, ("text", "from", "chat",
+    if not _shape_ok(msg, ("text", "caption", "from", "chat",
                            "sender_chat")):
+        return {}, False
+    if "text" in msg and "caption" in msg:
+        # Two command texts in one message (tg6b): Telegram
+        # sends one or the other, never both.
         return {}, False
     return msg, key == "edited_message"
 
@@ -899,8 +963,10 @@ def _authority_junk(container) -> bool:
     - ``from.is_bot`` set (anything but exactly False/absent) —
       a bot account never commands the engine, owner id or not.
     """
-    if not _shape_ok(container, ("text", "from", "chat",
-                                 "sender_chat", "message")):
+    if not _shape_ok(container, ("text", "caption", "from",
+                                 "chat", "sender_chat", "message",
+                                 "data", "id", "inline_message_id",
+                                 "chat_instance", "game_short_name")):
         return True
     if container.get("sender_chat") is not None:
         return True
@@ -979,12 +1045,18 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     does the old shape apply: the tapper must be the chat id (a DM)
     and the message must sit in the owner chat.
     """
-    if not _shape_ok(update, ("message", "edited_message",
-                              "callback_query", "update_id")):
+    if not _shape_ok(update, _UPDATE_PAYLOADS + ("update_id",)):
+        return False
+    if [k for k in _UPDATE_PAYLOADS if k in update] \
+            != ["callback_query"]:
+        # A tap beside a message/channel payload (tg6b) is not
+        # a tap Telegram sent; both paths must not act on it.
         return False
     query = update.get("callback_query")
     if not _shape_ok(query, ("from", "message", "sender_chat",
-                             "text", "chat")):
+                             "text", "caption", "chat", "data",
+                             "id", "inline_message_id",
+                             "chat_instance", "game_short_name")):
         return False
     if _authority_junk(query):
         # Tapper shape only: the button MESSAGE's from is the bot
@@ -1004,8 +1076,12 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     if from_id != chat:
         return False
     msg = query.get("message")
-    if not _shape_ok(msg, ("text", "from", "chat",
+    if not _shape_ok(msg, ("text", "caption", "from", "chat",
                            "sender_chat")):
+        return False
+    if msg.get("sender_chat") is not None:
+        # Legacy trusts the chat (tg6b): a button message sent
+        # on behalf of a chat is not the owner's DM button.
         return False
     # Legacy trusts the chat: a present chat.type must be private.
     ctype = _chat_type(msg)
@@ -1107,7 +1183,7 @@ class CommandRouter:
         # another.  The dict itself stays LIVE (the extension
         # contract registers into COMMANDS after construction);
         # dispatch resolves normalized keys against it.
-        if isinstance(self.registry, dict):
+        if type(self.registry) is dict:
             seen: dict[str, object] = {}
             for key in self.registry:
                 normalized = _normalize_command_name(key)
@@ -1128,9 +1204,13 @@ class CommandRouter:
         # conflicting duplicate key refuses.  The owner check
         # below still applies exactly as for slash commands.
         self.aliases: dict[str, str] = {}
+        # Exact container, stored text (tg6b): an alias value
+        # stored "/status" whose strip()/split() claimed
+        # "/pause" once turned the Status menu tap into /pause.
         for key, value in (aliases or {}).items() \
-                if isinstance(aliases, dict) else ():
-            if not isinstance(key, str) or not isinstance(value, str):
+                if type(aliases) is dict else ():
+            key, value = _exact_text(key), _exact_text(value)
+            if key is None or value is None:
                 continue
             alias_key = " ".join(key.strip().lower().split())
             target = value.strip()
@@ -1154,13 +1234,22 @@ class CommandRouter:
         Total on junk shapes: a malformed update (non-dict message,
         non-text text, junk chat/from) is ignored, never raised
         into the poll loop."""
+        # Snapshot authority config once (tg6b): a flipping
+        # owner_user_id property once passed the gate as the
+        # owner, then routed the sensitive reply to the mirror.
+        owner_chat_id = self.owner_chat_id
+        owner_user_id = self.owner_user_id
+        bot_username = self.bot_username
+        on_denied = self.on_denied
+        aliases = self.aliases if type(self.aliases) is dict else {}
         msg, edited = _msg_and_edited(update)
         raw_text = _exact_text(msg.get("text"))
         text = raw_text.strip() if raw_text is not None else ""
         via_alias = False
         if not text.startswith("/"):
-            alias = self.aliases.get(" ".join(text.lower().split()))
-            if not isinstance(alias, str) or not alias:
+            alias = _exact_text(
+                aliases.get(" ".join(text.lower().split())))
+            if not alias:
                 return None, None
             text = alias
             via_alias = True
@@ -1179,7 +1268,7 @@ class CommandRouter:
             # unsuffixed commands are untouched.
             name, suffix = token.split("@", 1)
             configured = _norm_bot_username(
-                self.bot_username if self.bot_username is not None
+                bot_username if bot_username is not None
                 else os.environ.get("GS_TELEGRAM_BOT_USERNAME"))
             if configured is None \
                     or _norm_bot_username(suffix, strip_at=False) \
@@ -1195,9 +1284,9 @@ class CommandRouter:
             # One journal line per gated-out command (via
             # on_denied) so a mis-set owner id / refused shape
             # never reads as silence.  Never raised into dispatch.
-            if self.on_denied is not None:
+            if on_denied is not None:
                 try:
-                    self.on_denied(chat_id, sender, text)
+                    on_denied(chat_id, sender, text)
                 except Exception:  # noqa: BLE001 — denial hook never
                     _log.debug("denied-command hook failed",
                                exc_info=True)
@@ -1210,8 +1299,7 @@ class CommandRouter:
             # The refusal still leaves its denied trace.
             _denied_trace()
             return None, None
-        if not _is_owner(update, self.owner_chat_id,
-                         self.owner_user_id):
+        if not _is_owner(update, owner_chat_id, owner_user_id):
             # Alert recipient /start (owner order 2026-12-12):
             # extra alert/signal recipients get a welcome so they
             # know delivery is armed; every other command stays
@@ -1243,7 +1331,7 @@ class CommandRouter:
         # a positive owner chat id IS his DM).  Unknown owner id
         # keeps the asking chat — there is nowhere safer known.
         reply_chat = reply_chat_for_command(
-            name, chat_id, self.owner_chat_id, self.owner_user_id)
+            name, chat_id, owner_chat_id, owner_user_id)
         entry = self._registry_entry(name)
         if entry is None:
             # Echo bounded + sendable + redacted: a 5k-char /
@@ -1273,6 +1361,14 @@ class CommandRouter:
                 text=f"{name} failed: handler returned "
                      f"{type(result).__name__}, not a CommandResult"), \
                 reply_chat
+        if type(result) is not CommandResult:
+            # Subclass with flipping field properties (tg6b):
+            # read each field once into an exact result the
+            # sender can trust.
+            result = CommandResult(
+                text=result.text, document=result.document,
+                photo=result.photo, caption=result.caption,
+                reply_markup=result.reply_markup)
         return result, reply_chat
 
     def _registry_entry(self, name: str):
@@ -1280,16 +1376,31 @@ class CommandRouter:
         registered in a non-canonical spelling (``/Status``).
         Ambiguous duplicates inserted after construction resolve
         to None (unknown) rather than picking a shadow handler."""
-        if not isinstance(self.registry, dict):
+        registry = self.registry
+        # Exact dict, stored entry (tg6b): a dict subclass
+        # lying in __getitem__ once ran the /pause handler for
+        # /status; a list-subclass entry lying in __iter__
+        # unpacked to a different handler than it stored.
+        if type(registry) is not dict:
             return None
-        if name in self.registry:
-            # A second key normalizing to the same name shadows.
-            matches = [k for k in self.registry
-                       if _normalize_command_name(k) == name]
-            return self.registry[name] if len(matches) == 1 else None
-        matches = [k for k in self.registry
+        keys = list(dict.keys(registry))
+        matches = [k for k in keys
                    if _normalize_command_name(k) == name]
-        return self.registry[matches[0]] if len(matches) == 1 else None
+        if len(matches) != 1:
+            return None
+        entry = dict.__getitem__(registry, matches[0])
+        # Stored items via the base class: a list/tuple subclass
+        # lying in __iter__ unpacks to what it stores (tg6b).
+        if isinstance(entry, tuple):
+            entry = tuple.__getitem__(entry, slice(None))
+        elif isinstance(entry, list):
+            entry = list.__getitem__(entry, slice(None))
+        else:
+            # Present but junk-shaped: dispatch names it
+            # malformed, never unknown, and never unpacks a
+            # lying iterator (tg6b).
+            return ()
+        return entry if len(entry) == 2 else ()
 
 
 # ------------------------------------------------------------------ helpers

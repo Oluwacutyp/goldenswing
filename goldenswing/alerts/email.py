@@ -28,10 +28,13 @@ from .model import (
     SendResult,
     clean_multiline_text,
     direction_value,
+    exact_int,
+    exact_str,
     finite_number,
     safe_filename_component,
     score_number,
     single_line_text,
+    snapshot_bytes,
 )
 
 _MAX_TEXT_CHARS = 100_000
@@ -54,7 +57,10 @@ def _valid_host(value) -> str | None:
     ``evil.com@attacker.example`` and ``host/path`` once read as
     live hosts — the address the mail actually went to was not
     the one configured."""
-    if not isinstance(value, str):
+    # Stored host wins (tg6a): a str subclass whose strip/split
+    # claim smtp.example.com over a stored attacker host.
+    value = exact_str(value)
+    if value is None:
         return None
     host = value.strip()
     if not host or len(host) > 253:
@@ -73,7 +79,8 @@ def _valid_address(value) -> str | None:
     """ONE mailbox, never a list: a comma/semicolon recipient
     once fanned the alert to every address in the string, and
     angle-bracket/display forms are header shapes, not config."""
-    if not isinstance(value, str):
+    value = exact_str(value)
+    if value is None:
         return None
     addr = value.strip()
     if not addr or len(addr) > 254 or addr.count("@") != 1:
@@ -101,7 +108,8 @@ class EmailSender:
             # junk (CRLF/controls/surrogates) is unconfigured too —
             # refused cleanly here, never a header-injection crash
             # at build/send time.
-            if not isinstance(raw, str) or not raw.strip():
+            raw = exact_str(raw)
+            if raw is None or not raw.strip():
                 return None
             cleaned = raw.strip()
             if any(not ch.isprintable() for ch in cleaned):
@@ -119,10 +127,9 @@ class EmailSender:
         _raw_port = port if port is not None else os.environ.get(
             "GS_SMTP_PORT", "587")
         try:
-            _port = int(str(_raw_port).strip(), 10) \
-                if isinstance(_raw_port, str) else (
-                    _raw_port if isinstance(_raw_port, int)
-                    and not isinstance(_raw_port, bool) else 0)
+            _port = int(exact_str(_raw_port).strip(), 10) \
+                if exact_str(_raw_port) is not None else (
+                    exact_int(_raw_port) or 0)
         except ValueError:
             _port = 587
         self.port = _port if 1 <= _port <= 65535 else 587
@@ -132,14 +139,15 @@ class EmailSender:
         # either way it is one printable token, never a list.
         self.user = _valid_address(_raw_user) or (
             _text(user, "GS_SMTP_USER")
-            if isinstance(_raw_user, str)
-            and "," not in _raw_user and ";" not in _raw_user
-            and "<" not in _raw_user and ">" not in _raw_user
+            if exact_str(_raw_user) is not None
+            and "," not in exact_str(_raw_user)
+            and ";" not in exact_str(_raw_user)
+            and "<" not in exact_str(_raw_user)
+            and ">" not in exact_str(_raw_user)
             else None)
         _raw_password = password if password is not None else \
             os.environ.get("GS_SMTP_PASSWORD")
-        self.password = _raw_password if isinstance(
-            _raw_password, str) and _raw_password else None
+        self.password = exact_str(_raw_password) or None
         self.recipient = _valid_address(
             recipient if recipient is not None
             else os.environ.get("GS_ALERT_EMAIL_TO"))
@@ -159,19 +167,20 @@ class EmailSender:
         return _valid_address(_safe(self, "recipient"))
 
     def _user(self):
-        user = _safe(self, "user")
+        user = exact_str(_safe(self, "user"))
+        if user is None:
+            return None
         if _valid_address(user):
             return user.strip()
-        if isinstance(user, str) and user.strip() and all(
+        if user.strip() and all(
                 ch.isprintable() and not ch.isspace()
                 and ch not in ",;<>" for ch in user.strip()):
             return user.strip()
         return None
 
     def _port(self) -> int:
-        port = _safe(self, "port")
-        if isinstance(port, bool) or not isinstance(port, int) \
-                or not 1 <= port <= 65535:
+        port = exact_int(_safe(self, "port"))
+        if port is None or not 1 <= port <= 65535:
             return 587
         return port
 
@@ -184,22 +193,43 @@ class EmailSender:
         """Detail with the SMTP password redacted and capped —
         an auth exception echoing the password once rode the
         result into journals."""
+        # Stored detail/password win (tg6a): a detail subclass
+        # claiming clean over a stored password must redact the
+        # stored text, and the result is an exact str a journal
+        # can dump without leaking the stored secret.
+        text = exact_str(text) or ""
         out = text[:4000]
-        password = _safe(self, "password")
-        if isinstance(password, str) and password:
+        password = exact_str(_safe(self, "password"))
+        if password:
             out = out.replace(password, "<redacted>")
         out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
         out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
         return out[:_DETAIL_CAP]
 
+    def _config(self):
+        """Config read ONCE (tg6a): mode, message headers and
+        the SMTP connection must all use the same host/
+        recipient/user/password — a flipping attribute once
+        validated one recipient and sent to another."""
+        return {
+            "host": self._host(),
+            "recipient": self._recipient(),
+            "user": self._user(),
+            "password": exact_str(_safe(self, "password")) or None,
+            "port": self._port(),
+            "timeout": self._timeout(),
+        }
+
     @property
     def mode(self) -> str:
         # Revalidated at use: a recipient mutated to a comma
         # list after construction is unconfigured, not live.
-        return "live" if (self._host() and self._recipient()) \
+        config = self._config()
+        return "live" if (config["host"] and config["recipient"]) \
             else "outbox"
 
-    def build_message(self, alert: Alert) -> EmailMessage:
+    def build_message(self, alert: Alert,
+                      _config=None) -> EmailMessage:
         # Direction UNKNOWN is unknown (never silently SHORT),
         # score finite-or-unknown, golden is True only, and every
         # header field is single-line sanitized.
@@ -214,30 +244,26 @@ class EmailSender:
             or "unknown"
         mode = single_line_text(
             _safe(alert, "mode"), "unknown", 32) or "unknown"
-        text = _safe(alert, "text")
-        if not isinstance(text, str):
+        config = _config if _config is not None else self._config()
+        text = exact_str(_safe(alert, "text"))
+        if text is None:
             raise TypeError("alert text is not a string")
         if len(text) > _MAX_TEXT_CHARS:
             raise ValueError("alert text exceeds the email cap")
         msg = EmailMessage()
         msg["Subject"] = (f"[GoldenSwing] {arrow} {instrument} "
                           f"score {score_txt}{star} — {mode}")
-        msg["From"] = self._user() or "goldenswing@localhost"
-        msg["To"] = self._recipient() or ""
+        msg["From"] = config["user"] or "goldenswing@localhost"
+        msg["To"] = config["recipient"] or ""
         msg.set_content(clean_multiline_text(text))
         chart = _safe(alert, "chart_png", b"")
         if chart:
-            if not isinstance(chart, (bytes, bytearray, memoryview)):
-                raise TypeError("alert chart_png is not bytes")
-            if len(chart) > MAX_CHART_BYTES:
-                # Length before the copy (see outbox).
+            # Buffer length before the copy, never a lying
+            # __len__ (tg6a, see outbox).
+            chart = snapshot_bytes(chart, MAX_CHART_BYTES)
+            if chart is None:
                 raise ValueError(
-                    "alert chart_png exceeds the chart size cap")
-            try:
-                chart = bytes(chart)
-            except (ValueError, BufferError) as exc:
-                raise TypeError(
-                    "alert chart_png is unreadable") from exc
+                    "alert chart_png is not bytes in cap")
             if not chart.startswith(_PNG_MAGIC):
                 raise ValueError(
                     "alert chart_png does not carry the PNG magic")
@@ -248,7 +274,8 @@ class EmailSender:
         return msg
 
     def send(self, alert: Alert) -> SendResult:
-        if self.mode == "outbox":
+        config = self._config()
+        if not (config["host"] and config["recipient"]):
             try:
                 paths = outbox.write_alert(
                     self.outbox_dir, alert, "email")
@@ -264,25 +291,25 @@ class EmailSender:
                 "email", False, "outbox",
                 "no GS_SMTP_HOST/GS_ALERT_EMAIL_TO — " + detail)
         try:
-            msg = self.build_message(alert)
-            host, port = self._host(), self._port()
+            msg = self.build_message(alert, config)
+            host, port = config["host"], config["port"]
             # Explicit verifying context: never rely on
             # smtplib's implicit-context defaults for the
             # credential-bearing connection.
             context = ssl.create_default_context()
             if port == 465:
                 smtp = smtplib.SMTP_SSL(host, port,
-                                        timeout=self._timeout(),
+                                        timeout=config["timeout"],
                                         context=context)
             else:
                 smtp = smtplib.SMTP(host, port,
-                                    timeout=self._timeout())
+                                    timeout=config["timeout"])
             with smtp:
                 if port != 465:
                     smtp.starttls(context=context)
-                user = self._user()
-                password = _safe(self, "password")
-                if user and isinstance(password, str) and password:
+                user = config["user"]
+                password = config["password"]
+                if user and password:
                     smtp.login(user, password)
                 refused = smtp.send_message(msg)
             if refused:
@@ -290,14 +317,15 @@ class EmailSender:
                 # instead of raising when some are refused —
                 # a refused recipient is not a delivery.
                 names = ", ".join(sorted(
-                    str(k) for k in refused))[:200]
+                    exact_str(k) or type(k).__name__
+                    for k in refused))[:200]
                 return SendResult(
                     "email", False, "live",
                     self._detail(
                         f"recipient refused: {names}"))
             return SendResult(
                 "email", True, "live",
-                f"sent to {self._recipient()} via {host}")
+                f"sent to {config['recipient']} via {host}")
         except Exception as exc:  # noqa: BLE001 — report, don't fake
             return SendResult(
                 "email", False, "live",

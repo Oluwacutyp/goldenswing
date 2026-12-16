@@ -15,6 +15,7 @@ from .model import (
     bounded_number,
     direction_value,
     exact_int,
+    exact_str,
     price_number,
     send_failure_detail,
     single_line_text,
@@ -88,16 +89,22 @@ class PositionNotifier:
     """
 
     def __init__(self, sender: TelegramSender | None = None):
-        if sender is not None and not callable(
-                getattr(sender, "send_text", None)):
+        send_text = getattr(sender, "send_text", None) \
+            if sender is not None else None
+        if sender is not None and not callable(send_text):
             raise TypeError("sender has no callable send_text")
         self.sender = sender
+        # Snapshot the bound verb (tg6a): mutating .sender (or a
+        # flipping send_text property) after construction once
+        # rerouted lifecycle notices to a different sender than
+        # the one validated here.
+        self._send_text = send_text
 
     def _send(self, text: str, *, silent: bool) -> str:
-        if self.sender is None:
+        if self._send_text is None:
             return text
         try:
-            res = self.sender.send_text(text, silent=silent)
+            res = self._send_text(text, silent=silent)
         except Exception as exc:  # noqa: BLE001 — notify never breaks
             detail = single_line_text(
                 f"{type(exc).__name__}: {exc}", "unknown", 300)
@@ -172,7 +179,7 @@ class PositionNotifier:
                 else "💰" if _p > 0 else "💸")
         reason_txt = {"stop": "stopped", "trail": "trailed stop",
                       "timeout": "time stop"}.get(
-                          reason if isinstance(reason, str) else "",
+                          exact_str(reason) or "",
                           _label(reason))
         pnl_s = _pnl(pnl_money)
         _r = bounded_number(r_net, MAX_R)

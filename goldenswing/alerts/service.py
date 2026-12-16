@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+from types import SimpleNamespace
 
 from .. import charts
 from .model import (
@@ -27,9 +28,13 @@ from .model import (
     SendResult,
     build_alert,
     direction_value,
+    exact_dict,
     exact_int,
+    exact_sequence,
+    exact_str,
     make_alert_id,
     single_line_text,
+    snapshot_bytes,
 )
 
 
@@ -65,7 +70,8 @@ def _clean_detail(detail) -> str:
     redacted (a junk sender's exception once carried the full
     ``/bot<token>/`` URL into the result), controls dropped,
     length capped (a 5MB detail once rode the alert forever)."""
-    if not isinstance(detail, str):
+    detail = exact_str(detail)
+    if detail is None:
         return ""
     out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>",
                  detail[:4000])
@@ -75,10 +81,11 @@ def _clean_detail(detail) -> str:
     return out[:_DETAIL_CAP]
 
 
-def _normalize_result(sender, result) -> SendResult:
+def _normalize_result(sender, result, channel=None) -> SendResult:
     """A sender's answer as a strict SendResult: only
     ``delivered is True`` delivered; junk answers are failures."""
-    channel = _sender_channel(sender)
+    if channel is None:
+        channel = _sender_channel(sender)
     if result is None:
         return SendResult(channel, False, "error",
                           "sender returned no result")
@@ -105,6 +112,34 @@ def _exc_detail(exc) -> str:
         f"send failed: {type(exc).__name__}: {text}")
 
 
+#: Signal fields identity/render/build all read.  Read ONCE into
+#: a snapshot (tg6a): a flipping direction property once made
+#: the dedup identity LONG while the built/mirrored alert was
+#: SHORT, and the chart a third read again.
+_SIGNAL_FIELDS = ("index", "kind", "entry_zone", "targets",
+                  "factors", "direction", "entry_ref",
+                  "invalidation", "score", "atr", "timestamp",
+                  "is_golden")
+
+
+def _snapshot_signal(signal):
+    snap = SimpleNamespace()
+    try:
+        stored = exact_dict(vars(signal))
+    except TypeError:
+        stored = None
+    if stored:
+        for key, value in stored.items():
+            if isinstance(key, str) and key.isidentifier():
+                setattr(snap, key, value)
+    missing = object()
+    for name in _SIGNAL_FIELDS:
+        value = _safe_attr(signal, name, missing)
+        if value is not missing:
+            setattr(snap, name, value)
+    return snap
+
+
 class AlertService:
     #: Hard bound on remembered identities (oldest evicted first;
     #: the cooldown clock in _last_alert_bar still suppresses a
@@ -114,15 +149,27 @@ class AlertService:
     def __init__(self, senders: list, cooldown_bars: int = 24,
                  chart_style: str = "signal",
                  chart_renderer=None):
-        if chart_style not in charts.STYLES:
-            raise ValueError(f"unknown chart style {chart_style!r}")
+        # Canonical style member (tg6a): a str subclass whose
+        # __eq__/__hash__ claim "signal" over a stored junk style
+        # once passed validation and reached the renderer stored.
+        chart_style = next(
+            (style for style in charts.STYLES
+             if style == exact_str(chart_style)), None)
+        if chart_style is None:
+            raise ValueError("unknown chart style")
         if isinstance(senders, (str, bytes, dict)) or senders is None:
             raise TypeError("senders is not a list of senders")
-        try:
-            sender_list = list(senders)
-        except TypeError:
-            raise TypeError(
-                "senders is not a list of senders") from None
+        sender_list = exact_sequence(senders)
+        if sender_list is None:
+            try:
+                sender_list = []
+                for sender in senders:
+                    sender_list.append(sender)
+                    if len(sender_list) > _MAX_SENDERS:
+                        break
+            except TypeError:
+                raise TypeError(
+                    "senders is not a list of senders") from None
         if len(sender_list) > _MAX_SENDERS:
             # A runaway sender list is a flood, not a config:
             # every sender gets every alert.
@@ -282,6 +329,10 @@ class AlertService:
         cooldown is checked before any rendering, so a suppressed
         signal costs nothing.
         """
+        signal = _snapshot_signal(signal)
+        instrument = exact_str(instrument)
+        if instrument is None:
+            raise ValueError("instrument is not a string")
         identity = self._identity(
             instrument, _safe_attr(signal, "direction"),
             _safe_attr(signal, "index"))
@@ -289,9 +340,14 @@ class AlertService:
             raise ValueError(
                 "signal identity is not (instrument, exact bar "
                 "index, direction +/-1)")
-        if chart_style is not None and chart_style not in charts.STYLES:
-            raise ValueError(f"unknown chart style {chart_style!r}")
-        if not isinstance(mode, str) or not mode.strip() \
+        if chart_style is not None:
+            chart_style = next(
+                (style for style in charts.STYLES
+                 if style == exact_str(chart_style)), None)
+            if chart_style is None:
+                raise ValueError("unknown chart style")
+        mode = exact_str(mode)
+        if mode is None or not mode.strip() \
                 or len(mode) > 32 or any(
                     not ch.isprintable() for ch in mode):
             raise ValueError("mode is not a short printable string")
@@ -306,7 +362,8 @@ class AlertService:
                                style=chart_style or self._chart_style,
                                features=features, forecast=forecast,
                                instrument=instrument, mode=mode)
-            if not isinstance(png, (bytes, bytearray, memoryview)):
+            png = snapshot_bytes(png)
+            if png is None:
                 raise TypeError("chart renderer did not return bytes")
             forecast_line = None
             if forecast is not None:
@@ -315,7 +372,7 @@ class AlertService:
                 except Exception:  # noqa: BLE001 — note is optional
                     forecast_line = None
             alert = build_alert(signal, instrument=instrument,
-                                mode=mode, chart_png=bytes(png),
+                                mode=mode, chart_png=png,
                                 forecast_note=forecast_line)
         except BaseException:
             self._rollback(identity, alert_id, prev_last)
@@ -325,36 +382,67 @@ class AlertService:
         # a sender that delivered is never duplicated by a retry.
         results: list[SendResult] = []
         dispatched: set[int] = set()
-        # Snapshot the alert's send-facing fields (tg5a aliasing):
-        # a sender mutating alert.text/chart/alert_id once made
-        # every later sender dispatch the mutated (owner-only or
-        # forged) content.  Restored before each sender.
-        _snap_text = alert.text
-        _snap_chart = bytes(alert.chart_png) \
-            if isinstance(alert.chart_png,
-                          (bytearray, memoryview)) else alert.chart_png
-        _snap_id = alert.alert_id
+        # Snapshot EVERY send-facing field (tg5a text/chart/id,
+        # tg6a the rest): a sender mutating alert.direction/
+        # instrument/score/factors once made every later sender
+        # dispatch the mutated (forged or owner-only) alert —
+        # the email subject and the telegram UNKNOWN gate read
+        # direction/instrument, not only the text.  Restored
+        # before each sender and at the end.
+        _fields = ("alert_id", "instrument", "mode", "direction",
+                   "kind", "score", "is_golden", "entry_ref",
+                   "entry_zone", "invalidation", "targets",
+                   "factors", "timestamp", "bar_index", "atr",
+                   "forecast_note", "chart_png", "text")
+        _snap = {}
+        for _name in _fields:
+            _value = getattr(alert, _name, None)
+            if _name in ("targets", "factors"):
+                _value = list(_value) \
+                    if isinstance(_value, (list, tuple)) else _value
+            elif _name == "chart_png":
+                _value = snapshot_bytes(_value)
+                if _value is None:
+                    _value = b""
+            elif _name in ("text", "alert_id", "instrument",
+                           "mode", "kind"):
+                _value = exact_str(_value)
+            _snap[_name] = _value
+
+        def _restore():
+            for _name, _value in _snap.items():
+                if _name in ("targets", "factors") and \
+                        isinstance(_value, list):
+                    _value = list(_value)
+                setattr(alert, _name, _value)
+
         # A senders attribute mutated to a string/dict/huge list
         # after construction must not flood dispatch: only a
-        # bounded list/tuple of senders dispatches at all.
+        # bounded exact list/tuple of senders dispatches at all.
         _senders = _safe_attr(self, "senders")
-        if not isinstance(_senders, (list, tuple)):
+        _sender_list = exact_sequence(_senders)
+        if _sender_list is None:
             results.append(SendResult(
                 "sender", False, "error",
                 "senders is not a list — nothing dispatched"))
+            _restore()
             alert.send_results = results
             return alert
-        for sender in list(_senders)[:_MAX_SENDERS]:
+        for sender in _sender_list[:_MAX_SENDERS]:
             if id(sender) in dispatched:
                 continue
             dispatched.add(id(sender))
-            alert.text = _snap_text
-            alert.chart_png = _snap_chart
-            alert.alert_id = _snap_id
+            _restore()
+            # Channel/mode read once per sender (tg6a): a
+            # flipping property must not report one channel on
+            # success and another on failure.
+            _channel = _sender_channel(sender)
+            _mode = single_line_text(
+                _safe_attr(sender, "mode"), "", 32)
             send = _safe_attr(sender, "send")
             if not callable(send):
                 results.append(SendResult(
-                    _sender_channel(sender), False, "error",
+                    _channel, False, "error",
                     "sender has no callable send(alert)"))
                 continue
             try:
@@ -365,18 +453,14 @@ class AlertService:
                 # a sender raising SystemExit (conc4b) blocked
                 # every later sender while the claim stayed
                 # recorded, so no retry could ever deliver.
-                mode_value = single_line_text(
-                    _safe_attr(sender, "mode"), "", 32)
                 results.append(SendResult(
-                    _sender_channel(sender), False,
-                    mode_value if mode_value in ("live", "outbox",
-                                                 "skill")
+                    _channel, False,
+                    _mode if _mode in ("live", "outbox", "skill")
                     else "error",
                     _exc_detail(exc)))
                 continue
-            results.append(_normalize_result(sender, result))
-        alert.text = _snap_text
-        alert.chart_png = _snap_chart
-        alert.alert_id = _snap_id
+            results.append(_normalize_result(sender, result,
+                                             _channel))
+        _restore()
         alert.send_results = results
         return alert

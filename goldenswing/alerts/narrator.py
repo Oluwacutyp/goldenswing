@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import numbers
 import re
+from fractions import Fraction
 
 # ---------------------------------------------------------------------------
 # Factor-string parsing.
@@ -91,15 +92,44 @@ def _search(pattern, text):
     return None
 
 
+def _exact_str(value):
+    if type(value) is str:
+        return value
+    if isinstance(value, str):
+        return str.__getitem__(value, slice(None))
+    return None
+
+
+def _exact_sequence(value):
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None)))
+    return None
+
+
 def _num(v) -> float | None:
     """Finite float for an honest int/float, else None.  Bool
     is not a measurement, a string never parses, a huge int
-    is unknown — never inf, never a crash."""
-    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+    is unknown — never inf, never a crash.  Stored value wins
+    (tg6a): a float subclass claiming score 88 over a stored
+    5, and a custom Real with no stored value, never narrate."""
+    if isinstance(v, bool):
         return None
     try:
-        f = float(v)
-    except (OverflowError, ValueError):
+        if isinstance(v, int):
+            f = float(int.__int__(v))
+        elif isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, Fraction):
+            f = (Fraction.numerator.fget(v)
+                 / Fraction.denominator.fget(v))
+        elif isinstance(v, numbers.Real) and \
+                type(v).__module__ == "numpy":
+            f = float(v)
+        else:
+            return None
+    except (OverflowError, ValueError, ZeroDivisionError):
         return None
     return f if math.isfinite(f) else None
 
@@ -220,10 +250,15 @@ def _set_group(f: _Facts, key: str, pairs) -> None:
 
 def _parse(factors) -> _Facts:
     f = _Facts()
-    if not isinstance(factors, (list, tuple)):
+    factors = _exact_sequence(factors)
+    if factors is None:
         return f
     for s in factors[:_MAX_FACTORS]:
-        if not isinstance(s, str) or len(s) > 500 or "\n" in s \
+        # Stored factor wins (tg6a): a str subclass whose
+        # slicing hides its stored negation ("no liquidity
+        # sweep...") once narrated the sweep as fact.
+        s = _exact_str(s)
+        if s is None or len(s) > 500 or "\n" in s \
                 or "\r" in s or "\x00" in s:
             continue
         m = _search(_SWEEP, s)
@@ -367,11 +402,21 @@ def _parse(factors) -> _Facts:
 
 
 def _get(ctx, *names, default=None):
-    """Duck-typed field access: Alert, GoldenSignal, or plain dict."""
+    """Duck-typed field access: Alert, GoldenSignal, or plain
+    dict.  Dict ctx is snapshotted to stored items first
+    (tg6a lying get/__contains__); duplicate exact keys read
+    as absent."""
     if isinstance(ctx, dict):
+        exact = {}
+        for key, item in dict.items(ctx):
+            exact_key = _exact_str(key) \
+                if isinstance(key, str) else key
+            if exact_key in exact:
+                return default
+            exact[exact_key] = item
         for n in names:
-            if n in ctx:
-                return ctx[n]
+            if n in exact:
+                return exact[n]
         return default
     for n in names:
         v = getattr(ctx, n, None)
@@ -403,8 +448,9 @@ def narrate(signal_ctx) -> str:
         # buyers/sellers-in-control story.
         if score is not None:
             has_evidence = True
-        if isinstance(factors, (list, tuple)) and any(
-                isinstance(x, str) and x.strip() for x in factors):
+        _factor_list = _exact_sequence(factors) or []
+        if any(_exact_str(x) is not None and _exact_str(x).strip()
+               for x in _factor_list):
             has_evidence = True
         if type(direction) is not int or direction not in (1, -1):
             raise ValueError("direction unknown")
@@ -532,9 +578,8 @@ def narrate(signal_ctx) -> str:
         # first leg only, honest finite number only: a string's
         # first character is not T1, and a junk T1 is never
         # promoted from T2.
-        t1 = _num(targets[0]) \
-            if isinstance(targets, (list, tuple)) and targets \
-            else None
+        _targets = _exact_sequence(targets) or []
+        t1 = _num(_targets[0]) if _targets else None
         if t1 is not None and not 0 < t1 <= _MAX_PRICE:
             t1 = None
         if f.room_atr is not None and t1 is not None:

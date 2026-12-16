@@ -8,7 +8,8 @@ import numbers
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
+from fractions import Fraction
 from types import SimpleNamespace
 
 from .narrator import narrate
@@ -33,13 +34,117 @@ MAX_FACTORS = 50
 MAX_CHART_BYTES = 20 * 1024 * 1024
 
 
-def finite_number(value) -> float | None:
-    """Exact finite real number or None (bool/str/bytes/huge refused)."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+def exact_str(value) -> str | None:
+    """The exact underlying str, else None (tg6a).
+
+    A str subclass whose __iter__/replace/strip lie claims one
+    text to classification while every later stage that reads
+    the stored value (json, socket, filesystem) sees another.
+    Classification and rendering must read the same characters:
+    extract the stored value once, at the boundary."""
+    if type(value) is str:
+        return value
+    if isinstance(value, str):
+        return str.__getitem__(value, slice(None))
+    return None
+
+
+def exact_sequence(value) -> list | None:
+    """Stored members of a list/tuple as an exact list, else
+    None.  A list subclass whose __iter__/__getitem__ lie hides
+    its stored members from validation while a later exact read
+    (or the dispatch leg) sees them."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None)))
+    return None
+
+
+def exact_dict(value) -> dict | None:
+    """Stored items of a dict as an exact dict with exact str
+    keys, else None.  A dict subclass whose get/__contains__
+    lie answers validation with claimed values over stored
+    ones; duplicate keys after exact extraction (a str-subclass
+    key stored as the same name) are a second contradictory
+    read and refuse the whole mapping."""
+    if not isinstance(value, dict):
+        return None
+    out: dict = {}
+    for key, item in dict.items(value):
+        exact_key = exact_str(key) if isinstance(key, str) else key
+        if exact_key in out:
+            return None
+        out[exact_key] = item
+    return out
+
+
+def snapshot_bytes(value, cap: int | None = None) -> bytes | None:
+    """Exact bytes snapshot of a bytes-like, else None.
+
+    Length is read from the buffer (memoryview nbytes), never
+    a lying __len__ on a bytes/bytearray subclass that claims
+    5 while storing megabytes past the cap; the copy also
+    freezes a mutable bytearray between legs."""
+    if not isinstance(value, (bytes, bytearray, memoryview)):
         return None
     try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
+        view = memoryview(value)
+        if cap is not None and view.nbytes > cap:
+            return None
+        return bytes(view)
+    except (ValueError, BufferError):
+        return None
+
+
+def exact_datetime(value) -> datetime | None:
+    """An exact datetime rebuilt from stored fields, else None.
+
+    A datetime subclass whose strftime/tzinfo/year lie renders
+    a claimed stamp over the stored one; the getset descriptors
+    read the stored fields."""
+    if not isinstance(value, datetime):
+        return None
+    try:
+        return datetime(
+            datetime.year.__get__(value),
+            datetime.month.__get__(value),
+            datetime.day.__get__(value),
+            datetime.hour.__get__(value),
+            datetime.minute.__get__(value),
+            datetime.second.__get__(value),
+            datetime.microsecond.__get__(value),
+            tzinfo=datetime.tzinfo.__get__(value),
+            fold=datetime.fold.__get__(value))
+    except Exception:  # noqa: BLE001 — junk stamp is unknown
+        return None
+
+
+def finite_number(value) -> float | None:
+    """Exact finite real number or None (bool/str/bytes/huge
+    refused).
+
+    Stored value wins (tg6a): a float subclass whose __float__
+    claims 90 over a stored 10 once forged a GOLDEN score;
+    a custom Real with no stored value at all is refused, as
+    is any __float__ claim.  numpy scalars (honest C values
+    from the detector) still read."""
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, Fraction):
+            out = (Fraction.numerator.fget(value)
+                   / Fraction.denominator.fget(value))
+        elif isinstance(value, numbers.Real) and \
+                type(value).__module__ == "numpy":
+            out = float(value)
+        else:
+            return None
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
         return None
     return out if math.isfinite(out) else None
 
@@ -66,13 +171,21 @@ def score_number(value) -> float | None:
 def exact_int(value) -> int | None:
     """Exact integer or None (bool/float/str refused, digit bombs
     past 1e18 refused before any str() of them)."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    if isinstance(value, bool):
         return None
     try:
         # Exact underlying value for int subclasses: a lying
         # __int__ once forged direction 0 into LONG (tg5a).
-        out = int.__int__(value) if isinstance(value, int) \
-            else int(value)
+        # A custom Integral has no stored value to extract —
+        # its __int__ claim is refused (tg6a); numpy integers
+        # are honest C values and still read.
+        if isinstance(value, int):
+            out = int.__int__(value)
+        elif isinstance(value, numbers.Integral) and \
+                type(value).__module__ == "numpy":
+            out = int(value)
+        else:
+            return None
     except (TypeError, ValueError, OverflowError):
         return None
     return out if abs(out) <= MAX_EXACT_INT else None
@@ -89,7 +202,8 @@ def single_line_text(value, default: str = "",
     """A str as one printable line: controls/surrogates/newlines
     become spaces and whitespace collapses.  Non-str is ``default``
     (never a repr of junk)."""
-    if not isinstance(value, str):
+    value = exact_str(value)
+    if value is None:
         return default
     cleaned = "".join(
         ch if ch.isprintable() else " " for ch in value)
@@ -110,7 +224,8 @@ def single_line_text(value, default: str = "",
 def clean_multiline_text(value, default: str = "") -> str:
     """Body text: newlines/tabs kept, other controls and lone
     surrogates dropped so the text always encodes as UTF-8."""
-    if not isinstance(value, str):
+    value = exact_str(value)
+    if value is None:
         return default
     # Line separators become line breaks and other non-printables
     # (C0/C1, bidi, lone surrogates) become spaces — dropping them
@@ -133,12 +248,14 @@ def safe_filename_component(value, fallback: str = "alert",
     hash suffix when truncation/emptying would collide identities."""
     lim = exact_int(max_len)
     lim = 100 if lim is None else max(1, min(lim, 200))
-    raw = value if isinstance(value, str) else (
-        str(value) if exact_int(value) is not None else "")
+    raw = exact_str(value)
+    if raw is None:
+        raw = str(exact_int(value)) \
+            if exact_int(value) is not None else ""
     # The fallback is confined too: "../../etc" as a fallback once
     # rode straight through as the component.
     safe_fallback = _SAFE_COMPONENT_RE.sub(
-        "_", fallback if isinstance(fallback, str) else ""
+        "_", exact_str(fallback) or ""
     ).strip("_-") or "alert"
     cleaned = _SAFE_COMPONENT_RE.sub("_", raw).strip("_-")
     if not cleaned:
@@ -272,20 +389,29 @@ def make_alert_id(instrument: str, bar_index: int, direction: int) -> str:
 def _timestamp_text(ts) -> str:
     """Aware datetimes convert to UTC and say so; naive datetimes
     render WITHOUT a UTC claim (their zone is unknown); epoch
-    numbers and strings are unknown — never dressed as a time."""
-    if not isinstance(ts, datetime):
+    numbers and strings are unknown — never dressed as a time.
+    Stored fields win over a subclass's strftime claim (tg6a);
+    the UTC conversion uses a validated exact offset, never a
+    tzinfo's unverifiable say-so."""
+    exact = exact_datetime(ts)
+    if exact is None:
         return "unknown time"
     try:
-        if ts.tzinfo is not None and ts.utcoffset() is not None:
-            return ts.astimezone(timezone.utc).strftime(
-                "%Y-%m-%d %H:%M UTC")
-        return ts.strftime("%Y-%m-%d %H:%M")
+        if exact.tzinfo is not None:
+            offset = exact.utcoffset()
+            if type(offset) is timedelta and \
+                    timedelta(hours=-24) < offset < timedelta(hours=24):
+                utc = exact.replace(tzinfo=None) - offset
+                return utc.strftime("%Y-%m-%d %H:%M UTC")
+            return exact.strftime("%Y-%m-%d %H:%M")
+        return exact.strftime("%Y-%m-%d %H:%M")
     except Exception:  # noqa: BLE001 — junk stamp is unknown
         return "unknown time"
 
 
 def _clean_factors(factors) -> list[str]:
-    if not isinstance(factors, (list, tuple)):
+    factors = exact_sequence(factors)
+    if factors is None:
         return []
     out = []
     for factor in factors[:MAX_FACTORS]:
@@ -332,8 +458,7 @@ def build_alert_text(a: Alert) -> str:
                 else None
         return f if (f > entry if side == 1 else f < entry) else None
 
-    zone = a.entry_zone if isinstance(
-        getattr(a, "entry_zone", None), (list, tuple)) else ()
+    zone = exact_sequence(getattr(a, "entry_zone", None)) or []
     zlo_v = price_number(zone[0]) if len(zone) >= 1 else None
     zhi_v = price_number(zone[1]) if len(zone) >= 2 else None
     if len(zone) != 2 or (zlo_v is not None and zhi_v is not None
@@ -361,8 +486,7 @@ def build_alert_text(a: Alert) -> str:
         "Stop (invalidation): "
         + (f"{stop_v:,.1f}" if stop_v is not None else "unknown"),
     ]
-    targets = a.targets if isinstance(
-        getattr(a, "targets", None), (list, tuple)) else []
+    targets = exact_sequence(getattr(a, "targets", None)) or []
     if targets:
         shown = []
         prev = None
@@ -434,7 +558,8 @@ def _require(signal, name):
 
 
 def _finite_list(value, name) -> list[float]:
-    if not isinstance(value, (list, tuple)):
+    value = exact_sequence(value)
+    if value is None:
         raise TypeError(f"signal {name} is not a list/tuple")
     out = []
     for item in value:
@@ -468,23 +593,23 @@ def build_alert(signal, *, instrument: str = "XAUUSD", mode: str = "swing",
     kind = single_line_text(_require(signal, "kind"), "", 64)
     if not kind:
         raise TypeError("signal kind is not a non-empty string")
-    zone_raw = _require(signal, "entry_zone")
-    if not isinstance(zone_raw, (list, tuple)) or len(zone_raw) != 2:
+    zone_raw = exact_sequence(_require(signal, "entry_zone"))
+    if zone_raw is None or len(zone_raw) != 2:
         raise TypeError("signal entry_zone is not a 2-item list/tuple")
     zone = _finite_list(zone_raw, "entry_zone")
     targets = _finite_list(_require(signal, "targets"), "targets")
-    factors_raw = _require(signal, "factors")
-    if not isinstance(factors_raw, (list, tuple)) or any(
-            not isinstance(f, str) for f in factors_raw):
+    factors_raw = exact_sequence(_require(signal, "factors"))
+    if factors_raw is None or any(
+            exact_str(f) is None for f in factors_raw):
         raise TypeError("signal factors is not a list/tuple of strings")
     if len(targets) > MAX_TARGETS:
         raise ValueError(f"signal targets exceed {MAX_TARGETS} legs")
     if len(factors_raw) > MAX_FACTORS:
         raise ValueError(f"signal factors exceed {MAX_FACTORS}")
-    if not isinstance(chart_png, (bytes, bytearray, memoryview)):
-        raise TypeError("chart_png is not bytes")
-    if len(chart_png) > MAX_CHART_BYTES:
-        raise ValueError("chart_png exceeds the chart size cap")
+    chart_bytes = snapshot_bytes(chart_png, MAX_CHART_BYTES)
+    if chart_bytes is None:
+        raise TypeError(
+            "chart_png is not bytes within the chart size cap")
     direction = direction_value(_require(signal, "direction"))
     if direction is None:
         raise ValueError("signal direction is not exactly +/-1")
@@ -531,7 +656,7 @@ def build_alert(signal, *, instrument: str = "XAUUSD", mode: str = "swing",
         bar_index=index,
         atr=atr if atr is not None and atr > 0 else float("nan"),
         forecast_note=single_line_text(forecast_note, "", 1000) or None,
-        chart_png=bytes(chart_png),
+        chart_png=chart_bytes,
     )
     a.text = build_alert_text(a)
     return a

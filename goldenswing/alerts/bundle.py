@@ -33,11 +33,19 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import numbers
 import re
 import time
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
+
+from .model import (
+    exact_dict,
+    exact_int,
+    exact_sequence,
+    exact_str,
+    finite_number,
+    snapshot_bytes,
+)
 
 #: Contract constants — mirrored from Devon's BUNDLE_FORMAT /
 #: BUNDLE_FORMAT_VERSION / BUNDLE_MANIFEST_NAME (archives.py).
@@ -63,7 +71,11 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
     """A confined archive member name or a clean refusal: no
     traversal, absolute paths, backslashes, empty/dot components,
     controls/surrogates, or the reserved contract manifest name."""
-    if not isinstance(name, str) or not name:
+    # Stored name wins (tg6a): a str subclass whose split/
+    # removesuffix claim "clean.txt" over a stored traversal
+    # once rode into the manifest (and the archive) stored.
+    name = exact_str(name)
+    if not name:
         raise TypeError("bundle member name is not a non-empty string")
     if len(name) > _MAX_NAME_LEN:
         raise ValueError("bundle member name is too long")
@@ -107,7 +119,8 @@ def _validate_member_name(name, is_dir: bool = False) -> str:
 
 
 def _validate_text(value, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
+    value = exact_str(value)
+    if value is None or not value.strip():
         raise TypeError(f"bundle {field} is not a non-empty string")
     if len(value) > _MAX_TEXT_LEN:
         raise ValueError(f"bundle {field} exceeds {_MAX_TEXT_LEN} chars")
@@ -116,15 +129,29 @@ def _validate_text(value, field: str) -> str:
     return value
 
 
+def _exact_path(value) -> Path | None:
+    """Exact Path / exact str path, else None (tg6a): a Path
+    subclass whose is_symlink/__str__ lie once hashed a symlink
+    target outside the bundle while claiming a clean file."""
+    if type(value) in (Path, PosixPath, WindowsPath):
+        return value if str(value).strip() else None
+    text = exact_str(value)
+    if text is not None and text.strip():
+        return Path(text)
+    return None
+
+
 def sha256_bytes(data: bytes) -> str:
-    if not isinstance(data, (bytes, bytearray, memoryview)):
+    data = snapshot_bytes(data)
+    if data is None:
         raise TypeError("sha256_bytes data is not bytes")
-    return hashlib.sha256(bytes(data)).hexdigest()
+    return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: str | Path) -> str:
     """Streaming SHA-256 of a file — the contract's one hash."""
-    if not isinstance(path, (str, Path)) or not str(path).strip():
+    path = _exact_path(path)
+    if path is None:
         raise TypeError("sha256_file path is not a usable path")
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -143,12 +170,13 @@ def member_entry(name: str, *, size: int, sha256: str,
     if not isinstance(is_dir, bool):
         raise TypeError("bundle member is_dir is not a bool")
     name = _validate_member_name(name, is_dir)
-    if isinstance(size, bool) or not isinstance(size, numbers.Integral):
+    size = exact_int(size)
+    if size is None:
         raise TypeError("bundle member size is not an exact integer")
-    size = int(size)
     if size < 0 or size > 10 ** 18:
         raise ValueError("bundle member size is out of bounds")
-    if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+    sha256 = exact_str(sha256)
+    if sha256 is None or not _SHA256_RE.match(sha256):
         raise ValueError("bundle member sha256 is not a 64-hex digest")
     if is_dir and (size != 0 or sha256.lower() != _EMPTY_SHA256):
         raise ValueError(
@@ -159,17 +187,17 @@ def member_entry(name: str, *, size: int, sha256: str,
 
 def bytes_member(name: str, data: bytes) -> dict:
     """Member entry for bytes about to be written to the archive."""
-    if not isinstance(data, (bytes, bytearray, memoryview)):
+    data = snapshot_bytes(data)
+    if data is None:
         raise TypeError("bytes_member data is not bytes")
-    data = bytes(data)
     return member_entry(name, size=len(data), sha256=sha256_bytes(data))
 
 
 def file_member(name: str, path: str | Path) -> dict:
     """Member entry for a file about to be written to the archive."""
-    if not isinstance(path, (str, Path)) or not str(path).strip():
+    p = _exact_path(path)
+    if p is None:
         raise TypeError("file_member path is not a usable path")
-    p = Path(path)
     if p.is_symlink() or not p.is_file():
         raise ValueError(f"file_member path {p} is not a regular file")
     # Size and hash from ONE read: stat-then-hash recorded a size
@@ -193,30 +221,32 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     Junk shapes, duplicate names and the reserved manifest name
     are refused cleanly; ``created_at`` must be finite."""
     created_by = _validate_text(created_by, "created_by")
-    if not isinstance(kind, str) or len(kind) > _MAX_TEXT_LEN or any(
+    kind = exact_str(kind)
+    if kind is None or len(kind) > _MAX_TEXT_LEN or any(
             not ch.isprintable() for ch in kind):
         raise TypeError("bundle kind is not clean text")
     if created_at is None:
         created = time.time()
     else:
-        if isinstance(created_at, bool) or not isinstance(
-                created_at, numbers.Real):
+        created = finite_number(created_at)
+        if created is None:
             raise TypeError("bundle created_at is not a number")
-        try:
-            created = float(created_at)
-        except OverflowError:
-            raise ValueError(
-                "bundle created_at is not finite") from None
         if not math.isfinite(created) or not (
                 0.0 <= created <= _MAX_CREATED_AT):
             raise ValueError("bundle created_at is out of bounds")
     if members is None or isinstance(members, (str, bytes, dict)):
         raise TypeError("bundle members is not an iterable of dicts")
-    try:
-        member_list = list(members)
-    except TypeError:
-        raise TypeError(
-            "bundle members is not an iterable of dicts") from None
+    member_list = exact_sequence(members)
+    if member_list is None:
+        try:
+            member_list = []
+            for member in members:
+                member_list.append(member)
+                if len(member_list) > _MAX_MEMBERS:
+                    break
+        except TypeError:
+            raise TypeError(
+                "bundle members is not an iterable of dicts") from None
     if len(member_list) > _MAX_MEMBERS:
         raise ValueError(f"bundle members exceed {_MAX_MEMBERS}")
     entries = []
@@ -224,8 +254,12 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     file_paths: set[str] = set()
     prefixes: set[str] = set()
     for member in member_list:
-        if not isinstance(member, dict):
-            raise TypeError("bundle member is not a dict")
+        # Stored items win (tg6a): a dict subclass whose
+        # __getitem__ claims a clean member over a stored
+        # traversal; duplicate exact keys refuse outright.
+        member = exact_dict(member)
+        if member is None:
+            raise TypeError("bundle member is not a clean dict")
         if not {"name", "size", "sha256"} <= set(member):
             raise ValueError(
                 "bundle member lacks name/size/sha256")

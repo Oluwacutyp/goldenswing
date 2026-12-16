@@ -14,7 +14,17 @@ from datetime import date, datetime, timezone
 
 from ..live.market_hours import trading_day
 from ..live.preflight import _respelled_keys
-from .model import MAX_MONEY, MAX_R, bounded_number, exact_int, single_line_text
+from .model import (
+    MAX_MONEY,
+    MAX_R,
+    bounded_number,
+    exact_datetime,
+    exact_dict,
+    exact_int,
+    exact_sequence,
+    exact_str,
+    single_line_text,
+)
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MAX_RECORDS = 200_000
@@ -36,10 +46,13 @@ def _day_of(rec: dict) -> str | None:
     # strings are unknown.
     for key in ("ts", "timestamp"):
         ts = rec.get(key)
-        if isinstance(ts, datetime):
-            parsed = ts
-        elif isinstance(ts, str) and ts and (
-                "T" in ts or " " in ts.strip()):
+        exact_ts = exact_datetime(ts)
+        ts_text = exact_str(ts)
+        if exact_ts is not None:
+            parsed = exact_ts
+        elif ts_text is not None and ts_text and (
+                "T" in ts_text or " " in ts_text.strip()):
+            ts = ts_text
             # A date-only stamp has no time; midnight would be a
             # fabricated bucket.  Datetime strings only.
             try:
@@ -93,8 +106,9 @@ def build_daily_summary(*, day: str | None = None,
     if day is None:
         day = current.isoformat() if current is not None else None
         day_unknown = day is None
-    elif isinstance(day, str) and _DAY_RE.match(day.strip()):
-        day = day.strip()
+    elif exact_str(day) is not None and \
+            _DAY_RE.match(exact_str(day).strip()):
+        day = exact_str(day).strip()
         try:
             parsed_day = date.fromisoformat(day)
         except ValueError:
@@ -114,16 +128,45 @@ def build_daily_summary(*, day: str | None = None,
         record_list = []
         records_known = False
     else:
-        try:
-            record_list = []
-            for rec in records:
-                record_list.append(rec)
-                if len(record_list) > _MAX_RECORDS:
-                    records_known = False   # truncated: undercount
-                    break
-        except Exception:  # noqa: BLE001 — torn journal is unknown
-            record_list = []
-            records_known = False
+        # Stored members win (tg6a): a list subclass whose
+        # __iter__ claims an empty journal over stored closes
+        # fabricated a zero day.
+        record_list = exact_sequence(records)
+        if record_list is not None:
+            if len(record_list) > _MAX_RECORDS:
+                record_list = record_list[:_MAX_RECORDS + 1]
+                records_known = False
+        else:
+            try:
+                record_list = []
+                for rec in records:
+                    record_list.append(rec)
+                    if len(record_list) > _MAX_RECORDS:
+                        records_known = False
+                        break
+            except Exception:  # noqa: BLE001 — torn journal
+                record_list = []
+                records_known = False
+    # Stored record items win (tg6a): a dict subclass whose get
+    # claims +500 over a stored -500 close, and duplicate exact
+    # keys, make the day unknown — never a fabricated net.
+    _snapshot = []
+    for rec in record_list:
+        if isinstance(rec, dict):
+            exact_rec = exact_dict(rec)
+            if exact_rec is None:
+                records_known = False
+                exact_rec = {}
+            # Known field VALUES exact too: a type str subclass
+            # whose __eq__ claims "close" over a stored "open"
+            # must classify as stored.
+            for _field in ("type", "alert_id"):
+                if isinstance(exact_rec.get(_field), str):
+                    exact_rec[_field] = exact_str(exact_rec[_field])
+            _snapshot.append(exact_rec)
+        else:
+            _snapshot.append(rec)
+    record_list = _snapshot
     if records_known and any(
             _respelled_keys(r, ("type", "ts", "timestamp",
                                 "alert_id", "pnl_money",
@@ -141,9 +184,14 @@ def build_daily_summary(*, day: str | None = None,
     for r in record_list:
         if isinstance(r, dict):
             aid = r.get("alert_id")
-            if isinstance(aid, (str, int)) \
-                    and not isinstance(aid, bool) and str(aid):
-                key = (str(r.get("type")), str(aid))
+            if isinstance(aid, str):
+                aid = exact_str(aid)
+            elif isinstance(aid, int) and not isinstance(aid, bool):
+                aid = exact_int(aid)
+            else:
+                aid = None
+            if aid is not None and str(aid):
+                key = (exact_str(r.get("type")), str(aid))
                 if key in seen_ids:
                     continue
                 seen_ids.add(key)
