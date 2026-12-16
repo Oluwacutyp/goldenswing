@@ -222,8 +222,15 @@ def _frame_key(tf, df):
     # Content identity seam: index, time-column dtype (tz) and
     # OHLC values.  The old hand hash missed the tz, so a naive
     # and an aware frame with the same wall stamps collided.
-    key = frame_content_key(
-        df, columns=("time", "open", "high", "low", "close"))
+    # perf15: tick_volume rides the key when present — setup
+    # collectors read it off _F.df (vwap/poc/obv), so a
+    # volume-only revision serving the cached _F was stale
+    # volume under a fresh-looking frame.
+    cols = ("time", "open", "high", "low", "close") + (
+        ("tick_volume",)
+        if isinstance(df, pd.DataFrame)
+        and "tick_volume" in df.columns else ())
+    key = frame_content_key(df, columns=cols)
     return (tf, key) if key is not None else None
 
 
@@ -233,9 +240,14 @@ def _cached(key, build):
     # key[1] is the (tf, content-hash) pair from _frame_key
     hit = _PREP_CACHE.get(key)
     if hit is not None:
+        # perf15 LRU: refresh recency; the old clear-all at
+        # capacity evicted every warm frame/setup at once and
+        # the next close rebuilt them all (cache thrash cliff
+        # on the M1 clock, where each close mints new keys).
+        _PREP_CACHE[key] = _PREP_CACHE.pop(key)
         return hit
     if len(_PREP_CACHE) >= _PREP_CACHE_MAX:
-        _PREP_CACHE.clear()
+        _PREP_CACHE.pop(next(iter(_PREP_CACHE)))
     val = build()
     _PREP_CACHE[key] = val
     return val
@@ -495,14 +507,55 @@ def sweep_reversal_setups(h1: _F):
     return out
 
 
-def indicator_setups(m15: _F, shape: str):
+def _wma_series(x, n):
+    """Weighted moving average, weights 1..n (perf15 stride
+    dot; same math as rolling(n).apply(dot(v, w)/w.sum()) —
+    NaN in a window poisons exactly that window)."""
+    w = np.arange(1, n + 1, dtype=float)
+    x = np.asarray(x, dtype=float)
+    out = np.full(len(x), np.nan)
+    if len(x) >= n:
+        out[n - 1:] = np.lib.stride_tricks \
+            .sliding_window_view(x, n) @ w / w.sum()
+        # pandas rolling reads an inf-bearing window as NaN,
+        # not inf — match it exactly.
+        inf_win = np.lib.stride_tricks.sliding_window_view(
+            np.isinf(x), n).any(axis=1)
+        out[n - 1:][inf_win] = np.nan
+    return out
+
+
+def _mean_deviation(x, n):
+    """Rolling mean absolute deviation (perf15 stride form of
+    rolling(n).apply(mean(abs(v - mean(v)))))."""
+    x = np.asarray(x, dtype=float)
+    out = np.full(len(x), np.nan)
+    if len(x) >= n:
+        win = np.lib.stride_tricks.sliding_window_view(x, n)
+        out[n - 1:] = np.mean(
+            np.abs(win - win.mean(axis=1, keepdims=True)),
+            axis=1)
+    return out
+
+
+def _indicator_setups_uncached(m15: _F, shape: str):
     """M15 indicator setups (indicators lane, exact measured
-    definitions of scripts/indicator_variants.py)."""
+    definitions of scripts/indicator_variants.py).
+
+    perf15: only the requested shape's indicator is computed.
+    Every earner used to compute all ~23 indicators (0.11s on
+    a live 3000-bar M15 frame) on every scan — the M1-close
+    earners paid it every minute for a frame that changes
+    every 15.  Formulas unchanged; a shape-irrelevant junk
+    column (e.g. text tick_volume for keltner) no longer
+    kills the earner."""
+
     if not _frame_sound(m15):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
-    r = _rsi14(c)
+    if shape in ("rsi_cross", "rsi_50"):
+        r = _rsi14(c)
     out = []
     def add(i, d, stop=None):
         stop = c[i] - d * atr[i] if stop is None else stop
@@ -512,117 +565,143 @@ def indicator_setups(m15: _F, shape: str):
             return
         out.append((m15.end[i], d,
                     float(stop), float(c[i])))
-    hh = pd.Series(h).rolling(14).max()
-    ll = pd.Series(lo).rolling(14).min()
-    stoch = ((pd.Series(c) - ll)
-             / (hh - ll).replace(0, np.nan) * 100
-             ).rolling(3).mean().to_numpy()
-    tp = (h + lo + c) / 3
-    sma_tp = pd.Series(tp).rolling(20).mean()
-    md = pd.Series(tp).rolling(20).apply(
-        lambda x: np.mean(np.abs(x - x.mean())), raw=True)
-    cci = ((pd.Series(tp) - sma_tp)
-           / (0.015 * md.replace(0, np.nan))).to_numpy()
-    vol = m15.df["tick_volume"].to_numpy(float) \
-        if "tick_volume" in m15.df else np.ones(len(c))
-    day = pd.DatetimeIndex(m15.df["time"]).floor("D")
-    vwap = (pd.Series(tp * vol).groupby(day).cumsum().to_numpy()
-            / pd.Series(vol).groupby(day).cumsum().to_numpy())
-    ema20 = pd.Series(c).ewm(span=20, adjust=False).mean().to_numpy()
-    bb_mid = pd.Series(c).rolling(20).mean()
-    bb_sd = pd.Series(c).rolling(20).std()
-    bb_up = (bb_mid + 2 * bb_sd).to_numpy()
-    bb_lo = (bb_mid - 2 * bb_sd).to_numpy()
-    width = (bb_up - bb_lo) / np.maximum(bb_mid.to_numpy(), 1e-9)
-    width_pct = pd.Series(width).rolling(100).rank(
-        pct=True).to_numpy()
-    up_m = np.diff(h, prepend=h[0])
-    dn_m = -np.diff(lo, prepend=lo[0])
-    plus = np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0)
-    minus = np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0)
-    def wilder(x):
-        return pd.Series(x).ewm(alpha=1 / 14,
+    if shape == "stoch_cross":
+        hh = pd.Series(h).rolling(14).max()
+        ll = pd.Series(lo).rolling(14).min()
+        stoch = ((pd.Series(c) - ll)
+                 / (hh - ll).replace(0, np.nan) * 100
+                 ).rolling(3).mean().to_numpy()
+    if shape in ("cci_cross", "vwap_reclaim"):
+        tp = (h + lo + c) / 3
+    if shape == "cci_cross":
+        sma_tp = pd.Series(tp).rolling(20).mean()
+        # perf15: stride-window mean deviation, same math as
+        # rolling(20).apply(mean(abs(x-mean))) without the
+        # per-window Python callback.
+        md = pd.Series(_mean_deviation(tp, 20))
+        cci = ((pd.Series(tp) - sma_tp)
+               / (0.015 * md.replace(0, np.nan))).to_numpy()
+    if shape in ("vwap_reclaim", "poc_reclaim", "obv_ema"):
+        vol = m15.df["tick_volume"].to_numpy(float) \
+            if "tick_volume" in m15.df else np.ones(len(c))
+    if shape in ("vwap_reclaim", "pivot_reclaim"):
+        day = pd.DatetimeIndex(m15.df["time"]).floor("D")
+    if shape == "vwap_reclaim":
+        vwap = (pd.Series(tp * vol).groupby(day).cumsum().to_numpy()
+                / pd.Series(vol).groupby(day).cumsum().to_numpy())
+    if shape in ("keltner_break", "adx_trend_pullback"):
+        ema20 = pd.Series(c).ewm(span=20, adjust=False).mean().to_numpy()
+    if shape in ("bb_squeeze_break", "bb_reversion"):
+        bb_mid = pd.Series(c).rolling(20).mean()
+        bb_sd = pd.Series(c).rolling(20).std()
+        bb_up = (bb_mid + 2 * bb_sd).to_numpy()
+        bb_lo = (bb_mid - 2 * bb_sd).to_numpy()
+    if shape == "bb_squeeze_break":
+        width = (bb_up - bb_lo) / np.maximum(bb_mid.to_numpy(), 1e-9)
+        width_pct = pd.Series(width).rolling(100).rank(
+            pct=True).to_numpy()
+    if shape == "adx_trend_pullback":
+        up_m = np.diff(h, prepend=h[0])
+        dn_m = -np.diff(lo, prepend=lo[0])
+        plus = np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0)
+        minus = np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0)
+        def wilder(x):
+            return pd.Series(x).ewm(alpha=1 / 14,
+                                    adjust=False).mean().to_numpy()
+        pdi = 100 * wilder(plus) / np.maximum(atr, 1e-9)
+        mdi = 100 * wilder(minus) / np.maximum(atr, 1e-9)
+        dx = 100 * np.abs(pdi - mdi) / np.maximum(pdi + mdi, 1e-9)
+        adx = pd.Series(dx).ewm(alpha=1 / 14,
                                 adjust=False).mean().to_numpy()
-    pdi = 100 * wilder(plus) / np.maximum(atr, 1e-9)
-    mdi = 100 * wilder(minus) / np.maximum(atr, 1e-9)
-    dx = 100 * np.abs(pdi - mdi) / np.maximum(pdi + mdi, 1e-9)
-    adx = pd.Series(dx).ewm(alpha=1 / 14,
-                            adjust=False).mean().to_numpy()
-    don_h = pd.Series(h).rolling(20).max().shift(1).to_numpy()
-    don_l = pd.Series(lo).rolling(20).min().shift(1).to_numpy()
+    if shape == "donchian_break":
+        don_h = pd.Series(h).rolling(20).max().shift(1).to_numpy()
+        don_l = pd.Series(lo).rolling(20).min().shift(1).to_numpy()
     # indicator-depth round 2 shapes (exact definitions of
     # scripts/indicator2_variants.py)
     def _ema(x, span):
         return pd.Series(x).ewm(span=span, adjust=False).mean().to_numpy()
-    def _wma(x, n):
-        w = np.arange(1, n + 1, dtype=float)
-        return pd.Series(x).rolling(n).apply(
-            lambda v: np.dot(v, w) / w.sum(), raw=True).to_numpy()
-    atr10 = atr_series(h, lo, c, period=10) \
-        if "period" in atr_series.__code__.co_varnames else atr
-    hl2 = (h + lo) / 2
-    up_band, lo_band = hl2 + 3 * atr10, hl2 - 3 * atr10
-    st_dir = np.ones(len(c), dtype=int)
-    fu, fl = up_band.copy(), lo_band.copy()
-    for i in range(1, len(c)):
-        fu[i] = up_band[i] if (up_band[i] < fu[i - 1]
-                               or c[i - 1] > fu[i - 1]) else fu[i - 1]
-        fl[i] = lo_band[i] if (lo_band[i] > fl[i - 1]
-                               or c[i - 1] < fl[i - 1]) else fl[i - 1]
-        st_dir[i] = 1 if c[i] > fu[i - 1] else (
-            -1 if c[i] < fl[i - 1] else st_dir[i - 1])
-    ema9, ema21 = _ema(c, 9), _ema(c, 21)
-    hh14 = pd.Series(h).rolling(14).max().to_numpy()
-    ll14 = pd.Series(lo).rolling(14).min().to_numpy()
-    willr = -100 * (hh14 - c) / np.maximum(hh14 - ll14, 1e-12)
-    aroon_up = np.full(len(c), np.nan)
-    aroon_dn = np.full(len(c), np.nan)
-    for i in range(25, len(c)):
-        aroon_up[i] = 100 * (25 - (25 - np.argmax(h[i - 25:i + 1]))) / 25
-        aroon_dn[i] = 100 * (25 - (25 - np.argmin(lo[i - 25:i + 1]))) / 25
-    sar = np.full(len(c), np.nan)
-    sar_dir = np.ones(len(c), dtype=int)
-    if len(c) > 2:
-        sar[1] = lo[0]
-        ep, af = h[1], 0.02
-        for i in range(2, len(c)):
-            prev = sar[i - 1] + af * (ep - sar[i - 1])
-            if sar_dir[i - 1] > 0:
-                prev = min(prev, lo[i - 1], lo[i - 2])
-                if lo[i] < prev:
-                    sar_dir[i], sar[i], ep, af = -1, ep, lo[i], 0.02
+    _wma = _wma_series
+    if shape == "supertrend_flip":
+        atr10 = atr_series(h, lo, c, period=10) \
+            if "period" in atr_series.__code__.co_varnames else atr
+    if shape in ("supertrend_flip", "ao_zero"):
+        hl2 = (h + lo) / 2
+    if shape == "supertrend_flip":
+        up_band, lo_band = hl2 + 3 * atr10, hl2 - 3 * atr10
+        st_dir = np.ones(len(c), dtype=int)
+        fu, fl = up_band.copy(), lo_band.copy()
+        for i in range(1, len(c)):
+            fu[i] = up_band[i] if (up_band[i] < fu[i - 1]
+                                   or c[i - 1] > fu[i - 1]) else fu[i - 1]
+            fl[i] = lo_band[i] if (lo_band[i] > fl[i - 1]
+                                   or c[i - 1] < fl[i - 1]) else fl[i - 1]
+            st_dir[i] = 1 if c[i] > fu[i - 1] else (
+                -1 if c[i] < fl[i - 1] else st_dir[i - 1])
+    if shape == "ema_cross_9_21":
+        ema9, ema21 = _ema(c, 9), _ema(c, 21)
+    if shape == "williams_r":
+        hh14 = pd.Series(h).rolling(14).max().to_numpy()
+        ll14 = pd.Series(lo).rolling(14).min().to_numpy()
+        willr = -100 * (hh14 - c) / np.maximum(hh14 - ll14, 1e-12)
+    if shape == "aroon_cross":
+        aroon_up = np.full(len(c), np.nan)
+        aroon_dn = np.full(len(c), np.nan)
+        for i in range(25, len(c)):
+            aroon_up[i] = 100 * (25 - (25 - np.argmax(h[i - 25:i + 1]))) / 25
+            aroon_dn[i] = 100 * (25 - (25 - np.argmin(lo[i - 25:i + 1]))) / 25
+    if shape == "sar_flip":
+        sar = np.full(len(c), np.nan)
+        sar_dir = np.ones(len(c), dtype=int)
+        if len(c) > 2:
+            sar[1] = lo[0]
+            ep, af = h[1], 0.02
+            for i in range(2, len(c)):
+                prev = sar[i - 1] + af * (ep - sar[i - 1])
+                if sar_dir[i - 1] > 0:
+                    prev = min(prev, lo[i - 1], lo[i - 2])
+                    if lo[i] < prev:
+                        sar_dir[i], sar[i], ep, af = -1, ep, lo[i], 0.02
+                    else:
+                        sar_dir[i], sar[i] = 1, prev
+                        if h[i] > ep:
+                            ep, af = h[i], min(af + 0.02, 0.2)
                 else:
-                    sar_dir[i], sar[i] = 1, prev
-                    if h[i] > ep:
-                        ep, af = h[i], min(af + 0.02, 0.2)
-            else:
-                prev = max(prev, h[i - 1], h[i - 2])
-                if h[i] > prev:
-                    sar_dir[i], sar[i], ep, af = 1, ep, h[i], 0.02
-                else:
-                    sar_dir[i], sar[i] = -1, prev
-                    if lo[i] < ep:
-                        ep, af = lo[i], min(af + 0.02, 0.2)
-    hma = _wma(2 * _wma(c, 10) - _wma(c, 20), 4)
-    roc = np.full(len(c), np.nan)
-    roc[14:] = (c[14:] / np.maximum(c[:-14], 1e-12) - 1) * 100
-    mom = np.diff(c, prepend=c[0])
-    tsi = 100 * _ema(_ema(mom, 25), 13) / np.maximum(
-        _ema(_ema(np.abs(mom), 25), 13), 1e-12)
-    tsi_sig = _ema(tsi, 7)
-    ao = (pd.Series(hl2).rolling(5).mean()
-          - pd.Series(hl2).rolling(34).mean()).to_numpy()
-    macd_line = _ema(c, 12) - _ema(c, 26)
-    macd_hist = macd_line - _ema(macd_line, 9)
-    pctb = ((pd.Series(c) - (bb_mid - 2 * bb_sd))
-            / np.maximum(4 * bb_sd, 1e-12)).to_numpy()
-    dfd = pd.DataFrame({"day": day, "h": h, "lo": lo, "c": c})
-    daily = dfd.groupby("day").agg(hh=("h", "max"), ll=("lo", "min"),
-                                   cc=("c", "last"))
-    pivot = day.map(((daily.hh + daily.ll + daily.cc) / 3)
-                    .shift(1)).to_numpy(float)
-    obv = np.cumsum(np.sign(mom) * vol)
-    obv_ema = _ema(obv, 20)
+                    prev = max(prev, h[i - 1], h[i - 2])
+                    if h[i] > prev:
+                        sar_dir[i], sar[i], ep, af = 1, ep, h[i], 0.02
+                    else:
+                        sar_dir[i], sar[i] = -1, prev
+                        if lo[i] < ep:
+                            ep, af = lo[i], min(af + 0.02, 0.2)
+    if shape == "hull_slope":
+        hma = _wma(2 * _wma(c, 10) - _wma(c, 20), 4)
+    if shape == "roc_zero":
+        roc = np.full(len(c), np.nan)
+        roc[14:] = (c[14:] / np.maximum(c[:-14], 1e-12) - 1) * 100
+    if shape in ("tsi_cross", "obv_ema"):
+        mom = np.diff(c, prepend=c[0])
+    if shape == "tsi_cross":
+        tsi = 100 * _ema(_ema(mom, 25), 13) / np.maximum(
+            _ema(_ema(np.abs(mom), 25), 13), 1e-12)
+        tsi_sig = _ema(tsi, 7)
+    if shape == "ao_zero":
+        ao = (pd.Series(hl2).rolling(5).mean()
+              - pd.Series(hl2).rolling(34).mean()).to_numpy()
+    if shape == "macd_hist_flip":
+        macd_line = _ema(c, 12) - _ema(c, 26)
+        macd_hist = macd_line - _ema(macd_line, 9)
+    if shape == "bb_reversion":
+        pctb = ((pd.Series(c) - (bb_mid - 2 * bb_sd))
+                / np.maximum(4 * bb_sd, 1e-12)).to_numpy()
+    if shape == "pivot_reclaim":
+        dfd = pd.DataFrame({"day": day, "h": h, "lo": lo, "c": c})
+        daily = dfd.groupby("day").agg(hh=("h", "max"), ll=("lo", "min"),
+                                       cc=("c", "last"))
+        pivot = day.map(((daily.hh + daily.ll + daily.cc) / 3)
+                        .shift(1)).to_numpy(float)
+    if shape == "obv_ema":
+        obv = np.cumsum(np.sign(mom) * vol)
+        obv_ema = _ema(obv, 20)
     poc = np.full(len(c), np.nan)
     if shape == "poc_reclaim":
         for i in range(200, len(c)):
@@ -760,7 +839,27 @@ def indicator_setups(m15: _F, shape: str):
     return out
 
 
-def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
+def indicator_setups(m15: _F, shape: str):
+    """Cached by exact frame content (perf15): the M15 setup
+    frame is unchanged across 14 of 15 M1 closes and across
+    every M5-clock earner sharing the shape, so the collector
+    runs once per M15 close, not once per scan.  tick_volume
+    rides the key when present (vwap/poc/obv read it); an
+    unhashable frame computes fresh, never a shared fallback.
+    Callers get a copy — mutating the returned list cannot
+    poison the cache."""
+    if not _frame_sound(m15):
+        return []
+    fk = _frame_key(m15.tf, m15.df)
+    if fk is None:
+        return _indicator_setups_uncached(m15, shape)
+    hit = _cached(("ind", fk, shape),
+                  lambda: _indicator_setups_uncached(m15, shape))
+    return list(hit)
+
+
+def _candle_setups_uncached(f: _F, pattern: str,
+                            ha_candles: bool = False):
     """Candlestick-pattern setups (candle-hier lane 2026-12-12,
     predeclared in scripts/candle_hier_variants.py): taxonomy
     pattern completing on the setup frame, direction from the
@@ -802,6 +901,21 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
             # a NaN stop into geometry/risk
         out.append((f.end[i], int(d), stop, float(f.c[i])))
     return out
+
+
+def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
+    """Cached by exact frame content (perf15, same seam as
+    indicator_setups): taxonomy scan + ATR + stop derivation
+    run once per setup-frame close, not once per scan clock.
+    Copy out, unhashable computes fresh."""
+    if not _frame_sound(f):
+        return []
+    fk = _frame_key(f.tf, f.df)
+    if fk is None:
+        return _candle_setups_uncached(f, pattern, ha_candles)
+    return list(_cached(
+        ("candle_setups", fk, pattern, bool(ha_candles)),
+        lambda: _candle_setups_uncached(f, pattern, ha_candles)))
 
 
 class _HierarchyBase(Playbook):
