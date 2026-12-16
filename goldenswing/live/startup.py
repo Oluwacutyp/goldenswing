@@ -110,7 +110,9 @@ class InitReport:
 
 def _raw_open_gap(gap_tracker):
     state = getattr(gap_tracker, "_state", None)
-    if not isinstance(state, dict):
+    # Exact dict only: a dict subclass can answer .get with a
+    # forged open gap over its stored None (modes6c).
+    if type(state) is not dict:
         return None
     return state.get("open_gap")
 
@@ -130,10 +132,10 @@ def align_gap_sidecars(gap_tracker: GapTracker,
     escalation math and recovery windows to nonsense.
     """
     open_gap = _raw_open_gap(gap_tracker)
-    if not isinstance(open_gap, dict):
+    if type(open_gap) is not dict:
         return None
     raw = open_gap.get("started_at")
-    if not isinstance(raw, str) or not raw.strip():
+    if type(raw) is not str or not raw.strip():
         return None
     try:
         started = datetime.fromisoformat(
@@ -147,6 +149,11 @@ def align_gap_sidecars(gap_tracker: GapTracker,
     elif now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     if started > now + timedelta(seconds=300):
+        return None
+    if started.year < 2025:
+        # Ancient stamp (2020) is a torn/forged sidecar, not
+        # a gap: trusting it backdated escalation/recovery
+        # windows years into nonsense (modes6c).
         return None
     return open_gap
 
@@ -162,6 +169,9 @@ def _backdated_gap_start(health, now: datetime) -> datetime:
     if isinstance(raw, bool) or not isinstance(raw, int):
         bars = 1
     else:
+        # Stored value only: an int subclass lying in its
+        # comparisons read 100000 missing bars as 1 (modes6c).
+        raw = int.__int__(raw)
         # Clamp to a year of H4 bars: a corrupt count must not
         # overflow the date arithmetic or backdate the gap
         # into a previous era.
@@ -317,7 +327,15 @@ def initialize_engine(*, journal_path: str,
             _check_deadline("startup-check")
             # Case/whitespace-insensitive: a "halt" name read
             # past the gate and the engine started on a HALT.
-            raw_name = getattr(status, "name", status)
+            # A str status is read by its STORED text, never a
+            # lying .name attribute: LyingStr("HALT") with
+            # name="NOMINAL" started the engine (modes6c).
+            if isinstance(status, str):
+                raw_name = str.__str__(status)
+            else:
+                raw_name = getattr(status, "name", status)
+                if isinstance(raw_name, str):
+                    raw_name = str.__str__(raw_name)
             status_name = (str(raw_name).strip().upper()
                            if raw_name is not None else "UNKNOWN")
             report.startup_status = status_name or "UNKNOWN"
@@ -480,7 +498,9 @@ def initialize_engine(*, journal_path: str,
             report.blocking_divergences = [
                 tid for tid, ev in report.needs_review.items()
                 if isinstance(ev, str)
-                and ev.strip().lower() == DIVERGENCE
+                # Stored text: a str subclass lying in strip()
+                # must not respell a divergence away.
+                and str.__str__(ev).strip().lower() == DIVERGENCE
             ]
             if report.needs_review:
                 _alert(f"startup: {len(report.needs_review)} unresolved "

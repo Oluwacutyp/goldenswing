@@ -652,7 +652,10 @@ def _open_append_regular(path):
                  | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_NONBLOCK", 0), 0o644)
     fh = os.fdopen(fd, "a", encoding="utf-8")
-    if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+    info = os.fstat(fh.fileno())
+    if not _stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+        # A hardlinked log is its victim's other name:
+        # appending writes through into that file.
         fh.close()
         raise ValueError(f"log is not a regular file: {path}")
     return fh
@@ -980,8 +983,17 @@ def _remove_supervisor_pid_file(pid_file: Path,
             return
         content = raw.decode("utf-8-sig", errors="replace")
         try:
-            rec = json.loads(content)
+            rec = _loads_no_dup(content)
         except ValueError:
+            # Duplicate keys: ambiguous — it may be a newer
+            # supervisor's file, so leave it (plain junk with
+            # no run_id still reads as stale and is removed).
+            try:
+                plain = json.loads(content)
+            except ValueError:
+                plain = None
+            if isinstance(plain, dict) and "run_id" in plain:
+                return
             rec = None
         if isinstance(rec, dict) and "run_id" in rec \
                 and rec.get("run_id") != run_id:
@@ -1008,6 +1020,7 @@ def _append_supervisor_log(journal_dir: Path, text: str) -> None:
     with contextlib.suppress(OSError, TypeError, ValueError):
         stamp = datetime.now(timezone.utc).isoformat()
         line = " ".join(str(text).splitlines())[:2000]
+        line = line.replace("\r", " ").replace("\n", " ")
         with _open_append_regular(
                 Path(journal_dir) / "mt5_SUPERVISOR.log") as fh:
             fh.write(f"{stamp} {line}\n")
@@ -1054,7 +1067,8 @@ def _read_capped_regular_file(path: Path,
     try:
         if not _stat.S_ISREG(os.lstat(path).st_mode):
             return None
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0))
         fd = os.open(path, flags)
         try:
             if not _stat.S_ISREG(os.fstat(fd).st_mode):
@@ -1075,6 +1089,21 @@ def _read_capped_regular_file(path: Path,
     return data if len(data) <= cap else None
 
 
+def _loads_no_dup(text):
+    """json.loads refusing duplicate keys at any level: a
+    duplicated "pid" read last-wins manufactured identity
+    evidence from an ambiguous record (a unicode-escaped
+    respelling is the same key).  Raises ValueError."""
+    def hook(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+    return json.loads(text, object_pairs_hook=hook)
+
+
 def _read_process_heartbeat(journal_dir: Path) -> dict | None:
     """mt5_HEARTBEAT as a dict (pid, run_id, code, phase, ...),
     or None when missing/torn/oversized. Best-effort, never
@@ -1089,7 +1118,7 @@ def _read_process_heartbeat(journal_dir: Path) -> dict | None:
             text = raw.decode("utf-16")
         else:
             text = raw.decode("utf-8-sig")
-        data = json.loads(text)
+        data = _loads_no_dup(text)
     except (ValueError, UnicodeDecodeError):
         return None
     return data if isinstance(data, dict) else None
@@ -1284,12 +1313,17 @@ def _supervisor_give_up(journal_dir: Path, named: str,
         except FileNotFoundError:
             mode = None
         if mode is None or _stat.S_ISREG(mode):
+            # No O_TRUNC at open: a hardlinked death marker is
+            # its victim's other name, and truncating first
+            # destroyed the victim before any check could run.
             fd = os.open(death, os.O_WRONLY | os.O_CREAT
-                         | os.O_TRUNC
                          | getattr(os, "O_NOFOLLOW", 0)
                          | getattr(os, "O_NONBLOCK", 0), 0o644)
             try:
-                if _stat.S_ISREG(os.fstat(fd).st_mode):
+                info = os.fstat(fd)
+                if _stat.S_ISREG(info.st_mode) \
+                        and info.st_nlink <= 1:
+                    os.ftruncate(fd, 0)
                     os.write(fd, f"{stamp} {text}\n".encode())
             finally:
                 os.close(fd)
@@ -1779,7 +1813,7 @@ def _parse_cim_json_rows(text: str) -> list[_ProcRow]:
     """Parse ConvertTo-Json output: one object, a list, or nothing.
     A junk-pid row is skipped, never the whole table."""
     try:
-        data = json.loads(
+        data = _loads_no_dup(
             (text or "").lstrip("\ufeff")
             if isinstance(text, str) else "")
     except Exception:  # noqa: BLE001 - unparseable table = no rows
@@ -2413,7 +2447,8 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
         if not token.startswith("-") or token == "-":
             break
         if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
-                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
+                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
+                token):
             # py launcher version selector: py -3 / -3.12 /
             # -3.12-64 script — the selector is not the script.
             i += 1
@@ -2478,6 +2513,12 @@ def _canonical_script_path(value) -> str:
             if text.lower().startswith(prefix):
                 text = text[len(prefix):]
                 break
+    # Admin-share spelling of a local drive (\\localhost\C$\gs)
+    # is this checkout, not a foreign copy.
+    m = re.match(r"^//(?:localhost|127\.0\.0\.1)/([A-Za-z])\$"
+                 r"(/.*)?$", text, flags=re.IGNORECASE)
+    if m:
+        text = m.group(1) + ":" + (m.group(2) or "")
     unc = text.startswith("//")
     raw_parts = text.split("/")
     parts: list[str] = []
@@ -2490,7 +2531,13 @@ def _canonical_script_path(value) -> str:
             # and stripping it equated a foreign claim with this
             # copy (a kill target).
             comp = comp.split(":", 1)[0] if final else comp
-        comp = comp.rstrip(". ") if comp not in (".", "..") else comp
+        # Strip trailing dots/spaces, but stop at "."/"..":
+        # ".. " and ".. ." are the parent component to the
+        # Windows loader, not a component that vanishes.
+        while comp not in (".", "..") and comp \
+                and comp[-1] in ". " \
+                and not re.fullmatch(r"[A-Za-z]:", comp):
+            comp = comp[:-1]
         if comp in ("", "."):
             continue
         if comp == "..":

@@ -89,14 +89,16 @@ def uninstall() -> int:
         # but IS the desired end state (idempotent rc0), and a
         # rc0 unregister that left the task behind is failure.
         verify = lib.run_ps(lib.query_ps(spec))
-        current = lib._clean_line(verify.stdout or "")
-        if verify.returncode != 0:
+        current = lib._clean_line(lib._result_text(verify,
+                                                   "stdout"))
+        if getattr(verify, "returncode", 1) != 0:
             print(f"{spec.name}: verify FAILED "
-                  f"(exit {verify.returncode}): "
-                  f"{(verify.stderr or '').strip()[:200]}")
+                  f"(exit {getattr(verify, 'returncode', '?')}): "
+                  f"{lib._result_text(verify, 'stderr').strip()[:200]}")
             failed = True
         elif current == "MISSING":
-            state = ("already absent" if res.returncode != 0
+            state = ("already absent"
+                     if getattr(res, "returncode", 1) != 0
                      else "uninstalled")
             print(f"{spec.name}: {state} (verified missing)")
         else:
@@ -123,19 +125,23 @@ def status() -> int:
     bad = False
     for spec in _specs():
         res = lib.run_ps(lib.query_ps(spec))
-        if res.returncode != 0:
+        if getattr(res, "returncode", 1) != 0:
             print(f"{spec.name}: query FAILED "
-                  f"(exit {res.returncode}): "
-                  f"{(res.stderr or '').strip()[:200]}")
+                  f"(exit {getattr(res, 'returncode', '?')}): "
+                  f"{lib._result_text(res, 'stderr').strip()[:200]}")
             bad = True
             continue
-        current = lib._clean_line(res.stdout or "")
+        current = lib._clean_line(lib._result_text(res, "stdout"))
         if lib._normalize_action_line(current, spec) == \
                 lib._normalize_action_line(
                     lib.expected_action_line(spec), spec):
             print(f"{spec.name}: present, conforming")
         elif spec.name == "Devon" and current == "MISSING" \
-                and not lib.devon_dir().is_dir():
+                and not lib.devon_dir().exists() \
+                and not lib.devon_dir().is_symlink():
+            # Absent is healthy; a FILE (or dangling link) at
+            # the Devon path is a misconfiguration that
+            # self_install refuses — never "ok".
             print("Devon: absent (not on this box) — ok")
         else:
             print(f"{spec.name}: drifted/missing: "

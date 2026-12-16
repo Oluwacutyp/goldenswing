@@ -64,11 +64,19 @@ class ModeConfig:
             # different mode: interval=" 1h " used to miss the
             # runner's == "1h" swing branch and silently run the
             # intraday path; a newline name injects report lines.
+            # Vocabulary is exact: a respelled interval ("1H",
+            # "15M", "0m") reroutes the mode to a different data
+            # path, a respelled period ("60D", "0d") fetches a
+            # different window, and a homoglyph/uppercase name
+            # ("sw\u0456ng", "SWING") is a second identity for
+            # one mode in reports/JSON (modes6a).
+            _vocab = {"name": r"[a-z][a-z0-9_]*",
+                      "interval": r"[1-9][0-9]*(?:m|h|d)",
+                      "period": r"(?:[1-9][0-9]*(?:d|mo|y)|ytd|max)"}
             if not isinstance(v, str) or not v.strip() \
                     or v != v.strip() \
                     or any(not ch.isprintable() for ch in v) \
-                    or (name != "name" and not re.fullmatch(
-                        r"[A-Za-z0-9]+", v)):
+                    or not re.fullmatch(_vocab[name], v):
                 raise ValueError(f"ModeConfig.{name} must be a "
                                  f"non-empty unpadded str, got {v!r}")
         _exit = str.__str__(self.exit_style) if isinstance(
@@ -125,14 +133,20 @@ class ModeConfig:
         _horizon = int.__int__(self.horizon) if isinstance(
             self.horizon, int) and not isinstance(
                 self.horizon, bool) else None
-        if _horizon is None or _horizon < 1:
+        if _horizon is None or not 1 <= _horizon <= 1_000_000:
             raise ValueError(f"ModeConfig.horizon must be int >= 1, "
                              f"got {self.horizon!r}")
         object.__setattr__(self, "horizon", _horizon)
-        for name, lo, strict in (("threshold", 0.0, True),
-                                 ("min_displacement", 0.0, False),
-                                 ("stop_buffer_atr", 0.0, False),
-                                 ("cost_per_oz", 0.0, False)):
+        # Upper bounds too: scores cap at 100 in the detector, so
+        # threshold=1e308 is a no-trade mode reading as configured;
+        # a 1e308 cost/displacement/buffer likewise (modes6a).
+        for name, lo, strict, hi in (("threshold", 0.0, True, 100.0),
+                                     ("min_displacement", 0.0, False,
+                                      100.0),
+                                     ("stop_buffer_atr", 0.0, False,
+                                      100.0),
+                                     ("cost_per_oz", 0.0, False,
+                                      10_000.0)):
             v = getattr(self, name)
             # threshold <= 0 trades every scanned signal: refused.
             # A huge int (10**400) is degenerate too — math.isfinite
@@ -149,23 +163,41 @@ class ModeConfig:
                     v, float) else float(int.__int__(v))
             except OverflowError:
                 plain = math.inf
-            if not math.isfinite(plain) or (
+            if not math.isfinite(plain) or plain > hi or (
                     plain <= lo if strict else plain < lo):
                 raise ValueError(f"ModeConfig.{name} degenerate: {v!r}")
             object.__setattr__(self, name, plain)
 
+    def validated(self) -> ModeConfig:
+        """Rebuild from stored fields: a forged field
+        (object.__setattr__ past the frozen gate — NaN threshold,
+        respelled interval) is refused at the seam that uses it,
+        never carried into a run (modes6a)."""
+        return ModeConfig(
+            name=self.name, interval=self.interval, period=self.period,
+            threshold=self.threshold, killzone_only=self.killzone_only,
+            allowed_kinds=self.allowed_kinds,
+            min_displacement=self.min_displacement,
+            exit_style=self.exit_style, horizon=self.horizon,
+            stop_buffer_atr=self.stop_buffer_atr,
+            cost_per_oz=self.cost_per_oz)
+
     def detector_config(self, route_table: object = None) -> DetectorConfig:
         """The one detector every mode shares (Combo A + Phase-2
         flags), optionally carrying a Phase-5 route table."""
-        if route_table is not None and not callable(
-                getattr(route_table, "cap_for", None)):
+        mode = self.validated()
+        try:
+            cap_for = getattr(route_table, "cap_for", None)
+        except Exception:  # noqa: BLE001 - junk seam, fail closed
+            cap_for = None
+        if route_table is not None and not callable(cap_for):
             # A junk route table used to ride into the detector and
             # crash (or worse, be ignored) at cap time, far from
             # the seam that accepted it.
             raise ValueError("route_table must be None or carry a "
                              f"callable cap_for, got {route_table!r}")
         return DetectorConfig(
-            emit_floor=35.0, golden_threshold=self.threshold,
+            emit_floor=35.0, golden_threshold=mode.threshold,
             feature_families=COMBO_A, route_table=route_table,
             **P2_FLAGS)
 

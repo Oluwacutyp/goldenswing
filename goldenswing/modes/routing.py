@@ -52,14 +52,38 @@ PHASE_GROUPS = ("accumulation", "distribution", "consolidation",
 
 def _finite(v) -> float | None:
     """Finite float or None — a huge int (10**400) is corrupt,
-    not an OverflowError escaping math.isfinite."""
+    not an OverflowError escaping math.isfinite.  Stored value,
+    never a lying subclass's __float__: a winner avg_r stored
+    +5.0 with __float__ -5.0 muted its cell (modes6a)."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        f = float(v)
+        f = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
     except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _plain_str(v):
+    return str.__str__(v) if isinstance(v, str) else v
+
+
+def _plain_int(v):
+    return int.__int__(v) if isinstance(v, int) \
+        and not isinstance(v, bool) else None
+
+
+def _plain_dict(v):
+    return dict.copy(v) if isinstance(v, dict) else {}
+
+
+def _plain_seq(v):
+    if isinstance(v, list):
+        return list.copy(v)
+    if isinstance(v, tuple):
+        return tuple.__getitem__(v, slice(None))
+    return None
 
 
 def _cap_below(threshold: float) -> float:
@@ -78,7 +102,9 @@ def phase_group(raw: str | None) -> str:
     """Group a raw AMD phase label for the routing matrix."""
     if not isinstance(raw, str):
         return "unknown"
-    return _PHASE_GROUPS.get(raw, "unknown")
+    # Stored label: a lying __eq__/__hash__ must not group
+    # "trend_up" as expansion (modes6a).
+    return _PHASE_GROUPS.get(str.__str__(raw), "unknown")
 
 
 @dataclass(frozen=True)
@@ -105,19 +131,26 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
         # States are indexed by signal position: a generator /
         # string / dict has no honest slot for a signal bar.
         return {}
-    try:
-        outcomes = list(outcomes)
-    except TypeError:
-        return {}
+    states = _plain_seq(states)
+    plain_outcomes = _plain_seq(outcomes)
+    if plain_outcomes is not None:
+        outcomes = plain_outcomes
+    else:
+        try:
+            outcomes = list(outcomes)
+        except TypeError:
+            return {}
     for o in outcomes:
         # A negative index must not wrap to the LAST state (phase
         # misattributed from the future), an out-of-range index or a
         # corrupt R is absent — one NaN outcome used to poison the
         # cell avg to NaN, and NaN < 0 is False, silently un-muting
         # a measured losing cell.
-        idx = getattr(getattr(o, "signal", None), "index", None)
-        if isinstance(idx, bool) or not isinstance(idx, int) \
-                or not 0 <= idx < len(states):
+        # Stored index: a lying __index__ pointing at slot 0 must
+        # not attribute an out-of-range outcome to that state.
+        idx = _plain_int(getattr(getattr(o, "signal", None),
+                                 "index", None))
+        if idx is None or not 0 <= idx < len(states):
             continue
         st = states[idx]
         if st is None:
@@ -130,7 +163,7 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
         r = _finite(r)
         if r is None:
             continue
-        kind = getattr(o.signal, "kind", None)
+        kind = _plain_str(getattr(o.signal, "kind", None))
         if not isinstance(kind, str) or not kind:
             continue
         features = getattr(st, "features", None)
@@ -146,6 +179,7 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
             playbook = playbook_of(st, kind)
         except (AttributeError, TypeError, ValueError):
             continue
+        playbook = _plain_str(playbook)
         if not isinstance(playbook, str) or not playbook:
             continue
         key = (phase_group(raw), playbook)
@@ -203,26 +237,36 @@ class RouteTable:
             self, "cap",
             cap if cap is not None and 0 < cap < self.golden_threshold
             else _cap_below(self.golden_threshold))
-        if isinstance(self.min_n, bool) \
-                or not isinstance(self.min_n, int) or self.min_n < 1:
-            object.__setattr__(self, "min_n", MUTE_MIN_N)
+        min_n = _plain_int(self.min_n)
         object.__setattr__(
-            self, "cells",
-            dict(self.cells) if isinstance(self.cells, dict) else {})
+            self, "min_n",
+            min_n if min_n is not None and min_n >= 1 else MUTE_MIN_N)
+        # Stored entries: dict.copy/list.copy bypass a lying
+        # subclass's items()/__iter__; plain str entries bypass
+        # lying __eq__/__hash__ vocabulary matches (modes6a).
+        object.__setattr__(self, "cells", _plain_dict(self.cells))
         muted = self.muted
         if isinstance(muted, (str, bytes, dict)):
             muted = ()
-        try:
-            entries = list(muted)
-        except TypeError:
-            entries = []
-        object.__setattr__(self, "muted", frozenset(
-            (k[0], k[1]) for k in entries
-            if isinstance(k, (tuple, list)) and len(k) == 2
-            and k[0] in PHASE_GROUPS
-            and isinstance(k[1], str) and k[1]))
+        entries = _plain_seq(muted)
+        if entries is None:
+            try:
+                entries = list(muted)
+            except TypeError:
+                entries = []
+        plain_entries = []
+        for k in entries:
+            pair = _plain_seq(k)
+            if pair is not None and len(pair) == 2:
+                phase = _plain_str(pair[0])
+                playbook = _plain_str(pair[1])
+                if phase in PHASE_GROUPS \
+                        and isinstance(playbook, str) and playbook:
+                    plain_entries.append((phase, playbook))
+        object.__setattr__(self, "muted", frozenset(plain_entries))
 
     def cap_for(self, phase_raw: str | None, playbook: str) -> float | None:
+        playbook = _plain_str(playbook)
         if not isinstance(playbook, str):
             return None
         if (phase_group(phase_raw), playbook) in self.muted:
@@ -242,20 +286,25 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
                        golden_threshold: float = 60.0) -> RouteTable:
     """Mute exactly the cells that are measured losers with enough
     sample: avg R < 0 AND n >= min_n.  Nothing else is touched."""
-    if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
-        min_n = MUTE_MIN_N
+    plain_min = _plain_int(min_n)
+    min_n = plain_min if plain_min is not None and plain_min >= 1 \
+        else MUTE_MIN_N
     thr = _finite(golden_threshold)
     golden_threshold = thr if thr is not None and thr > 0 else 60.0
-    cells = cells if isinstance(cells, dict) else {}
-    muted = frozenset(
-        key for key, c in cells.items()
-        if isinstance(key, tuple) and len(key) == 2
-        and key[0] in PHASE_GROUPS
-        and isinstance(key[1], str) and key[1]
-        and isinstance(getattr(c, "n", None), int)
-        and not isinstance(c.n, bool)
-        and c.n >= min_n
-        and (_finite(getattr(c, "avg_r", None)) or 0.0) < 0.0)
+    cells = _plain_dict(cells)
+    muted = set()
+    for key, c in cells.items():
+        pair = _plain_seq(key) if isinstance(key, tuple) else None
+        if pair is None or len(pair) != 2:
+            continue
+        phase = _plain_str(pair[0])
+        playbook = _plain_str(pair[1])
+        n = _plain_int(getattr(c, "n", None))
+        if phase in PHASE_GROUPS and isinstance(playbook, str) \
+                and playbook and n is not None and n >= min_n \
+                and (_finite(getattr(c, "avg_r", None)) or 0.0) < 0.0:
+            muted.add((phase, playbook))
+    muted = frozenset(muted)
     cap = _cap_below(golden_threshold)
     return RouteTable(cells=dict(cells), muted=muted, min_n=min_n,
                       cap=cap, golden_threshold=golden_threshold)
@@ -264,7 +313,7 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
 def matrix_rows(cells: dict[tuple[str, str], CellStats]):
     """Full (phase × playbook) grid for reporting — observed cells
     plus explicit empty cells, in stable order."""
-    cells = cells if isinstance(cells, dict) else {}
+    cells = _plain_dict(cells)
     for ph in PHASE_GROUPS:
         for pb in PLAYBOOKS:
             yield ph, pb, cells.get((ph, pb), CellStats())

@@ -89,10 +89,44 @@ def _drop_forming(df: pd.DataFrame, interval: str) -> pd.DataFrame:
     return df[df.index + step <= now]
 
 
+def _has_symlink_ancestor(path: Path) -> bool:
+    """Any symlink component, not just the immediate parent:
+    linkdir/sub/cache.csv redirects the write exactly as
+    linkdir/cache.csv does (modes6a)."""
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    return path.is_symlink() or any(
+        p.is_symlink() for p in absolute.parents)
+
+
+_INTERVAL_VOCAB = re.compile(r"^[1-9][0-9]*(?:m|h|d)$")
+_PERIOD_VOCAB = re.compile(r"^(?:[1-9][0-9]*(?:d|mo|y)|ytd|max)$")
+
+
+def _identity_ok(symbol, interval, period) -> bool:
+    """Exact identity vocabulary: padded/respelled tokens
+    (" GC=F", "15M", "60D", "0m") name a different fetch than
+    the cache tag claims (modes6a)."""
+    return (type(symbol) is str and bool(symbol)
+            and symbol == symbol.strip()
+            and all(ch.isprintable() and not ch.isspace()
+                    for ch in symbol)
+            and type(interval) is str
+            and bool(_INTERVAL_VOCAB.match(interval))
+            and type(period) is str
+            and bool(_PERIOD_VOCAB.match(period)))
+
+
 def _numeric_ohlcv(df: pd.DataFrame) -> bool:
     """OHLCV columns are real numeric dtypes: bool/string columns
-    would be coerced by clean_bars into fabricated prices."""
-    cols = {str(c).lower(): c for c in df.columns}
+    would be coerced by clean_bars into fabricated prices.
+    Duplicate/respelled headers (open + Open) are ambiguous —
+    which column is the price is not ours to guess."""
+    names = [(str.__str__(c).lower() if isinstance(c, str) else None)
+             for c in df.columns]
+    if len(set(names)) != len(names):
+        return False
+    cols = {str.__str__(c).lower(): c for c in df.columns
+            if isinstance(c, str)}
     return all(c in cols and df[cols[c]].dtype.kind in "fiu"
                for c in ("open", "high", "low", "close")) and all(
         df[cols[c]].dtype.kind in "fiu"
@@ -132,14 +166,15 @@ def fetch_intraday(symbol: str, interval: str, period: str,
     """Fetch one symbol at one interval; None on any failure (modes
     degrade the same way the RS peers do — missing data is data)."""
     try:
-        if not all(type(v) is str and v.strip()
-                   for v in (symbol, interval, period)):
+        if not _identity_ok(symbol, interval, period):
             return None
         cache_path = Path(cache_path)
-        if cache_path.is_symlink() or cache_path.is_dir() \
-                or cache_path.parent.is_symlink():
-            # A symlinked parent redirects the cache write outside
-            # the data dir exactly as a symlinked file does.
+        if _has_symlink_ancestor(cache_path) or cache_path.is_dir() \
+                or (cache_path.exists()
+                    and not cache_path.is_file()):
+            # A symlinked ancestor redirects the cache write
+            # outside the data dir; a FIFO/device at the cache
+            # path is not a cache file to replace (modes6a).
             return None
         import yfinance as yf
 
@@ -157,7 +192,7 @@ def fetch_intraday(symbol: str, interval: str, period: str,
                 df, interval):
             return None  # wrong-granularity fetch, never cached
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        if cache_path.is_symlink() or cache_path.parent.is_symlink():
+        if _has_symlink_ancestor(cache_path):
             return None
         # Unpredictable temp + atomic replace: a planted
         # "<cache>.tmp" symlink is never written through, and a
@@ -168,8 +203,7 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         try:
             os.close(fd)
             df.to_csv(tmp)
-            if cache_path.is_symlink() \
-                    or cache_path.parent.is_symlink():
+            if _has_symlink_ancestor(cache_path):
                 os.unlink(tmp)
                 return None
             os.replace(tmp, cache_path)
@@ -187,7 +221,7 @@ def fetch_intraday(symbol: str, interval: str, period: str,
 def _load_cached(cache_path: Path,
                  interval: str | None = None) -> pd.DataFrame | None:
     cache_path = Path(cache_path)
-    if cache_path.is_symlink() or cache_path.parent.is_symlink() \
+    if _has_symlink_ancestor(cache_path) \
             or not cache_path.is_file():
         return None
     try:
@@ -214,11 +248,10 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
         # refresh="false" / 1 used to read as no-refresh silently.
         raise ValueError(  # noqa: TRY004 - config refusal shape
                 f"refresh must be bool, got {refresh!r}")
-    if not all(type(v) is str and v.strip()
-               for v in (symbol, interval, period)):
+    if not _identity_ok(symbol, interval, period):
         raise ValueError(
-            f"symbol/interval/period must be non-empty str, got "
-            f"{(symbol, interval, period)!r}")
+            f"symbol/interval/period must be exact identity "
+            f"tokens, got {(symbol, interval, period)!r}")
     if type(tag) is not str or not tag or tag != _safe_tag(tag):
         # Sanitizing here would alias distinct tags ("a/b", "a_b")
         # onto one cache file — one symbol reading another's bars.
@@ -301,7 +334,17 @@ def load_mode_universe(interval: str, period: str,
             f"gold {interval} data unavailable — mode cannot run")
     peers = {}
     for name, symbol in PEER_SYMBOLS.items():
-        peers[name] = load_intraday(symbol, interval, period,
-                                    _tag(symbol, interval, period),
-                                    refresh=refresh)
+        peer = load_intraday(symbol, interval, period,
+                             _tag(symbol, interval, period),
+                             refresh=refresh)
+        # A peer frame disjoint from gold's window aligns to
+        # nothing; serving it reads "available" in the report
+        # while every RS read is absent (modes6a).
+        if peer is not None and len(peer) and len(gold) \
+                and isinstance(peer.index, pd.DatetimeIndex) \
+                and isinstance(gold.index, pd.DatetimeIndex) \
+                and (peer.index[-1] < gold.index[0]
+                     or peer.index[0] > gold.index[-1]):
+            peer = None
+        peers[name] = peer
     return gold, peers

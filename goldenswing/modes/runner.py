@@ -32,13 +32,23 @@ from .simulate import simulate_scalp
 
 
 def _finite(v) -> float | None:
+    # Stored value, never a lying subclass's __float__: cost
+    # stored 0.45 with __float__ 0.0 booked a zero-cost book as
+    # real-cost, score stored 10 with __float__ 99 cleared the
+    # >=60 shadow grade (modes6a).
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        f = float(v)
+        f = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
     except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _plain_int(v):
+    return int.__int__(v) if isinstance(v, int) \
+        and not isinstance(v, bool) else None
 
 
 def _score_at_least(outcome, threshold) -> bool:
@@ -62,20 +72,21 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
     # NaN read used to clear the fast-scalp strength gate).
     if state is None or sig is None or mode is None:
         return False
-    sig_index = getattr(sig, "index", None)
-    state_index = getattr(state, "index", None)
-    if isinstance(sig_index, bool) or not isinstance(sig_index, int) \
-            or sig_index < 0 or state_index != sig_index \
-            or isinstance(state_index, bool):
+    sig_index = _plain_int(getattr(sig, "index", None))
+    state_index = _plain_int(getattr(state, "index", None))
+    if sig_index is None or sig_index < 0 \
+            or state_index != sig_index:
         # The state must be THIS signal bar's read: a later bar's
         # killzone/displacement passing the filter is lookahead,
         # and a junk state passed swing mode (no filters) outright.
         return False
-    d = getattr(sig, "direction", None)
-    if isinstance(d, bool) or not isinstance(d, int) \
-            or d not in (1, -1):
+    d = _plain_int(getattr(sig, "direction", None))
+    if d not in (1, -1):
         return False
+    # Stored kind: a lying __eq__/__hash__ must not pass
+    # "sweep_reversal" through a continuation-only filter.
     kind = getattr(sig, "kind", None)
+    kind = str.__str__(kind) if isinstance(kind, str) else kind
     if not isinstance(kind, str) or not kind:
         # Junk kind (list/123/None) must fail closed, not raise on
         # an unhashable membership test or pass when unrestricted.
@@ -88,26 +99,33 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
         return False
     kinds = getattr(mode, "allowed_kinds", None)
     if isinstance(kinds, str):
-        kinds = frozenset({kinds})
+        kinds = frozenset({str.__str__(kinds)})
     elif kinds is not None:
-        if not isinstance(kinds, (set, frozenset, list, tuple)) \
-                or not all(isinstance(k, str) for k in kinds):
+        if isinstance(kinds, list):
+            kinds = list.copy(kinds)
+        elif isinstance(kinds, tuple):
+            kinds = tuple.__getitem__(kinds, slice(None))
+        elif isinstance(kinds, frozenset):
+            kinds = frozenset.copy(kinds)
+        elif isinstance(kinds, set):
+            kinds = set.copy(kinds)
+        else:
             return False
-        kinds = frozenset(kinds)
+        if not all(isinstance(k, str) for k in kinds):
+            return False
+        kinds = frozenset(str.__str__(k) for k in kinds)
     if kinds is not None and kind not in kinds:
         return False
-    md = getattr(mode, "min_displacement", None)
-    if isinstance(md, bool) or not isinstance(md, (int, float)) \
-            or _finite(md) is None or md < 0:
+    md = _finite(getattr(mode, "min_displacement", None))
+    if md is None or md < 0:
         # A negative displacement floor on a duck-typed mode used
         # to switch the strength filter OFF (md > 0 was the only
         # gate); a huge int crashed math.isfinite.
         return False
     if md > 0.0:
-        disp = getattr(state, "bull_disp_3", None) if d == 1 \
-            else getattr(state, "bear_disp_3", None)
-        if isinstance(disp, bool) or not isinstance(disp, (int, float)) \
-                or _finite(disp) is None or disp < md:
+        disp = _finite(getattr(state, "bull_disp_3", None) if d == 1
+                       else getattr(state, "bear_disp_3", None))
+        if disp is None or disp < md:
             return False
     return True
 
@@ -137,7 +155,11 @@ def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
     cost_f = _finite(cost)
     if cost_f is None or cost_f < 0:
         raise ValueError(f"cost must be finite and >= 0, got {cost!r}")
+    # Stored exit_style: a lying __eq__ rerouted nearest_pool
+    # signals into the swing simulator (modes6a).
     exit_style = getattr(mode, "exit_style", None)
+    exit_style = str.__str__(exit_style) \
+        if isinstance(exit_style, str) else exit_style
     if exit_style not in ("swing_v2", "nearest_pool"):
         raise ValueError(f"unknown exit_style {exit_style!r} "
                          f"— refusing to guess a simulator")
@@ -180,6 +202,7 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
     if not isinstance(mode, ModeConfig):
         raise ValueError(  # noqa: TRY004 - refusal shape
             f"mode must be a ModeConfig, got {mode!r}")
+    mode = mode.validated()   # forged fields refused, not run
     if not isinstance(refresh, bool):
         raise ValueError(  # noqa: TRY004 - refusal shape
             f"refresh must be bool, got {refresh!r}")
@@ -197,10 +220,10 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
     detector = GoldenSwingDetector(mode.detector_config())
     scanned = detector.scan(states)
     signals = [s for s in scanned
-               if isinstance(getattr(s, "index", None), int)
-               and not isinstance(s.index, bool)
-               and 0 <= s.index < len(states)
-               and signal_passes_mode(mode, states[s.index], s)]
+               if (_plain_int(getattr(s, "index", None)) is not None
+                   and 0 <= _plain_int(s.index) < len(states)
+                   and signal_passes_mode(
+                       mode, states[_plain_int(s.index)], s))]
 
     outcomes = _simulate(mode, df, signals, mode.cost_per_oz)
     outcomes0 = _simulate(mode, df, signals, 0.0)

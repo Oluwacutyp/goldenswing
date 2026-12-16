@@ -56,7 +56,7 @@ import re
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autostart_lib as lib
@@ -147,13 +147,28 @@ def _read_regular_capped(path, cap: int = 65536) -> str | None:
     return data.decode("utf-8-sig", errors="replace")
 
 
+def _loads_no_dup(text):
+    """json.loads refusing duplicate keys at any level: a
+    duplicated "pid" read last-wins manufactured identity
+    evidence from an ambiguous record (and a unicode-escaped
+    respelling is the same key).  Raises ValueError."""
+    def hook(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+    return json.loads(text, object_pairs_hook=hook)
+
+
 def gs_pid_record(journal_dir: Path) -> dict | None:
     try:
         text = _read_regular_capped(
             Path(journal_dir) / "mt5_SUPERVISOR")
         if text is None:
             return None
-        rec = json.loads(text)
+        rec = _loads_no_dup(text)
         pid = rec.get("pid") if isinstance(rec, dict) else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None
@@ -215,7 +230,8 @@ def _interp_script_index(tokens) -> int | None:
         if not token.startswith("-") or token == "-":
             return i
         if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
-                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
+                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
+                token):
             i += 1
             continue
         if token.startswith("--check-hash-based-pycs"):
@@ -303,6 +319,12 @@ def _canon_path(value) -> str:
             if text.startswith(prefix):
                 text = text[len(prefix):]
                 break
+    # Admin-share spelling of a local drive (\\localhost\C$\gs,
+    # \\127.0.0.1\C$\gs) is this checkout, not a foreign copy.
+    m = re.match(r"^//(?:localhost|127\.0\.0\.1)/([a-z])\$"
+                 r"(/.*)?$", text)
+    if m:
+        text = m.group(1) + ":" + (m.group(2) or "")
     unc = text.startswith("//")
     raw_parts = text.split("/")
     parts: list[str] = []
@@ -315,7 +337,14 @@ def _canon_path(value) -> str:
             # and stripping it equated a foreign claim with ours.
             if final:
                 comp = comp.split(":", 1)[0]
-            comp = comp.rstrip(". ")
+            # Strip trailing dots/spaces, but stop at "."/"..":
+            # ".. " and ".. ." are the parent component to the
+            # Windows loader, not a component that vanishes
+            # (rstrip(". ") dropped them and the same checkout
+            # read as a foreign copy).
+            while comp and comp not in (".", "..") \
+                    and comp[-1] in ". ":
+                comp = comp[:-1]
         if comp in ("", "."):
             continue
         if comp == "..":
@@ -373,7 +402,8 @@ def is_devon_cmdline(cmdline: str) -> bool:
         if not token.startswith("-") or token == "-":
             break
         if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
-                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
+                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
+                token):
             i += 1
             continue
         if token.startswith("--check-hash-based-pycs"):
@@ -430,7 +460,7 @@ def scan_processes(runner=lib.run_ps,
                 or not stdout.strip() or len(stdout) > 64_000_000:
             return None
         try:
-            rows = json.loads(stdout.lstrip("\ufeff"))
+            rows = _loads_no_dup(stdout.lstrip("\ufeff"))
         except ValueError:
             return None
         if isinstance(rows, dict):
@@ -894,7 +924,10 @@ def spawn_detached(argv: list[str], cwd: Path,
                  | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_NONBLOCK", 0), 0o644)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
-        if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+        info = os.fstat(fh.fileno())
+        if not _stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            # Hardlinked log: the child's output would write
+            # through into the victim file's other name.
             raise ValueError(
                 f"spawn log is not a regular file: {log_path}")
         kwargs["stdout"] = fh
@@ -913,12 +946,17 @@ def check_and_start(name: str, alive, argv: list[str],
     on a stale dead verdict after another tick started the
     system.  Returns 'alive', 'started', 'backoff', 'locked',
     or 'unknown'.  Every verdict journaled with evidence."""
+    if isinstance(name, str) and type(name) is not str:
+        # A lying str subclass (strip/casefold flips) slipped
+        # past the sticky owner-stop name check below.
+        return "unknown"
     name = name.strip() if isinstance(name, str) \
         and name.strip() else "System"
     evidence = " ".join(str(evidence).splitlines())[:2000]
-    if isinstance(journal_dir, str) and journal_dir.strip():
+    evidence = evidence.replace("\r", " ").replace("\n", " ")
+    if type(journal_dir) is str and journal_dir.strip():
         journal_dir = Path(journal_dir)
-    if not isinstance(journal_dir, Path):
+    if type(journal_dir) not in (Path, PosixPath, WindowsPath):
         return "unknown"  # unreadable journal dir: never start
     with tick_lock(journal_dir, name) as held:
         if not held:
@@ -935,16 +973,30 @@ def check_and_start(name: str, alive, argv: list[str],
                             f"{type(exc).__name__}: {exc} — "
                             f"refusing to start on no evidence")
                 return "unknown"
-            if not isinstance(getattr(verdict, "alive", None), bool):
+            try:
+                # Read once, inside the guard: a verdict whose
+                # alive/evidence properties flip or raise on
+                # the second access crashed the tick (or lied
+                # between the check and the decision).
+                v_alive = getattr(verdict, "alive", None)
+                v_evidence = " ".join(
+                    str(getattr(verdict, "evidence", "")
+                        ).splitlines())[:2000]
+            except Exception as exc:  # noqa: BLE001 - unknown
+                lib.journal(journal_dir,
+                            f"{name}: liveness verdict unreadable "
+                            f"({type(exc).__name__}: {exc}) — "
+                            f"refusing to start on no evidence")
+                return "unknown"
+            if not isinstance(v_alive, bool):
                 lib.journal(journal_dir,
                             f"{name}: liveness verdict unreadable "
                             f"({verdict!r:.120}) — refusing to "
                             f"start on no evidence")
                 return "unknown"
-            alive = verdict.alive
-            evidence = (" ".join(
-                str(getattr(verdict, "evidence", "")
-                    ).splitlines())[:2000] or evidence)
+            alive = v_alive
+            evidence = (v_evidence.replace("\r", " ")
+                        .replace("\n", " ") or evidence)
             if evidence.startswith("scan FAILED"):
                 lib.journal(journal_dir,
                             f"{name}: {evidence}")
@@ -1029,7 +1081,7 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"({type(exc).__name__}: {exc}) "
                         f"[evidence: {evidence}]")
             return "spawn-failed"
-        if isinstance(pid, bool) or not isinstance(pid, int) \
+        if type(pid) is not int \
                 or pid <= 0 or pid == os.getpid() \
                 or pid >= 2 ** 31:
             # A spawner returning None started nothing; reading

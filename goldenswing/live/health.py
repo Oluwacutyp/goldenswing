@@ -131,7 +131,15 @@ def _parse_stamp(value) -> datetime | None:
         return None
     if isinstance(value, _date) and not isinstance(value, datetime):
         return None  # date-only: midnight is a guess
-    if isinstance(value, str) and ":" not in value:
+    if isinstance(value, str) and not (
+            len(value.strip()) >= 16
+            and value.strip()[4] == "-"
+            and value.strip()[7] == "-"
+            and value.strip()[:4].isdigit()
+            and ":" in value):
+        # Time-only "12:00:00" parsed as TODAY in pandas and
+        # read live (modes6c); a stamp string is ISO with a
+        # date, never a bare clock time guessing the day.
         return None
     try:
         ts = pd.Timestamp(value)

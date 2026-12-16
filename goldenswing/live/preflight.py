@@ -129,15 +129,26 @@ _HOMOGLYPHS = str.maketrans({
     "ρ": "p", "τ": "t", "χ": "x", "Α": "A", "Β": "B", "Ε": "E",
     "Η": "H", "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N", "Ο": "O",
     "Ρ": "P", "Τ": "T", "Χ": "X", "Ζ": "Z",
+    "ӏ": "l", "Ӏ": "I",
+    # Small caps: "ᴅᴇᴀᴅ" is a death line respelled (modes6c).
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
+    "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+    "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ʀ": "r", "ꜱ": "s",
+    "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
 })
 _INVISIBLE = re.compile(
-    "[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+    "[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 
 def _canon(text: str) -> str:
-    """Name/line identity: NFKC (fullwidth folds), invisible
-    characters dropped, homoglyphs folded, case folded."""
-    folded = unicodedata.normalize("NFKC", text)
+    """Name/line identity: NFKD (fullwidth folds, accents
+    split), combining marks and invisible characters dropped
+    ("dea\u0301d" / "de\u00adad" are "dead", modes6c),
+    homoglyphs folded, case folded."""
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M"))
     return _INVISIBLE.sub("", folded).translate(
         _HOMOGLYPHS).casefold()
 
@@ -155,6 +166,14 @@ _KNOWN_TFS = frozenset({
     "M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15",
     "M20", "M30", "H1", "H2", "H3", "H4", "H6", "H8", "H12",
     "D1", "W1", "MN1"})
+# Clock length in minutes, for formation-vs-trigger order:
+# formation is the UP ladder, strictly above the trigger.
+_TF_MINUTES = {
+    "M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5, "M6": 6,
+    "M10": 10, "M12": 12, "M15": 15, "M20": 20, "M30": 30,
+    "H1": 60, "H2": 120, "H3": 180, "H4": 240, "H6": 360,
+    "H8": 480, "H12": 720, "D1": 1440, "W1": 10080,
+    "MN1": 43200}
 
 
 def _tf_checks(snap: dict) -> list[Check]:
@@ -194,6 +213,18 @@ def _tf_checks(snap: dict) -> list[Check]:
     if type(frames) is not dict:
         return [Check("timeframes", FAIL,
                       "frame bar counts unreadable — warm state "
+                      "cannot be proven")]
+    _expected_canon = {_canon(tf) for tf in expected}
+    if any(type(k) is not str
+           or (_canon(k.strip()) in _expected_canon
+               and k not in expected)
+           for k in frames):
+        # A homoglyph/respelled duplicate key ("М5"=0 beside
+        # M5=5000) is a second, contradictory read of one
+        # clock; the exact-key read alone read PASS (modes6c).
+        return [Check("timeframes", FAIL,
+                      "frame bar counts carry respelled "
+                      "duplicate clock keys — warm state "
                       "cannot be proven")]
     counts = {}
     corrupt = []
@@ -255,6 +286,21 @@ def _warmup_checks(snap: dict) -> list[Check]:
         clock = row.get("clock") if type(row) is dict else None
         formation = (row.get("formation_tf")
                      if type(row) is dict else None)
+        # Contradiction keys beyond the real row shape: a
+        # warmed row carrying an error / failed status / ok=
+        # False proves the opposite (modes6c).
+        _err = row.get("error") if type(row) is dict else None
+        _status = row.get("status") if type(row) is dict else None
+        _ok = row.get("ok") if type(row) is dict else None
+        _contradicts = (
+            (_err is not None
+             and not (type(_err) is str and not _err.strip()))
+            or (_status is not None
+                and not (type(_status) is str
+                         and _canon(_status.strip()) in (
+                             "warmed", "ok", "pass", "passed",
+                             "ready", "done", "")))
+            or (_ok is not None and _ok is not True))
         frames = snap.get("frame_bars")
         frame_n = (_exact_int(frames.get(clock))
                    if type(frames) is dict
@@ -272,13 +318,25 @@ def _warmup_checks(snap: dict) -> list[Check]:
                 or (signals is not None
                     and (_exact_int(signals) is None
                          or not 0 <= _exact_int(signals)
-                         <= 10_000_000)) \
+                         <= 10_000_000
+                         # More signals than bars scanned: the
+                         # scan never ran over those bars.
+                         or (bars is not None
+                             and _exact_int(bars) is not None
+                             and _exact_int(signals)
+                             > _exact_int(bars)))) \
+                or _contradicts \
                 or (reason is not None
                     and not (type(reason) is str
                              and not reason.strip())) \
                 or (clock is not None and clock not in _KNOWN_TFS) \
                 or (formation is not None
-                    and formation not in _KNOWN_TFS):
+                    and formation not in _KNOWN_TFS) \
+                or (formation is not None and clock is not None
+                    and formation in _TF_MINUTES
+                    and clock in _TF_MINUTES
+                    and _TF_MINUTES[formation]
+                    <= _TF_MINUTES[clock]):
             not_warmed.append(name if type(name) is str
                               and name.strip() else "?")
     names = [_canon(row.get("playbook").strip()) for row in report
@@ -441,6 +499,24 @@ def _risk_checks(snap: dict) -> list[Check]:
                       f"risk equity {_equity:.2f} disagrees with "
                       f"account equity {_acct_equity:.2f} — halt "
                       "proximity unproven")]
+    _risk_bal = _finite(risk.get("balance"))
+    if risk.get("balance") is not None and _risk_bal is None:
+        return [Check("risk halt", WARN,
+                      "risk balance unreadable/corrupt — "
+                      "halt proximity unproven")]
+    _acct_bal = (_finite(_acct.get("balance"))
+                 if _acct else None)
+    if _risk_bal is not None and _acct_bal is not None \
+            and abs(_risk_bal - _acct_bal) > max(
+                0.01, 0.001 * max(abs(_risk_bal),
+                                  abs(_acct_bal))):
+        # Same read, two spellings (modes6c): risk balance
+        # 9999 beside account balance 52.79 read PASS while
+        # the equity pair was already cross-checked.
+        return [Check("risk halt", WARN,
+                      f"risk balance {_risk_bal:.2f} disagrees "
+                      f"with account balance {_acct_bal:.2f} — "
+                      "halt proximity unproven")]
     if halted is None:
         # Absent read PASS beside a sane streak/cap (modes5c):
         # no halt flag is no halt proof, present or not.
@@ -662,9 +738,12 @@ def _autostart_checks(snap: dict) -> list[Check]:
                  r"inactive|terminated|unregistered|"
                  r"deregistered|uninstalled|removed|deleted|"
                  r"gone|down|off|unreachable|hung|frozen|"
-                 r"silent|stale|expired)\b|\bnever\s+"
+                 r"silent|stale|expired|unresponsive|stuck|"
+                 r"wedged|zombie|defunct)\b|\bnever\s+"
                  r"(started|ran|running|present|alive)\b|"
-                 r"\bno\s+longer\b|\bisn'?t\b|"
+                 r"\bno\s+longer\b|\bisn'?t\b|\bain'?t\b|"
+                 r"\bnot\s+(responding|found)\b|"
+                 r"\btimed?\s*out\b|\btimeout\b|[✗✘❌]|"
                  r"\b(alive|present|running|installed|"
                  r"registered)\s*[:=]\s*(false|no|0|off)\b|"
                  r"kill switch|crash-loop backoff",
@@ -673,6 +752,8 @@ def _autostart_checks(snap: dict) -> list[Check]:
                       f"autostart journal last line reports "
                       f"not-alive: {last[:120]}")]
     if re.search(r"\bfail\w*\b|\braised\b|\berror\b|"
+                 r"\bexception\b|\btraceback\b|\bpanic\b|"
+                 r"\bsegfault\b|\bcrash\w*\b|"
                  r"\bunknown\b|refusing to start",
                  canon):
         return [Check("autostart", FAIL,
@@ -916,8 +997,12 @@ def _account_checks(snap: dict) -> list[Check]:
                 "unproven"))
     if "currency" in acct and acct.get("currency") is not None:
         _cur = acct.get("currency")
-        if type(_cur) is not str or not _cur.strip() \
-                or len(_cur.strip()) > 16:
+        if type(_cur) is not str \
+                or not re.fullmatch(r"[A-Za-z]{3}",
+                                    _cur.strip()):
+            # "not-a-currency!"/emoji read PASS under a length
+            # bound (modes6c); MT5 currencies are 3 letters
+            # (USD, USC cents, EUR).  Junk is a corrupt read.
             out.append(Check("account", WARN,
                              "currency unreadable — account "
                              "read unproven"))

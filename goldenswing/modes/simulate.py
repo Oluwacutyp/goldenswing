@@ -111,22 +111,33 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
             return None  # clock hole read as adjacent bars
     # A present real timestamp must be the signal bar's stamp.
     # (Non-timestamp placeholders carry no clock claim here; the
-    # swing harness is stricter for its own callers.)
+    # swing harness is stricter for its own callers.)  A string
+    # that PARSES as a timestamp is a clock claim too: a signal
+    # stamped 1999 simulated on a 2024 bar is misattributed
+    # geometry (modes6a).  Compare plain ns values, never a
+    # lying Timestamp subclass's __eq__.
     stamp = getattr(sig, "timestamp", None)
-    if stamp is not None and not isinstance(stamp, str):
-        try:
-            ts = pd.Timestamp(stamp)
-        except (ValueError, TypeError, OverflowError):
-            return None
-        bar = df.index[t]
-        if pd.isna(ts):
-            return None
-        if ts.tzinfo is None and bar.tzinfo is not None:
-            ts = ts.tz_localize("UTC")
-        elif ts.tzinfo is not None and bar.tzinfo is None:
-            ts = ts.tz_convert("UTC").tz_localize(None)
-        if ts != bar:
-            return None
+    if stamp is not None:
+        if isinstance(stamp, str):
+            try:
+                ts = pd.Timestamp(str.__str__(stamp))
+            except (ValueError, TypeError, OverflowError):
+                ts = None       # placeholder, no clock claim
+        else:
+            try:
+                ts = pd.Timestamp(stamp)
+            except (ValueError, TypeError, OverflowError):
+                return None
+        if ts is not None:
+            bar = df.index[t]
+            if pd.isna(ts):
+                return None
+            if ts.tzinfo is None and bar.tzinfo is not None:
+                ts = ts.tz_localize("UTC")
+            elif ts.tzinfo is not None and bar.tzinfo is None:
+                ts = ts.tz_convert("UTC").tz_localize(None)
+            if int(ts.value) != int(bar.value):
+                return None
 
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     for k in range(t + 1, last + 1):

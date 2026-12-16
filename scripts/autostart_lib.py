@@ -54,7 +54,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 
 WATCHDOG_MINUTES = 5
 
@@ -169,7 +169,8 @@ def _clean_path_text(value) -> str:
 
 def _is_windows_abs(text: str) -> bool:
     return bool(re.match(r"^[A-Za-z]:[\\/]", text)
-                or text.startswith("\\\\"))
+                or text.startswith("\\\\")
+                or text.lower().startswith(("//?/", "//./")))
 
 
 def _is_abs_text(text: str) -> bool:
@@ -193,6 +194,22 @@ def _path_junk(text: str) -> bool:
     and runs somewhere else, or nowhere."""
     if not text or any(ord(c) < 32 or ord(c) == 127 for c in text):
         return True
+    # Extended-length / device prefixes (\\?\C:\..., \\.\C:\...,
+    # \\?\UNC\host\share\...) name the same file: strip the
+    # prefix and judge the remainder (its ADS colon is still
+    # junk).  Rejecting the prefix read an owner-set extended
+    # Devon dir as junk and fell back to the default path.
+    lowered = text.lower()
+    for prefix in ("\\\\?\\unc\\", "\\\\.\\unc\\",
+                   "//?/unc/", "//./unc/"):
+        if lowered.startswith(prefix):
+            text = "\\\\" + text[len(prefix):]
+            break
+    else:
+        for prefix in ("\\\\?\\", "\\\\.\\", "//?/", "//./"):
+            if lowered.startswith(prefix):
+                text = text[len(prefix):]
+                break
     if re.match(r"^[A-Za-z]:(?![\\/])", text):
         return True
     if text.startswith("\\") and not text.startswith("\\\\"):
@@ -461,7 +478,11 @@ def append_regular(path: Path, text: str) -> bool:
                  | getattr(os, "O_NONBLOCK", 0))
         fd = os.open(path, flags, 0o644)
         try:
-            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not _stat.S_ISREG(info.st_mode) \
+                    or info.st_nlink > 1:
+                # A hardlinked log is its victim's other name:
+                # appending writes through into that file.
                 return False
             os.write(fd, text.encode("utf-8", "replace"))
         finally:
@@ -479,6 +500,7 @@ def journal(journal_dir: Path, text: str) -> None:
         # One decision, one line: embedded newlines in evidence
         # (cmdlines, stderr) must not forge journal entries.
         line = " ".join(str(text).splitlines())[:2000]
+        line = line.replace("\r", " ").replace("\n", " ")
         append_regular(journal_dir / "autostart.log",
                        f"{stamp} {line}\n")
     except (OSError, TypeError, ValueError):
@@ -517,6 +539,11 @@ def _duration_days(value: str) -> float | None:
     m = re.fullmatch(
         r"(?:(\d+)\.)?(\d+):(\d+):(\d+)(?:\.\d+)?", text)
     if m:
+        if any(g and len(g) > 15 for g in m.groups()):
+            # Astronomically long (unsigned digits only): a
+            # 400-digit day count OverflowError'd the float
+            # conversion and crashed status/ensure.
+            return float("inf")
         days, hours, minutes, seconds = (
             int(g) if g else 0 for g in m.groups())
         return days + hours / 24 + minutes / 1440 + seconds / 86400
@@ -559,8 +586,21 @@ def _ghost_reason(spec) -> str | None:
     register and then never runs and never repairs — the
     verify-after-install was string-only.  Refuse up front,
     before any PowerShell, present task or not."""
-    if not isinstance(spec, TaskSpec):
+    if type(spec) is not TaskSpec:
+        # A TaskSpec/str/Path subclass can lie between this
+        # check and register_ps (property/__str__ flips): the
+        # ghost check would approve one path and PowerShell
+        # would register another.  Exact types only.
         return f"unreadable spec {spec!r:.80}"
+    if type(spec.name) is not str \
+            or type(spec.arguments) is not str \
+            or type(spec.user) is not str \
+            or type(spec.description) is not str \
+            or type(spec.python) not in (Path, PosixPath,
+                                         WindowsPath) \
+            or type(spec.working_dir) not in (Path, PosixPath,
+                                              WindowsPath):
+        return "unreadable spec field types"
     if not isinstance(spec.name, str) or not spec.name.strip() \
             or spec.name != spec.name.strip() \
             or spec.name != spec.name.rstrip(". ") \
@@ -593,6 +633,11 @@ def _ghost_reason(spec) -> str | None:
     except (TypeError, ValueError):
         return "unreadable python/working_dir"
     args = spec.arguments.strip()
+    if args.startswith("'"):
+        # Task Scheduler arguments are not PowerShell: single
+        # quotes are literal to python, which then cannot open
+        # the quoted script — a ghost that verifies perfect.
+        return f"unreadable arguments {spec.arguments!r:.80}"
     if args.startswith('"'):
         end = args.find('"', 1)
         script = args[1:end] if end > 0 else ""
@@ -703,16 +748,28 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
 
 OPT_OUT_VALUES = ("0", "false", "no", "off", "disabled",
                   "disable")
+OPT_IN_VALUES = ("", "1", "true", "yes", "on", "enable",
+                 "enabled")
 
 
 def opted_out(env: dict | None = None) -> bool:
     env = os.environ if env is None else env
     if not hasattr(env, "get"):
         return True  # unreadable env: fail closed, do not install
-    value = env.get("GS_AUTOSTART_SELF_INSTALL", "")
+    try:
+        value = env.get("GS_AUTOSTART_SELF_INSTALL", "")
+    except Exception:  # noqa: BLE001 - unreadable env, fail closed
+        return True
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")
-    return str(value).strip().lower() in OPT_OUT_VALUES
+    if isinstance(value, bool):
+        return not value
+    if not isinstance(value, (str, int)):
+        return True  # None/NaN/junk: not an enable spelling
+    # Only a recognized enable spelling installs: an owner who
+    # wrote "none"/"never"/"stop" (or any junk) meant off, and
+    # reading unknown values as ON installed against that stop.
+    return str(value).strip().lower() not in OPT_IN_VALUES
 
 
 def self_install(journal_dir: Path, *, runner=run_ps,
