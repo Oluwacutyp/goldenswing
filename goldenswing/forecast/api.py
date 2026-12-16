@@ -27,9 +27,9 @@ import numpy as np
 import pandas as pd
 
 from ..backtest.data import REPO_ROOT
-from ._guard import _numeric_array, pos_int, prob_array, rank100
+from ._guard import _numeric_array, pos_int, prob_array, proba_ok, rank100
 from ._guard import fin as _fin
-from .labels import spec_for
+from .labels import HORIZONS, spec_for
 
 DEFAULT_BUNDLE = REPO_ROOT / "data" / "forecast_models.joblib"
 
@@ -83,7 +83,8 @@ class ForecastTable:
 
     @property
     def horizons(self) -> tuple[int, ...]:
-        return tuple(sorted(self.scores))
+        return tuple(sorted(
+            h for h in self.scores if pos_int(h) is not None))
 
     def ranks_at(self, direction: int, t: int) -> list[tuple[int, float]]:
         """(horizon, rank) pairs at bar ``t``, best rank first."""
@@ -106,7 +107,11 @@ class ForecastTable:
         if not hits:
             return None
         hits.sort()                      # cite short -> long horizon
-        parts = [f"@{self.scores[h].tag} "
+        def _tag(h):
+            tag = self.scores[h].tag
+            return tag if isinstance(tag, str) and tag.isalnum() \
+                else f"{h}b"
+        parts = [f"@{_tag(h)} "
                  f"(top {max(1.0, 100.0 - r):.0f}%)" for h, r in hits]
         return "Forecaster: big-move rank high " + ", ".join(parts)
 
@@ -144,6 +149,11 @@ class MultiHorizonScorer:
                     h = int(key)
                 if h is None or not isinstance(entry, dict):
                     continue
+                if h not in HORIZONS:
+                    # Unregistered horizon has no label geometry;
+                    # a forged 999999b rank is not a forecast.
+                    raise ValueError(
+                        f"bundle horizon {h} is not registered")
                 if h in entries:
                     raise ValueError(
                         "bundle has duplicate horizon keys")
@@ -161,19 +171,20 @@ class MultiHorizonScorer:
                 ps = []
                 if isinstance(models, dict):
                     for m in models.values():
-                        raw = np.asarray(m.predict_proba(Xv))
+                        try:
+                            raw = np.asarray(m.predict_proba(Xv))
+                        except Exception:  # noqa: BLE001,S112
+                            continue  # crashing model: absent
                         if raw.dtype.kind not in "fiu":
                             continue  # bool/string proba: absent
                         proba = raw.astype(float)
-                        classes = list(getattr(
-                            m, "classes_", [0, 1]))
-                        if proba.ndim == 2 \
-                                and proba.shape[1] == len(classes) \
-                                and classes.count(1) == 1 \
-                                and not any(isinstance(
-                                    c, (bool, np.bool_))
-                                    for c in classes) \
-                                and len(proba) == len(Xv):
+                        try:
+                            classes = list(getattr(
+                                m, "classes_", [0, 1]))
+                        except TypeError:
+                            continue
+                        if len(proba) == len(Xv) and proba_ok(
+                                proba, classes):
                             ps.append(prob_array(
                                 proba[:, classes.index(1)]))
                 if ps:
@@ -209,7 +220,8 @@ class MultiHorizonScorer:
             path = Path(path)
         except (TypeError, ValueError):
             return None, "no forecaster bundle configured"
-        if not path.exists():
+        if not path.is_file():
+            # FIFO/device would block joblib.load forever.
             return None, f"no forecaster bundle at {path}"
         try:
             import joblib

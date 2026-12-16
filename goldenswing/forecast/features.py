@@ -152,7 +152,8 @@ def _nearest_pool(pools, close_v, side):
     """Nearest pool actually ON its named side: a "pool above"
     priced below close read -6 ATR (saturated wrong-side
     distance), and [0] trusted list order over price."""
-    if close_v is None or not pools:
+    if close_v is None or not isinstance(pools, (list, tuple)) \
+            or not pools:
         return None
     prices = [_fin(getattr(pl, "price", None)) for pl in pools]
     valid = [v for v in prices if v is not None and (
@@ -214,15 +215,16 @@ def build_feature_frame(states: list[MarketState],
         r["trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.trend, 0.0)
         r["struct_age"] = _age(s.structure_event_age, 150.0)
         ev = s.last_structure_event
-        r["last_event_dir"] = _dir(ev.direction) if ev else 0.0
-        r["last_event_choch"] = 1.0 if ev and ev.kind == "CHOCH" else 0.0
+        r["last_event_dir"] = _dir(getattr(ev, "direction", None))
+        r["last_event_choch"] = 1.0 if getattr(
+            ev, "kind", None) == "CHOCH" else 0.0
         since_v = _fin(s.trend_since)
         r["trend_age"] = _age(
             None if since_v is None else t - since_v, 300.0)
 
         # ---- reader: liquidity / sweeps
         r["sweep_age"] = _age(s.sweep_age, 50.0)
-        r["sweep_dir"] = _dir(s.last_sweep.direction) if s.last_sweep else 0.0
+        r["sweep_dir"] = _dir(getattr(s.last_sweep, "direction", None))
         close_v = _fin(s.close)
         if close_v is not None and close_v <= 0:
             close_v = None  # a negative close is no price

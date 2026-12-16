@@ -70,7 +70,7 @@ from ._guard import fin as _fin2
 from ._guard import frame_arrays, label01, pos_int, rank100
 from ._guard import unit as _unit
 from .calibration import band_for_rank
-from .labels import spec_for
+from .labels import HORIZONS, spec_for
 
 #: Method name + version stamped on every outlook block.
 OUTLOOK_METHOD = "f1-empirical-v1"
@@ -115,6 +115,11 @@ def _r(value: float | None, nd: int = 2) -> float | None:
     return None if value is None else round(float(value), nd)
 
 
+def _clean_text(value, limit=80) -> str:
+    first = str(value).splitlines()[0] if str(value) else ""
+    return "".join(c for c in first if c.isprintable())[:limit]
+
+
 def tag_for(horizon: int) -> str:
     h = pos_int(horizon)
     if h is None and isinstance(horizon, str) and horizon.isdigit():
@@ -138,7 +143,14 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
     empty = {"ret_pct": np.zeros(0), "run_up": np.zeros(0),
              "run_dn": np.zeros(0)}
     h = pos_int(horizon)
-    if h1 is None or h is None or len(h1) <= h:
+    if h1 is None or h is None or not hasattr(h1, "index") \
+            or len(h1) <= h:
+        return empty
+    if isinstance(h1.index, pd.DatetimeIndex) and (
+            h1.index.hasnans or h1.index.duplicated().any()
+            or not h1.index.is_monotonic_increasing):
+        # Positional windows over shuffled/duplicate stamps read
+        # the past as the future.
         return empty
     horizon = h
     arrays, sound = frame_arrays(h1)
@@ -172,9 +184,11 @@ def _dominant(up: float | None, dn: float | None
     rank and its direction.  (None, None) when either side is
     unscored — a one-sided read has no state to condition on."""
     up_v, dn_v = rank100(up), rank100(dn)
-    if up_v is None or dn_v is None:
+    if up_v is None or dn_v is None or up_v == dn_v:
+        # An exact tie has no dominant side; >= conditioned on
+        # an UP state the ranks never stated.
         return None, None
-    return ("up", up_v) if up_v >= dn_v else ("dn", dn_v)
+    return ("up", up_v) if up_v > dn_v else ("dn", dn_v)
 
 
 def _sample_horizon(s: dict, horizon: int) -> bool:
@@ -242,10 +256,9 @@ def _disagreement(model_probs: Any, horizon: int) -> float | None:
     if not isinstance(entry, dict):
         return None
     ups, dns = entry.get("up"), entry.get("dn")
-    if not ups or not dns or len(ups) != len(dns) or len(ups) < 2:
-        return None
     if not isinstance(ups, (list, tuple)) \
-            or not isinstance(dns, (list, tuple)):
+            or not isinstance(dns, (list, tuple)) \
+            or len(ups) != len(dns) or len(ups) < 2:
         return None
     pairs = [(_unit(u), _unit(d)) for u, d in zip(ups, dns)]
     if any(u is None or d is None for u, d in pairs):
@@ -781,6 +794,9 @@ def build_outlook(*, ranks: dict, close: float | None,
                 cutoff, cutoff_invalid = None, True
     eff_h1, eff_samples = h1, samples
     if cutoff is not None:
+        if h1 is not None and not isinstance(
+                getattr(h1, "index", None), pd.DatetimeIndex):
+            eff_h1 = None  # cutoff unenforceable: no estimation
         if h1 is not None and len(h1) \
                 and isinstance(h1.index, pd.DatetimeIndex):
             idx = h1.index
@@ -818,20 +834,24 @@ def build_outlook(*, ranks: dict, close: float | None,
                     a = a.tz_localize("UTC") \
                         if a.tzinfo is None \
                         else a.tz_localize(None)
-                if not (a <= b < a + pd.Timedelta(hours=hh)):
+                # Resolved by the cutoff only: a sample stamped
+                # AFTER it (future) or still unresolved then is
+                # look-ahead, never conditioning evidence.
+                if a + pd.Timedelta(hours=hh) <= b:
                     kept.append(s_)
             eff_samples = kept
     trained_horizons = (trained or {}).get("horizons") \
         if isinstance(trained, dict) else {}
     trained_horizons = trained_horizons \
         if isinstance(trained_horizons, dict) else {}
-    if cutoff is not None and isinstance(trained, dict) \
-            and trained.get("trained_through"):
+    if cutoff is not None and isinstance(trained, dict):
         try:
-            through = pd.Timestamp(trained["trained_through"])
+            through = pd.Timestamp(trained.get("trained_through"))
         except Exception:  # noqa: BLE001
             through = None
-        if through is not None and not pd.isna(through):
+        if through is None or pd.isna(through):
+            trained_horizons = {}  # unproven: may train on future
+        else:
             a, b = through, cutoff
             if (a.tzinfo is None) != (b.tzinfo is None):
                 a = a.tz_localize("UTC") if a.tzinfo is None \
@@ -840,8 +860,9 @@ def build_outlook(*, ranks: dict, close: float | None,
                 trained_horizons = {}  # trained on future bars
     rank_keys = [k for k in (ranks if isinstance(ranks, dict)
                              else {})
-                 if pos_int(k) is not None
-                 or (isinstance(k, str) and k.isdigit())]
+                 if (pos_int(k) is not None and k in HORIZONS)
+                 or (isinstance(k, str) and k.isdigit()
+                     and int(k) in HORIZONS)]
     seen_h: set[int] = set()
     for key in sorted(rank_keys, key=lambda k: int(k)):
         h = int(key)
@@ -909,20 +930,44 @@ def horizon_line(tag: str, ho: dict,
     scenario + invalidation behind the call, and — when the
     spot is known — a flag when the whole interval sits on one
     side of spot (an extreme call, not an ordinary range)."""
-    if not ho or ho.get("direction") is None:
-        return (f"{tag} outlook unavailable — "
-                f"{ho.get('unavailable_reason') if ho else 'no data'}")
-    iv = ho.get("interval") or {}
+    if not isinstance(ho, dict) or ho.get("direction") not in (
+            "UP", "DOWN", "NEUTRAL"):
+        reason = ho.get("unavailable_reason") \
+            if isinstance(ho, dict) else None
+        return (f"{_clean_text(tag, 16)} outlook unavailable — "
+                f"{_clean_text(reason) if reason else 'no data'}")
+    iv = ho.get("interval") if isinstance(
+        ho.get("interval"), dict) else {}
+    _nums = [_f(ho.get(k)) for k in (
+        "point_price", "expected_move_usd", "expected_move_pct",
+        "fav_excursion_usd", "adv_excursion_usd")]
+    _iv = [_f(iv.get("low")), _f(iv.get("high")),
+           _f(iv.get("coverage"))]
+    if any(v is None for v in _nums + _iv) or _nums[0] <= 0 \
+            or not 0 < _iv[0] <= _iv[1] \
+            or not 0.0 < _iv[2] <= 1.0 \
+            or _nums[3] < 0 or _nums[4] < 0:
+        # String/bool/None fields crashed formatting or printed
+        # as a forecast no estimator stated.
+        return f"{_clean_text(tag, 16)} outlook unavailable — corrupt fields"
+    ho = {**ho, "point_price": _nums[0],
+          "expected_move_usd": _nums[1],
+          "expected_move_pct": _nums[2],
+          "fav_excursion_usd": _nums[3],
+          "adv_excursion_usd": _nums[4]}
+    iv = {"low": _iv[0], "high": _iv[1], "coverage": _iv[2]}
     line = (
-        f"{tag} {ho['direction']} → {ho['point_price']:,.1f} · "
+        f"{_clean_text(tag, 16)} {ho['direction']} → "
+        f"{ho['point_price']:,.1f} · "
         f"range {iv.get('low'):,.1f}–{iv.get('high'):,.1f} "
         f"({int(round(float(iv.get('coverage') or 0) * 100))}%) · "
         f"move {ho['expected_move_usd']:+,.1f} "
         f"({ho['expected_move_pct']:+.2f}%) · "
         f"fav +{ho['fav_excursion_usd']:,.0f} / "
         f"adv −{ho['adv_excursion_usd']:,.0f}")
-    probs = ho.get("probabilities") or {}
-    if probs.get("state") == "calibrated":
+    probs = ho.get("probabilities") if isinstance(
+        ho.get("probabilities"), dict) else {}
+    if probs.get("state") == "calibrated" and _probs_ok(probs):
         line += (f" · P up {probs['up']:.0%} · dn {probs['dn']:.0%} "
                  f"· flat {probs['neutral']:.0%}")
         if probs.get("large_up") is not None:
@@ -939,17 +984,17 @@ def horizon_line(tag: str, ho: dict,
     # D4: an interval entirely below (or above) spot is an
     # extreme call — flag it on the line, don't let it pass as
     # an ordinary range.
-    if close is not None and iv.get("low") is not None \
-            and iv.get("high") is not None:
-        if float(iv["high"]) < float(close):
+    close_v = _f(close)
+    if close_v is not None and close_v > 0:
+        if iv["high"] < close_v:
             line += " ⚠ whole interval below spot"
-        elif float(iv["low"]) > float(close):
+        elif iv["low"] > close_v:
             line += " ⚠ whole interval above spot"
     # D5: scenario + invalidation — the label machinery's
     # barriers, the condition that would prove the call wrong.
     scenario = ho.get("scenario")
-    if scenario:
-        line += f" · {scenario}"
+    if isinstance(scenario, str) and scenario:
+        line += f" · {_clean_text(scenario, 200)}"
         inv = _f(ho.get("invalidation"))
         if inv is not None:
             line += f" · invalidates at {inv:,.1f}"
@@ -1017,14 +1062,20 @@ def _horizons_split_line(horizons: dict) -> str | None:
     beyond their deadbands — name the two most opposed clocks."""
     ups: list[tuple[str, float]] = []
     dns: list[tuple[str, float]] = []
-    for key, ho in (horizons or {}).items():
-        if not ho or ho.get("expected_move_pct") is None:
+    for key, ho in (horizons or {}).items() \
+            if isinstance(horizons, dict) else []:
+        if not isinstance(ho, dict):
             continue
-        tag = tag_for(int(key))
+        move = _f(ho.get("expected_move_pct"))
+        h = pos_int(key) or (int(key) if isinstance(key, str)
+                             and key.isdigit() else None)
+        if move is None or h not in HORIZONS:
+            continue
+        tag = tag_for(h)
         if ho.get("direction") == "UP":
-            ups.append((tag, float(ho["expected_move_pct"])))
+            ups.append((tag, move))
         elif ho.get("direction") == "DOWN":
-            dns.append((tag, float(ho["expected_move_pct"])))
+            dns.append((tag, move))
     if not ups or not dns:
         return None
     up_tag = max(ups, key=lambda p: p[1])[0]
@@ -1045,7 +1096,13 @@ def ranks_disagreement_line(horizons: dict,
     if not ranks:
         return None
     opposed: list[tuple[str, str, str]] = []
-    for key in sorted((horizons or {}).keys(), key=lambda k: int(k)):
+    for key in sorted(
+            (k for k in (horizons or {})
+             if (pos_int(k) in HORIZONS)
+             or (isinstance(k, str) and k.isdigit()
+                 and int(k) in HORIZONS)),
+            key=lambda k: int(k)) if isinstance(
+                horizons, dict) else []:
         ho = horizons.get(key)
         if not isinstance(ho, dict) \
                 or ho.get("direction") not in ("UP", "DOWN"):
@@ -1126,14 +1183,17 @@ def contradiction_narration(horizons: dict) -> str | None:
     the horizons do not materially disagree (the same test as
     contradiction_line)."""
     rows: list[tuple[int, str, str, float, float | None]] = []
-    for key, ho in (horizons or {}).items():
-        if not ho or ho.get("expected_move_pct") is None:
+    for key, ho in (horizons or {}).items() \
+            if isinstance(horizons, dict) else []:
+        if not isinstance(ho, dict) \
+                or ho.get("direction") not in ("UP", "DOWN"):
             continue
-        if ho.get("direction") not in ("UP", "DOWN"):
+        move = _f(ho.get("expected_move_pct"))
+        h = pos_int(key) or (int(key) if isinstance(key, str)
+                             and key.isdigit() else None)
+        if move is None or h not in HORIZONS:
             continue
-        rows.append((int(key), tag_for(int(key)),
-                     str(ho["direction"]),
-                     float(ho["expected_move_pct"]),
+        rows.append((h, tag_for(h), str(ho["direction"]), move,
                      _f(ho.get("disagreement"))))
     ups = [r for r in rows if r[2] == "UP"]
     dns = [r for r in rows if r[2] == "DOWN"]
@@ -1174,9 +1234,16 @@ def contradiction_narration(horizons: dict) -> str | None:
 
 def _ranks_aux_line(ranks: dict) -> str:
     parts = []
-    for key in sorted((ranks or {}).keys(), key=lambda k: int(k)):
-        pair = ranks.get(key) or {}
-        up, dn = _f(pair.get("up")), _f(pair.get("dn"))
+    keys = [k for k in (ranks or {})
+            if pos_int(k) in HORIZONS
+            or (isinstance(k, str) and k.isdigit()
+                and int(k) in HORIZONS)] \
+        if isinstance(ranks, dict) else []
+    for key in sorted(keys, key=lambda k: int(k)):
+        pair = ranks.get(key)
+        if not isinstance(pair, dict):
+            continue
+        up, dn = rank100(pair.get("up")), rank100(pair.get("dn"))
         if up is None or dn is None:
             continue
         parts.append(f"{tag_for(int(key))} up {up:.0f} / dn {dn:.0f}")
@@ -1192,21 +1259,25 @@ def _record_line(outlook: dict) -> str | None:
         return None
     parts: list[str] = []
     if outlook.get("created"):
-        parts.append(f"created {outlook['created']}")
+        parts.append(f"created {_clean_text(outlook['created'])}")
     if outlook.get("data_cutoff"):
-        parts.append(f"cutoff {outlook['data_cutoff']}")
-    expiry = outlook.get("expiry") or {}
+        parts.append(f"cutoff {_clean_text(outlook['data_cutoff'])}")
+    expiry = outlook.get("expiry") if isinstance(
+        outlook.get("expiry"), dict) else {}
     exp_parts = []
-    for key in sorted(expiry.keys(), key=lambda k: int(k)):
+    for key in sorted(
+            (k for k in expiry if isinstance(k, str) and k.isdigit()
+             and int(k) in HORIZONS), key=lambda k: int(k)):
         if expiry.get(key):
-            exp_parts.append(f"{tag_for(int(key))} {expiry[key]}")
+            exp_parts.append(
+                f"{tag_for(int(key))} {_clean_text(expiry[key])}")
     if exp_parts:
         parts.append("expires " + " · ".join(exp_parts))
     ver = outlook.get("model_version")
     feat = outlook.get("feature_set")
     if ver or feat:
-        parts.append("model " + (str(ver) if ver else "?")
-                     + (f" ({feat})" if feat else ""))
+        parts.append("model " + (_clean_text(ver) if ver else "?")
+                     + (f" ({_clean_text(feat)})" if feat else ""))
     if not parts:
         return None
     return "record: " + " · ".join(parts)
@@ -1225,9 +1296,13 @@ def render_card(*, close: float | None, bar_time: Any,
     path — the card says so.  D5: the record's provenance rides
     the footer."""
     lines = ["🔮 FORECAST — not a trade signal, not an order"]
-    head = f"XAUUSD {close:,.1f} @ {bar_time}" if close is not None \
-        else f"XAUUSD @ {bar_time}"
-    horizons = (outlook or {}).get("horizons") or {}
+    close_v = _f(close)
+    head = f"XAUUSD {close_v:,.1f} @ {_clean_text(bar_time)}" \
+        if close_v is not None and close_v > 0 \
+        else f"XAUUSD @ {_clean_text(bar_time)}"
+    horizons = (outlook or {}).get("horizons") \
+        if isinstance(outlook, dict) else {}
+    horizons = horizons if isinstance(horizons, dict) else {}
     head_ok = False
     if headline is not None:
         try:
@@ -1239,16 +1314,25 @@ def render_card(*, close: float | None, bar_time: Any,
                 and own.get("direction") == head_dir
         except (TypeError, ValueError, IndexError):
             head_ok = False
-    if headline is not None and head_ok:
-        head += (f" — new crossing: big-move rank {headline[2]:.0f} "
+    if headline is not None and head_ok \
+            and rank100(headline[2]) is not None \
+            and str(headline[0]).lower() in ("up", "dn"):
+        head += (f" — new crossing: big-move rank "
+                 f"{rank100(headline[2]):.0f} "
                  f"{str(headline[0]).upper()} "
                  f"@{tag_for(int(headline[1]))}")
     lines.append(head)
     any_uncalibrated = False
-    for key in sorted(horizons.keys(), key=lambda k: int(k)):
-        ho = horizons[key]
-        lines.append(horizon_line(tag_for(int(key)), ho, close=close))
-        probs = ho.get("probabilities") or {}
+    for key in sorted(
+            (k for k in horizons
+             if pos_int(k) in HORIZONS
+             or (isinstance(k, str) and k.isdigit()
+                 and int(k) in HORIZONS)),
+            key=lambda k: int(k)):
+        ho = horizons[key] if isinstance(horizons[key], dict) else {}
+        lines.append(horizon_line(tag_for(int(key)), ho, close=close_v))
+        probs = ho.get("probabilities") if isinstance(
+            ho.get("probabilities"), dict) else {}
         if probs.get("state") != "calibrated":
             any_uncalibrated = True
     for line in contradiction_lines(
@@ -1269,7 +1353,9 @@ def render_card(*, close: float | None, bar_time: Any,
         lines.append(
             "probabilities uncalibrated where no P line shows — "
             "the resolved history in that rank band is still thin")
-    method = (outlook or {}).get("method") or OUTLOOK_METHOD
+    method = _clean_text((outlook or {}).get("method")
+                         or OUTLOOK_METHOD) \
+        if isinstance(outlook, dict) else OUTLOOK_METHOD
     if method == OUTLOOK_METHOD:
         lines.append(
             f"outlook: {OUTLOOK_METHOD} — empirical distributions, "
@@ -1292,8 +1378,14 @@ def render_status_lines(outlook: dict) -> list[str]:
     if not outlook:
         return []
     lines = ["  outlook (F1 — numbers, not ranks):"]
-    horizons = outlook.get("horizons") or {}
-    for key in sorted(horizons.keys(), key=lambda k: int(k)):
+    horizons = outlook.get("horizons") if isinstance(
+        outlook.get("horizons"), dict) else {}
+    for key in sorted(
+            (k for k in horizons
+             if pos_int(k) in HORIZONS
+             or (isinstance(k, str) and k.isdigit()
+                 and int(k) in HORIZONS)),
+            key=lambda k: int(k)):
         lines.append("    " + horizon_line(tag_for(int(key)),
                                            horizons[key]))
     split = contradiction_line(horizons)

@@ -34,7 +34,6 @@ a single fresh row can be scored without a history frame.
 from __future__ import annotations
 
 import datetime
-import os
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -42,7 +41,17 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._guard import frame_arrays, model_ok, pos_int, prob_array, stamps_sane
+from ._guard import (
+    atomic_write,
+    check_output_path,
+    frame_arrays,
+    model_ok,
+    pos_int,
+    prob_array,
+    proba_ok,
+    stamps_sane,
+)
+from ._guard import count as _count
 from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .structure import chop_member, structure_member
@@ -76,6 +85,8 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
     row stamped at its open would read the H4/D1 bar that merely
     CONTAINS that hour, whose close is hours in the row's future.
     """
+    if not isinstance(frames, dict):
+        raise ValueError("frames must be a dict")  # noqa: TRY004
     if stamp == "close":
         return dict(frames)
     if stamp != "open":
@@ -86,7 +97,10 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
         minutes = TF_MINUTES.get(tf)
         if minutes is None:
             continue  # unknown duration: never merge unshifted
-        if frame is None or len(frame) == 0:
+        if frame is None or not hasattr(frame, "index") \
+                or len(frame) == 0:
+            if frame is not None and not hasattr(frame, "index"):
+                raise ValueError(f"{tf} frame is not a frame")
             out[tf] = frame
             continue
         if not isinstance(frame.index, pd.DatetimeIndex):
@@ -134,6 +148,13 @@ def _atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     before warmup still drop instead of scoring a fake zero.
     """
     from ..live.atr import atr_series
+    period = pos_int(period)
+    if period is None or period > 10000:
+        raise ValueError("ATR period is not a positive int")
+    if any(df[c].dtype.kind not in "fiu"
+           for c in ("high", "low", "close")):
+        # Bool/string OHLC coerces under dtype=float.
+        raise ValueError("ATR frame lacks numeric OHLC")
     vals = atr_series(df["high"].to_numpy(dtype=float),
                       df["low"].to_numpy(dtype=float),
                       df["close"].to_numpy(dtype=float), period)
@@ -212,7 +233,12 @@ def build_mtf_frame(frames: dict, *, as_of=None,
     if h1 is None or len(h1) == 0:
         raise ValueError("cannot build MTF frame: no H1 frame")
     for tf, frame in frames.items():
-        if frame is None or len(frame) == 0:
+        if frame is None:
+            continue
+        if not hasattr(frame, "index"):
+            raise ValueError(
+                f"cannot build MTF frame: {tf} is not a frame")
+        if len(frame) == 0:
             continue
         if not isinstance(frame.index, pd.DatetimeIndex):
             raise ValueError(  # noqa: TRY004
@@ -305,7 +331,9 @@ def _purge_mask(n: int, cut: int, horizon: int) -> np.ndarray:
     rows near the split leak the holdout into the reported metrics.
     """
     h = pos_int(horizon)
-    if h is None or not isinstance(n, (int, np.integer)) \
+    if h is None or isinstance(cut, (bool, np.bool_)) \
+            or not isinstance(cut, (int, np.integer)) \
+            or not isinstance(n, (int, np.integer)) \
             or isinstance(n, bool) or n < 0:
         return np.zeros(max(int(n), 0) if isinstance(
             n, (int, np.integer)) else 0, dtype=bool)
@@ -362,7 +390,8 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
                             dtype=float)
                         classes = list(getattr(
                             m, "classes_", [0, 1]))
-                        if proba.ndim == 2 and 1 in classes:
+                        if proba.shape[0] == int(hold_mask.sum()) \
+                                and proba_ok(proba, classes):
                             ps.append(prob_array(
                                 proba[:, classes.index(1)]))
                     p = np.nanmean(ps, axis=0) if ps else np.full(
@@ -447,10 +476,22 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows,
     from .calibration import fit_platt_calibrator
 
     spec = spec_for(horizon)
+    if not isinstance(rows, np.ndarray) or rows.dtype != bool \
+            or rows.ndim != 1 or len(rows) != len(Xv) \
+            or int(rows.sum()) < 50:
+        raise ValueError(
+            f"horizon {horizon}: too few labelled rows to fit")
     models: dict[str, dict] = {}
     base_rates: dict[str, float] = {}
     for dname, y in (("up", y_up), ("dn", y_dn)):
         yy = y.to_numpy(dtype=float)[rows]
+        if not np.isfinite(yy).all() \
+                or set(np.unique(yy)) != {0.0, 1.0}:
+            # Single-class/non-binary labels fit a constant
+            # dressed as a model (or crash inside sklearn).
+            raise ValueError(
+                f"horizon {horizon} {dname}: labels are not "
+                "both classes present")
         models[dname] = {}
         for name, model in make_models(0).items():
             model.fit(Xv[rows], yy)
@@ -525,19 +566,17 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
             classes = list(getattr(m, "classes_", [0, 1]))
         except TypeError:
             continue
-        if proba.ndim == 2 and proba.shape[0] == n \
-                and proba.shape[1] == len(classes) \
-                and classes.count(1) == 1 and not any(
-                    isinstance(c, (bool, np.bool_))
-                    for c in classes):
+        if proba.shape[0] == n and proba_ok(proba, classes):
             ps.append(prob_array(proba[:, classes.index(1)]))
     p = np.nanmean(ps, axis=0) if ps else np.full(n, np.nan)
     cal = (fitted.get("calibrators") or {}).get(dname) \
         if isinstance(fitted.get("calibrators"), dict) else None
     if cal is not None and ps:
         try:
-            p = apply_platt_calibrator(cal, p)
+            p = prob_array(apply_platt_calibrator(cal, p))
         except Exception:  # noqa: BLE001 — junk calibrator absent
+            return np.full(n, np.nan)
+        if p.shape != (n,):
             return np.full(n, np.nan)
     return p
 
@@ -576,6 +615,23 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     horizons = bundle.get("horizons")
     if not isinstance(horizons, dict):
         return False, "bundle lacks horizons"
+    def _norm_keys(mapping):
+        seen = {}
+        for key in mapping:
+            h = pos_int(key)
+            if h is None and isinstance(key, str) and key.isdigit() \
+                    and str(int(key)) == key:
+                h = int(key)
+            if h is None or h in seen:
+                return None
+            seen[h] = key
+        return seen
+    # Duplicate int/str keys (24 and "24" carrying different
+    # models) and unregistered extra horizons are forgery
+    # shapes: which entry scores must never be ambiguous.
+    if _norm_keys(horizons) is None or set(
+            _norm_keys(horizons)) != set(HORIZONS):
+        return False, "bundle horizon keys are not the registered set"
     for h in HORIZONS:
         entry = horizons.get(h) or horizons.get(str(h))
         if not isinstance(entry, dict):
@@ -584,12 +640,22 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         if not isinstance(mh, dict) or not _models_ok(mh.get("up")) \
                 or not _models_ok(mh.get("dn")):
             return False, f"bundle horizon {h} lacks up/dn models"
+        rates = entry.get("base_rates")
+        if rates is not None and (not isinstance(rates, dict)
+                or any(_unit(rates.get(d)) is None
+                       for d in ("up", "dn"))):
+            return False, f"bundle horizon {h} base_rates junk"
+        labelled = entry.get("labelled_bars")
+        if labelled is not None and not _count(labelled):
+            return False, f"bundle horizon {h} labelled_bars junk"
     stamp_reason = stamps_sane(bundle.get("trained_through"),
                                bundle.get("trained_at"))
     if stamp_reason:
         return False, f"bundle {stamp_reason}"
     quantiles = bundle.get("ref_quantiles")
-    if not isinstance(quantiles, dict):
+    if not isinstance(quantiles, dict) \
+            or _norm_keys(quantiles) is None or set(
+                _norm_keys(quantiles)) != set(HORIZONS):
         return False, "bundle lacks reference quantiles"
     for h in HORIZONS:
         entry = quantiles.get(h) or quantiles.get(str(h))
@@ -599,7 +665,9 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
             # Bool/str quantiles coerce under dtype=float
             # (True->1.0): prob_array maps them absent instead.
             q = prob_array(entry.get(dname))
-            if q.ndim != 1 or len(q) < 2 \
+            # 101 percentiles is the format; a 2-point "quantile"
+            # list mints ranks of 0/50/100 from nothing.
+            if q.ndim != 1 or len(q) != 101 \
                     or not np.isfinite(q).all() \
                     or (q < 0).any() or (q > 1).any() \
                     or (np.diff(q) < -1e-9).any():
@@ -618,9 +686,13 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
         for dname in ("up", "dn"):
             ps = []
             for m in entry["models"][dname].values():
-                proba = np.asarray(m.predict_proba(Xv), dtype=float)
+                raw = np.asarray(m.predict_proba(Xv))
+                if raw.dtype.kind not in "fiu":
+                    continue
+                proba = raw.astype(float)
                 classes = list(getattr(m, "classes_", [0, 1]))
-                if proba.ndim == 2 and 1 in classes:
+                if proba.shape[0] == len(Xv) and proba_ok(
+                        proba, classes):
                     ps.append(prob_array(proba[:, classes.index(1)]))
             p = np.nanmean(ps, axis=0) if ps else np.full(
                 len(Xv), np.nan)
@@ -665,6 +737,7 @@ def train_from_frames(frames: dict, out_path: str | Path, *,
         raise ValueError(
             "cannot train: joblib is not installed on this host")
 
+    check_output_path(out_path)
     frames = close_stamped_frames(frames, stamp=stamp)
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
@@ -722,14 +795,15 @@ def train_from_frames(frames: dict, out_path: str | Path, *,
         "ref_quantiles": _reference_quantiles(Xv, horizons),
         "train_frame": "mt5_stack",
     }
+    valid, reason = _validate_bundle(bundle)
+    if not valid:
+        # Never replace a live bundle with one validation
+        # itself refuses (NaN quantiles, junk stamps).
+        raise ValueError(f"trained bundle invalid: {reason}")
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic swap: a concurrent scorer (mtime-cached bundle reload)
-    # must never read a half-written bundle. On failure the old
-    # bundle stays untouched.
-    tmp_path = out_path.with_name(out_path.name + ".tmp")
-    joblib.dump(bundle, tmp_path)
-    os.replace(tmp_path, out_path)
+    # Atomic swap via mkstemp temp: a predictable name.tmp was
+    # a symlink write-through onto whatever it pointed at.
+    atomic_write(out_path, lambda tmp: joblib.dump(bundle, tmp))
     return {
         "saved": str(out_path),
         "version": BUNDLE_VERSION,
@@ -911,7 +985,9 @@ def score_last_row(frames: dict, bundle: dict,
         if qentry is None:
             qentry = bundle["ref_quantiles"].get(str(h))
         if not isinstance(qentry, dict) or not all(
-                d in qentry for d in ("up", "dn")):
+                d in qentry for d in ("up", "dn")) or any(
+                len(prob_array(qentry[d])) != 101
+                for d in ("up", "dn")):
             return None, f"bundle invalid: horizon {h} quantiles"
     try:
         if not isinstance(frames, dict):
@@ -930,6 +1006,12 @@ def score_last_row(frames: dict, bundle: dict,
         close_v = float(h1["close"].iloc[-1])
         if not np.isfinite(close_v) or close_v <= 0:
             return None, "last H1 close is corrupt"
+        if {"open", "high", "low"} <= set(h1.columns):
+            _arr, _sound = frame_arrays(h1)
+            if _arr is None or not _sound[-1]:
+                # A supplied X_row bypassed bar soundness: an
+                # inverted last bar scored under a fresh stamp.
+                return None, "last H1 bar is corrupt"
         bar_time = h1.index[-1]
         if as_of is not None:
             from .lookahead import frame_cutoff
@@ -1010,11 +1092,8 @@ def score_last_row(frames: dict, bundle: dict,
                     _scalar(proba[:, classes.index(1)],
                             field=f"per-model probability "
                                   f"(horizon {h}, {dname})")
-                if proba.ndim != 2 or proba.shape[0] != 1 \
-                        or proba.shape[1] != len(classes) \
-                        or classes.count(1) != 1 \
-                        or any(isinstance(c, (bool, np.bool_))
-                               for c in classes):
+                if proba.shape[0] != 1 or not proba_ok(
+                        proba, classes):
                     continue
                 v = _unit(_scalar(
                     proba[:, classes.index(1)],
@@ -1071,9 +1150,13 @@ def bundle_accrual(bundle_path: str | Path, h1,
         "new_bars": None, "threshold": MIN_NEW_BARS_RETRAIN,
         "trained_through": None, "due": True, "cause": None,
         "reason": ""}
+    if isinstance(bundle_path, (bool, int, float, np.bool_)):
+        acc.update(cause="no_bundle",
+                   reason="no forecaster bundle configured")
+        return acc
     path = Path(bundle_path)
     if bundle is _UNSET:
-        if not path.exists():
+        if not path.is_file():
             acc.update(cause="no_bundle",
                        reason=f"no forecaster bundle at {path}")
             return acc
@@ -1104,7 +1187,12 @@ def bundle_accrual(bundle_path: str | Path, h1,
                    reason=f"bundle invalid ({reason}) — retraining")
         return acc
     through = pd.Timestamp(bundle["trained_through"])
-    idx = h1.sort_index().index
+    if h1 is None or not hasattr(h1, "index") or not isinstance(
+            h1.index, pd.DatetimeIndex):
+        acc.update(cause="invalid",
+                   reason="h1 frame unusable — retraining")
+        return acc
+    idx = h1.index[~h1.index.isna()].unique()
     # A naive stamp (old bundle, hand-edited stamp) must not crash
     # the comparison against a tz-aware stack: read it under the
     # engine's UTC convention, and vice versa for a naive stack.

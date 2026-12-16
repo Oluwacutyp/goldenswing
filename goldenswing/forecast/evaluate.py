@@ -21,6 +21,17 @@ from ._guard import unit as _unit
 THRESHOLDS = (0.5, 0.6, 0.7)
 
 
+def _frames_ok(probs, labels) -> bool:
+    # A duplicated index double-counts one bar (reindex
+    # expands its label onto every alias row).
+    return isinstance(probs, pd.DataFrame) \
+        and isinstance(labels, pd.DataFrame) \
+        and not probs.columns.duplicated().any() \
+        and not labels.columns.duplicated().any() \
+        and not probs.index.duplicated().any() \
+        and not labels.index.duplicated().any()
+
+
 def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
               det_signed: pd.Series) -> pd.DataFrame:
     """AUC per model / ensemble / detector-score baseline, per
@@ -28,10 +39,7 @@ def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
     (score x direction) aligned positionally with ``probs``."""
     from sklearn.metrics import roc_auc_score
 
-    if not isinstance(probs, pd.DataFrame) \
-            or not isinstance(labels, pd.DataFrame) \
-            or probs.columns.duplicated().any() \
-            or labels.columns.duplicated().any():
+    if not _frames_ok(probs, labels):
         return pd.DataFrame()
     rows = []
     idx = probs.index
@@ -73,12 +81,14 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     """Precision / recall / alert count at probability thresholds."""
     from sklearn.metrics import precision_score, recall_score
 
-    if not isinstance(probs, pd.DataFrame) \
-            or not isinstance(labels, pd.DataFrame) \
-            or probs.columns.duplicated().any() \
-            or labels.columns.duplicated().any() \
-            or column not in probs.columns \
-            or ycol not in labels.columns:
+    try:
+        cols_ok = column in probs.columns \
+            and ycol in labels.columns
+    except Exception:  # noqa: BLE001 — unhashable junk column
+        cols_ok = False
+    if not _frames_ok(probs, labels) or not cols_ok \
+            or isinstance(thresholds, (str, bytes)) \
+            or not hasattr(thresholds, "__iter__"):
         return pd.DataFrame()
     idx = probs.index
     y = label_array(labels[ycol].reindex(idx))
@@ -86,10 +96,12 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     ok = np.isfinite(y) & np.isfinite(p)
     y, p = y[ok], p[ok]
     rows = []
+    seen_th: set[float] = set()
     for th in thresholds:
         th_v = _unit(th)
-        if th_v is None:
+        if th_v is None or th_v in seen_th:
             continue
+        seen_th.add(th_v)
         th = th_v
         fired = p >= th
         rows.append({
@@ -108,13 +120,13 @@ def calibration(probs: pd.DataFrame, labels: pd.DataFrame,
                 column: str, ycol: str, bins: int = 10) -> pd.DataFrame:
     """Reliability by predicted-probability decile: mean predicted vs
     empirical event rate per bin."""
+    try:
+        cols_ok = column in probs.columns \
+            and ycol in labels.columns
+    except Exception:  # noqa: BLE001 — unhashable junk column
+        cols_ok = False
     if pos_int(bins) is None or bins > 100 \
-            or not isinstance(probs, pd.DataFrame) \
-            or not isinstance(labels, pd.DataFrame) \
-            or probs.columns.duplicated().any() \
-            or labels.columns.duplicated().any() \
-            or column not in probs.columns \
-            or ycol not in labels.columns:
+            or not _frames_ok(probs, labels) or not cols_ok:
         return pd.DataFrame()
     idx = probs.index
     d = pd.DataFrame({"p": prob_array(probs[column]),

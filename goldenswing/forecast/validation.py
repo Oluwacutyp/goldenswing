@@ -196,7 +196,8 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     still testifies."""
     records: list[dict] = []
     malformed = 0
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    text = Path(path).read_text(encoding="utf-8-sig",
+                                errors="replace")
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -218,7 +219,11 @@ def _f(value: Any) -> float | None:
 
 
 def _r(value: float | None, nd: int = 4) -> float | None:
-    return None if value is None else round(float(value), nd)
+    # Overflowed arithmetic (inf/nan from huge magnitudes) is
+    # unmeasured, never a metric strict JSON cannot carry.
+    if value is None or not math.isfinite(float(value)):
+        return None
+    return round(float(value), nd)
 
 
 def _mean(values: list[float]) -> float | None:
@@ -306,6 +311,15 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     shape honestly (forecasts seen, without outlook, bars never
     reconciled, horizons not yet resolved), in S4's
     pairs/pending spirit: pending is reported, never scored."""
+    if isinstance(records, (list, tuple)):
+        records = list(records)
+    elif records is None:
+        records = []
+    else:
+        try:
+            records = list(records)
+        except TypeError:
+            records = []
     forecasts: dict = {}
     order: list = []
     n_forecast = 0
@@ -367,7 +381,10 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             outcome = outcomes.get(str(horizon)) or {}
             ret = _f(outcome.get("ret_pct"))
             if method is None or ret is None or close is None \
-                    or close <= 0 or ret <= -100.0:
+                    or close <= 0 or ret <= -100.0 \
+                    or abs(ret) > 1e6 \
+                    or not math.isfinite(
+                        close * (1.0 + ret / 100.0)):
                 if method is not None:
                     n_unresolved += 1
                 continue
@@ -436,6 +453,29 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             cov = _unit(interval.get("coverage"))
             interval_ok = cov is not None and abs(
                 cov - INTERVAL_COVERAGE) <= 1e-9
+            deadband = _f(ho.get("deadband_pct"))
+            if deadband is not None and deadband < 0:
+                # Corrupt deadband: direction_class abs()-repairs
+                # it into hits. NaN makes the realized class
+                # unmeasurable instead.
+                deadband = float("nan")
+            # Calibrated is a claim with evidence: a stated n
+            # must clear the same trust floor the producer
+            # applies (MIN_PROB_N = REPORT_MIN_N) — calibrated
+            # on n=0/thin/bool evidence is unmeasured, never
+            # self-certified. (Absent n is the legacy journal
+            # shape and stays measured.)
+            probs_ok = probs.get("state") == "calibrated" and (
+                "n" not in probs
+                or (_count(probs.get("n")) or 0) >= REPORT_MIN_N)
+            shadow_ok = isinstance(shadow, dict) \
+                and shadow.get("state") == "shadow" \
+                and shadow.get("up") is not None
+            y_up, y_dn = outcome.get("y_up"), outcome.get("y_dn")
+            if label01(y_up) == 1 and label01(y_dn) == 1:
+                # The barrier race is mutually exclusive: both
+                # won is a forged outcome, unmeasured both ways.
+                y_up = y_dn = None
             rows.append({
                 "bar_time": bar,
                 "generated_at": str(record.get("generated_at")
@@ -454,20 +494,17 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 "fav_est": _f(ho.get("fav_excursion_usd")),
                 "adv_est": _f(ho.get("adv_excursion_usd")),
                 "disagreement": _f(ho.get("disagreement")),
-                "deadband_pct": _f(ho.get("deadband_pct")),
-                "probs": (probs if probs.get("state")
-                          == "calibrated" else None),
-                "shadow": (shadow if isinstance(shadow, dict)
-                           and shadow.get("up") is not None
-                           else None),
+                "deadband_pct": deadband,
+                "probs": dict(probs) if probs_ok else None,
+                "shadow": dict(shadow) if shadow_ok else None,
                 "dom_side": dom,
                 "session": _session_of(bar),
                 "ret_pct": ret,
                 "endpoint": close * (1.0 + ret / 100.0),
                 "run_up": run_up, "run_dn": run_dn,
                 "fav_real": fav, "adv_real": adv,
-                "y_up": outcome.get("y_up"),
-                "y_dn": outcome.get("y_dn"),
+                "y_up": y_up,
+                "y_dn": y_dn,
             })
     def _sort_key(r):
         try:
@@ -634,7 +671,7 @@ def _prob_metrics(stated: list[tuple[dict, str | None,
                 for cls in ("up", "dn", "neutral")}
         if realized not in ("up", "dn", "neutral") \
                 or any(v is None for v in vals.values()) \
-                or abs(sum(vals.values()) - 1.0) > 0.02:
+                or abs(sum(vals.values()) - 1.0) > 0.01:
             continue
         n += 1
         briers.append(sum(
@@ -670,12 +707,16 @@ def _rendered_probs(rows: list[dict]) -> list:
 
 
 def _shadow_probs(rows: list[dict]) -> list:
-    return [(r["shadow"],
-             direction_class(r["ret_pct"],
-                             _f((r["shadow"] or {})
-                                .get("deadband_pct"))),
-             None)
-            for r in rows if r["shadow"] is not None]
+    out = []
+    for r in rows:
+        if r["shadow"] is None:
+            continue
+        db = _f((r["shadow"] or {}).get("deadband_pct"))
+        if db is not None and db < 0:
+            db = float("nan")  # corrupt, never abs()-repaired
+        out.append((r["shadow"],
+                    direction_class(r["ret_pct"], db), None))
+    return out
 
 
 def _large_metrics(rows: list[dict]) -> dict[str, Any]:
@@ -862,7 +903,14 @@ def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
     unless a measured component already failed it."""
     hold = scored["holdout"]
     pooled = scored["pooled"]
-    if hold["point"]["n"] >= VERDICT_MIN_N:
+    # Firmness reads the holdout's scored ROWS, not its point
+    # subset: omitting point_price on holdout failures flipped
+    # a verdict-grade holdout to a pooled provisional pass.
+    hold_rows = hold.get("n")
+    if not isinstance(hold_rows, int) or isinstance(
+            hold_rows, bool):
+        hold_rows = hold["point"]["n"]
+    if hold_rows >= VERDICT_MIN_N:
         seg_name, seg = "holdout", hold
         firm = True
     else:
@@ -870,16 +918,30 @@ def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
         firm = False
     checks: dict[str, Any] = {}
     fails: list[str] = []
+    seg_rows = seg.get("n")
+    if not isinstance(seg_rows, int) or isinstance(
+            seg_rows, bool):
+        seg_rows = seg["point"]["n"]
+
+    def _record(name: str, ok: bool, value, n: int,
+                complete: bool) -> None:
+        # A measured FAIL always fails. A measured pass on a
+        # selectively-omitted subset (answered horizons carry
+        # point/interval/direction whole) is unmeasured, never
+        # within band on the rows that happened to state it.
+        if ok and not complete:
+            return
+        checks[name] = {"ok": ok, "value": value, "n": n}
+        if not ok:
+            fails.append(name)
     iv, pr, di, po = seg["interval"], seg["probabilities"], \
         seg["direction"], seg["point"]
     if iv["n"] >= REPORT_MIN_N and iv["coverage"] is not None:
         ok = abs(iv["coverage"] - (iv["target"]
                                    or INTERVAL_COVERAGE)) \
             <= COVERAGE_TOL
-        checks["coverage"] = {"ok": ok, "value": iv["coverage"],
-                              "n": iv["n"]}
-        if not ok:
-            fails.append("coverage")
+        _record("coverage", ok, iv["coverage"], iv["n"],
+                iv["n"] >= seg_rows)
     if pr["n"] >= REPORT_MIN_N and pr["ece"] is not None:
         ok = pr["ece"] <= ECE_MAX
         checks["ece"] = {"ok": ok, "value": pr["ece"],
@@ -888,16 +950,13 @@ def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
             fails.append("ece")
     if di["calls"] >= REPORT_MIN_N and di["hit_rate"] is not None:
         ok = di["hit_rate"] > DIRECTION_MIN_HIT
-        checks["direction"] = {"ok": ok, "value": di["hit_rate"],
-                               "n": di["calls"]}
-        if not ok:
-            fails.append("direction")
+        stated = di["calls"] + (di.get("neutral_n") or 0)
+        _record("direction", ok, di["hit_rate"], di["calls"],
+                stated >= seg_rows)
     if po["n"] >= REPORT_MIN_N and po["skill"] is not None:
         ok = po["skill"] < POINT_SKILL_MAX
-        checks["point_skill"] = {"ok": ok, "value": po["skill"],
-                                 "n": po["n"]}
-        if not ok:
-            fails.append("point_skill")
+        _record("point_skill", ok, po["skill"], po["n"],
+                po["n"] >= seg_rows)
     unmeasured = [name for name in
                   ("coverage", "ece", "direction", "point_skill")
                   if name not in checks]
@@ -908,7 +967,7 @@ def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
     else:
         state = "within_band"
     return {"state": state, "segment": seg_name, "firm": firm,
-            "n": po["n"], "checks": checks, "fails": fails,
+            "n": seg_rows, "checks": checks, "fails": fails,
             "unmeasured": unmeasured,
             "mae_usd": po["mae_usd"], "coverage": iv["coverage"],
             "hit_rate": di["hit_rate"], "ece": pr["ece"]}
@@ -974,9 +1033,16 @@ def validate(records: list[dict], *,
     reporting the real journal size.  Defaults to ``len(records)``
     when the caller really did pass the whole journal.
     """
-    records = records if isinstance(records, (list, tuple)) \
-        else []
-    rows, coverage = build_scored_rows(list(records))
+    if isinstance(records, (list, tuple)):
+        records = list(records)
+    elif records is None:
+        records = []
+    else:
+        try:
+            records = list(records)
+        except TypeError:
+            records = []
+    rows, coverage = build_scored_rows(records)
     segments, boundary = _split_segments(rows)
     edges = _vol_edges(segments["eval"])
     cells: dict[str, dict[str, Any]] = {}
@@ -1010,7 +1076,8 @@ def validate(records: list[dict], *,
                       for v in verdicts)
                else "insufficient_data")
     return {
-        "journal_records": (
+        "journal_records": max(
+            len(records),
             _count(journal_records) or 0
             if journal_records is not None else len(records)),
         "malformed_lines": _count(malformed) or 0,

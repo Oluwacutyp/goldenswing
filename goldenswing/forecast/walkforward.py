@@ -225,7 +225,10 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     # proba column then misreads.
     y = {"up": label_array(labels["y_up"].to_numpy()),
          "dn": label_array(labels["y_dn"].to_numpy())}
-    label_known = ~np.isnan(y["up"]) & ~np.isnan(y["dn"])
+    # Both barrier races won is impossible: such a row's label
+    # is unknown, never training/test evidence for both sides.
+    label_known = ~np.isnan(y["up"]) & ~np.isnan(y["dn"]) \
+        & ~((y["up"] == 1.0) & (y["dn"] == 1.0))
     folds = make_folds(n, label_known, horizon, initial_train, step)
 
     cols = [f"{m}_{d}" for m in MODEL_NAMES for d in ("up", "dn")] \
@@ -255,7 +258,10 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
                     continue
                 out.loc[te, f"{mname}_{dname}"] = p
                 preds.append(p)
-            if preds:
+            if len(preds) == len(MODEL_NAMES):
+                # The ensemble is the mean of ALL THREE models;
+                # a subset mean wearing the ensemble name is a
+                # different (unmeasured) estimator.
                 out.loc[te, f"ens_{dname}"] = np.mean(preds, axis=0)
     probs = out.dropna(subset=["ens_up", "ens_dn"])
     return WalkForwardResult(probs=probs, folds=folds)

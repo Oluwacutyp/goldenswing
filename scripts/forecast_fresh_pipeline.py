@@ -17,9 +17,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -42,7 +44,17 @@ def load_frames(export: Path) -> dict:
             raise ValueError(
                 f"ambiguous {tf} export in {export}: "
                 f"{[m.name for m in matches]}")
-        df = pd.read_csv(matches[0], parse_dates=["time"])
+        df = pd.read_csv(matches[0])
+        if "time" not in df.columns \
+                or any(str(c).startswith("time.")
+                       for c in df.columns) \
+                or df["time"].dtype.kind in "fiu" \
+                or df["time"].astype(str).str.fullmatch(
+                    r"[+-]?\d+(\.\d+)?").all():
+            raise ValueError(
+                f"{matches[0].name}: no timestamp column")
+        df["time"] = pd.to_datetime(df["time"], utc=True,
+                                    errors="coerce")
         if df.empty or df["time"].isna().any():
             raise ValueError(f"{matches[0].name}: empty/NaT bars")
         if df["time"].duplicated().any():
@@ -56,14 +68,58 @@ def load_frames(export: Path) -> dict:
     return frames
 
 
-def _json_safe(obj):
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
+def _json_safe(obj, _seen=None, _depth=0):
+    """JSON-safe copy: non-finite floats become None, numpy
+    scalars become plain, cycles/depth bombs become None
+    instead of a RecursionError at write time."""
+    if _depth > 50:
+        return None
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj) if abs(int(obj)) <= 10 ** 15 else None
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        return v if math.isfinite(v) else None
     if isinstance(obj, dict):
-        return {k: _json_safe(v) for k, v in obj.items()}
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        out = {str(k)[:128]: _json_safe(v, _seen, _depth + 1)
+               for k, v in obj.items()}
+        _seen.discard(id(obj))
+        return out
     if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        out = [_json_safe(v, _seen, _depth + 1) for v in obj]
+        _seen.discard(id(obj))
+        return out
+    if type(obj) is str:
+        return obj
+    return None
+
+
+def _out_refused(out: Path, export: Path) -> bool:
+    """True when --out would overwrite an input CSV —
+    directly, via symlink, or via a hardlink alias whose
+    resolved path looks innocent."""
+    if out.is_dir() or out.is_symlink() \
+            or out.parent.is_symlink():
+        return True
+    inputs = list(export.glob("mt5-*.csv")) \
+        if export.is_dir() else []
+    if out.resolve() in {p.resolve() for p in inputs}:
+        return True
+    if out.exists():
+        if out.stat().st_nlink > 1:
+            return True
+        return any(p.exists() and os.path.samefile(out, p)
+                   for p in inputs)
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,19 +131,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--export {args.export} is not a directory",
               file=sys.stderr)
         return 2
-    if args.out is not None:
-        # --out onto an input CSV (directly or via symlink)
-        # destroys the export being measured.
-        inputs = {p.resolve()
-                  for p in args.export.glob("mt5-*.csv")}
-        if args.out.resolve() in inputs or args.out.is_dir():
-            print("--out must not overwrite an input CSV",
-                  file=sys.stderr)
-            return 2
-        if args.out.is_symlink() or args.out.parent.is_symlink():
-            print("--out is a symlink (or under a symlinked "
-                  "directory) — refusing", file=sys.stderr)
-            return 2
+    if args.out is not None and _out_refused(args.out,
+                                             args.export):
+        print("--out must not overwrite an input CSV "
+              "(or be a symlink/hardlink alias)",
+              file=sys.stderr)
+        return 2
     try:
         result = evaluate_frames(load_frames(args.export))
     except (OSError, ValueError, KeyError) as exc:

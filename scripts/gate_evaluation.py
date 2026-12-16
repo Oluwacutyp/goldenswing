@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -143,7 +144,7 @@ def _finite_rs(rs):
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v):
@@ -159,7 +160,9 @@ def _fin(x):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # A huge int crashed the guard instead of reading
+        # as absent.
         return None
     return v if _isfinite(v) else None
 
@@ -178,9 +181,10 @@ def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
     |mean prob - hit rate|."""
     probs = np.asarray(probs, dtype=object)
     labels = np.asarray(labels, dtype=object)
-    if (len(probs) == 0 or len(probs) != len(labels)
+    if (probs.ndim != 1 or labels.ndim != 1
+            or len(probs) == 0 or len(probs) != len(labels)
             or type(n_bins).__name__ not in ("int", "int64", "int32")
-            or int(n_bins) < 1):
+            or not 1 <= int(n_bins) <= 1000):
         return None
     if any(_fin(p) is None or not 0.0 <= float(p) <= 1.0
            for p in probs):
@@ -205,13 +209,19 @@ def _ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10
 
 
 def _auc(y: np.ndarray, p: np.ndarray) -> float | None:
+    if np.asarray(y, dtype=object).ndim != 1 \
+            or np.asarray(p, dtype=object).ndim != 1:
+        return None
     y = list(y) if y is not None else []
     p = list(p) if p is not None else []
     if len(y) != len(p) or len(y) < 2:
         return None
     if any(_fin(v) is None or float(v) not in (0.0, 1.0) for v in y):
         return None
-    if any(_fin(v) is None for v in p):
+    if any(_fin(v) is None or not 0.0 <= float(v) <= 1.0
+           for v in p):
+        # Scores outside [0, 1] are not probabilities; the
+        # ranking alone fabricated a perfect AUC from them.
         return None
     y_arr = np.array([float(v) for v in y])
     if len(np.unique(y_arr)) < 2:
@@ -223,19 +233,26 @@ def _chunk_auc(auc_up, auc_dn):
     """The weaker direction governs a stability chunk: a
     direction with no measurable AUC makes the chunk
     unmeasured, never governed by the other direction alone."""
-    if auc_up is None or auc_dn is None:
+    up, dn = _fin(auc_up), _fin(auc_dn)
+    if up is None or dn is None \
+            or not 0.0 <= up <= 1.0 or not 0.0 <= dn <= 1.0:
         return None
-    return min(auc_up, auc_dn)
+    return min(up, dn)
 
 
 def _load_tick_spreads(paths: list[Path]) -> pd.Series:
     """Median spread per H1 hour, from real tick files."""
     frames = []
-    seen: set[Path] = set()
+    seen: set = set()
     for path in paths:
         # The same file listed twice double-weighted its ticks
         # in the median — coverage fabricated by repetition.
-        key = path.resolve()
+        # A hardlink alias is the same file under a new name.
+        try:
+            stat = path.stat()
+            key = (stat.st_dev, stat.st_ino)
+        except OSError:
+            key = path.resolve()
         if key in seen:
             print(f"tick file duplicate (skipped): {path}")
             continue
@@ -244,9 +261,18 @@ def _load_tick_spreads(paths: list[Path]) -> pd.Series:
             print(f"tick file missing (skipped): {path}")
             continue
         try:
+            header = pd.read_csv(path, nrows=0)
+            if header.columns.duplicated().any():
+                print(f"tick file duplicate columns (skipped): "
+                      f"{path}")
+                continue
             d = pd.read_csv(path, usecols=["time", "spread"])
         except (OSError, ValueError, KeyError) as exc:
             print(f"tick file unreadable (skipped): {path}: {exc}")
+            continue
+        if d["time"].dtype.kind in "fiu":
+            # Numeric epoch stamps read as 1970 tick hours.
+            print(f"tick file numeric time (skipped): {path}")
             continue
         d["time"] = pd.to_datetime(d["time"], utc=True,
                                    errors="coerce")
@@ -281,15 +307,29 @@ def _build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _out_refused(out: Path, inputs) -> bool:
+    """True when --out would overwrite an input — directly,
+    via symlink, or via a hardlink alias."""
+    if out.is_symlink() or out.is_dir() \
+            or out.parent.is_symlink():
+        return True
+    input_paths = list(inputs)
+    if out.resolve() in {p.resolve() for p in input_paths}:
+        return True
+    if out.exists():
+        if out.stat().st_nlink > 1:
+            return True
+        return any(p.exists() and os.path.samefile(out, p)
+                   for p in input_paths)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.tick_file is None:
         args.tick_file = list(TICK_FILES_DEFAULT)
-    inputs = {p.resolve() for p in args.tick_file}
-    inputs.add(args.bar_spread_file.resolve())
-    if args.out.is_symlink() or args.out.is_dir() \
-            or args.out.parent.is_symlink() \
-            or args.out.resolve() in inputs:
+    if _out_refused(args.out,
+                    [*args.tick_file, args.bar_spread_file]):
         print(f"--out {args.out} is a symlink/directory/input "
               "file (or under a symlinked directory) — refusing",
               file=sys.stderr)

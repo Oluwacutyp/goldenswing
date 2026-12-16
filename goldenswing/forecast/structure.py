@@ -24,6 +24,18 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ._guard import _numeric_array
+
+
+def _matrix(X):
+    """Feature matrix with bool/string cells absent (NaN), never
+    coerced: dtype=float read True->1.0 (range top) and
+    "0.9"->0.9 into a confident structural probability."""
+    arr = _numeric_array(X)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    return arr
+
 #: The structure feature names, in the order they are built.
 STRUCTURE_FEATURES = (
     "swing_range_pos_120",
@@ -83,9 +95,7 @@ class StructureScore:
     def predict_proba(self, X):
         import warnings
 
-        arr = np.asarray(X, dtype=float)
-        if arr.ndim == 1:
-            arr = arr.reshape(1, -1)
+        arr = _matrix(X)
         if arr.ndim != 2 or max(self.indices) >= arr.shape[1]:
             raise ValueError("feature matrix lacks structure cols")
         Xv = arr[:, self.indices].astype(float)
@@ -103,7 +113,8 @@ def structure_member(direction: str, feature_names):
     """The structure-score ensemble member for one direction, or
     None when the frame does not carry the swing-range columns
     (an older frame: the ensemble is just the 3 learned models)."""
-    if not feature_names:
+    if not isinstance(feature_names, (list, tuple)) \
+            or not all(isinstance(n, str) for n in feature_names):
         return None
     idx = [feature_names.index(n) for n in SWING_RANGE_COLS
            if n in feature_names]
@@ -151,9 +162,7 @@ class ChopScore:
         return self
 
     def predict_proba(self, X):
-        arr = np.asarray(X, dtype=float)
-        if arr.ndim == 1:
-            arr = arr.reshape(1, -1)
+        arr = _matrix(X)
         if arr.ndim != 2 or max(self.indices) >= arr.shape[1]:
             raise ValueError("feature matrix lacks chop cols")
         short = arr[:, self.indices[0]].astype(float)
@@ -175,7 +184,8 @@ def chop_member(direction: str, feature_names):
     """Build the chop member for a direction from the frame's
     feature names, or None when the frame predates the
     swing-range columns (an older frame: no chop member)."""
-    if not feature_names:
+    if not isinstance(feature_names, (list, tuple)) \
+            or not all(isinstance(n, str) for n in feature_names):
         return None
     if not all(n in feature_names for n in CHOP_COLS):
         return None
@@ -197,8 +207,12 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
 
     if as_of is not None:
         frame_cutoff(h1, as_of, what="H1 frame")
+    if isinstance(h1.index, pd.DatetimeIndex) and (
+            h1.index.hasnans or h1.index.duplicated().any()):
+        # Two bars claiming one stamp (keep-last picked the
+        # forged one) or a NaT bar: refuse, as build_mtf_frame.
+        raise ValueError("H1 frame duplicate/NaT index")
     h1 = h1.sort_index()
-    h1 = h1[~h1.index.duplicated(keep="last")]
     from ._guard import frame_arrays
     arrays, sound = frame_arrays(h1)
     if arrays is None:

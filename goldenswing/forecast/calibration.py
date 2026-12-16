@@ -98,6 +98,16 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     if not isinstance(horizons, dict):
         return out
     for key, pair in horizons.items():
+        # Registered horizons under canonical keys only, first
+        # statement wins: alias keys ("024"/24.9/999) minted
+        # extra magnitude reads beside the real one.
+        horizon = pos_int(key) or (
+            int(key) if isinstance(key, str) and key.isdigit()
+            and str(int(key)) == key else None)
+        if horizon is None or horizon not in HORIZONS \
+                or str(horizon) in out:
+            continue
+        key = horizon
         if not isinstance(pair, dict):
             pair = {}
         up_v, dn_v = rank100(pair.get("up")), rank100(pair.get("dn"))
@@ -147,6 +157,10 @@ def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
     index = h1.index
     if pd.isna(ts) or not isinstance(index, pd.DatetimeIndex):
         return None
+    if index.hasnans or not index.is_monotonic_increasing:
+        # A shuffled/reversed frame's "future window" is past
+        # bars: no outcome is minted from broken chronology.
+        return None
     if (index.tz is None) != (ts.tzinfo is None):
         return None
     loc = index.get_loc(ts) if ts in index else None
@@ -181,8 +195,32 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     on every pass."""
     pos = _bar_position(record, h1)
     if pos is None:
+        # Broken chronology with the bar present is void (the
+        # outcome is unknowable), not "fell out of window".
+        if isinstance(record, dict) and isinstance(
+                getattr(h1, "index", None), pd.DatetimeIndex) \
+                and not h1.index.is_monotonic_increasing:
+            horizons0 = record.get("horizons")
+            void0 = sorted({
+                h for h in (
+                    pos_int(k) or (int(k) if isinstance(k, str)
+                                   and k.isdigit()
+                                   and str(int(k)) == k else None)
+                    for k in (horizons0 if isinstance(
+                        horizons0, dict) else {}))
+                if h in HORIZONS})
+            return {"void": void0} if void0 else {}
         return None
-    skip_keys = {str(s) for s in skip} \
+
+    def _canon(value):
+        h = pos_int(value) or (
+            int(value) if isinstance(value, str)
+            and value.isdigit() and str(int(value)) == value
+            else None)
+        return h if h in HORIZONS else None
+
+    skip_keys = {str(h) for h in (
+        _canon(s) for s in skip) if h is not None} \
         if isinstance(skip, (list, tuple, set, frozenset)) else set()
     try:
         atr_arr = np.asarray(atr_values, dtype=float)
@@ -205,13 +243,19 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     out: dict[str, Any] = {}
     void: list[int] = []
     horizons = record.get("horizons")
+    seen_h: set[int] = set()
     for key in horizons if isinstance(horizons, dict) else {}:
-        if str(key) in skip_keys:
-            continue  # already resolved: labels not rebuilt
+        # Exact horizon keys only: int(24.9)/int(True)/"024"
+        # fabricated a registered horizon (realized_outcomes
+        # already refused these; resolve did not).
+        horizon = _canon(key)
+        if horizon is None or horizon in seen_h \
+                or str(horizon) in skip_keys:
+            continue
+        seen_h.add(horizon)
         try:
-            horizon = int(key)
             spec_for(horizon)
-        except (ValueError, KeyError):
+        except KeyError:
             continue  # unregistered geometry: never labelled ad hoc
         if pos + horizon >= len(h1):
             continue  # window still open
@@ -261,6 +305,10 @@ def fit_platt_calibrator(probs, labels):
 
     p = prob_array(probs)
     y = label_array(labels)
+    if p.ndim != 1 or y.ndim != 1:
+        raise ValueError(
+            "cannot fit Platt calibrator: probs/labels must be "
+            "1-D series, not matrices")
     if len(p) != len(y):
         raise ValueError(
             "cannot fit Platt calibrator: probs/labels misaligned")
@@ -621,7 +669,9 @@ class CalibrationBook:
         self.data = CalibrationBook(self.data).data
         horizons: dict[str, Any] = {}
         keys = set()
-        for store in (self.data["dir"], self.data["mag"]):
+        for store in (self.data["dir"], self.data["mag"],
+                      self.data["base_dir"],
+                      self.data["base_mag"]):
             for k in store:
                 keys.add(k.split("|")[0])
         for h in sorted((k for k in keys if str(k).isdigit()),
@@ -683,10 +733,46 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     except Exception:
         quarantine(path)
         return state, True
-    for key in ("pending", "samples"):
-        if isinstance(loaded.get(key), list):
-            state[key] = [e for e in loaded[key]
-                          if isinstance(e, dict)]
+    if isinstance(loaded.get("samples"), list):
+        state["samples"] = [e for e in loaded["samples"]
+                            if isinstance(e, dict)][
+                                -SAMPLE_RING_CAP:]
+    if isinstance(loaded.get("pending"), list):
+        # Pending entries the cycle dereferences whole: a
+        # shapeless entry crashed it far from the load, and a
+        # duplicated bar folded its resolution twice.
+        pending = []
+        seen_bars = set()
+        for e in loaded["pending"]:
+            if not isinstance(e, dict):
+                continue
+            bar = e.get("bar_time")
+            if not isinstance(bar, str) or not bar.strip() \
+                    or not isinstance(e.get("horizons"), dict):
+                continue
+            try:
+                stamp = pd.Timestamp(bar)
+            except Exception:  # noqa: BLE001, S112 — absent stamp
+                continue
+            if pd.isna(stamp):
+                continue
+            key = (int(stamp.value) if stamp.tzinfo is None
+                   else int(stamp.tz_convert("UTC").value))
+            if key in seen_bars:
+                continue
+            seen_bars.add(key)
+            resolved = e.get("resolved")
+            e = dict(e)
+            e["resolved"] = sorted({
+                str(h) for h in (
+                    pos_int(r) or (int(r) if isinstance(r, str)
+                                   and r.isdigit()
+                                   and str(int(r)) == r else None)
+                    for r in (resolved if isinstance(
+                        resolved, (list, tuple)) else ()))
+                if h in HORIZONS}, key=int)
+            pending.append(e)
+        state["pending"] = pending[-400:]  # register cap
     for key in ("book", "prob_book", "fresh_gate"):
         if isinstance(loaded.get(key), dict):
             state[key] = loaded[key]

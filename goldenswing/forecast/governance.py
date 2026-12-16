@@ -26,7 +26,7 @@ fail-closed: live use needs all four gates PASS.
 """
 from __future__ import annotations
 
-import copy
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -64,6 +64,47 @@ UNMEASURED = "UNMEASURED"
 
 # ------------------------------------------------- chronological split
 
+_MAX_SPLIT_ROWS = 10_000_000
+_SYSTEM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def _system_ok(system) -> bool:
+    """A named system: a short printable identifier.  A
+    zero-width/control/surrogate/oversized name is not a
+    name — it journaled as a live verdict for nobody."""
+    return type(system) is str \
+        and _SYSTEM_RE.fullmatch(system) is not None
+
+
+def _shown(value) -> str:
+    """Bounded display of an untrusted value: a huge int's
+    repr raises past Python's digit limit, so formatting it
+    into a gate detail crashed the verdict instead of
+    blocking it."""
+    if isinstance(value, bool) or value is None:
+        return repr(value)
+    if isinstance(value, (int, np.integer)):
+        v = int(value)
+        return str(v) if abs(v) <= 10 ** 12 else "<huge int>"
+    if isinstance(value, float):
+        return repr(float(value))
+    text = repr(value)
+    return text if len(text) <= 48 else text[:45] + "..."
+
+
+def _split_n(n) -> int:
+    if isinstance(n, bool) or not isinstance(
+            n, (int, np.integer)) or int(n) <= 0:
+        raise ValueError("cannot split: no rows")
+    n = int(n)
+    if n > _MAX_SPLIT_ROWS:
+        # arange over a forged row count is an allocation
+        # attack, not a split; real frames are thousands.
+        raise ValueError(
+            f"cannot split: {n} rows is not a frame")
+    return n
+
+
 def chronological_split(n: int, holdout_frac: float = 0.20,
                         horizon: int = 24
                         ) -> tuple[np.ndarray, np.ndarray]:
@@ -77,9 +118,7 @@ def chronological_split(n: int, holdout_frac: float = 0.20,
     """
     h = _pos_int(horizon)
     frac = _fin(holdout_frac)
-    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
-            or n <= 0:
-        raise ValueError("cannot split: no rows")
+    n = _split_n(n)
     if h is None:
         raise ValueError(
             f"cannot split: horizon {horizon!r} is not a "
@@ -124,9 +163,7 @@ def anchored_split(n: int, holdout_start: int, horizon: int = 24
     drifting once it has.
     """
     h = _pos_int(horizon)
-    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
-            or n <= 0:
-        raise ValueError("cannot split: no rows")
+    n = _split_n(n)
     if h is None:
         raise ValueError(
             f"cannot split: horizon {horizon!r} is not a "
@@ -134,7 +171,12 @@ def anchored_split(n: int, holdout_start: int, horizon: int = 24
     horizon = h
     if isinstance(holdout_start, bool) or not isinstance(
             holdout_start, (int, np.integer)) \
-            or not 0 < holdout_start < n:
+            or not 0 < int(holdout_start) < n:
+        raise ValueError(
+            f"cannot split {n} rows: holdout start "
+            f"{_shown(holdout_start)} is not inside the frame")
+    holdout_start = int(holdout_start)
+    if not 0 < holdout_start < n:
         raise ValueError(
             f"cannot split {n} rows: holdout start {holdout_start} "
             "is not inside the frame")
@@ -202,12 +244,19 @@ def validate_split(train_idx, holdout_idx, horizon: int = 24
 
 # ------------------------------------------------------------ gate logic
 
-def _unit(value) -> bool:
-    """A measured rate/AUC/ECE: finite and inside [0, 1].
-    NaN comparisons are all False, so an unguarded gate PASSes
-    on NaN — measured 2026-12-12, all four gates live on NaN."""
+def _unit_val(value) -> float | None:
+    """A measured rate/AUC/ECE as a PLAIN float in [0, 1],
+    else None.  NaN comparisons are all False, so an
+    unguarded gate PASSes on NaN; a float subclass with
+    lying comparisons PASSed on 0.10 the same way — every
+    gate comparison and measured value uses this plain
+    normalization, never the caller's object."""
     v = _fin(value)
-    return v is not None and 0.0 <= v <= 1.0
+    return v if v is not None and 0.0 <= v <= 1.0 else None
+
+
+def _unit(value) -> bool:
+    return _unit_val(value) is not None
 
 
 def _exact_count(value) -> int | None:
@@ -235,21 +284,22 @@ def _oos_gate(oos) -> dict:
     if oos is None or not isinstance(oos, dict):
         return _gate("out_of_sample", UNMEASURED,
                      "no out-of-sample measurement")
-    n = oos.get("n_holdout")
-    auc_up = oos.get("auc_up")
-    auc_dn = oos.get("auc_dn")
-    horizon = oos.get("horizon")
+    n = _exact_count(oos.get("n_holdout"))
+    auc_up = _unit_val(oos.get("auc_up"))
+    auc_dn = _unit_val(oos.get("auc_dn"))
+    horizon = _pos_int(oos.get("horizon"))
     measured = {"n_holdout": n, "auc_up": auc_up, "auc_dn": auc_dn,
                 "horizon": horizon}
-    if _pos_int(horizon) != GATES.oos_horizon:
+    if horizon != GATES.oos_horizon:
         return _gate("out_of_sample", FAIL,
-                     f"measured at horizon {horizon}, "
+                     f"measured at horizon "
+                     f"{_shown(oos.get('horizon'))}, "
                      f"gate is {GATES.oos_horizon}", measured)
-    if not _count(n) or n < GATES.oos_min_holdout_n:
+    if n is None or n < GATES.oos_min_holdout_n:
         return _gate("out_of_sample", FAIL,
-                     f"n_holdout {n} < {GATES.oos_min_holdout_n}",
-                     measured)
-    if not _unit(auc_up) or not _unit(auc_dn):
+                     f"n_holdout {_shown(oos.get('n_holdout'))} "
+                     f"< {GATES.oos_min_holdout_n}", measured)
+    if auc_up is None or auc_dn is None:
         return _gate("out_of_sample", FAIL,
                      "one direction has no valid AUC", measured)
     if auc_up < GATES.oos_min_auc or auc_dn < GATES.oos_min_auc:
@@ -266,23 +316,24 @@ def _calibration_gate(calibration) -> dict:
     if calibration is None or not isinstance(calibration, dict):
         return _gate("calibration", UNMEASURED,
                      "no calibration measurement")
-    n = calibration.get("n")
-    ece = calibration.get("ece")
+    n = _exact_count(calibration.get("n"))
+    ece = _unit_val(calibration.get("ece"))
     measured = {"n": n, "ece": ece}
     if "ece_dn" in calibration:
-        measured["ece_dn"] = calibration.get("ece_dn")
-    if not _count(n) or n < GATES.cal_min_n:
+        measured["ece_dn"] = _unit_val(calibration.get("ece_dn"))
+    if n is None or n < GATES.cal_min_n:
         return _gate("calibration", FAIL,
-                     f"n {n} < {GATES.cal_min_n}", measured)
-    if not _unit(ece):
+                     f"n {_shown(calibration.get('n'))} "
+                     f"< {GATES.cal_min_n}", measured)
+    if ece is None:
         return _gate("calibration", FAIL,
                      "no valid ECE measured", measured)
     if ece > GATES.cal_max_ece:
         return _gate("calibration", FAIL,
                      f"ECE {ece:.3f} > {GATES.cal_max_ece}", measured)
     if "ece_dn" in calibration and (
-            not _unit(calibration.get("ece_dn"))
-            or calibration["ece_dn"] > GATES.cal_max_ece):
+            measured["ece_dn"] is None
+            or measured["ece_dn"] > GATES.cal_max_ece):
         return _gate("calibration", FAIL,
                      "down-direction ECE is not within the "
                      "calibration ceiling", measured)
@@ -294,18 +345,18 @@ def _friction_gate(friction) -> dict:
     if friction is None or not isinstance(friction, dict):
         return _gate("friction", UNMEASURED,
                      "no friction measurement")
-    n = friction.get("n_signals")
-    refused = friction.get("n_refused")
-    hit_rate = friction.get("hit_rate")
-    n_c, refused_c = _exact_count(n), _exact_count(refused)
+    n_c = _exact_count(friction.get("n_signals"))
+    refused_c = _exact_count(friction.get("n_refused"))
+    hit_rate = _unit_val(friction.get("hit_rate"))
     ratio = (refused_c / n_c) if n_c and refused_c is not None \
         and refused_c <= n_c else None
-    measured = {"n_signals": n, "n_refused": refused,
+    measured = {"n_signals": n_c, "n_refused": refused_c,
                 "refused_ratio": ratio, "hit_rate": hit_rate}
-    if not _count(n) or n < GATES.friction_min_n:
+    if n_c is None or n_c < GATES.friction_min_n:
         return _gate("friction", FAIL,
-                     f"n_signals {n} < {GATES.friction_min_n}",
-                     measured)
+                     f"n_signals "
+                     f"{_shown(friction.get('n_signals'))} "
+                     f"< {GATES.friction_min_n}", measured)
     if ratio is None or ratio > 1.0:
         return _gate("friction", FAIL,
                      "refused count is not a valid subset of "
@@ -314,7 +365,7 @@ def _friction_gate(friction) -> dict:
         return _gate("friction", FAIL,
                      f"refused ratio {ratio:.3f} > "
                      f"{GATES.friction_max_ratio}", measured)
-    if not _unit(hit_rate):
+    if hit_rate is None:
         return _gate("friction", FAIL,
                      "no valid hit rate on the surviving set",
                      measured)
@@ -341,7 +392,38 @@ def _friction_gate(friction) -> dict:
                      "surviving set", measured)
     return _gate("friction", PASS,
                  f"refused ratio {ratio:.3f}, surviving hit rate "
-                 f"{hit_rate:.3f} on n={n}", measured)
+                 f"{hit_rate:.3f} on n={n_c}", measured)
+
+
+def _sanitize_chunk(chunk) -> dict:
+    """One chunk as plain bounded scalars.  The verdict is a
+    snapshot — aliasing the caller's chunk dicts let a later
+    mutation rewrite the measured evidence inside an issued
+    verdict, and a self-referential/huge extra made the
+    verdict unjournalable.  Honest scalar extras (auc_up /
+    auc_dn) survive; nested or oversized values do not."""
+    if not isinstance(chunk, dict):
+        return {"n": None, "auc": None}
+    out = {}
+    for key, value in chunk.items():
+        if type(key) is not str or len(key) > 32:
+            continue
+        if key == "n":
+            out[key] = _exact_count(value)
+        elif key == "auc":
+            out[key] = _unit_val(value)
+        elif isinstance(value, bool) or value is None:
+            out[key] = value
+        elif isinstance(value, (int, np.integer)) \
+                and abs(int(value)) <= 10 ** 9:
+            out[key] = int(value)
+        elif _fin(value) is not None:
+            out[key] = _fin(value)
+        elif type(value) is str and len(value) <= 64:
+            out[key] = value
+    out.setdefault("n", None)
+    out.setdefault("auc", None)
+    return out
 
 
 def _stability_gate(stability) -> dict:
@@ -351,18 +433,15 @@ def _stability_gate(stability) -> dict:
     chunks = stability.get("chunks")
     if not isinstance(chunks, (list, tuple)):
         chunks = []
-    # Deep copy: the verdict is a snapshot — aliasing the
-    # caller's chunk dicts let a later mutation rewrite the
-    # measured evidence inside an issued verdict.
-    measured = {"chunks": copy.deepcopy(chunks),
-                "pooled_auc": stability.get("pooled_auc")}
+    clean = [_sanitize_chunk(c) for c in chunks]
+    pooled = _unit_val(stability.get("pooled_auc"))
+    measured = {"chunks": clean, "pooled_auc": pooled}
     if len(chunks) != GATES.stability_chunks:
         return _gate("stability", FAIL,
                      f"{len(chunks)} chunks != "
                      f"{GATES.stability_chunks} predeclared",
                      measured)
-    pooled = stability.get("pooled_auc")
-    if not _unit(pooled):
+    if pooled is None:
         return _gate("stability", FAIL,
                      "pooled AUC missing or not a valid AUC",
                      measured)
@@ -370,22 +449,30 @@ def _stability_gate(stability) -> dict:
         return _gate("stability", FAIL,
                      f"pooled AUC {pooled:.3f} < "
                      f"{GATES.stability_min_auc}", measured)
-    for i, chunk in enumerate(chunks):
-        if not isinstance(chunk, dict):
+    for i, chunk in enumerate(clean):
+        if not isinstance(chunks[i], dict):
             return _gate("stability", FAIL,
                          f"chunk {i}: not a measurement",
                          measured)
-        n = chunk.get("n")
-        auc = chunk.get("auc")
-        if not _count(n) or n < GATES.stability_min_chunk_n:
+        n, auc = chunk["n"], chunk["auc"]
+        if n is None or n < GATES.stability_min_chunk_n:
             return _gate("stability", FAIL,
-                         f"chunk {i}: n {n} < "
+                         f"chunk {i}: n "
+                         f"{_shown(chunks[i].get('n'))} < "
                          f"{GATES.stability_min_chunk_n}", measured)
-        if not _unit(auc) or auc < GATES.stability_min_auc:
-            shown = f"{auc:.3f}" if _unit(auc) else "invalid"
+        if auc is None or auc < GATES.stability_min_auc:
+            shown = f"{auc:.3f}" if auc is not None else "invalid"
             return _gate("stability", FAIL,
                          f"chunk {i}: AUC {shown} < "
                          f"{GATES.stability_min_auc}", measured)
+    sizes = [c["n"] for c in clean]
+    if max(sizes) - min(sizes) > 1:
+        # Every producer partitions the holdout with
+        # array_split; 20/20/128 is two cherry-picked slivers
+        # plus the rest, not the predeclared partition.
+        return _gate("stability", FAIL,
+                     f"chunk sizes {sizes} are not a partition "
+                     "of the holdout", measured)
     return _gate("stability", PASS,
                  f"{len(chunks)} chunks all >= "
                  f"{GATES.stability_min_auc}", measured)
@@ -452,11 +539,11 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
     # A verdict for no named system is not a live verdict:
     # live_use_decision already refused it, but consumers
     # reading live_allowed directly saw True on system=""/None.
-    if not isinstance(system, str) or not system.strip():
+    if not _system_ok(system):
         blockers.append("system")
     live = not blockers
     return {
-        "system": system,
+        "system": system if _system_ok(system) else None,
         "gate_set_version": GATE_SET_VERSION,
         "gates": gates,
         "live_allowed": live,
@@ -480,27 +567,35 @@ def live_use_decision(verdict: dict) -> str:
     over them, so PASS stamps over failing measurements
     (or refused > signals, or a fourth stability chunk)
     read blocked."""
+    # Exact label types: a str subclass with lying equality
+    # read "blocked" as "live" and a blockers string as [].
     if not isinstance(verdict, dict) \
             or verdict.get("live_allowed") is not True \
+            or type(verdict.get("status")) is not str \
             or verdict.get("status") != "live" \
+            or type(verdict.get("blockers")) is not list \
             or verdict.get("blockers") != [] \
+            or type(verdict.get("gate_set_version")) is not str \
             or verdict.get("gate_set_version") \
             != GATE_SET_VERSION:
         return "blocked"
     system = verdict.get("system")
     gates = verdict.get("gates")
-    if not isinstance(system, str) or not system.strip() \
-            or not isinstance(gates, dict) or set(gates) != {
+    if not _system_ok(system) \
+            or not isinstance(gates, dict) \
+            or any(type(k) is not str for k in gates) \
+            or set(gates) != {
                 "out_of_sample", "calibration", "friction",
                 "stability"}:
         return "blocked"
     measured = {}
     for name, gate in gates.items():
         if not isinstance(gate, dict) \
+                or type(gate.get("verdict")) is not str \
                 or gate.get("verdict") != PASS \
                 or not isinstance(gate.get("measured"), dict):
             return "blocked"
-        measured[name] = gate["measured"]
+        measured[name] = dict(gate["measured"])
     rechecked = evaluate_gates(
         system=system,
         oos=measured["out_of_sample"],

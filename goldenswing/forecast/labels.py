@@ -43,7 +43,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from ._guard import fin, frame_arrays, pos_int
+from ._guard import _numeric_array, fin, frame_arrays, pos_int
 
 HORIZON = 72          # bars (~3 trading days of H1) — Phase-6 default
 FAV_MULT = 2.0        # favourable excursion, in ATRs
@@ -118,10 +118,9 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
     arrays, sound = frame_arrays(df)
     if arrays is None:
         return out
-    try:
-        atr_arr = np.asarray(atr, dtype=float)
-    except (TypeError, ValueError):
-        return out
+    # Bool/string ATR coerced under dtype=float (True->1.0,
+    # "5"->5.0) and minted labels at a fabricated scale.
+    atr_arr = _numeric_array(atr)
     if atr_arr.shape != (n,):
         return out
     high, low, close = arrays["high"], arrays["low"], arrays["close"]

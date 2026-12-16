@@ -10,7 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from ..backtest.data import REPO_ROOT, load_gold_h1, load_peers
@@ -52,7 +51,8 @@ def run(df: pd.DataFrame | None = None,
 
     states = MarketReader().read(df)
     FeatureEngine().attach(df, states, peers)
-    atr = np.array([s.atr for s in states], dtype=float)
+    from ._guard import _numeric_array
+    atr = _numeric_array([s.atr for s in states])
 
     opinions = detector_opinions(states)
     X = build_feature_frame(states, opinions)
@@ -81,7 +81,9 @@ def run(df: pd.DataFrame | None = None,
     gate = trading.gate_test(df, signals, probs, full_years, oof_years)
     standalone = trading.standalone_test(df, probs, atr, oof_years)
     control = trading.permutation_control(df, probs, atr, oof_years)
-    probs.to_csv(REPO_ROOT / "data" / "forecast_oof_probs.csv")
+    from ._guard import atomic_write
+    atomic_write(REPO_ROOT / "data" / "forecast_oof_probs.csv",
+                 lambda tmp: probs.to_csv(tmp))
 
     oof_labels = labels.loc[probs.index]
     return ForecastRun(
@@ -232,7 +234,8 @@ def main() -> None:
     r = run()
     report = build_report(r)
     out = REPO_ROOT / "FORECAST.md"
-    out.write_text(report, encoding="utf-8")
+    from ._guard import atomic_write_text
+    atomic_write_text(out, report)
     print(report)
     print(f"[written to {out}]")
 

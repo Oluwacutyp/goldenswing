@@ -379,8 +379,12 @@ def _bare_runner(tmp_path, *, card_enabled=True, samples=None):
         journal_path=str(tmp_path / "journal.jsonl"))
     runner.journal = _Journal()
     state = fresh_state()
-    state["samples"] = samples if samples is not None \
-        else _band_samples()
+    # Resolved samples must predate the drift frame's cutoff
+    # (2026-06-17); future-stamped samples are look-ahead and
+    # build_outlook now refuses them.
+    state["samples"] = samples if samples is not None else [
+        {**s, "bar_time": "2026-06-10 00:00:00"}
+        for s in _band_samples()]
     runner._forecast_calibration_state = state
     runner._forecast_last_outlook = None
     return runner

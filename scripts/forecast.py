@@ -20,19 +20,21 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "FORECAST.md")
-    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
-        # A symlinked FORECAST.md silently redirected the write
-        # onto whatever it pointed at; there was no --out escape.
-        print(f"--out {out} is a symlink/directory (or under a symlinked directory) — refusing",
-              file=sys.stderr)
+    from goldenswing.forecast._guard import check_output_path
+    try:
+        check_output_path(out, refuse_parent_symlink=True)
+    except ValueError as exc:
+        # Symlink/FIFO/non-regular --out silently redirected or
+        # blocked the write; there was no --out escape.
+        print(f"--out {exc} — refusing", file=sys.stderr)
         return 2
     if args.refresh_data:
         from goldenswing.backtest.data import fetch_gold_h1
         fetch_gold_h1()
     r = run()
     report = build_report(r)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(report)
+    from goldenswing.forecast._guard import atomic_write_text
+    atomic_write_text(out, report, refuse_parent_symlink=True)
     print(report)
     print(f"[written to {out}]")
     return 0

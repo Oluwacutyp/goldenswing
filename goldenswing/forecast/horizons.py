@@ -87,30 +87,33 @@ def calibration_summary(calib: pd.DataFrame) -> dict:
     """Compact reliability readout from a decile table: what the
     bottom and top deciles actually did, and the mean absolute
     predicted-vs-empirical gap across deciles."""
-    if calib is None or calib.empty or not {
+    absent = {"bottom_emp": float("nan"), "top_emp": float("nan"),
+              "mae": float("nan"), "pred_spread": float("nan")}
+    if not isinstance(calib, pd.DataFrame) or calib.empty \
+            or calib.columns.duplicated().any() or not {
             "n", "mean_pred", "empirical"} <= set(calib.columns):
-        return {"bottom_emp": float("nan"), "top_emp": float("nan"),
-                "mae": float("nan"), "pred_spread": float("nan")}
-    w = pd.to_numeric(calib["n"], errors="coerce").to_numpy(float)
-    pred = pd.to_numeric(calib["mean_pred"], errors="coerce") \
-        .to_numpy(float)
-    emp = pd.to_numeric(calib["empirical"], errors="coerce") \
-        .to_numpy(float)
+        return absent
+    if any(calib[c].dtype.kind not in "fiu"
+           for c in ("n", "mean_pred", "empirical")):
+        # Bool/string cells coerce under to_numeric (True->1,
+        # "0.9"->0.9): a fabricated reliability table.
+        return absent
+    w = calib["n"].to_numpy(dtype=float)
+    pred = calib["mean_pred"].to_numpy(dtype=float)
+    emp = calib["empirical"].to_numpy(dtype=float)
     ok = np.isfinite(w) & (w > 0) & np.isfinite(pred) \
-        & np.isfinite(emp)
-    if not ok.any():
-        return {"bottom_emp": float("nan"), "top_emp": float("nan"),
-                "mae": float("nan"), "pred_spread": float("nan")}
-    calib = calib[ok]
-    w = w[ok]
-    mae = float(np.average(
-        np.abs(calib["mean_pred"] - calib["empirical"]), weights=w))
+        & np.isfinite(emp) & (pred >= 0.0) & (pred <= 1.0) \
+        & (emp >= 0.0) & (emp <= 1.0)
+    if not ok.all():
+        # One impossible decile row corrupts the table whole.
+        return absent
+    order = np.argsort(pred, kind="stable")
+    w, pred, emp = w[order], pred[order], emp[order]
     return {
-        "bottom_emp": float(calib["empirical"].iloc[0]),
-        "top_emp": float(calib["empirical"].iloc[-1]),
-        "mae": mae,
-        "pred_spread": float(calib["mean_pred"].iloc[-1]
-                             - calib["mean_pred"].iloc[0]),
+        "bottom_emp": float(emp[0]),
+        "top_emp": float(emp[-1]),
+        "mae": float(np.average(np.abs(pred - emp), weights=w)),
+        "pred_spread": float(pred[-1] - pred[0]),
     }
 
 
@@ -124,12 +127,23 @@ def agreement_directions(
     models are not complements), the direction whose WEAKEST horizon
     score is higher wins; an exact tie is skipped, never guessed."""
     th = _unit(threshold)
-    if th is None or not isinstance(probs_by_horizon, dict) \
-            or any(h not in probs_by_horizon for h in horizons):
+    # Threshold 0 admits a 0.1/0.0 lean as agreement; horizons
+    # must be distinct registered clocks, not ()/duplicates.
+    if th is None or th <= 0 or not isinstance(
+            probs_by_horizon, dict) \
+            or not isinstance(horizons, (list, tuple)) \
+            or not horizons \
+            or len(set(horizons)) != len(horizons) \
+            or any(pos_int(h) is None or h not in HORIZONS
+                   or h not in probs_by_horizon for h in horizons):
         return {}
     threshold = th
     frames = [probs_by_horizon[h] for h in horizons]
-    if any(not {"ens_up", "ens_dn"} <= set(f.columns)
+    if any(not isinstance(f, pd.DataFrame)
+           or f.columns.duplicated().any()
+           or not {"ens_up", "ens_dn"} <= set(f.columns)
+           or any(f[c].dtype.kind not in "fiu"
+                  for c in ("ens_up", "ens_dn"))
            or f.index.has_duplicates for f in frames):
         return {}
     common = frames[0].index
@@ -137,6 +151,11 @@ def agreement_directions(
         common = common.intersection(f.index)
     out: dict[int, int] = {}
     for t in common:
+        # Bar position is an exact int: True->1, 1.9->1 and
+        # "5"->5 fabricated agreement at a bar never scored.
+        if isinstance(t, (bool, np.bool_)) or not isinstance(
+                t, (int, np.integer)) or t < 0:
+            continue
         mins = {}
         for dname in ("up", "dn"):
             col = f"ens_{dname}"
@@ -242,28 +261,49 @@ def _agreement(df, signals, probs_by_h, atr, years) -> AgreementResult:
         dropped = [o for o in outcomes if not keep_fn(o)]
         return kept, dropped
 
-    kept72, dropped72 = gate(
-        lambda o: float(p72.loc[o.signal.index,
-                                "ens_up" if o.signal.direction == 1
-                                else "ens_dn"]) >= AGREEMENT_THRESHOLD)
+    def _gate72(o):
+        if o.signal.direction not in (1, -1) or isinstance(
+                o.signal.direction, bool):
+            return False
+        v = _unit(p72.loc[o.signal.index,
+                          "ens_up" if o.signal.direction == 1
+                          else "ens_dn"])
+        return v is not None and v >= AGREEMENT_THRESHOLD
+    kept72, dropped72 = gate(_gate72)
     kept_ag, dropped_ag = gate(
         lambda o: agree.get(o.signal.index) == o.signal.direction)
 
     # standalone agreement alerts on the 72-bar trade clock/geometry
     spec72 = spec_for(72)
-    close = df["close"].to_numpy(dtype=float)
+    from ._guard import _numeric_array, frame_arrays
+    arrays, sound = frame_arrays(df)
+    if arrays is None:
+        sound = np.zeros(len(df), dtype=bool)
+        close = np.full(len(df), np.nan)
+    else:
+        close = arrays["close"]
+    atr = _numeric_array(atr)
     sigs: list[GoldenSignal] = []
     last = -10**9
     for t in sorted(agree):
-        if t - last < trading.ALERT_COOLDOWN:
+        if t - last < trading.ALERT_COOLDOWN \
+                or not 0 <= t < len(df) or t >= len(atr) \
+                or not sound[t]:
             continue
         d = agree[t]
         a = atr[t]
-        if not np.isfinite(a) or a <= 0:
+        if not np.isfinite(a) or a <= 0 \
+                or not np.isfinite(close[t]) or close[t] <= 0:
             continue
-        binding = min(float(probs_by_h[h].loc[
+        binding_vals = [_unit(probs_by_h[h].loc[
             t, "ens_up" if d == 1 else "ens_dn"])
-            for h in AGREEMENT_HORIZONS)
+            for h in AGREEMENT_HORIZONS]
+        if any(v is None for v in binding_vals):
+            continue
+        binding = min(binding_vals)
+        if not (close[t] - d * spec72.adv_mult * a > 0
+                and close[t] + d * spec72.fav_mult * a > 0):
+            continue
         sigs.append(GoldenSignal(
             index=int(t), timestamp=df.index[t], direction=d,
             score=float(100.0 * binding), kind="forecast_agreement",
@@ -308,7 +348,8 @@ def run_horizons(df: pd.DataFrame | None = None,
 
     states = MarketReader().read(df)
     FeatureEngine().attach(df, states, peers)
-    atr = np.array([s.atr for s in states], dtype=float)
+    from ._guard import _numeric_array
+    atr = _numeric_array([s.atr for s in states])
     opinions = detector_opinions(states)
     X = build_feature_frame(states, opinions)
     det_signed = (opinions["det_score"] * opinions["det_dir"])
@@ -323,7 +364,10 @@ def run_horizons(df: pd.DataFrame | None = None,
         wf = run_walk_forward(X, labels, horizon=h)
         probs = wf.probs
         probs_by_h[h] = probs
-        probs.to_csv(REPO_ROOT / "data" / f"forecast_oof_probs_h{h}.csv")
+        from ._guard import atomic_write
+        atomic_write(REPO_ROOT / "data"
+                     / f"forecast_oof_probs_h{h}.csv",
+                     lambda tmp, _p=probs: _p.to_csv(tmp))
 
         oof_labels = labels.loc[probs.index]
         oof_span = (df.index[probs.index[-1]] - df.index[probs.index[0]]) \

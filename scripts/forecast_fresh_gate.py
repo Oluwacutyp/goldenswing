@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -57,7 +58,18 @@ def load_frames() -> dict:
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
         path = EXPORT / f"mt5-{tf}-20251201-20261211.csv"
-        df = pd.read_csv(path, parse_dates=["time"])
+        df = pd.read_csv(path)
+        if "time" not in df.columns \
+                or any(str(c).startswith("time.")
+                       for c in df.columns) \
+                or df["time"].dtype.kind in "fiu" \
+                or df["time"].astype(str).str.fullmatch(
+                    r"[+-]?\d+(\.\d+)?").all():
+            # Numeric epoch stamps are not bar times; a
+            # duplicated time column is a corrupt export.
+            raise ValueError(f"{path.name}: no timestamp column")
+        df["time"] = pd.to_datetime(df["time"], utc=True,
+                                    errors="coerce")
         if df.empty or df["time"].isna().any():
             raise ValueError(f"{path.name}: empty/NaT bars")
         if df["time"].duplicated().any():
@@ -70,16 +82,38 @@ def load_frames() -> dict:
     return frames
 
 
+def _strict_floats(values):
+    """1-D plain floats or None.  Bool/str/complex elements
+    coerced under dtype=float (True->1.0, "0.9"->0.9), a 2-D
+    array ravelled into alignment, and a huge int crashed
+    the conversion — corrupt is unmeasured, never coerced."""
+    try:
+        raw = np.asarray(values, dtype=object)
+    except (TypeError, ValueError):
+        return None
+    if raw.ndim != 1:
+        return None
+    out = np.empty(len(raw), dtype=float)
+    for i, v in enumerate(raw):
+        if isinstance(v, (bool, np.bool_)) or not isinstance(
+                v, (int, float, np.integer, np.floating)):
+            return None
+        try:
+            out[i] = float(v)
+        except OverflowError:
+            return None
+    return out
+
+
 def _prob_label_arrays(probs, labels):
     """(probs, labels) as finite float arrays, or None.
 
     Empty/NaN/out-of-range probs and non-binary labels are
     UNMEASURED — ece([]) used to return 0.0, perfect
     calibration on zero samples."""
-    try:
-        probs = np.asarray(probs, dtype=float).ravel()
-        labels = np.asarray(labels, dtype=float).ravel()
-    except (TypeError, ValueError):
+    probs = _strict_floats(probs)
+    labels = _strict_floats(labels)
+    if probs is None or labels is None:
         return None
     if len(probs) == 0 or len(probs) != len(labels):
         return None
@@ -94,8 +128,9 @@ def _prob_label_arrays(probs, labels):
 def ece(probs, labels, n_bins=10):
     if isinstance(n_bins, bool) \
             or not isinstance(n_bins, (int, np.integer)) \
-            or n_bins < 1:
+            or not 1 <= int(n_bins) <= 1000:
         return None
+    n_bins = int(n_bins)
     pair = _prob_label_arrays(probs, labels)
     if pair is None:
         return None
@@ -125,19 +160,56 @@ def _friction_refused(fired, spread, atr):
     Unknown spread (NaN/negative) or unknown/non-positive ATR
     refuses: NaN comparisons are False, so a fired signal with
     no spread measurement used to SURVIVE the friction gate
-    and count toward the hit rate."""
-    fired = np.asarray(fired, dtype=bool)
-    spread = np.asarray(spread, dtype=float)
-    atr = np.asarray(atr, dtype=float)
-    known = np.isfinite(spread) & (spread >= 0) \
-        & np.isfinite(atr) & (atr > 0)
-    ratio = np.where(known, spread / np.where(known, atr, 1.0),
+    and count toward the hit rate.  Shape/type junk raises:
+    "False" coerced to a fired signal under dtype=bool and a
+    short spread array broadcast over every signal."""
+    fired_arr = np.asarray(fired)
+    spread_arr = _strict_floats(spread)
+    atr_arr = _strict_floats(atr)
+    if fired_arr.dtype.kind != "b" or fired_arr.ndim != 1 \
+            or spread_arr is None or atr_arr is None \
+            or not (len(fired_arr) == len(spread_arr)
+                    == len(atr_arr)):
+        raise ValueError(
+            "friction inputs are not aligned bool/float arrays")
+    known = np.isfinite(spread_arr) & (spread_arr >= 0) \
+        & np.isfinite(atr_arr) & (atr_arr > 0)
+    ratio = np.where(known,
+                     spread_arr / np.where(known, atr_arr, 1.0),
                      np.inf)
-    return fired & (~known | (ratio > 0.10))
+    return fired_arr & (~known | (ratio > 0.10))
 
 
 def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             hold_mask, label):
+    if not isinstance(X, pd.DataFrame) or len(X.columns) == 0 \
+            or X.columns.duplicated().any() \
+            or any(X[c].dtype.kind not in "fiu"
+                   for c in X.columns):
+        raise ValueError("measure: X is not a clean numeric frame")
+    for mask, name in ((train_mask, "train"), (hold_mask, "hold")):
+        arr = np.asarray(mask)
+        if arr.dtype.kind != "b" or arr.shape != (len(X),):
+            raise ValueError(
+                f"measure: {name} mask is not exact booleans "
+                "aligned with X")
+    train_mask = np.asarray(train_mask)
+    hold_mask = np.asarray(hold_mask)
+    if _strict_floats(atr_row) is None \
+            or len(_strict_floats(atr_row)) != len(X) \
+            or _strict_floats(spread_row) is None \
+            or len(_strict_floats(spread_row)) != len(X):
+        raise ValueError(
+            "measure: atr/spread do not align with X")
+    atr_row = _strict_floats(atr_row)
+    spread_row = _strict_floats(spread_row)
+    for labels, name in ((y_up, "y_up"), (y_dn, "y_dn")):
+        vals = labels.to_numpy() if isinstance(labels, pd.Series) \
+            else labels
+        if _strict_floats(vals) is None \
+                or len(_strict_floats(vals)) != len(X):
+            raise ValueError(
+                f"measure: {name} does not align with X")
     Xv = X.to_numpy(dtype=float)
     if not np.asarray(train_mask).sum() \
             or not np.asarray(hold_mask).sum():
@@ -250,21 +322,57 @@ def _out_overwrites_input(out: Path | None) -> bool:
     if out is None:
         return False
     resolved = out.resolve()
-    inputs = {(EXPORT / f"mt5-{tf}-20251201-20261211.csv").resolve()
-              for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1")}
-    inputs |= {p.resolve() for p in EXPORT.glob("mt5-*.csv")} \
-        if EXPORT.is_dir() else set()
-    return resolved in inputs or out.is_dir()
+    input_paths = [EXPORT / f"mt5-{tf}-20251201-20261211.csv"
+                   for tf in ("M5", "M15", "M30", "H1", "H2",
+                              "H4", "D1")]
+    if EXPORT.is_dir():
+        input_paths += list(EXPORT.glob("mt5-*.csv"))
+    if resolved in {p.resolve() for p in input_paths} \
+            or out.is_dir():
+        return True
+    # A hardlink alias resolves to a different path but
+    # truncating it truncates the input's inode.
+    if out.exists():
+        if out.stat().st_nlink > 1:
+            return True
+        return any(p.exists() and os.path.samefile(out, p)
+                   for p in input_paths)
+    return False
 
 
-def _json_safe(obj):
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
+def _json_safe(obj, _seen=None, _depth=0):
+    """JSON-safe copy: non-finite floats become None, numpy
+    scalars become plain, cycles/depth bombs become None
+    instead of a RecursionError at write time."""
+    if _depth > 50:
+        return None
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj) if abs(int(obj)) <= 10 ** 15 else None
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        return v if math.isfinite(v) else None
     if isinstance(obj, dict):
-        return {k: _json_safe(v) for k, v in obj.items()}
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        out = {str(k)[:128]: _json_safe(v, _seen, _depth + 1)
+               for k, v in obj.items()}
+        _seen.discard(id(obj))
+        return out
     if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+        _seen = set() if _seen is None else _seen
+        if id(obj) in _seen:
+            return None
+        _seen.add(id(obj))
+        out = [_json_safe(v, _seen, _depth + 1) for v in obj]
+        _seen.discard(id(obj))
+        return out
+    if type(obj) is str:
+        return obj
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:

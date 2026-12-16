@@ -93,13 +93,23 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
 
 def frame_cutoff(frame: pd.DataFrame, as_of, *, what: str) -> None:
     """Refuse a bar frame containing any bar after ``as_of``."""
-    if frame is None or len(frame) == 0:
+    if frame is None:
+        # Still validate the clock: an empty/absent frame with
+        # a NaT decision instant is a broken guard call, not a
+        # pass the caller can lean on.
+        check_cutoff((), as_of, what=what)
         return
+    if not isinstance(frame, pd.DataFrame):
+        raise ValueError(  # noqa: TRY004 — guard channel
+            f"look-ahead guard: {what} is not a bar frame")
     check_cutoff(frame.index, as_of, what=what)
 
 
 def states_cutoff(states: Iterable[Any], as_of) -> None:
     """Refuse states dated after ``as_of`` (``MarketState.timestamp``)."""
+    if states is not None and not hasattr(states, "__iter__"):
+        raise ValueError(
+            "look-ahead guard: states is not iterable")
     check_cutoff((getattr(s, "timestamp", None)
                   for s in states or []), as_of,
                  what="MarketState")

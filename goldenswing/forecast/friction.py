@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ._guard import label_array, prob_array
+from ._guard import _numeric_array, fin, label_array, prob_array
 from ._guard import unit as _unit
 from .governance import GATES
 
@@ -46,11 +46,22 @@ def load_bar_spreads(path: str | Path) -> pd.Series:
     A median outside (0, 2) dollars after conversion means the
     units are not points; refuse rather than invent a spread.
     """
+    from pathlib import Path as _Path
+
+    if not _Path(path).is_file():
+        # A FIFO/device blocks read_csv forever; a directory is
+        # not a bar export. Absent, named.
+        raise ValueError(f"no bar spread file at {path}")
     bars = pd.read_csv(path, usecols=["time", "spread"],
                        parse_dates=["time"])
-    bars = bars.drop_duplicates(subset="time", keep="first")
     bars["spread"] = pd.to_numeric(bars["spread"], errors="coerce")
-    bars = bars[np.isfinite(bars["spread"]) & (bars["spread"] >= 0)]
+    bars = bars[np.isfinite(bars["spread"]) & (bars["spread"] > 0)]
+    # Exact duplicates collapse; CONFLICTING duplicates (same
+    # hour, two spreads) are ambiguous — drop the hour rather
+    # than keep whichever row came first.
+    nunique = bars.groupby("time")["spread"].nunique()
+    bars = bars[bars["time"].isin(nunique[nunique == 1].index)]
+    bars = bars.drop_duplicates(subset="time", keep="first")
     spreads = bars.set_index("time")["spread"].sort_index() * POINT
     if len(spreads) == 0:
         raise ValueError(f"no bar spreads in {path}")
@@ -73,9 +84,18 @@ def merge_spread_coverage(tick_spreads: pd.Series,
     if len(bar_spreads) == 0:
         return tick_spreads.sort_index()
     def _clean(series):
-        vals = pd.to_numeric(series, errors="coerce")
-        vals = vals[np.isfinite(vals) & (vals >= 0)]
-        return vals[~vals.index.duplicated(keep="last")]
+        if not isinstance(series, pd.Series) \
+                or series.dtype.kind not in "fiu":
+            # Bool/string spreads coerce under to_numeric
+            # (True->1.0, "0.2"->0.2): not measurements.
+            return pd.Series(dtype=float)
+        vals = series.astype(float)
+        vals = vals[np.isfinite(vals) & (vals > 0)]
+        vals = vals[~vals.index.isna()]
+        # Conflicting duplicates are ambiguous, not last-wins.
+        nunique = vals.groupby(level=0).nunique()
+        vals = vals[vals.index.isin(nunique[nunique == 1].index)]
+        return vals[~vals.index.duplicated(keep="first")]
     merged = _clean(bar_spreads)
     tick = _clean(tick_spreads)
     merged.loc[tick.index] = tick
@@ -99,8 +119,10 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     """
     p_up, p_dn = prob_array(p_up), prob_array(p_dn)
     y_up, y_dn = label_array(y_up), label_array(y_dn)
-    atr = np.asarray(atr, dtype=float)
+    atr = _numeric_array(atr)
     th = _unit(threshold)
+    if not isinstance(spreads, pd.Series):
+        spreads = pd.Series(dtype=float)
     n = len(p_up)
     if th is None or not (len(p_dn) == len(y_up) == len(y_dn)
                           == len(atr) == len(times) == n):
@@ -108,21 +130,25 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
                 "n_dropped_no_coverage": 0, "n_refused": 0,
                 "hit_rate": None}
     threshold = th
+    # A tie states no dominant direction; >= picked UP and
+    # graded a direction the probabilities never made.
     fired = np.maximum(p_up, p_dn) >= threshold
-    direction_up = p_up >= p_dn
+    direction_up = p_up > p_dn
     hit = np.where(direction_up, y_up == 1.0, y_dn == 1.0)
     n_signals = n_refused = n_dropped = hits = 0
     for i in np.flatnonzero(fired):
+        if p_up[i] == p_dn[i]:
+            n_dropped += 1  # tie: no dominant direction stated
+            continue
         hour = times[i]
         spread_v = spreads.loc[hour] if hour in spreads.index \
             else None
         if isinstance(spread_v, pd.Series):
             spread_v = spread_v.iloc[0] if len(spread_v) else None
-        try:
-            spread_f = float(spread_v)
-        except (TypeError, ValueError):
-            spread_f = float("nan")
-        if not np.isfinite(spread_f) or spread_f < 0 \
+        # Bool/string spread is absent coverage, and a zero
+        # spread is a corrupt quote, not free execution.
+        spread_f = fin(spread_v)
+        if spread_f is None or spread_f <= 0 \
                 or not np.isfinite(atr[i]) or atr[i] <= 0 \
                 or not np.isfinite(
                     y_up[i] if direction_up[i] else y_dn[i]):

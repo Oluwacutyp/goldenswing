@@ -83,16 +83,23 @@ from __future__ import annotations
 
 import datetime
 import math
-import os
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from ._guard import (
+    _numeric_array,
+    atomic_write,
+    check_output_path,
+    model_ok,
+    pos_int,
+    proba_ok,
+    stamps_sane,
+)
 from ._guard import count as _count
 from ._guard import fin as _fin2
-from ._guard import model_ok, pos_int, stamps_sane
 from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .mtf import FEATURE_SET, _atr, build_mtf_frame, close_stamped_frames, last_mtf_row
@@ -199,11 +206,16 @@ def _forward_arrays(h1: pd.DataFrame, horizon: int):
     run-up and run-down in price units.  The same primitives as
     outlook.forward_outcomes, kept aligned instead of filtered
     so training rows can be indexed by bar position."""
-    n = len(h1)
+    n = len(h1) if hasattr(h1, "index") else 0
     ret = np.full(n, np.nan)
     run_up = np.full(n, np.nan)
     run_dn = np.full(n, np.nan)
-    if n <= horizon or horizon <= 0:
+    horizon = pos_int(horizon)
+    if horizon is None or n <= horizon:
+        return ret, run_up, run_dn
+    if isinstance(h1.index, pd.DatetimeIndex) and (
+            h1.index.hasnans or h1.index.duplicated().any()
+            or not h1.index.is_monotonic_increasing):
         return ret, run_up, run_dn
     from ._guard import frame_arrays
     arrays, sound = frame_arrays(h1)
@@ -214,8 +226,8 @@ def _forward_arrays(h1: pd.DataFrame, horizon: int):
     rmin = pd.Series(low).rolling(horizon).min().to_numpy()
     base = close[:-horizon]
     ret[:-horizon] = (close[horizon:] / base - 1.0) * 100.0
-    run_up[:-horizon] = rmax[horizon:] - base
-    run_dn[:-horizon] = base - rmin[horizon:]
+    run_up[:-horizon] = np.maximum(0.0, rmax[horizon:] - base)
+    run_dn[:-horizon] = np.maximum(0.0, base - rmin[horizon:])
     # Corrupt bar anywhere in [t, t+horizon] voids the outcome.
     corrupt = np.concatenate([[0], np.cumsum(~sound)])
     window_sound = (corrupt[horizon + 1:n + 1]
@@ -236,6 +248,9 @@ def _slice_frames(frames: dict, through) -> dict:
     nothing downstream can read past it."""
     if through is None:
         return dict(frames)
+    if isinstance(through, (bool, int, float, np.bool_)):
+        raise ValueError(  # noqa: TRY004
+            f"training cutoff {through!r} unparseable")
     try:
         ts = pd.Timestamp(through)
     except Exception as exc:
@@ -248,7 +263,16 @@ def _slice_frames(frames: dict, through) -> dict:
         if frame is None or len(frame) == 0:
             out[tf] = frame
             continue
-        out[tf] = frame.sort_index().loc[:ts]
+        if not isinstance(frame.index, pd.DatetimeIndex) \
+                or frame.index.hasnans \
+                or frame.index.duplicated().any():
+            raise ValueError(f"{tf} frame index is not clean stamps")
+        cut = ts
+        if frame.index.tz is not None and cut.tzinfo is None:
+            cut = cut.tz_localize("UTC")
+        elif frame.index.tz is None and cut.tzinfo is not None:
+            cut = cut.tz_localize(None)
+        out[tf] = frame.sort_index().loc[:cut]
     return out
 
 
@@ -361,7 +385,13 @@ def _fit_isotonic(scores: np.ndarray, outcomes: np.ndarray):
     out-of-fold pairs cannot carry one: too few pairs, or a
     single realized class (a map fitted on one class is a
     constant wearing a lab coat)."""
-    ok = np.isfinite(scores) & np.isfinite(outcomes)
+    scores = _numeric_array(scores)
+    outcomes = _numeric_array(outcomes)
+    if scores.ndim != 1 or outcomes.shape != scores.shape:
+        return None
+    ok = np.isfinite(scores) & np.isfinite(outcomes) \
+        & (scores >= 0.0) & (scores <= 1.0) \
+        & ((outcomes == 0.0) | (outcomes == 1.0))
     if int(ok.sum()) < MIN_OOF_PAIRS:
         return None
     if len(np.unique(outcomes[ok])) < 2:
@@ -374,7 +404,12 @@ def _fit_isotonic(scores: np.ndarray, outcomes: np.ndarray):
 
 
 def _apply_isotonic(iso, raw: float) -> float:
-    return float(iso.predict([float(raw)])[0])
+    v = _unit(raw)
+    if v is None or not model_ok(iso, "predict"):
+        return float("nan")
+    out = _numeric_array(iso.predict([v]))
+    return float(out.reshape(-1)[0]) if out.size == 1 \
+        else float("nan")
 
 
 def _horizon_entry(X: pd.DataFrame, Xv: np.ndarray,
@@ -512,6 +547,10 @@ def train_trained(frames: dict, out_path: str | Path, *,
         raise ValueError(
             "cannot train F2: joblib is not installed on this host")
 
+    check_output_path(out_path)
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(
+            seed, (int, np.integer)) or seed < 0:
+        raise ValueError("seed is not a non-negative int")
     frames = _slice_frames(frames, through)
     # Stack frames are open-stamped; normalize to close stamps so
     # features and labels share decision instants (mtf-v3: the
@@ -559,11 +598,11 @@ def train_trained(frames: dict, out_path: str | Path, *,
         "horizons": horizons,
         "skipped_horizons": skipped,
     }
+    valid, reason = _validate_artifact(artifact)
+    if not valid:
+        raise ValueError(f"trained artifact invalid: {reason}")
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(out_path.name + ".tmp")
-    joblib.dump(artifact, tmp_path)
-    os.replace(tmp_path, out_path)
+    atomic_write(out_path, lambda tmp: joblib.dump(artifact, tmp))
     uncalibrated = {
         h: (entry.get("calibration") or {}).get("reason")
         for h, entry in horizons.items()
@@ -608,11 +647,14 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
     horizons = artifact.get("horizons")
     if not isinstance(horizons, dict) or not horizons:
         return False, "artifact has no horizons"
+    seen_h = set()
     for h, entry in horizons.items():
         h_int = pos_int(h) or (int(h) if isinstance(h, str)
-                               and h.isdigit() else None)
-        if h_int not in HORIZONS:
+                               and h.isdigit()
+                               and str(int(h)) == h else None)
+        if h_int not in HORIZONS or h_int in seen_h:
             return False, f"artifact horizon key {h!r} is junk"
+        seen_h.add(h_int)
         if not isinstance(entry, dict) \
                 or not model_ok(entry.get("dir_model")):
             return False, f"artifact horizon {h} lacks a model"
@@ -629,6 +671,27 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                         model_ok(m, "predict")
                         for m in models.values())):
                 return False, f"artifact horizon {h} {slot} junk"
+        cals = entry.get("dir_calibrators")
+        if cals is not None and (not isinstance(cals, dict)
+                or any(v is not None and not model_ok(v, "predict")
+                       for v in cals.values())):
+            return False, f"artifact horizon {h} calibrators junk"
+        for slot in ("up_calibrator", "dn_calibrator"):
+            v = entry.get(slot)
+            if v is not None and not model_ok(v, "predict"):
+                return False, f"artifact horizon {h} {slot} junk"
+        deadband = entry.get("deadband_pct")
+        if deadband is not None and (_f(deadband) is None
+                                     or _f(deadband) < 0):
+            return False, f"artifact horizon {h} deadband junk"
+        for slot in ("n_train", "oof_n"):
+            v = entry.get(slot)
+            if v is not None and _count(v) is None:
+                return False, f"artifact horizon {h} {slot} junk"
+        rates = entry.get("base_rates")
+        if rates is not None and (not isinstance(rates, dict)
+                or any(_unit(rates.get(c)) is None for c in CLASSES)):
+            return False, f"artifact horizon {h} base_rates junk"
     stamp_reason = stamps_sane(artifact.get("trained_through"),
                                artifact.get("trained_at"))
     if stamp_reason:
@@ -717,10 +780,15 @@ def retrain_accrual(artifact: dict | None, h1_index,
     if book is not None:
         for key, entry in (artifact.get("horizons") or {}).items():
             h = int(key)
-            cals = (entry or {}).get("dir_calibrators") or {}
+            cals = (entry or {}).get("dir_calibrators") \
+                if isinstance(entry, dict) else {}
+            cals = cals if isinstance(cals, dict) else {}
             if any(cals.get(name) is None for name in CLASSES):
                 continue
-            _ok, info = book.graduated(h)
+            try:
+                _ok, info = book.graduated(h)
+            except Exception:  # noqa: BLE001,S112 — junk book absent
+                continue
             if not isinstance(info, dict):
                 continue
             n = _count(info.get("n")) or 0
@@ -787,15 +855,15 @@ def direction_class(ret_pct: float | None,
     stated (F1 convention).  None when the return is unknown —
     an unmeasurable resolution is never bucketed."""
     ret = _f(ret_pct)
-    if ret is None:
-        return None
+    if ret is None or ret <= -100.0:
+        return None  # price cannot fall through zero
     if deadband_pct is None:
         db = 0.0
     else:
         db_v = _f(deadband_pct)
-        if db_v is None:
-            return None  # unknown deadband: unmeasurable
-        db = abs(db_v)
+        if db_v is None or db_v < 0:
+            return None  # unknown/negative deadband: unmeasurable
+        db = db_v
     if ret > db:
         return "up"
     if ret < -db:
@@ -1083,7 +1151,7 @@ def stated_probabilities(outlook: dict | None) -> dict:
                         for c in CLASSES) \
                 and abs(sum(float(entry[c]) for c in CLASSES)
                         - 1.0) <= 0.002:
-            out[str(horizon)] = entry
+            out.setdefault(str(horizon), entry)
     return out
 
 
@@ -1094,19 +1162,26 @@ def render_prob_book_lines(book_view: dict,
     artifact) with its live n and calibration error, and the
     empirical source's standing beside it.  Numbers first, the
     gates stated once."""
-    horizons = (book_view or {}).get("horizons") or {}
+    horizons = (book_view or {}).get("horizons") \
+        if isinstance(book_view, dict) else {}
+    horizons = horizons if isinstance(horizons, dict) else {}
+    states = states if isinstance(states, dict) else {}
     keys = sorted(
         {k for k in set(horizons) | {str(h) for h in states}
-         if str(k).isdigit()}, key=lambda k: int(k))
+         if str(k).isdigit() and int(k) in HORIZONS},
+        key=lambda k: int(k))
     lines = ["  probability book (F2 — stated vs realized):"]
     any_line = False
     from .outlook import tag_for
 
     for key in keys:
         state = states.get(int(key), states.get(key, ""))
-        entry = horizons.get(key) or {}
-        trained = entry.get("trained") or {}
-        empirical = entry.get("empirical") or {}
+        entry = horizons.get(key)
+        entry = entry if isinstance(entry, dict) else {}
+        trained = entry.get("trained")
+        trained = trained if isinstance(trained, dict) else {}
+        empirical = entry.get("empirical")
+        empirical = empirical if isinstance(empirical, dict) else {}
         parts = []
         # "no artifact" with an empty book says nothing — the
         # section exists only when there is something to report.
@@ -1145,13 +1220,15 @@ class TrainedOutlook:
     says why."""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
+        self.path = Path(path) if not isinstance(
+            path, (bool, int, float, np.bool_)) else Path(
+            "__no_trained_artifact__")
         self._artifact: dict | None = None
         self._mtime: float | None = None
         self._note = "not loaded"
 
     def artifact(self) -> tuple[dict | None, str]:
-        if not self.path.exists():
+        if not self.path.is_file():
             self._artifact, self._mtime = None, None
             self._note = f"no trained artifact at {self.path}"
             return None, self._note
@@ -1165,7 +1242,12 @@ class TrainedOutlook:
                           "installed on this host — trained outlook "
                           "unavailable")
             return None, self._note
-        mtime = self.path.stat().st_mtime
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError as exc:
+            self._artifact, self._mtime = None, None
+            self._note = f"artifact unreadable: {exc}"
+            return None, self._note
         if self._artifact is not None and self._mtime == mtime:
             return self._artifact, "artifact cached"
         try:
@@ -1189,41 +1271,60 @@ class TrainedOutlook:
         plus the barrier (large-move) probabilities.  probs is
         None when no isotonic fit exists — no honest probability
         can be stated, in render OR in shadow."""
-        model = entry["dir_model"]
-        proba = np.asarray(model.predict_proba(row), dtype=float)[0]
-        raw = {name: 0.0 for name in CLASSES}
-        for j, cls in enumerate(model.classes_):
-            raw[CLASSES[int(cls)]] = float(proba[j])
-        calibrators = entry.get("dir_calibrators") or {}
+        model = entry.get("dir_model") if isinstance(
+            entry, dict) else None
+        if not model_ok(model):
+            return None, None, {}
+        try:
+            raw = np.asarray(model.predict_proba(row))
+            classes = list(getattr(model, "classes_", []))
+        except Exception:  # noqa: BLE001 — junk model absent
+            return None, None, {}
+        if raw.dtype.kind not in "fiu" or raw.shape[0] != 1 \
+                or not proba_ok(raw.astype(float), classes,
+                                expected_classes=(0, 1, 2)):
+            # Bool/string proba coerced under dtype=float; rows
+            # not summing to 1 are not a distribution.
+            return None, None, {}
+        proba = raw.astype(float)[0]
+        raw_probs = {CLASSES[int(cls)]: float(proba[j])
+                     for j, cls in enumerate(classes)}
+        calibrators = entry.get("dir_calibrators")
+        calibrators = calibrators if isinstance(
+            calibrators, dict) else {}
         if any(calibrators.get(name) is None for name in CLASSES):
             return None, None, {}
-        if any(_unit(raw[name]) is None for name in CLASSES):
-            return None, None, {}
         mapped = {name: _apply_isotonic(calibrators[name],
-                                        raw[name])
+                                        raw_probs[name])
                   for name in CLASSES}
         if any(_unit(mapped[name]) is None for name in CLASSES):
             return None, None, {}
         total = sum(mapped.values())
-        if total <= 0:
+        if total <= 1e-9:
             return None, None, {}
         probs = {name: round(mapped[name] / total, 4)
                  for name in CLASSES}
         large: dict[str, float | None] = {}
         for side in ("up", "dn"):
             cal = entry.get(f"{side}_calibrator")
-            if cal is None:
+            bm = entry.get(f"{side}_model")
+            if cal is None or not model_ok(bm):
                 large[side] = None
                 continue
-            bm = entry[f"{side}_model"]
-            bp = np.asarray(bm.predict_proba(row),
-                            dtype=float)[0]
-            raw_b = 0.0
-            for j, cls in enumerate(bm.classes_):
-                if int(cls) == 1:
-                    raw_b = float(bp[j])
-            mapped_b = _apply_isotonic(cal, raw_b) \
-                if _unit(raw_b) is not None else None
+            try:
+                bp_raw = np.asarray(bm.predict_proba(row))
+                bclasses = list(getattr(bm, "classes_", []))
+            except Exception:  # noqa: BLE001
+                large[side] = None
+                continue
+            if bp_raw.dtype.kind not in "fiu" \
+                    or bp_raw.shape[0] != 1 or not proba_ok(
+                        bp_raw.astype(float), bclasses):
+                large[side] = None
+                continue
+            raw_b = float(bp_raw.astype(float)[0][
+                bclasses.index(1)])
+            mapped_b = _apply_isotonic(cal, raw_b)
             large[side] = round(mapped_b, 4) \
                 if _unit(mapped_b) is not None else None
         shadow = {
@@ -1265,12 +1366,24 @@ class TrainedOutlook:
                 else last_mtf_row(frames)
         except Exception:  # noqa: BLE001
             return {}
-        if len(row) == 0:
+        if not isinstance(row, pd.DataFrame) or len(row) != 1 \
+                or row.columns.duplicated().any() \
+                or not set(artifact["features"]) <= set(row.columns) \
+                or any(row[c].dtype.kind not in "fiu"
+                       for c in artifact["features"]):
+            # A stale/multi-row/bool-string row scored its first
+            # row under the current close; missing features
+            # reindexed to NaN and scored anyway.
             return {}
         row = row.reindex(
             columns=list(artifact["features"])).to_numpy(dtype=float)
-        book_view = book.view()["horizons"] if book is not None \
-            else {}
+        if not np.isfinite(row).all():
+            return {}
+        try:
+            book_view = book.view()["horizons"] \
+                if book is not None else {}
+        except Exception:  # noqa: BLE001 — junk book absent
+            book_view = {}
         window = {"start": artifact.get("train_start"),
                   "through": artifact.get("trained_through"),
                   "rows": artifact.get("train_rows")}
@@ -1305,7 +1418,11 @@ class TrainedOutlook:
                 continue
             qs = sorted(qs_raw)
             q_lo, med, q_hi = qs
-            deadband = float(entry.get("deadband_pct") or 0.0)
+            if q_lo <= -100.0 or med <= -100.0:
+                continue  # interval/point at or below zero price
+            deadband = _f(entry.get("deadband_pct"))
+            if deadband is None or deadband < 0:
+                continue
             if med > deadband:
                 direction = "UP"
             elif med < -deadband:
@@ -1322,6 +1439,10 @@ class TrainedOutlook:
             fav_src = exc["up"] if eff_dir == "up" else exc["dn"]
             adv_src = exc["dn"] if eff_dir == "up" else exc["up"]
             point = close * (1.0 + med / 100.0)
+            if not np.isfinite(point) or point <= 0 or not all(
+                    np.isfinite(v / 100.0 * close)
+                    for v in (fav_src, adv_src)):
+                continue
             fields: dict[str, Any] = {
                 "direction": direction,
                 "point_price": _r(point, 1),
@@ -1334,7 +1455,7 @@ class TrainedOutlook:
                 "fav_excursion_usd": _r(fav_src / 100.0 * close, 1),
                 "adv_excursion_usd": _r(adv_src / 100.0 * close, 1),
                 "method": TRAINED_METHOD,
-                "n": int(entry.get("n_train") or 0),
+                "n": _count(entry.get("n_train")) or 0,
                 "deadband_pct": _r(deadband, 3),
                 "barriers": None, "scenario": None,
                 "invalidation": None,
@@ -1345,11 +1466,11 @@ class TrainedOutlook:
             if probs is not None:
                 tview = (book_view.get(str(h)) or {}).get(
                     "trained") or {}
-                live_n = int(tview.get("n") or 0)
+                live_n = _count(tview.get("n")) or 0
                 basis = (
                     f"trained estimator {ARTIFACT_VERSION}, "
                     f"isotonic-calibrated on "
-                    f"{int(entry.get('oof_n') or 0)} out-of-fold "
+                    f"{_count(entry.get('oof_n')) or 0} out-of-fold "
                     f"rows; live book n={live_n}")
                 if tview.get("ece") is not None:
                     basis += f", ECE {tview['ece']}"
@@ -1360,7 +1481,7 @@ class TrainedOutlook:
                 # reject every graduated substitution.
                 fields["probabilities"] = {
                     "state": "calibrated",
-                    "n": int(entry.get("oof_n") or 0) or live_n,
+                    "n": (_count(entry.get("oof_n")) or 0) or live_n,
                     "up": probs["up"], "dn": probs["dn"],
                     "neutral": probs["neutral"],
                     "large_up": large.get("up"),
@@ -1385,6 +1506,18 @@ class TrainedOutlook:
                     d = 1.0 if eff_dir == "up" else -1.0
                     fav_price = close + d * spec.fav_mult * atr
                     adv_price = close - d * spec.adv_mult * atr
+                    if not (np.isfinite(fav_price)
+                            and np.isfinite(adv_price)
+                            and fav_price > 0 and adv_price > 0):
+                        out[h] = {
+                            "fields": fields, "shadow": shadow,
+                            "meta": {"version": ARTIFACT_VERSION,
+                                     "trained_at": artifact.get(
+                                         "trained_at"),
+                                     "trained_through": artifact.get(
+                                         "trained_through"),
+                                     "train_window": window}}
+                        continue
                     fields["barriers"] = {
                         "fav": _r(fav_price, 1),
                         "adv": _r(adv_price, 1), "side": eff_dir,

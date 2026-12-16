@@ -58,7 +58,9 @@ TRUST_BANDS = ("80-90", "90+")
 #: Registered forecast horizons (labels.HORIZON_SPECS) — a
 #: book view keyed by anything else is not forecast evidence.
 REGISTERED_HORIZONS = (12, 24, 72, 168, 360)
-_BAND_SPAN = {"80-90": (80.0, 90.0), "90+": (90.0, 100.0)}
+_BAND_SPAN = {"0-50": (0.0, 50.0), "50-65": (50.0, 65.0),
+              "65-80": (65.0, 80.0), "80-90": (80.0, 90.0),
+              "90+": (90.0, 100.0)}
 
 #: Candidate clock → feed horizon (H1 bars).  Shorter clocks
 #: read the shortest forecast window; swing clocks read deeper.
@@ -68,7 +70,9 @@ DEFAULT_HORIZON = 24
 
 
 def horizon_for_tf(intended_tf: str | None) -> int:
-    return HORIZON_BY_TF.get(str(intended_tf or "").upper(),
+    if type(intended_tf) is not str:
+        return DEFAULT_HORIZON
+    return HORIZON_BY_TF.get(intended_tf.strip().upper(),
                              DEFAULT_HORIZON)
 
 
@@ -157,17 +161,19 @@ def trust_state(book_view: dict | None, horizon: int,
     manufactured trusted/anti verdict."""
     state: dict[str, Any] = {
         "state": "unproven",
-        "horizon": horizon if isinstance(horizon, int)
-        and not isinstance(horizon, bool)
+        "horizon": horizon if type(horizon) is int
         and horizon in REGISTERED_HORIZONS else 0,
-        "direction": direction_word, "base_rate": None,
+        "direction": direction_word
+        if type(direction_word) is str
+        and direction_word in ("up", "dn") else None,
+        "base_rate": None,
         "n_pool": 0, "pool_rate": None, "lift": None,
         "bands": [], "min_n": TRUST_MIN_N,
         "trust_lift": TRUST_LIFT, "anti_lift": ANTI_LIFT}
     if not isinstance(book_view, dict) \
+            or type(direction_word) is not str \
             or direction_word not in ("up", "dn") \
-            or isinstance(horizon, bool) \
-            or not isinstance(horizon, int) \
+            or type(horizon) is not int \
             or horizon not in REGISTERED_HORIZONS:
         return state
     horizons = book_view.get("horizons")
@@ -185,44 +191,66 @@ def trust_state(book_view: dict | None, horizon: int,
     state["base_rate"] = base_rate
     n_pool = 0
     hits_pool = 0.0
+    n_all = 0
+    hits_all = 0.0
     seen_bands: set[str] = set()
     bands_in = side.get("bands")
+    if bands_in is not None and not isinstance(bands_in, list):
+        return state
     for band in bands_in if isinstance(bands_in, list) else []:
-        if isinstance(band, dict) \
-                and band.get("band") in seen_bands:
-            # A duplicated trust band is a corrupt view: the
-            # second copy was silently dropped and the first
-            # alone manufactured trust.
-            return state
+        # A corrupt band anywhere in the view poisons it:
+        # dropping an impossible sibling band let the
+        # surviving band alone manufacture trust, and a
+        # duplicated band is a corrupt view the same way.
+        # The book view omits empty bands, so a stated band
+        # always carries a real count and rate.
         if not isinstance(band, dict) \
-                or band.get("band") not in TRUST_BANDS:
-            continue
+                or type(band.get("band")) is not str \
+                or band.get("band") not in _BAND_SPAN \
+                or band.get("band") in seen_bands:
+            return state
+        seen_bands.add(band["band"])
         n_v, rate_v = _count(band.get("n")), \
             _rounded4(band.get("rate"))
         if n_v is None or rate_v is None \
                 or not _hits_possible(rate_v, n_v):
-            continue
+            return state
         mean_rank = band.get("mean_rank")
         if mean_rank is not None:
             mr = _rank(mean_rank)
             lo, hi = _BAND_SPAN[band["band"]]
             if mr is None or not lo - 0.05 <= mr <= hi + 0.05 \
                     or (hi < 100.0 and mr >= hi + 0.05):
-                continue
+                return state
         lift_v = band.get("lift")
+        lift_f = None
         if lift_v is not None:
             lift_f = _f(lift_v)
             if lift_f is None or not base_rate \
                     or abs(lift_f - rate_v / base_rate) > 0.01:
-                continue
-        seen_bands.add(band["band"])
-        n = n_v
-        n_pool += n
-        hits_pool += rate_v * n
+                return state
+        n_all += n_v
+        hits_all += rate_v * n_v
+        if band["band"] not in TRUST_BANDS:
+            continue
+        n_pool += n_v
+        hits_pool += rate_v * n_v
         state["bands"].append({
-            "band": band.get("band"), "n": n,
-            "rate": band.get("rate"),
-            "lift": band.get("lift")})
+            "band": band.get("band"), "n": n_v,
+            "rate": rate_v, "lift": lift_f})
+    # Every stated band is a subset of the base: together
+    # they cannot claim more rows/hits/misses than it holds.
+    if base_n is not None and base_rate is not None:
+        tol_all = (base_n + n_all) * 0.00005 + 1e-6
+        if n_all > base_n \
+                or hits_all > base_rate * base_n + tol_all \
+                or (n_all - hits_all) > \
+                (base_n - base_rate * base_n) + tol_all:
+            state["bands"] = []
+            return state
+    elif n_all:
+        state["bands"] = []
+        return state
     state["n_pool"] = n_pool
     if base_rate is None or not base_rate or not n_pool \
             or base_n is None or n_pool > base_n:
@@ -272,12 +300,11 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
     lines: list[str] = []
     if not isinstance(horizons, dict):
         return []
-    for key in sorted(
-            (k for k in horizons
-             if isinstance(k, str) and len(k) <= 4
-             and k.isdigit()
-             and int(k) in REGISTERED_HORIZONS),
-            key=lambda k: int(k)):
+    # Canonical horizon keys only: "0024" and fullwidth
+    # digits rendered lines for a horizon the trust read
+    # never saw.
+    for key in (str(h) for h in REGISTERED_HORIZONS
+                if str(h) in horizons):
         for word in ("up", "dn"):
             st = trust_state(book_view, int(key), word)
             entry = horizons.get(key)
@@ -332,18 +359,21 @@ def forecast_block(*, ranks: Any, direction: int,
         "fresh_gate": ("live" if _fresh_gate_live(fresh_gate)
                        else "blocked"),
         "fresh_gate_variant": fresh_gate.get("live_variant")
-        if isinstance(fresh_gate, dict) else None,
+        if isinstance(fresh_gate, dict)
+        and type(fresh_gate.get("live_variant")) is str
+        else None,
     }
     # Exact direction/horizon/ranks shape: True == 1 and 1.0
     # fabricated a candidate direction; a junk ranks object
     # crashed the judgment path instead of stating absence.
-    if ranks is None or isinstance(direction, bool) \
-            or not isinstance(direction, int) \
+    if ranks is None or type(direction) is not int \
             or direction not in (1, -1) \
-            or isinstance(horizon, bool) \
-            or not isinstance(horizon, int) \
+            or type(horizon) is not int \
             or horizon not in HORIZON_BY_TF.values() \
             or not callable(getattr(ranks, "rank", None)):
+        # Journal a plain horizon even for a junk caller.
+        block["horizon"] = horizon if type(horizon) is int \
+            else DEFAULT_HORIZON
         return block
     word = "up" if direction == 1 else "dn"
     opp = "dn" if direction == 1 else "up"
@@ -417,22 +447,27 @@ def merge_into_evidence(evidence: dict | None,
     except Exception:  # noqa: BLE001 - uncopyable evidence
         evidence = {}
     if not isinstance(block, dict) \
+            or type(block.get("group")) is not str \
             or block.get("group") != GROUP \
             or block.get("weighed") is not True \
+            or type(block.get("trust")) is not str \
             or block.get("trust") != "trusted" \
             or block.get("fresh") is not True \
+            or type(block.get("fresh_gate")) is not str \
             or block.get("fresh_gate") != "live" \
+            or type(block.get("fresh_gate_variant")) is not str \
             or block.get("fresh_gate_variant") not in (
                 "expanding_all", "trend_matched",
                 "vol_matched", "trend_vol_matched") \
+            or type(block.get("stance")) is not str \
             or block.get("stance") not in (
                 "supporting", "contradictory") \
-            or isinstance(block.get("horizon"), bool) \
-            or not isinstance(block.get("horizon"), int) \
+            or type(block.get("horizon")) is not int \
             or block.get("horizon") not in HORIZON_BY_TF.values() \
             or not _bar_time_ok(block.get("bar_time")) \
+            or type(block.get("direction")) is not str \
             or block.get("direction") not in ("up", "dn") \
-            or not isinstance(block.get("text"), str):
+            or type(block.get("text")) is not str:
         return evidence
     dir_rank, opp_rank = _rank(block.get("dir_rank")), \
         _rank(block.get("opp_rank"))

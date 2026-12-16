@@ -50,7 +50,6 @@ import numpy as np
 import pandas as pd
 
 from ._guard import _numeric_array, label_array, pos_int, prob_array
-from ._guard import count as _count
 from ._guard import unit as _unit
 from .governance import GATE_SET_VERSION, GATES, evaluate_gates
 
@@ -82,8 +81,11 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     needs its 200 bars before it states a trend."""
     def _series(value, index):
         if isinstance(value, pd.Series) \
-                and value.dtype.kind in "fiu":
+                and value.dtype.kind in "fiu" \
+                and not value.index.has_duplicates:
             return value.astype(float).reindex(index)
+        # A duplicate-stamped ATR series crashed reindex;
+        # corrupt stamps are unknown, never a crash.
         return pd.Series(np.nan, index=index, dtype=float)
 
     if isinstance(close, pd.Series):
@@ -164,7 +166,8 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
             f"plan_blocks: block_bars {block_bars!r} is not a "
             "positive bar count")
     block_bars = bb
-    if isinstance(fresh_start, (bool, int, float)) \
+    if isinstance(fresh_start, (bool, int, float, np.bool_,
+                                np.integer, np.floating)) \
             or fresh_start is None:
         raise ValueError(
             "plan_blocks: fresh_start is not a timestamp")
@@ -226,10 +229,10 @@ def due_blocks(state: dict | None, n_blocks: int) -> bool:
     # the MTF frame can grade fewer blocks than the H1 trigger
     # counted (dropped rows), and comparing against graded
     # blocks alone would re-run the evaluation every cycle.
-    done = _count(state.get("trigger_blocks"))
+    done = _exact_count(state.get("trigger_blocks"))
     if done is None:
-        done = _count(state.get("blocks_evaluated")) or 0
-    nb = _count(n_blocks)
+        done = _exact_count(state.get("blocks_evaluated")) or 0
+    nb = _exact_count(n_blocks)
     if nb is None:
         return False
     # done > nb: history shrank (stack reset / shorter H1) or
@@ -302,9 +305,12 @@ def fresh_gate_live(state) -> bool:
     when stated, must be the predeclared ones."""
     if not isinstance(state, dict) \
             or state.get("live_allowed") is not True \
+            or type(state.get("status")) is not str \
             or state.get("status") != "live":
         return False
     variant = state.get("live_variant")
+    if type(variant) is not str:
+        return False
     names = [spec["name"] for spec in VARIANTS]
     if variant not in names:
         return False
@@ -335,6 +341,7 @@ def fresh_gate_live(state) -> bool:
             return False
     variants = state.get("variants")
     if not isinstance(variants, dict) \
+            or any(type(k) is not str for k in variants) \
             or set(variants) != set(names):
         return False
     if any(not _entry_possible(variants[name], graded)
@@ -349,30 +356,40 @@ def fresh_gate_live(state) -> bool:
         if not isinstance(verdict, dict):
             return False
         passed = verdict.get("live_allowed") is True \
+            and type(verdict.get("status")) is str \
             and verdict.get("status") == "live" \
+            and type(verdict.get("blockers")) is list \
             and verdict.get("blockers") == []
         if name != variant:
             # Pass-SHAPED earlier variant (live claim, blockers
             # key omitted to dodge the check) still breaks
             # first-in-order: select_live would have picked it.
             if verdict.get("live_allowed") is True \
+                    and type(verdict.get("status")) is str \
                     and verdict.get("status") == "live":
                 return False
             continue
         if not passed:
             return False
-        if "gate_set_version" in verdict and verdict.get(
-                "gate_set_version") != GATE_SET_VERSION:
+        if "gate_set_version" in verdict and (
+                type(verdict.get("gate_set_version")) is not str
+                or verdict.get("gate_set_version")
+                != GATE_SET_VERSION):
             return False
-        if "system" in verdict and verdict.get("system") \
-                != f"forecast-fresh-{variant}":
+        if "system" in verdict and (
+                type(verdict.get("system")) is not str
+                or verdict.get("system")
+                != f"forecast-fresh-{variant}"):
             return False
         gates = verdict.get("gates")
-        if not isinstance(gates, dict) or set(gates) != {
-                "out_of_sample", "calibration", "friction",
-                "stability"}:
+        if not isinstance(gates, dict) \
+                or any(type(k) is not str for k in gates) \
+                or set(gates) != {
+                    "out_of_sample", "calibration", "friction",
+                    "stability"}:
             return False
         if any(not isinstance(g, dict)
+               or type(g.get("verdict")) is not str
                or g.get("verdict") != "PASS"
                for g in gates.values()):
             return False
@@ -522,11 +539,18 @@ def select_live(variants: dict) -> str | None:
         verdict = entry.get("verdict") or {}
         if isinstance(verdict, dict) \
                 and verdict.get("live_allowed") is True \
+                and type(verdict.get("status")) is str \
                 and verdict.get("status") == "live" \
+                and type(verdict.get("blockers", [])) is list \
                 and verdict.get("blockers", []) == [] \
+                and type(verdict.get("gate_set_version",
+                                     GATE_SET_VERSION)) is str \
                 and verdict.get("gate_set_version",
                                 GATE_SET_VERSION) \
                 == GATE_SET_VERSION \
+                and type(verdict.get(
+                    "system",
+                    f"forecast-fresh-{spec['name']}")) is str \
                 and verdict.get(
                     "system", f"forecast-fresh-{spec['name']}") \
                 == f"forecast-fresh-{spec['name']}":
@@ -539,7 +563,7 @@ def select_live(variants: dict) -> str | None:
 def _auc(y, p):
     y = label_array(y)
     p = prob_array(p)
-    if len(y) != len(p):
+    if y.ndim != 1 or p.ndim != 1 or len(y) != len(p):
         return None
     ok = np.isfinite(y) & np.isfinite(p)
     y, p = y[ok], p[ok]
@@ -556,8 +580,9 @@ def _ece(probs, labels, n_bins=10):
     # pairs = unmeasured (None), fail-closed at the gate.
     probs = prob_array(probs)
     labels = label_array(labels)
-    if len(probs) != len(labels) or pos_int(n_bins) is None \
-            or n_bins > 1000:
+    if probs.ndim != 1 or labels.ndim != 1 \
+            or len(probs) != len(labels) \
+            or pos_int(n_bins) is None or n_bins > 1000:
         return None
     ok = np.isfinite(probs) & np.isfinite(labels)
     probs, labels = probs[ok], labels[ok]
@@ -731,9 +756,15 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                         & np.isfinite(p_dn[graded])
                         & np.isfinite(p_cal[graded])] \
             if len(graded) else graded
+        # Rows the scorer stated no probability for are
+        # abstentions too: unrecorded, a scorer stating only
+        # a favourable subset of each block read as full
+        # coverage (n_scored + abstained < graded).
+        unrecorded = max(0, len(graded) - len(scored)
+                         - abstained)
         variants[spec["name"]] = _verdict(
             spec["name"], scored, yu, yd, p_up, p_dn, p_cal,
-            atr_arr, spread_arr, abstained,
+            atr_arr, spread_arr, abstained + unrecorded,
             fit_failures)
     live_variant = select_live(variants)
     return {
@@ -781,11 +812,16 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
     surviving = fired & ~refused
     chunks = []
     for part in np.array_split(np.arange(len(scored)), 3):
-        aucs = [a for a in (_auc(y_u[part], up[part]),
-                            _auc(y_d[part], dn[part]))
-                if a is not None]
+        a_up = _auc(y_u[part], up[part])
+        a_dn = _auc(y_d[part], dn[part])
+        # The weaker direction governs: a direction with no
+        # measurable AUC makes the chunk unmeasured, never
+        # governed by the other direction alone (the other
+        # producers' convention).
         chunks.append({"n": len(part),
-                       "auc": min(aucs) if aucs else None})
+                       "auc": min(a_up, a_dn)
+                       if a_up is not None and a_dn is not None
+                       else None})
     auc_up, auc_dn = _auc(y_u, up), _auc(y_d, dn)
     verdict = evaluate_gates(
         system=f"forecast-fresh-{name}",
@@ -839,12 +875,23 @@ def evaluate_frames(frames: dict, now=None) -> dict:
     from .labels import build_labels_for_horizon
     from .mtf import TF_MINUTES, build_mtf_frame
     if now is not None:
-        cap = pd.Timestamp(now)
+        if isinstance(now, (bool, int, float, np.bool_,
+                            np.integer, np.floating)):
+            raise ValueError(
+                "evaluate_frames: now is not a timestamp")
+        try:
+            cap = pd.Timestamp(now)
+        except Exception as exc:
+            raise ValueError(
+                "evaluate_frames: now is not a timestamp") from exc
         if pd.isna(cap):
             raise ValueError(
                 "evaluate_frames: now is not a timestamp")
         if cap.tzinfo is None:
             cap = cap.tz_localize("UTC")
+        if not isinstance(frames, dict):
+            raise ValueError(
+                "evaluate_frames: frames is not a mapping")
         capped = {}
         for tf, frame in frames.items():
             minutes = TF_MINUTES.get(tf)
@@ -903,7 +950,13 @@ def fresh_block_count(h1_index, now=None) -> int:
         # wall clock when the caller states no decision time.
         now = pd.Timestamp.now(tz="UTC")
     if now is not None:
-        cap = pd.Timestamp(now)
+        if isinstance(now, (bool, int, float, np.bool_,
+                            np.integer, np.floating)):
+            return 0
+        try:
+            cap = pd.Timestamp(now)
+        except Exception:  # noqa: BLE001 — junk clock counts 0
+            return 0
         if pd.isna(cap):
             return 0
         if cap.tzinfo is None:

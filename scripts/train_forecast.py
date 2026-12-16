@@ -26,9 +26,7 @@ unchanged; "horizons" is what forecast.api.MultiHorizonScorer reads.
 Usage: python3 scripts/train_forecast.py [--out PATH]
 """
 import argparse
-import os
 import sys
-import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -39,13 +37,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.backtest.data import load_gold_h1, load_peers  # noqa: E402
 from goldenswing.features import FeatureEngine  # noqa: E402
+from goldenswing.forecast._guard import (
+    _numeric_array, atomic_write, check_output_path)
 from goldenswing.forecast.features import build_feature_frame  # noqa: E402
-from goldenswing.forecast.labels import (HORIZONS,  # noqa: E402
-                                        build_labels_for_horizon,
-                                        spec_for)
+from goldenswing.forecast.labels import HORIZONS, build_labels_for_horizon, spec_for  # noqa: E402
 from goldenswing.forecast.walkforward import make_models  # noqa: E402
 from goldenswing.reader.reader import MarketReader  # noqa: E402
-
 
 #: Floors below which a fitted ensemble is noise dressed as a
 #: model: too few labelled bars, or a class so rare the fit is
@@ -103,8 +100,10 @@ def _validate_features(Xv, atr) -> None:
     that looks exactly like a real one.  An all-NaN column is
     silently dropped by the imputer, desyncing the fitted
     models from the bundle's feature list.  Refuse both."""
-    Xv = np.asarray(Xv, dtype=float)
-    atr = np.asarray(atr, dtype=float)
+    # Bool/string matrices coerced under dtype=float into a
+    # training sample that was never measured.
+    Xv = _numeric_array(Xv)
+    atr = _numeric_array(atr)
     if Xv.ndim != 2 or Xv.shape[0] == 0 or Xv.shape[1] == 0:
         raise ValueError(f"feature frame shape {Xv.shape} "
                          "is not a training sample")
@@ -123,20 +122,9 @@ def _save_bundle(bundle: dict, out: Path) -> None:
     """Atomic bundle write: dump to a temp file in the same
     directory, then rename over the target.  A crash mid-dump
     used to leave a truncated model where the live bundle was."""
-    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
-        raise ValueError(f"--out {out} is a symlink/directory "
-                         "(or under a symlinked directory)")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(out.parent), prefix=out.name + ".", suffix=".tmp")
-    os.close(fd)
-    tmp = Path(tmp_name)
-    try:
-        joblib.dump(bundle, tmp)
-        os.replace(tmp, out)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    check_output_path(out, refuse_parent_symlink=True)
+    atomic_write(out, lambda tmp: joblib.dump(bundle, tmp),
+                 refuse_parent_symlink=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -150,9 +138,10 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "data"
         / "forecast_models.joblib")
-    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
-        print(f"--out {out} is a symlink/directory (or under a "
-              "symlinked directory) — refusing", file=sys.stderr)
+    try:
+        check_output_path(out, refuse_parent_symlink=True)
+    except ValueError as exc:
+        print(f"--out {exc} — refusing", file=sys.stderr)
         return 2
     df = load_gold_h1()
     if len(df) < MIN_LABELLED_BARS:
@@ -163,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     peers = load_peers()
     states = MarketReader().read(df)
     FeatureEngine().attach(df, states, peers)
-    atr = np.array([s.atr for s in states], dtype=float)
+    atr = _numeric_array([s.atr for s in states])
 
     X = build_feature_frame(states)
     Xv = X.to_numpy(dtype=float)

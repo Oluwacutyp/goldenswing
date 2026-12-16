@@ -61,12 +61,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is not None and not args.out.strip():
         print("--out must not be empty", file=sys.stderr)
         return 2
-    if args.out is not None and (Path(args.out).is_symlink()
-                                  or Path(args.out).parent.is_symlink()):
-        # A symlinked --out (or parent) silently redirected the
-        # report write onto whatever it pointed at.
+    if args.out is not None and (
+            Path(args.out).is_symlink()
+            or any(parent.is_symlink() for parent in
+                   Path(args.out).parents)):
+        # A symlinked --out (or any ancestor) silently
+        # redirected the report write onto its target.
         print("--out is a symlink (or under a symlinked "
               "directory) — refusing", file=sys.stderr)
+        return 2
+    if args.out is not None and Path(args.out).exists() \
+            and not Path(args.out).is_file():
+        print("--out exists and is not a regular file",
+              file=sys.stderr)
         return 2
     if args.out is not None and _same_path(args.out, args.journal):
         # --out == --journal overwrote the source journal with the

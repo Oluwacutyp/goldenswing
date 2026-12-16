@@ -11,6 +11,10 @@ Clean inputs pass through byte-identical.
 from __future__ import annotations
 
 import math
+import os
+import stat
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -21,6 +25,12 @@ def fin(value: Any) -> float | None:
     if isinstance(value, (bool, np.bool_)) or value is None \
             or isinstance(value, (str, bytes, bytearray)) \
             or (isinstance(value, np.ndarray) and value.ndim > 0):
+        return None
+    if isinstance(value, np.ndarray) and value.dtype.kind not in "fiu":
+        # 0-d bool/string/complex array: float() coerced
+        # np.array(True)->1.0 and np.array("0.9")->0.9.
+        return None
+    if isinstance(value, complex):
         return None
     try:
         out = float(value)
@@ -226,3 +236,75 @@ def stamps_sane(trained_through, trained_at) -> str | None:
     if parsed["trained_through"] > parsed["trained_at"] + skew:
         return "trained_through after trained_at"
     return None
+
+
+def proba_ok(proba, classes, expected_classes=(0, 1)) -> bool:
+    """A predict_proba matrix is a distribution or it is absent:
+    exact expected class set (no bool/duplicate/extra class),
+    finite entries in [0, 1], every row summing to ~1. A row
+    [0.99, 0.99] or a lone class-[1] column at 0.99 stated a
+    probability no distribution ever made."""
+    try:
+        cls = list(classes)
+    except TypeError:
+        return False
+    if any(isinstance(c, (bool, np.bool_)) for c in cls) \
+            or len(cls) != len(expected_classes) \
+            or set(cls) != set(expected_classes):
+        return False
+    arr = np.asarray(proba)
+    if arr.dtype.kind not in "fiu" or arr.ndim != 2 \
+            or arr.shape[1] != len(cls) or arr.shape[0] == 0:
+        return False
+    vals = arr.astype(float)
+    return bool(np.isfinite(vals).all()
+                and (vals >= 0.0).all() and (vals <= 1.0).all()
+                and np.allclose(vals.sum(axis=1), 1.0,
+                                atol=0.01, rtol=0.0))
+
+
+def check_output_path(path, *, refuse_parent_symlink=False):
+    """Refuse an output path that writes through something else:
+    a symlink (final component), a directory, or a non-regular
+    file (FIFO/device — opening one blocks or writes to a
+    device). Returns the Path; raises ValueError."""
+    out = Path(path)
+    if out.is_symlink() or out.is_dir():
+        raise ValueError(f"output {out} is a symlink/directory")
+    if refuse_parent_symlink and out.parent.is_symlink():
+        raise ValueError(f"output {out} is under a symlinked directory")
+    try:
+        mode = out.lstat().st_mode
+    except FileNotFoundError:
+        return out
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"output {out} is not a regular file")
+    return out
+
+
+def atomic_write(path, writer, *, refuse_parent_symlink=False):
+    """Write via a fresh mkstemp temp in the same directory, then
+    rename over the target. A predictable ``name.tmp`` temp was a
+    write-through: a pre-planted symlink there redirected the
+    dump onto its target before the rename. On failure the old
+    target stays untouched."""
+    out = check_output_path(
+        path, refuse_parent_symlink=refuse_parent_symlink)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out.parent), prefix=out.name + ".", suffix=".tmp")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        writer(tmp)
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return out
+
+
+def atomic_write_text(path, text, *, refuse_parent_symlink=False):
+    return atomic_write(
+        path, lambda tmp: tmp.write_text(text, encoding="utf-8"),
+        refuse_parent_symlink=refuse_parent_symlink)

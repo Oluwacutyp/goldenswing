@@ -33,7 +33,7 @@ from ..backtest.harness import (
     slice_stats,
 )
 from ..golden.detector import GoldenSignal
-from ._guard import _numeric_array
+from ._guard import _numeric_array, frame_arrays
 from ._guard import count as _count
 from ._guard import fin as _fin
 from ._guard import unit as _unit
@@ -155,7 +155,21 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
             or probs is None:
         return []
     cooldown, fav_mult, adv_mult = cd, fav, adv
+    # Duplicate/unsorted stamps: the alert's timestamp would
+    # claim a bar the geometry never read.
+    if isinstance(df.index, pd.DatetimeIndex) and (
+            df.index.hasnans or df.index.duplicated().any()
+            or not df.index.is_monotonic_increasing):
+        return []
     close = df["close"].to_numpy(dtype=float)
+    # When full OHLC is carried, the signal bar must be sound:
+    # an inverted high/low bar minted alerts off its close.
+    if {"open", "high", "low"} <= set(df.columns):
+        _arrays, sound = frame_arrays(df)
+        if _arrays is None:
+            return []
+    else:
+        sound = np.ones(len(df), dtype=bool)
     atr_arr = _numeric_array(atr) if atr is not None \
         else np.array([])
     if atr_arr.shape != (len(df),):
@@ -176,7 +190,7 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
             continue
         d = 1 if pu > pdn else -1
         a = atr_arr[t]
-        if not np.isfinite(a) or a <= 0 \
+        if not sound[t] or not np.isfinite(a) or a <= 0 \
                 or not np.isfinite(close[t]) or close[t] <= 0:
             continue
         with np.errstate(over="ignore", invalid="ignore"):

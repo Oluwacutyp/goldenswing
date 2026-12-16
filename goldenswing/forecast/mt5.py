@@ -29,8 +29,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ._guard import fin as _fin, rank100
+from ._guard import count as _count, fin as _fin, rank100
 from .calibration import magnitude_block
+from .labels import HORIZONS
 from .mtf import (
     BUNDLE_VERSION,
     MIN_USABLE_ROWS_TRAIN,
@@ -64,6 +65,8 @@ class ForecastRanks:
 
     def rank(self, horizon: int, direction: str) -> float:
         if direction not in ("up", "dn") \
+                or isinstance(horizon, (bool, np.bool_)) \
+                or horizon not in HORIZONS \
                 or not isinstance(self.ranks, dict):
             return float("nan")
         pair = self.ranks.get(horizon) or self.ranks.get(
@@ -89,6 +92,8 @@ def notable(
     threshold = th
     best: tuple[str, int, float] | None = None
     for h in ALERT_HORIZONS:
+        if ranks.rank(h, "up") == ranks.rank(h, "dn"):
+            continue  # exact tie states no direction
         for direction in ("up", "dn"):
             r = ranks.rank(h, direction)
             if np.isfinite(r) and r >= threshold:
@@ -108,22 +113,38 @@ def format_forecast_alert(ranks: ForecastRanks,
     ``headline`` is the crossing that fired the alert; when omitted
     it falls back to the strongest gating rank (display callers).
     """
+    def _clean(value):
+        first = str(value).splitlines()[0] if str(value) else ""
+        return "".join(c for c in first if c.isprintable())[:64]
     parts = []
     for h in ranks.horizons:
+        if h not in HORIZONS:
+            continue
         up, dn = ranks.rank(h, "up"), ranks.rank(h, "dn")
         up_s = f"{up:.0f}" if np.isfinite(up) else "—"
         dn_s = f"{dn:.0f}" if np.isfinite(dn) else "—"
         parts.append(f"{_horizon_label(h)} up {up_s} / dn {dn_s}")
     top = headline if headline is not None else notable(ranks)
+    if top is not None:
+        # A forged headline tuple crashed formatting or printed
+        # a direction/rank no crossing ever stated.
+        try:
+            _dir, _h, _r = top[0], top[1], rank100(top[2])
+        except (TypeError, IndexError):
+            _dir, _h, _r = None, None, None
+        top = (_dir, _h, _r) if _dir in ("up", "dn") \
+            and _h in HORIZONS and _r is not None else notable(ranks)
     headline_txt = (
         f"big-move rank {top[2]:.0f} {top[0].upper()} "
         f"@{_horizon_label(top[1])}" if top else "no gating rank above threshold"
     )
+    head = (
+        f"XAUUSD {ranks.close:,.1f} @ {_clean(ranks.bar_time)}"
+        if _fin(ranks.close) is not None and ranks.close > 0
+        else f"XAUUSD — @ {_clean(ranks.bar_time)}")
     return (
         "🔮 FORECAST — not a trade signal, not an order\n"
-        f"XAUUSD {ranks.close:,.1f} @ {ranks.bar_time} — {headline_txt}\n"
-        if _fin(ranks.close) is not None else
-        f"XAUUSD — @ {ranks.bar_time} — {headline_txt}\n"
+        f"{head} — {headline_txt}\n"
         + " · ".join(parts)
         + "\nRanks, not probabilities: uncalibrated ensemble scores."
     )
@@ -169,8 +190,11 @@ class MT5Forecaster:
         default_factory=threading.Lock, repr=False, compare=False)
 
     def _load_bundle(self) -> tuple[dict | None, str]:
+        if isinstance(self.bundle_path,
+                      (bool, int, float, np.bool_)):
+            return None, "no forecaster bundle configured"
         path = Path(self.bundle_path)
-        if not path.exists():
+        if not path.is_file():
             return None, f"no forecaster bundle at {path}"
         try:
             import joblib
@@ -181,7 +205,10 @@ class MT5Forecaster:
             # ForecasterScorer / MultiHorizonScorer.try_load).
             return None, ("bundle exists but joblib is not installed "
                           "on this host — forecast unavailable")
-        mtime = path.stat().st_mtime
+        try:
+            mtime = path.stat().st_mtime
+        except OSError as exc:
+            return None, f"bundle unreadable: {exc}"
         with self._train_lock:
             if self._bundle is not None \
                     and self._bundle_mtime == mtime:
@@ -308,6 +335,10 @@ class MT5Forecaster:
                           f"{self.threshold!r} — no alert")
         crossed: list[tuple[str, int, float]] = []
         for h in ALERT_HORIZONS:
+            if ranks.rank(h, "up") == ranks.rank(h, "dn"):
+                for direction in ("up", "dn"):
+                    self._above[(direction, h)] = False
+                continue
             for direction in ("up", "dn"):
                 r = ranks.rank(h, direction)
                 is_above = bool(np.isfinite(r) and r >= threshold)
@@ -410,8 +441,14 @@ class MT5Forecaster:
             bar_time, ranks = self._last_evaluation
             last_eval = {
                 "bar_time": str(bar_time),
-                "ranks": {h: ranks.ranks[h] for h in ranks.horizons},
+                "ranks": {h: ranks.ranks[h] for h in ranks.horizons
+                          if h in HORIZONS
+                          and isinstance(ranks.ranks, dict)
+                          and h in ranks.ranks},
             }
+        horizons_meta = meta.get("horizons")
+        horizons_meta = horizons_meta if isinstance(
+            horizons_meta, dict) else {}
         return {
             "ready": ready,
             "reason": note,
@@ -423,12 +460,14 @@ class MT5Forecaster:
             "trained_at": meta.get("trained_at"),
             "trained_through": meta.get("trained_through"),
             "train_bars": meta.get("train_bars"),
-            "h1_bars": h1_bars,
+            "h1_bars": _count(h1_bars),
             "labelled_bars": {
-                h: (meta.get("horizons", {}).get(h)
-                    or meta.get("horizons", {}).get(str(h), {})).get(
-                        "labelled_bars")
-                for h in (12, 24, 72, 168, 360)} if ready else None,
+                h: (entry.get("labelled_bars")
+                    if isinstance(entry, dict) else None)
+                for h in (12, 24, 72, 168, 360)
+                for entry in [horizons_meta.get(h)
+                              or horizons_meta.get(str(h), {})]}
+            if ready else None,
             "validation": meta.get("validation"),
             "last_evaluation": last_eval,
             "last_error": self._last_error,
