@@ -80,6 +80,53 @@ def _clean_bool(value, default=True):
     return default, False
 
 
+_DIVERGENT_FLOOR = 1.0
+_DIVERGENT_FRACTION = 0.0025
+
+
+def _continuity_keep(closes):
+    """50% close-jump continuity (webterminal parity, feed5b):
+    a lone print >50% from the anchor is corrupt; a sustained
+    cluster of 3 at the new level re-anchors.  A provisional
+    first segment (<3 bars) divergent from the sustained level
+    behind it is the poison, not the anchor."""
+    n = len(closes)
+    keep = [False] * n
+    start = 0
+    while n - start >= 5:
+        run = 1
+        while start + run < n and abs(
+                closes[start + run] - closes[start]) \
+                <= 0.5 * closes[start]:
+            run += 1
+        if run >= 3:
+            break
+        nxt = closes[start + run]
+        if abs(nxt - closes[start]) <= 0.5 * closes[start] \
+                or any(abs(closes[start + run + i] - nxt)
+                       > 0.5 * nxt for i in range(3)):
+            break
+        start += run
+    anchor, pending = None, []
+    for i in range(start, n):
+        close = closes[i]
+        if anchor is None or abs(close - anchor) <= 0.5 * anchor:
+            pending = []
+            keep[i] = True
+            anchor = close
+            continue
+        if pending and abs(close - closes[pending[0]]) \
+                > 0.5 * closes[pending[0]]:
+            pending = []
+        pending.append(i)
+        if len(pending) >= 3:
+            for j in pending:
+                keep[j] = True
+            pending = []
+            anchor = close
+    return keep
+
+
 def _numeric_series(series) -> pd.Series:
     """Numeric-typed values only: to_numeric kept bool/complex/
     str/bytes as prices and OverflowError'd on huge ints.
@@ -252,14 +299,32 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
         & (ohlc > 0).all(axis=1) \
         & (ohlc <= _MAX_PRICE).all(axis=1) \
         & (df["high"] >= df[["open", "close"]].max(axis=1)) \
-        & (df["low"] <= df[["open", "close"]].min(axis=1))
+        & (df["low"] <= df[["open", "close"]].min(axis=1)) \
+        & (df["high"] <= df["low"] * 1.5 + 1.0)
     df = df[ok]
     bad_vol = df["volume"].isna() | (df["volume"] < 0) \
         | (df["volume"] > _MAX_VOLUME)
     if bool(bad_vol.any()):
         df.loc[bad_vol, "volume"] = 0
-    df = df.sort_index()
+    df = df.sort_index(kind="mergesort")
+    # Divergent duplicate stamp absent whole (data5a parity);
+    # a small revision keeps the last print.
+    divergent = set()
+    for ts, grp in df.groupby(level=0):
+        if len(grp) > 1 and grp["close"].max() \
+                - grp["close"].min() > max(
+                    _DIVERGENT_FLOOR,
+                    _DIVERGENT_FRACTION * abs(grp["close"].iloc[0])):
+            divergent.add(ts)
+    if divergent:
+        df = df[~df.index.isin(divergent)]
     df = df[~df.index.duplicated(keep="last")]
+    # Continuity (feed5b): a single-print 10x jump / first-bar
+    # poison was served as an H1 bar and read healthy.
+    if len(df):
+        keep = _continuity_keep(
+            [float(v) for v in df["close"]])
+        df = df[keep]
     return df
 
 
@@ -299,7 +364,18 @@ def fetch_recent(symbol: str, days: int = 5,
                 raise ValueError(
                     f"yfinance ticker mismatch: requested "
                     f"{symbol}, payload {sorted(_vals)}")
-    return normalize_bars(raw)
+    df = normalize_bars(raw)
+    if interval.strip().lower() in ("1h", "60m") and len(df) >= 3:
+        # Spacing identity (feed5b): M5/daily bars wearing the
+        # H1 request were served as the H1 series.
+        diffs = df.index.to_series().diff() \
+            .dt.total_seconds().dropna()
+        if bool((diffs < 3599.0).any()) \
+                or float(diffs.median()) != 3600.0:
+            raise ValueError(
+                f"yfinance spacing is not 1h (median "
+                f"{float(diffs.median()):.0f}s) — wrong series")
+    return df
 
 
 def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
@@ -393,9 +469,9 @@ class PollingFeed:
             self._note_failure(f"history load failed: {exc}")
             history = _empty_bars()
         try:
-            recent = drop_forming_bar(
+            recent = drop_forming_bar(normalize_bars(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
-                             self._interval()))
+                             self._interval())))
             df = pd.concat([history, recent])
             df = df[~df.index.duplicated(keep="last")].sort_index()
             if len(recent) == 0:
@@ -418,9 +494,9 @@ class PollingFeed:
             self._note_failure(f"unreadable/future cursor {since!r}")
             return _empty_bars()
         try:
-            recent = drop_forming_bar(
+            recent = drop_forming_bar(normalize_bars(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
-                             self._interval()))
+                             self._interval())))
         except Exception as exc:
             self._note_failure(str(exc))
             return _empty_bars()
@@ -530,6 +606,8 @@ class ReplayFeed:
         self._chunk = max(1, chunk)
         self._cursor = self._warm_bars
         self._cursor_error: str | None = None
+        self._last_since = None
+        self._last_out: pd.DataFrame | None = None
 
     @property
     def poll_interval(self) -> float:
@@ -541,6 +619,8 @@ class ReplayFeed:
 
     def warm_start(self) -> pd.DataFrame:
         self._cursor = self._warm_bars
+        self._last_since = None
+        self._last_out = None
         return self._df.iloc[:self._warm_bars].copy()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
@@ -551,6 +631,12 @@ class ReplayFeed:
             self._cursor_error = f"unreadable/future cursor {since!r}"
             return self._df.iloc[0:0].copy()
         self._cursor_error = None
+        if self._last_out is not None \
+                and cursor == self._last_since:
+            # Retry with an unadvanced cursor returns the same
+            # chunk (the fetch_new contract), never the next
+            # one — the chunk was silently skipped (feed5b).
+            return self._last_out.copy()
         if len(self._df) and cursor > self._df.index[-1]:
             # Past the frame end is exhaustion, not an error.
             return self._df.iloc[0:0].copy()
@@ -561,6 +647,8 @@ class ReplayFeed:
             self._cursor += 1
         out = self._df.iloc[self._cursor:self._cursor + self._chunk]
         self._cursor += len(out)
+        self._last_since = cursor
+        self._last_out = out.copy()
         return out.copy()
 
     def poll_status(self) -> dict:

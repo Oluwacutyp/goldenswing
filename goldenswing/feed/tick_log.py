@@ -45,11 +45,19 @@ import logging
 import math
 import numbers
 import os
+import re
+import stat
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
 _log = logging.getLogger(__name__)
+
+# The live engine runs on a Windows MT5 box, where these flags
+# do not exist; the lstat/fstat regular-file checks still apply
+# there, only the race-free no-follow open is POSIX-only.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 TICK_CSV_COLUMNS = ("symbol", "time", "bid", "ask", "tick_volume",
                     "real_volume", "spread")
@@ -88,6 +96,22 @@ MIN_PRICE = 1e-5
 MAX_SPREAD_FRACTION = 0.05
 MAX_VOLUME = 1e12
 
+#: A series label is a broker symbol, never free text: a label
+#: carrying a newline/comma/quote broke the one-row-per-tick CSV
+#: shape (quoted multi-line rows seed/scan as junk), and a
+#: formula-leading label (=cmd|..., @SUM...) is spreadsheet
+#: injection in every export a human opens.  Anything outside
+#: the broker-symbol charset is not a label (feed5c audit).
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-+#/ ]{0,63}$")
+
+
+def _clean_symbol(value) -> str:
+    """Broker-symbol label or "" when ``value`` is not one."""
+    if not isinstance(value, str):
+        return ""
+    label = value.strip()
+    return label if _SYMBOL_RE.match(label) else ""
+
 
 def _spread_degenerate(bid: float, ask: float) -> bool:
     # Floor capped at the bid (feed4a audit): bid 0.01 /
@@ -118,7 +142,9 @@ def tick_csv_day(name: str) -> str | None:
     Only the logger's own ``mt5_ticks_YYYYMMDD.csv`` shape matches;
     anything else is never a prune candidate.
     """
-    if not name.startswith("mt5_ticks_") or not name.endswith(".csv"):
+    if not isinstance(name, str) \
+            or not name.startswith("mt5_ticks_") \
+            or not name.endswith(".csv"):
         return None
     day = name[len("mt5_ticks_"):-len(".csv")]
     if len(day) == 8 and day.isdigit():
@@ -215,9 +241,14 @@ class TickLogger:
             self.directory = Path(".")
             self._disabled = True
         # Junk symbol types are absent, never str()-fabricated
-        # labels ("123" / "False" stamped on every row).
-        self.symbol = symbol.strip() if isinstance(symbol, str) \
-            else ""
+        # labels ("123" / "False" stamped on every row).  An
+        # explicit string that is not a broker symbol (label
+        # injection) disables the logger instead of stamping
+        # unlabeled rows dressed as a series (feed5c audit).
+        self.symbol = _clean_symbol(symbol)
+        if isinstance(symbol, str) and symbol.strip() \
+                and not self.symbol:
+            self._disabled = True
         # retain_days=0 is explicit (today only, pinned);
         # negative/junk crashed init or wiped by guess.
         self.retain_days = retain_days if isinstance(
@@ -263,7 +294,14 @@ class TickLogger:
                 "jump_anchor": None, "jump_count": 0,
                 "blocked": False}
         try:
-            if path.exists() and path.stat().st_size > 0:
+            if path.is_symlink() or (path.exists() and not stat.S_ISREG(
+                    path.lstat().st_mode)):
+                # A symlinked/FIFO/device day file is never read,
+                # truncated or appended through (feed5c audit):
+                # a dangling link created its target, a FIFO
+                # blocked the tick loop forever on open.
+                tail["blocked"] = True
+            elif path.exists() and path.stat().st_size > 0:
                 # Bounded tail read: a full tick day is hundreds
                 # of MB; read_text() of the whole file on restart
                 # was an OOM/slow-start trap.  Header from the
@@ -283,7 +321,7 @@ class TickLogger:
                     fh.seek(start)
                     chunk = fh.read()
                 header = tuple(next(csv.reader(io.StringIO(
-                    head.decode("utf-8", "replace"))), []))
+                    head.decode("utf-8-sig", "replace"))), []))
                 if header in (TICK_CSV_COLUMNS,
                               LEGACY_TICK_CSV_COLUMNS):
                     tail["cols"] = header
@@ -300,7 +338,9 @@ class TickLogger:
                     if cut >= 0:
                         keep = chunk[:cut + 1]
                         try:
-                            with path.open("r+b") as fh:
+                            fd = os.open(path, os.O_RDWR
+                                         | _O_NOFOLLOW)
+                            with os.fdopen(fd, "r+b") as fh:
                                 fh.truncate(start + cut + 1)
                         except OSError:
                             tail["blocked"] = True
@@ -309,7 +349,9 @@ class TickLogger:
                         # One unterminated line is the whole
                         # file: torn, retire it.
                         try:
-                            with path.open("r+b") as fh:
+                            fd = os.open(path, os.O_RDWR
+                                         | _O_NOFOLLOW)
+                            with os.fdopen(fd, "r+b") as fh:
                                 fh.truncate(0)
                         except OSError:
                             tail["blocked"] = True
@@ -366,13 +408,14 @@ class TickLogger:
         if len(fields) != len(cols):
             return None
         row = dict(zip(cols, fields))
-        if "symbol" in row and self.symbol \
-                and row["symbol"] != self.symbol:
+        if "symbol" in row and row["symbol"] != self.symbol:
             # An explicit empty label in a current-shape file
             # is an unattributable series (data5b audit): it
             # seeded the tail and the next append was judged
-            # against a foreign print.  Legacy files have no
-            # symbol column and are unaffected.
+            # against a foreign print; likewise an unlabeled
+            # logger appending into a labeled file mixed
+            # labeled and unlabeled rows (feed5c audit).
+            # Legacy files have no symbol column.
             return None
         key = _tick_ts_key(None, row.get("time", ""))
         if key is None or key.strftime("%Y%m%d") != day \
@@ -421,31 +464,70 @@ class TickLogger:
                      self.directory.glob("mt5_ticks_*.csv")]
         except OSError:
             return
-        later = [d for d in (tick_csv_day(n) for n in names)
-                 if d is not None and d > day]
-        if not later:
-            return
-        newest = max(later)
-        if newest not in self._tails:
-            self._seed_tail(
-                newest, self.directory / tick_csv_name(newest))
-        self._note_floor(self._tails[newest].get("key"))
+        later = sorted((d for d in (tick_csv_day(n) for n in names)
+                        if d is not None and d > day), reverse=True)
+        # Newest first, but a junk/header-only newest file must
+        # not hide an older later day's real tail (feed5c
+        # audit): keep scanning until a valid key joins the
+        # floor.
+        for later_day in later:
+            if later_day not in self._tails:
+                self._seed_tail(
+                    later_day,
+                    self.directory / tick_csv_name(later_day))
+            key = self._tails[later_day].get("key")
+            if key is not None:
+                self._note_floor(key)
+                break
 
-    def _open_day(self, day: str) -> None:
+    def _open_day(self, day: str) -> bool:
+        """Open ``day``'s file for append; False when the day is
+        blocked (unknown layout, symlink/non-regular file) or
+        cannot be opened — the caller counts the refusal."""
         if self._day == day and self._fh is not None \
                 and not self._fh.closed:
-            return
+            return True
         self.close()
         path = self.directory / tick_csv_name(day)
         if day not in self._tails:
             self._seed_tail(day, path)
-        new_file = not path.exists() or path.stat().st_size == 0
-        self._fh = path.open("a", newline="", encoding="utf-8", errors="replace")
+        if self._tails[day].get("blocked"):
+            return False
+        try:
+            # _O_NOFOLLOW: a day file swapped for a symlink after
+            # seeding is refused, never written through.
+            # _O_NONBLOCK: a FIFO swapped in cannot hang the
+            # tick loop; the fstat then refuses non-regulars.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT
+                         | os.O_APPEND | _O_NOFOLLOW
+                         | _O_NONBLOCK, 0o644)
+        except OSError:
+            return False
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                self._tails[day]["blocked"] = True
+                return False
+            self._fh = os.fdopen(fd, "a", newline="",
+                                 encoding="utf-8", errors="replace")
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return False
         self._writer = csv.writer(self._fh)
-        if new_file:
-            self._writer.writerow(TICK_CSV_COLUMNS)
+        if info.st_size == 0:
+            try:
+                self._writer.writerow(TICK_CSV_COLUMNS)
+                self._fh.flush()
+            except Exception:  # noqa: BLE001 — caller counts it
+                self.close()
+                return False
             self._tails[day]["cols"] = TICK_CSV_COLUMNS
         self._day = day
+        return True
 
     def log(self, tick: dict) -> bool:
         """Append one tick dict.  Returns False (never raises) on
@@ -509,10 +591,16 @@ class TickLogger:
                 # written verbatim into the warehouse.
                 self.dropped_corrupt += 1
                 return False
+            # Warehouse resolution is 5dp: round BEFORE the
+            # duplicate/divergent/jump guards so they judge the
+            # row that will actually be stored — two raw prints
+            # differing below 5dp wrote identical duplicate
+            # rows (feed5c audit).
+            bid, ask = round(bid, 5), round(ask, 5)
             # Spread is recomputed, never trusted (feed4a
             # audit): a supplied spread inconsistent with
             # ask-bid was warehoused verbatim.
-            spread = ask - bid
+            spread = round(ask - bid, 5)
             tick_symbol = tick.get("symbol")
             if tick_symbol is not None \
                     and not isinstance(tick_symbol, str):
@@ -520,11 +608,13 @@ class TickLogger:
                 # and mixed an unlabeled series into the file.
                 self.dropped_foreign += 1
                 return False
-            if self.symbol and "symbol" in tick \
-                    and tick_symbol != self.symbol:
+            if "symbol" in tick \
+                    and (tick_symbol or "").strip() != self.symbol:
                 # An explicit empty label is unattributable
                 # (data5b audit), distinct from a missing
-                # symbol field on a generic tick dict.
+                # symbol field on a generic tick dict; an
+                # unlabeled logger likewise never strips a
+                # tick's own label into an unlabeled row.
                 self.dropped_foreign += 1
                 return False
             if day != self._day:
@@ -537,13 +627,12 @@ class TickLogger:
                 # the duplicate/divergent path below.
                 self.dropped_out_of_order += 1
                 return False
-            self._open_day(day)
+            if not self._open_day(day):
+                self.dropped_corrupt += 1
+                return False
             self._note_floor(self._tails[day].get("key"))
             assert self._writer is not None
             tail = self._tails[day]
-            if tail.get("blocked"):
-                self.dropped_corrupt += 1
-                return False
             def _vol(name):
                 # Fractional volume is absent volume (0):
                 # MT5 counts are whole (feed4a audit).
@@ -675,6 +764,10 @@ class TickLogger:
                 else TICK_CSV_RETAIN_DAYS
             if today is None:
                 today = datetime.now(timezone.utc).strftime("%Y%m%d")
+            if not isinstance(today, str) or (
+                    keep_since_day is not None
+                    and not isinstance(keep_since_day, str)):
+                return []  # junk-typed span: never evict on a guess
             if tick_csv_day(f"mt5_ticks_{today}.csv") is None:
                 return []
             if keep_since_day is not None and \
@@ -819,15 +912,30 @@ def normalize_tick_frame(df, symbol: str = ""):
             or df.columns.has_duplicates \
             or not {"time", "bid", "ask"} <= set(df.columns):
         return empty
+    if isinstance(symbol, str) and symbol.strip() \
+            and not _clean_symbol(symbol):
+        # Explicit label injection: empty, never relabeled to
+        # the frame's own series or written out (feed5c audit).
+        _log.warning(
+            "normalize_tick_frame: corrupt symbol label %r — "
+            "empty export", symbol)
+        return empty
     work = pd.DataFrame(index=df.index)
-    work["bid"] = _clean_numeric(df["bid"])
-    work["ask"] = _clean_numeric(df["ask"])
-    for col in ("volume", "volume_real"):
-        work[col] = _clean_numeric(df[col]) if col in df.columns \
-            else 0.0
+    # 5dp warehouse resolution, as the logger stores it:
+    # sub-resolution prints dedupe to the stored row.
+    work["bid"] = _clean_numeric(df["bid"]).round(5)
+    work["ask"] = _clean_numeric(df["ask"]).round(5)
+    # Terminal names win; the warehouse's own column names are
+    # accepted so a logged day file round-trips its volumes
+    # instead of zeroing them (feed5c audit).
+    for col, alias in (("volume", "tick_volume"),
+                       ("volume_real", "real_volume")):
+        src = col if col in df.columns else alias
+        work[col] = _clean_numeric(df[src]) \
+            if src in df.columns else 0.0
     times = _tick_times(df["time"])
     now = pd.Timestamp.now(tz="UTC")
-    label = symbol.strip() if isinstance(symbol, str) else ""
+    label = _clean_symbol(symbol)
     spread_bound = work["bid"].clip(upper=1.0)
     spread_bound = spread_bound.where(
         spread_bound >= work["bid"] * MAX_SPREAD_FRACTION,
@@ -840,17 +948,26 @@ def normalize_tick_frame(df, symbol: str = ""):
         & (work["ask"] <= MAX_PRICE) \
         & ((work["ask"] - work["bid"]) <= spread_bound)
     if "symbol" in df.columns:
+        cleaned = df["symbol"].map(
+            lambda v: _clean_symbol(v) or None)
         if label:
-            ok &= df["symbol"] == label
+            ok &= cleaned == label
         else:
             # No caller label: keep only the first symbol's
             # series and label it truthfully; a mixed frame
             # never merges two instruments under one name.
-            present = [s for s in df["symbol"]
-                       if isinstance(s, str) and s.strip()]
+            # The series is chosen among rows that are
+            # otherwise valid — a corrupt first row of another
+            # instrument must not claim the frame and empty
+            # the real series (feed5c audit).  Rows in a
+            # labeled frame with no clean label are
+            # unattributable and never kept unlabeled.
+            present = [v for v in cleaned[ok] if v]
             if present:
-                label = present[0].strip()
-                ok &= df["symbol"] == label
+                label = present[0]
+                ok &= cleaned == label
+            else:
+                ok &= cleaned.notna()
     if not bool(ok.any()):
         _log.warning(
             "normalize_tick_frame: all %d rows corrupt/foreign "
@@ -873,7 +990,7 @@ def normalize_tick_frame(df, symbol: str = ""):
     anchor_ts, anchor_bid = None, None
     last_bid = None
     jump_anchor = None
-    pending: list[int] = []
+    pending: list[tuple] = []
     rows = zip(times, work["bid"], work["ask"],
                work["volume"], work["volume_real"])
     for i, (ts, bid, ask, vol, rvol) in enumerate(rows):
@@ -881,9 +998,11 @@ def normalize_tick_frame(df, symbol: str = ""):
         if exact in seen:
             continue
         seen.add(exact)
-        if ts != anchor_ts:
-            anchor_ts, anchor_bid = ts, bid
-        elif abs(bid - anchor_bid) > max(
+        # Anchor is the first KEPT print at a stamp: a lone
+        # jump print dropped below must not anchor its stamp
+        # and brand the real print there divergent (feed5c
+        # audit; the logger never moved its tail for it).
+        if ts == anchor_ts and abs(bid - anchor_bid) > max(
                 DIVERGENT_DUPLICATE_FLOOR,
                 DIVERGENT_DUPLICATE_FRACTION * abs(anchor_bid)):
             continue
@@ -892,12 +1011,16 @@ def normalize_tick_frame(df, symbol: str = ""):
             if jump_anchor is not None and abs(
                     bid - jump_anchor) \
                     <= MAX_TICK_JUMP_FRACTION * jump_anchor:
-                pending.append(i)
+                pending.append((i, ts, bid))
             else:
                 jump_anchor = bid
-                pending = [i]
+                pending = [(i, ts, bid)]
             if len(pending) >= JUMP_CONFIRM_PRINTS:
-                keep.extend(pending)
+                keep.extend(j for j, _ts, _bid in pending)
+                if anchor_ts != pending[-1][1]:
+                    anchor_ts, anchor_bid = next(
+                        (ts_, bid_) for _j, ts_, bid_ in pending
+                        if ts_ == pending[-1][1])
                 pending = []
                 jump_anchor = None
                 last_bid = bid
@@ -906,6 +1029,8 @@ def normalize_tick_frame(df, symbol: str = ""):
         jump_anchor = None
         keep.append(i)
         last_bid = bid
+        if ts != anchor_ts:
+            anchor_ts, anchor_bid = ts, bid
     work = work.iloc[keep].reset_index(drop=True)
     times = times.iloc[keep].reset_index(drop=True)
     out = pd.DataFrame(index=range(len(work)))
@@ -922,10 +1047,10 @@ def normalize_tick_frame(df, symbol: str = ""):
                            and x % 1 == 0)
         ).to_numpy(dtype=bool))
         v[bad] = 0
-        return v
+        return v.astype("int64")
     out["tick_volume"] = _vol("volume")
     out["real_volume"] = _vol("volume_real")
-    out["spread"] = out["ask"] - out["bid"]
+    out["spread"] = (out["ask"] - out["bid"]).round(5)
     # Assigned last, once the frame's index exists: a scalar
     # assigned to an empty frame creates a zero-length column
     # that the Series assignments then NaN out.  Junk symbol
@@ -982,7 +1107,12 @@ def export_tick_history(feed, start: datetime, end: datetime,
         raise ValueError(
             f"export_tick_history path {out_path} is under a "
             "symlink; refusing to write through it")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            f"export_tick_history cannot create {out_path.parent}: "
+            f"{exc}") from exc
     if out_path.parent.is_symlink():
         raise ValueError(
             f"export_tick_history path {out_path} is under a "

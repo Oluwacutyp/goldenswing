@@ -234,8 +234,13 @@ def _check_spacing(frame, tf: str, symbol: str, *,
             f"web-terminal {symbol} {tf}: sub-{tf} bar spacing "
             "(wrong timeframe reply)")
     if not median and len(frame) >= 3 \
-            and float(diffs.median()) > period \
-            and bool((diffs == diffs.iloc[0]).all()):
+            and float(diffs.median()) > period and (
+                bool((diffs == diffs.iloc[0]).all())
+                or float(diffs.min()) > period):
+        # Irregular coarser spacing too (feed5b): daily bars
+        # with weekend gaps wearing an H1 range have no
+        # period-spaced diff at all; a sparse-but-honest range
+        # keeps hourly diffs beside its gaps.
         # Regular coarser spacing (data5b audit): daily bars
         # wearing an H1 range request served as H1 history.
         # A sparse-but-honest range has irregular gaps; an
@@ -398,7 +403,7 @@ def candles_to_frame(candles: Sequence[CandleLike],
         grid = max(residues, key=lambda k: residues[k])
         _before = len(rows)
         rows = [r for r in rows if r["time"] % step == grid]
-        if _before >= 6 and len(rows) * 2 < _before:
+        if _before >= 6 and len(rows) * 2 <= _before:
             # A finer timeframe's records (M5 wearing H1):
             # the grid filter silently kept an hourly subset
             # and served it as H1 history (data5b audit).
@@ -424,6 +429,24 @@ def candles_to_frame(candles: Sequence[CandleLike],
     # forming bar) is a corrupt/foreign print, not a market.
     # A sustained cluster at the new level re-anchors after
     # 3 consistent bars, kept whole.
+    # Provisional head (feed5b): 1-2 bars divergent from the
+    # sustained level behind them are the poison, not the
+    # anchor the legit series must re-anchor against.
+    while len(deduped) >= 5:
+        run = 1
+        while run < len(deduped) and abs(
+                deduped[run]["close"] - deduped[0]["close"]) \
+                <= 0.5 * deduped[0]["close"]:
+            run += 1
+        if run >= 3:
+            break
+        nxt = deduped[run]["close"]
+        if abs(nxt - deduped[0]["close"]) \
+                <= 0.5 * deduped[0]["close"] or any(
+                    abs(deduped[run + i]["close"] - nxt)
+                    > 0.5 * nxt for i in range(3)):
+            break
+        deduped = deduped[run:]
     keep, pending, anchor = [], [], None
     for r in deduped:
         close = r["close"]
@@ -794,8 +817,16 @@ class WebTerminalFeed:
             ask = _fin(self._last_tick.get("ask"))
             mid = _fin(self._last_tick.get("mid"))
             spread = _fin(self._last_tick.get("spread"))
+            _vols = [_fin(self._last_tick.get(k))
+                     for k in ("tick_volume", "real_volume")]
+            _time_ok = self._last_tick.get("time") \
+                == self._last_tick_ts
+            _sym = self._last_tick.get("symbol", self.symbol)
             sound = (
-                bid is not None and ask is not None
+                _time_ok and _sym == self.symbol
+                and all(v is not None and 0 <= v <= MAX_VOLUME
+                        for v in _vols)
+                and bid is not None and ask is not None
                 and MIN_PRICE <= bid < ask <= MAX_PRICE
                 and ask - bid <= max(0.05 * bid, 1.0)
                 and mid is not None and bid <= mid <= ask

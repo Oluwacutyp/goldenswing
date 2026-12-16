@@ -32,6 +32,7 @@ import json
 import logging
 import math
 import numbers
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -125,6 +126,64 @@ def _empty_bars() -> pd.DataFrame:
     return pd.DataFrame(
         columns=_BAR_COLS,
         index=pd.DatetimeIndex([], tz="UTC"))
+
+
+_DECIMAL_RE = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)$")
+_DIVERGENT_FLOOR = 1.0
+_DIVERGENT_FRACTION = 0.0025
+
+
+def _decimal_str(value):
+    """Plain decimal string -> float, else None.  float()
+    happily parses "4_000" / "4e3" / "infinity" — none is an
+    OANDA print (data5a underscore shape, feed5b)."""
+    if not isinstance(value, str) \
+            or not _DECIMAL_RE.match(value.strip()):
+        return None
+    return float(value.strip())
+
+
+def _continuity_keep(closes):
+    """50% close-jump continuity (webterminal parity, feed5b):
+    a lone print >50% from the anchor is corrupt; a sustained
+    cluster of 3 at the new level re-anchors.  A provisional
+    first segment (<3 bars) divergent from the sustained level
+    behind it is the poison, not the anchor."""
+    n = len(closes)
+    keep = [False] * n
+    start = 0
+    while n - start >= 5:
+        run = 1
+        while start + run < n and abs(
+                closes[start + run] - closes[start]) \
+                <= 0.5 * closes[start]:
+            run += 1
+        if run >= 3:
+            break
+        nxt = closes[start + run]
+        if abs(nxt - closes[start]) <= 0.5 * closes[start] \
+                or any(abs(closes[start + run + i] - nxt)
+                       > 0.5 * nxt for i in range(3)):
+            break
+        start += run  # provisional head is absent
+    anchor, pending = None, []
+    for i in range(start, n):
+        close = closes[i]
+        if anchor is None or abs(close - anchor) <= 0.5 * anchor:
+            pending = []
+            keep[i] = True
+            anchor = close
+            continue
+        if pending and abs(close - closes[pending[0]]) \
+                > 0.5 * closes[pending[0]]:
+            pending = []
+        pending.append(i)
+        if len(pending) >= 3:
+            for j in pending:
+                keep[j] = True
+            pending = []
+            anchor = close
+    return keep
 
 
 def _numeric_series(series) -> pd.Series:
@@ -422,9 +481,8 @@ def normalize_oanda_candles(payload: dict,
             # String prices are the real API format; bool/
             # complex/bytes/huge-int are corrupt, absent.
             if isinstance(v, str):
-                try:
-                    v = float(v.strip())
-                except ValueError:
+                v = _decimal_str(v)
+                if v is None:
                     return None
             num = _safe_float(v)
             return num if num is not None and 0 < num <= _MAX_PRICE \
@@ -436,10 +494,8 @@ def normalize_oanda_candles(payload: dict,
         raw_vol = c.get("volume", 0)
         vol = None
         if isinstance(raw_vol, str):
-            try:
-                raw_vol = int(raw_vol.strip(), 10)
-            except ValueError:
-                raw_vol = None
+            raw_vol = int(raw_vol.strip(), 10) \
+                if re.fullmatch(r"\d+", raw_vol.strip()) else None
         if isinstance(raw_vol, bool):
             vol = None
         elif isinstance(raw_vol, int):
@@ -459,13 +515,25 @@ def normalize_oanda_candles(payload: dict,
         if vol is None or any(v is None for v in prices):
             continue
         o, h, lo, cl = prices
-        if h < lo or not lo <= o <= h or not lo <= cl <= h:
+        if h < lo or not lo <= o <= h or not lo <= cl <= h \
+                or h > lo * 1.5 + 1.0:
             continue
         rows.append({"ts": ts, "open": o, "high": h, "low": lo,
                      "close": cl, "volume": vol})
     if not rows:
         return _empty_bars()
     df = pd.DataFrame(rows).set_index("ts").sort_index()
+    # Divergent duplicate stamp: neither print is trustworthy
+    # (data5a loader parity); a small revision keeps the last.
+    divergent = set()
+    for ts, grp in df.groupby(level=0):
+        if len(grp) > 1 and grp["close"].max() \
+                - grp["close"].min() > max(
+                    _DIVERGENT_FLOOR,
+                    _DIVERGENT_FRACTION * abs(grp["close"].iloc[0])):
+            divergent.add(ts)
+    if divergent:
+        df = df[~df.index.isin(divergent)]
     df = df[~df.index.duplicated(keep="last")]
     return df[["open", "high", "low", "close", "volume"]]
 
@@ -521,6 +589,33 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
     # themselves must sit on the requested clock (median
     # spacing; weekend/holiday gaps are multiples, never
     # sub-period).
+    if granularity in ("M", "MN1") and len(df) >= 2:
+        # Monthly has no fixed period, but daily candles
+        # wearing "M" are another series (feed5b).
+        _diffs = df.index.to_series().diff() \
+            .dt.total_seconds().dropna()
+        if bool((_diffs < 27 * 86400).any()):
+            raise RuntimeError(
+                "OANDA candles spacing is not monthly "
+                "(sub-monthly bars) — wrong series")
+    if len(df) and granularity not in ("M", "MN1"):
+        # Grid alignment (feed5b): H1 bars stamped :37 are not
+        # H1 bars however regular their spacing.  Sub-hourly
+        # clocks align to their minute grid; H2+ clocks sit on
+        # an hour (daily-alignment shifts the hour, never the
+        # minute).
+        _period = _GRANULARITY_PERIOD_S.get(granularity, 3600)
+        _mins = df.index.minute
+        _secs = df.index.second
+        if _period < 3600:
+            _aligned = (_mins % max(1, _period // 60) == 0) \
+                & (_secs == 0)
+        else:
+            _aligned = (_mins == 0) & (_secs == 0)
+        if not bool(_aligned.all()):
+            raise RuntimeError(
+                f"OANDA candles are off the {granularity} grid "
+                "— wrong series")
     period = _GRANULARITY_PERIOD_S.get(granularity)
     if period is not None and len(df) >= 2:
         diffs = df.index.to_series().diff() \
@@ -571,7 +666,9 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
         raw_ask = p["asks"][0]["price"]
         def _px(v):
             if isinstance(v, str):
-                v = float(v.strip())
+                v = _decimal_str(v)
+                if v is None:
+                    raise TypeError("corrupt price")
             num = _safe_float(v)
             if num is None:
                 raise TypeError("corrupt price")
@@ -584,8 +681,11 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
             from exc
     # NaN/inf/inverted pricing returned a NaN mid and the
     # cross-check comparison (div > frac) read False: passed.
+    # Locked bid==ask is zero friction served live (MT5/
+    # webterminal parity); huge/wide quotes are corrupt.
     if not (math.isfinite(bid) and math.isfinite(ask)
-            and bid > 0 and ask >= bid) \
+            and 0 < bid < ask <= _MAX_PRICE
+            and ask - bid <= max(0.05 * bid, 1.0)) \
             or not isinstance(stamp, str):
         raise RuntimeError(
             f"corrupt pricing response: bid={bid!r} ask={ask!r}")
@@ -597,10 +697,12 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
                 cfg: OandaFeedConfig) -> tuple[pd.DataFrame, int, list[str]]:
     """Drop implausible bars; return (clean, n_rejected, reasons).
 
-    ``ref`` is recent history used for the ATR context (may be None
-    on the very first fetch, in which case only structural checks
-    run). Structural impossibilities always reject; statistical
-    outliers reject only when we have context.
+    ``ref`` is recent history used for the ATR context (may be
+    None on the very first fetch).  Structural impossibilities
+    always reject; with no usable ref the batch is judged
+    against its own continuity / ATR context — warm start used
+    to serve a single-print 10x poison bar whole and healthy,
+    and it then anchored the reference (feed5b audit).
     """
     if not isinstance(cfg, OandaFeedConfig):
         cfg = OandaFeedConfig()
@@ -616,47 +718,81 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     # only a real DatetimeIndex is bar time, all else rejected.
     if not isinstance(df.index, pd.DatetimeIndex):
         return _empty_bars(), len(df), ["non-datetime bar index"]
-    df = df.copy()
+    df = df.copy().sort_index(kind="mergesort")
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
-    # Duplicate stamps: keep the last print per stamp, then
-    # sort — unsorted input returned unsorted bars (data4b).
-    df = df[~df.index.duplicated(keep="last")].sort_index()
     reasons: list[str] = []
-    keep = pd.Series(True, index=df.index)
     ohlc = pd.DataFrame(
-        {c: _numeric_series(df[c])
+        {c: _numeric_series(df[c]).to_numpy()
          for c in ("open", "high", "low", "close")}, index=df.index)
     for c in ohlc.columns:
-        df[c] = ohlc[c]
+        df[c] = ohlc[c].to_numpy()
     now = pd.Timestamp.now(tz="UTC")
-    bad_struct = (
+    bad = (
         ohlc.isna().any(axis=1)
         | (ohlc <= 0).any(axis=1)
         | (ohlc > _MAX_PRICE).any(axis=1)
         | (ohlc["high"] < ohlc["low"])
+        | (ohlc["high"] > ohlc["low"] * 1.5 + 1.0)
         | (ohlc["high"] < ohlc[["open", "close"]].max(axis=1))
         | (ohlc["low"] > ohlc[["open", "close"]].min(axis=1))
         | pd.Series(df.index.isna()
                     | (df.index < _EPOCH_FLOOR)
                     | (df.index > now + _FUTURE_SKEW),
                     index=df.index)
-    )
+    ).to_numpy()
     if "volume" in df.columns:
         vol = _numeric_series(df["volume"])
-        df["volume"] = vol
-        bad_struct = bad_struct | vol.isna() | (vol < 0) \
-            | (vol > _MAX_VOLUME)
-    if bad_struct.any():
+        df["volume"] = vol.to_numpy()
+        bad = bad | (vol.isna() | (vol < 0)
+                     | (vol > _MAX_VOLUME)).to_numpy()
+    if bad.any():
         reasons.append(
-            f"{int(bad_struct.sum())} structurally impossible bar(s)")
-    keep &= ~bad_struct
+            f"{int(bad.sum())} structurally impossible bar(s)")
+    # Duplicate stamps among sound prints: a divergent pair is
+    # absent whole (neither print trustworthy); a small
+    # revision supersedes, uncounted.
+    closes = ohlc["close"].to_numpy()
+    superseded = [False] * len(df)
+    by_stamp: dict = {}
+    for pos, ts in enumerate(df.index):
+        if not bad[pos]:
+            by_stamp.setdefault(ts, []).append(pos)
+    divergent = 0
+    for positions in by_stamp.values():
+        if len(positions) < 2:
+            continue
+        vals = [closes[i] for i in positions]
+        if max(vals) - min(vals) > max(
+                _DIVERGENT_FLOOR,
+                _DIVERGENT_FRACTION * abs(vals[0])):
+            for i in positions:
+                bad[i] = True
+            divergent += len(positions)
+        else:
+            for i in positions[:-1]:
+                superseded[i] = True
+    if divergent:
+        reasons.append(f"{divergent} divergent duplicate bar(s)")
+    keep = [not bad[i] and not superseded[i]
+            for i in range(len(df))]
+    # Continuity: lone >50% print / provisional poison head.
+    good = [i for i in range(len(df)) if keep[i]]
+    cont = _continuity_keep([float(closes[i]) for i in good])
+    dropped = 0
+    for i, ok in zip(good, cont):
+        if not ok:
+            keep[i] = False
+            dropped += 1
+    if dropped:
+        reasons.append(f"{dropped} continuity-breaking bar(s)")
 
     def _mult(v, default=8.0):
         num = _safe_float(v)
         return num if num is not None and num > 0 else default
     range_mult = _mult(cfg.max_range_atr_mult)
     gap_mult = _mult(cfg.max_gap_atr_mult)
+    ref_applied = False
     if ref is not None and isinstance(ref, pd.DataFrame) \
             and len(ref) >= 15:
         # Junk ref (duplicate cols, bool/complex/huge values)
@@ -666,23 +802,19 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
             ref = pd.DataFrame(
                 {c: _numeric_series(ref[c])
                  for c in ("high", "low", "close")}, index=ref.index)
-            # Geometry too (data4b audit): inverted ref rows
-            # (high < low) inflated ATR until the gate passed
-            # anything.  Corrupt ref rows are absent context.
+            # Geometry too (data4b audit): inverted / wide ref
+            # rows inflated ATR until the gate passed anything.
             ref = ref[ref.notna().all(axis=1)
                       & (ref > 0).all(axis=1)
                       & (ref <= _MAX_PRICE).all(axis=1)
                       & (ref["high"] >= ref["low"])
+                      & (ref["high"] <= ref["low"] * 1.5 + 1.0)
                       & (ref["low"] <= ref["close"])
                       & (ref["close"] <= ref["high"])]
             if isinstance(ref.index, pd.DatetimeIndex):
-                # Stamp identity (data5b audit): a future- or
-                # candidate-overlapping ref is lookahead
-                # context — its close anchored the gap gate
-                # and rejected the legitimate series (or waved
-                # a poison cluster aligned with it).  Only
-                # bars strictly before the candidate, inside
-                # the sane epoch band, deduped, are context.
+                # Stamp identity (data5b audit): only bars
+                # strictly before the candidate, inside the
+                # sane epoch band, deduped, are context.
                 if ref.index.tz is None:
                     ref.index = ref.index.tz_localize("UTC")
                 ref = ref[ref.index.notna()
@@ -692,8 +824,6 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
                 ref = ref[~ref.index.duplicated(keep="last")] \
                     .sort_index()
             else:
-                # A non-datetime index is not bar time: the
-                # shuffled rows are no context at all.
                 ref = ref.iloc[0:0]
             atr = None
             if len(ref) >= 14:
@@ -702,32 +832,65 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
                     (ref["high"] - ref["close"].shift(1)).abs(),
                     (ref["low"] - ref["close"].shift(1)).abs(),
                 ], axis=1).max(axis=1)
-                atr = _safe_float(tr.rolling(14).mean().iloc[-1])
+                # Median, not mean: one wide ref bar inflated
+                # mean ATR until a 50% gap passed (feed5b).
+                atr = _safe_float(tr.iloc[-14:].median())
             if atr is not None and atr > 0:
-                work = ohlc[keep]
-                bad_range = (work["high"] - work["low"]) \
-                    > range_mult * atr
-                bad_gap = pd.Series(False, index=work.index)
+                ref_applied = True
                 pc = float(ref["close"].iloc[-1])
-                for pos in range(len(work)):
-                    close_v = float(work["close"].iloc[pos])
-                    if abs(close_v - pc) > gap_mult * atr:
-                        bad_gap.iloc[pos] = True
-                    # Only an ACCEPTED bar advances the anchor
-                    # (data5b audit): a rejected poison bar
-                    # ratcheted pc onto its own level and the
-                    # rest of its cluster passed as a regime.
-                    if not bad_gap.iloc[pos] \
-                            and not bad_range.iloc[pos]:
-                        pc = close_v
-                bad = bad_range | bad_gap
-                if bad.any():
+                bad_stat = 0
+                for i in range(len(df)):
+                    if not keep[i]:
+                        continue
+                    row = ohlc.iloc[i]
+                    if float(row["high"] - row["low"]) \
+                            > range_mult * atr or abs(
+                                float(row["close"]) - pc) \
+                            > gap_mult * atr:
+                        keep[i] = False
+                        bad_stat += 1
+                    else:
+                        # Only an ACCEPTED bar advances the
+                        # anchor (data5b ratchet shape).
+                        pc = float(row["close"])
+                if bad_stat:
                     reasons.append(
-                        f"{int(bad.sum())} implausible bar(s) "
+                        f"{bad_stat} implausible bar(s) "
                         f"(range or gap >{range_mult}xATR)")
-                    keep &= ~bad.reindex(df.index, fill_value=False)
-
-    n_rejected = int((~keep).sum())
+    if not ref_applied:
+        # Self-context (feed5b): sequential median-TR ATR from
+        # the batch's own accepted bars.  A 40%-per-bar ramp
+        # sits inside the 50% continuity band step by step and
+        # is absurd against the batch ATR; rejected bars never
+        # advance the anchor or the ATR window.
+        trs: list[float] = []
+        pc = None
+        bad_stat = 0
+        for i in range(len(df)):
+            if not keep[i]:
+                continue
+            row = ohlc.iloc[i]
+            high, low = float(row["high"]), float(row["low"])
+            close = float(row["close"])
+            tr = high - low if pc is None else max(
+                high - low, abs(high - pc), abs(low - pc))
+            if len(trs) >= 14:
+                window = sorted(trs[-14:])
+                atr = (window[6] + window[7]) / 2.0
+                if atr > 0 and (high - low > range_mult * atr
+                                or abs(close - pc)
+                                > gap_mult * atr):
+                    keep[i] = False
+                    bad_stat += 1
+                    continue
+            trs.append(tr)
+            pc = close
+        if bad_stat:
+            reasons.append(
+                f"{bad_stat} implausible bar(s) "
+                f"(range or gap >{range_mult}x batch ATR)")
+    n_rejected = sum(1 for i in range(len(df))
+                     if not keep[i] and not superseded[i])
     return df[keep].copy(), n_rejected, reasons
 
 
@@ -814,6 +977,13 @@ class OandaFeed:
             if not isinstance(df, pd.DataFrame) \
                     or not isinstance(df.index, pd.DatetimeIndex):
                 raise TypeError("fetch returned a junk frame")
+            if len(df) == 0:
+                # Empty fetch is a failed fetch (feed5b, poll
+                # feed4c parity): it reset backoff and read
+                # healthy while delivering nothing.
+                self._note_failure(
+                    "empty fetch (no bars delivered)")
+                return _empty_bars()
             # gate the bars the loop hasn't seen yet (overlap was
             # gated when new; OANDA revises recent candles and
             # re-gating revisions is noise, not signal)
@@ -849,6 +1019,15 @@ class OandaFeed:
             # candidate: its stamp advanced _last_bar_time
             # and the feed read healthy on a bar it refused
             # to deliver (data5b audit).
+            if rej and len(gated) == 0 \
+                    and bool((df.index > cursor).any()):
+                # Every new bar rejected: not a success — the
+                # success stamp/backoff must not reset on a
+                # poisoned batch (feed5b).
+                self._note_failure(
+                    f"sanity gate rejected all {rej} new bar(s): "
+                    + "; ".join(why))
+                return _empty_bars()
             accepted = df[df.index <= cursor]
             if len(gated):
                 accepted = pd.concat([accepted, gated]) \
@@ -901,7 +1080,7 @@ class OandaFeed:
         # The longest real closure spans ~5 days.
         if self.cfg.weekend_grace is True and market_closed_now():
             stale_h = max(stale_h, 120.0)
-        if age_h < -1.0 or age_h > stale_h:
+        if age_h < -(60.0 / 3600.0) or age_h > stale_h:
             return {"ok": False,
                     "reason": f"newest closed bar is {age_h:.1f}h old"}
         return {"ok": True, "reason": None,
@@ -979,6 +1158,19 @@ class OandaFeed:
                                   self.cfg.granularity,
                                   count=2, complete_only=False)
             if len(forming) == 0:
+                return
+            # The forming stamp is evidence too (feed5b): a
+            # 30-day-old forming bar agreeing by coincidence
+            # proved nothing about "right now".
+            _fage = (datetime.now(timezone.utc)
+                     - forming.index[-1].to_pydatetime()
+                     ).total_seconds()
+            _period = _GRANULARITY_PERIOD_S.get(
+                self.cfg.granularity, 3600)
+            if _fage > _allow + _period or _fage < -60.0:
+                self._xcheck_note = (
+                    "pricing cross-check failed: forming bar "
+                    f"stamp not current ({forming.index[-1]})")
                 return
             fclose = float(forming["close"].iloc[-1])
         except Exception as exc:  # noqa: BLE001

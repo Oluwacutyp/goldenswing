@@ -94,6 +94,21 @@ _MAX_TICK_AGE_S = 14 * 86400.0
 _MAX_RANGE_BARS = 50_000
 _MAX_TICKS_RANGE_S = 31 * 86400.0
 _MAX_TICKS_ROWS = 5_000_000
+#: copy_rates_from_pos over-return bound (feed5a audit):
+#: count<=100k is the deal; a reply beyond this was built
+#: whole before the tail cap (unbounded terminal memory).
+_MAX_RATES_ROWS = 200_000
+#: Warmup-cache / offset-state file bounds (feed5a audit):
+#: a poisoned multi-GB csv/json was read whole before the
+#: row/provenance checks could refuse it.  100k bars of csv
+#: is ~10MB; the sidecar/offset json are a few hundred bytes.
+_MAX_CACHE_CSV_BYTES = 64 * 1024 * 1024
+_MAX_STATE_JSON_BYTES = 1024 * 1024
+#: Bar-vs-tick scale bound (feed5a audit): latest close more
+#: than this factor from the last known tick mid is a
+#: wrong-instrument series (EURUSD-priced bars warmed healthy
+#: against a 4000 gold tick), never a market move.
+_MAX_SCALE_RATIO = 10.0
 #: Canonical MT5 timeframe constants (the terminal's own
 #: values).  A junk/duplicated const fetches the WRONG
 #: timeframe under the requested name (feed4a audit).
@@ -518,6 +533,11 @@ class MT5Feed:
         #: ~160s in the startup sim, ~4/s forever at
         #: production cadence (startup-sim2 2026-12-13).
         self._tick_warn_state: dict[str, tuple[float, int]] = {}
+        #: Last accepted tick mid (connect calibration / tick()):
+        #: the scale reference warm/fetch frames are judged
+        #: against, so wrong-instrument bars cannot warm healthy
+        #: (feed5a audit).  None = no reference, scale abstains.
+        self._last_tick_mid: float | None = None
 
     def _tick_warn(self, cause: str, msg: str, *args) -> None:
         """Warn at most once a minute per cause, naming how
@@ -564,6 +584,9 @@ class MT5Feed:
             return info is not None and _connected(info)
         except Exception:
             return False
+
+    def _is_shutdown(self) -> bool:
+        return bool(getattr(self, "_shutdown", False))
 
     # ------------------------------------------------------------ connect
     def connect(self) -> tuple[bool, str]:
@@ -888,6 +911,7 @@ class MT5Feed:
                     self._offset_calibrated = True
                     self._offset_source = "tick"
                     self._offset_proven = False
+                    self._last_tick_mid = bid + (ask - bid) / 2.0
                     return
                 _log.warning(
                     "MT5 UTC-offset tick calibration rejected: raw "
@@ -957,6 +981,10 @@ class MT5Feed:
         if path is None or not os.path.exists(path):
             return False
         try:
+            # Size bound before reading (feed5a audit): the
+            # state json is a few hundred bytes by construction.
+            if os.path.getsize(path) > _MAX_STATE_JSON_BYTES:
+                return False
             import json
             with open(path, "r", encoding="utf-8-sig") as f:
                 meta = json.load(f)
@@ -1151,22 +1179,32 @@ class MT5Feed:
         df = df.copy()
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
+        elif str(df.index.tz) != "UTC":
+            # A non-UTC tz index served downstream as if its
+            # wall stamps were UTC (feed5a audit): normalize
+            # the instant, never relabel it.
+            df.index = df.index.tz_convert("UTC")
         for col in ("volume", "real_volume", "spread"):
             if col not in df.columns:
                 df[col] = 0
         df = df.sort_index()
-        df = df[~df.index.duplicated(keep="last")]
+        # Duplicate opens dedupe AFTER the corrupt/jump floors
+        # below (feed5a audit): deduping first let a corrupt or
+        # jump duplicate kill/replace the good print at the
+        # same open.  Last KEPT print wins (terminal re-send).
         for col in ("open", "high", "low", "close", "volume",
                     "real_volume", "spread"):
             df[col] = _numeric_series(df[col])
         ohlc = df[["open", "high", "low", "close"]]
         now = pd.Timestamp.now(tz="UTC")
-        # Fractional-second opens are dropped at the raw
-        # rates seam (_frame); this shared floor stays
-        # stamp-shape agnostic for cache/generic frames, and
-        # the warm/fetch spacing floor catches off-grid
-        # duplicates in live series.
+        # Fractional-second opens are absent everywhere
+        # (feed5a audit): the raw rates seam dropped them, but
+        # a cached/generic frame's .5s open passed here and the
+        # spacing floor's sub-period bound (period-1) could not
+        # see a 3599.5s diff.  Bar opens are whole seconds.
         ok = pd.Series(df.index.notna()
+                       & (df.index.microsecond == 0)
+                       & (df.index.nanosecond == 0)
                        & (df.index >= pd.Timestamp(
                            _EPOCH_FLOOR_S, unit="s", tz="UTC"))
                        & (df.index <= now + pd.Timedelta(
@@ -1195,7 +1233,7 @@ class MT5Feed:
                          int((~ok).sum()))
             df = df[ok]
         if len(df) < 2:
-            return df
+            return df[~df.index.duplicated(keep="last")]
         # Close continuity (feed4a): a lone bar closing 10x
         # from its neighbours (4000 -> 40000 -> 40) is a
         # corrupt print, not a market.  A sustained cluster
@@ -1230,7 +1268,9 @@ class MT5Feed:
         if pending:
             _log.warning("MT5 frame: dropped %d jump bar(s)",
                          len(pending))
-        return df.iloc[keep] if len(keep) < len(df) else df
+        if len(keep) < len(df):
+            df = df.iloc[keep]
+        return df[~df.index.duplicated(keep="last")]
 
     def _freshness_allowance(self, tf: str,
                              now: datetime) -> timedelta:
@@ -1301,6 +1341,29 @@ class MT5Feed:
                             f"{tf} series (spliced history)")
         return None
 
+    def _scale_error(self, frame) -> str | None:
+        """Wrong-instrument scale verdict (feed5a audit): the
+        latest close vs the last accepted tick mid.  Spacing/
+        freshness cannot see EURUSD-priced bars wearing gold's
+        name; a >10x ratio is a foreign series (or a corrupt
+        reference tick), fail-closed either way.  No known tick
+        (never connected/polled) = abstain, never guess."""
+        mid = _fin(getattr(self, "_last_tick_mid", None))
+        if mid is None or mid <= 0 or frame is None \
+                or len(frame) == 0:
+            return None
+        try:
+            close = _fin(frame["close"].iloc[-1])
+        except Exception:  # noqa: BLE001 - shape floor judges
+            return None
+        if close is None or close <= 0:
+            return None
+        ratio = close / mid
+        if ratio > _MAX_SCALE_RATIO or ratio < 1.0 / _MAX_SCALE_RATIO:
+            return (f"bar scale {close:g} vs tick mid {mid:g} "
+                    f"({ratio:.3g}x — wrong instrument?)")
+        return None
+
     def _note_tf_ok(self, tf: str, frame) -> None:
         self._tf_last_ok[tf] = time.monotonic()
         if frame is not None and len(frame):
@@ -1325,6 +1388,8 @@ class MT5Feed:
         so they pass ``warn_short=False`` instead of logging a
         scary warning on every refresh.
         """
+        if self._is_shutdown():
+            raise MT5Unavailable("MT5 feed shut down")
         mt5 = self._lib()
         if not isinstance(symbol, str) or not symbol.strip() \
                 or any(c.isspace() or ord(c) < 32 for c in symbol):
@@ -1360,6 +1425,15 @@ class MT5Feed:
                 # outside the try; named failure, retried.
                 last_err = (f"copy_rates junk return: "
                             f"{type(rates).__name__}")
+                rates = None
+            if rates is not None and len(rates) > _MAX_RATES_ROWS:
+                # Over-return bound (feed5a audit): the tail cap
+                # ran AFTER building/cleaning the whole reply,
+                # so a corrupt terminal could hand back an
+                # unbounded frame to build.  Refuse, retried.
+                last_err = (f"copy_rates over-return: "
+                            f"{len(rates)} bars > "
+                            f"{_MAX_RATES_ROWS} cap")
                 rates = None
             if rates is not None and len(rates) > 0:
                 # Starvation guard: the terminal returned FEWER
@@ -1439,6 +1513,8 @@ class MT5Feed:
         symbol instead of silently returning another symbol's bars
         or an empty frame that looks like short history.
         """
+        if self._is_shutdown():
+            raise MT5Unavailable("MT5 feed shut down")
         mt5 = self._lib()
         if not isinstance(symbol, str) or not symbol.strip() \
                 or any(c.isspace() or ord(c) < 32 for c in symbol):
@@ -1646,6 +1722,13 @@ class MT5Feed:
         if csv_path is None or not os.path.exists(csv_path):
             return None
         try:
+            # Size bounds before reading (feed5a audit): a
+            # poisoned cache file was parsed whole before the
+            # rows/content checks could refuse it.
+            if os.path.getsize(csv_path) > _MAX_CACHE_CSV_BYTES \
+                    or os.path.getsize(sidecar) \
+                    > _MAX_STATE_JSON_BYTES:
+                return None
             with open(sidecar, "r", encoding="utf-8-sig") as f:
                 meta = json.load(f)
             if not isinstance(meta, dict):
@@ -1805,6 +1888,9 @@ class MT5Feed:
         shape = self._frame_shape_error(tf, frame, now)
         if shape is not None:
             return f"warmup {shape}", True
+        scale = self._scale_error(frame)
+        if scale is not None:
+            return f"warmup {scale}", True
         floor = min(want, max(100, want // 2))
         if len(frame) < floor:
             return (f"short warmup depth {len(frame)}/{want}",
@@ -1848,7 +1934,13 @@ class MT5Feed:
                 if delta is not None and len(delta):
                     merged = pd.concat([cached, delta])
                     merged = merged.sort_index()
-                    merged = merged[~merged.index.duplicated(keep="last")]
+                    # Seam continuity (feed5a audit): delta bars
+                    # are cleaned within the delta alone, so a
+                    # jump print at the seam replaced the cached
+                    # close, served healthy and was re-saved as
+                    # cache truth.  The merged series re-earns
+                    # the shared floor whole.
+                    merged = self._clean_bars(merged)
                     # Continuity + freshness of the MERGED frame:
                     # a 30d-old cache + same-bar delta, and a
                     # 2d hole, both served and re-saved before.
@@ -2108,7 +2200,8 @@ class MT5Feed:
             # Freshness/spacing floor (feed4a audit): stale or
             # wrong-clock bars are fail-closed, never served
             # as a healthy refresh.
-            shape = self._frame_shape_error(tf, frame, now)
+            shape = self._frame_shape_error(tf, frame, now) \
+                or self._scale_error(frame)
             if shape is not None:
                 self._tf_errors[tf] = f"refresh {shape}"
                 self._tf_last_ok.pop(tf, None)
@@ -2166,8 +2259,10 @@ class MT5Feed:
                     if len(backfill):
                         frame = pd.concat([backfill, frame])
                         frame = frame.sort_index()
-                        frame = frame[
-                            ~frame.index.duplicated(keep="last")]
+                        # Seam continuity (feed5a audit), as in
+                        # the warmup merge: chunk-local cleaning
+                        # cannot see a jump at the weld.
+                        frame = self._clean_bars(frame)
                         # Interior hole (data5b audit): first
                         # and last chunks present with a month
                         # missing between them passed the
@@ -2333,6 +2428,11 @@ class MT5Feed:
         tick-CSV logger records them exactly as seen.  Older fakes
         without volume attributes get 0, never a crash.
         """
+        if self._is_shutdown():
+            # A shut-down feed served live ticks off the torn-
+            # down terminal (feed5a audit); poll_status alone
+            # knew.  Nothing live serves until reconnect.
+            return None
         mt5 = self._lib()
         try:
             t = mt5.symbol_info_tick(self.cfg.symbol)
@@ -2381,12 +2481,30 @@ class MT5Feed:
             return None
         raw_time = _fin(_attr(t, "time"))
         # Sane epoch band: 1e308 raised OverflowError in
-        # fromtimestamp; bool True stamped 1970.
-        if raw_time is None or not 0 < raw_time < 4102444800:
+        # fromtimestamp; bool True stamped 1970.  Feed5a: the
+        # band floor was 0, so a 1970/2000 stamp served as a
+        # live quote.  (Fractional stamps stay legal: bounded
+        # by the future/ancient gates below, and fakes send
+        # float epochs.)
+        if raw_time is None or not _EPOCH_FLOOR_S < raw_time \
+                < 4102444800:
             self._tick_warn(
                 "no_time", "MT5 tick with no time ignored: %r",
                 _attr(t, "time"))
             return None
+        # time_msc, when present, is the same print's stamp in
+        # milliseconds (feed5a audit): a day-divergent or junk
+        # time_msc means the row is not one coherent print.
+        _msc = _attr(t, "time_msc", None)
+        if _msc is not None:
+            _msc_f = _fin(_msc)
+            if _msc_f is None or _msc_f % 1 != 0 or abs(
+                    _msc_f / 1000.0 - raw_time) > 1.0:
+                self._tick_warn(
+                    "no_time",
+                    "MT5 tick time/time_msc diverge: %r vs %r",
+                    raw_time, _msc)
+                return None
         if (self._offset_source not in ("config", "tick")
                 or not getattr(self, "_offset_proven", False)) \
                 and self.cfg.utc_offset_hours is None:
@@ -2449,6 +2567,15 @@ class MT5Feed:
             self._tick_warn("future",
                             "MT5 future tick ignored: %s", ts)
             return None
+        # Ancient tick (feed5a audit): _valid_tick already
+        # refused >14d prints to the pump, but direct tick()
+        # callers were served a weeks-old quote as live.  The
+        # weekend/holiday pause is days, never weeks.
+        if ts.timestamp() < time.time() - _MAX_TICK_AGE_S:
+            self._tick_warn("ancient",
+                            "MT5 ancient tick ignored: %s", ts)
+            return None
+        self._last_tick_mid = bid + (ask - bid) / 2.0
         def _vol(name):
             v = _fin(_attr(t, name, 0))
             return v if v is not None and 0 <= v <= _MAX_VOLUME \
@@ -2468,6 +2595,8 @@ class MT5Feed:
         volume rows are absent; duplicate columns dedupe
         first-wins; junk broker returns are named unavailable.
         """
+        if self._is_shutdown():
+            raise MT5Unavailable("MT5 feed shut down")
         mt5 = self._lib()
         empty = pd.DataFrame(
             columns=["time", "bid", "ask", "volume", "flags"])
@@ -2527,12 +2656,17 @@ class MT5Feed:
         spread_bound = spread_bound.where(
             spread_bound >= df["bid"] * _MAX_SPREAD_FRACTION,
             df["bid"] * _MAX_SPREAD_FRACTION)
+        # Locked bid==ask and fractional-second stamps are
+        # absent rows (feed5a audit): tick()/_valid_tick
+        # already refused both shapes; the range floor kept
+        # serving them to exporters/loggers as real prints.
         ok = df["time"].notna() & df["bid"].notna() \
             & df["ask"].notna() \
             & (df["time"] > _EPOCH_FLOOR_S) \
+            & (df["time"] % 1 == 0) \
             & (df["time"] - offset <= now_s + _FUTURE_SKEW_S) \
             & (df["bid"] >= _MIN_PRICE) \
-            & (df["ask"] >= df["bid"]) \
+            & (df["ask"] > df["bid"]) \
             & (df["ask"] <= _MAX_PRICE) \
             & ((df["ask"] - df["bid"]) <= spread_bound)
         for col in ("volume", "volume_real"):
@@ -2578,6 +2712,8 @@ class MT5Feed:
         disabled / close-only, and it fails CLOSED (never open) when
         the terminal cannot answer.
         """
+        if self._is_shutdown():
+            return False, "feed shut down"
         mt5 = self._lib()
         try:
             info = mt5.symbol_info(self.cfg.symbol)
@@ -2593,6 +2729,16 @@ class MT5Feed:
             # feed's order gate (data5b audit).
             return False, (f"symbol_info foreign identity: "
                            f"{_info_name!r} != {self.cfg.symbol!r}")
+        # Invisible/unselected symbol (feed5a audit): FULL
+        # trade_mode on a symbol out of MarketWatch read
+        # market-open while its tick stream is dead.  Only an
+        # exact False/0 refuses — absent attrs (older fakes)
+        # abstain.
+        for _flag in ("visible", "select"):
+            _v = _attr(info, _flag)
+            if _v is False or (type(_v) is int and _v == 0):
+                return False, (f"symbol_info {_flag}=False — "
+                               "symbol not selected/visible")
         mode = _exact_int(_attr(info, "trade_mode"))
         if mode is None:
             return False, "symbol_info trade_mode unreadable — refusing"
@@ -3014,20 +3160,33 @@ class TickPump:
             ts = ts.replace(tzinfo=timezone.utc)
         return ts.timestamp()
 
+    def _interval_now(self) -> float:
+        """Cadence re-validated at use (feed5a audit): a
+        mutated interval=NaN reached the fallback real sleep
+        and ValueError killed the pump it was meant to save."""
+        v = _fin(getattr(self, "interval", None))
+        return v if v is not None and 0.0 <= v <= 60.0 else 0.25
+
+    def _reconnect_after_now(self) -> float:
+        v = _fin(getattr(self, "reconnect_after_sec", None))
+        return v if v is not None and 5.0 <= v <= 86400.0 \
+            else 120.0
+
     def _sleep_safe(self) -> None:
         """Cadence sleep that never kills the pump: an injected
         sleep raising (or a degenerate interval reaching the
         real one) falls back to a bounded real sleep instead of
         a busy spin or a dead engine.  KeyboardInterrupt still
         propagates — the owner's stop stays a stop."""
+        interval = self._interval_now()
         try:
-            self._sleep(self.interval)
+            self._sleep(interval)
         except KeyboardInterrupt:
             raise
         except Exception:  # noqa: BLE001 - pump survives
             _log.warning("tick pump sleep failed; real sleep",
                          exc_info=True)
-            time.sleep(min(max(self.interval, 0.01), 1.0))
+            time.sleep(min(max(interval, 0.01), 1.0))
 
     def _now(self) -> float | None:
         """Monotonic read, or None when the clock is unreadable
@@ -3174,10 +3333,11 @@ class TickPump:
                 # the Monday open (Monday-open lane 2026-12-13).
                 last_new_at = now_c
                 return
-            if now_c - last_new_at < self.reconnect_after_sec:
+            reconnect_after = self._reconnect_after_now()
+            if now_c - last_new_at < reconnect_after:
                 return
             if last_reconnect_at is not None and \
-                    now_c - last_reconnect_at < self.reconnect_after_sec:
+                    now_c - last_reconnect_at < reconnect_after:
                 return
             reconnect = getattr(self.feed, "reconnect", None)
             if not callable(reconnect):

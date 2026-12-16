@@ -42,7 +42,8 @@ from goldenswing.feed.poll import (
 )
 
 HUGE = 10 ** 400
-NOW = datetime.now(timezone.utc)
+# feed5: real MT5 bar opens are whole-second; fixture clock floored
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 TS = int(time.time())
 
 
@@ -361,8 +362,9 @@ def test_oanda_empty_frames_and_status(monkeypatch):
     out = feed2.fetch_new(pd.Timestamp(NOW))
     assert len(out) == 0
     assert isinstance(out.index, pd.DatetimeIndex)
-    assert feed2._failures == 0  # empty success, not fetch failure
-    assert feed2._last_error is None
+    # feed5: empty fetch is a named failure, never healthy success
+    assert feed2._failures >= 1
+    assert feed2._last_error
 
 
 def test_pricing_mid_overflow_safe(monkeypatch):
@@ -371,8 +373,9 @@ def test_pricing_mid_overflow_safe(monkeypatch):
                             "bids": [{"price": "1e308"}],
                             "asks": [{"price": "1e308"}],
                             "time": "t"}]})
-    mid, _ = fetch_pricing_mid("XAU_USD", "1")
-    assert mid == 1e308
+    # feed5: locked scientific-string pricing is corrupt, refused
+    with pytest.raises((RuntimeError, TypeError, ValueError)):
+        fetch_pricing_mid("XAU_USD", "1")
 
 
 # ------------------------------------------------------------ 6 cursors
@@ -517,7 +520,8 @@ def test_over_return_capped_to_count(monkeypatch):
     fake.rates = _rates([(TS - 7200 + i * 60, 3700.0, 3710.0, 3690.0,
                           3705.0, 10, 24) for i in range(1000)])
     assert len(_feed(fake).bars("H1", 5)) == 5
-    past = NOW - timedelta(days=2)
+    past = (NOW - timedelta(days=2)).replace(minute=0, second=0,
+                                             microsecond=0)
     candles = [_candle((past + timedelta(hours=i)).isoformat())
                for i in range(1000)]
     monkeypatch.setattr(oanda, "_get",
