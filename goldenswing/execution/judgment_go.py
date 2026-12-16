@@ -78,9 +78,12 @@ def go_available() -> bool:
     per process (a missing binary is not re-probed per tick)."""
     global _GO_AVAILABLE
     if _GO_AVAILABLE is None:
-        path = go_bin_path()
-        _GO_AVAILABLE = os.path.isfile(path) and os.access(
-            path, os.X_OK)
+        try:
+            path = go_bin_path()
+            _GO_AVAILABLE = os.path.isfile(path) and os.access(
+                path, os.X_OK)
+        except (OSError, ValueError):
+            _GO_AVAILABLE = False
     return _GO_AVAILABLE
 
 
@@ -121,9 +124,13 @@ def _jsonable(value, _seen=None, _depth=0):
         return items
     if hasattr(value, "isoformat"):
         try:
-            return value.isoformat()
+            stamp = value.isoformat()
         except Exception:  # noqa: BLE001
             return None
+        # A forged isoformat returning a dict / huge string
+        # is absent, never request payload (judge5a).
+        return stamp if isinstance(stamp, str) \
+            and len(stamp) <= 128 else None
     if hasattr(value, "item"):
         try:
             return _jsonable(value.item(), _seen, _depth + 1)
@@ -255,17 +262,29 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
             f"Go rung unavailable (no binary at {go_bin_path()})")
     chart_tf, frame = _select_entry_frame(frames, entry_tf,
                                           candidate)
+
+    def _plain_dict(value):
+        # The Python rung reads non-dict inputs as absent
+        # (_dict); the Go request must carry the same shape,
+        # never a list/string the rungs read differently.
+        return _jsonable(value) if isinstance(value, dict) \
+            else {}
+
     request = {
-        "candidate": _jsonable(candidate or {}),
-        "evidence": _jsonable(evidence or {}),
-        "context": _jsonable(context or {}),
-        "decision": _jsonable(decision or {}),
+        "candidate": _plain_dict(candidate),
+        "evidence": _plain_dict(evidence),
+        "context": _plain_dict(context),
+        "decision": _plain_dict(decision),
         "reader": _jsonable(_reader_plain(reader)),
-        "entry_tf": entry_tf,
+        "entry_tf": entry_tf if isinstance(entry_tf, str)
+        and entry_tf else None,
         "chart_tf": chart_tf,
         "bars": _frame_bars(frame),
     }
     if structure is not None:
+        if not isinstance(structure, dict):
+            raise JudgmentGoError(
+                "pre-measured structure is not an object")
         request["structure"] = _jsonable(structure)
     try:
         payload = json.dumps(request).encode("utf-8")
@@ -293,10 +312,18 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
         verdict = json.loads(
             proc.stdout.decode("utf-8"),
             parse_constant=_reject_constant)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise JudgmentGoError(
             f"Go rung returned unparseable output: {exc}") from exc
-    _validate_go_verdict(verdict)
+    cand_direction = candidate.get("direction") \
+        if isinstance(candidate, dict) else None
+    if isinstance(cand_direction, bool) \
+            or cand_direction not in (1, -1, 1.0, -1.0):
+        cand_direction = None
+    _validate_go_verdict(
+        verdict,
+        candidate_direction=int(cand_direction)
+        if cand_direction is not None else None)
     return verdict
 
 
@@ -304,7 +331,7 @@ def _reject_constant(name):
     raise ValueError(f"non-finite JSON constant {name}")
 
 
-def _validate_go_verdict(verdict) -> None:
+def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     """Schema, not just a decision key: NaN confidence /
     1e308 expected_r / junk direction from the Go rung is a
     rung failure -> Python fallback, never a verdict."""
@@ -342,6 +369,13 @@ def _validate_go_verdict(verdict) -> None:
     # rung failure -> Python fallback, never a take.
     if verdict["decision"] == "take" and direction not in (1, -1):
         bad("take without direction")
+    if verdict["decision"] == "take" \
+            and candidate_direction in (1, -1) \
+            and direction != candidate_direction:
+        # The Python rung only takes the candidate's own
+        # scenario; a Go take against it is a rung failure
+        # (judge5a).  An abstain may name the other side.
+        bad("take against candidate direction")
     reason = verdict.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         bad("reason")
@@ -373,20 +407,102 @@ def _validate_go_verdict(verdict) -> None:
     for key in ("market_state", "structure"):
         if not isinstance(verdict[key], dict):
             bad(key)
+    # Nested blocks are journaled verbatim: 1e999 parses to
+    # inf past parse_constant, a 10**40 int and a 100k-char
+    # note are shapes the Python rung never emits (its own
+    # records are _deep-sanitised and field-bounded), and
+    # floor_result was not validated at all (judge5a).
+    floor_result = verdict.get("floor_result")
+    if floor_result is not None:
+        if not isinstance(floor_result, dict) \
+                or set(floor_result) != {"floor", "total"}:
+            bad("floor_result shape")
+        for value in floor_result.values():
+            if value is not None and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    or abs(float(value)) > 1e6):
+                bad("floor_result value")
+    _field_bounds = {
+        "displacement_atr": (0.0, 1e4),
+        "retracement_frac": (0.0, 100.0),
+        "adr_pct": (0.0, 10000.0),
+        "asymmetry_total": (-1e6, 1e6),
+        "asymmetry_floor": (-1e6, 1e6),
+        "room_r": (-1000.0, 1000.0),
+        "entry_level": (1e-4, 1e7),
+        "stop_level": (1e-4, 1e7),
+        "target_level": (1e-4, 1e7),
+    }
+    for block_name in ("market_state", "structure"):
+        block = verdict[block_name]
+        for field_name, (lo, hi) in _field_bounds.items():
+            if field_name not in block:
+                continue
+            value = block[field_name]
+            if value is not None and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    or not lo <= float(value) <= hi):
+                bad(f"{block_name}.{field_name}")
+        _scan_journalable(block, bad, block_name)
+
+
+def _scan_journalable(value, bad, path, _depth=0, _budget=None):
+    """Bounded deep scan of a journaled block: finite floats,
+    sane ints, bounded strings/depth/node count."""
+    if _budget is None:
+        _budget = [20000]
+    _budget[0] -= 1
+    if _budget[0] < 0 or _depth > 32:
+        bad(f"{path} oversized")
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        if abs(value) > 10 ** 18:
+            bad(f"{path} int magnitude")
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            bad(f"{path} non-finite")
+        return
+    if isinstance(value, str):
+        if len(value) > 16384:
+            bad(f"{path} string length")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 256:
+                bad(f"{path} key")
+            _scan_journalable(item, bad, path, _depth + 1,
+                              _budget)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _scan_journalable(item, bad, path, _depth + 1,
+                              _budget)
+        return
+    bad(f"{path} type")
 
 
 def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
     """Field-by-field verdict equality (numbers compare
     numerically, so 2 == 2.0; dicts/lists recurse). Returns
     (equal, first-difference path)."""
-    def _walk(x, y, path):
+    def _walk(x, y, path, _depth=0):
+        if _depth > 64:
+            # A forged deep verdict is a mismatch, never a
+            # RecursionError out of strict mode (judge5a).
+            return False, f"{path}: nested too deep"
         if isinstance(x, dict) and isinstance(y, dict):
             if set(x) != set(y):
                 diff = sorted(repr(k) for k in set(x) ^ set(y))
                 return False, f"{path}: keys differ {diff}"
             for key in x:
                 ok, why = _walk(x[key], y[key],
-                                f"{path}.{key}")
+                                f"{path}.{key}", _depth + 1)
                 if not ok:
                     return False, why
             return True, ""
@@ -394,7 +510,8 @@ def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
             if len(x) != len(y):
                 return False, f"{path}: len {len(x)} != {len(y)}"
             for i, (xi, yi) in enumerate(zip(x, y)):
-                ok, why = _walk(xi, yi, f"{path}[{i}]")
+                ok, why = _walk(xi, yi, f"{path}[{i}]",
+                                _depth + 1)
                 if not ok:
                     return False, why
             return True, ""

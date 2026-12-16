@@ -102,6 +102,7 @@ same numbers out.
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 import re
 import unicodedata
@@ -109,7 +110,14 @@ from datetime import timedelta
 from typing import Any
 
 from .judgment_audit import degenerate_stop
-from .judgment_validation import BAR_MIN_HOLDOUT, build_pairs, gate_class
+from .judgment_validation import (
+    BAR_MIN_HOLDOUT,
+    _display_name,
+    _identity,
+    _instant,
+    build_pairs,
+    gate_class,
+)
 
 #: Record types this module journals.
 CALIBRATION_RECORD = "judgment_priors"
@@ -218,13 +226,26 @@ def _word(v, limit: int = 256) -> str:
 
 
 def _canon_label(v) -> str:
-    text = unicodedata.normalize("NFKD", _word(v, 512))
+    """Identity spelling: NFKC, invisible/combining marks
+    stripped, casefolded.  Punctuation stays significant
+    ("a-b" pooled into "ab"'s family sub-cell and dedupe
+    identity, judge5c); a label past 512 chars carries a
+    hash of the FULL label so truncation never collides."""
+    if not isinstance(v, str):
+        return ""
+    text = unicodedata.normalize(
+        "NFKD", v.replace("\x00", ""))
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
-    text = unicodedata.normalize("NFKC", text).casefold()
-    return "".join(ch for ch in text
-                   if ch.isalnum() or ch == "_")
+    text = unicodedata.normalize("NFKC", text).casefold().strip()
+    text = "".join(ch for ch in text
+                   if ch.isalnum() or ch in "_-.")
+    if len(text) <= 512:
+        return text
+    digest = hashlib.sha256(
+        text.encode("utf-8", "replace")).hexdigest()
+    return text[:512 - 17] + "~" + digest[:16]
 
 
 def _eff_n(v) -> float | None:
@@ -300,18 +321,31 @@ def episode_key(pair: dict) -> str:
         pass
     elif isinstance(sit, int) and abs(sit) <= 10 ** 18:
         return f"sit:{sit}"
+    elif isinstance(sit, float) and math.isfinite(sit) \
+            and sit == int(sit) and abs(sit) <= 10 ** 18:
+        return f"sit:{int(sit)}"
     elif isinstance(sit, str) and _word(sit, 128):
-        canon = _canon_label(sit)
+        # Separator spellings are one episode ("sit_1" /
+        # "situation_1" split from 1), and a signed id keeps
+        # its sign ("-1" collided with 1) -- judge5c.
+        raw = _word(sit, 128).strip()
+        sign = "-" if raw.startswith("-") else ""
+        canon = _canon_label(raw.lstrip("-+"))
         for prefix in ("situation", "sit"):
-            if canon.startswith(prefix) \
-                    and canon[len(prefix):].isdigit():
-                canon = canon[len(prefix):]
-                break
+            if canon.startswith(prefix):
+                rest = canon[len(prefix):].lstrip("_-.")
+                if rest.isdigit():
+                    canon = rest
+                    break
         if canon.isdigit():
             canon = str(int(canon)) if len(canon) <= 18 \
                 else canon
+            return f"sit:{sign}{canon}"
         if canon:
-            return f"sit:{_escape_key_part(canon)}"
+            return f"sit:{_escape_key_part(sign + canon)}"
+    inst = _instant(pair.get("ts"))
+    if inst is not None:
+        return f"hour:{inst:%Y-%m-%dT%H}"
     ts = _word(pair.get("ts"), 64)
     m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2})", ts)
     if m:
@@ -360,16 +394,28 @@ def build_calibration_pairs(records: list[dict],
     records = [r for r in records if isinstance(r, dict)] \
         if isinstance(records, (list, tuple)) else []
     base = build_pairs(records, horizon_h=horizon_h)
-    shadows: dict[tuple[str, str], dict] = {}
-    directions: dict[tuple[str, str], Any] = {}
+    shadows: dict = {}
+    directions: dict = {}
     seen_shadow: set = set()
     for row in records:
-        key = (_word(row.get("ts") or row.get("judged_ts"), 64),
-               _word(row.get("playbook")))
-        if not key[0] or not key[1]:
+        # Identity is the judged instant + canonical
+        # playbook (judge5c): respelled duplicates join the
+        # one candidate, and the shadow lookup matches
+        # build_pairs' own identity instead of a raw string
+        # pair the respelled row could never match (its
+        # cell silently pooled into unknown|no_bias).
+        stamp = row.get("ts") or row.get("judged_ts")
+        key = _identity(stamp, row.get("playbook"))
+        if key is None:
             continue  # empty identity joins nothing
+        # build_pairs stores a hash-truncated display name
+        # for long playbooks; register that spelling too.
+        alias = _identity(stamp,
+                          _display_name(row.get("playbook")))
         if row.get("type") in ("judgment", "judgment_shadow"):
             shadows.setdefault(key, row)
+            if alias is not None:
+                shadows.setdefault(alias, row)
             seen_shadow.add(key)
         elif row.get("type") == "judgment_reconciliation" \
                 and key in seen_shadow \
@@ -380,17 +426,20 @@ def build_calibration_pairs(records: list[dict],
             # First reconciliation wins, as in build_pairs:
             # a later copy must not flip the direction/cell.
             directions.setdefault(key, row.get("direction"))
+            if alias is not None:
+                directions.setdefault(alias,
+                                      row.get("direction"))
     out: list[dict] = []
     for pair in base:
-        key = (pair["ts"], pair["playbook"])
-        shadow = shadows.get(key) or {}
+        key = _identity(pair["ts"], pair["playbook"])
+        shadow = (shadows.get(key) if key else None) or {}
         judgment = shadow.get("judgment")
         if not isinstance(judgment, dict):
             judgment = {}
         market = judgment.get("market_state")
         if not isinstance(market, dict):
             market = {}
-        _dir = _fin(directions.get(key))
+        _dir = _fin(directions.get(key) if key else None)
         direction = int(_dir) if _dir in (1.0, -1.0) else None
         structure = _word(market.get("structure"), 128) or "unknown"
         rel = rel_direction(market.get("regime_direction"),
@@ -425,15 +474,6 @@ def build_calibration_pairs(records: list[dict],
     return out
 
 
-def _ts_key(v) -> str:
-    """A timestamp's canonical spelling for identity/order:
-    space and T separators (and a Z suffix) are one time."""
-    ts = _word(v, 64)
-    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ]"
-                 r"(\d{2}:\d{2}(?::\d{2})?)", ts)
-    return f"{m.group(1)}T{m.group(2)}" if m else ts
-
-
 def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
     """One candidate identity (ts, playbook) counts once:
     copies under forged situation ids manufactured effective
@@ -442,9 +482,11 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
     seen: set = set()
     out: list[dict] = []
     for pair in pairs:
-        ident = (_ts_key(pair.get("ts")),
-                 _canon_label(pair.get("playbook")))
-        if ident[0] and ident[1]:
+        # Instant identity (judge5c): offset respellings are
+        # one candidate; distinct fractional seconds are
+        # two.  The old string key did the reverse both ways.
+        ident = _identity(pair.get("ts"), pair.get("playbook"))
+        if ident is not None:
             if ident in seen:
                 continue
             seen.add(ident)
@@ -493,7 +535,11 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
                for p in pairs
                if p.get("outcome") in OUTCOMES
                and classify_outcome(p.get("realized_r"))
-               == p.get("outcome")]
+               == p.get("outcome")
+               # A pair with no judged instant cannot be
+               # placed in the measurement window: junk-ts
+               # pairs manufactured measured cells (judge5c).
+               and _instant(p.get("ts")) is not None]
     cells: dict[str, Any] = {}
     by_cell: dict[str, list[dict]] = {}
     for pair in classed:
@@ -537,9 +583,11 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
         "gate_executed": sum(
             1 for p in pairs if p.get("gate") == "executed"),
         "shadow_only": sum(
-            1 for p in pairs if p.get("shadow_only")),
+            1 for p in pairs if p.get("shadow_only") is True),
         "excluded_degenerate_r": sum(
-            1 for p in pairs if p.get("r_excluded")),
+            1 for p in pairs
+            if isinstance(p.get("r_excluded"), str)
+            and p["r_excluded"]),
     }
     return {
         "window": {"trailing_days": TRAILING_DAYS,
@@ -609,6 +657,13 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     is the holdout; the calibration the measured side prices
     from is built ONLY from pairs at or before the boundary.
     """
+    # Chronology by judged INSTANT, never by string
+    # (judge5c): an offset stamp ("2026-01-02T00:00+14:00"
+    # is Jan 01 10:00Z) sorted after every naive Jan-02
+    # stamp, so early outcomes were scored as "holdout"
+    # against a calibration priced on later pairs --
+    # lookahead that flipped the verdict.  Pairs with no
+    # instant place in neither segment.
     classed = sorted(
         (p for p in _dedupe_pairs(
             [q for q in pairs if isinstance(q, dict)]
@@ -617,16 +672,17 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
          and p.get("outcome") in OUTCOMES
          and classify_outcome(p.get("realized_r"))
          == p.get("outcome")
-         and _priors(p.get("scenarios")) is not None),
-        key=lambda p: _ts_key(p.get("ts"))) \
+         and _priors(p.get("scenarios")) is not None
+         and _instant(p.get("ts")) is not None),
+        key=lambda p: _instant(p.get("ts"))) \
         if isinstance(pairs, (list, tuple)) else []
     split = int(len(classed) * (1.0 - 0.30))
     if split:
-        boundary = _ts_key(classed[split - 1].get("ts"))
+        boundary = _instant(classed[split - 1].get("ts"))
         eval_pairs = [p for p in classed
-                      if _ts_key(p.get("ts")) <= boundary]
+                      if _instant(p.get("ts")) <= boundary]
         holdout = [p for p in classed
-                   if _ts_key(p.get("ts")) > boundary]
+                   if _instant(p.get("ts")) > boundary]
     else:
         eval_pairs, holdout = [], list(classed)
     calibration = calibrate(eval_pairs)
@@ -776,6 +832,83 @@ class PriorsProvider:
             and not isinstance(version, bool)
             and abs(version) <= 10 ** 18 else None)
 
+    def _body_consistent(self) -> bool:
+        """A calibration/verdict body that contradicts itself
+        never self-certifies measured priors (judge5c: a
+        cell with eff_n=1000 beside universe n_classed=0,
+        stated_priors/window rewritten, and a measured_wins
+        verdict whose own scores showed a loss on a zero
+        holdout all served measured).  Fields the real
+        calibrate()/compare_prior_sets() bodies always carry
+        are checked when present; a bare verdict word from
+        the caller remains the caller's assertion."""
+        verdict = self._verdict
+        if any(k in verdict for k in
+               ("holdout_n", "stated", "measured")):
+            holdout_n = verdict.get("holdout_n")
+            if not isinstance(holdout_n, int) \
+                    or isinstance(holdout_n, bool) \
+                    or holdout_n < BAR_MIN_HOLDOUT:
+                return False
+            losses = []
+            for side in ("stated", "measured"):
+                body = verdict.get(side)
+                if not isinstance(body, dict) \
+                        or body.get("n") != holdout_n:
+                    return False
+                loss = _fin(body.get("log_loss"))
+                if loss is None or loss < 0:
+                    return False
+                losses.append(loss)
+            if not losses[1] < losses[0]:
+                return False
+        cal = self._calibration
+        stated = cal.get("stated_priors")
+        if stated is not None:
+            priors = _priors(stated)
+            if priors is None or any(
+                    abs(priors[name] - STATED_PRIORS[name])
+                    > 0.002 for name in OUTCOMES):
+                return False
+        window = cal.get("window")
+        if window is not None:
+            if not isinstance(window, dict):
+                return False
+            for key, expect in (("n0", PRIOR_STRENGTH_N0),
+                                ("horizon_h", HORIZON_H),
+                                ("trailing_days", TRAILING_DAYS),
+                                ("outcome_band_r",
+                                 OUTCOME_BAND_R),
+                                ("subcell_eff_n_floor",
+                                 SUBCELL_EFF_N_FLOOR)):
+                if key in window and window[key] != expect:
+                    return False
+        universe = cal.get("universe")
+        if universe is not None:
+            if not isinstance(universe, dict):
+                return False
+            n_classed = universe.get("n_classed")
+            cells = cal.get("cells")
+            if not isinstance(n_classed, int) \
+                    or isinstance(n_classed, bool) \
+                    or n_classed < 0 \
+                    or not isinstance(cells, dict):
+                return False
+            total_n = 0.0
+            total_eff = 0.0
+            for cell in cells.values():
+                if not isinstance(cell, dict):
+                    return False
+                cell_n = _eff_n(cell.get("n"))
+                cell_eff = _eff_n(cell.get("eff_n"))
+                if cell_n is None or cell_eff is None:
+                    return False
+                total_n += cell_n
+                total_eff += cell_eff
+            if total_n != n_classed or total_eff > n_classed:
+                return False
+        return True
+
     @property
     def in_force(self) -> str:
         cells = self._calibration.get("cells")
@@ -784,7 +917,8 @@ class PriorsProvider:
                     _cell_servable(c)[0] is not None
                     for c in cells.values()) \
                 and self._verdict.get("verdict") \
-                == VERDICT_MEASURED_WINS:
+                == VERDICT_MEASURED_WINS \
+                and self._body_consistent():
             return "measured"
         return "stated"
 
@@ -1038,19 +1172,39 @@ def _valid_compact_pair(pair) -> bool:
     sit = pair.get("situation_id")
     if sit is not None and (
             isinstance(sit, bool)
-            or not isinstance(sit, (str, int))):
+            or not isinstance(sit, (str, int))
+            or (isinstance(sit, str) and len(sit) > 128)
+            or (isinstance(sit, int) and abs(sit) > 10 ** 18)):
         return False
     for key in ("intended_tf", "regime_direction", "volatility",
                 "mode", "authority"):
         if pair.get(key) is not None and (
                 not isinstance(pair.get(key), str)
+                or len(pair[key]) > 128
                 or not _word(pair.get(key), 128)):
             return False
-    return True
+    if not isinstance(pair.get("ts"), str) \
+            or len(pair["ts"]) > 64 \
+            or not isinstance(pair.get("playbook"), str) \
+            or len(pair["playbook"]) > 256:
+        return False
+    # shadow_only is derived from mode/authority in
+    # _compact_pair; a stored pair contradicting its own
+    # derivation was not written by the fold (judge5c).
+    return pair["shadow_only"] is (
+        pair.get("mode") == "shadow"
+        or pair.get("authority") == "shadow_declared")
 
 
 def _fold_key(ts, playbook) -> str:
-    a, b = _word(ts, 64), _word(playbook)
+    # Identity spelling (judge5c): respelled ts/playbook is
+    # the same candidate across windows, never a second
+    # pair manufactured from one outcome.
+    ident = _identity(ts, playbook)
+    if ident is None:
+        a, b = _word(ts, 64), _word(playbook)
+        return f"{len(a)}:{a}|{len(b)}:{b}"
+    a, b = ident
     return f"{len(a)}:{a}|{len(b)}:{b}"
 
 
@@ -1064,6 +1218,22 @@ def _fold(state: dict, records: list[dict]) -> None:
     state["pairs"] = [p for p in state["pairs"]
                       if _valid_compact_pair(p)]
     shadows = state["shadows"]
+    # A carried shadow whose key contradicts its own
+    # ts/playbook joins nothing (judge5c: a forged shadow
+    # filed under another candidate's key manufactured a
+    # pair for that candidate from the wrong judgment).
+    state["shadows"] = shadows = {
+        key: row for key, row in shadows.items()
+        if isinstance(row, dict)
+        and row.get("type") in ("judgment", "judgment_shadow")
+        and key in (
+            _fold_key(row.get("ts"), row.get("playbook")),
+            # Legacy raw-spelling key from a pre-judge5c
+            # state file: still the row's own identity.
+            (f"{len(_word(row.get('ts'), 64))}:"
+             f"{_word(row.get('ts'), 64)}|"
+             f"{len(_word(row.get('playbook')))}:"
+             f"{_word(row.get('playbook'))}"))}
     # Single pass in journal order (journal4c): a
     # reconciliation joins only a shadow already carried or
     # recorded BEFORE it in this window.  The old two-pass

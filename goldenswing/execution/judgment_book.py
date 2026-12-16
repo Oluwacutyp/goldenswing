@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import copy
 import math
+import unicodedata
 from dataclasses import dataclass
 
 #: Two scenarios whose S1 expected_r values sit within this
@@ -191,7 +192,7 @@ def _stamp_or_none(value):
     if isinstance(value, str):
         return value[:128]
     if isinstance(value, int) and not isinstance(value, bool):
-        return value
+        return value if abs(value) <= 10 ** 18 else None
     return _exact_f(value)
 
 
@@ -257,10 +258,43 @@ _LIVE_STATES = ("proposed", "forming", "armed", "triggered",
                 "entered", "managing")
 
 
+def _visible(value: str) -> str:
+    """Text with invisible format characters removed."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", value)
+        if unicodedata.category(ch) != "Cf")
+
+
 def _sid_of(scenario):
+    """The scenario's canonical identity: padding and
+    zero-width spellings are the SAME scenario (judge5b:
+    "A" vs " A\u200b" dodged the self-pair and duplicate
+    checks and took).  Overlong ids are unreadable."""
     sid = scenario.get("scenario_id") \
         if isinstance(scenario, dict) else None
-    return sid if isinstance(sid, str) and sid.strip() else None
+    if not isinstance(sid, str):
+        return None
+    sid = _visible(sid).strip()
+    return sid if sid and len(sid) <= 512 else None
+
+
+def _unjudgeable(scenario) -> str | None:
+    """Why a scenario may not take regardless of its S1
+    numbers (judge5b): no exact direction, an assessor
+    standing outside the book's own vocabulary
+    (intact/weakened — an "invalidated" standing took), or a
+    recorded thesis invalidation.  Weakened stands, per the
+    book's discipline; absent standing is absent."""
+    if _exact_f(scenario.get("direction")) not in (1.0, -1.0):
+        return "direction is not exactly +/-1"
+    standing = _standing_of(scenario)
+    if standing.get("state") not in (None, "intact", "weakened"):
+        return (f"assessor standing state "
+                f"{standing.get('state')!r} is not intact/weakened")
+    thesis_inv = scenario.get("thesis_invalidated")
+    if thesis_inv:
+        return "thesis invalidation is on record"
+    return None
 
 
 def _inputs_block(scenario: dict) -> dict:
@@ -317,7 +351,13 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
     b = b if isinstance(b, dict) else {}
     va, vb = _s1_view(a), _s1_view(b)
     a_id, b_id = _sid_of(a), _sid_of(b)
-    shared = sorted(set(_groups_of(a)) & set(_groups_of(b)))
+    def _gkey(g):
+        return "".join(
+            ch for ch in _visible(g).casefold()
+            if ch.isalnum())
+    _b_keys = {_gkey(g) for g in _groups_of(b)}
+    shared = sorted({g for g in _groups_of(a)
+                     if _gkey(g) in _b_keys})
     reasons: list[str] = []
     if shared:
         reasons.append(
@@ -356,6 +396,25 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
                     for x in (a_id, b_id) if x is not None}
         reasons.append(
             "pair identity unreadable or self-pair — abstain")
+    elif _unjudgeable(a) is not None or _unjudgeable(b) is not None:
+        verdict = "abstain"
+        verdicts = {a_id: "abstain", b_id: "abstain"}
+        reasons.append(
+            "a pair side may not take: "
+            + "; ".join(
+                f"{sid}: {why}" for sid, why in (
+                    (a_id, _unjudgeable(a)),
+                    (b_id, _unjudgeable(b))) if why)
+            + " — abstain both")
+    elif _exact_f(a.get("direction")) \
+            == _exact_f(b.get("direction")):
+        # Competing is opposite directions by the book's own
+        # definition; a same-side pair is a forged pairing.
+        verdict = "abstain"
+        verdicts = {a_id: "abstain", b_id: "abstain"}
+        reasons.append(
+            "pair sides stand in the same direction — not a "
+            "competing pair, abstain both")
     elif va is None or vb is None:
         missing = [sid for sid, v in ((a_id, va), (b_id, vb))
                    if v is None]
@@ -471,6 +530,12 @@ def judge_lone_triggered(scenario: dict, *, ts, situation_id,
             f"scenario state {scenario.get('state')!r} is not "
             "triggered — a lone take needs a triggered "
             "scenario, never a dead or merely proposed one")
+    elif _unjudgeable(scenario) is not None:
+        verdict = "abstain"
+        closest_id = sid
+        reasons.append(
+            f"scenario may not take: {_unjudgeable(scenario)}"
+            " — abstain")
     elif view is None:
         verdict = "abstain"
         reasons.append(
@@ -555,7 +620,7 @@ def configurations_of(situation: dict) -> list[dict]:
         if not isinstance(phase, str) or not phase.strip() \
                 or len(phase) > 64:
             continue
-        phase = " ".join(phase.split())
+        phase = " ".join(_visible(phase).split())
         if not phase or len(phase) > 64:
             continue
         out.append({
@@ -575,7 +640,7 @@ def configurations_of(situation: dict) -> list[dict]:
         if not isinstance(kind, str) or not kind.strip() \
                 or len(kind.strip()) > 64:
             continue
-        kind = " ".join(kind.split())
+        kind = " ".join(_visible(kind).split())
         if not kind or len(kind) > 64:
             continue
         if kind == "independent":
@@ -616,6 +681,9 @@ def configuration_covered(config: dict, live: list[dict]
             live, (list, tuple)) else []:
         if not isinstance(scenario, dict):
             continue
+        if "state" in scenario and scenario.get("state") \
+                not in _LIVE_STATES:
+            continue  # a dead scenario proposes into nothing
         clocks = scenario.get("clocks")
         clocks = clocks if isinstance(clocks, dict) else {}
         if config.get("kind") == "tf":
@@ -668,6 +736,8 @@ class CoverageTracker:
         self._last_cycle = None
 
     def _strongest(self):
+        if not isinstance(getattr(self, "_state", None), dict):
+            return None
         window = getattr(self, "_window", 3)
         active = [(_strength(e["config"], e["count"]), e)
                   for e in self._state.values()
@@ -692,13 +762,27 @@ class CoverageTracker:
         gap (fired, still persisting) for the book summary —
         or None when no gap is active."""
         cfg = _clean_cfg(cfg)
+        if not isinstance(self._state, dict):
+            self._state = {}
+        self._state = {
+            k: e for k, e in self._state.items()
+            if isinstance(k, str) and isinstance(e, dict)
+            and isinstance(e.get("count"), int)
+            and not isinstance(e.get("count"), bool)
+            and isinstance(e.get("config"), dict)
+            and e["config"].get("key") == k}
         # Re-feeding the same cycle (same ts + situation id)
         # is one observation, not persistence: it must not
         # advance the window toward a fabricated gap.
         cycle_key = (_stamp_or_none(ts),
                      _stamp_or_none(situation_id))
-        if cycle_key != (None, None) \
-                and cycle_key == self._last_cycle:
+        if cycle_key == (None, None):
+            # No readable cycle identity: persistence cannot
+            # be proven, so the window never advances on
+            # junk cycles (judge5b fabricated a gap from
+            # three ts=None/situation_id=None observes).
+            return [], self._strongest()
+        if cycle_key == self._last_cycle:
             return [], self._strongest()
         self._last_cycle = cycle_key
         configs = configurations_of(situation)
@@ -818,16 +902,15 @@ def evaluate_book(book, *, ts, situation_id=None,
         if not isinstance(rel, dict) \
                 or rel.get("kind") != "competing":
             continue
-        a = by_id.get(rel.get("a")) \
-            if isinstance(rel.get("a"), str) else None
-        b = by_id.get(rel.get("b")) \
-            if isinstance(rel.get("b"), str) else None
+        a = by_id.get(_sid_of({"scenario_id": rel.get("a")}))
+        b = by_id.get(_sid_of({"scenario_id": rel.get("b")}))
         if a is None or b is None:
             # Ambiguous/missing partner: the surviving side
             # was in a competing pair — never lone-taken.
             for side in (rel.get("a"), rel.get("b")):
-                if isinstance(side, str):
-                    paired_ids.add(side)
+                canon = _sid_of({"scenario_id": side})
+                if canon is not None:
+                    paired_ids.add(canon)
             continue
         pair_key = frozenset((_sid_of(a), _sid_of(b)))
         if len(pair_key) < 2 or pair_key in seen_pairs:
@@ -865,8 +948,11 @@ def evaluate_book(book, *, ts, situation_id=None,
     if tracker is not None and situation is not None \
             and callable(getattr(tracker, "observe", None)):
         try:
+            # Coverage reads the deduplicated, identified
+            # live set: a duplicated identity is ambiguous
+            # and covers nothing (judge5b).
             gap_records, strongest = tracker.observe(
-                situation, live, ts=ts,
+                situation, list(by_id.values()), ts=ts,
                 situation_id=situation_id, cfg=cfg)
         except Exception:  # noqa: BLE001 - junk tracker
             gap_records, strongest = [], None

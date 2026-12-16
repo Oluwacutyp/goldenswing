@@ -40,8 +40,10 @@ judgment out-decides the gate stack; it promotes nothing.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -119,6 +121,54 @@ def _word(v, limit: int = 256) -> str:
     return v.replace("\x00", "")[:limit] if isinstance(v, str) else ""
 
 
+def _canon_label(v) -> str:
+    """Identity spelling of a playbook/label: NFKC, invisible
+    formats and combining marks stripped, casefolded.
+    Punctuation stays significant ("a-b" is not "ab"); a
+    label past 512 chars carries a hash of the FULL label
+    so truncation never collides two identities (judge5c)."""
+    if not isinstance(v, str):
+        return ""
+    text = unicodedata.normalize("NFKD", v.replace("\x00", ""))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text).casefold().strip()
+    if len(text) <= 512:
+        return text
+    digest = hashlib.sha256(
+        text.encode("utf-8", "replace")).hexdigest()
+    return text[:512 - 17] + "~" + digest[:16]
+
+
+def _display_name(v) -> str:
+    """A playbook name for the pair record: exact when short,
+    hash-suffixed when truncation would collide (judge5c)."""
+    if not isinstance(v, str):
+        return ""
+    text = v.replace("\x00", "").strip()
+    if len(text) <= 256:
+        return text
+    digest = hashlib.sha256(
+        text.encode("utf-8", "replace")).hexdigest()
+    return text[:256 - 17] + "~" + digest[:16]
+
+
+def _identity(ts, playbook):
+    """One candidate identity: the judged INSTANT (offset /
+    separator / Z respellings are one time) plus the
+    canonical playbook.  Junk timestamps fall back to their
+    literal spelling; an empty side joins nothing."""
+    name = _canon_label(playbook)
+    if not name:
+        return None
+    inst = _instant(ts)
+    if inst is not None:
+        return (inst.isoformat(), name)
+    stamp = _word(ts, 64).strip()
+    return (stamp, name) if stamp else None
+
+
 def _instant(ts) -> datetime | None:
     """A judged timestamp as a chronological instant (UTC), or
     None when it is not one.  Lexicographic string order is NOT
@@ -179,8 +229,18 @@ def _category_of(shadow: dict) -> int | None:
         return None
     if isinstance(code, int):
         return code if 1 <= code <= 10 else None
+    # Respelled category numbers are the same category:
+    # 8.0 / "8" waved a hard-risk refusal through as an
+    # executed decision (judge5c).
+    _f = _fin(code)
+    if _f is not None and _f == int(_f) and 1 <= _f <= 10:
+        return int(_f)
     if isinstance(code, str) and code:
-        return _CODE_TO_CATEGORY.get(code)
+        text = _canon_label(code)
+        if text.isdigit() and 1 <= int(text) <= 10:
+            return int(text)
+        return _CODE_TO_CATEGORY.get(code) \
+            or _CODE_TO_CATEGORY.get(text)
     return None
 
 
@@ -188,8 +248,7 @@ def gate_class(shadow: dict) -> str:
     """What the gate stack actually did with this candidate."""
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
-    order = _word(shadow.get("gate_order_result"), 64) \
-        .strip().lower()
+    order = _canon_label(shadow.get("gate_order_result"))
     category = _category_of(shadow)
     # Contradictory record (filled + hard-risk code): hard
     # risk wins — never scored as an executed decision.
@@ -207,8 +266,7 @@ def gate_class(shadow: dict) -> str:
         return GATE_EXECUTED
     if category is not None:
         return GATE_REFUSED_WEIGHED
-    result = _word(shadow.get("gate_result"), 64) \
-        .strip().lower()
+    result = _canon_label(shadow.get("gate_result"))
     if result in ("accepted", "promoted", "executed", "filled"):
         return GATE_EXECUTED
     if result:
@@ -249,9 +307,9 @@ def build_pairs(records: list[dict],
         hz = row.get("horizon_h")
         if isinstance(hz, bool) or hz != horizon_h:
             continue
-        key = (_word(row.get("judged_ts"), 64),
-               _word(row.get("playbook")))
-        if not key[0] or not key[1]:
+        key = _identity(row.get("judged_ts"),
+                        row.get("playbook"))
+        if key is None:
             continue  # empty identity joins nothing
         # First outcome wins; a later differing reconciliation
         # under the same key never rewrites it.
@@ -270,8 +328,7 @@ def build_pairs(records: list[dict],
         if row.get("type") not in ("judgment",
                                    "judgment_shadow"):
             continue
-        key = (_word(row.get("ts"), 64),
-               _word(row.get("playbook")))
+        key = _identity(row.get("ts"), row.get("playbook"))
         j = row.get("judgment")
         j = j if isinstance(j, dict) else {}
         sig = (j.get("decision"), _fin(j.get("expected_r")),
@@ -281,7 +338,7 @@ def build_pairs(records: list[dict],
         if key in seen_judged:
             if seen_judged[key] != sig:
                 loser_idx.add(idx)
-            elif key[0] and key[1]:
+            elif key is not None:
                 # Identical duplicate rows are ONE candidate
                 # (judge4a: copies manufactured coverage and
                 # discrimination -- one outcome funded many
@@ -299,10 +356,8 @@ def build_pairs(records: list[dict],
         judgment = row.get("judgment")
         if not isinstance(judgment, dict):
             judgment = {}
-        key = (_word(row.get("ts"), 64),
-               _word(row.get("playbook")))
-        outcome = outcomes.get(key) \
-            if key[0] and key[1] else None
+        key = _identity(row.get("ts"), row.get("playbook"))
+        outcome = outcomes.get(key) if key is not None else None
         if outcome is not None and outcome_idx[key] < idx:
             # Lookahead join (journal4c): an outcome recorded
             # BEFORE the judgment it grades cannot have been
@@ -359,7 +414,7 @@ def build_pairs(records: list[dict],
         _grc = row.get("gate_reason_code")
         pairs.append({
             "ts": _word(row.get("ts"), 64),
-            "playbook": _word(row.get("playbook")),
+            "playbook": _display_name(row.get("playbook")),
             "intended_tf": (_word(row.get("intended_tf"), 16)
                             or None),
             "judgment_decision": (
@@ -415,9 +470,8 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
     seen_ids: set = set()
     unique: list[dict] = []
     for pair in pairs:
-        ident = (_word(pair.get("ts"), 64),
-                 _word(pair.get("playbook")))
-        if ident[0] and ident[1]:
+        ident = _identity(pair.get("ts"), pair.get("playbook"))
+        if ident is not None:
             if ident in seen_ids:
                 continue
             seen_ids.add(ident)
@@ -723,6 +777,61 @@ def render_markdown(result: dict[str, Any]) -> str:
         for v in (result["pairs_total"], result["horizon_h"],
                   result["malformed_lines"]):
             assert _fin(v) is not None and 0 <= v <= 10 ** 9
+        # Bars must agree with the counts/means they claim
+        # (judge5c: verdict+bars flipped to ready/met on an
+        # empty result rendered as a pass).  A met bar with
+        # no supporting numbers is a forged report.
+        assert set(_bars) == {
+            "coverage", "discrimination_eval",
+            "discrimination_holdout", "left_on_table",
+            "protection", "calibration"}
+        assert len(result["note"]) <= 4096
+        _ev_n = ev.get("with_outcome")
+        assert isinstance(_ev_n, int) \
+            and not isinstance(_ev_n, bool) and _ev_n >= 0
+        assert result["pairs_total"] >= _ev_n + ho["with_outcome"]
+        if _bars["coverage"] == "met":
+            assert _ev_n >= BAR_MIN_PAIRS
+        if _bars["discrimination_eval"] == "met":
+            assert ej["take_n"] >= BAR_MIN_ARM_N \
+                and ej["abstain_n"] >= BAR_MIN_ARM_N \
+                and ej["take_mean_r"] is not None \
+                and ej["abstain_mean_r"] is not None \
+                and ej["take_mean_r"] > ej["abstain_mean_r"]
+        if _bars["discrimination_holdout"] == "met":
+            assert ho["with_outcome"] >= BAR_MIN_HOLDOUT \
+                and hj["take_n"] >= BAR_MIN_ARM_N \
+                and hj["abstain_n"] >= BAR_MIN_ARM_N \
+                and hj["take_mean_r"] is not None \
+                and hj["abstain_mean_r"] is not None \
+                and hj["take_mean_r"] > hj["abstain_mean_r"]
+        if _bars["left_on_table"] == "met":
+            assert cells["take_refused_weighed"]["n"] \
+                >= BAR_MIN_ARM_N \
+                and cells["take_refused_weighed"]["mean_r"] \
+                is not None \
+                and cells["take_refused_weighed"]["mean_r"] > 0
+        if _bars["protection"] == "met":
+            assert cells["abstain_executed"]["n"] \
+                >= BAR_MIN_ARM_N \
+                and ej["take_n"] >= BAR_MIN_ARM_N \
+                and cells["abstain_executed"]["mean_r"] \
+                is not None and ej["take_mean_r"] is not None \
+                and cells["abstain_executed"]["mean_r"] \
+                < ej["take_mean_r"]
+        if _bars["calibration"] == "met":
+            _cal = ev.get("calibration")
+            assert isinstance(_cal, dict)
+            _gaps = [
+                abs(float(b["mean_expected_r"])
+                    - float(b["mean_realized_r"]))
+                for b in _cal.values()
+                if isinstance(b, dict)
+                and (_fin(b.get("n")) or 0)
+                >= BAR_CALIBRATION_MIN_N
+                and _fin(b.get("mean_expected_r")) is not None
+                and _fin(b.get("mean_realized_r")) is not None]
+            assert _gaps and max(_gaps) <= BAR_CALIBRATION_GAP_R
     except (KeyError, TypeError, AssertionError):
         return ("# Judgment Core — S4 acceptance report\n\n"
                 "There is not enough judged history yet to call "

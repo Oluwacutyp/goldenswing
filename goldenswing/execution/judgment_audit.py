@@ -71,6 +71,10 @@ def _exact_f(value):
 #: (validation's own _R_MAX): 1e308 poisoned every mean.
 _R_MAX = 1e6
 
+#: Price envelope: absurd magnitudes (1e308 entry/stop) are
+#: corruption, not geometry (judge5c).
+_PRICE_MAX = 1e12
+
 
 def _exact_count(value):
     if isinstance(value, bool) or not isinstance(value, int):
@@ -90,7 +94,8 @@ def degenerate_stop(entry: float, stop: float,
     entry_f = _exact_f(entry)
     stop_f = _exact_f(stop)
     if entry_f is None or stop_f is None \
-            or entry_f <= 0 or stop_f <= 0:
+            or entry_f <= 0 or stop_f <= 0 \
+            or entry_f > _PRICE_MAX or stop_f > _PRICE_MAX:
         return "invalid_geometry"
     dist = abs(entry_f - stop_f)
     if not math.isfinite(dist):
@@ -99,7 +104,7 @@ def degenerate_stop(entry: float, stop: float,
         return "price_frac"
     if atr is not None:
         atr_f = _exact_f(atr)
-        if atr_f is None or atr_f < 0:
+        if atr_f is None or atr_f < 0 or atr_f > _PRICE_MAX:
             return "invalid_geometry"
         if atr_f > 0 and dist < MIN_STOP_DIST_ATR_FRAC * atr_f:
             return "atr_frac"
@@ -121,19 +126,24 @@ def forward_outcome(direction: int, entry_price: float,
     entry_f = _exact_f(entry_price)
     exit_f = _exact_f(exit_price)
     if not direction_ok or entry_f is None or exit_f is None \
-            or entry_f <= 0 or exit_f <= 0:
+            or entry_f <= 0 or exit_f <= 0 \
+            or entry_f > _PRICE_MAX or exit_f > _PRICE_MAX:
         return {"move": None, "move_atr": None, "hit": None}
     move = (exit_f - entry_f) * int(direction)
     if not math.isfinite(move):
         return {"move": None, "move_atr": None, "hit": None}
     atr_f = _exact_f(atr)
-    return {
-        "move": round(move, 5),
-        "move_atr": (round(move / atr_f, 4)
-                     if atr_f is not None and atr_f > 0
-                     and math.isfinite(move / atr_f) else None),
-        "hit": move > 0,
-    }
+    # Rounding must not flip the sign fact: a tiny positive
+    # move rounded to 0.0 beside hit=True read downstream
+    # as a sign-mismatched forged outcome (judge5c).
+    move_out = round(move, 5) or move
+    move_atr = None
+    if atr_f is not None and atr_f > 0 \
+            and atr_f <= _PRICE_MAX \
+            and math.isfinite(move / atr_f):
+        move_atr = round(move / atr_f, 4) or (move / atr_f)
+    return {"move": move_out, "move_atr": move_atr,
+            "hit": move > 0}
 
 
 def band_for(confidence: float) -> str:
@@ -270,7 +280,9 @@ def missed_opportunity(*, bar_open: float, bar_close: float,
     close_f = _exact_f(bar_close)
     atr_f = _exact_f(atr)
     if open_f is None or close_f is None or atr_f is None \
-            or open_f <= 0 or close_f <= 0 or atr_f <= 0:
+            or open_f <= 0 or close_f <= 0 or atr_f <= 0 \
+            or open_f > _PRICE_MAX or close_f > _PRICE_MAX \
+            or atr_f > _PRICE_MAX:
         return None
     move = close_f - open_f
     if not math.isfinite(move) \
@@ -281,7 +293,7 @@ def missed_opportunity(*, bar_open: float, bar_close: float,
         return None
     return {
         "direction": 1 if move > 0 else -1,
-        "move": round(move, 5),
-        "move_atr": round(move_atr, 4),
+        "move": round(move, 5) or move,
+        "move_atr": round(move_atr, 4) or move_atr,
         "reason_code": "audit.no_evaluation_on_material_bar",
     }

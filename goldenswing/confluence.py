@@ -48,6 +48,16 @@ def _finite(value, default=None):
     return out if math.isfinite(out) else default
 
 
+def _get(obj, name, default=None):
+    """getattr that never raises: a forged object whose
+    property raises is absent evidence, never a crash into
+    scoring/gating (judge5a)."""
+    try:
+        return getattr(obj, name, default)
+    except Exception:  # noqa: BLE001 - forged property
+        return default
+
+
 def _dir(value) -> int:
     if isinstance(value, bool):
         return 0
@@ -285,12 +295,12 @@ def context_bonuses(cand: Candidate, ctx: EngineContext,
     from each playbook's measured context map (``map_bonuses``), never
     from hand-set priors.
     """
-    outcome = getattr(cand, "outcome", None)
-    signal = getattr(outcome, "signal", None)
+    outcome = _get(cand, "outcome")
+    signal = _get(outcome, "signal")
     if signal is None:
         return 0.0, []
-    return _signal_bonuses(getattr(signal, "index", None),
-                           getattr(signal, "direction", None),
+    return _signal_bonuses(_get(signal, "index"),
+                           _get(signal, "direction"),
                            signal, ctx, cfg)
 
 
@@ -336,11 +346,11 @@ def map_bonuses(cand: Candidate, pb: Playbook,
     earns the map-derived bonus.  This is where session / regime / HTF /
     phase bonuses come from — data, not priors.
     """
-    signal = getattr(getattr(cand, "outcome", None), "signal", None)
+    signal = _get(_get(cand, "outcome"), "signal")
     if signal is None:
         return 0.0, []
-    return _map_bonus_total(pb, ctx, getattr(signal, "index", None),
-                            getattr(signal, "direction", None))
+    return _map_bonus_total(pb, ctx, _get(signal, "index"),
+                            _get(signal, "direction"))
 
 
 # ------------------------------------------------- GOD-CE trap salvage
@@ -428,7 +438,7 @@ def forecast_agreement(signal_index: int, direction: int, table,
     dial, not a gate: disagreement changes nothing.
     """
     notes: list[str] = []
-    scores = getattr(table, "scores", None)
+    scores = _get(table, "scores")
     if not isinstance(scores, dict) or not _dir(direction) \
             or not isinstance(signal_index, numbers.Integral) \
             or isinstance(signal_index, bool) or signal_index < 0:
@@ -449,9 +459,14 @@ def forecast_agreement(signal_index: int, direction: int, table,
         if rank is not None and 0.0 <= rank <= 100.0 \
                 and rank >= 100.0 - top_pct:
             n += 1
-            tag = getattr(hs, "tag", h)
-            if not isinstance(tag, (str, int)) \
-                    or isinstance(tag, bool):
+            tag = _get(hs, "tag", h)
+            if isinstance(tag, str):
+                tag = tag[:64]
+            elif not isinstance(tag, int) \
+                    or isinstance(tag, bool) \
+                    or abs(tag) > 10 ** 9:
+                # A huge-int tag crashed the note's f-string
+                # on the int->str digit limit (judge5a).
                 tag = h
             notes.append(f"forecaster {tag} rank top "
                          f"{max(1.0, 100.0 - rank):.0f}%")
@@ -529,15 +544,14 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     if entry is None or entry <= 0:
         return False, "no-entry-price: entry price not a positive number"
 
-    inv = _finite(getattr(signal, "invalidation", None))
+    inv = _finite(_get(signal, "invalidation"))
     if inv is None or inv <= 0:
         return False, "no-invalidation: signal.invalidation missing"
 
-    d = _dir(getattr(signal, "direction", 0))
+    raw_direction = _get(signal, "direction", 0)
+    d = _dir(raw_direction)
     if not d:
-        return False, ("no-direction: direction="
-                       f"{getattr(signal, 'direction', 0)!r} "
-                       "is not +1/-1")
+        return False, ("no-direction: direction is not +1/-1")
 
     # Re-sanitize at use: a mutated cfg must not disable the
     # gate (NaN cost made every comparison False = pass).
@@ -549,7 +563,7 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
         spread = _finite(spread_px)
         if spread is None or spread <= 0:
             return False, ("corrupt-spread: supplied live spread "
-                           f"{spread_px!r} is not a positive finite "
+                           "is not a positive finite "
                            "number — gate closed, no estimate fallback")
         cost_px = spread
         cost_src = f"live-spread={spread:.2f}"
@@ -570,9 +584,14 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
             f"{2.0 * cost_px:.2f} ({cost_src})")
 
     # Planned TP1 in R, from the signal's own liquidity pools ahead.
-    targets = getattr(signal, "targets", None)
+    targets = _get(signal, "targets")
     if not isinstance(targets, (list, tuple)):
         targets = []
+    elif len(targets) > 1000:
+        # An oversized target list is corrupt: scanning a
+        # prefix could miss the nearer target and pass the
+        # gate on a farther one (judge5a).
+        return False, "corrupt-targets: oversized target list"
     ahead = [v for v in (_finite(t) for t in targets)
              if v is not None and v > 0 and (v - entry) * d > 0]
     if ahead:
@@ -580,7 +599,7 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
         tp1_r = (tp1 - entry) * d / risk
         tp1_src = "nearest-target"
     else:
-        kind = getattr(signal, "kind", "")
+        kind = _get(signal, "kind", "")
         if not isinstance(kind, str):
             kind = ""
         is_fvg = (playbook == "fvg_midline") or ("choch_fvg" in kind)
@@ -691,16 +710,16 @@ class ConfluenceEngine:
               pb: Playbook) -> ScoredCandidate:
         bonus, notes = context_bonuses(cand, ctx, self.cfg)
         mb, mnotes = map_bonuses(cand, pb, ctx)
-        sig = getattr(getattr(cand, "outcome", None), "signal", None)
+        sig = _get(_get(cand, "outcome"), "signal")
         tb, tnotes = trap_bonuses(
-            getattr(sig, "index", None),
-            getattr(sig, "direction", None),
-            getattr(pb, "name", None), ctx, self.cfg)
+            _get(sig, "index"),
+            _get(sig, "direction"),
+            _get(pb, "name"), ctx, self.cfg)
         fb, fnotes = forecast_bonuses(
-            getattr(sig, "index", None),
-            getattr(sig, "direction", None),
-            getattr(ctx, "forecast_table", None), self.cfg)
-        base = _finite(getattr(cand, "base_score", None))
+            _get(sig, "index"),
+            _get(sig, "direction"),
+            _get(ctx, "forecast_table"), self.cfg)
+        base = _finite(_get(cand, "base_score"))
         base = base if base is not None else 0.0
         total = base + bonus + mb + tb + fb
         return ScoredCandidate(
@@ -1081,12 +1100,23 @@ class ConfluenceEngine:
 
     # --------------------------------------------------------------- run
     def run(self, ctx: EngineContext) -> EngineReport:
+        journal_path = _get(self.journal, "path", "")
         rep = EngineReport(
-            journal_path=str(getattr(self.journal, "path", "")))
+            journal_path=journal_path[:4096]
+            if isinstance(journal_path, str) else "")
         scored: dict[str, list[ScoredCandidate]] = {}
-        playbooks = [pb for pb in self.playbooks
-                     if isinstance(getattr(pb, "name", None), str)
-                     and pb.name]
+        # One identity per playbook name: a duplicate name
+        # overwrote scored[name] and the live loop then
+        # extended the same candidates twice — one trade
+        # booked twice (judge5a).  First voice wins.
+        playbooks = []
+        seen_names = set()
+        for pb in self.playbooks:
+            name = _get(pb, "name")
+            if isinstance(name, str) and name \
+                    and name not in seen_names:
+                seen_names.add(name)
+                playbooks.append(pb)
         for pb in playbooks:
             kept: list[ScoredCandidate] = []
             try:
@@ -1172,7 +1202,16 @@ class ConfluenceEngine:
         thr = _finite(threshold)
         if thr is None or not isinstance(outcomes, (list, tuple)):
             return []
-        sound = [o for o in outcomes if _sound_outcome(o)]
+        # The identical outcome object twice is one trade,
+        # never two fills (judge5a).
+        seen_ids = set()
+        sound = []
+        for o in outcomes:
+            if id(o) in seen_ids:
+                continue
+            seen_ids.add(id(o))
+            if _sound_outcome(o):
+                sound.append(o)
         book: list[Outcome] = []
         free_from = -1
         for o in sorted(sound, key=lambda x: int(x.signal.index)):

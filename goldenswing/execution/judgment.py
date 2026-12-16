@@ -78,6 +78,7 @@ from __future__ import annotations
 import math
 import unicodedata
 from dataclasses import dataclass, field
+from itertools import islice as _islice
 
 from .census_reads import (
     CENSUS_READ_NAMES,
@@ -234,11 +235,31 @@ _KNOWN_READ_NAMES = frozenset((
     *CENSUS_READ_NAMES))
 
 
+def _bounded_f(value, lo: float, hi: float):
+    """Exact finite number inside [lo, hi], else absent: a
+    recorded field outside its measurement's own range
+    (1e308 room_r / adr_pct / asymmetry) is corrupt, and
+    journaling it poisons every mean it touches."""
+    out = _exact_f(value)
+    return out if out is not None and lo <= out <= hi else None
+
+
+def _note_text(value, default: str) -> str:
+    """A read's note is plain text or the default: str() of a
+    forged note object crashed the measurement (judge5a)."""
+    if isinstance(value, str) and value.strip():
+        return value[:512]
+    return default
+
+
 def _clean_reads(reads) -> list:
     """Well-formed (name, ±1, note) reads only, first per
     canonical known name: malformed/unknown/duplicate-variant
-    reads are no evidence, never a crash, never a 2nd vote."""
-    if not isinstance(reads, (list, tuple)):
+    reads are no evidence, never a crash, never a 2nd vote.
+    An oversized aggregate is forged outright (the known
+    names bound a real read list to a dozen) — no evidence,
+    never a scan that misses a late dissent."""
+    if not isinstance(reads, (list, tuple)) or len(reads) > 256:
         return []
     out, seen = [], set()
     for r in reads:
@@ -257,6 +278,15 @@ def _clean_reads(reads) -> list:
         out.append((name, d, note[:512] if isinstance(note, str)
                     else ""))
     return out
+
+
+def _islice_items(value):
+    # Bounded scan without materialising a huge container
+    # first (list(value.items())[:1000] copied it whole).
+    try:
+        return list(_islice(value.items(), 1000))
+    except Exception:  # noqa: BLE001 - forged mapping: absent
+        return []
 
 
 def _deep(value, _depth=0, _seen=None):
@@ -281,7 +311,7 @@ def _deep(value, _depth=0, _seen=None):
             return {}
         _seen = _seen | {id(value)}
         out = {}
-        for k, v in list(value.items())[:1000]:
+        for k, v in _islice_items(value):
             if not isinstance(k, str):
                 continue
             # Sanitised-key collision ("a\\x00b" vs "ab", or a
@@ -296,7 +326,7 @@ def _deep(value, _depth=0, _seen=None):
             return []
         _seen = _seen | {id(value)}
         return [_deep(v, _depth + 1, _seen)
-                for v in list(value)[:1000]]
+                for v in _islice(value, 1000)]
     return None
 
 
@@ -305,7 +335,7 @@ def _clean_chart_reads(chart_reads) -> dict:
     whose to_dict raises / returns junk is absent evidence,
     never a crash and never an unjournalable record."""
     out = {}
-    for tf, read in _dict(chart_reads).items():
+    for tf, read in _islice(_dict(chart_reads).items(), 64):
         if not isinstance(tf, str) or not tf.strip():
             continue
         try:
@@ -314,7 +344,14 @@ def _clean_chart_reads(chart_reads) -> dict:
         except Exception:  # noqa: BLE001, S112 - forged read
             continue
         if isinstance(plain, dict):
-            out[tf.strip()[:16]] = _deep(plain)
+            # One identity per clock: " d1 " / "D1" / a
+            # truncation twin are the same TF — first voice
+            # wins, never a silent overwrite (judge5a).
+            canon = _canon_label(tf).upper()
+            key = canon if canon in _ALL_TFS \
+                else tf.strip()[:16]
+            if key not in out:
+                out[key] = _deep(plain)
     return out
 
 
@@ -342,18 +379,21 @@ def _parse_regime_label(label) -> dict:
     there; absent parts stay None — never guessed."""
     out = {"direction": None, "structure": None,
            "volatility": None, "phase": None, "session": None}
-    if not label:
+    if not isinstance(label, str) or not label:
+        # str() of a forged label object crashed the
+        # measurement; a non-string label is absent.
         return out
-    parts = str(label).split("/")
+    parts = label[:256].split("/")
     for key, part in zip(out, parts):
-        out[key] = part or None
+        out[key] = part[:64] or None
     return out
 
 
 def _structure_class(regime: dict, inferred: dict) -> str:
     structure = regime.get("structure") \
         or (inferred or {}).get("regime") or ""
-    structure = str(structure).lower()
+    structure = structure.lower() \
+        if isinstance(structure, str) else ""
     if structure in ("clean_trend", "breakout", "trend"):
         return "trend"
     if structure in ("range", "compression", "choppy",
@@ -412,7 +452,8 @@ def _tf_agreement_votes(tf_agreement, majority: int,
 
     def _side(key):
         vals = tf_agreement.get(key)
-        if not isinstance(vals, (list, tuple, set)):
+        if not isinstance(vals, (list, tuple, set)) \
+                or len(vals) > 64:
             return None
         out = set()
         for v in vals:
@@ -464,7 +505,7 @@ def _confluence_votes(confluence, direction: int) -> int:
         raw = conf.get(key)
         if raw is None:
             return set()
-        if not isinstance(raw, (list, tuple)):
+        if not isinstance(raw, (list, tuple)) or len(raw) > 256:
             return None
         out = set()
         for a in raw:
@@ -477,6 +518,12 @@ def _confluence_votes(confluence, direction: int) -> int:
     pieces = _pieces_of("pieces")
     against_set = _pieces_of("against")
     if pieces is None or against_set is None:
+        return 0
+    if pieces & against_set:
+        # A piece stated on BOTH sides is a contradictory
+        # aggregate (the producers emit disjoint sets by
+        # construction): double-counted, it voted through
+        # its own opposition (judge5a).
         return 0
     if pieces:
         if score is not None and int(score) != len(pieces):
@@ -637,7 +684,7 @@ class DecisionStructure:
                                   "absent"),
             "displacement_direction": _direction(
                 self.displacement_direction),
-            "displacement_atr": _exact_f(self.displacement_atr),
+            "displacement_atr": _bounded_f(self.displacement_atr, 0.0, 1e4),
             "acceptance": _enum(self.acceptance, _ACC, "absent"),
             "acceptance_direction": _direction(
                 self.acceptance_direction),
@@ -652,19 +699,19 @@ class DecisionStructure:
                                     "absent"),
             "follow_through_direction": _direction(
                 self.follow_through_direction),
-            "retracement_frac": _exact_f(self.retracement_frac),
+            "retracement_frac": _bounded_f(self.retracement_frac, 0.0, 100.0),
             "phase": _enum(self.phase, _PHASES, "unknown"),
             "bias_d1": _bias(self.bias_d1),
             "bias_h4": _bias(self.bias_h4),
-            "asymmetry_total": _exact_f(self.asymmetry_total),
-            "asymmetry_floor": _exact_f(self.asymmetry_floor),
+            "asymmetry_total": _bounded_f(self.asymmetry_total, -1e6, 1e6),
+            "asymmetry_floor": _bounded_f(self.asymmetry_floor, -1e6, 1e6),
             "asymmetry_flipped": self.asymmetry_flipped is True,
-            "room_r": _exact_f(self.room_r),
+            "room_r": _bounded_f(self.room_r, -1000.0, 1000.0),
             "session": _word_or_none(self.session),
-            "adr_pct": _exact_f(self.adr_pct),
-            "entry_level": _exact_f(self.entry_level),
-            "stop_level": _exact_f(self.stop_level),
-            "target_level": _exact_f(self.target_level),
+            "adr_pct": _bounded_f(self.adr_pct, 0.0, 10000.0),
+            "entry_level": _price_f(self.entry_level),
+            "stop_level": _price_f(self.stop_level),
+            "target_level": _price_f(self.target_level),
             "chart": {"tf": _word_or_none(self.chart_tf),
                       "bars": _deep(self.bars)
                       if isinstance(self.bars, list) else []},
@@ -867,7 +914,10 @@ def measure_decision_structure(*, candidate: dict,
     # no chart, never invented.
     structure.chart_tf = chart_tf
     structure.bars = _chart_bars(entry_frame)
-    if entry is not None and stop is not None and stop_dist:
+    if _geometry_ok(_price_f(entry), _price_f(stop), direction):
+        # Corrupt geometry (negative/huge prices, stop on the
+        # profit side, no direction) is no trade to judge —
+        # the reaction organ never measures it (judge5a).
         reaction = _measure_reaction(
             entry_frame, entry=entry, stop=stop,
             direction=direction)
@@ -1006,8 +1056,8 @@ def measure_decision_structure(*, candidate: dict,
     if majority and _tf_agreement_votes(
             tf_agreement, majority, direction):
         reads.append(("tf_agreement", majority,
-                      str(tf_agreement.get("note") or
-                          "TF majority agrees")))
+                      _note_text(tf_agreement.get("note"),
+                                 "TF majority agrees")))
     # A majority with the HTFs all absent does not vote (see
     # _tf_agreement_votes): the agreement still rides the
     # structure for the journal, but no read joins `reads` —
@@ -1016,8 +1066,8 @@ def measure_decision_structure(*, candidate: dict,
     conf_dir = _confluence_votes(confluence, direction)
     if conf_dir:
         reads.append(("confluence", conf_dir,
-                      str(confluence.get("note") or
-                          "confluence votes")))
+                      _note_text(confluence.get("note"),
+                                 "confluence votes")))
     # Census evidence: the wired census snapshot netted by
     # measurement (execution/census_reads.py).  No family
     # currently earns a read (premium/discount + named-candle
@@ -1173,18 +1223,18 @@ def verdict_from_structure(structure: DecisionStructure,
                               "absent"),
         "displacement_direction": _direction(
             structure.displacement_direction),
-        "displacement_atr": _exact_f(structure.displacement_atr),
+        "displacement_atr": _bounded_f(structure.displacement_atr, 0.0, 1e4),
         "acceptance": _enum(structure.acceptance, _ACC,
                             "absent"),
         "follow_through": _enum(structure.follow_through, _FT,
                                 "absent"),
-        "retracement_frac": _exact_f(structure.retracement_frac),
+        "retracement_frac": _bounded_f(structure.retracement_frac, 0.0, 100.0),
         "session": _word_or_none(structure.session),
-        "adr_pct": _exact_f(structure.adr_pct),
-        "asymmetry_total": _exact_f(structure.asymmetry_total),
-        "asymmetry_floor": _exact_f(structure.asymmetry_floor),
+        "adr_pct": _bounded_f(structure.adr_pct, 0.0, 10000.0),
+        "asymmetry_total": _bounded_f(structure.asymmetry_total, -1e6, 1e6),
+        "asymmetry_floor": _bounded_f(structure.asymmetry_floor, -1e6, 1e6),
         "asymmetry_flipped": structure.asymmetry_flipped is True,
-        "room_r": _exact_f(structure.room_r),
+        "room_r": _bounded_f(structure.room_r, -1000.0, 1000.0),
     }
     if isinstance(structure.situation, dict) \
             and structure.situation:
@@ -1198,20 +1248,38 @@ def verdict_from_structure(structure: DecisionStructure,
         # verdict's top level sees which relationships were
         # used / ignored / irrelevant without digging.
         mc = structure.market_context
+        # Sanitised like every other journaled block: raw
+        # copies aliased the caller's dict (mutation rewrote
+        # a verdict already made), carried NaN/huge ints into
+        # the journal, and str() of a forged htf crashed the
+        # verdict (judge5a).
+        def _pair(u):
+            htf = u.get("htf")
+            ltf = u.get("ltf")
+            if isinstance(htf, str) and isinstance(ltf, str):
+                return f"{htf[:16]}->{ltf[:16]}"
+            return None
+
         market_state["market_context"] = {
-            "version": mc.get("version"),
-            "situation_id": mc.get("situation_id"),
-            "as_of": mc.get("as_of"),
-            "tf_agreement_source": mc.get("tf_agreement_source"),
-            "confluence_source": mc.get("confluence_source"),
-            "bias_d1_source": mc.get("bias_d1_source"),
-            "bias_h4_source": mc.get("bias_h4_source"),
-            **{status: [f"{u.get('htf')}->{u.get('ltf')}"
-                         for u in (mc.get("use")
-                                   if isinstance(mc.get("use"),
-                                                 list) else [])
-                         if isinstance(u, dict)
-                         and u.get("status") == status]
+            "version": _deep(mc.get("version")),
+            "situation_id": _deep(mc.get("situation_id")),
+            "as_of": _deep(mc.get("as_of")),
+            "tf_agreement_source": _word_or_none(
+                mc.get("tf_agreement_source")),
+            "confluence_source": _word_or_none(
+                mc.get("confluence_source")),
+            "bias_d1_source": _word_or_none(
+                mc.get("bias_d1_source")),
+            "bias_h4_source": _word_or_none(
+                mc.get("bias_h4_source")),
+            **{status: [p for p in (
+                    _pair(u) for u in _islice(
+                        mc.get("use")
+                        if isinstance(mc.get("use"), list)
+                        else [], 256)
+                    if isinstance(u, dict)
+                    and u.get("status") == status)
+                if p is not None]
                for status in ("used", "ignored", "irrelevant")},
         }
     # The D1+H4 anchor (gs-core v0.3 port): always on the
@@ -1358,7 +1426,9 @@ def verdict_from_structure(structure: DecisionStructure,
     expected_r = None
     expected_r_basis = ("absent — no target or room measured; "
                         "not a calibrated expectation")
-    _target = _exact_f(structure.target_level)
+    _target = _price_f(structure.target_level)
+    # Room feeds expected_r through the 20R cap (judgment4
+    # pin); only its recorded form is bounded (judge5a).
     _room = _exact_f(structure.room_r)
     _raw_r = None
     if _target is not None and _target > 0 and stop_dist \
@@ -1539,6 +1609,8 @@ def evaluate_judgment(*, candidate: dict, decision: dict | None,
     floor_result = _dict(_dict(decision).get("floor_result"))
     if floor_result:
         verdict["floor_result"] = {
-            "floor": _f(floor_result.get("floor")),
-            "total": _f(floor_result.get("total"))}
+            "floor": _bounded_f(floor_result.get("floor"),
+                                -1e6, 1e6),
+            "total": _bounded_f(floor_result.get("total"),
+                                -1e6, 1e6)}
     return verdict

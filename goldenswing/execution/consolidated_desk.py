@@ -160,15 +160,39 @@ def _agg_consistent(closed, wins, sum_r) -> bool:
 _IDENTITY_MAX = 512
 
 
+#: Cyrillic/Greek glyphs that render as Latin letters: a
+#: homoglyph spelling ("R\\u0415D", "q\\u043c_m5") is the same
+#: word a reader sees, so it is the same identity/zone here
+#: (judge5b: homoglyph RED demoted to opposing_unknown MEDIUM
+#: and superseded a HIGH active it should have held against).
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0406": "I",
+    "\u0408": "J", "\u0405": "S",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c5": "u", "\u03c7": "x", "\u03ba": "k", "\u03bd": "v",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z",
+})
+
+
 def _canon_label(v) -> str:
     """One identity for a label's spellings: NFKC (fullwidth
     ＲＥＤ = RED), zero-width/format and combining marks
-    stripped, casefolded, punctuation/spacing dropped
+    stripped, homoglyphs folded to the Latin letter they
+    render as, casefolded, punctuation/spacing dropped
     ("R E D", "RED.", "RED\\u200b" are all RED; "QM_M5\\u200b"
     is qm_m5 — intel5c variant demotion/identity dodge)."""
     if not isinstance(v, str):
         return ""
-    text = unicodedata.normalize("NFKD", v)
+    text = unicodedata.normalize("NFKD", v).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -509,6 +533,13 @@ class DeskProposal:
             # Sub-tick stop: sizing divides by this distance and
             # mints an astronomical size (size4 slice B).
             return "stop is sub-tick from entry (degenerate R)"
+        if self.risk_distance > float(self.entry) * 0.5:
+            # A stop over half the entry price away is corrupt
+            # geometry, not protection (judge5b: entry 4300 /
+            # stop 1 / tp 8600 proposed; the desks' own
+            # _build_plan already refuses risk > 50% of price).
+            # Its overlap band also swallowed every active.
+            return "stop is implausibly far from entry (degenerate R)"
         if self._spread_f() is not None \
                 and self._spread_f() > self.risk_distance:
             # A spread wider than the whole risk distance is
@@ -887,7 +918,7 @@ class OpportunityLedger:
                 # Our own record of a degenerate proposal: the
                 # decision counts, the geometry stays absent.
                 proposal = DeskProposal(
-                    playbook=_label(playbook), direction=0,
+                    playbook=_label(_identity(playbook)), direction=0,
                     entry=0.0, stop=0.0, tp1=None,
                     session=_session(rec.get("session")))
             else:
@@ -905,7 +936,7 @@ class OpportunityLedger:
                         and (tp1_px - entry_px) * direction <= 0):
                     raise ValueError("wrong-side restored geometry")
                 proposal = DeskProposal(
-                    playbook=_label(playbook),
+                    playbook=_label(_identity(playbook)),
                     direction=int(direction),
                     entry=entry_px, stop=stop_px, tp1=tp1_px,
                     session=_session(rec.get("session")))
@@ -944,7 +975,7 @@ class OpportunityLedger:
             r = _fin(rec.get("r"))
             if result == "unknown":
                 outcome = TradeOutcome(
-                    _label(playbook), risk_class, 0.0, "unknown",
+                    _label(_identity(playbook)), risk_class, 0.0, "unknown",
                     _session(rec.get("session")))
             elif r is None or abs(r) > _R_MAX:
                 raise ValueError("unreadable r in restored outcome")
@@ -954,7 +985,7 @@ class OpportunityLedger:
                 if result is not None and result != derived:
                     raise ValueError("inconsistent restored outcome")
                 outcome = TradeOutcome(
-                    _label(playbook), risk_class, r, derived,
+                    _label(_identity(playbook)), risk_class, r, derived,
                     _session(rec.get("session")))
             if oid:
                 self._seen_outcome_ids.add(oid)
@@ -1190,9 +1221,14 @@ class OpportunityLedger:
     REVIEW_BAR_CAP = 500_000
 
     def _reviewable(self):
+        # An entry with no readable ts (restored unknown-ts is
+        # stamped +inf, "never judgeable") earns no verdict on
+        # EITHER review path (judge5b: review_missed judged it
+        # MISSED against bars that may predate it).
         return [e for e in self._entries
                 if not e.reviewed and e.decision in (
                     "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST")
+                and _fin(e.ts) is not None
                 and isinstance(e.proposal, DeskProposal)
                 and not e.proposal.degenerate_reason()
                 and e.proposal.tp1 is not None]
@@ -1225,8 +1261,11 @@ class OpportunityLedger:
             return []
         hs = highs if isinstance(highs, (list, tuple)) else ()
         ls = lows if isinstance(lows, (list, tuple)) else ()
+        # Bars live in the executor price envelope: a 1e9 high
+        # is corrupt evidence, not a TP1 touch (judge5b).
         finite = [(float(hi), float(lo)) for hi, lo in zip(hs, ls)
-                  if _pos(hi) is not None and _pos(lo) is not None
+                  if _geo_pos(hi) is not None
+                  and _geo_pos(lo) is not None
                   and hi >= lo][-self.REVIEW_BAR_CAP:]
         if not finite:
             return []  # corrupt bars earn no verdict
@@ -1300,8 +1339,8 @@ class OpportunityLedger:
             if not isinstance(row, (list, tuple)) or len(row) != 3:
                 continue
             ts, hi, lo = row
-            if _fin(ts) is None or _pos(hi) is None \
-                    or _pos(lo) is None or hi < lo:
+            if _fin(ts) is None or _geo_pos(hi) is None \
+                    or _geo_pos(lo) is None or hi < lo:
                 continue
             rows.append((float(ts), float(hi), float(lo)))
         # Duplicate timestamps are contradictory evidence for
@@ -1839,6 +1878,11 @@ class TradeLifecycle:
         self.state = "START"
         self.notifications: list[LifecycleNotification] = []
         self._outcome_recorded = False
+        # An outcome books only once the trade reached
+        # CONFIRMED (the fill advance may be swallowed from
+        # there): a START/SETUP close is a cancellation, and
+        # its stray r manufactured a closed win (judge5b).
+        self._outcome_eligible = False
 
     def advance(self, event: str,
                 r: float | None = None) -> LifecycleNotification:
@@ -1861,7 +1905,7 @@ class TradeLifecycle:
             # still records the outcome, exactly once (desk lane:
             # close-then-late-r lost the outcome entirely).
             if nxt == "CLOSED" and r_ok \
-                    and self._proposed \
+                    and self._proposed and self._outcome_eligible \
                     and not self._outcome_recorded \
                     and self._ledger is not None:
                 self._outcome_recorded = True
@@ -1877,6 +1921,9 @@ class TradeLifecycle:
                 f"lifecycle: cannot go {self.state} -> {nxt} "
                 f"(allowed: {allowed})")
         self.state = nxt
+        if nxt in ("CONFIRMED", "ACTIVATED", "TP1",
+                   "BREAKEVEN", "TP2"):
+            self._outcome_eligible = True
         text = (
             f"GOLD · {'BUY' if self.proposal.direction == 1 else 'SELL' if self.proposal.direction == -1 else 'UNKNOWN'} "
             f"— {self.risk_class} RISK — "
@@ -1887,7 +1934,7 @@ class TradeLifecycle:
             self.risk_class)
         self.notifications.append(note)
         if nxt == "CLOSED" and self._ledger is not None \
-                and self._proposed \
+                and self._proposed and self._outcome_eligible \
                 and r_ok and not self._outcome_recorded:
             self._outcome_recorded = True
             self._ledger.record_outcome(
@@ -1991,6 +2038,20 @@ class SetupLifecycle:
                              "loss side")
         if float(ob_bottom) >= float(ob_top):
             raise ValueError("setup OB is inverted")
+        if (float(invalidation) - float(broker_stop)) * d < 0:
+            # Beyond the broker stop the invalidation close can
+            # never trigger first — corrupt, not structural
+            # (same rule DeskProposal carries, judge5b).
+            raise ValueError(
+                "setup invalidation is beyond the broker stop")
+        _band_lo = min(float(entry), float(invalidation))
+        _band_hi = max(float(entry), float(invalidation))
+        if float(ob_top) < _band_lo or float(ob_bottom) > _band_hi:
+            # An OB disjoint from the entry/invalidation band
+            # is not this setup's block (judge5b: OB at 1-2
+            # under a 4300 setup still candidated).
+            raise ValueError(
+                "setup OB does not overlap the entry band")
         _risk = (float(entry) - float(broker_stop)) * d
         if _risk < float(entry) * _STOP_REL_MIN:
             # Sub-tick stop: R divides by this distance, so an

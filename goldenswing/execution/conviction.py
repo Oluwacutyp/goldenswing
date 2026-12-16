@@ -179,9 +179,16 @@ def conviction_for(playbook: str, session: str,
     if type(playbook) is not str or type(session) is not str \
             or type(regime) is not str:
         return None
+    if max(len(playbook), len(session), len(regime)) > 128:
+        # A huge cell name is no cell: it rode the returned
+        # record verbatim into journals (judge5a).
+        return None
     if not isinstance(CALIBRATION, dict):
         return None
-    entry = CALIBRATION.get(playbook)
+    try:
+        entry = CALIBRATION.get(playbook)
+    except Exception:  # noqa: BLE001 - forged table: absent
+        return None
     if not isinstance(entry, (list, tuple)) or len(entry) != 3:
         return None
     cells, session_marg, overall = entry
@@ -190,8 +197,12 @@ def conviction_for(playbook: str, session: str,
         return None
     cell = (session, regime)
     overall_row = _cell_row(overall)
-    for source, row in (("measured", cells.get(cell)),
-                        ("session", session_marg.get(session))):
+    try:
+        rows = (("measured", cells.get(cell)),
+                ("session", session_marg.get(session)))
+    except Exception:  # noqa: BLE001 - forged table: absent
+        return None
+    for source, row in rows:
         parsed = _cell_row(row)
         # Forged aggregate: a cell claiming more samples
         # than the playbook overall is not a measurement.
@@ -519,6 +530,13 @@ def _measured_row(table, score: float):
     table, never a crash or a fabricated calibration."""
     if not isinstance(table, dict):
         return None
+    try:
+        return _measured_row_inner(table, score)
+    except Exception:  # noqa: BLE001 - forged table: absent
+        return None
+
+
+def _measured_row_inner(table, score: float):
     edges = table.get("edges")
     if not isinstance(edges, (list, tuple)) or len(edges) != 3:
         return None
@@ -549,6 +567,31 @@ def _measured_row(table, score: float):
     table_n = _count(table.get("n"))
     if table_n is None or n > table_n or overall_win <= 0 \
             or abs(mult - conv / overall_win) > 0.02:
+        return None
+    # Shrinkage consistency (judge5a): conv is the bin win
+    # rate pulled toward the overall — it can never leave
+    # the [win, overall] interval (flat tables sit exactly
+    # on overall).  A forged conv 0.99 over a 0.10 bin win
+    # passed the mult check alone and calibrated live.
+    win = _bounded(row.get("win"), 0.0, 1.0)
+    if win is None:
+        return None
+    lo, hi = min(win, overall_win), max(win, overall_win)
+    if not lo - 0.01 <= conv <= hi + 0.01:
+        return None
+    # Every quartile bin present and counted, and the bins
+    # together cannot hold more setups than were measured.
+    total_n = 0
+    for q in ("Q1", "Q2", "Q3", "Q4"):
+        qrow = bins.get(q)
+        if not isinstance(qrow, dict):
+            return None
+        qn = _count(qrow.get("n"))
+        if qn is None or _bounded(qrow.get("win"), 0.0, 1.0) \
+                is None:
+            return None
+        total_n += qn
+    if total_n > table_n:
         return None
     return label, n, conv, mult, status.strip(), overall_win
 
@@ -585,8 +628,11 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     if score is None:
         return None
     calibrated = type(mode) is str and mode == "calibrated"
-    table = MEASURED_TABLES.get(playbook) \
-        if isinstance(MEASURED_TABLES, dict) else None
+    try:
+        table = MEASURED_TABLES.get(playbook) \
+            if isinstance(MEASURED_TABLES, dict) else None
+    except Exception:  # noqa: BLE001 - forged table: absent
+        table = None
     parsed = _measured_row(table, score)
     if parsed is None:
         return ConvictionResult(

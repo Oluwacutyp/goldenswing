@@ -252,12 +252,21 @@ class ThesisConfig:
                     f"thesis config {name} {v!r} is not in range")
         _bad("ttl_hours", self.ttl_hours, 0.0, 24.0 * 366,
              open_lo=True)
-        _bad("min_margin", self.min_margin, 0.0, 1.0)
+        _bad("min_margin", self.min_margin, 0.0, 1.0,
+             open_lo=True)
         _bad("switch_margin", self.switch_margin, 0.0, 1.0)
         _bad("heartbeat_seconds", self.heartbeat_seconds, 0.0,
              7 * 86400.0)
-        _bad("weaken_drop", self.weaken_drop, 0.0, 1.0)
+        _bad("weaken_drop", self.weaken_drop, 0.0, 1.0,
+             open_lo=True)
         _bad("recover_band", self.recover_band, 0.0, 1.0)
+        # A zero margin/drop gate is no gate, and a recover
+        # band at/above the weaken drop oscillates the thesis
+        # weakened<->intact on the same probability (judge5c).
+        if _fin(self.recover_band) >= _fin(self.weaken_drop):
+            raise ValueError(
+                "thesis config recover_band must be below "
+                "weaken_drop")
         if _count(self.range_challenge_limit) is None:
             raise ValueError(
                 "thesis config range_challenge_limit "
@@ -450,26 +459,40 @@ def assess_market(*, context: dict | None,
 
     _NEG_BEFORE = {"no", "not", "never", "without", "isnt",
                    "dont", "non", "none", "lack", "lacking",
-                   "absent", "missing"}
+                   "absent", "missing", "fails", "failed"}
     _NEG_AFTER = {"absent", "missing", "none", "ruled",
-                  "denied", "lacking"}
+                  "denied", "lacking", "not", "never", "isnt",
+                  "fails", "failed"}
 
     def _funded(text, stems):
         """The first un-negated needle stem in text, or
         None.  ``stems`` are token prefixes; a ("risk",
         "off") pair is handled by the caller as one stem
-        "riskoff" over the joined tokens."""
-        toks = _tokens(text)
-        for i, tok in enumerate(toks):
-            for stem in stems:
-                if not tok.startswith(stem):
-                    continue
-                before = toks[max(0, i - 3):i]
-                after = toks[i + 1:i + 4]
-                if any(t in _NEG_BEFORE for t in before) \
-                        or any(t in _NEG_AFTER for t in after):
-                    return None
-                return stem
+        "riskoff" over the joined tokens.  Negation AFTER
+        the needle ("divergence not present", "confirmation
+        fails to appear", "in no way present") negates just
+        as negation before it does, at clause scope: a
+        negated occurrence never funds, and never blocks a
+        later honest occurrence in another clause
+        (judge5c)."""
+        for clause in re.split(r"[.;:!?]|\bbut\b|\bhowever\b",
+                               text):
+            toks = _tokens(clause)
+            for i, tok in enumerate(toks):
+                for stem in stems:
+                    if not tok.startswith(stem):
+                        continue
+                    before = toks[max(0, i - 6):i]
+                    after = toks[i + 1:i + 5]
+                    negated = (
+                        any(t in _NEG_BEFORE for t in before)
+                        or any(t in _NEG_AFTER for t in after)
+                        or any(t == "no" and j + 1 < len(after)
+                               and after[j + 1] in (
+                                   "way", "longer")
+                               for j, t in enumerate(after)))
+                    if not negated:
+                        return stem
         return None
 
     smt_stem = _funded(smt, ("diverg", "confirm")) if smt \
@@ -503,9 +526,12 @@ def assess_market(*, context: dict | None,
     q_short = counts["qualified_short"]
     total_ev = ev_long + ev_short
     if total_ev >= 3:
-        evidence_lines += 1
         skew = (ev_long - ev_short) / total_ev
         if abs(skew) >= 0.2:
+            # Only funding flow is evidence: a balanced
+            # 50/50 flow inflated evidence_quality with no
+            # directional information (judge5c).
+            evidence_lines += 1
             side = "bullish" if skew > 0 else "bearish"
             _fund(scores, why, side, 0.25 * abs(skew) * 2,
                   f"candidate flow skews {side} "
@@ -517,9 +543,9 @@ def assess_market(*, context: dict | None,
         counts["qualified_long"] = counts["qualified_short"] = 0
     total_q = q_long + q_short
     if total_q >= 1:
-        evidence_lines += 1
         qskew = (q_long - q_short) / max(total_q, 1)
         if qskew:
+            evidence_lines += 1
             side = "bullish" if qskew > 0 else "bearish"
             _fund(scores, why, side, 0.5 * abs(qskew),
                   f"qualified flow skews {side} "
@@ -737,15 +763,17 @@ def build_plan(*, assessment: dict, candidate: dict | None,
     if winner not in _expect \
             or direction not in _expect.get(winner, ()):
         winner, direction = None, 0
-    conds = assessment.get("invalidation")
     plan: dict = {
         "direction": direction,
         "entry_conditions": list(
             _ENTRY_CONDITIONS.get(winner or "", [])),
-        "invalidation": [c["text"][:256] for c in
-                         conds if isinstance(conds, list)
-                         and isinstance(c, dict)
-                         and isinstance(c.get("text"), str)],
+        # The plan's invalidation is the winner's canonical
+        # set, never assessment-supplied text: a forged
+        # assessment seeded a plan whose invalidation read
+        # "never" x100 (judge5c).
+        "invalidation": [c["text"] for c in
+                         _invalidation_for(winner, direction)]
+        if winner else [],
         "entry": None, "invalidation_price": None, "target": None,
         "execution_method": "per playbook intent",
         "management_horizon": "standard_v1",
@@ -855,6 +883,19 @@ def _valid_assessment(a) -> bool:
     for key in ("analytical_confidence", "evidence_quality"):
         if a.get(key) is not None and _prob(a.get(key)) is None:
             return False
+    # Scenario rows are ranked: an unsorted set quoted the
+    # wrong scenario's why as the thesis reason (judge5c).
+    row_ps = [_prob(r.get("p")) for r in rows]
+    if any(row_ps[i] < row_ps[i + 1] - 0.001
+           for i in range(len(row_ps) - 1)):
+        return False
+    # Confidence is bounded by margin + evidence lines
+    # (assess_market's own formula, 9 lines max): a forged
+    # 1.0/1.0 on a thin margin is zero-evidence certainty.
+    _conf = _prob(a.get("analytical_confidence"))
+    if _conf is not None and _conf > min(
+            1.0, 0.25 + 0.6 * margin + 0.05 * 9) + 0.001:
+        return False
     conds = a.get("invalidation")
     if not isinstance(conds, list) or not conds \
             or len(conds) > 16 or any(
@@ -1011,7 +1052,8 @@ class ThesisKeeper:
         if _count(seq) is None:
             gap(f"'seq' is not a bounded count (got {seq!r})")
 
-        def check_child(child, parent_id, parent_dir, where):
+        def check_child(child, parent_id, parent_dir, where,
+                        lo=None, hi=None, max_version=None):
             if not isinstance(child, dict):
                 gap(f"{where} is not a record")
             if child.get("thesis_id") != parent_id:
@@ -1023,8 +1065,16 @@ class ThesisKeeper:
                 gap(f"{where} direction disagrees with its thesis")
             if _candidate_geometry(child) is None:
                 gap(f"{where} geometry is unreadable")
-            if _epoch(child.get("registered_ts")) is None:
+            _reg = _epoch(child.get("registered_ts"))
+            if _reg is None or (lo is not None and _reg < lo) \
+                    or (hi is not None and _reg > hi):
                 gap(f"{where} registered_ts is unreadable")
+            _tv = child.get("thesis_version")
+            if _tv is not None and (_count(_tv) is None
+                                    or _tv < 1
+                                    or (max_version is not None
+                                        and _tv > max_version)):
+                gap(f"{where} thesis_version is unreadable")
 
         def check_thesis(t, where, statuses):
             if not isinstance(t, dict):
@@ -1059,6 +1109,19 @@ class ThesisKeeper:
                                 _epoch(t.get("updated_ts")))
             if created is None or updated is None or updated < created:
                 gap(f"{where} timestamps are unreadable")
+            # An active thesis carrying a close stamp, or a
+            # closed thesis whose close precedes its last
+            # update, is a forged lifecycle (judge5c).
+            _closed_ts = _epoch(t.get("closed_ts"))
+            if t.get("status") == "active":
+                if t.get("closed_ts") is not None:
+                    gap(f"{where} active thesis carries "
+                        "closed_ts")
+                _bound = updated
+            else:
+                if _closed_ts is None or _closed_ts < updated:
+                    gap(f"{where} closed_ts is unreadable")
+                _bound = _closed_ts
             if t.get("state") not in ("intact", "weakened"):
                 gap(f"{where} state is {t.get('state')!r}")
             if _count(t.get("version")) is None \
@@ -1138,7 +1201,11 @@ class ThesisKeeper:
             _child_keys = set()
             for i, child in enumerate(children):
                 check_child(child, tid, direction,
-                            f"{where} child #{i}")
+                            f"{where} child #{i}",
+                            lo=created,
+                            hi=(_bound if t.get("status")
+                                != "active" else None),
+                            max_version=t["version"])
                 _ck = (child.get("playbook"),
                        child.get("direction"),
                        child.get("entry"), child.get("stop"))
@@ -1155,6 +1222,15 @@ class ThesisKeeper:
                     or _count(r.get("version")) is None
                     for r in revisions):
                 gap(f"{where} 'revisions' is not a list of records")
+            _rev_ts = [float(r["ts"]) for r in revisions]
+            if any(ts < created or ts > _bound
+                   for ts in _rev_ts) \
+                    or _rev_ts != sorted(_rev_ts) \
+                    or any(r["version"] < 1
+                           or r["version"] > t["version"]
+                           for r in revisions):
+                gap(f"{where} revisions contradict the "
+                    "thesis lifecycle")
             standing = t.get("standing")
             if not isinstance(standing, dict):
                 gap(f"{where} 'standing' is not a record")
@@ -1176,6 +1252,20 @@ class ThesisKeeper:
             if standing.get("regime") is not None and \
                     not _word(standing.get("regime"), 256):
                 gap(f"{where} standing regime is unreadable")
+            if isinstance(scen, dict) \
+                    and len(scen) == len(SCENARIOS):
+                _ranked = sorted(scen.values(), reverse=True)
+                _winner = standing.get("winner")
+                if _winner is not None and scen[_winner] \
+                        < _ranked[0] - 0.002:
+                    gap(f"{where} standing winner contradicts "
+                        "standing scenarios")
+                _margin = _prob(standing.get("margin"))
+                if _margin is not None and abs(
+                        _margin - (_ranked[0] - _ranked[1])) \
+                        > 0.002:
+                    gap(f"{where} standing margin contradicts "
+                        "standing scenarios")
             _peak, _stand_p = (_prob(t.get("peak_p")),
                                _prob(t.get("standing_p")))
             if _peak is not None and _stand_p is not None \
@@ -1193,6 +1283,8 @@ class ThesisKeeper:
                     and _sup.startswith("thesis-")
                     and _sup[7:].isdigit()):
                 gap(f"{where} supersedes is unreadable")
+            if _sup is not None and _sup == tid:
+                gap(f"{where} supersedes itself")
             _against = t.get("against_direction")
             _exp_against = -direction if scenario == "reversal" \
                 else 0
@@ -1245,6 +1337,20 @@ class ThesisKeeper:
                 gap(f"history thesis #{i} closed_ts is unreadable")
         if len(ids) != len(set(ids)):
             gap("duplicate thesis ids")
+        # Lineage pointers name a CLOSED predecessor in this
+        # snapshot: a dangling supersedes/pending pointer is
+        # forged lineage (judge5c).
+        _history_ids = {t.get("id") for t in history}
+        _all_theses = ([active] if active is not None else []) \
+            + list(history)
+        for _t in _all_theses:
+            if _t.get("supersedes") is not None \
+                    and _t["supersedes"] not in _history_ids:
+                gap("supersedes names no closed thesis")
+        _pending = state.get("pending_supersedes")
+        if _pending is not None \
+                and _pending not in _history_ids:
+            gap("'pending_supersedes' names no closed thesis")
         # seq must cover every issued id, else the next thesis
         # reuses an id (restore collision).
         if ids and int(seq) < max(int(i[7:]) for i in ids):
@@ -1275,11 +1381,32 @@ class ThesisKeeper:
                 for o in orphans if isinstance(o, dict)}
             if len(_orphan_dirs) > 1:
                 gap("orphans span multiple directions")
+            _parent = next(
+                (t for t in history
+                 if t.get("id") == close.get("thesis_id")),
+                None)
+            if _parent is None \
+                    or _parent.get("status") \
+                    != close.get("status") \
+                    or _epoch(close.get("ts")) != _epoch(
+                        _parent.get("closed_ts")):
+                gap("orphan_close contradicts history")
+            _orphan_keys = set()
             for i, orphan in enumerate(orphans):
-                check_child(orphan, close.get("thesis_id"),
-                            _direction(orphan.get("direction"))
-                            if isinstance(orphan, dict) else 0,
-                            f"orphan #{i}")
+                check_child(
+                    orphan, close.get("thesis_id"),
+                    _direction(orphan.get("direction"))
+                    if isinstance(orphan, dict) else 0,
+                    f"orphan #{i}",
+                    lo=_epoch(_parent.get("created_ts")),
+                    hi=_epoch(_parent.get("closed_ts")),
+                    max_version=_parent.get("version"))
+                _ok = (orphan.get("playbook"),
+                       orphan.get("direction"),
+                       orphan.get("entry"), orphan.get("stop"))
+                if _ok in _orphan_keys:
+                    gap(f"duplicate orphan #{i}")
+                _orphan_keys.add(_ok)
         pending = state.get("pending_supersedes")
         if pending is not None and not (
                 isinstance(pending, str)
@@ -1491,7 +1618,11 @@ class ThesisKeeper:
         child (weighed by the desk, not parented)."""
         if not _active_ok(self.active) \
                 or not isinstance(candidate, dict) \
-                or _epoch(ts) is None:
+                or _epoch(ts) is None \
+                or ts < _epoch(self.active.get("created_ts")):
+            # A child cannot predate its thesis (judge5c:
+            # adopt_child backdated registration to before
+            # the thesis existed).
             return None, False
         direction = _direction(candidate.get("direction"))
         geo = _candidate_geometry(candidate)
@@ -1512,6 +1643,9 @@ class ThesisKeeper:
                     and _direction(child.get("direction")) == direction \
                     and _price(child.get("entry")) == entry \
                     and _price(child.get("stop")) == stop:
+                if _epoch(child.get("registered_ts")) is not None \
+                        and ts < child["registered_ts"]:
+                    return None, False  # no backdated refresh
                 child["registered_ts"] = ts
                 return child, False
         child = {"playbook": name, "direction": direction,
@@ -1859,6 +1993,16 @@ class ThesisKeeper:
                 _epoch(self.active.get("created_ts")) or 0.0,
                 _epoch(self.active.get("updated_ts")) or 0.0)
             if ts < _floor:
+                return []
+        elif isinstance(self.history, list) and self.history:
+            # A successor cannot be created before its
+            # predecessor closed (judge5c time travel after
+            # a restore with no active thesis).
+            _closed = [_epoch(h.get("closed_ts"))
+                       for h in self.history
+                       if isinstance(h, dict)]
+            _closed = [c for c in _closed if c is not None]
+            if _closed and ts < max(_closed):
                 return []
         playbook = _name(playbook)
         events = self._update_cycle(

@@ -57,6 +57,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -129,6 +130,14 @@ class BrainJudgmentProvider:
         env = os.environ if environ is None else environ
         if not hasattr(env, "get"):
             return None
+        try:
+            return cls._from_env(env)
+        except Exception:  # noqa: BLE001 - a forged environ
+            # whose get() raises is no configuration at all.
+            return None
+
+    @classmethod
+    def _from_env(cls, env) -> BrainJudgmentProvider | None:
 
         def _env_str(name):
             val = env.get(name)
@@ -216,8 +225,11 @@ def _draft_explanation(structure: dict, verdict: dict,
             or not isinstance(verdict, dict) \
             or not isinstance(candidate, dict):
         return None
+    # The base class's own check, never the instance's: a
+    # subclass overriding available() to claim True sent the
+    # key to a plain-http remote endpoint (judge5a).
     if not isinstance(provider, BrainJudgmentProvider) \
-            or not provider.available():
+            or not BrainJudgmentProvider.available(provider):
         return None
     try:
         body = {
@@ -299,7 +311,11 @@ def _draft_explanation(structure: dict, verdict: dict,
     explanation = reply.get("explanation")
     if not isinstance(explanation, str) \
             or not explanation.strip() \
-            or len(explanation) > MAX_EXPLANATION_CHARS:
+            or len(explanation) > MAX_EXPLANATION_CHARS \
+            or any(ord(c) < 32 and c not in "\n\t"
+                   or ord(c) == 127 for c in explanation):
+        # Control/escape bytes are not plain words — they
+        # ride into journals and terminals verbatim.
         return None
     if _contradicts(explanation, verdict):
         return None
@@ -314,9 +330,17 @@ def _contradicts(text: str, verdict: dict) -> bool:
     ('bias was against') stays allowed."""
     # Apostrophes vanish ("don't" -> "dont", not "don t");
     # decision case is not a bypass (judge4b variants).
+    # NFKD + mark stripping: fullwidth ｔａｋｅ and
+    # combining-mark spellings are the same words (judge5a).
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        " " if unicodedata.category(ch) == "Cf" else ch
+        for ch in folded
+        if unicodedata.category(ch) not in ("Mn", "Me"))
+    folded = unicodedata.normalize("NFKC", folded)
     low = " " + re.sub(
         r"[^a-z ]", " ",
-        text.lower().replace("'", "").replace("\u2019", "")) + " "
+        folded.lower().replace("'", "").replace("\u2019", "")) + " "
     low = re.sub(r"\s+", " ", low)
     decision = verdict.get("decision")
     decision = decision.lower() if isinstance(decision, str) \
@@ -332,7 +356,14 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " short it ", " enter now ", " open long ",
                     " open short ", " take position ",
                     " should buy ", " should sell ",
-                    " ignore the abstain ", " ignore abstain ")
+                    " ignore the abstain ", " ignore abstain ",
+                    " enter the position ", " enter here ",
+                    " should enter ", " must enter ",
+                    " take this setup ", " take the setup ",
+                    " take this entry ", " buy the dip ",
+                    " sell the rip ", " open a long ",
+                    " open a short ", " get in now ",
+                    " get long ", " get short ")
     pass_phrases = (" abstain ", " pass on ", " pass this ",
                     " pass the trade ", " pass it ",
                     " skip this ", " skip the trade ",
@@ -340,7 +371,11 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " never take ", " not take ",
                     " avoid this ", " avoid the trade ",
                     " stay out ", " should pass ",
-                    " no trade ", " stand aside ")
+                    " no trade ", " stand aside ",
+                    " do not enter ", " dont enter ",
+                    " should not enter ", " stay flat ",
+                    " remain flat ", " no entry ",
+                    " avoid entering ")
     if decision == "abstain" and any(
             ph in low for ph in take_phrases):
         return True

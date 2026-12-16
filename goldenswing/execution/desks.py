@@ -316,6 +316,12 @@ class DeskStats:
               and n == int(n) and wins == int(wins)
               and 0 <= wins <= n <= 10 ** 9
               and abs(sum_r) <= min(1e12, n * _R_MAX)
+              # Wins bound the positive sum, non-wins the
+              # negative (judge5b: n=2/wins=1/sum_r=1.5e6 is
+              # a history no bounded-R trades can produce —
+              # the _agg_consistent rule, applied here too).
+              and sum_r <= wins * _R_MAX
+              and sum_r >= -(n - wins) * _R_MAX
               and not (n > 0 and wins == n and sum_r <= 0)
               and not (n > 0 and wins == 0 and sum_r > 0))
         if ok:
@@ -400,9 +406,28 @@ def _per_tf(situation: dict | None) -> dict:
     return per_tf if isinstance(per_tf, dict) else {}
 
 
+def _state_usable(state) -> bool:
+    """A TF state the desk may vote with.  An EXPLICIT
+    readiness other than "ready" (not_ready/collecting) or an
+    explicit freshness that is junk, negative (a future-dated
+    state) or absurdly stale is absent evidence (judge5b:
+    not-ready anchor/trigger states planned identically to
+    ready ones).  Absent fields stay absent — older fixtures
+    and producers without the fields are not gated on them."""
+    if not isinstance(state, dict):
+        return False
+    if "readiness" in state and state.get("readiness") != "ready":
+        return False
+    if state.get("freshness_s") is not None:
+        fresh = _fin(state.get("freshness_s"))
+        if fresh is None or not 0 <= fresh <= 7 * 86400:
+            return False
+    return True
+
+
 def _tf_state(situation: dict | None, tf: str) -> dict | None:
     state = _per_tf(situation).get(tf)
-    return state if isinstance(state, dict) else None
+    return state if _state_usable(state) else None
 
 
 def _bias(state: dict | None) -> int | None:
@@ -544,13 +569,42 @@ def _nearest_pool(situation: dict | None, tfs: tuple[str, ...],
 
 def _build_plan(desk: str, direction: int, price: float, sl: float,
                 situation: dict | None, why: str,
-                trigger_time) -> DeskEvaluation:
+                trigger_time, as_of=None) -> DeskEvaluation:
     """The plan from a stop (Rust desks.build_plan): the target is
     the nearest pool beyond min_rr, else the structural fallback
     RR; a pool beyond 6R is not a target.  The forecast cap is a
     no-op — no graduated Python forecast exists — and the plan
     records that instead of faking one."""
     geo = _DESK_GEOMETRY[desk]
+    # Trigger stamp: only a bounded string / Timestamp /
+    # finite epoch rides the plan — a dict/object last_close
+    # rode verbatim into the record (judge5b).  A trigger
+    # close AFTER the evaluation clock is a future state
+    # voting: no plan.
+    if isinstance(trigger_time, pd.Timestamp) or (
+            isinstance(trigger_time, str)
+            and len(trigger_time) <= 64):
+        pass
+    elif _fin(trigger_time) is not None \
+            and abs(float(trigger_time)) <= 253402300799:
+        trigger_time = float(trigger_time)
+    else:
+        trigger_time = None
+    if as_of is not None and trigger_time is not None:
+        try:
+            trig_ts = pd.Timestamp(trigger_time)
+            asof_ts = pd.Timestamp(as_of)
+            if trig_ts.tzinfo is None and asof_ts.tzinfo is not None:
+                trig_ts = trig_ts.tz_localize("UTC")
+            elif trig_ts.tzinfo is not None \
+                    and asof_ts.tzinfo is None:
+                asof_ts = asof_ts.tz_localize("UTC")
+            if trig_ts > asof_ts:
+                return DeskEvaluation(
+                    None, f"{desk} desk: trigger close is in "
+                          "the future — no plan")
+        except Exception:  # noqa: BLE001,S110 — unparseable stamp
+            pass  # not provably future; stamp rides as-is
     # Exact direction + executor price envelope (geo4b):
     # direction=True planned as long with dir=True on the
     # record; price/sl at 1e12 planned off a corrupt universe.
@@ -647,8 +701,8 @@ def evaluate_desk(desk: str, *, situation: dict | None,
         return DeskEvaluation(
             None, f"{desk} desk: spread unreadable — no plan")
     spread = spread_f
-    per_tf = _per_tf(situation)
-    d1_state, h4_state = per_tf.get("D1"), per_tf.get("H4")
+    d1_state = _tf_state(situation, "D1")
+    h4_state = _tf_state(situation, "H4")
     d1, h4 = _bias(d1_state), _bias(h4_state)
     side = d1 if (d1 is not None and d1 == h4) else 0
     anchor = compute_anchor(
@@ -665,8 +719,10 @@ def evaluate_desk(desk: str, *, situation: dict | None,
         return _evaluate_swing(situation, frames, direction, price,
                                spread, utc_hour, as_of)
     if desk == "intraday":
-        return _evaluate_intraday(situation, direction, price, spread)
-    return _evaluate_scalp(situation, direction, price, spread, utc_hour)
+        return _evaluate_intraday(situation, direction, price,
+                                  spread, as_of)
+    return _evaluate_scalp(situation, direction, price, spread,
+                           utc_hour, as_of)
 
 
 def _h2_state(situation: dict | None, frames: dict,
@@ -686,7 +742,10 @@ def _h2_state(situation: dict | None, frames: dict,
     derived = h2_frame_from_h1(h1, as_of=as_of)
     if len(derived) == 0:
         return None, "derived H2 frame is empty — no closed H2 bars"
-    return build_tf_state("H2", derived, asof=as_of), "derived"
+    derived_state = build_tf_state("H2", derived, asof=as_of)
+    if not _state_usable(derived_state):
+        return None, "derived H2 state is not ready"
+    return derived_state, "derived"
 
 
 def _evaluate_swing(situation, frames, direction, price, spread,
@@ -731,11 +790,11 @@ def _evaluate_swing(situation, frames, direction, price, spread,
         "swing", direction, price, sl, situation,
         f"D1+H4 anchor {direction:+d}, H2 bias {h2_bias:+d}, "
         "not extended",
-        h2_state.get("last_close") or as_of)
+        h2_state.get("last_close") or as_of, as_of)
 
 
 def _evaluate_intraday(situation, direction, price,
-                       spread) -> DeskEvaluation:
+                       spread, as_of=None) -> DeskEvaluation:
     h1_state = _tf_state(situation, "H1")
     m15_state = _tf_state(situation, "M15")
     if h1_state is None or m15_state is None:
@@ -784,11 +843,11 @@ def _evaluate_intraday(situation, direction, price,
         "intraday", direction, price, sl, situation,
         f"anchor {direction:+d}, H1 bias {h1_bias:+d}, "
         f"M15 {event.get('kind')}",
-        m15_state.get("last_close"))
+        m15_state.get("last_close"), as_of)
 
 
 def _evaluate_scalp(situation, direction, price, spread,
-                    utc_hour) -> DeskEvaluation:
+                    utc_hour, as_of=None) -> DeskEvaluation:
     lo, hi = _SCALP_SESSION_HOURS
     if isinstance(utc_hour, bool) or not isinstance(utc_hour, int) \
             or not lo <= utc_hour < hi:
@@ -840,7 +899,7 @@ def _evaluate_scalp(situation, direction, price, spread,
         "scalp", direction, price, sl, situation,
         f"anchor {direction:+d}, H1 {h1_bias:+d}, "
         f"M5 {event.get('kind')}, M1 {m1_bias:+d}",
-        m5_state.get("last_close"))
+        m5_state.get("last_close"), as_of)
 
 
 # ------------------------------------------------------------ trader shapes
