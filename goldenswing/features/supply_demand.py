@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 
 from .common import finite_positive, ohlcv_arrays
@@ -67,6 +68,18 @@ def _cfg_float(cfg, name, default):
 def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
     if not isinstance(df, pd.DataFrame):
         return []
+    # Clock discipline (duplicate-delivery invariance): a
+    # re-delivered bar's earlier copy is superseded by its
+    # replacement (keep-last) and carries no touch/departure
+    # evidence; an unsorted/NaT datetime clock has no honest
+    # order, so no zone is read positionally from history.
+    superseded = np.zeros(len(df), dtype=bool)
+    if isinstance(df.index, pd.DatetimeIndex):
+        if df.index.hasnans \
+                or not df.index.is_monotonic_increasing:
+            return [ZonesState() for _ in range(len(df))]
+        if not df.index.is_unique:
+            superseded = df.index.duplicated(keep="last")
     a = ohlcv_arrays(df)
     open_, high, low, close = a["open"], a["high"], a["low"], a["close"]
     n = len(df)
@@ -101,6 +114,10 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
     out: list[ZonesState] = []
 
     for t in range(n):
+        if superseded[t]:
+            out.append(ZonesState(
+                active=tuple(z.snapshot() for z in zones)))
+            continue
         # A bool ATR is junk, not a 1.0 ruler.
         state_atr = getattr(states[t], "atr", None)
         atr_ok = finite_positive(state_atr) \
@@ -136,6 +153,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
             d = 1 if body > 0 else -1
             base: list[int] = []
             j = t - 1
+            while j >= 0 and superseded[j]:
+                j -= 1  # kept bars only form the base
             while j >= 0 and len(base) < sd_base_max_bars \
                     and a["valid"][j]:
                 # Warm-up bars carry no Wilder ATR yet; judge the
@@ -151,6 +170,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                 if abs(close[j] - open_[j]) <= sd_base_body_atr * b_atr:
                     base.append(j)
                     j -= 1
+                    while j >= 0 and superseded[j]:
+                        j -= 1
                 else:
                     break
             if base:
@@ -163,7 +184,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                 if ref >= 0:
                     # A corrupt approach bar is no evidence the
                     # base was approached from the far side.
-                    approach_ok = bool(a["valid"][ref]) and (
+                    approach_ok = bool(a["valid"][ref]) \
+                        and not superseded[ref] and (
                         (close[ref] > base_hi) if d == 1
                         else (close[ref] < base_lo))
                 overlap = any(

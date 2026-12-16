@@ -125,7 +125,7 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
     try:
         centers = centers_raw.astype(float)
         bin_vol = bin_vol_raw.astype(float)
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001 - lying array subclass
         return absent
     if centers.ndim != 1 or bin_vol.ndim != 1 \
             or len(centers) == 0 \
@@ -133,6 +133,9 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
             or not np.isfinite(centers).all() \
             or not np.isfinite(bin_vol).all() \
             or (bin_vol < 0).any() \
+            or (centers <= 0).any() \
+            or (len(centers) > 1
+                and (np.diff(centers) <= 0).any()) \
             or not 0.0 < va_pct <= 1.0:
         return absent
     total = float(bin_vol.sum())
@@ -194,6 +197,7 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
             or (np.diff(edges) <= 0).any() \
             or (len(centers) > 1
                 and (np.diff(centers) <= 0).any()) \
+            or (centers <= 0).any() or (edges <= 0).any() \
             or (centers < edges[:-1]).any() \
             or (centers > edges[1:]).any() \
             or float(bin_vol.max()) <= 0:
@@ -282,6 +286,32 @@ def _migration_word(delta: float | None,
     if delta < -band:
         return "falling"
     return "steady"
+
+
+def _bar_index(j) -> int | None:
+    """Plain int for a bar index, else None: a lying int
+    subclass (raising __int__) is absent, never a crash."""
+    if isinstance(j, bool) or not isinstance(
+            j, (int, np.integer)):
+        return None
+    try:
+        return int(j)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _copy_state(state: dict) -> dict:
+    """Caller-owned copy of a cached state: mutating a
+    returned state must never rewrite the series cache
+    (every later read / migration leg)."""
+    out = dict(state)
+    out["hvns"] = list(state.get("hvns") or [])
+    out["lvns"] = [dict(x) if isinstance(x, dict) else x
+                   for x in (state.get("lvns") or [])]
+    for key in ("migration", "prev"):
+        if isinstance(state.get(key), dict):
+            out[key] = dict(state[key])
+    return out
 
 
 class DevelopingSeries:
@@ -403,8 +433,8 @@ class DevelopingSeries:
     def day_positions(self, j: int) -> list[int]:
         """Frame positions of bar ``j``'s trading day, up
         to and including ``j``."""
-        if not isinstance(j, (int, np.integer)) \
-                or isinstance(j, bool) or j < 0 or j >= self.n:
+        j = _bar_index(j)
+        if j is None or j < 0 or j >= self.n:
             return []
         key = self._keys[j]
         if key is None:
@@ -418,15 +448,14 @@ class DevelopingSeries:
 
     def at(self, j: int) -> dict:
         """The developing value state as of bar ``j``."""
-        if not isinstance(j, (int, np.integer)) \
-                or isinstance(j, bool):
+        j = _bar_index(j)
+        if j is None:
             return self._compute(-1)
-        j = int(j)
         if j in self._cache:
-            return self._cache[j]
+            return _copy_state(self._cache[j])
         state = self._compute(j)
         self._cache[j] = state
-        return state
+        return _copy_state(state)
 
     def _compute(self, j: int, _migration: bool = True) -> dict:
         frame = self.frame
@@ -579,10 +608,16 @@ class DevelopingSeries:
         # levels, so compute that one state directly (its own
         # migration block is not read here); a cached previous
         # state (the sequential scan) is reused as before.
-        if _migration and pos and pos[0] < j:
-            prev = self._cache.get(j - 1)
+        if _migration and len(pos) >= 2:
+            # Previous KEPT day bar: frame j-1 may be this
+            # bar's own superseded first copy (re-delivery),
+            # and migration against itself reads "steady"
+            # whatever value actually did.
+            prev_pos = pos[-2]
+            prev = self._cache.get(prev_pos)
             if prev is None:
-                prev = self._compute(j - 1, _migration=False)
+                prev = self._compute(prev_pos,
+                                     _migration=False)
             if prev.get("status") == "ok" \
                     and prev.get("day_key") == day_key:
                 deltas = {
@@ -602,16 +637,15 @@ def developing_state(frame: pd.DataFrame | None,
                      j: int) -> dict:
     """One-shot causal read (builds a series; scans that
     read many bars hold a DevelopingSeries instead)."""
+    j = _bar_index(j)
     if not isinstance(frame, pd.DataFrame) \
-            or isinstance(j, bool) \
-            or not isinstance(j, (int, np.integer)) \
-            or j < 0 or j >= len(frame):
+            or j is None or j < 0 or j >= len(frame):
         return {"status": "no frame", "day_key": None,
                 "bars": 0, "poc": None, "vah": None,
                 "val": None, "bin_width": None,
                 "volume_basis": VOLUME_BASIS, "hvns": [],
                 "lvns": [], "migration": None, "prev": None}
-    return DevelopingSeries(frame).at(int(j))
+    return DevelopingSeries(frame).at(j)
 
 
 def current_developing(frame: pd.DataFrame | None) -> dict:
@@ -633,23 +667,28 @@ def migrated_toward(state: dict, ref: dict | None,
     + value migrating toward price = the auction
     re-pricing).  Degenerate direction/levels/bin width
     read no migration — corrupt data never re-prices."""
-    if isinstance(direction, bool) or not isinstance(
-            direction, (int, np.integer)) \
-            or int(direction) not in (1, -1):
+    direction = _bar_index(direction)
+    if direction not in (1, -1):
         return False
-    direction = int(direction)
     if not isinstance(state, dict) or not isinstance(ref, dict) \
-            or not ref or state.get("status") != "ok" \
-            or ref.get("status") not in ("ok", None):
+            or not ref or dict.get(state, "status") != "ok" \
+            or dict.get(ref, "status") not in ("ok", None):
         return False
-    bin_width = _strict_float(state.get("bin_width"))
+    # A reference from another trading day is not migration
+    # evidence (value resets with the day).
+    day_now = dict.get(state, "day_key")
+    day_ref = dict.get(ref, "day_key")
+    if day_now is not None and day_ref is not None \
+            and day_now != day_ref:
+        return False
+    bin_width = _strict_float(dict.get(state, "bin_width"))
     if bin_width is None or bin_width <= 0:
         return False
     band = MIGRATION_DEADBAND_BINS * bin_width
     edge = "vah" if direction > 0 else "val"
     for key in ("poc", edge):
-        now = _strict_float(state.get(key))
-        was = _strict_float(ref.get(key))
+        now = _strict_float(dict.get(state, key))
+        was = _strict_float(dict.get(ref, key))
         if now is None or was is None:
             continue
         if (now - was) * direction > band:

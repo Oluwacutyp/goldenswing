@@ -96,23 +96,24 @@ class FairValueGap:
     def midpoint(self) -> float:
         # Halve before adding: 0.5*(top+bottom) overflows to inf
         # for finite bounds near float max.  Junk bounds are
-        # absent (NaN), never a crash.
+        # absent (NaN), never a crash: a huge-int bound
+        # overflowed math.isfinite, np.int64 bounds read NaN.
         import math
+        import numbers
 
-        # perf14 exact-float fast path; junk/subclass bounds
-        # keep the full verdict below.
-        if type(self.top) is float and type(self.bottom) is float \
-                and math.isfinite(self.top) \
-                and math.isfinite(self.bottom):
-            return 0.5 * self.top + 0.5 * self.bottom
-        if isinstance(self.top, bool) \
-                or isinstance(self.bottom, bool) \
-                or not isinstance(self.top, (int, float)) \
-                or not isinstance(self.bottom, (int, float)) \
-                or not math.isfinite(self.top) \
-                or not math.isfinite(self.bottom):
+        def _f(v):
+            if isinstance(v, bool) or not isinstance(v, numbers.Real):
+                return None
+            try:
+                fv = float(v)
+            except Exception:  # noqa: BLE001
+                return None
+            return fv if math.isfinite(fv) else None
+
+        top, bottom = _f(self.top), _f(self.bottom)
+        if top is None or bottom is None:
             return float("nan")
-        return 0.5 * self.top + 0.5 * self.bottom
+        return 0.5 * top + 0.5 * bottom
 
 
 @dataclass(slots=True)
@@ -217,46 +218,63 @@ class MarketState:
 
     def _nearest_zone(self, items, direction):
         """Nearest ACTIVE zone in ``direction``; mitigated zones
-        and junk entries (missing/bool/non-finite bounds, missing
-        mitigation state) are absent, never a match or a crash."""
+        and junk entries (missing/boom/bool/non-finite bounds,
+        missing mitigation state) are absent, never a match or
+        a crash.  Direction/close/bounds are canonicalized
+        once: a lying EvilInt(999) == 1 or a huge-int close
+        must not fabricate a match or overflow."""
         import math
         import numbers
 
-        # Direction is an exact int sign: 1.0/True/"1" are junk,
-        # never a coerced match.  A junk container is absent.
-        if isinstance(direction, bool) \
-                or not isinstance(direction, numbers.Integral) \
-                or direction not in (1, -1):
+        def _int(v):
+            if isinstance(v, bool) \
+                    or not isinstance(v, numbers.Integral):
+                return None
+            try:
+                return int(v)
+            except Exception:  # noqa: BLE001
+                return None
+
+        def _float(v):
+            if isinstance(v, bool) \
+                    or not isinstance(v, numbers.Real):
+                return None
+            try:
+                fv = float(v)
+            except Exception:  # noqa: BLE001
+                return None
+            return fv if math.isfinite(fv) else None
+
+        direction = _int(direction)
+        close = _float(self.close)
+        if direction not in (1, -1) or close is None:
             return None
-        if isinstance(self.close, bool) or not (
-                isinstance(self.close, numbers.Real)
-                and math.isfinite(self.close)):
-            return None
-        if not isinstance(items, (list, tuple)):
-            return None
+        if type(items) not in (list, tuple):
+            if not isinstance(items, (list, tuple)):
+                return None
+            try:
+                items = list(items)
+            except Exception:  # noqa: BLE001
+                return None
         best = None
         best_dist = float("inf")
         for g in items:
-            d = getattr(g, "direction", None)
-            if isinstance(d, bool) \
-                    or not isinstance(d, numbers.Integral) \
-                    or d != direction:
+            try:
+                d = _int(getattr(g, "direction", None))
+                mitigated = getattr(g, "mitigated_at", "junk")
+                top = _float(getattr(g, "top", None))
+                bottom = _float(getattr(g, "bottom", None))
+            except Exception:  # noqa: BLE001, S112
                 continue
-            if getattr(g, "mitigated_at", "junk") is not None:
+            if d != direction or mitigated is not None \
+                    or top is None or bottom is None or top < bottom:
                 continue
-            top = getattr(g, "top", None)
-            bottom = getattr(g, "bottom", None)
-            if isinstance(top, bool) or isinstance(bottom, bool) \
-                    or not isinstance(top, numbers.Real) \
-                    or not isinstance(bottom, numbers.Real) \
-                    or not math.isfinite(top) \
-                    or not math.isfinite(bottom) \
-                    or top < bottom:
-                continue
-            if self.close > top:
-                dist = self.close - top
-            elif self.close < bottom:
-                dist = bottom - self.close
+            if type(g) is FairValueGap and top <= bottom:
+                continue  # a gap has width
+            if close > top:
+                dist = close - top
+            elif close < bottom:
+                dist = bottom - close
             else:
                 dist = 0.0
             if dist < best_dist:

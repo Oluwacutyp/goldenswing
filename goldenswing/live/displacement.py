@@ -93,10 +93,33 @@ _PRICE_MAX = 1e7
 
 
 def _price_ok(value) -> bool:
-    return (isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value))
-            and _PRICE_MIN <= float(value) <= _PRICE_MAX)
+    return _exact_price(value) is not None
+
+
+def _exact_price(value) -> float | None:
+    """One captured finite envelope price, or None.  Bool/str/
+    Decimal are not prices; a lying float subclass is read once."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return None
+    try:
+        f = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) and _PRICE_MIN <= f <= _PRICE_MAX \
+        else None
+
+
+def _exact_int(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, np.integer)):
+        return None
+    return int(value)
+
+
+def _exact_direction(value) -> int | None:
+    d = _exact_int(value)
+    return d if d in (1, -1) else None
 
 
 def _bars_sound(frame, tail: int | None = None) -> bool:
@@ -112,9 +135,16 @@ def _bars_sound(frame, tail: int | None = None) -> bool:
     (the EWM skip doctrine), which understates displacement
     fail-closed, and the ATR-relative bound catches a
     poisoned scale — it must not absent every later read."""
+    if not isinstance(frame, pd.DataFrame) \
+            or frame.columns.has_duplicates:
+        return False
     try:
         cols = {}
         for name in ("open", "high", "low", "close"):
+            if frame[name].dtype.kind not in "fiu":
+                # String/bool/object prices are corrupt reads,
+                # never coerced into bars that never traded.
+                return False
             cols[name] = frame[name].to_numpy(dtype=float)
     except Exception:  # noqa: BLE001 - unreadable frame
         return False
@@ -269,52 +299,67 @@ def evaluate_inducement(frame, sweep: dict, disp: dict,
                         direction: int, atr: float,
                         *, idm_level: float | None = None) -> dict:
     """IDM check for a displacement: taken? retraced > 50%? CE?"""
+    direction = _exact_direction(direction)
+    atr = _exact_price(atr)
+    idm_level = _exact_price(idm_level) \
+        if idm_level is not None else None
     out = {"taken": None, "level": idm_level, "retracement_frac": 0.0,
            "retracement_atr": 0.0, "ce": None, "flags": [],
            "log": ""}
+    if direction is None or atr is None \
+            or not isinstance(sweep, dict) \
+            or not isinstance(disp, dict):
+        return out
     if idm_level is None:
         try:
-            sweep_pos = int(sweep.get("bar_pos", -1))
-            sub = frame.iloc[:sweep_pos + 1] if sweep_pos >= 0 \
-                else frame
+            sweep_pos = _exact_int(sweep.get("bar_pos", -1))
+            if sweep_pos is None:
+                sweep_pos = -1
+            sub = frame.iloc[:sweep_pos + 1] \
+                if isinstance(frame, pd.DataFrame) \
+                and sweep_pos >= 0 else frame
             idm = inducement_level(sub, direction=direction)
             if idm.get("present"):
-                idm_level = float(idm["level"])
+                idm_level = _exact_price(idm["level"])
                 out["level"] = idm_level
-        except Exception:
+        except Exception:  # noqa: BLE001
             idm_level = None
     if idm_level is not None:
-        wick = sweep.get("wick")
+        wick = _exact_price(sweep.get("wick"))
         if wick is not None:
-            taken = (float(wick) <= idm_level) if direction > 0 \
-                else (float(wick) >= idm_level)
-        else:
-            taken = False
-        # Inducement is the sweep target itself: within 0.5 ATR
-        # of the swept edge.
-        edge = sweep.get("edge")
-        if edge is not None and abs(float(edge) - idm_level) \
-                <= 0.5 * atr:
-            taken = True
-        out["taken"] = bool(taken)
-        out["log"] = ("inducement taken, valid" if taken else
-                      "inducement not taken, weaker")
-        if not taken:
-            out["flags"].append("inducement_not_taken")
+            taken = (wick <= idm_level) if direction > 0 \
+                else (wick >= idm_level)
+            # Inducement is the sweep target itself: within
+            # 0.5 ATR of the swept edge.
+            edge = _exact_price(sweep.get("edge"))
+            if edge is not None and abs(edge - idm_level) \
+                    <= 0.5 * atr:
+                taken = True
+            out["taken"] = bool(taken)
+            out["log"] = ("inducement taken, valid" if taken else
+                          "inducement not taken, weaker")
+            if not taken:
+                out["flags"].append("inducement_not_taken")
+        # Unknown wick: no taken claim either way.
     # Retracement after the displacement extreme.
-    move = float(disp.get("move", 0.0))
-    extreme = disp.get("extreme")
-    end_pos = disp.get("leg_end_pos", -1)
-    if extreme is not None and end_pos >= 0 and move > 0 \
-            and end_pos + 1 < len(frame):
-        last_close = float(frame["close"].iloc[-1])
-        retr = (float(extreme) - last_close) * direction / atr
-        out["retracement_atr"] = max(0.0, retr)
-        out["retracement_frac"] = max(0.0, retr) / (move / atr) \
-            if atr > 0 else 0.0
+    move = _exact_price(disp.get("move", 0.0))
+    extreme = _exact_price(disp.get("extreme"))
+    end_pos = _exact_int(disp.get("leg_end_pos", -1))
+    if extreme is not None and end_pos is not None \
+            and end_pos >= 0 and move is not None and move > 0 \
+            and isinstance(frame, pd.DataFrame) \
+            and end_pos + 1 < len(frame) \
+            and "close" in frame.columns \
+            and not frame.columns.has_duplicates \
+            and frame["close"].dtype.kind in "fiu":
+        last_close = _exact_price(frame["close"].iloc[-1])
+        if last_close is not None:
+            retr = (extreme - last_close) * direction / atr
+            out["retracement_atr"] = max(0.0, retr)
+            out["retracement_frac"] = max(0.0, retr) / (move / atr)
     fvg = disp.get("fvg") or {}
-    if fvg:
-        out["ce"] = float(fvg.get("ce", 0.0))
+    if isinstance(fvg, dict) and fvg:
+        out["ce"] = _exact_price(fvg.get("ce"))
     return out
 
 
@@ -333,21 +378,37 @@ def evaluate_displacement(frame, *, sweep: dict | None,
     volatility the displacement bar rises 1.5 -> 1.75x and
     the volume spike 1.5x -> 2.0x.  Defaults are NORMAL.
     """
-    base = DisplacementVerdict(direction=direction)
-    if frame is None or len(frame) < 2 \
-            or direction not in (1, -1) \
-            or isinstance(direction, bool) \
-            or not _price_ok(atr):
+    direction = _exact_direction(direction)
+    base = DisplacementVerdict(direction=direction or 0)
+    atr = _exact_price(atr)
+    disp_min = _exact_price(disp_min_atr)
+    vol_min = _exact_price(volume_spike_min)
+    if not isinstance(frame, pd.DataFrame) or len(frame) < 2 \
+            or direction is None or atr is None \
+            or disp_min is None or disp_min < DISP_WEAK_MIN_ATR \
+            or vol_min is None:
+        # A junk threshold (negative/NaN/string) must not
+        # shorten the leg, hard-invalidate a weak displacement,
+        # or universalise the volume spike.
         base.log = "no bars for displacement check"
         return base
-    if not sweep or int(sweep.get("bar_pos", -1)) < 0:
+    disp_min_atr, volume_spike_min = disp_min, vol_min
+    idm_level = _exact_price(idm_level) \
+        if idm_level is not None else None
+    if not isinstance(sweep, dict) or not sweep:
         base.log = "no confirmed sweep — STATE 3 needs a sweep"
         return base
-    sweep_pos = int(sweep["bar_pos"])
-    if sweep_pos >= len(frame) \
-            or not _bars_sound(frame.iloc[sweep_pos:]):
+    sweep = dict(sweep)         # capture: caller mutation mid-read
+    sweep_pos = _exact_int(sweep.get("bar_pos", -1))
+    if sweep_pos is None or sweep_pos < 0:
+        base.log = "no confirmed sweep — STATE 3 needs a sweep"
+        return base
+    if sweep_pos >= len(frame) or not _bars_sound(
+            frame, tail=len(frame) - max(0, sweep_pos - 1)):
         # A corrupt leg bar (close outside its own range,
-        # inf/negative/huge) is no displacement evidence.
+        # inf/negative/huge) is no displacement evidence.  The
+        # bar before the sweep is judged too: the leg FVG is
+        # measured against its extreme.
         base.log = "corrupt bars — no displacement check"
         base.hard = True
         return base
@@ -356,11 +417,32 @@ def evaluate_displacement(frame, *, sweep: dict | None,
         row = frame.iloc[sweep_pos]
         sweep_wick = float(row["low"]) if direction > 0 \
             else float(row["high"])
-    if not _price_ok(sweep_wick):
+    sweep_wick = _exact_price(sweep_wick)
+    if sweep_wick is None:
         base.log = "corrupt sweep wick — no displacement check"
         base.hard = True
         return base
-    sweep_wick = float(sweep_wick)
+    # The wick must have PRINTED: the sweep extreme of some
+    # sound bar up to the sweep bar (the attempt extreme may
+    # precede the sweep bar).  A wick priced where price never
+    # traded inflates the move and mints displacement.
+    extreme_col = "low" if direction > 0 else "high"
+    printed = frame[extreme_col].to_numpy(dtype=float)[:sweep_pos + 1]
+    if not bool((np.abs(printed - sweep_wick)
+                 <= max(1e-9, abs(sweep_wick) * 1e-12)).any()):
+        base.log = "sweep wick never printed — no displacement"
+        base.hard = True
+        return base
+    sweep["wick"] = sweep_wick
+    if sweep.get("edge") is not None:
+        edge = _exact_price(sweep["edge"])
+        if edge is None or (edge - sweep_wick) * direction < 0:
+            # The swept edge sits on the far side of the wick;
+            # an edge beyond it makes the BOS fallback trivial.
+            base.log = "corrupt sweep edge — no displacement check"
+            base.hard = True
+            return base
+        sweep["edge"] = edge
     n = len(frame)
     c = frame["close"].to_numpy(dtype=float)
     # Leg = bars after the sweep, up to 3 M15 bars.
@@ -493,7 +575,15 @@ def evaluate_displacement(frame, *, sweep: dict | None,
     # Volume (when available).
     if "volume" in frame.columns:
         try:
+            if frame["volume"].dtype.kind not in "fiu":
+                raise ValueError("volume is not a measurement")
             vols = frame["volume"].to_numpy(dtype=float)
+            judged = vols[max(0, sweep_pos - 20):leg_e + 1]
+            if not np.all(np.isfinite(judged)) \
+                    or bool((judged < 0).any()):
+                # An inf leg volume is a fabricated spike; a
+                # corrupt prior volume poisons the mean.
+                raise ValueError("corrupt volume")
             mean_v = float(np.mean(
                 vols[max(0, sweep_pos - 20):sweep_pos])) \
                 if sweep_pos > 0 else 0.0
@@ -505,8 +595,9 @@ def evaluate_displacement(frame, *, sweep: dict | None,
                     volume_spike_min or avg_ratio >= DISP_VOLUME_AVG
             else:
                 base.volume_ok = None
-        except Exception:
+        except Exception:  # noqa: BLE001
             base.volume_ok = None
+            base.volume_ratio = None
     if base.volume_ok is False:
         base.flags.append("low_volume_weak")
         if base.strength == "strong":
@@ -542,12 +633,15 @@ def evaluate_displacement(frame, *, sweep: dict | None,
                     "invalidated — back to STATE 1")
         return base
     # M5 advisory confirm (M15 is primary).
-    if m5_frame is not None and len(m5_frame) >= 2:
+    if isinstance(m5_frame, pd.DataFrame) and len(m5_frame) >= 2:
         try:
             sweep_ts = pd.Timestamp(frame.index[sweep_pos])
-            m5 = m5_frame[m5_frame.index > sweep_ts]
+            # M5 bars after the M15 frame's last bar are future
+            # knowledge; corrupt M5 bars confirm nothing.
+            m5 = m5_frame[(m5_frame.index > sweep_ts)
+                          & (m5_frame.index <= frame.index[-1])]
             m5 = m5.iloc[:DISP_MAX_M5_BARS]
-            if len(m5):
+            if len(m5) and _bars_sound(m5):
                 mc = m5["close"].to_numpy(dtype=float)
                 far = float(np.max(mc)) if direction > 0 \
                     else float(np.min(mc))
@@ -618,18 +712,18 @@ def measure_reaction(frame, *, entry: float, stop: float,
            "follow_through": "failed",
            "follow_through_direction": 0,
            "retracement_frac": None}
-    if frame is None or len(frame) < 2 \
-            or direction not in (1, -1) \
-            or isinstance(direction, bool) \
-            or not _price_ok(entry) or not _price_ok(stop) \
+    direction = _exact_direction(direction)
+    entry, stop = _exact_price(entry), _exact_price(stop)
+    if not isinstance(frame, pd.DataFrame) or len(frame) < 2 \
+            or direction is None or entry is None or stop is None \
+            or (stop - entry) * direction >= 0 \
             or not _bars_sound(frame, tail=DISP_MAX_M15_BARS):
         out.update({"displacement": "absent",
                     "acceptance": "absent",
                     "follow_through": "absent"})
         return out
     atr = _reaction_atr_last(frame)
-    if atr is None or not math.isfinite(atr) \
-            or atr > float(entry):
+    if atr is None or not math.isfinite(atr) or atr > entry:
         out.update({"displacement": "absent",
                     "acceptance": "absent",
                     "follow_through": "absent"})

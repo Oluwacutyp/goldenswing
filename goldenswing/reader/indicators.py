@@ -17,7 +17,7 @@ def _price_value(v) -> float:
         return float("nan")
     try:
         return float(v)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001
         return float("nan")
 
 
@@ -29,12 +29,20 @@ def coerce_price_array(col: pd.Series) -> np.ndarray:
         if isinstance(col, (list, tuple, np.ndarray)):
             return _float_array(col)
         return np.full(0, np.nan)
-    if col.dtype.kind in "bcmM":
+    try:
+        kind = col.dtype.kind
+        n = len(col)
+    except Exception:  # noqa: BLE001
+        return np.full(0, np.nan)
+    if kind in "bcmM":
         # bool/complex/timedelta/datetime prices are absent —
         # to_numeric fabricated 1.0 / the real part / seconds.
-        return np.full(len(col), np.nan)
-    if col.dtype.kind == "O":
-        return np.array([_price_value(v) for v in col], dtype=float)
+        return np.full(n, np.nan)
+    if kind == "O":
+        try:
+            return np.array([_price_value(v) for v in col], dtype=float)
+        except Exception:  # noqa: BLE001
+            return np.full(n, np.nan)
     try:
         return pd.to_numeric(col, errors="coerce") \
             .to_numpy(dtype=float, na_value=np.nan)
@@ -42,8 +50,8 @@ def coerce_price_array(col: pd.Series) -> np.ndarray:
         try:
             return pd.to_numeric(col, errors="coerce") \
                 .to_numpy(dtype=float)
-        except (TypeError, ValueError):
-            return np.full(len(col), np.nan)
+        except Exception:  # noqa: BLE001
+            return np.full(n, np.nan)
 
 
 def _float_array(values) -> np.ndarray:
@@ -58,13 +66,17 @@ def _float_array(values) -> np.ndarray:
     if isinstance(values, pd.Series):
         return coerce_price_array(values)
     if isinstance(values, (list, tuple)):
+        try:
+            values = list(values)
+        except Exception:  # noqa: BLE001
+            return np.full(0, np.nan)
         if any(isinstance(v, (list, tuple, dict, set, np.ndarray))
                for v in values):
             return np.full(0, np.nan)  # matrix is absent
         return np.array([_price_value(v) for v in values], dtype=float)
     try:
         arr = np.asarray(values)
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         return np.full(0, np.nan)
     if arr.ndim != 1:
         return np.full(0, np.nan)
@@ -83,10 +95,13 @@ def _float_array(values) -> np.ndarray:
 def _column(df, name: str) -> pd.Series:
     """One column as float; missing/non-numeric is absent (all-NaN),
     never a crash in the live path."""
-    if not isinstance(df, pd.DataFrame) or name not in df.columns:
-        idx = df.index if isinstance(df, pd.DataFrame) else None
-        return pd.Series(np.nan, index=idx, dtype=float)
-    col = df[name]
+    try:
+        if not isinstance(df, pd.DataFrame) or name not in df.columns:
+            idx = df.index if isinstance(df, pd.DataFrame) else None
+            return pd.Series(np.nan, index=idx, dtype=float)
+        col = df[name]
+    except Exception:  # noqa: BLE001
+        return pd.Series(np.nan, dtype=float)
     # Duplicate column (ambiguous) / bool / complex / timedelta /
     # datetime dtype is absent — to_numeric would crash on the
     # duplicate and fabricate prices from the rest (True -> 1.0,
@@ -98,13 +113,15 @@ def _column(df, name: str) -> pd.Series:
 
 
 def _period(period, default: int) -> int:
-    if isinstance(period, bool):
+    if isinstance(period, (bool, np.bool_)):
         return default
     try:
         p = int(period)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001
         return default
-    return p if p >= 1 else default
+    # Cap: ema alpha=1/period overflowed on a huge period and a
+    # huge ATR period is past any real frame (config caps alike).
+    return min(p, 1_000_000) if p >= 1 else default
 
 
 def true_range(df: pd.DataFrame) -> pd.Series:
@@ -121,10 +138,15 @@ def true_range(df: pd.DataFrame) -> pd.Series:
     # A corrupt bar (non-finite / non-positive / inverted, or a
     # corrupt previous close) has no true range — NaN, absent,
     # never inf/negative evidence.  Clean frames are identical.
+    # Absolute price guard too: 1e308/1e-308 bars are unit
+    # corruption — their true range overflowed to inf evidence.
     sound = (
         np.isfinite(high) & np.isfinite(low) & np.isfinite(close)
-        & (high > 0) & (low > 0) & (close > 0) & (high >= low)
-        & (prev_close.isna() | (np.isfinite(prev_close) & (prev_close > 0)))
+        & (high <= 1e12) & (low >= 1e-12) & (close >= 1e-12)
+        & (close <= 1e12) & (high >= low)
+        & (prev_close.isna() | (np.isfinite(prev_close)
+                                & (prev_close >= 1e-12)
+                                & (prev_close <= 1e12)))
     )
     return tr.where(sound)
 
@@ -139,9 +161,15 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     from ..live.atr import atr_series as _canonical_atr_series
     if not isinstance(df, pd.DataFrame):
         return pd.Series(dtype=float)
+
+    def _guarded(name):
+        col = _column(df, name)
+        return col.where(np.isfinite(col) & (col >= 1e-12)
+                         & (col <= 1e12))
+
     return pd.Series(
-        _canonical_atr_series(_column(df, "high"), _column(df, "low"),
-                              _column(df, "close"), _period(period, 14)),
+        _canonical_atr_series(_guarded("high"), _guarded("low"),
+                              _guarded("close"), _period(period, 14)),
         index=df.index)
 
 

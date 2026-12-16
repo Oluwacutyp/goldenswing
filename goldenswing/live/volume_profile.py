@@ -33,9 +33,13 @@ MIN_BARS = 10
 
 
 def _valid_bins(bins) -> bool:
-    return isinstance(bins, (int, np.integer)) \
-        and not isinstance(bins, bool) \
-        and NODES <= int(bins) <= 10000
+    if not isinstance(bins, (int, np.integer)) \
+            or isinstance(bins, bool):
+        return False
+    try:
+        return NODES <= int(bins) <= 10000
+    except Exception:  # noqa: BLE001 - lying int subclass
+        return False
 
 
 def _numeric_array(values):
@@ -76,7 +80,7 @@ def _strict_float(x):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001 - lying numeric subclass
         return None
     return v if math.isfinite(v) else None
 
@@ -171,6 +175,11 @@ def profile_histogram_arrays(high, low, volume, *,
         # tradeable magnitude (perf2 parity pin).
         edges = np.linspace(lo, hi, bins + 1)
         centers = (edges[:-1] + edges[1:]) / 2
+        if not (np.diff(edges) > 0).all() \
+                or not (np.diff(centers) > 0).all():
+            # Span ~1 ulp: bins are indistinguishable, the
+            # "profile" is one price wearing 24 labels.
+            return None, "flat range"
     else:
         # Overflow-safe construction: (edge[i] + edge[i+1]) / 2
         # is inf at huge prices (poc=inf, status ok); build
@@ -184,7 +193,8 @@ def profile_histogram_arrays(high, low, volume, *,
                 or not (np.diff(edges) > 0).all():
             return None, "flat range"
         centers = edges[:-1] + np.diff(edges) / 2
-        if not np.isfinite(centers).all():
+        if not np.isfinite(centers).all() \
+                or not (np.diff(centers) > 0).all():
             return None, "flat range"
     # Touched bins are a contiguous run of the sorted
     # centers: searchsorted bounds instead of a np.where
@@ -248,11 +258,15 @@ def volume_profile(frame: pd.DataFrame | None, *,
         return {**empty, "status": "invalid bins"}
     if not _valid_va_pct(va_pct):
         return {**empty, "status": "invalid va_pct"}
-    if window is not None and not (
-            isinstance(window, (int, np.integer))
-            and not isinstance(window, bool)
-            and int(window) > 0):
-        return {**empty, "status": "invalid window"}
+    if window is not None:
+        try:
+            window_ok = isinstance(window, (int, np.integer)) \
+                and not isinstance(window, bool) \
+                and int(window) > 0
+        except Exception:  # noqa: BLE001 - lying int subclass
+            window_ok = False
+        if not window_ok:
+            return {**empty, "status": "invalid window"}
     if not isinstance(frame, pd.DataFrame):
         return {**empty, "status": "no frame"}
     frame = _ordered_frame(frame)
@@ -308,9 +322,12 @@ def near_level(price: float, levels, *, tolerance: float) -> bool:
         iterator = iter(levels)
     except TypeError:
         return False
-    for lvl in iterator:
-        lvl = _strict_float(lvl)
-        if lvl is not None \
-                and abs(price - lvl) <= tolerance:
-            return True
+    try:
+        for lvl in iterator:
+            lvl = _strict_float(lvl)
+            if lvl is not None \
+                    and abs(price - lvl) <= tolerance:
+                return True
+    except Exception:  # noqa: BLE001 - lying iterable
+        return False
     return False

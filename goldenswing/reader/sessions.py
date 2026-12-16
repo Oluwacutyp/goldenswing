@@ -33,9 +33,17 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
 
         if not isinstance(ts, datetime):
             return "off", False
+        if type(ts) is not datetime:
+            # A lying datetime subclass overrode .hour and read
+            # a killzone at 23:00 — canonicalize to plain fields.
+            g = lambda name: getattr(
+                datetime, name).__get__(ts)
+            ts = datetime(g("year"), g("month"), g("day"),
+                          g("hour"), g("minute"), g("second"),
+                          g("microsecond"), tzinfo=g("tzinfo"))
         if ts.tzinfo is not None:
             ts = ts.astimezone(timezone.utc)
-    except Exception:  # noqa: BLE001 — degenerate clock is absent
+    except Exception:  # noqa: BLE001
         return "off", False
     h = ts.hour
     if 7 <= h < 10 or 12 <= h < 15:
@@ -58,7 +66,8 @@ def session_of(ts: pd.Timestamp) -> tuple[str, bool]:
 def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
     names: list[str] = []
     kzs: list[bool] = []
-    if index is None or isinstance(index, (str, bytes)):
+    if index is None or isinstance(index, (str, bytes, dict, set,
+                                           frozenset)):
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
         # Vectorised hour buckets (perf3): session_of's exact
@@ -71,7 +80,7 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
 
             try:
                 idx = idx.tz_convert(timezone.utc)
-            except Exception:  # noqa: BLE001 — out-of-bounds clock
+            except Exception:  # noqa: BLE001
                 return [session_of(ts)[0] for ts in index], \
                     [session_of(ts)[1] for ts in index]
         hours = np.asarray(idx.hour, dtype=float)

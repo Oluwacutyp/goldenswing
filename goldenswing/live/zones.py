@@ -248,7 +248,14 @@ def _zone_band_ok(zone) -> bool:
     level = getattr(zone, "level", None)
     top = getattr(zone, "top", None)
     bottom = getattr(zone, "bottom", None)
-    return _finite(level) and level > 0 \
+    # Identity is part of the band: a homoglyph/unknown
+    # side ("suppоrt", "junk") read as resistance geometry
+    # by default and entered the cache as a MAJOR, and a
+    # junk tf has no weight/lifecycle meaning at all.
+    return getattr(zone, "side", None) in ("support",
+                                           "resistance") \
+        and getattr(zone, "tf", None) in TF_WEIGHT \
+        and _finite(level) and level > 0 \
         and _finite(top) and _finite(bottom) \
         and 0 < bottom <= top
 
@@ -372,6 +379,8 @@ class StructuralZone:
                 and _finite(self.base_proximal) \
                 and self.base_proximal > 0:
             return float(self.base_proximal)
+        if self.side not in ("support", "resistance"):
+            return 0.0
         edge = self.top if self.side == "support" else self.bottom
         return float(edge) if _finite(edge) and edge > 0 else 0.0
 
@@ -382,6 +391,8 @@ class StructuralZone:
         if self.base_distal is not None and _finite(self.base_distal) \
                 and self.base_distal > 0:
             return float(self.base_distal)
+        if self.side not in ("support", "resistance"):
+            return 0.0
         edge = self.bottom if self.side == "support" else self.top
         return float(edge) if _finite(edge) and edge > 0 else 0.0
 
@@ -463,7 +474,10 @@ class StructuralZone:
                 or cached[2] != self.swing_ts:
             cached = (self.tf, self.side, self.swing_ts,
                       (self.tf, self.side, _ts_iso(self.swing_ts)))
-            self._key_cache = cached
+            # Memo only (validated against the raw fields
+            # above): a frozen snapshot zone must still
+            # answer its key on the tick path.
+            object.__setattr__(self, "_key_cache", cached)
         return cached[3]
 
     @property
@@ -545,28 +559,39 @@ class ZoneOutcome:
     detail: str = ""         # human detail (zone describe + note)
 
 
-def active_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
-    """Tradeable/watchable zones: status active (MAJOR + MINOR)."""
-    if zones is None or isinstance(zones, (str, bytes)):
+def _safe_items(items) -> list:
+    """List from a caller iterable, [] for junk/raising
+    iterables: a lying generator must never crash the
+    tick path or publish a torn half-list."""
+    if items is None or isinstance(items, (str, bytes)):
         return []
     try:
-        items = list(zones)
-    except TypeError:
+        return list(items)
+    except Exception:  # noqa: BLE001
         return []
-    return [z for z in items
-            if getattr(z, "status", None) == "active"
+
+
+def _real_zone(zone) -> bool:
+    """Exact StructuralZone (or its frozen snapshot form):
+    a lying subclass's properties can change level/status
+    between the check and the use."""
+    frozen = globals().get("_FrozenZone")
+    return type(zone) is StructuralZone or (
+        frozen is not None and type(zone) is frozen)
+
+
+def active_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
+    """Tradeable/watchable zones: status active (MAJOR + MINOR)."""
+    return [z for z in _safe_items(zones)
+            if _real_zone(z)
+            and getattr(z, "status", None) == "active"
             and _zone_band_ok(z)]
 
 
 def major_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
     """Active MAJOR zones, score desc."""
-    if zones is None or isinstance(zones, (str, bytes)):
-        return []
-    try:
-        items = list(zones)
-    except TypeError:
-        return []
-    return sorted((z for z in items
+    return sorted((z for z in _safe_items(zones)
+                   if _real_zone(z)
                    if getattr(z, "status", None) == "active"
                    and getattr(z, "tier", None) == "MAJOR"
                    and _zone_band_ok(z)
@@ -585,9 +610,9 @@ def _prepared_others(others, _sort=True):
     snapshot), so one snapshot serves the whole refresh."""
     out = _PreparedOthers()
     max_atr = None
-    if others is None or isinstance(others, (str, bytes)):
-        others = ()
-    for other in others:
+    for other in _safe_items(others):
+        if not _real_zone(other):
+            continue
         if getattr(other, "status", None) not in ("active",
                                                   "noise"):
             continue
@@ -731,6 +756,17 @@ def _active_entry(key, zone) -> list:
     return [key, zone, level, top, bottom, atr_eff,
             zone.side == "resistance", fast, -1]
 
+def _stash_flags(zone, confluence, liquidity, round_number):
+    """Scoring's flag write-back, read-only-safe: a frozen
+    snapshot zone scores without crashing on its guard."""
+    try:
+        zone.confluence = confluence
+        zone.liquidity = liquidity
+        zone.round_number = round_number
+    except AttributeError:
+        pass
+
+
 def score_zone(zone: StructuralZone, others, *, age_d1: float,
                silence_d1: float = 0.0,
                _prepared=None) -> tuple[float, str]:
@@ -747,14 +783,15 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     NOT the zone's age: compute() derives it from ``last_tested``
     (falling back to the swing time for never-tested zones).
     """
-    if not isinstance(zone, StructuralZone):
+    if not _real_zone(zone):
         return 0.0, "noise"
     # Degenerate geometry earns nothing: a non-finite level/ATR
     # zone is corrupt, never MAJOR by TF weight alone (legacy
-    # atr == 0 rows keep the 1.0 ruler fallback).
-    if not _zone_geometry_ok(zone) or not _finite(zone.atr) \
-            or zone.atr < 0:
-        zone.confluence = zone.liquidity = zone.round_number = False
+    # atr == 0 rows keep the 1.0 ruler fallback).  Junk
+    # side/tf identity earns nothing either.
+    if not _zone_geometry_ok(zone) or not _zone_band_ok(zone) \
+            or not _finite(zone.atr) or zone.atr < 0:
+        _stash_flags(zone, False, False, False)
         return 0.0, "noise"
     if not _finite(age_d1):
         age_d1 = math.inf      # corrupt age: no recency premium
@@ -791,7 +828,11 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     width = zone.base_width
     if _finite(width) and width > 0 and _finite(zone.departure_atr) \
             and zone.departure_atr > 0:
-        zone.departure_ratio = zone.departure_atr * atr / width
+        try:
+            zone.departure_ratio = \
+                zone.departure_atr * atr / width
+        except AttributeError:  # frozen snapshot zone
+            pass
     if _finite(zone.departure_ratio) and zone.departure_ratio > 0:
         if zone.departure_ratio >= DEPARTURE_RATIO_MIN:
             provisional += 15.0
@@ -870,9 +911,7 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
         "MINOR" if score >= MINOR_MIN else "noise")
     # Stash the confluence / pool / round flags on the zone for
     # to_dict / describe consumers (scoring is the only writer).
-    zone.confluence = confluence
-    zone.liquidity = pool
-    zone.round_number = round_number
+    _stash_flags(zone, confluence, pool, round_number)
     return score, tier
 
 
@@ -897,13 +936,8 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
         statuses = tuple(include_statuses)
     except TypeError:
         return []
-    if zones is None or isinstance(zones, (str, bytes)):
-        return []
-    try:
-        items = list(zones)
-    except TypeError:
-        return []
-    ordered = sorted((z for z in items
+    ordered = sorted((z for z in _safe_items(zones)
+                      if _real_zone(z)
                       if getattr(z, "status", None) in statuses
                       and _zone_band_ok(z)),
                      key=lambda z: float(z.level))
@@ -946,7 +980,7 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
 
 def describe_zone(zone, *, now=None, cluster: bool = False) -> str:
     """Module-level describe (same format as ``zone.describe``)."""
-    if not isinstance(zone, StructuralZone):
+    if not _real_zone(zone):
         return ""
     return zone.describe(now=now, cluster=cluster)
 
@@ -1199,7 +1233,8 @@ class ZoneStore:
         compute() runs on every bar close.
         """
         return [z for z in self._mirror.values()
-                if z.status == "active" and _zone_band_ok(z)]
+                if _real_zone(z) and z.status == "active"
+                and _zone_band_ok(z)]
 
     def major_zones(self) -> list[StructuralZone]:
         return major_zones(self.active_zones())
@@ -1242,9 +1277,21 @@ class ZoneStore:
         Existing keys are skipped (INSERT OR IGNORE).  Mirror
         adopts the inserted rows.
         """
-        zones = [z for z in zones
-                 if _zone_band_ok(z) and _finite(z.score)
-                 and _finite(z.atr) and z.atr >= 0]
+        zones = [z for z in _safe_items(zones)
+                 if _real_zone(z) and _zone_band_ok(z)
+                 and z.status in ("active", "mitigated",
+                                  "broken", "expired", "noise")
+                 and z.tier in ("MAJOR", "MINOR", "noise")
+                 and (z.swing_ts is None or isinstance(
+                     z.swing_ts,
+                     (str, pd.Timestamp, int, float)))
+                 and all(_finite(getattr(z, f, None))
+                         for f in ("score", "atr", "touches",
+                                   "displacement_atr", "age_d1",
+                                   "consec_beyond",
+                                   "departure_atr", "base_bars",
+                                   "departure_ratio"))
+                 and z.atr >= 0]
         if not zones:
             return 0
         inserted = 0
@@ -2413,7 +2460,9 @@ def _freeze_zone(zone) -> _FrozenZone:
     if isinstance(zone, _FrozenZone):
         return zone
     frozen = object.__new__(_FrozenZone)
-    frozen.__dict__.update(zone.__dict__)
+    frozen.__dict__.update(
+        {k: copy.copy(v) if isinstance(v, (list, dict, set))
+         else v for k, v in zone.__dict__.items()})
     object.__setattr__(frozen, "_frozen", True)
     return frozen
 
@@ -2475,25 +2524,20 @@ class ZoneCache:
         # so it must not alias the caller's mutable zone objects
         # — the store mirror keeps mutating its zones
         # (status/touches) after the swap.
-        if zones is None or isinstance(zones, (str, bytes)):
-            zones = ()
-        try:
-            zone_items = list(zones)
-        except TypeError:
-            zone_items = []
-        actives = sorted((_freeze_zone(z) for z in zone_items
-                          if isinstance(z, StructuralZone)
-                          and z.status == "active"
-                          and _zone_band_ok(z)),
-                         key=lambda z: float(z.level))
+        # Freeze first, judge the frozen snapshot: a lying
+        # subclass's properties are not read at all, and a
+        # raising iterable publishes empty (fail closed),
+        # never a torn half-list or a tick-path crash.
+        actives = sorted(
+            (fz for fz in (_freeze_zone(z)
+                           for z in _safe_items(zones)
+                           if isinstance(z, StructuralZone))
+             if getattr(fz, "status", None) == "active"
+             and _zone_band_ok(fz)),
+            key=lambda z: float(z.level))
         majors = tuple(z for z in actives if z.tier == "MAJOR")
-        if outcomes is None or isinstance(outcomes, (str, bytes)):
-            outcomes = ()
-        try:
-            outcome_items = [o for o in outcomes
-                             if isinstance(o, ZoneOutcome)]
-        except TypeError:
-            outcome_items = []
+        outcome_items = [o for o in _safe_items(outcomes)
+                         if type(o) is ZoneOutcome]
         try:
             tick_id = str(tick_id)
         except Exception:  # noqa: BLE001 - junk id, absent
@@ -2635,10 +2679,17 @@ def fib_flip_zone_dict(frame, *, direction: int, tf: str,
     """
     from .multitf import atr14, fib_levels_from_range, swing_range
 
+    try:
+        direction_ok = not isinstance(direction, bool) \
+            and isinstance(direction, (int, np.integer)) \
+            and int(direction) in (1, -1) \
+            and not isinstance(swing_n, bool) \
+            and isinstance(swing_n, (int, np.integer)) \
+            and 1 <= int(swing_n) <= 1000
+    except Exception:  # noqa: BLE001 - lying int subclass
+        direction_ok = False
     if not isinstance(frame, pd.DataFrame) or len(frame) < 20 \
-            or isinstance(direction, bool) \
-            or not isinstance(direction, (int, np.integer)) \
-            or int(direction) not in (1, -1) \
+            or not direction_ok \
             or not isinstance(tf, str) \
             or frame.columns.duplicated().any() or any(
                 c not in frame.columns
@@ -2646,6 +2697,7 @@ def fib_flip_zone_dict(frame, *, direction: int, tf: str,
                 for c in ("open", "high", "low", "close")):
         return None
     direction = int(direction)
+    swing_n = int(swing_n)
     if isinstance(frame.index, pd.DatetimeIndex):
         # Chronological, duplicate-free (keep-last): a reversed
         # frame read history as the pullback happening now,

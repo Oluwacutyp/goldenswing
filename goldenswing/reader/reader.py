@@ -19,73 +19,75 @@ import datetime as _datetime
 import math
 import numbers
 from collections import deque
-from copy import copy as _copy_obj
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from operator import attrgetter
 
 _POOL_PRICE = attrgetter("price")
-_INF = float("inf")
 
 
 def _fin(v):
-    """Finite real as float, else None.  Plain float/int fast
-    path (the read path's shapes); numbers ABCs are slow, so
-    exotic reals (np.float64, Fraction) take the fallback and
-    bool/junk is absent."""
+    """Finite real as plain float, else None.  Plain float/int
+    fast path (the read path's shapes); exotic reals
+    (np.float64, Fraction) take the fallback.  A huge int
+    (10**400) overflowed float() and crashed the snapshot, and
+    a lying __float__ could raise anything — both absent."""
     tv = type(v)
     if tv is float:
         return v if math.isfinite(v) else None
     if tv is int:
-        return float(v)
-    if isinstance(v, numbers.Real) and not isinstance(v, bool) \
-            and math.isfinite(v):
-        return float(v)
+        try:
+            return float(v)
+        except OverflowError:
+            return None
+    if isinstance(v, numbers.Real) and not isinstance(v, bool):
+        try:
+            fv = float(v)
+        except Exception:  # noqa: BLE001
+            return None
+        return fv if math.isfinite(fv) else None
     return None
 
 
-def _is_sign(v) -> bool:
-    return (type(v) is int and v in (1, -1)) or (
-        isinstance(v, numbers.Integral)
-        and not isinstance(v, bool) and v in (1, -1))
+def _canon_int(v):
+    """Plain int for an integral value, else None.  A lying int
+    subclass compares equal to 1 while holding 999 — membership
+    tests on the object itself fabricated a sign; the canonical
+    value is what gets judged and stored."""
+    if type(v) is int:
+        return v
+    if isinstance(v, bool) or not isinstance(v, numbers.Integral):
+        return None
+    try:
+        return int(v)
+    except Exception:  # noqa: BLE001
+        return None
 
 
-def _is_int(v) -> bool:
-    return type(v) is int or (
-        isinstance(v, numbers.Integral)
-        and not isinstance(v, bool))
+def _canon_str(v):
+    """Plain str for a string value, else None (lying __eq__
+    subclasses canonicalize to their real text)."""
+    if type(v) is str:
+        return v
+    if isinstance(v, str):
+        try:
+            return str(v)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
 
 
-# perf14: copy.copy on slots dataclasses goes through
-# __reduce_ex__/_reconstruct and dominated _snapshot (146k
-# copies per 2600-bar read).  Exact-type field constructors
-# are the identical shallow copy; anything else (subclass /
-# junk shape) keeps the generic copy path.
-def _copy_pool(p):
-    if type(p) is LiquidityPool:
-        return LiquidityPool(p.price, p.side, p.strength,
-                             p.created_at, p.swept_at, p.cleared_at)
-    return _copy_obj(p)
+def _items(items):
+    """Exact list/tuple as-is; a subclass container materializes
+    (its __iter__/__getitem__ may lie or raise), junk is []."""
+    if type(items) in (list, tuple):
+        return items
+    if isinstance(items, (list, tuple)):
+        try:
+            return list(items)
+        except Exception:  # noqa: BLE001
+            return []
+    return []
 
-
-def _copy_fvg(g):
-    if type(g) is FairValueGap:
-        return FairValueGap(g.top, g.bottom, g.direction,
-                            g.created_at, g.mitigated_at)
-    return _copy_obj(g)
-
-
-def _copy_ob(o):
-    if type(o) is OrderBlock:
-        return OrderBlock(o.top, o.bottom, o.direction,
-                          o.created_at, o.candle_index, o.mitigated_at)
-    return _copy_obj(o)
-
-
-def _copy_flip(fl):
-    if type(fl) is FlipLevel:
-        return FlipLevel(fl.price, fl.broken_at, fl.direction,
-                         fl.swing_index, fl.active)
-    return _copy_obj(fl)
 
 import numpy as np
 import pandas as pd
@@ -111,9 +113,16 @@ def _swing_flags(arr, n, kind):
     comparisons — strict on the left, non-strict on the right, a
     NaN centre or neighbour fails every comparison either way, and
     centres without ``n`` bars on both sides are absent."""
+    n = _canon_int(n)
+    kind = _canon_str(kind)
+    if kind not in ("high", "low") or n is None or n < 1:
+        return np.zeros(0, dtype=bool)
+    if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "fiu":
+        arr = indicators._float_array(arr)
+    elif arr.dtype != np.float64:
+        arr = arr.astype(float)
     flags = np.zeros(len(arr), dtype=bool)
-    if not isinstance(n, (int, np.integer)) or isinstance(n, bool) \
-            or n < 1 or len(arr) < 2 * n + 1:
+    if arr.ndim != 1 or len(arr) < 2 * n + 1:
         return flags
     v = arr[n:-n]
     ok = np.isfinite(v)
@@ -152,6 +161,15 @@ _ABS_PRICE_MAX = 1e12
 _ABS_PRICE_MIN = 1e-12
 
 
+def _price_fin(v):
+    """Finite price inside the absolute guard, else None — a
+    1e308 pool/range/level is unit corruption, not a level."""
+    fv = _fin(v)
+    if fv is None or not _ABS_PRICE_MIN <= fv <= _ABS_PRICE_MAX:
+        return None
+    return fv
+
+
 def _scale_ok(high, low, close, geom_ok):
     """Accepted-bar mask: geometry + magnitude seam (above)."""
     ok = geom_ok & (high <= _ABS_PRICE_MAX) \
@@ -180,34 +198,52 @@ def _scale_ok(high, low, close, geom_ok):
     return ok
 
 
-def _latest_active(items, n, t=None):
-    """Latest ``n`` active items, newest first.  Items are appended
-    in created_at order, so a reverse scan collecting actives is
-    exactly ``sorted(active, key=created_at, reverse=True)[:n]``
-    (stable sort keeps append order among equal created_at; the
-    reverse scan reverses those ties — created_at ties cannot
-    occur: at most one FVG and one OB are created per bar).
+def _latest_active(items, n, t=None, kind=None):
+    """Latest ``n`` active zones, newest first, as validated
+    plain FairValueGap/OrderBlock objects.
 
-    Junk entries (missing/bool/non-finite bounds, junk direction,
-    future creation) are absent, never a match or a crash."""
-    if not isinstance(items, (list, tuple)):
+    Items are appended in created_at order, so a reverse scan
+    collecting actives is exactly the newest-first order.
+    Junk entries (missing/boom attributes, bool/non-finite/
+    off-scale bounds, lying direction, future creation,
+    zero-width FVG, OB candle after its creation) are absent,
+    never a match or a crash.  The validated values are
+    materialized once: a TOCTOU property that turns inf after
+    validation cannot rewrite the snapshot, and a lying
+    subclass never reaches consumers."""
+    n = _canon_int(n)
+    t = _canon_int(t) if t is not None else None
+    if n is None or n <= 0:
         return []
+    n = min(n, 1000)
     out = []
-    for it in reversed(items):
+    for it in reversed(_items(items)):
         try:
             if it.mitigated_at is not None:
                 continue
-            top, bottom, direction = it.top, it.bottom, it.direction
-            created = it.created_at
-        except AttributeError:
+            top, bottom = it.top, it.bottom
+            direction, created = it.direction, it.created_at
+            candle = it.candle_index if kind == "ob" else None
+        except Exception:  # noqa: BLE001, S112
             continue
-        if not _is_sign(direction) \
-                or _fin(top) is None or _fin(bottom) is None \
-                or top < bottom \
-                or not _is_int(created) \
+        direction, created = _canon_int(direction), _canon_int(created)
+        top_f, bottom_f = _price_fin(top), _price_fin(bottom)
+        if direction not in (1, -1) or top_f is None \
+                or bottom_f is None or created is None \
                 or created < 0 or (t is not None and created > t):
             continue
-        out.append(it)
+        if kind == "ob":
+            candle = _canon_int(candle)
+            if top_f < bottom_f or candle is None \
+                    or not 0 <= candle <= created:
+                continue
+            out.append(OrderBlock(top_f, bottom_f, direction,
+                                  created, candle))
+        else:
+            if top_f <= bottom_f:  # a gap has width; OB may be flat
+                continue
+            out.append(FairValueGap(top_f, bottom_f, direction,
+                                    created))
         if len(out) == n:
             break
     return out
@@ -239,12 +275,20 @@ class ReaderConfig:
         false forever.  Clean configs pass through unchanged."""
         d = ReaderConfig()
 
+        def _get(name):
+            # A descriptor/boom/missing field is absent (default),
+            # never a crash out of sanitized().
+            try:
+                return getattr(self, name)
+            except Exception:  # noqa: BLE001
+                return getattr(d, name)
+
         def _int(v, default, lo, hi=10_000_000):
-            if isinstance(v, bool):
+            if isinstance(v, (bool, np.bool_)):
                 return default
             try:
                 iv = int(v)
-            except (TypeError, ValueError, OverflowError):
+            except Exception:  # noqa: BLE001
                 return default
             # Cap: a huge window/period allocated frame-sized
             # padding per unit (atr_pct_window=1e9 OOM-killed
@@ -252,11 +296,11 @@ class ReaderConfig:
             return min(iv, hi) if iv >= lo else default
 
         def _float(v, default, lo, hi=None, exclusive=False):
-            if isinstance(v, bool):
+            if isinstance(v, (bool, np.bool_)):
                 return default
             try:
                 fv = float(v)
-            except (TypeError, ValueError, OverflowError):
+            except Exception:  # noqa: BLE001
                 return default
             if not math.isfinite(fv) \
                     or (fv <= lo if exclusive else fv < lo):
@@ -265,12 +309,14 @@ class ReaderConfig:
             # on the frame into one level.
             return min(fv, hi) if hi is not None else fv
 
-        return replace(
-            self,
-            fractal_n=_int(self.fractal_n, d.fractal_n, 1, 1000),
-            atr_period=_int(self.atr_period, d.atr_period, 1, 100_000),
-            atr_pct_window=_int(self.atr_pct_window, d.atr_pct_window, 1, 1_000_000),
-            range_lookback=_int(self.range_lookback, d.range_lookback, 1, 1_000_000),
+        # Plain construction, never replace(self): a subclass
+        # __init__ re-junked sanitized fields (fractal_n=0)
+        # and a data-descriptor property crashed replace().
+        return ReaderConfig(
+            fractal_n=_int(_get('fractal_n'), d.fractal_n, 1, 1000),
+            atr_period=_int(_get('atr_period'), d.atr_period, 1, 100_000),
+            atr_pct_window=_int(_get('atr_pct_window'), d.atr_pct_window, 1, 1_000_000),
+            range_lookback=_int(_get('range_lookback'), d.range_lookback, 1, 1_000_000),
             # Zero displacement thresholds are degenerate, not
             # "everything counts": disp_body_atr=0 made every bar
             # a displacement candle, displacement_min=0 minted an
@@ -278,19 +324,19 @@ class ReaderConfig:
             displacement_min=_float(self.displacement_min,
                                     d.displacement_min, 0.0,
                                     exclusive=True),
-            ob_search=_int(self.ob_search, d.ob_search, 0, 100_000),
+            ob_search=_int(_get('ob_search'), d.ob_search, 0, 100_000),
             pool_merge_tol_atr=_float(self.pool_merge_tol_atr,
                                       d.pool_merge_tol_atr, 0.0,
                                       hi=2.0),
-            max_level_age=_int(self.max_level_age, d.max_level_age, 0),
-            max_pool_age=_int(self.max_pool_age, d.max_pool_age, 0),
-            disp_body_atr=_float(self.disp_body_atr, d.disp_body_atr,
+            max_level_age=_int(_get('max_level_age'), d.max_level_age, 0),
+            max_pool_age=_int(_get('max_pool_age'), d.max_pool_age, 0),
+            disp_body_atr=_float(_get('disp_body_atr'), d.disp_body_atr,
                                  0.0, exclusive=True),
-            daily_fractal_n=_int(self.daily_fractal_n, d.daily_fractal_n, 1, 1000),
+            daily_fractal_n=_int(_get('daily_fractal_n'), d.daily_fractal_n, 1, 1000),
             daily_ema_period=_int(self.daily_ema_period,
                                   d.daily_ema_period, 1, 100_000),
-            daily_min_days=_int(self.daily_min_days, d.daily_min_days, 0, 100_000),
-            flip_max_age=_int(self.flip_max_age, d.flip_max_age, 0),
+            daily_min_days=_int(_get('daily_min_days'), d.daily_min_days, 0, 100_000),
+            flip_max_age=_int(_get('flip_max_age'), d.flip_max_age, 0),
         )
 
 
@@ -303,8 +349,13 @@ class MarketReader:
     def _is_swing(self, arr: np.ndarray, i: int, n: int, kind: str) -> bool:
         # n<1 would make every bar a swing (n=0) or index future
         # bars (n<0, lookahead); out-of-range centre is absent.
-        if not isinstance(n, (int, np.integer)) or isinstance(n, bool) \
-                or n < 1 or i < n or i + n >= len(arr):
+        n, i, kind = _canon_int(n), _canon_int(i), _canon_str(kind)
+        if kind not in ("high", "low") or n is None or i is None \
+                or n < 1:
+            return False
+        if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "fiu":
+            arr = indicators._float_array(arr)
+        if arr.ndim != 1 or i < n or i + n >= len(arr):
             return False
         v = arr[i]
         if not math.isfinite(v):
@@ -379,7 +430,7 @@ class MarketReader:
                 index_utc = (index.tz_convert("UTC")
                              if index.tz is not None
                              else index.tz_localize("UTC"))
-            except Exception:  # noqa: BLE001 — out-of-bounds clock
+            except Exception:  # noqa: BLE001
                 return []
         elif index.dtype == object:
             # Object index of datetimes / timestamp strings (e.g.
@@ -877,7 +928,10 @@ class MarketReader:
                        for c in ("open", "high", "low", "close")):
             # bar_day is a trading-day DatetimeIndex; a list of
             # strings/unhashables grouped into junk keys (or
-            # crashed) — absent, never fabricated days.
+            # crashed) — absent, never fabricated days.  An
+            # unordered/NaT day sequence has no honest day order.
+            return {}
+        if bar_day.hasnans or not bar_day.is_monotonic_increasing:
             return {}
         cfg = ReaderConfig.sanitized(cfg) \
             if isinstance(cfg, ReaderConfig) else ReaderConfig()
@@ -912,6 +966,17 @@ class MarketReader:
         d_high[_inverted] = np.nan
         d_low[_inverted] = np.nan
         d_close[(d_close > d_high) | (d_close < d_low)] = np.nan
+        # Magnitude seam at daily scale too: unit-corruption days
+        # (1e6 inside a 3700 frame) minted a daily swing/bias for
+        # direct callers.  read() bars already passed the intraday
+        # seam, so honest aggregates are unchanged.
+        _geom = np.isfinite(d_high) & np.isfinite(d_low) \
+            & np.isfinite(d_close) & (d_high >= d_low) \
+            & (d_close <= d_high) & (d_close >= d_low)
+        _ok = _scale_ok(d_high, d_low, d_close, _geom)
+        d_high[~_ok] = np.nan
+        d_low[~_ok] = np.nan
+        d_close[~_ok] = np.nan
         d_ema = indicators.ema(d_close, cfg.daily_ema_period)
         n = cfg.daily_fractal_n
 
@@ -954,48 +1019,44 @@ class MarketReader:
     # -- helpers -------------------------------------------------------------
     def _add_pool(self, pools: list[LiquidityPool], price: float, side: str,
                   t: int, atr_t: float, cfg: ReaderConfig) -> None:
-        # Degenerate pool is absent: a NaN/inf/bool price or junk
-        # side minted a phantom level, and an inf ATR/tolerance
-        # fused a far pool into a real one, destroying it.
+        # Degenerate pool is absent: a NaN/inf/bool/huge/off-scale
+        # price or a lying-junk side minted a phantom level, and
+        # an inf ATR/tolerance fused a far pool into a real one,
+        # destroying it.  Values are canonicalized once.
+        side, t = _canon_str(side), _canon_int(t)
+        price_f = _price_fin(price)
         if not isinstance(pools, list) or side not in ("bsl", "ssl") \
-                or isinstance(price, bool) \
-                or not isinstance(price, numbers.Real) \
-                or not math.isfinite(price) or price <= 0 \
-                or isinstance(t, bool) \
-                or not isinstance(t, numbers.Integral) or t < 0:
+                or price_f is None or t is None or t < 0:
             return
-        price = float(price)
-        tol_atr = getattr(cfg, "pool_merge_tol_atr", None)
-        if isinstance(tol_atr, bool) \
-                or not isinstance(tol_atr, numbers.Real) \
-                or not math.isfinite(tol_atr) or tol_atr < 0:
-            tol_atr = ReaderConfig().pool_merge_tol_atr
-        tol_atr = min(float(tol_atr), 2.0)  # sanitized cap
-        atr_ok = isinstance(atr_t, numbers.Real) \
-            and not isinstance(atr_t, bool) \
-            and math.isfinite(atr_t) and atr_t > 0
-        tol = tol_atr * float(atr_t) if atr_ok else 0.0
+        try:
+            tol_atr = getattr(cfg, "pool_merge_tol_atr", None)
+        except Exception:  # noqa: BLE001
+            tol_atr = None
+        tol_f = _fin(tol_atr)
+        if tol_f is None or tol_f < 0:
+            tol_f = ReaderConfig().pool_merge_tol_atr
+        tol_f = min(tol_f, 2.0)  # sanitized cap
+        atr_f = _fin(atr_t)
+        tol = tol_f * atr_f if atr_f is not None and atr_f > 0 else 0.0
         for p in pools:
             try:
-                if p.swept_at is not None or p.cleared_at is not None \
-                        or p.side != side:
+                if p.swept_at is not None or p.cleared_at is not None:
                     continue
-                p_price, p_strength = p.price, p.strength
-            except AttributeError:
+                p_side, p_price, p_strength = p.side, p.price, p.strength
+            except Exception:  # noqa: BLE001, S112
                 continue
-            if isinstance(p_price, bool) \
-                    or not isinstance(p_price, numbers.Real) \
-                    or not math.isfinite(p_price) \
-                    or isinstance(p_strength, bool) \
-                    or not isinstance(p_strength, numbers.Integral):
+            p_price_f = _price_fin(p_price)
+            p_strength_i = _canon_int(p_strength)
+            if _canon_str(p_side) != side or p_price_f is None \
+                    or p_strength_i is None or p_strength_i < 1:
                 continue
-            if abs(p_price - price) <= tol:
-                p.strength += 1
-                p.price = max(p_price, price) if side == "bsl" \
-                    else min(p_price, price)
+            if abs(p_price_f - price_f) <= tol:
+                p.strength = p_strength_i + 1
+                p.price = max(p_price_f, price_f) if side == "bsl" \
+                    else min(p_price_f, price_f)
                 return
-        pools.append(LiquidityPool(price=price, side=side, strength=1,
-                                   created_at=int(t)))
+        pools.append(LiquidityPool(price=price_f, side=side, strength=1,
+                                   created_at=t))
 
     def _make_order_block(self, event: StructureEvent, t: int,
                           open_: np.ndarray, high: np.ndarray,
@@ -1004,13 +1065,15 @@ class MarketReader:
         # Degenerate event/bar is absent: direction=True minted a
         # bullish OB, t past the arrays crashed, and a NaN-high
         # opposite candle minted a NaN-top zone.
-        d = getattr(event, "direction", None)
-        if isinstance(d, bool) or not isinstance(d, numbers.Integral) \
-                or d not in (1, -1) \
-                or isinstance(t, bool) \
-                or not isinstance(t, numbers.Integral) or t < 0:
+        try:
+            d = _canon_int(getattr(event, "direction", None))
+            kind = _canon_str(getattr(event, "kind", None))
+        except Exception:  # noqa: BLE001
             return None
-        d, t = int(d), int(t)
+        t = _canon_int(t)
+        if d not in (1, -1) or kind not in ("BOS", "CHOCH") \
+                or t is None or t < 0:
+            return None
         open_ = indicators._float_array(open_)
         high = indicators._float_array(high)
         low = indicators._float_array(low)
@@ -1018,21 +1081,22 @@ class MarketReader:
         br = indicators._float_array(br)
         if t >= min(len(open_), len(high), len(low), len(close), len(br)):
             return None
-        disp_min = getattr(cfg, "displacement_min", None)
-        if isinstance(disp_min, bool) \
-                or not isinstance(disp_min, numbers.Real) \
-                or not math.isfinite(disp_min) or disp_min <= 0:
+        try:
+            disp_min = _fin(getattr(cfg, "displacement_min", None))
+            ob_search = _canon_int(getattr(cfg, "ob_search", None))
+        except Exception:  # noqa: BLE001
+            disp_min = ob_search = None
+        if disp_min is None or disp_min <= 0:
             disp_min = ReaderConfig().displacement_min
-        ob_search = getattr(cfg, "ob_search", None)
-        if isinstance(ob_search, bool) \
-                or not isinstance(ob_search, numbers.Integral) \
-                or ob_search < 0:
+        if ob_search is None or ob_search < 0:
             ob_search = ReaderConfig().ob_search
-        ob_search = min(int(ob_search), 100_000)
+        ob_search = min(ob_search, 100_000)
         # strongest displacement bar in the leg, same direction as the break
         m, best = None, float(disp_min)
         for k in range(max(0, t - ob_search), t + 1):
-            if d * br[k] >= best:
+            # An inf body ratio is absent evidence, not the
+            # strongest displacement leg on the frame.
+            if math.isfinite(br[k]) and d * br[k] >= best:
                 m, best = k, d * br[k]
         if m is None:
             return None
@@ -1040,7 +1104,9 @@ class MarketReader:
         for j in range(m, max(-1, m - ob_search - 1), -1):
             top, bottom = float(high[j]), float(low[j])
             if not (math.isfinite(top) and math.isfinite(bottom)
-                    and top >= bottom and bottom > 0
+                    and top >= bottom
+                    and _ABS_PRICE_MIN <= bottom
+                    and top <= _ABS_PRICE_MAX
                     and top >= max(open_[j], close[j])
                     and bottom <= min(open_[j], close[j])):
                 continue
@@ -1062,39 +1128,72 @@ class MarketReader:
                   ema_stack=0, flips=None, cfg=None,
                   _range="unset") -> MarketState:
         # Degenerate snapshot inputs are absent/neutral, never
-        # fabricated state and never a crash: a bool pool price
-        # (True == 1.0) sat in pools_below, bool atr_pct read
-        # "compressed", inf momentum/session-high passed through,
-        # junk fvgs/flips/swings/events crashed.  Read-path values
-        # are already sound and pass through unchanged.
-        def _age(v):
-            return int(v) if _is_int(v) and 0 <= v <= t else None
+        # fabricated state and never a crash.  Every value is
+        # canonicalized once (plain float/int/str) and every
+        # structure materialized as a validated plain object:
+        # a lying subclass (EvilStr == everything, EvilInt(999)
+        # == 1), a boom property, or a TOCTOU attribute that
+        # turns inf after validation cannot reach consumers,
+        # and a later sweep/mitigation cannot rewrite history.
+        # Read-path values are sound and pass through unchanged.
+        t_i = _canon_int(t)
+        t = t_i if t_i is not None and t_i >= 0 else 0
 
-        t = int(t) if _is_int(t) and t >= 0 else 0
-        close_f = _fin(close)
+        def _age(v):
+            v = _canon_int(v)
+            return v if v is not None and 0 <= v <= t else None
+
+        # Timestamp: a real clock or None (tests pass None);
+        # junk/NaT/lying-datetime-subclass is absent/canonical.
+        if ts is not None:
+            if type(ts) is _datetime.datetime or \
+                    type(ts) is pd.Timestamp:
+                try:
+                    if pd.isna(ts):
+                        ts = None
+                except Exception:  # noqa: BLE001
+                    ts = None
+            elif isinstance(ts, _datetime.datetime):
+                try:
+                    # Base descriptors: a subclass .hour property
+                    # lies about the stored clock.
+                    g = lambda name: getattr(
+                        _datetime.datetime, name).__get__(ts)
+                    ts = _datetime.datetime(
+                        g("year"), g("month"), g("day"), g("hour"),
+                        g("minute"), g("second"), g("microsecond"),
+                        tzinfo=g("tzinfo"))
+                except Exception:  # noqa: BLE001
+                    ts = None
+            else:
+                ts = None
+        close_f = _price_fin(close)
         close = close_f if close_f is not None else float("nan")
         atr_f = _fin(atr)
-        atr = atr_f if atr_f is not None and atr_f > 0 else 0.0
+        atr = atr_f if atr_f is not None and 0 < atr_f <= _ABS_PRICE_MAX \
+            else 0.0
+        trend = _canon_str(trend)
         trend = trend if trend in ("up", "down", "range") else "range"
+        daily_trend = _canon_str(daily_trend)
         daily_trend = daily_trend if daily_trend in (
             "up", "down", "range") else "range"
-        daily_bias = int(daily_bias) if _is_int(daily_bias) \
-            and daily_bias in (-1, 0, 1) else 0
-        ema_stack = int(ema_stack) if _is_int(ema_stack) \
-            and ema_stack in (-1, 0, 1) else 0
-        d_sh, d_sl = _fin(daily_swing_high), _fin(daily_swing_low)
-        daily_swing_high = d_sh if d_sh is not None and d_sh > 0 else None
-        daily_swing_low = d_sl if d_sl is not None and d_sl > 0 else None
+        daily_bias = _canon_int(daily_bias)
+        daily_bias = daily_bias if daily_bias in (-1, 0, 1) else 0
+        ema_stack = _canon_int(ema_stack)
+        ema_stack = ema_stack if ema_stack in (-1, 0, 1) else 0
+        daily_swing_high = _price_fin(daily_swing_high)
+        daily_swing_low = _price_fin(daily_swing_low)
         momentum = _fin(momentum) or 0.0
         body = _fin(body) or 0.0
         bull_disp = max(0.0, _fin(bull_disp) or 0.0)
         bear_disp = max(0.0, _fin(bear_disp) or 0.0)
-        sess_hi_f, sess_lo_f = _fin(sess_hi), _fin(sess_lo)
+        sess_hi_f, sess_lo_f = _price_fin(sess_hi), _price_fin(sess_lo)
         if sess_hi_f is not None and sess_lo_f is not None \
                 and sess_hi_f < sess_lo_f:
             sess_hi_f = sess_lo_f = None
         sess_hi = sess_hi_f if sess_hi_f is not None else float("nan")
         sess_lo = sess_lo_f if sess_lo_f is not None else float("nan")
+        session = _canon_str(session)
         session = session if session in (
             "asia", "london", "overlap", "newyork", "off") else "off"
         killzone = bool(killzone) if isinstance(
@@ -1109,21 +1208,23 @@ class MarketReader:
             try:
                 idx, direction, level = ev.index, ev.direction, ev.level
                 kind = getattr(ev, "kind", None)
-            except AttributeError:
+                extreme = getattr(ev, "extreme", None)
+            except Exception:  # noqa: BLE001
                 return None
-            if kinds is not None and kind not in kinds:
+            idx, direction = _canon_int(idx), _canon_int(direction)
+            level_f = _price_fin(level)
+            if direction not in (1, -1) or idx is None \
+                    or not 0 <= idx <= t or level_f is None:
                 return None
-            if not _is_sign(direction) or not _is_int(idx) \
-                    or not 0 <= idx <= t:
-                return None
-            level_f = _fin(level)
-            if level_f is None or level_f <= 0:
-                return None
-            if kinds is None:  # sweep: extreme must be sound too
-                extreme_f = _fin(getattr(ev, "extreme", None))
-                if extreme_f is None or extreme_f <= 0:
+            if kinds is not None:
+                kind = _canon_str(kind)
+                if kind not in kinds:
                     return None
-            return ev
+                return StructureEvent(idx, kind, direction, level_f)
+            extreme_f = _price_fin(extreme)
+            if extreme_f is None:
+                return None
+            return SweepEvent(idx, level_f, extreme_f, direction)
 
         last_event = _sound_event(last_event, ("BOS", "CHOCH"))
         last_sweep = _sound_event(last_sweep, None)
@@ -1131,48 +1232,43 @@ class MarketReader:
         # cfg: the read's already-sanitized config (perf3 —
         # re-sanitizing per bar dominated the snapshot).  Only
         # range_lookback is read here; validate that one field.
-        _rl = getattr(cfg, "range_lookback", None) if cfg is not None \
-            else getattr(self.cfg, "range_lookback", None)
-        range_lookback = int(_rl) if _is_int(_rl) \
-            and _rl >= 1 else ReaderConfig().range_lookback
+        try:
+            _rl = _canon_int(getattr(
+                cfg if cfg is not None else self.cfg,
+                "range_lookback", None))
+        except Exception:  # noqa: BLE001
+            _rl = None
+        range_lookback = _rl if _rl is not None and _rl >= 1 \
+            else ReaderConfig().range_lookback
         range_lookback = min(range_lookback, 1_000_000)
 
         def _sound_swings(items, kind):
-            if not isinstance(items, (list, tuple)):
-                return []
             out = []
-            for s in items:
+            for s in _items(items):
                 try:
                     price, idx, conf, k = (s.price, s.index,
                                            s.confirmed_at, s.kind)
-                except AttributeError:
+                except Exception:  # noqa: BLE001, S112
                     continue
-                if k != kind or not _is_int(idx) or not _is_int(conf) \
+                idx, conf = _canon_int(idx), _canon_int(conf)
+                price_f = _price_fin(price)
+                if _canon_str(k) != kind or idx is None \
+                        or conf is None or price_f is None \
                         or not 0 <= idx <= conf <= t:
                     continue
-                if type(price) is float:
-                    if not 0.0 < price < _INF:
-                        continue
-                else:
-                    price_f = _fin(price)
-                    if price_f is None or price_f <= 0:
-                        continue
-                out.append(s)
+                out.append(SwingPoint(price_f, idx, conf, kind))
             return out
 
-        swing_highs = swing_highs if isinstance(
-            swing_highs, (list, tuple)) else []
-        swing_lows = swing_lows if isinstance(
-            swing_lows, (list, tuple)) else []
-        pools = pools if isinstance(pools, (list, tuple)) else []
+        swing_highs = _items(swing_highs)
+        swing_lows = _items(swing_lows)
+        pools = _items(pools)
         atr_pct_f = _fin(atr_pct)
         # Absent reads neutral 50, never NaN state; a finite
         # out-of-range percentile clamps to the 0..100 scale.
         atr_pct = min(100.0, max(0.0, atr_pct_f)) \
             if atr_pct_f is not None else 50.0
-        # Perf6: one partition pass over pools (order preserved,
-        # so nsmallest/nlargest tie order is identical), instead
-        # of two generator scans feeding the sort.
+        # One partition pass over pools, materializing validated
+        # plain pools (order preserved, stable sort ties equal).
         _above_c: list = []
         _below_c: list = []
         if math.isfinite(close):
@@ -1183,39 +1279,32 @@ class MarketReader:
                         continue
                     price, side = p.price, p.side
                     strength, created = p.strength, p.created_at
-                except AttributeError:
+                except Exception:  # noqa: BLE001, S112
                     continue
-                if side not in ("bsl", "ssl") \
-                        or not _is_int(strength) or strength < 1 \
-                        or not _is_int(created) \
+                side = _canon_str(side)
+                strength, created = (_canon_int(strength),
+                                     _canon_int(created))
+                price_f = _price_fin(price)
+                if side not in ("bsl", "ssl") or price_f is None \
+                        or strength is None \
+                        or not 1 <= strength <= 1_000_000 \
+                        or created is None \
                         or not 0 <= created <= t:
                     continue
-                price_f = price if type(price) is float \
-                    and 0.0 < price < _INF else _fin(price)
-                if price_f is None or price_f <= 0:
-                    continue
+                pool = LiquidityPool(price_f, side, strength, created)
                 if price_f > close:
-                    _above_c.append(p)
+                    _above_c.append(pool)
                 elif price_f < close:
-                    _below_c.append(p)
-        # perf10: sorted()[:6] is exactly nsmallest(6) /
-        # nlargest(6) (documented equivalence, stable ties)
-        # and measurably faster at pool-candidate sizes.
-        # Snapshot copies: pools/FVGs/OBs/flips are mutable
-        # running structures — a later sweep/mitigation/merge
-        # must not rewrite an earlier state's lists (aliasing
-        # made history claim swept pools were already swept).
-        above = [_copy_pool(p) for p in
-                 sorted(_above_c, key=_POOL_PRICE)[:6]]
-        below = [_copy_pool(p) for p in
-                 sorted(_below_c, key=_POOL_PRICE, reverse=True)[:6]]
+                    _below_c.append(pool)
+        above = sorted(_above_c, key=_POOL_PRICE)[:6]
+        below = sorted(_below_c, key=_POOL_PRICE, reverse=True)[:6]
 
-        # dealing range from confirmed swings inside the lookback;
+        # Dealing range from confirmed swings inside the lookback;
         # read() passes its monotonic-deque fronts as _range (a
         # tuple, or None when either side is empty and the window
         # fallback applies).  External callers omit it.  A junk
         # _range pair is absent — window fallback, never a crash.
-        if isinstance(_range, str) and _range == "unset":
+        if _canon_str(_range) == "unset":
             hs = [s.price for s in _sound_swings(swing_highs, "high")
                   if s.index >= t - range_lookback]
             ls = [s.price for s in _sound_swings(swing_lows, "low")
@@ -1223,18 +1312,18 @@ class MarketReader:
             _range = (max(hs), min(ls)) if hs and ls else None
         r_hi = r_lo = None
         if isinstance(_range, (list, tuple)) and len(_range) == 2:
-            _hi_f, _lo_f = _fin(_range[0]), _fin(_range[1])
+            _hi_f, _lo_f = _price_fin(_range[0]), _price_fin(_range[1])
             if _hi_f is not None and _lo_f is not None \
-                    and _hi_f >= _lo_f > 0:
+                    and _hi_f >= _lo_f:
                 r_hi, r_lo = _hi_f, _lo_f
         if r_hi is None:
             w = slice(max(0, t - 50), t + 1)
-            _high = indicators._float_array(high)
-            _low = indicators._float_array(low)
-            hw = _high[w]
-            lw = _low[w]
-            hw = hw[np.isfinite(hw) & (hw > 0)]
-            lw = lw[np.isfinite(lw) & (lw > 0)]
+            hw = indicators._float_array(high)[w]
+            lw = indicators._float_array(low)[w]
+            hw = hw[np.isfinite(hw) & (hw >= _ABS_PRICE_MIN)
+                    & (hw <= _ABS_PRICE_MAX)]
+            lw = lw[np.isfinite(lw) & (lw >= _ABS_PRICE_MIN)
+                    & (lw <= _ABS_PRICE_MAX)]
             r_hi = float(np.max(hw)) if len(hw) else float("nan")
             r_lo = float(np.min(lw)) if len(lw) else float("nan")
         if math.isfinite(r_hi) and math.isfinite(r_lo) and r_hi > r_lo \
@@ -1252,24 +1341,25 @@ class MarketReader:
             vol = "normal"
 
         def _sound_flips(items):
-            if not isinstance(items, (list, tuple)):
-                return []
             out = []
-            for fl in items:
+            for fl in _items(items):
                 try:
                     if fl.active is not True:
                         continue
                     price, direction = fl.price, fl.direction
-                    broken = fl.broken_at
-                except AttributeError:
+                    broken, swing_idx = fl.broken_at, fl.swing_index
+                except Exception:  # noqa: BLE001, S112
                     continue
-                price_f = _fin(price)
-                if price_f is None or price_f <= 0 \
-                        or not _is_sign(direction) \
-                        or not _is_int(broken) \
-                        or not 0 <= broken <= t:
+                price_f = _price_fin(price)
+                direction = _canon_int(direction)
+                broken, swing_idx = (_canon_int(broken),
+                                     _canon_int(swing_idx))
+                if price_f is None or direction not in (1, -1) \
+                        or broken is None or swing_idx is None \
+                        or not 0 <= swing_idx <= broken <= t:
                     continue
-                out.append(_copy_flip(fl))
+                out.append(FlipLevel(price_f, broken, direction,
+                                     swing_idx, True))
             return out
 
         return MarketState(
@@ -1287,10 +1377,8 @@ class MarketReader:
             pools_below=below,
             last_sweep=last_sweep,
             sweep_age=(t - last_sweep.index) if last_sweep else None,
-            active_fvgs=[_copy_fvg(g)
-                         for g in _latest_active(fvgs, 8, t)],
-            active_obs=[_copy_ob(o)
-                        for o in _latest_active(obs, 8, t)],
+            active_fvgs=_latest_active(fvgs, 8, t, "fvg"),
+            active_obs=_latest_active(obs, 8, t, "ob"),
             range_high=r_hi,
             range_low=r_lo,
             eq_position=eq,

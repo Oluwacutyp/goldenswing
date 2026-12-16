@@ -106,6 +106,11 @@ def detect_zones(
     """
     window_size = exact_param_int(window_size, "window_size", 1)
     eq_threshold = finite_param(eq_threshold, "eq_threshold")
+    if eq_threshold > 0.5:
+        # A fraction of the range beyond the whole half-range
+        # makes every bar "equilibrium": junk, named.
+        raise ValueError(
+            f"eq_threshold must be <= 0.5, got {eq_threshold!r}")
     tie = validate_tie(tie)
     resolve_confirm_lag(confirm_lag, window_size,
                         injected=swing_high is not None)
@@ -138,15 +143,21 @@ def detect_zones(
     rl = shift_forward(sl, shift)
     valid = np.isfinite(rh) & np.isfinite(rl) & np.isfinite(cl) & (rh > rl)
     eq = np.full(n, np.nan, dtype=np.float64)
-    eq[valid] = (rh[valid] + rl[valid]) / 2.0
-    # range size for threshold
-    rng = rh - rl
+    # Overflow-safe midpoint: (rh + rl) / 2 is inf for two
+    # near-max prices, which fabricated a discount read.
+    eq[valid] = rl[valid] / 2.0 + rh[valid] / 2.0
     premium = np.zeros(n, dtype=bool)
     discount = np.zeros(n, dtype=bool)
     equilibrium = np.zeros(n, dtype=bool)
     # equilibrium where |close - eq| / rng <= threshold
-    with np.errstate(divide="ignore", invalid="ignore"):
-        dist = np.abs(cl - eq) / rng
+    with np.errstate(divide="ignore", invalid="ignore",
+                     over="ignore"):
+        # Long-double span: rh - rl overflows float64 at
+        # near-max prices and the 0 distance read equilibrium.
+        dist = (np.abs(cl.astype(np.longdouble)
+                       - eq.astype(np.longdouble))
+                / (rh.astype(np.longdouble)
+                   - rl.astype(np.longdouble)))
     is_eq = valid & (dist <= eq_threshold)
     equilibrium[is_eq] = True
     # premium: close > eq and not equilibrium
@@ -156,9 +167,9 @@ def detect_zones(
     ote_low = np.full(n, np.nan, dtype=np.float64)
     ote_705 = np.full(n, np.nan, dtype=np.float64)
     ote_high = np.full(n, np.nan, dtype=np.float64)
-    ote_low[valid] = rl[valid] + 0.618 * rng[valid]
-    ote_705[valid] = rl[valid] + 0.705 * rng[valid]
-    ote_high[valid] = rl[valid] + 0.786 * rng[valid]
+    for frac, arr in ((0.618, ote_low), (0.705, ote_705),
+                      (0.786, ote_high)):
+        arr[valid] = rl[valid] * (1.0 - frac) + rh[valid] * frac
     in_ote = np.zeros(n, dtype=bool)
     in_ote[valid] = (cl[valid] >= ote_low[valid]) & (cl[valid] <= ote_high[valid])
     return ZoneResult(premium, discount, equilibrium, rh, rl, eq, ote_high, ote_low, ote_705, in_ote)

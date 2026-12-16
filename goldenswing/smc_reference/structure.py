@@ -249,30 +249,40 @@ def detect_structure(
     # First-cross-only filter: suppress consecutive triggers on same level
     # A break is valid only if previous bar didn't already break same level
     # or level changed.
-    def _first_cross(raw, level, valid, direction):
+    def _first_cross(raw, level, valid, direction, measure):
         """First cross of a level only.  An invalid bar (NaN/corrupt
         close, or no level yet) is UNKNOWN, not a dip back inside:
         upstream treated the NaN bar as a level change, so price
         still beyond the level re-triggered the same BOS after it.
         The armed state therefore only resets on a VALID bar back
-        inside.  A level change to a NEARER level price already
-        exceeds is not a new cross either (a lower swing high
-        confirmed mid-excursion re-triggered the same BOS); only
-        crossing a FURTHER level, or re-crossing after a dip
-        inside, is a new break.  ``direction`` is +1 for breaks
-        above, -1 for breaks below."""
+        inside the ARMED level.  A level change to a NEARER level
+        price already exceeds is not a new cross either (a lower
+        swing high confirmed mid-excursion re-triggered the same
+        BOS), and neither is a nearer level arriving after an
+        intervening FURTHER level price sat inside but never
+        dipped back through the broken one.  Only crossing a
+        further level, or re-crossing after a dip inside the
+        armed level, is a new break.  ``direction`` is +1 for
+        breaks above, -1 for breaks below; ``measure`` is the
+        price series the break is judged on."""
         keep = np.zeros(raw.shape[0], dtype=bool)
         armed_level = np.nan   # furthest level broken, still beyond
         for i in range(raw.shape[0]):
             if not valid[i]:
                 continue
-            if raw[i]:
-                if np.isnan(armed_level) or \
-                        direction * (level[i] - armed_level) > 0:
-                    keep[i] = True
-                    armed_level = level[i]
-            else:
-                armed_level = np.nan
+            if not np.isnan(armed_level) and direction * (
+                    measure[i] - armed_level) <= 0:
+                # Back inside the broken level: re-arm on the
+                # current level if price still exceeds it (that
+                # excursion was never a fresh cross of it).
+                armed_level = level[i] if raw[i] else np.nan
+                continue
+            if raw[i] and (np.isnan(armed_level) or direction * (
+                    level[i] - armed_level) > 0):
+                keep[i] = True
+                armed_level = level[i]
+            # Not raw but still beyond the armed level (an
+            # intervening further level): stay armed.
         return keep
 
     if break_mode == "close":
@@ -286,10 +296,17 @@ def detect_structure(
         # is unknown, not a return inside.
         valid_above = valid_sh & valid_close & valid_high
         valid_below = valid_sl & valid_close & valid_low
+    if break_mode == "close":
+        measure_above, measure_below = cl, cl
+    elif break_mode == "wick":
+        measure_above, measure_below = h, lo
+    else:
+        measure_above = np.fmax(cl, h)
+        measure_below = np.fmin(cl, lo)
     break_above_sh = _first_cross(raw_above, last_sh_before,
-                                  valid_above, 1)
+                                  valid_above, 1, measure_above)
     break_below_sl = _first_cross(raw_below, last_sl_before,
-                                  valid_below, -1)
+                                  valid_below, -1, measure_below)
 
     # --- Step 4: trend tracking + BOS/CHOCH classification ---
     # We need to classify each break as BOS (continuation) or CHOCH (reversal).
@@ -364,18 +381,10 @@ def detect_structure(
                 # Handle both breaking same bar (rare: if sh == sl level spurious)
                 # Prioritize CHOCH over BOS for reversal semantics
                 if above and below:
-                    # If both, treat as CHOCH in direction of close relative to mid?
-                    # Simplified: if cur_trend == 1 -> bearish CHOCH dominates, else bullish
-                    if cur_trend == 1:
-                        choch_bear[i] = True
-                        cur_trend = -1
-                    elif cur_trend == -1:
-                        choch_bull[i] = True
-                        cur_trend = 1
-                    else:
-                        # neutral: pick direction by larger break? default bullish BOS
-                        bos_bull[i] = True
-                        cur_trend = 1
+                    # Both sides break at once (inverted levels):
+                    # direction is unknown, never an arbitrary
+                    # bullish/bearish claim.  Trend unchanged.
+                    pass
                 elif above:
                     if cur_trend == -1:
                         choch_bull[i] = True
@@ -405,15 +414,10 @@ def detect_structure(
             above = bool(break_above_sh[i])
             below = bool(break_below_sl[i])
             if above and below:
-                if cur_trend == 1:
-                    choch_bearish[i] = True
-                    cur_trend = -1
-                elif cur_trend == -1:
-                    choch_bullish[i] = True
-                    cur_trend = 1
-                else:
-                    bos_bullish[i] = True
-                    cur_trend = 1
+                # Both sides break at once (inverted levels):
+                # direction is unknown, never an arbitrary
+                # bullish/bearish claim.  Trend unchanged.
+                pass
             elif above:
                 if cur_trend == -1:
                     choch_bullish[i] = True

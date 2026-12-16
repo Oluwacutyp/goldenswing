@@ -116,12 +116,22 @@ class _Builder:
         self._seen_by_kind: dict[str, set] = {"high": set(), "low": set()}
         self.lines: list[_Line] = []
         self._index_key = None
+        self._last_t = -1
+        self._now = -1
         self._adopt(df)
 
     def _adopt(self, df) -> None:
         """Point the OHLC arrays at ``df``; junk is absent data
         (empty arrays), never a crash or stale bars."""
-        if isinstance(df, pd.DataFrame):
+        if isinstance(df, pd.DataFrame) \
+                and not df.columns.has_duplicates \
+                and not (isinstance(df.index, pd.DatetimeIndex)
+                         and not df.index.is_monotonic_increasing):
+            # Duplicate columns are a respelled price series and
+            # a reversed timestamp index reads row order as time
+            # backwards: absent data.  (Exact duplicate rows in
+            # real exports keep position identity — tolerated,
+            # as every position-based reader here does.)
             a = ohlcv_arrays(df)
             self.high, self.low, self.close = \
                 a["high"], a["low"], a["close"]
@@ -145,6 +155,8 @@ class _Builder:
         self.seen = set()
         self._seen_by_kind = {"high": set(), "low": set()}
         self.lines = []
+        self._last_t = -1
+        self._now = -1
 
     def _point_arrays(self) -> None:
         # Perf6 derived views of the OHLC arrays: python-float
@@ -167,7 +179,10 @@ class _Builder:
         never a line (the body-anchor subclass overrides this
         ingest and prices anchors from the bar itself)."""
         new = []
-        s_index = getattr(s, "index", None)
+        try:
+            s_index = getattr(s, "index", None)
+        except Exception:  # noqa: BLE001 - lying state is absent
+            return new
         if type(s_index) is not int:
             return new
         seen = self.seen
@@ -178,25 +193,39 @@ class _Builder:
                 if _k in by_kind:
                     by_kind[_k].add(_i)
             self._seen_by_kind = by_kind
-        for attr in ("recent_swing_highs", "recent_swing_lows"):
-            lst = getattr(s, attr, None)
+        for attr, want_kind in (("recent_swing_highs", "high"),
+                                ("recent_swing_lows", "low")):
+            try:
+                lst = getattr(s, attr, None)
+            except Exception:  # noqa: BLE001, S112 - lying state absent
+                continue
             if not isinstance(lst, (list, tuple)):
                 continue
             for sp in lst[-256:]:
                 # Seen-first fast path (perf3): a known anchor is
                 # never re-added whatever its other fields read —
                 # the full validation below reaches the same skip.
-                kind = getattr(sp, "kind", None)
-                sp_index = getattr(sp, "index", None)
+                try:
+                    kind = getattr(sp, "kind", None)
+                    sp_index = getattr(sp, "index", None)
+                except Exception:  # noqa: BLE001, S112 - lying swing absent
+                    continue
+                if kind != want_kind:
+                    continue        # misfiled swing is absent
                 if kind in ("high", "low") \
                         and type(sp_index) is int \
                         and sp_index in by_kind[kind]:
                     continue
-                price = getattr(sp, "price", None)
-                conf = getattr(sp, "confirmed_at", None)
-                if kind not in ("high", "low") \
-                        or not finite_positive(price):
+                try:
+                    price = getattr(sp, "price", None)
+                    conf = getattr(sp, "confirmed_at", None)
+                except Exception:  # noqa: BLE001, S112 - lying swing absent
                     continue
+                if not finite_positive(price):
+                    continue
+                # Capture once: a lying float subclass must not
+                # attest one price and store another.
+                price = float(price)
                 # Exact int stamps only: int("30"), int(True) and
                 # int(30.9) all coerced junk into an anchor.
                 if type(sp_index) is not int or type(conf) is not int:
@@ -221,11 +250,16 @@ class _Builder:
                         float(price) - printed) > max(
                         1e-9, abs(printed) * 1e-12):
                     continue
-                if key not in seen and conf_i <= s_index \
-                        and idx_i <= s_index:
+                # The state's clock may not run ahead of the bar
+                # being updated: an anchor confirmed after ``t``
+                # is future knowledge however the state stamps it.
+                horizon = min(s_index, self._now) \
+                    if self._now >= 0 else s_index
+                if key not in seen and conf_i <= horizon \
+                        and idx_i <= horizon:
                     seen.add(key)
                     by_kind[kind].add(idx_i)
-                    entry = (kind, float(price), idx_i, conf_i)
+                    entry = (kind, price, idx_i, conf_i)
                     self.stream.append(entry)
                     self._stream_by_kind[kind].append(entry)
                     new.append(entry)
@@ -246,6 +280,7 @@ class _Builder:
         would otherwise point at bars that never held them, and
         stale bars would keep minting touches."""
         old_len = len(self.close)
+        old_open = getattr(self, "open", None)
         old = (self.high, self.low, self.close, self._index_key)
         self._adopt(df)
         if old_len == 0:
@@ -256,6 +291,17 @@ class _Builder:
             keep = new_key is not None \
                 and len(new_key) >= old_len \
                 and bool((new_key[:old_len] == old[3]).all())
+        if keep and old_open is not None:
+            # The body-anchor subclass prices anchors from opens:
+            # a revised open history is a revised history.
+            new_open = getattr(self, "open", None)
+            keep = new_open is not None \
+                and len(new_open) >= old_len
+            if keep:
+                a = new_open[:old_len - 1]
+                b = old_open[:old_len - 1]
+                keep = bool(((a == b)
+                             | (np.isnan(a) & np.isnan(b))).all())
         if keep:
             # Prefix bars identical (NaN-aware), last old bar exempt.
             for new_arr, old_arr in zip(
@@ -306,7 +352,8 @@ class _Builder:
             if d == -1 and not p2 < p1:
                 continue                    # resistance needs LOWER highs
             slope = (p2 - p1) / (i2 - i1)
-            if not (slope_lo <= abs(slope) <= slope_hi):
+            if not math.isfinite(slope) \
+                    or not (slope_lo <= abs(slope) <= slope_hi):
                 continue
             # Validation runs to the creation bar, not just the
             # second anchor: a line price already cut through
@@ -397,11 +444,21 @@ class _Builder:
     # ---------------------------------------------------------- lifecycle
     def update(self, t: int, s) -> TrendlinesState:
         if isinstance(t, bool) or not isinstance(t, int) \
-                or not 0 <= t < len(self.close):
+                or not 0 <= t < len(self.close) \
+                or t <= self._last_t:
+            # A replayed / out-of-order bar is not a new bar:
+            # it must not re-mint touches, breaks or rearm time.
             return TrendlinesState(active=(), events=())
+        self._last_t = t
+        self._now = t
         close_t, low_t, high_t = \
             self._close_l[t], self._low_l[t], self._high_l[t]
-        atr_raw = getattr(s, "atr", None)
+        try:
+            atr_raw = getattr(s, "atr", None)
+        except Exception:  # noqa: BLE001
+            atr_raw = None
+        if finite_positive(atr_raw):
+            atr_raw = float(atr_raw)   # capture once (lying float)
         # An ATR larger than price itself (or a tolerance that
         # swallows price) makes every bar "near" the line and
         # mints touches: absent measurement, ingest only.
@@ -427,10 +484,23 @@ class _Builder:
         max_drift = _cfg_float(self.cfg, "tl_max_drift_atr") * atr
         rearm = _cfg_int(self.cfg, "tl_rearm_bars", 0)
         bounce_at = 0.25 * atr
+        known = atr_ok and math.isfinite(close_t) \
+            and math.isfinite(low_t) and math.isfinite(high_t)
         for ln in self.lines:
             lp = ln.p1 + ln.slope * (t - ln.i1)
-            if t - ln.created_at > max_age \
-                    or abs(close_t - lp) > max_drift:
+            if t - ln.created_at > max_age:
+                continue                    # EXPIRED, silently
+            if not known:
+                # Unknown bar / measurement: the line is neither
+                # touched, broken, drift-expired nor re-armed.
+                # Corrupt bars are not bars spent away.
+                survivors.append(ln)
+                snapshot.append(Trendline(
+                    ln.direction, ln.i1, ln.p1, ln.i2, ln.p2,
+                    ln.slope, ln.created_at, ln.touches,
+                    ln.last_touch_at, ln.state))
+                continue
+            if abs(close_t - lp) > max_drift:
                 continue                    # EXPIRED, silently
             if ln.direction == 1:
                 broken = close_t < lp - tol
@@ -478,5 +548,10 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig
         iterator = iter(states)
     except TypeError:
         return []
+    try:
+        materialised = list(iterator)
+    except Exception:  # noqa: BLE001 - a raising state stream
+        return []               # is absent, never a partial read
     builder = _Builder(df, cfg)
-    return [builder.update(t, s) for t, s in enumerate(iterator)]
+    return [builder.update(t, s)
+            for t, s in enumerate(materialised)]

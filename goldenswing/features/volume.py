@@ -18,6 +18,24 @@ from .config import FeatureConfig
 from .state import VolumeState
 
 
+def _clock_state(df):
+    """(superseded_mask, clock_ok): a re-delivered bar's
+    earlier copy is superseded by its replacement
+    (keep-last); an unsorted/NaT datetime clock has no
+    honest order, so the read is absent, never positional
+    history-as-current.  Undated frames keep the legacy
+    positional read."""
+    n = len(df)
+    superseded = np.zeros(n, dtype=bool)
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return superseded, True
+    if df.index.hasnans or not df.index.is_monotonic_increasing:
+        return superseded, False
+    if not df.index.is_unique:
+        superseded = df.index.duplicated(keep="last")
+    return superseded, True
+
+
 def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
     """Return (rvol, vwap, available) arrays aligned to df.
 
@@ -28,6 +46,9 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
     a = ohlcv_arrays(df)
     vol = a["volume"]
     n = len(df)
+    superseded, clock_ok = _clock_state(df)
+    if not clock_ok:
+        return (np.full(n, np.nan), np.full(n, np.nan), False)
     # cfg mutated past __post_init__ (window="20" crashed the
     # rolling mean) falls back to the field default.
     vol_window = getattr(cfg, "vol_window", 20)
@@ -35,8 +56,16 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
             or not isinstance(vol_window, int) \
             or not 1 <= vol_window <= 10 ** 7:
         vol_window = 20
+    # Compute over the KEPT sequence and scatter back:
+    # a superseded copy left in the rolling window would
+    # shrink it by one real bar (duplicate-delivery
+    # invariance is exact, not approximate).
+    kept_mask = ~superseded
+    vol = vol[kept_mask]
     finite_pos = np.isfinite(vol) & (vol > 0)
-    available = bool(n > 0 and finite_pos.mean() >= 0.5)
+    kept = len(vol)
+    available = bool(kept > 0
+                     and finite_pos.sum() / kept >= 0.5)
     if not available:
         return (np.full(n, np.nan), np.full(n, np.nan), False)
 
@@ -51,9 +80,10 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
     # and flipped the VWAP side on 337/6,123 export bars);
     # zero-volume bars carried at the running VWAP (or the close
     # before any volume prints).
-    tp = (a["high"] + a["low"] + a["close"]) / 3.0
+    tp = ((a["high"] + a["low"] + a["close"]) / 3.0)[kept_mask]
+    close = a["close"][kept_mask]
     if isinstance(df.index, pd.DatetimeIndex):
-        index = df.index
+        index = df.index[kept_mask]
     else:
         try:
             index = pd.to_datetime(df.index, utc=True,
@@ -67,12 +97,14 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
     # in the live scan (the engine fail-closes undated frames
     # upstream; direct callers get the same total contract).
     days = trading_day_ids(index) if index is not None \
-        else np.zeros(n, dtype=int)
-    vwap = np.full(n, np.nan)
+        else np.zeros(kept, dtype=int)
+    if len(days) != kept:
+        days = np.zeros(kept, dtype=int)
+    vwap = np.full(kept, np.nan)
     cum_pv = cum_v = 0.0
     cur_day = None
     last = float("nan")
-    for t in range(n):
+    for t in range(kept):
         if days[t] != cur_day:
             cur_day = days[t]
             cum_pv = cum_v = 0.0
@@ -84,7 +116,14 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
         cum_v += v
         if cum_v > 0:
             last = cum_pv / cum_v
-        vwap[t] = last if np.isfinite(last) else a["close"][t]
+        vwap[t] = last if np.isfinite(last) else close[t]
+    if superseded.any():
+        # Scatter back; the superseded copy is absent.
+        rvol_full = np.full(n, np.nan)
+        vwap_full = np.full(n, np.nan)
+        rvol_full[kept_mask] = rvol
+        vwap_full[kept_mask] = vwap
+        return rvol_full, vwap_full, True
     return rvol, vwap, True
 
 

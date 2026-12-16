@@ -155,10 +155,16 @@ def _as_utc(ts) -> datetime | None:
             ts = ts.to_pydatetime()
         if not isinstance(ts, datetime):
             return None
+        if type(ts) is not datetime:
+            g = lambda name: getattr(
+                datetime, name).__get__(ts)
+            ts = datetime(g("year"), g("month"), g("day"),
+                          g("hour"), g("minute"), g("second"),
+                          g("microsecond"), tzinfo=g("tzinfo"))
         if ts.tzinfo is None:
             return ts.replace(tzinfo=UTC)
         return ts.astimezone(UTC)
-    except Exception:  # noqa: BLE001 — degenerate clock is absent
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -233,7 +239,8 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
     path.  NaT bars are ("off", None) — absent, never guessed."""
     names: list[str] = []
     kzs: list[str | None] = []
-    if index is None or isinstance(index, (str, bytes)):
+    if index is None or isinstance(index, (str, bytes, dict, set,
+                                           frozenset)):
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
         idx = index
@@ -244,7 +251,7 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
             # overflows tz_convert — fall back to the scalar path
             # (absent per bar), never a crash.
             idx.tz_convert(NEW_YORK)
-        except Exception:  # noqa: BLE001 — degenerate clock
+        except Exception:  # noqa: BLE001
             return ([session_of(ts)[0] for ts in index],
                     [session_of(ts)[1] for ts in index])
         if len(idx) == 0:
@@ -324,12 +331,15 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
     NaT stays NaT."""
     idx = index
     if isinstance(idx, pd.Series):
+        if idx.dtype.kind == "b":
+            return pd.DatetimeIndex([pd.NaT] * len(idx))
         idx = pd.DatetimeIndex(idx)
     if not isinstance(idx, pd.DatetimeIndex):
         # Junk clock is absent: a scalar / string / number has no
         # bars (an int read as epoch-ns fabricated 1970); a
         # list-like coerces with unparseable entries as NaT.
-        if idx is None or isinstance(idx, (str, bytes, int, float)):
+        if idx is None or isinstance(idx, (str, bytes, int, float,
+                                           dict, set, frozenset)):
             return pd.DatetimeIndex([])
         try:
             idx = pd.to_datetime(idx, utc=True, errors="coerce")
@@ -341,7 +351,7 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
         if idx.tz is None:
             idx = idx.tz_localize(UTC)
         ny_converted = idx.tz_convert(NEW_YORK)
-    except Exception:  # noqa: BLE001 — out-of-bounds clock absent
+    except Exception:  # noqa: BLE001
         return pd.DatetimeIndex([pd.NaT] * len(idx))
     # perf11: int64-ns arithmetic for (NY wall + 6h) floored to
     # the day — normalize() on a tz-aware index was the featurize
@@ -382,9 +392,13 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
     tz-aware keys, converted and added 17h AGAIN — an aware
     key's close landed ~17h late (feed4 lane)."""
     if isinstance(keys, pd.Series):
+        if keys.dtype.kind == "b":
+            return np.full(len(keys), np.iinfo(np.int64).min,
+                           dtype=np.int64)
         keys = pd.DatetimeIndex(keys)
     if not isinstance(keys, pd.DatetimeIndex):
-        if keys is None or isinstance(keys, (str, bytes, int, float)):
+        if keys is None or isinstance(keys, (str, bytes, int, float,
+                                             dict, set, frozenset)):
             return np.empty(0, dtype=np.int64)
         try:
             keys = pd.to_datetime(keys, utc=True, errors="coerce")
@@ -400,9 +414,57 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
             dates = dates.tz_localize(None)
         close_wall = dates + pd.Timedelta(hours=17)
         return close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8
-    except Exception:  # noqa: BLE001 — out-of-bounds day absent
+    except Exception:  # noqa: BLE001
         return np.full(len(keys), np.iinfo(np.int64).min,
                        dtype=np.int64)
+
+
+_LABEL_RE = None
+
+
+def _clean_label(value, known=()):
+    """Canonical amd/playbook label or None.  Known labels
+    canonicalize across case/whitespace; an unknown label must
+    be a plain ASCII tag — a newline/control/homoglyph label
+    injected forged journal tags ("manipulation\nkillzone:…")
+    and a lying str subclass compared equal to "qm_m5"."""
+    global _LABEL_RE
+    if _LABEL_RE is None:
+        import re
+
+        _LABEL_RE = re.compile(
+            r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
+    if not isinstance(value, str):
+        return None
+    try:
+        text = str(value).strip()
+    except Exception:  # noqa: BLE001
+        return None
+    if not text:
+        return None
+    if text.lower() in known:
+        return text.lower()
+    return text if _LABEL_RE.match(text) else None
+
+
+def _clean_tags(tags):
+    """Plain tag tuple: list/tuple of short printable ASCII
+    tags only; a bare string is not a tag list (it exploded
+    into per-character tags) and control chars never pass."""
+    if not isinstance(tags, (list, tuple)):
+        return ()
+    out = []
+    for tag in list(tags)[:32]:
+        if not isinstance(tag, str):
+            continue
+        try:
+            text = str(tag)
+        except Exception:  # noqa: BLE001, S112
+            continue
+        if 0 < len(text) <= 128 and all(
+                32 <= ord(c) < 127 for c in text):
+            out.append(text)
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -425,17 +487,38 @@ class SessionMapping:
     tags: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
-        # Junk/alias facts never read as in-killzone (geo5c):
-        # canonical session/killzone names only, anything else is
-        # absent ("off" / None), named by the values themselves.
-        sess = self.session.strip().lower() \
-            if isinstance(self.session, str) else ""
+        # Junk/alias/forged facts never read as in-killzone or
+        # as a faster clock: canonical session/killzone names
+        # only, structure clocks fixed (bias H4, zone H1), the
+        # trigger is a function of the killzone alone (a forged
+        # trigger_tf="M5" off-session fired the QM clock), and
+        # labels/tags are sanitized plain text.
+        def _canon(v):
+            if not isinstance(v, str):
+                return ""
+            try:
+                return str(v).strip().lower()
+            except Exception:  # noqa: BLE001
+                return ""
+
+        sess = _canon(self.session)
         object.__setattr__(
             self, "session", sess if sess in SESSIONS else "off")
-        kz = self.killzone.strip().lower() \
-            if isinstance(self.killzone, str) else None
+        kz = _canon(self.killzone)
         object.__setattr__(
             self, "killzone", kz if kz in KILLZONES else None)
+        object.__setattr__(self, "bias_tf", BIAS_TF)
+        object.__setattr__(self, "zone_tf", ZONE_TF)
+        object.__setattr__(
+            self, "trigger_tf",
+            KILLZONE_TRIGGER_TF if self.killzone
+            else OFF_KILLZONE_TRIGGER_TF)
+        object.__setattr__(self, "amd_phase",
+                           _clean_label(self.amd_phase, AMD_PHASES))
+        object.__setattr__(
+            self, "playbook",
+            _clean_label(self.playbook, ("qm_m5", "qm_d1")))
+        object.__setattr__(self, "tags", _clean_tags(self.tags))
 
     @property
     def entry_clock(self) -> str:
@@ -481,21 +564,8 @@ def mapping_for(ts, *, amd_phase: str | None = None,
     (e.g. ``"qm_m5"``) records that the playbook keeps its own entry
     clock; the session mapping annotates, never overrides it.
     """
-    # Non-string phase/playbook is absent, never a fabricated tag
-    # or a non-JSON-safe value in the journal dict.
-    if not isinstance(amd_phase, str) or not amd_phase.strip():
-        amd_phase = None
-    else:
-        # Known phases canonicalize across case/whitespace aliasing
-        # (" Manipulation " is manipulation); unknown pass stripped.
-        _p = amd_phase.strip()
-        amd_phase = _p.lower() if _p.lower() in AMD_PHASES else _p
-    if not isinstance(playbook, str) or not playbook.strip():
-        playbook = None
-    else:
-        _b = playbook.strip()
-        playbook = _b.lower() if _b.lower() in ("qm_m5", "qm_d1") \
-            else _b
+    amd_phase = _clean_label(amd_phase, AMD_PHASES)
+    playbook = _clean_label(playbook, ("qm_m5", "qm_d1"))
     session, killzone = session_of(ts)
     trigger = KILLZONE_TRIGGER_TF if killzone else \
         OFF_KILLZONE_TRIGGER_TF
@@ -545,11 +615,17 @@ def attach_session_context(signal, ts, *, amd_phase: str | None = None,
     """
     if signal is None:
         return signal
-    existing = getattr(signal, "live_context", None)
-    ctx = dict(existing) if isinstance(existing, dict) else {}
+    try:
+        existing = getattr(signal, "live_context", None)
+    except Exception:  # noqa: BLE001
+        existing = None
+    try:
+        ctx = dict(existing) if isinstance(existing, dict) else {}
+    except Exception:  # noqa: BLE001
+        ctx = {}
     ctx["session"] = compose(ts, amd_phase=amd_phase, playbook=playbook)
     try:
         signal.live_context = ctx
-    except Exception:  # noqa: BLE001, S110 — annotation, never a gate
+    except Exception:  # noqa: BLE001, S110
         pass
     return signal

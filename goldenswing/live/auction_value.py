@@ -156,11 +156,9 @@ def body_dominated(o: float, h: float, l: float, c: float,
     is at least 1.5x its total wick.  A corrupt bar
     (non-finite, inverted, body outside its range) or a
     degenerate direction reads False — never dominated."""
-    if isinstance(direction, bool) or not isinstance(
-            direction, (int, np.integer)) \
-            or int(direction) not in (1, -1):
+    direction = _dv._bar_index(direction)
+    if direction not in (1, -1):
         return False
-    direction = int(direction)
     vals = [_strict_float(v) for v in (o, h, l, c)]
     if any(v is None for v in vals):
         return False
@@ -262,15 +260,31 @@ class PreparedAuction:
         # Perf3: timestamp strings + bar geometry once.
         self._ts_strs = [str(ts) for ts in self.frame.index]
         self._seq_cache: dict = {}
-        self._bar_ok = (np.isfinite(self.h)
+        # An unsorted clock is a lookahead machine (the
+        # developing layer already reads it absent): ATR
+        # over positional order would read future bars as
+        # history, so no bar carries evidence.
+        clock_ok = not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.is_monotonic_increasing
+        if not clock_ok:
+            self._atr = np.full(self.n, np.nan)
+        # Geometrically possible bars only: an open outside
+        # [low, high] (or non-positive) is an impossible
+        # bar, and its close is no probe evidence.
+        self._bar_ok = (np.isfinite(self.o)
+                        & np.isfinite(self.h)
                         & np.isfinite(self.l)
                         & np.isfinite(self.c)
+                        & (self.l > 0) & (self.c > 0)
+                        & (self.l <= self.o)
+                        & (self.o <= self.h)
                         & (self.l <= self.c)
-                        & (self.c <= self.h)).tolist()
+                        & (self.c <= self.h)).tolist() \
+            if clock_ok else [False] * self.n
 
     def atr(self, j: int) -> float | None:
-        if not isinstance(j, (int, np.integer)) \
-                or isinstance(j, bool):
+        j = _dv._bar_index(j)
+        if j is None:
             return None
         value = self._atr[j] if 0 <= j < self.n else np.nan
         return float(value) if np.isfinite(value) \
@@ -298,9 +312,9 @@ def auction_sequence_at(prep: PreparedAuction,
     the sequence state at ``j`` is a function of what
     was observable at ``j`` (each bar's value state is
     the developing state AT that bar, itself causal)."""
+    j = _dv._bar_index(j)
     if not isinstance(prep, PreparedAuction) \
-            or not isinstance(j, (int, np.integer)) \
-            or isinstance(j, bool) or j < 0 or j >= prep.n:
+            or j is None or j < 0 or j >= prep.n:
         return None
     # Memoised per prep (perf4): every trigger bar of the
     # same formation bar re-walked the whole day.  The
@@ -308,15 +322,23 @@ def auction_sequence_at(prep: PreparedAuction,
     # get a copy (ref copied too, value is DevelopingSeries'
     # own shared state dict, as before).
     cache = getattr(prep, "_seq_cache", None)
-    if cache is not None and int(j) in cache:
-        hit = cache[int(j)]
-        return None if hit is None else {
-            **hit, "ref": dict(hit["ref"])}
-    result = _auction_sequence_at(prep, int(j))
+    if cache is not None and j in cache:
+        hit = cache[j]
+        return None if hit is None else _copy_seq(hit)
+    result = _auction_sequence_at(prep, j)
     if cache is not None:
-        cache[int(j)] = result
-    return None if result is None else {
-        **result, "ref": dict(result["ref"])}
+        cache[j] = result
+    return None if result is None else _copy_seq(result)
+
+
+def _copy_seq(seq: dict) -> dict:
+    """Caller-owned copy: mutating a returned sequence
+    (its ref or value state) must never rewrite the
+    memoised sequence every later trigger bar reads."""
+    out = {**seq, "ref": dict(seq["ref"])}
+    if isinstance(seq.get("value"), dict):
+        out["value"] = _dv._copy_state(seq["value"])
+    return out
 
 
 def _auction_sequence_at(prep: PreparedAuction,
@@ -328,7 +350,7 @@ def _auction_sequence_at(prep: PreparedAuction,
     done: dict | None = None     # latest resolved sequence
     prev_inside = False
     prev_state: dict | None = None
-    for i in pos:
+    for ordinal, i in enumerate(pos):
         st = prep.value_at(i)
         # Finite close inside a non-inverted range: the
         # sequence reads closes/extremes only, so that is
@@ -341,7 +363,7 @@ def _auction_sequence_at(prep: PreparedAuction,
             # across an unmeasured bar, and a live probe's
             # window keeps running on the clock (its bars
             # still age it toward expiry below).
-            if seq is not None and i - seq["probe_bar"] \
+            if seq is not None and ordinal - seq["_probe_ord"] \
                     >= RESOLUTION_WINDOW:
                 seq = {**seq, "phase": PHASE_EXPIRED,
                        "resolution_bar": i,
@@ -400,6 +422,7 @@ def _auction_sequence_at(prep: PreparedAuction,
                         "phase": PHASE_PROBING,
                         "direction": d,
                         "probe_bar": i,
+                        "_probe_ord": ordinal,
                         "probe_ts": ts_strs[i],
                         "extreme_price": float(
                             prep.h[i] if d > 0 else prep.l[i]),
@@ -453,7 +476,7 @@ def _auction_sequence_at(prep: PreparedAuction,
             done, seq = seq, None
             prev_inside, prev_state = inside, st
             continue
-        if i - seq["probe_bar"] >= RESOLUTION_WINDOW:
+        if ordinal - seq["_probe_ord"] >= RESOLUTION_WINDOW:
             seq = {**seq, "phase": PHASE_EXPIRED,
                    "resolution_bar": i,
                    "resolution_ts": ts_strs[i]}
@@ -464,6 +487,7 @@ def _auction_sequence_at(prep: PreparedAuction,
     out = seq if seq is not None else done
     if out is None:
         return None
+    out = {k: v for k, v in out.items() if k != "_probe_ord"}
     return {**out, "value": prep.value_at(j)}
 
 
