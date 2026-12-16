@@ -232,9 +232,13 @@ def test_dispatch_level_error_replies_honestly(tmp_path, monkeypatch):
     def _boom(upd, ctx):
         raise RuntimeError("dispatch-boom")
 
+    # Error replies are owner-only (tg4b): carry the owner ids the
+    # real router is built with, matching _owner_update's sender.
     monkeypatch.setattr(
         runner, "_get_command_router",
-        lambda: SimpleNamespace(aliases={}, dispatch=_boom))
+        lambda: SimpleNamespace(
+            aliases={}, dispatch=_boom,
+            owner_chat_id=OWNER, owner_user_id=int(OWNER)))
     api = FakeApi([_owner_update("/status")])
     _poll_with(runner, api)
     assert _wait_for(lambda: bool(_sender_texts(runner)),

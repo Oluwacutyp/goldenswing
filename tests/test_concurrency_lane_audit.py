@@ -351,5 +351,15 @@ def test_dispatch_worker_start_failure_answers(monkeypatch):
             raise RuntimeError("can't start new thread")
 
     monkeypatch.setattr(mr.threading, "Thread", Boom)
-    runner._dispatch_command_with_ack({}, None, None)
+
+    class Router:
+        aliases = {}  # noqa: RUF012 - test fake
+        owner_chat_id = 12345
+        owner_user_id = 12345
+
+    # Owner update: ack/busy/error replies are owner-only (tg4b);
+    # a stranger (or unconfigured router) gets silence by design.
+    upd = {"message": {"chat": {"id": 12345, "type": "private"},
+                       "from": {"id": 12345}, "text": "/status"}}
+    runner._dispatch_command_with_ack(upd, None, Router())
     assert replies and "could not start" in replies[0]

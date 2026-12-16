@@ -586,7 +586,7 @@ def _png(width=2, height=2, idat=True):
     parts = [b"\x89PNG\r\n\x1a\n", ihdr]
     if idat:
         # Structural check only: never materialize huge raw data.
-        raw = b"\x00" + b"\x00\x00\x00" * min(width, 4)
+        raw = (b"\x00" + b"\x00\x00\x00" * min(width, 4)) * min(height, 4)
         parts.append(_chunk(b"IDAT", zlib.compress(raw)))
     parts.append(_chunk(b"IEND", b""))
     return b"".join(parts)

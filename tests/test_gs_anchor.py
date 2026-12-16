@@ -261,14 +261,27 @@ def test_abstain_for_an_independent_playbook_does_not_name_it():
 def test_snapshot_carries_anchor_independent_from_the_registry(
         monkeypatch):
     from goldenswing.execution import playbook_registry as reg
+    from goldenswing.playbooks.base import Playbook
 
-    class _Dummy:
-        pass
+    # Strict spec identity: a live concrete Playbook subclass
+    # whose declared name matches the spec name.
+    class _Dummy(Playbook):
+        name = "sweep_test"
+        live = True
+
+        def candidates(self, ctx):
+            return []
 
     spec = reg.PlaybookSpec(
         name="sweep_test", playbook_class=_Dummy, native_tf="M5",
         route="native", anchor_independent=True)
-    monkeypatch.setitem(reg._BY_NAME, "sweep_test", spec)
+    # _BY_NAME is an immutable mappingproxy; swap in a copy
+    # carrying the probe spec (monkeypatch restores the original).
+    from types import MappingProxyType
+
+    monkeypatch.setattr(
+        reg, "_BY_NAME",
+        MappingProxyType({**reg._BY_NAME, "sweep_test": spec}))
     # A minimal situation dict (the builder only reads per_tf +
     # relationships + id); the flag comes from the registry.
     situation = {

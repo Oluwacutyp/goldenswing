@@ -218,7 +218,12 @@ def test_opposite_direction_equal_risk_holds_both():
     long_dec = desk.evaluate(_proposal(playbook="qm_m15", direction=1))
     short_dec = desk.evaluate(
         _proposal(playbook="qm_d1", direction=-1,
-                  entry=4200.0, stop=4205.0, tp1=4192.5, tp2=4190.0))
+                  entry=4200.0, stop=4205.0, tp1=4192.5, tp2=4187.5))
+    # Mirror geometry: tp2 2.5R with rungs 1.0R apart, exactly the
+    # long's shape — genuinely equal risk (the old tp2=4190.0 was
+    # 0.5R rung spacing, HIGH under the ladder-spacing rule).
+    assert long_dec.risk.risk_class == "LOW"
+    assert short_dec.risk.risk_class == "LOW"
     # The first proposal stands (it was already proposed); the
     # second is held — the desk does not flip a coin.
     assert long_dec.decision == "PROPOSE"

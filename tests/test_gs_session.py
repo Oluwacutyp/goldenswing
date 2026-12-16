@@ -414,31 +414,42 @@ def _ladder_of(cls, h1):
 
 
 def test_breakout_ladder_is_measured_then_r_rung():
-    """TP1 = the measured extension (structural), TP2 = the
-    next R rung (no zone threaded), runner the rung after —
-    fractions the desk's standing 50/25/25."""
-    _, ladder = _ladder_of(SessionOpeningBreakoutPlaybook,
+    """Battery33 floor verdict: the measured extension pays
+    1.13R — it clears the family's 1.0R gate (the signal
+    fires, r_floor "trade" at the family floor) but not the
+    ladder's 1.50R floor, and it is the only target, so the
+    declared ladder is empty.  Same split the ladder-arm
+    test below pins (test_ladder_arm_refuses_sub_150r_breakout):
+    control keeps it, the ladder refuses it."""
+    sig, ladder = _ladder_of(SessionOpeningBreakoutPlaybook,
                              _pass_breakout_h1())
-    assert ladder["tp1"] == pytest.approx(2006.0)
-    assert ladder["legs"][0]["source"] == "structural_target"
-    assert ladder["legs"][1]["source"] == "r_rung"
+    assert sig.targets == [pytest.approx(2006.0)]
+    assert sig.live_context["r_floor"]["decision"] == "trade"
+    assert sig.live_context["r_floor"]["first_net_r"] == \
+        pytest.approx(1.131, abs=0.01)
+    assert ladder["tp1"] is None
+    assert ladder["tp2"] is None
+    assert ladder["runner"] is None
+    assert ladder["legs"] == []
     assert ladder["fractions"] == [0.5, 0.25, 0.25]
-    assert ladder["legs"][0]["fraction"] == 0.5
-    assert ladder["legs"][1]["fraction"] == 0.25
-    assert ladder["legs"][2]["fraction"] == 0.25
-    assert ladder["legs"][2]["role"] == "runner"
-    # Rungs sit at least 1.0R apart (hot_scalp's ladder step).
-    assert ladder["legs"][1]["r_multiple"] - \
-        ladder["legs"][0]["r_multiple"] >= 1.0
 
 
 def test_failure_ladder_is_mid_then_opposite_edge():
-    _, ladder = _ladder_of(SessionOpeningFailurePlaybook,
+    # Battery33: the IB mid pays 1.18R (family 1.0R gate
+    # passes) but not the ladder's 1.50R floor; the opposite
+    # edge pays 2.82R, so TP1 plans further to the edge and
+    # TP2/runner are the +1.0R R rungs beyond it.
+    sig, ladder = _ladder_of(SessionOpeningFailurePlaybook,
                              _pass_failure_h1())
-    assert ladder["tp1"] == pytest.approx(2000.0)
-    assert ladder["tp2"] == pytest.approx(1996.0)
+    assert sig.targets == [pytest.approx(2000.0),
+                           pytest.approx(1996.0)]
+    assert ladder["tp1"] == pytest.approx(1996.0)
+    assert ladder["tp2"] == pytest.approx(1993.575)
+    assert ladder["runner"] == pytest.approx(1991.15)
     assert ladder["legs"][0]["source"] == "structural_target"
-    assert ladder["legs"][1]["source"] == "structural_target"
+    assert ladder["legs"][0]["r_multiple"] >= 1.50
+    assert ladder["legs"][1]["source"] == "r_rung"
+    assert ladder["legs"][2]["source"] == "r_rung"
     assert ladder["fractions"] == [0.5, 0.25, 0.25]
 
 
@@ -462,10 +473,19 @@ def test_drive_ladder_keeps_prior_value_edge_as_tp2():
 
 
 def test_asia_ladder_is_mid_then_opposite_edge():
-    _, ladder = _ladder_of(SessionAsiaSweepPlaybook,
+    # Battery33: the Asia mid pays 1.26R (family gate passes,
+    # ladder floor does not); the opposite edge pays 2.90R
+    # and is TP1, TP2/runner the +1.0R R rungs beyond it.
+    sig, ladder = _ladder_of(SessionAsiaSweepPlaybook,
                              _pass_sweep_h1())
-    assert ladder["tp1"] == pytest.approx(2000.25)
-    assert ladder["tp2"] == pytest.approx(1997.5)
+    assert sig.targets == [pytest.approx(2000.25),
+                           pytest.approx(1997.5)]
+    assert ladder["tp1"] == pytest.approx(1997.5)
+    assert ladder["tp2"] == pytest.approx(1995.8167, abs=1e-3)
+    assert ladder["runner"] == pytest.approx(1994.1333, abs=1e-3)
+    assert ladder["legs"][0]["source"] == "structural_target"
+    assert ladder["legs"][0]["r_multiple"] >= 1.50
+    assert ladder["legs"][1]["source"] == "r_rung"
     assert ladder["fractions"] == [0.5, 0.25, 0.25]
 
 

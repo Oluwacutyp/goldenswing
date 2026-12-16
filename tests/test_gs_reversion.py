@@ -321,7 +321,13 @@ def test_context_carries_s1_wiring_failed_continuation():
     sig = _fc_pb(h1).live_signal([], len(m15) - 1, m15)[0]
     ctx = sig.live_context
     assert ctx["r_floor"]["decision"] == "refuse"
-    assert ctx["ladder"]["legs"][0]["role"] == "tp1"
+    # Battery33: POC/opposite edge pay 0.78R/0.86R — nothing
+    # clears the 1.50R floor, so the declared ladder is empty
+    # alongside the refusal (no sub-floor TP1 leg invented).
+    assert ctx["r_floor"]["first_net_r"] == pytest.approx(
+        0.784, abs=0.01)
+    assert ctx["ladder"]["tp1"] is None
+    assert ctx["ladder"]["legs"] == []
     assert ctx["reentry_anchor"]["kind"] == "value_area"
     assert ctx["holding_horizon"] == "intraday"
     assert ctx["expected_hold_bars"] == 16

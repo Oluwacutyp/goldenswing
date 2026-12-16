@@ -126,7 +126,10 @@ def test_policy_params_deep_copy():
 
 
 def _spec(**over):
-    base = {"name": "probe_spec",
+    # Strict identity: the spec name must equal the class's own
+    # declared name (and live must be True), or construction
+    # refuses before any other field is judged.
+    base = {"name": "sweep_reversal",
             "playbook_class": SweepReversalPlaybook,
             "native_tf": "H1", "route": "native"}
     base.update(over)

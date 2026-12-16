@@ -121,6 +121,10 @@ def test_command_workers_bounded_busy_reply_not_unbounded_threads():
 
     class Router:
         aliases = {}  # noqa: RUF012 - test fake
+        # Busy replies are owner-only (tg4b): the fake router must
+        # carry the owner ids _upd sends from, as the real one does.
+        owner_chat_id = 12345
+        owner_user_id = 12345
 
         def dispatch(self, upd, ctx):
             entered.append(upd["update_id"])

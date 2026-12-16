@@ -233,8 +233,11 @@ def test_acceleration_targets_carry_tp2():
 
 
 def test_pullback_signal_names_the_ladder():
-    """Audit §3(b): TP1 = impulse extreme, TP2 = extreme + leg,
-    TP3 = open runner while the trend state holds."""
+    """Audit §3(b) levels, battery33 floor verdict: the impulse
+    extreme pays only 1.04R, under the 1.50R floor; extreme +
+    leg pays 4.90R, so TP1 plans further to it and TP2/runner
+    are the +1.0R R rungs beyond (runner while the trend
+    state holds)."""
     h1, h4 = _happy_frames()
     h1 = extend_flat(h1)
     pb = _pullback_pb(h4)
@@ -244,11 +247,17 @@ def test_pullback_signal_names_the_ladder():
     assert "ladder" in ctx
     ladder = ctx["ladder"]
     imp = ctx["impulse"]
+    assert ctx["r_floor"]["decision"] == "plan_further"
     assert ladder["tp1"] == pytest.approx(
-        float(imp["extreme_price"]), abs=1e-9)
-    assert ladder["tp2"] == pytest.approx(
         float(imp["extreme_price"]) + float(imp["leg"]), abs=1e-9)
-    assert ladder["runner"] is not None
+    assert ladder["legs"][0]["source"] == "structural_target"
+    assert ladder["legs"][0]["r_multiple"] >= 1.50
+    risk = float(sigs[0].entry_ref) - float(sigs[0].invalidation)
+    assert ladder["tp2"] == pytest.approx(
+        ladder["tp1"] + risk, abs=1e-9)
+    assert ladder["legs"][1]["source"] == "r_rung"
+    assert ladder["runner"] == pytest.approx(
+        ladder["tp2"] + risk, abs=1e-9)
     assert "runner_rule" in ctx
     assert "trend" in ctx["runner_rule"].lower()
 

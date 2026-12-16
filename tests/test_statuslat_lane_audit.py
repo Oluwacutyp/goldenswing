@@ -19,7 +19,10 @@ def test_clean_text_drops_exactly_the_unclean_set():
     assert _clean_text("plain text\tkeep\n") == "plain text\tkeep\n"
     assert _clean_text("a\x00\x07\x0b\x1f\x7fb") == "ab"
     assert _clean_text("a\ud800\udfffb") == "ab"
-    assert _clean_text("a\rb") == "ab"
+    # CR/CRLF are line breaks, never dropped word-joiners:
+    # "a\rb" rendering as fabricated "ab" is the tg4b defect.
+    assert _clean_text("a\rb") == "a\nb"
+    assert _clean_text("a\r\nb") == "a\nb"
     assert _clean_text(None) == ""
     assert _clean_text(123) == ""
 

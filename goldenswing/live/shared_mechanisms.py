@@ -402,7 +402,8 @@ class LadderDeclaration:
 
 
 def declare_ladder(*, entry: float, stop: float, direction: int,
-                   targets=(), structural_levels=()) -> LadderDeclaration:
+                   targets=(), structural_levels=(),
+                   spread: float = 0.0) -> LadderDeclaration:
     """Declare the TP1/TP2 + runner ladder for one setup.
 
     The narrative ladder shape (``live/entry.py``), generalized:
@@ -413,8 +414,16 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     rung.  With no structural targets at all the ladder is the
     plain R-rung ladder floored at TP1 +1.50R (TP2 +2.50R,
     runner +3.50R); declared targets that never clear the
-    floor, or sit at/behind entry, declare no ladder.  Rungs
-    sit at least ``LADDER_MIN_STEP_R`` (1.0R, hot_scalp's
+    floor, or sit at/behind entry, declare no ladder.  The
+    floor is NET of ``spread`` when the caller knows it (the
+    harness passes its round-trip cost): TP1 must sit at
+    least ``1.50R + spread`` from entry, and the no-target
+    R rung is that net floor rung — never a gross-1.50R rung
+    that nets below the floor once cost is paid (the FVG
+    floor-ladder rule, generalized).  Proposal-time callers
+    with no measured spread pass the default 0.0; the order
+    path re-declares on executed geometry.  A corrupt spread
+    declares no ladder.  Rungs sit at least ``LADDER_MIN_STEP_R`` (1.0R, hot_scalp's
     ladder step) apart — a rung closer than one R to the
     previous planned target is the same level re-priced, not a
     new structural target.  Fractions are the desk's standing
@@ -423,8 +432,11 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     """
     entry_f = _price(entry)
     stop_f = _price(stop)
+    spread_f = _num(spread)
     d = _direction(direction)
-    if entry_f is None or stop_f is None or d == 0:
+    if entry_f is None or stop_f is None or d == 0 \
+            or spread_f is None or spread_f < 0 \
+            or spread_f > _PRICE_MAX:
         return LadderDeclaration(None, None, None, [])
     risk = (entry_f - stop_f) * d
     if risk <= 0 or not math.isfinite(risk) \
@@ -458,11 +470,12 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     # declared targets exist but none clears, no rung is
     # invented.  With no declared target at all the plain
     # R-rung ladder stands, floored at 1.50R.
-    tp1, tp1_src = _next_beyond(entry_f, R_FLOOR * risk)
+    tp1, tp1_src = _next_beyond(
+        entry_f, R_FLOOR * risk + spread_f)
     if tp1 is None:
         if declared_any:
             return LadderDeclaration(None, None, None, [])
-        tp1 = entry_f + d * R_FLOOR * risk
+        tp1 = entry_f + d * (R_FLOOR * risk + spread_f)
         tp1_src = "r_rung"
     tp1_r = (tp1 - entry_f) * d / risk
     tp2, tp2_src = _next_beyond(tp1, step)

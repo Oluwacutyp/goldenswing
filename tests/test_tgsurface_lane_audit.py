@@ -91,7 +91,7 @@ def test_router_total_on_junk_updates():
 def test_markup_degenerate_limit_and_escape_expansion():
     assert render_messages("hello world", limit=0) == ["hello world"]
     assert split_text("hello world", limit=-1) == ["hello world"]
-    assert render_messages(123) == [""]
+    assert render_messages(123) == []
     for monster in ("&" * 4000, "<" * 4000):
         parts = render_messages(monster)
         assert all(len(p) <= 4096 for p in parts)
@@ -291,5 +291,5 @@ def test_position_and_summary_degenerate():
         records=[{"type": "close", "ts": "2026-01-01",
                   "pnl_money": float("nan"), "r_net": "x"}, "junk"],
         balance=float("inf"), halted="false")
-    assert "PnL unknown, excluded" in txt
+    assert "Net: unknown" in txt and "Halt state: unknown" in txt
     assert "HALT" not in txt and "inf" not in txt.lower()

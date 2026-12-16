@@ -290,7 +290,8 @@ class ExitConfig:
     floor, and the first target is moved to the first clearing target
     when the nearest pool sits below it.  With no target ahead the
     floor cannot be measured — per the S1 contract the trade proceeds
-    on the plain R-rung ladder (TP1 +1R, TP2 +2R, runner +3R).
+    on the plain R-rung ladder floored at the NET 1.50R
+    rung (TP1 entry + 1.50R + cost, TP2/runner +1.0R steps).
     Default False on purpose: the ladder is opt-in per playbook, so no
     other playbook's validated exits change when this flag is added.
     """
@@ -366,7 +367,8 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     be measured — per the S1 contract the gate refuses only what it
     can measure, so the trade proceeds on the plain R-rung ladder
     ``declare_ladder`` builds when no structural targets exist
-    (TP1 +1R, TP2 +2R, runner +3R).  Refusals are visible as ``None``
+    (TP1 at the net 1.50R rung — 1.50R plus cost —
+    TP2/runner +1.0R steps).  Refusals are visible as ``None``
     outcomes, so a re-validation can count them.
     """
     if not isinstance(exits, ExitConfig) or not exits.usable():
@@ -402,9 +404,10 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     if planned_tp1 is None:
         # No target ahead: the floor cannot be measured, and the S1
         # contract refuses only what it can measure — proceed on the
-        # plain R-rung ladder (TP1 +1R, TP2 +2R, runner +3R).
+        # plain R-rung ladder, TP1 at the NET floor rung
+        # (1.50R + cost; a gross-1.50R rung nets below the floor).
         ladder = declare_ladder(entry=entry, stop=stop0, direction=d,
-                                targets=[])
+                                targets=[], spread=exits.cost)
     else:
         # The S1 ladder, declared on the floor-planned TP1: TP1 is the
         # first target at/above it, TP2 the next structure >= 1.0R
@@ -414,10 +417,11 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
         ahead = [p for p in targets
                  if (p - entry) * d >= (planned_tp1 - entry) * d]
         ladder = declare_ladder(entry=entry, stop=stop0, direction=d,
-                                targets=ahead)
-        if ladder.tp1 is not None and \
-                ((ladder.tp1 - entry) * d - exits.cost) / risk < R_FLOOR:
-            return None  # declared TP1 must clear the floor on the fill
+                                targets=ahead, spread=exits.cost)
+    if ladder.tp1 is not None and \
+            ((ladder.tp1 - entry) * d - exits.cost) / risk \
+            < R_FLOOR - 1e-9:
+        return None  # declared TP1 must clear the floor NET on the fill
     if ladder.tp1 is None or ladder.tp2 is None:
         return None
     tp1, tp2 = float(ladder.tp1), float(ladder.tp2)

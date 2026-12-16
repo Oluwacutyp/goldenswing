@@ -192,17 +192,21 @@ def test_v2_ladder_no_target_ahead_runs_the_r_rung_ladder():
     # S1 contract (live/shared_mechanisms.assess_r_floor): with no
     # target ahead the floor cannot be measured, and the gate refuses
     # only what it can measure — the trade proceeds on the plain R-rung
-    # ladder (TP1 +1R, TP2 +2R, runner +3R).  TP1 110.25 / TP2 120.50
-    # here are R-rungs, NOT structural targets, so the 1.50R floor
-    # does not apply to them.
+    # ladder.  Battery33: the R rungs are floored too, NET of cost —
+    # TP1 is the net floor rung 100 + 1.50x10.25 + 0.45 = 115.825
+    # (a gross-1.50R rung at 115.375 nets 1.46R), TP2 one 1.0R step
+    # beyond at 126.075.
     o = simulate_signal_v2(_df_b(), _sig([]), ExitConfig(nina_ladder=True))
     assert o is not None
     assert o.ladder is True
-    assert o.tp1_price == pytest.approx(110.25)
-    assert o.tp2_price == pytest.approx(120.50)
+    assert o.tp1_price == pytest.approx(115.825)
+    assert o.tp2_price == pytest.approx(126.075)
+    assert (o.tp1_price - 100.0 - 0.45) / RISK == pytest.approx(1.50)
     assert o.tp1_taken is True and o.tp2_taken is True
     assert o.exit_reason == "trail"
-    assert o.r_net == pytest.approx(1.4457, abs=1e-3)
+    # 0.50x15.825/10.25 + 0.25x26.075/10.25 + 0.25x20.075/10.25
+    # - 0.45/10.25 (runner remainder trails out as before)
+    assert o.r_net == pytest.approx(1.8537, abs=1e-3)
 
 
 def test_v2_ladder_forfeits_tp2_when_trail_takes_the_rest_first():

@@ -233,17 +233,24 @@ def _lvn_pb(h1, situation=None):
 # ============================================ exit-mode wiring (failing-first)
 
 def test_acceptance_candidates_accept_exit_mode():
+    # Battery33: the raw fixture's next bar gaps to 2010.25,
+    # through both targets (2003.57/2004.71) — the setup is
+    # spent at the fill and BOTH arms honestly return []
+    # (behind-fill targets refuse, geo4).  Flatten the bars
+    # after the signal so the control trade is measurable;
+    # the ladder arm then refuses on the floor instead: the
+    # projections pay 0.02R/0.41R, far under 1.50R net.
     h1, m15 = _acceptance_frames()
+    m15.iloc[59:] = (2003.5, 2003.5, 2003.5, 2003.5, 25.0)
     m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
     control = pb.candidates(_ctx(m15), exit_mode="control")
     ladder = pb.candidates(_ctx(m15), exit_mode="ladder")
     assert len(control) == 1
     assert control[0].outcome.ladder is False
+    assert ladder == []
     assert {c.signal_index for c in ladder} <= {
         c.signal_index for c in control}
-    if ladder:
-        assert ladder[0].outcome.ladder is True
 
 
 def test_rejection_candidates_accept_exit_mode():
@@ -329,11 +336,13 @@ def test_rejection_targets_are_filtered_to_beyond_entry():
 
 def _assert_ladder_contract(ladder, entry, stop, direction, targets):
     """The shared S1 ladder contract (``declare_ladder``): TP1 is
-    the first structural target ahead; consecutive rungs sit at
-    least 1.0R apart; a rung is a structural target or an R rung,
-    stated in its source; no structural level >= 1R beyond the
-    previous rung is skipped (a level closer than 1R to the
-    previous rung is the same rung re-priced, not a new rung)."""
+    the first structural target ahead clearing the 1.50R floor
+    (sub-floor levels are planned past, never banked as TP1);
+    consecutive rungs sit at least 1.0R apart; a rung is a
+    structural target or an R rung, stated in its source; no
+    structural level >= 1R beyond the previous rung is skipped
+    (a level closer than 1R to the previous rung is the same
+    rung re-priced, not a new rung)."""
     risk = (float(entry) - float(stop)) * int(direction)
     assert risk > 0
     rungs = [ladder["tp1"], ladder["tp2"], ladder["runner"]]
@@ -343,14 +352,20 @@ def _assert_ladder_contract(ladder, entry, stop, direction, targets):
                     if (float(t) - float(entry)) * int(direction) > 0),
                    key=lambda t: (t - float(entry)) * int(direction))
     assert ahead, "no structural target ahead"
-    assert rungs[0] == pytest.approx(ahead[0], abs=1e-9)
+    clearing = [t for t in ahead
+                if (t - float(entry)) * int(direction) / risk
+                >= 1.50 - 1e-9]
+    assert clearing, "no structural target clears the 1.50R floor"
+    assert rungs[0] == pytest.approx(clearing[0], abs=1e-9)
     prev = float(entry)
     prev_r = None
     for rung, leg in zip(rungs, legs):
         r = (float(rung) - float(entry)) * int(direction) / risk
-        # The 1.0R step applies BETWEEN rungs: TP1 is the first
-        # level ahead at any distance; TP2 sits >= 1R beyond TP1
-        # and the runner >= 1R beyond TP2.
+        # TP1 itself clears the 1.50R floor; the 1.0R step
+        # applies BETWEEN rungs (TP2 >= 1R beyond TP1, the
+        # runner >= 1R beyond TP2).
+        if prev_r is None:
+            assert r >= 1.50 - 1e-9
         if prev_r is not None:
             assert r - prev_r >= 1.0 - 1e-9, \
                 f"rung {rung} < 1R beyond the previous rung"
@@ -362,7 +377,6 @@ def _assert_ladder_contract(ladder, entry, stop, direction, targets):
         prev_r = r
     # No skipped level: beyond TP1, the nearest structural level
     # >= 1R beyond the previous rung must itself be a rung.
-    # (TP1 itself is the nearest target ahead, at any distance.)
     prev = rungs[0]
     for rung in rungs[1:]:
         cands = [t for t in ahead
@@ -377,12 +391,12 @@ def _assert_ladder_contract(ladder, entry, stop, direction, targets):
 
 
 def test_acceptance_signal_names_the_ladder():
-    """Audit §1(b): TP1 = first level (1x height is consumed by
-    the entry here, so the 2x projection), TP2 = second level,
-    runner = the 3x height projection the code already computes
-    but discards — all named through the shared ladder, whose
-    1.0R step rule collapses levels closer than 1R into one
-    rung (the fixture's projections sit ~0.4R apart)."""
+    """Audit §1(b) levels, battery33 floor verdict: the 2x/3x
+    projections pay only 0.02R/0.41R on this fixture's stop —
+    no target clears the 1.50R floor, so r_floor refuses and
+    the declared ladder is honestly EMPTY (no TP1 invented at
+    a sub-floor projection).  The targets themselves are
+    still named on the signal."""
     h1, m15 = _acceptance_frames()
     m15 = extend_flat(m15)
     pb = _acceptance_pb(h1)
@@ -399,19 +413,22 @@ def test_acceptance_signal_names_the_ladder():
     projections = [t for t in projections
                    if t > float(sig.entry_ref)]
     assert sig.targets == pytest.approx(projections)
-    assert ladder["tp1"] == pytest.approx(projections[0], abs=1e-9)
-    _assert_ladder_contract(ladder, sig.entry_ref,
-                            sig.invalidation, sig.direction,
-                            projections)
+    assert ctx["r_floor"]["decision"] == "refuse"
+    assert ctx["r_floor"]["first_net_r"] < 1.50
+    assert ladder["tp1"] is None
+    assert ladder["tp2"] is None
+    assert ladder["runner"] is None
+    assert ladder["legs"] == []
     assert "runner_rule" in ctx
     assert "thesis" in ctx["runner_rule"].lower()
 
 
 def test_acceptance_signal_with_zone_names_zone_as_tp1():
-    """Audit §1(b): with a situation zone threaded, the zone is
-    the signal's first target (the primary target) and rides the
-    ladder as a structural level whenever the shared 1.0R step
-    rule reaches it."""
+    """Audit §1(b) zone, battery33 floor verdict: the zone is
+    the signal's first target, but at 2006.0 it pays only
+    0.84R — still under the 1.50R floor, as are both
+    projections — so no ladder rung is declared.  A zone
+    becomes TP1 only when it (or a further level) clears."""
     h1, m15 = _acceptance_frames()
     m15 = extend_flat(m15)
     zones = [{"bottom": 2006.0}]
@@ -420,21 +437,20 @@ def test_acceptance_signal_with_zone_names_zone_as_tp1():
     assert sig.targets[0] == pytest.approx(2006.0)
     assert 2006.0 in [float(t) for t in sig.targets]
     ladder = sig.live_context["ladder"]
-    assert ladder["tp1"] is not None
-    _assert_ladder_contract(ladder, sig.entry_ref,
-                            sig.invalidation, sig.direction,
-                            sig.targets)
-    assert ladder["tp2"] is not None
-    assert ladder["runner"] is not None
+    assert sig.live_context["r_floor"]["decision"] == "refuse"
+    assert ladder["tp1"] is None
+    assert ladder["tp2"] is None
+    assert ladder["runner"] is None
+    assert ladder["legs"] == []
 
 
 def test_rejection_signal_names_the_ladder():
-    """Audit §2(c): TP1 = POC, TP2 = opposite edge, runner = the
-    next zone beyond the opposite edge when threaded — else no
-    structural runner, stated in the declaration's sources.
-    (The fixture's POC and far edge sit ~0.1R apart, so the
-    shared 1.0R step rule makes TP2 an R rung — the far edge is
-    the same rung as the POC, not a new one.)"""
+    """Audit §2(c) levels, battery33 floor verdict: POC pays
+    0.08R and the opposite edge 0.17R on this fixture's stop —
+    the rotation's own targets never clear the 1.50R floor,
+    so r_floor refuses and the ladder is empty.  Banking 50%
+    at a 0.08R POC is exactly the geometry the floor exists
+    to refuse."""
     h1, m15 = _rejection_frames()
     m15 = extend_flat(m15)
     pb = _rejection_pb(h1)
@@ -446,21 +462,20 @@ def test_rejection_signal_names_the_ladder():
     ref = _dv.DevelopingSeries(h1).at(11)
     assert sig.targets[0] == pytest.approx(float(state["poc"]))
     assert sig.targets[1] == pytest.approx(float(ref["val"]))
-    assert ladder["tp1"] == pytest.approx(float(state["poc"]),
-                                          abs=1e-9)
-    _assert_ladder_contract(ladder, sig.entry_ref,
-                            sig.invalidation, sig.direction,
-                            sig.targets)
-    # No zone threaded: the runner leg is an R rung, stated.
-    assert ladder["legs"][2]["source"] == "r_rung"
+    assert ctx["r_floor"]["decision"] == "refuse"
+    assert ctx["r_floor"]["first_net_r"] < 1.50
+    assert ladder["tp1"] is None
+    assert ladder["tp2"] is None
+    assert ladder["runner"] is None
+    assert ladder["legs"] == []
     assert "runner_rule" in ctx
 
 
 def test_rejection_signal_with_zone_names_zone_as_rung():
-    """Audit §2(c): with a zone threaded beyond the opposite edge,
-    the zone IS a ladder rung when the shared 1.0R step rule
-    reaches it (here placed far enough beyond the far edge that
-    it is the next rung after the POC)."""
+    """Audit §2(c) zone, battery33 floor verdict: POC/far edge
+    are sub-floor (0.08R/0.17R) and the threaded zone pays
+    1.62R, so the ladder PLANS FURTHER — the zone is TP1
+    itself, TP2/runner are the +1.0R R rungs beyond it."""
     h1, m15 = _rejection_frames()
     m15 = extend_flat(m15)
     ref = _dv.DevelopingSeries(h1).at(11)
@@ -474,11 +489,16 @@ def test_rejection_signal_with_zone_names_zone_as_rung():
     _assert_ladder_contract(ladder, sig.entry_ref,
                             sig.invalidation, sig.direction,
                             sig.targets)
-    # The zone is a rung (TP2 here — the far edge sits within 1R
-    # of the POC, so the zone is the next rung after it).
-    assert ladder["tp2"] == pytest.approx(far_edge - 15.0,
+    assert sig.live_context["r_floor"]["decision"] == \
+        "plan_further"
+    assert ladder["tp1"] == pytest.approx(far_edge - 15.0,
                                           abs=1e-9)
-    assert ladder["legs"][1]["source"] == "structural_target"
+    assert ladder["legs"][0]["source"] == "structural_target"
+    assert ladder["legs"][0]["r_multiple"] >= 1.50
+    assert ladder["legs"][1]["source"] == "r_rung"
+    assert ladder["legs"][2]["source"] == "r_rung"
+    assert ladder["legs"][1]["r_multiple"] == pytest.approx(
+        ladder["legs"][0]["r_multiple"] + 1.0, abs=1e-9)
 
 
 def test_lvn_signal_names_the_ladder():
