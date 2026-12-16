@@ -349,8 +349,11 @@ class FreshLevelH4Playbook(_PaulBase):
     paul_shape = "fresh"
     bias_kind = "h4_ema"
     trigger_kind = "setup_close"
-    measured = ("H4 EMA200 bias +0.155R PF 1.29 n=32 halves "
-                "+0.078/+0.231; solo -0.088R (setups lane)")
+    measured = ("hierarchy H4 EMA200 causal remeasure "
+                "2026-12-16 +0.055R PF 1.094 n=28 halves "
+                "-0.122/+0.232 wire=FAIL (pre-play6b +0.155R "
+                "superseded: 4 trades were levels touched "
+                "before confirmation, not fresh)")
     description = ("Fresh HTF (H4/D1) level first-touch "
                    "rejection on M15 inside H4 EMA200 bias")
     context_description = (

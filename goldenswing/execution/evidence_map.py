@@ -1484,7 +1484,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "fresh_level_h4_native",
         "detector": "Fresh H4/D1 level first-touch M15 rejection, H4 EMA200 bias",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.155R PF 1.29 n=32 halves +0.078/+0.231; solo -0.088R. Fresh+POC confluence dead in our data (n=1 proximity, magnet negative).",
+        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.155R PF 1.29 n=32 halves +0.078/+0.231; solo -0.088R. Fresh+POC confluence dead in our data (n=1 proximity, magnet negative). Causal remeasure 2026-12-16 after play6b freshness fix (touch before confirmation spends the level): +0.055R PF 1.094 n=28 halves -0.122/+0.232 wire=FAIL; pre-fix number above superseded — removing only the pre-touch check reproduces it exactly, the 4 removed trades carried +3.43R. No predeclared bias/trigger/collector variant wires; stays live demo, deregistration is an owner/parent call.",
     },
     "left_shoulder_retest_counter_m1": {
         "route": "left_shoulder_retest_counter_m1_native",
