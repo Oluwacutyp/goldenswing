@@ -55,7 +55,14 @@ from .ablation import (
     window_key,
     window_ok,
 )
-from .data import REPO_ROOT, fetch_series_h1, load_gold_h1, load_peer_h1, load_peers
+from .data import (
+    REPO_ROOT,
+    _read_cache_csv,
+    fetch_series_h1,
+    load_gold_h1,
+    load_peer_h1,
+    load_peers,
+)
 from .harness import (
     BANDS,
     _check_run_frame,
@@ -215,23 +222,33 @@ def _usable_h1(df) -> bool:
             and df.index.is_monotonic_increasing
             and not df.index.has_duplicates):
         return False
+    if df.index.max() > pd.Timestamp.now(tz="UTC"):
+        return False  # future bars are not history
+    if (df.index.minute != 0).any() or (df.index.second != 0).any():
+        return False  # shifted clock, not H1 opens
     diffs = df.index.to_series().diff().dropna()
     if not len(diffs):
         return False
     median_min = diffs.median().total_seconds() / 60.0
     min_min = diffs.min().total_seconds() / 60.0
-    if not (54.0 <= median_min <= 66.0 and min_min >= 54.0):
+    # Regular 54/90-minute bars are not H1 however complete.
+    if not (54.0 < median_min < 66.0 and min_min >= 54.0):
         return False
     arrs = _frame_arrays(df)
     return arrs is not None and bool(arrs[4].all())
 
 
 def load_btc_h1(refresh: bool = False) -> pd.DataFrame:
+    if type(refresh) is not bool:
+        raise ValueError(
+            f"refresh must be bool, got {refresh!r}")
     cache_path = REPO_ROOT / "data" / "BTCUSD_H1_2y.csv"
-    if cache_path.exists() and not refresh:
+    if cache_path.is_file() and not cache_path.is_symlink() \
+            and not refresh:
         try:
-            df = pd.read_csv(cache_path, index_col=0, parse_dates=True)
-            df.index = pd.to_datetime(df.index, utc=True)
+            df = _read_cache_csv(cache_path)
+            df.index = pd.to_datetime(df.index, utc=True,
+                                      errors="coerce")
             if _usable_h1(df):
                 return df
         except Exception:

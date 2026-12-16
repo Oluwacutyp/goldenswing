@@ -23,7 +23,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..feed.oanda import _get, normalize_oanda_candles, to_oanda_granularity
-from .data import clean_bars
+from .data import _read_cache_csv, _write_cache, clean_bars
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
@@ -37,7 +37,10 @@ MAX_PAGES = 2000
 _GRANULARITIES = {"M1", "M5", "M15", "M30", "H1", "H2", "H3", "H4",
                   "H6", "H8", "H12", "D1", "W1", "MN1",
                   "S5", "S10", "S15", "S30", "M2", "M4", "M10"}
-_INSTRUMENT_OK = re.compile(r"^[A-Za-z0-9]+(_[A-Za-z0-9]+)*$")
+# Canonical OANDA instrument only: a respelled lowercase
+# "xau_usd" passed to the API under an XAU_USD cache name is
+# a symbol-identity lie, refused rather than normalized.
+_INSTRUMENT_OK = re.compile(r"^[A-Z0-9]+(_[A-Z0-9]+)*$")
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
 _TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _GRAN_MINUTES = {"S5": 5 / 60, "S10": 10 / 60, "S15": 0.25,
@@ -59,11 +62,24 @@ def _spacing_proves(df: pd.DataFrame, granularity: str) -> bool:
     if len(df) < 2:
         return True  # too few bars to prove or disprove
     minutes = _GRAN_MINUTES[granularity]
+    # Sub-hourly/hourly bars sit on the epoch grid; H4 bars are
+    # hour-aligned (OANDA H4 opens 01/05/09Z, not 00/04Z).
+    # D1/W1/MN1 grids move with DST/months — spacing only.
+    if minutes <= 60:
+        epoch_s = df.index.asi8 // 1_000_000_000
+        if (epoch_s % int(minutes * 60) != 0).any():
+            return False
+    elif minutes == 240 and (df.index.minute != 0).any():
+        return False
     diffs = df.index.to_series().diff().dropna() \
         .dt.total_seconds() / 60.0
     if (diffs < 0.9 * minutes).any():
         return False
-    return len(df) < 10 or bool(diffs.median() <= 1.5 * minutes)
+    # Median step IS the granularity: regular 54/90-minute
+    # bars are not H1 however complete their coverage looks.
+    if len(df) < 10:
+        return bool(diffs.min() <= 1.1 * minutes)
+    return bool(0.9 * minutes < diffs.median() < 1.1 * minutes)
 
 
 def _strict_ts(value, what: str) -> pd.Timestamp:
@@ -71,7 +87,8 @@ def _strict_ts(value, what: str) -> pd.Timestamp:
     Numeric values are epoch fabrications (pd.Timestamp(int) is
     ns-since-1970), bools/None/NaT are absent — all loud."""
     if isinstance(value, bool) or value is None or not isinstance(
-            value, (str, _dt.datetime, _dt.date, pd.Timestamp)):
+            value, (str, _dt.datetime, _dt.date, pd.Timestamp)) \
+            or (isinstance(value, str) and type(value) is not str):
         raise ValueError(f"unusable {what} {value!r}")
     try:
         ts = pd.Timestamp(value)
@@ -87,7 +104,7 @@ def _strict_ts(value, what: str) -> pd.Timestamp:
 
 
 def _strict_granularity(granularity) -> str:
-    if not isinstance(granularity, str) \
+    if type(granularity) is not str \
             or granularity not in _GRANULARITIES:
         raise ValueError(f"unknown granularity {granularity!r}")
     return granularity
@@ -102,7 +119,7 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
     ``start``/``end`` are ISO-8601 UTC strings. Walks forward in
     5000-candle pages until a short page or ``end`` is reached.
     """
-    if not isinstance(instrument, str) \
+    if type(instrument) is not str \
             or not _INSTRUMENT_OK.match(instrument):
         raise ValueError(f"not a plain OANDA instrument {instrument!r}")
     _strict_granularity(granularity)
@@ -175,14 +192,17 @@ def _cache_path(granularity: str, start: str, end: str) -> Path:
 def load_oanda(granularity: str, start: str, end: str,
                refresh: bool = False) -> pd.DataFrame:
     """Cached HTF history for a backtest window."""
+    if type(refresh) is not bool:
+        raise ValueError(
+            f"refresh must be bool, got {refresh!r}")
     cp = _cache_path(granularity, start, end)
     start_ts = _strict_ts(start, "start")
     end_ts = _strict_ts(end, "end")
     if end_ts <= start_ts:
         raise ValueError(f"unusable range {start!r}..{end!r}")
-    if cp.exists() and not cp.is_symlink() and not refresh:
+    if cp.is_file() and not cp.is_symlink() and not refresh:
         try:
-            df = clean_bars(pd.read_csv(cp, index_col=0))
+            df = clean_bars(_read_cache_csv(cp))
         except (OSError, ValueError, KeyError, TypeError):
             df = pd.DataFrame(
                 columns=["open", "high", "low", "close", "volume"])
@@ -208,12 +228,9 @@ def load_oanda(granularity: str, start: str, end: str,
     if len(df) == 0:
         raise RuntimeError(
             f"OANDA returned no {granularity} candles for {start}..{end}")
-    if cp.is_symlink():
-        # Never write through a planted symlink; the fetched
-        # bars are still returned, just not cached there.
-        return df
-    cp.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(cp)
+    # Atomic replace, never through a planted symlink/hardlink;
+    # the fetched bars are returned either way.
+    _write_cache(df, cp)
     return df
 
 
@@ -226,13 +243,15 @@ def fetch_ltf_window(center: pd.Timestamp, granularity: str = "M5",
     for the LTF trigger logic (return to zone + displacement/MSS)
     without pulling years of M5 history. Single request.
     """
-    mult = {"M1": 1, "M5": 5, "M15": 15, "M30": 30}.get(granularity)
+    mult = {"M1": 1, "M5": 5, "M15": 15, "M30": 30}.get(
+        granularity) if type(granularity) is str else None
     if mult is None:
         raise ValueError(f"no LTF window for granularity {granularity!r}")
     for n in (bars_before, bars_after):
-        if isinstance(n, bool) or not isinstance(n, (int, float)) \
-                or not math.isfinite(n) or n < 0 or n != int(n) \
-                or n > 100_000:
+        # Bound before isfinite/int(): math.isfinite(10**400)
+        # raises OverflowError instead of refusing the junk.
+        if type(n) not in (int, float) or not 0 <= n <= 100_000 \
+                or not math.isfinite(n) or n != int(n):
             raise ValueError(
                 "bars_before/bars_after must be integral, "
                 "0 <= n <= 100000")

@@ -43,7 +43,14 @@ def _safe_float(value):
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        # Underlying value (feed6b audit): a float subclass
+        # whose __float__ lies read 4000 as 999999.
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int):
+            v = float(int.__int__(value))
+        else:
+            v = float(value)
     except (OverflowError, ValueError):
         return None
     return v if math.isfinite(v) else None
@@ -178,9 +185,14 @@ class FeedConfig:
             else:
                 setattr(self, attr, num)
 
+        # This is the GC=F feed (feed6b audit): a foreign
+        # ticker in config was fetched and relabeled gold.
         _sym = self.symbol.strip() \
             if isinstance(self.symbol, str) else ""
-        self.symbol = _sym or "GC=F"
+        if _sym != "GC=F":
+            _log.warning("FeedConfig symbol=%r invalid — "
+                         "'GC=F' stands", self.symbol)
+        self.symbol = "GC=F"
         # PollingFeed is the H1 feed (data5b audit): a 5m/junk
         # interval silently served a different clock under
         # the H1 name.  "60m" is yfinance's H1 alias.
@@ -273,6 +285,19 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
         return empty
     df = raw.copy()
     if isinstance(df.columns, pd.MultiIndex):
+        # Foreign ticker level (feed6b audit): normalize
+        # dropped the ticker and relabeled EURUSD bars GC=F;
+        # fetch_recent checked, direct/replay/history callers
+        # did not.  A present non-price level must name GC=F.
+        _price_names = {"open", "high", "low", "close",
+                        "volume", "adj close"}
+        for _lvl in range(df.columns.nlevels):
+            _vals = {str(v) for v in
+                     df.columns.get_level_values(_lvl)}
+            if _vals and not ({v.lower() for v in _vals}
+                              & _price_names) \
+                    and _vals != {"GC=F"}:
+                return empty
         df.columns = df.columns.get_level_values(0)
     df.columns = [str(c).lower() for c in df.columns]
     df = df.loc[:, ~df.columns.duplicated(keep="first")]
@@ -364,6 +389,31 @@ def fetch_recent(symbol: str, days: int = 5,
                 raise ValueError(
                     f"yfinance ticker mismatch: requested "
                     f"{symbol}, payload {sorted(_vals)}")
+    if interval.strip().lower() in ("1h", "60m") \
+            and isinstance(raw, pd.DataFrame) \
+            and isinstance(raw.index, pd.DatetimeIndex) \
+            and len(raw) >= 3:
+        # Raw spacing/grid identity (feed6b audit): judging
+        # only the normalized frame let an hourly subset of
+        # M5 bars pass as H1; :37 / microsecond opens
+        # served as H1 bars.  Judged at the live fetch seam,
+        # not in generic normalize (replay/history frames).
+        if not bool(((raw.index.minute == 0)
+                     & (raw.index.second == 0)
+                     & (raw.index.microsecond == 0)
+                     & (raw.index.nanosecond == 0)).all()):
+            raise ValueError(
+                "yfinance bar opens off the 1h grid "
+                "— wrong series")
+        _raw_diffs = raw.index.to_series().diff() \
+            .dt.total_seconds().dropna()
+        if len(_raw_diffs) and (
+                bool((_raw_diffs < 3599.0).any())
+                or float(_raw_diffs.median()) != 3600.0):
+            raise ValueError(
+                "yfinance spacing is not 1h (median "
+                f"{float(_raw_diffs.median()):.0f}s) "
+                "— wrong series")
     df = normalize_bars(raw)
     if interval.strip().lower() in ("1h", "60m") and len(df) >= 3:
         # Spacing identity (feed5b): M5/daily bars wearing the
@@ -375,6 +425,12 @@ def fetch_recent(symbol: str, days: int = 5,
             raise ValueError(
                 f"yfinance spacing is not 1h (median "
                 f"{float(diffs.median()):.0f}s) — wrong series")
+        # Splice gap (feed6b audit): ancient bars welded to
+        # recent ones warmed healthy with a month-long hole.
+        if float(diffs.max()) > 7 * 86400.0:
+            raise ValueError(
+                f"yfinance gap {float(diffs.max()):.0f}s in "
+                "1h series (spliced history)")
     return df
 
 
@@ -435,6 +491,7 @@ class PollingFeed:
         self._last_poll_ok: float | None = None
         self._last_bar_time: pd.Timestamp | None = None
         self._last_error: str | None = None
+        self._warm_error: str | None = None
 
     @staticmethod
     def _interval() -> str:
@@ -470,7 +527,7 @@ class PollingFeed:
             history = _empty_bars()
         try:
             recent = drop_forming_bar(normalize_bars(
-                fetch_recent(self.cfg.symbol, self.cfg.recent_days,
+                fetch_recent("GC=F", self.cfg.recent_days,
                              self._interval())))
             df = pd.concat([history, recent])
             df = df[~df.index.duplicated(keep="last")].sort_index()
@@ -481,7 +538,19 @@ class PollingFeed:
                 # still served; health says so honestly.
                 self._note_failure(
                     "empty fetch on warm start (no bars delivered)")
+            elif len(df) >= 3 and float(
+                    df.index.to_series().diff()
+                    .dt.total_seconds().max()) > 7 * 86400.0:
+                # Splice hole (feed6b audit): ancient history
+                # welded to fresh bars warmed healthy with a
+                # month missing.  Served degraded, named.
+                self._warm_error = (
+                    "warmup splice hole in merged history")
+                self._note_failure(self._warm_error)
+                if self._last_bar_time is None and len(df):
+                    self._last_bar_time = df.index[-1]
             else:
+                self._warm_error = None
                 self._note_success(df)
         except Exception as exc:      # network down: history alone
             self._note_failure(str(exc))
@@ -495,7 +564,7 @@ class PollingFeed:
             return _empty_bars()
         try:
             recent = drop_forming_bar(normalize_bars(
-                fetch_recent(self.cfg.symbol, self.cfg.recent_days,
+                fetch_recent("GC=F", self.cfg.recent_days,
                              self._interval())))
         except Exception as exc:
             self._note_failure(str(exc))
@@ -508,6 +577,19 @@ class PollingFeed:
             self._note_failure(
                 "empty fetch (no bars delivered)")
             return recent
+        # Backfill hole (feed6b audit): cursor far behind the
+        # fetched window welded a silent hole into the loop
+        # frame and counted success; a stale series ending
+        # long before the cursor is the same refusal.
+        _allow = pd.Timedelta(days=4)
+        if recent.index[0] > cursor + _allow \
+                or recent.index[-1] < cursor - _allow:
+            self._note_failure(
+                "fetch window does not reach cursor "
+                f"{cursor} (window {recent.index[0]}.."
+                f"{recent.index[-1]}) — backfill hole, "
+                "warm restart required")
+            return _empty_bars()
         self._note_success(recent)
         return recent[recent.index > cursor]
 
@@ -534,6 +616,8 @@ class PollingFeed:
             return {"ok": False,
                     "reason": f"no successful poll for {idle:.0f} min "
                               f"(last error: {self._last_error})"}
+        if getattr(self, "_warm_error", None):
+            return {"ok": False, "reason": self._warm_error}
         if self._last_bar_time is None:
             return {"ok": False, "reason": "no bars yet",
                     "consecutive_failures": self._failures}
@@ -659,6 +743,12 @@ class ReplayFeed:
             # An empty/corrupt rehearsal frame read healthy
             # forever (data5b audit): no bars is not a feed.
             return {"ok": False, "reason": "no bars in replay frame",
+                    "exhausted": self.exhausted}
+        if self._warm_bars == 0:
+            # Zero warm bars (feed6b audit): warm_start
+            # delivered no history yet status read healthy.
+            return {"ok": False,
+                    "reason": "no warm bars in replay frame",
                     "exhausted": self.exhausted}
         return {"ok": True, "reason": None,
                 "exhausted": self.exhausted}

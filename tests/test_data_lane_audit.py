@@ -154,7 +154,9 @@ def test_native_corrupt_absent_or_loud():
     with pytest.raises(ValueError):
         nd.build_bars_from_ticks(ticks, "H1",
                                  server_utc_offset_hours=np.inf)
-    assert len(nd.ticks_from_m1(_corrupt())) == 16  # 4 sound bars x4
+    m1 = _corrupt().set_axis(pd.date_range(
+        "2026-01-05", periods=6, freq="1min", tz="UTC"))
+    assert len(nd.ticks_from_m1(m1)) == 16  # 4 sound bars x4
 
 
 def test_mtf12_resample_unsorted_corrupt_downward():

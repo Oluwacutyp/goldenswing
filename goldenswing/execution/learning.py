@@ -1455,6 +1455,7 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             f"training export path {path} is under a symlink")
     fold = TradeBookFold()
     lines = []
+    seen_rows: set = set()
     for r in records:
         if not isinstance(r, dict):
             continue
@@ -1502,6 +1503,21 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
         aid = _scalar_id(r.get("alert_id"))
         if type(aid) is float:
             aid = None
+        # Respelled duplicate open/close pairs (alert_id 1 /
+        # "1", r 1.0 / 1 / 1.00) are one labelled example:
+        # exact canonical duplicates export once, never as
+        # triple weight in the retrain.  A reused id with
+        # different features/outcome is a different row.
+        row_key = json.dumps(sanitize_finite({
+            "alert_id": _identity_key(r.get("alert_id")),
+            "features": features,
+            "label": 1 if r_net > 0 else 0,
+            "r_net": r_net,
+            "pnl_money": pnl_or_none(r.get("pnl_money")),
+        }), allow_nan=False, sort_keys=True, default=str)
+        if row_key in seen_rows:
+            continue
+        seen_rows.add(row_key)
         lines.append(json.dumps(sanitize_finite({
             "alert_id": aid, "features": features,
             "label": 1 if r_net > 0 else 0,

@@ -693,6 +693,40 @@ def _avg_pf_fmt(s: dict) -> tuple[str, str]:
     return avg_txt, pf_txt
 
 
+def _book_geometry_ok(b: dict) -> bool:
+    """Book row jointly possible: win% granularity, PF vs
+    win%/total sign, avg = total/known-R.  A forged book with
+    no per-playbook rows to reconcile against still cannot
+    print 100% wins beside a negative total."""
+    n = _count(b.get("trades")) or 0
+    if not n:
+        return False
+    unknown = _count(b.get("r_unknown"))
+    denom = n - unknown if unknown is not None else n
+    win = _bounded(b.get("win_rate"), 0, 100)
+    total = _bounded(b.get("total_r"))
+    avg = _bounded(b.get("avg_r"))
+    pf = b.get("pf")
+    if win is not None and denom > 0:
+        wins = win * denom / 100.0
+        if abs(wins - round(wins)) > 1e-6 * max(1, denom):
+            return False
+    if avg is not None and total is not None and denom > 0 \
+            and abs(avg - total / denom) > 0.011:
+        return False
+    if pf == float("inf"):
+        return win == 100.0 and (total or 0) > 0
+    pf_v = _bounded(pf, lo=0.0)
+    return not (pf_v is not None and (
+        (win == 100.0)
+        or (win == 0.0 and pf_v > 0)
+        or (win not in (None, 0.0) and pf_v == 0)
+        or (total is not None and (
+            (pf_v < 1 and total > 0.011)
+            or (pf_v > 1 and total < -0.011)
+            or (pf_v == 1 and abs(total) > 0.011)))))
+
+
 def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
                            trades: list[dict] | None = None) -> str:
     """The /report document body.  Total on junk stats: a
@@ -789,7 +823,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         lines.append("Book totals inconsistent with the "
                      "per-playbook rows — withheld, never "
                      "rendered as measured.")
-    elif _count(b.get("trades")):
+    elif _count(b.get("trades")) and _book_geometry_ok(b):
         avg_txt, pf_txt = _avg_pf_fmt(b)
         lines.append(
             f"| **book** | **{_count(b.get('trades'))}** | "
@@ -798,6 +832,11 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
             f"**{avg_txt}** | "
             f"**{pf_txt}** | "
             f"**{_fmt(b.get('total_pnl'))}** |")
+    elif _count(b.get("trades")):
+        lines.append("| **book** | n/a | n/a | n/a | n/a | "
+                     "n/a | n/a |")
+        lines.append("Book totals are jointly impossible — "
+                     "withheld, never rendered as measured.")
     else:
         lines.append("| (no closed paper trades yet) | | | | | | |")
     book_n = _count(b.get("trades")) or 0
@@ -850,6 +889,15 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         ret_txt = f"{ret:+.2f}%" if ret is not None else \
             f"{total_r:+.1f}R" if total_r is not None else "n/a"
         pf_txt = "n/a" if empty else _pf_fmt(row.get("oos_pf"))
+        if row.get("oos_pf") == float("inf") and (
+                total_r is None or total_r <= 0):
+            pf_txt = "n/a"  # PF inf cannot sit on a losing book
+        _pf_v = _bounded(row.get("oos_pf"), lo=0.0)
+        if _pf_v is not None and total_r is not None and (
+                (_pf_v < 1 and total_r > 0.011)
+                or (_pf_v > 1 and total_r < -0.011)
+                or (_pf_v == 0 and total_r > 0.011)):
+            pf_txt = "n/a"
         lines.append(
             f"- **{_md(row.get('playbook', '?'))}** "
             f"({_md(row.get('variant', '?'))}): "

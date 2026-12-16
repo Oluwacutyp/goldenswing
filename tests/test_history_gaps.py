@@ -78,26 +78,31 @@ def test_native_only_run_does_not_span_d1_hole(tmp_path):
     # D1 holed (owner's shape); every other TF continuous.
     # Run must use the Mar 2024+ piece, never span the hole.
     d1_idx = pd.DatetimeIndex(list(
-        pd.date_range("2023-06-26", "2023-06-30", freq="D", tz="UTC"))
-        + list(pd.date_range("2024-03-31", "2024-06-30", freq="D",
+        pd.date_range("2024-01-01", "2024-01-05", freq="D", tz="UTC"))
+        + list(pd.date_range("2024-03-01", "2024-04-30", freq="D",
                              tz="UTC")))
     _native_file(tmp_path, "D1", d1_idx)
-    cont = pd.date_range("2023-06-26", "2024-06-30", freq="D", tz="UTC")
-    for tf in ("M1", "M5", "M15", "M30", "H1", "H4", "W1", "MN1"):
-        _native_file(tmp_path, tf, cont)
+    # Continuous TFs at their own real spacing (data6a: tape
+    # must prove its TF label).
+    freqs = {"M1": "1min", "M5": "5min", "M15": "15min",
+             "M30": "30min", "H1": "1h", "H4": "4h",
+             "W1": "7D", "MN1": "MS"}
+    for tf, freq in freqs.items():
+        _native_file(tmp_path, tf, pd.date_range(
+            "2024-01-01", "2024-04-30", freq=freq, tz="UTC"))
     frames, prov = load_native_frames(tmp_path)
-    assert prov["window"]["start"].startswith("2024-03-31")
-    assert prov["window"]["end"].startswith("2024-06-30")
+    assert prov["window"]["start"].startswith("2024-03-01")
+    assert prov["window"]["end"].startswith("2024-04-01")
     # The HOLED TF (D1) drops its pre-hole bars: no indicator
     # may be computed across the hole. Continuous TFs keep
     # pre-hole bars as warm-up — their own series has no hole,
     # so nothing is stitched within them.
-    assert frames["D1"].index.min() >= pd.Timestamp("2024-03-31",
+    assert frames["D1"].index.min() >= pd.Timestamp("2024-03-01",
                                                     tz="UTC")
     # Hole reported, excluded segment reported.
     assert len(prov["holes"]["D1"]) == 1
-    assert prov["holes"]["D1"][0]["gap_days"] > 270
-    assert prov["excluded_segments"][0]["start"].startswith("2023-06-26")
+    assert prov["holes"]["D1"][0]["gap_days"] > 50
+    assert prov["excluded_segments"][0]["start"].startswith("2024-01-01")
 
 
 def test_tick_path_run_does_not_span_tick_hole(tmp_path):

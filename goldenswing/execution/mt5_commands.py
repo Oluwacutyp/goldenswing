@@ -51,7 +51,9 @@ from ..alerts.commands import (CommandContext, CommandResult,
                                next_button_rows,
                                write_journal_slice,
                                _ascii_digits_value,
-                               _atomic_zip_write, _md,
+                               _atomic_text_write,
+                               _atomic_zip_write,
+                               _is_hardlinked, _md,
                                _normalize_command_name, _num,
                                _prepare_out_dir)
 from .mt5_config import (EXECUTE_PLAYBOOK_NAMES,
@@ -1410,8 +1412,11 @@ def _mt5_assess(ctx: CommandContext, args: list[str]) -> CommandResult:
                 reply_markup=mt5_nav_with_next("/assess", "/status"))
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         path = Path(ctx.reports_dir) / f"mt5-assess-{stamp}.md"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        try:
+            _atomic_text_write(path, text)
+        except (ValueError, OSError) as exc:
+            return CommandResult(
+                text=f"assessment export failed: {exc}")
         return CommandResult(
             document=path,
             caption=f"🧭 MT5 market assessments — latest per "
@@ -1614,8 +1619,11 @@ def _mt5_recap(ctx: CommandContext, args: list[str]) -> CommandResult:
             reply_markup=fmt_next_keyboard("/status", "/trades", "/report"))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path = Path(ctx.reports_dir) / f"mt5-recap-{period}-{stamp}.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    try:
+        _atomic_text_write(path, text)
+    except (ValueError, OSError) as exc:
+        return CommandResult(
+            text=f"recap export failed: {exc}")
     # Same buttons as the text branch: one screen, one keyboard,
     # whether the recap fits in a message or needs a file.
     return CommandResult(
@@ -1637,9 +1645,8 @@ def _desk_caption(stats: dict) -> str:
     day = _md(stats.get("day") or "", 16)
     currency = _md(stats.get("currency") or "", 16)
     trades_raw = stats.get("trades")
-    trades = trades_raw if isinstance(trades_raw, int) \
-        and not isinstance(trades_raw, bool) \
-        and trades_raw >= 0 else 0
+    trades = trades_raw if type(trades_raw) is int \
+        and 0 <= trades_raw <= 1_000_000 else 0
     # Overflowed/unknown numbers lose their segment (n/a for
     # the headline PnL) — never printed inf/NaN, never a crash
     # float()-ing junk.
@@ -1647,14 +1654,20 @@ def _desk_caption(stats: dict) -> str:
     if currency and pnl_s != "n/a":
         pnl_s = pnl_s + " " + currency
     parts = [f"🖥️ Desk {day}: {pnl_s}"]
-    wr_s = _num(stats.get("win_rate"), "{:.0f}")
+    _wr = stats.get("win_rate")
+    wr_s = _num(_wr, "{:.0f}") if isinstance(
+        _wr, (int, float)) and not isinstance(_wr, bool) \
+        and 0.0 <= _wr <= 100.0 else "n/a"
     if wr_s != "n/a":
         parts.append(wr_s + "% win rate")
     if trades:
         parts.append(f"{trades} closed")
     else:
         parts.append("no closed trades yet")
-    eq_s = _num(stats.get("equity"), "{:,.2f}")
+    _eq = stats.get("equity")
+    eq_s = _num(_eq, "{:,.2f}") if isinstance(
+        _eq, (int, float)) and not isinstance(_eq, bool) \
+        and _eq >= 0 else "n/a"
     if eq_s != "n/a":
         if currency:
             eq_s = eq_s + " " + currency
@@ -1772,10 +1785,13 @@ def _mt5_desk(ctx: CommandContext, args: list[str]) -> CommandResult:
         from ..charts.desk_web import render_desk_web
         out_dir = (Path(ctx.reports_dir) if ctx.reports_dir
                    else Path.cwd())
-        out_dir.mkdir(parents=True, exist_ok=True)
         page = out_dir / "goldenswing-desk.html"
-        page.write_text(render_desk_web(desk.ledger.stats()),
-                        encoding="utf-8")
+        try:
+            _atomic_text_write(
+                page, render_desk_web(desk.ledger.stats()))
+        except (ValueError, OSError) as exc:
+            return CommandResult(
+                text=f"desk web export failed: {exc}")
         return CommandResult(
             document=page,
             caption="📊 desk web — coverage, expectancy by "
@@ -1847,7 +1863,6 @@ def _mt5_ticks(ctx: CommandContext, args: list[str]) -> CommandResult:
             text="tick history export needs the live MT5 feed "
                  "(not available in this context).")
     out_dir = Path(ctx.reports_dir) if ctx.reports_dir else Path.cwd()
-    out_dir.mkdir(parents=True, exist_ok=True)
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days)
     stamp = end.strftime("%Y%m%d-%H%M%S")
@@ -1857,6 +1872,12 @@ def _mt5_ticks(ctx: CommandContext, args: list[str]) -> CommandResult:
     except Exception as exc:
         return CommandResult(
             text=f"tick export failed: {type(exc).__name__}: {exc}")
+    if not rows:
+        # export_tick_history preserves a prior file and
+        # reports 0: that stale file is not this export.
+        return CommandResult(
+            text="tick export failed: no ticks in window — "
+                 "nothing honest to send")
     return CommandResult(
         document=path,
         caption=f"📈 MT5 tick history, last {days} day(s): {rows} ticks "
@@ -1881,33 +1902,58 @@ def _mt5_d1(ctx: CommandContext, args: list[str]) -> CommandResult:
             text="D1 export needs the live MT5 feed "
                  "(not available in this context).")
     out_dir = Path(ctx.reports_dir) if ctx.reports_dir else Path.cwd()
-    out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out_path = out_dir / f"mt5-d1-{bars_n}bars-{stamp}.csv"
     try:
         # Real MT5 D1 bars via copy_rates_from_pos(TIMEFRAME_D1) —
-        # never resampled, never faked. Closed bars only: the
-        # still-forming daily bar is incomplete and would corrupt
-        # validation — the engine trades closed bars.
+        # never resampled, never faked. Closed bars only, and
+        # the same validated snapshot gate as /export_all:
+        # corrupt/formula/NaN/huge/duplicate/off-grid bars and
+        # an empty export refuse named, never ride a CSV
+        # captioned "real MT5 bars".  The write is atomic and
+        # never through a symlinked reports dir/target.
+        out_dir = _prepare_out_dir(out_dir)
+        out_path = out_dir / out_path.name
+        now = datetime.now(timezone.utc)
         frame = ctx.feed.bars("D1", bars_n)
-        frame = MT5Feed._closed_only(frame, "D1",
-                                     datetime.now(timezone.utc))
-        out = frame.reset_index(names="time")
-        out = out[D1_COLUMNS]
-        out.to_csv(out_path, index=False)
+        frame = MT5Feed._closed_only(frame, "D1", now)
+        if frame is None or len(frame) == 0:
+            raise ExportAllError("no closed D1 bars")
+        if len(frame) > bars_n:
+            raise ExportAllError(
+                f"feed served {len(frame)} D1 bars for a "
+                f"{bars_n}-bar request")
+        _last, snapshot = _export_validate_frame_snapshot(
+            frame, "d1", "D1",
+            snapshot_start(frame), now + timedelta(days=1),
+            None)
+        import io
+        buf = io.StringIO()
+        import pandas as pd
+        out = pd.DataFrame({"time": snapshot.index})
+        for col in D1_COLUMNS[1:]:
+            out[col] = snapshot[col].to_numpy(dtype=float)
+        out.to_csv(buf, index=False)
+        _atomic_text_write(out_path, buf.getvalue())
     except Exception as exc:
         return CommandResult(
             text=f"D1 export failed: {type(exc).__name__}: {exc}")
-    if len(out):
-        span = f"{str(out['time'].iloc[0])[:10]} → " \
-               f"{str(out['time'].iloc[-1])[:10]}"
-    else:
-        span = "no closed bars"
+    span = (f"{str(snapshot.index[0])[:10]} → "
+            f"{str(snapshot.index[-1])[:10]}")
     return CommandResult(
         document=out_path,
-        caption=f"📅 MT5 D1 bars: {len(out)} closed bars, {span} "
+        caption=f"📅 MT5 D1 bars: {len(snapshot)} closed bars, {span} "
                 f"(real MT5 bars — no resampling)",
         reply_markup=fmt_next_keyboard("/status", "/marketread"))
+
+
+def snapshot_start(frame):
+    """Window start for a /d1 frame: its first stamp (the
+    validator still judges grid/geometry/count)."""
+    try:
+        return frame.index.min().to_pydatetime()
+    except (AttributeError, TypeError, ValueError):
+        return datetime(1980, 1, 1, tzinfo=timezone.utc)
 
 
 # ------------------------------------------------------------ /export_all
@@ -1936,6 +1982,11 @@ EXPORT_ALL_MAX_TICK_DAYS = 7  # same cap as /ticks
 #: the Telegram document cap.
 EXPORT_ALL_TARGET_BYTES = 45_000_000  # generated-artifact target
 EXPORT_ALL_HARD_CAP_BYTES = 50_000_000  # Telegram sendDocument cap
+#: Actual tick rows accepted per day chunk (measured real day:
+#: 331k).  The size estimate assumes that rate; a feed serving
+#: unbounded rows must refuse, not fill the disk before the
+#: ZIP cap is discovered.
+EXPORT_ALL_MAX_TICK_ROWS_PER_DAY = 2_000_000
 _EXPORT_ALL_BAR_BYTES = 75
 _EXPORT_ALL_TICK_BYTES = 80
 _EXPORT_ALL_TICKS_PER_DAY = 331_386
@@ -1983,17 +2034,28 @@ def _export_all_month_chunks(start: datetime, end: datetime):
 
 
 def _export_all_write_bars(frame, csv_path: Path, *, first: bool) -> None:
-    """Append one chunk of bars to a TF CSV in /d1 columns.
+    """Append one validated chunk of bars to a TF CSV.
 
-    Derived frames carry no real_volume/spread (the aggregation
-    only sums volume) — they ride as 0, the feed's own convention
-    for "not reported", never a faked value.
-    """
-    out = frame.reset_index(names="time")
-    for col in ("real_volume", "spread"):
-        if col not in out.columns:
-            out[col] = 0
-    out = out[D1_COLUMNS]
+    ``frame`` is the plain snapshot the validator built from
+    the exact arrays it checked — never the feed's frame
+    object, whose reset_index/to_csv could write different
+    (corrupt/formula) rows than the ones validated.  The CSV
+    target is a private work file; a symlink/FIFO/hardlink
+    planted at its name refuses, never truncates a victim.
+    Derived frames carry no real_volume/spread — they ride
+    as 0, the feed's convention for "not reported"."""
+    import pandas as pd
+    csv_path = Path(csv_path)
+    if csv_path.is_symlink() or _is_hardlinked(csv_path) \
+            or (csv_path.exists() and not csv_path.is_file()):
+        raise ExportAllError(
+            f"export CSV target {csv_path.name} is a "
+            "symlink/hardlink/not a regular file; refusing")
+    data = {"time": frame.index}
+    for col in D1_COLUMNS[1:]:
+        data[col] = frame[col].to_numpy(dtype=float) \
+            if col in frame.columns else 0
+    out = pd.DataFrame(data)
     out.to_csv(csv_path, mode="w" if first else "a",
                header=first, index=False)
 
@@ -2109,12 +2171,24 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
         raise ExportAllError(
             f"export target {zip_path.name} is a symlink or not "
             "a regular file; refusing to write through it")
+    symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
+        or getattr(feed, "symbol", "") or ""
+    if not isinstance(symbol, str) \
+            or not _EXPORT_FX_BROKER_RE.match(symbol) \
+            or ".." in symbol:
+        shutil.rmtree(work, ignore_errors=True)
+        raise ExportAllError(
+            f"export_all symbol {symbol!r} is not a clean "
+            "broker symbol; refusing an unlabelled export")
     manifest: dict = {
+        "kind": "export_all", "symbol": symbol,
         "from": from_dt.date().isoformat(),
         "to": (to_dt - timedelta(days=1)).date().isoformat(),
         "tick_days": tick_days,
-        "bars": {}, "ticks": 0,
+        "bars": {}, "bar_detail": {}, "ticks": 0,
+        "tick_detail": None,
         "estimate_bytes": estimate, "zip_bytes": None,
+        "zip_name": zip_path.name,
     }
     try:
         csvs: dict[str, Path] = {}
@@ -2124,11 +2198,16 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
         derived_first = {tf: True for tf in derived_csv}
         derived_total = {tf: 0 for tf in derived_csv}
         derived_seen: dict = {tf: None for tf in derived_csv}
+        derived_detail: dict = {
+            tf: {"count": 0, "first": None, "last": None,
+                 "file": derived_csv[tf].name}
+            for tf in derived_csv}
         for tf in EXPORT_ALL_NATIVE_TFS:
             csv_path = work / f"mt5-{tf}-{tag}.csv"
             first = True
             total = 0
             last_seen = None
+            first_bar = last_bar = None
             for (cs, ce) in _export_all_month_chunks(from_dt, to_dt):
                 try:
                     frame = feed.bars_range(tf, cs, ce)
@@ -2144,11 +2223,17 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 # dup/unsorted/out-of-window stamps, negative
                 # spread) refuse named — never written into the
                 # ZIP as measured history.
-                last_seen = _export_fx_validate_frame(
-                    frame, "export_all", tf, cs, ce, last_seen)
-                _export_all_write_bars(frame, csv_path, first=first)
+                last_seen, snapshot = \
+                    _export_validate_frame_snapshot(
+                        frame, "export_all", tf, cs, ce,
+                        last_seen)
+                _export_all_write_bars(
+                    snapshot, csv_path, first=first)
                 first = False
-                total += len(frame)
+                total += len(snapshot)
+                if first_bar is None:
+                    first_bar = snapshot.index[0]
+                last_bar = snapshot.index[-1]
                 # The derived TF rides on this chunk: H2 from
                 # closed H1, M3 from closed M1 — the engine's own
                 # derivation, per-chunk exact (chunks split at
@@ -2156,19 +2241,26 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 # boundary).
                 derived_tf = {"H1": "H2", "M1": "M3"}.get(tf)
                 if derived_tf is not None:
-                    derived = (derive_h2(frame, as_of=now)
+                    derived = (derive_h2(snapshot, as_of=now)
                                if tf == "H1"
-                               else derive_m3(frame, as_of=now))
+                               else derive_m3(snapshot, as_of=now))
                     if derived is not None and len(derived):
-                        derived_seen[derived_tf] = \
-                            _export_fx_validate_frame(
-                                derived, "export_all", derived_tf,
-                                cs, ce, derived_seen[derived_tf])
+                        derived_seen[derived_tf], dsnap = \
+                            _export_validate_frame_snapshot(
+                                derived, "export_all",
+                                derived_tf, cs, ce,
+                                derived_seen[derived_tf])
                         _export_all_write_bars(
-                            derived, derived_csv[derived_tf],
+                            dsnap, derived_csv[derived_tf],
                             first=derived_first[derived_tf])
                         derived_first[derived_tf] = False
-                        derived_total[derived_tf] += len(derived)
+                        derived_total[derived_tf] += len(dsnap)
+                        detail = derived_detail[derived_tf]
+                        if detail["first"] is None:
+                            detail["first"] = \
+                                dsnap.index[0].isoformat()
+                        detail["last"] = \
+                            dsnap.index[-1].isoformat()
             if total == 0:
                 raise ExportAllError(
                     f"{tf} export failed: no closed bars in "
@@ -2176,6 +2268,11 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                     f"{(to_dt - timedelta(days=1)).date()} — "
                     f"narrow the range or check the terminal history")
             manifest["bars"][tf] = total
+            manifest["bar_detail"][tf] = {
+                "count": total,
+                "first": first_bar.isoformat(),
+                "last": last_bar.isoformat(),
+                "file": csv_path.name}
             csvs[f"mt5-{tf}-{tag}.csv"] = csv_path
         for tf, src in EXPORT_ALL_DERIVED_SOURCE.items():
             if derived_total[tf] == 0:
@@ -2184,6 +2281,8 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                     f"{src} in {from_dt.date()}.."
                     f"{(to_dt - timedelta(days=1)).date()}")
             manifest["bars"][tf] = derived_total[tf]
+            derived_detail[tf]["count"] = derived_total[tf]
+            manifest["bar_detail"][tf] = derived_detail[tf]
             csvs[f"mt5-{tf}-{tag}.csv"] = derived_csv[tf]
         # Ticks: the last tick_days days up to now, one day at a
         # time — a whole multi-day tick frame in memory is an OOM
@@ -2191,10 +2290,10 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
         # chronological order.
         tick_csv = work / (f"mt5-ticks-{tick_days}d-"
                            f"{now.strftime('%Y%m%d')}.csv")
-        symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
-            or getattr(feed, "symbol", "") or ""
         tick_first = True
         tick_total = 0
+        tick_first_ts = tick_last_ts = None
+        seen_ticks: set = set()
         for d in range(tick_days - 1, -1, -1):
             day_end = now - timedelta(days=d)
             day_start = day_end - timedelta(days=1)
@@ -2204,21 +2303,83 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 raise ExportAllError(
                     f"ticks export failed: "
                     f"{type(exc).__name__}: {exc}")
+            try:
+                raw_rows = len(raw)
+            except TypeError:
+                raw_rows = 0
+            if raw_rows > EXPORT_ALL_MAX_TICK_ROWS_PER_DAY:
+                raise ExportAllError(
+                    f"ticks export failed: {raw_rows} rows in "
+                    "one day exceeds the per-day cap; refusing "
+                    "an unbounded tick export")
             norm = normalize_tick_frame(raw, symbol=symbol)
+            if len(norm) > EXPORT_ALL_MAX_TICK_ROWS_PER_DAY:
+                raise ExportAllError(
+                    "ticks export failed: normalized rows "
+                    "exceed the per-day cap")
             if len(norm) == 0:
                 continue
-            norm.to_csv(tick_csv,
-                        mode="w" if tick_first else "a",
-                        header=tick_first, index=False)
+            # Window truth: ticks outside [day_start, day_end)
+            # are not this chunk's history (an old tick served
+            # for every day was written repeatedly and counted
+            # each time), and an exact boundary tick re-served
+            # by the next chunk is one tick, never two.
+            import pandas as pd
+            stamps = pd.to_datetime(norm["time"], utc=True,
+                                    errors="coerce")
+            keep = (stamps >= pd.Timestamp(day_start)) \
+                & (stamps < pd.Timestamp(day_end))
+            norm = norm[keep.to_numpy()]
+            stamps = stamps[keep.to_numpy()]
+            if len(norm) == 0:
+                continue
+            if set(norm["symbol"].unique()) != {symbol}:
+                raise ExportAllError(
+                    "ticks export failed: tick rows are not "
+                    f"labelled {symbol}")
+            rows = []
+            for row, ts in zip(
+                    norm.itertuples(index=False), stamps):
+                key = tuple(row)
+                if key in seen_ticks:
+                    continue
+                seen_ticks.add(key)
+                rows.append((row, ts))
+            if not rows:
+                continue
+            out = pd.DataFrame(
+                [r for r, _ts in rows], columns=norm.columns)
+            if tick_csv.is_symlink() \
+                    or _is_hardlinked(tick_csv) or (
+                        tick_csv.exists()
+                        and not tick_csv.is_file()):
+                raise ExportAllError(
+                    "tick CSV target is a symlink/hardlink; "
+                    "refusing")
+            out.to_csv(tick_csv,
+                       mode="w" if tick_first else "a",
+                       header=tick_first, index=False)
             tick_first = False
-            tick_total += len(norm)
+            tick_total += len(out)
+            if tick_first_ts is None:
+                tick_first_ts = rows[0][1]
+            tick_last_ts = rows[-1][1]
         if tick_total == 0:
             raise ExportAllError(
                 "ticks export failed: no ticks in the last "
                 f"{tick_days} day(s) — check the terminal history")
         manifest["ticks"] = tick_total
-        csvs[f"mt5-ticks-{tick_days}d-{now.strftime('%Y%m%d')}.csv"] = \
-            tick_csv
+        manifest["tick_detail"] = {
+            "count": tick_total,
+            "first": tick_first_ts.isoformat(),
+            "last": tick_last_ts.isoformat(),
+            "file": tick_csv.name}
+        csvs[tick_csv.name] = tick_csv
+        manifest_path = work / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, indent=1, allow_nan=False),
+            encoding="utf-8")
+        csvs["manifest.json"] = manifest_path
         # ZIP from disk (streaming) via mkstemp + replace: a
         # symlinked target is never written through and a failed
         # build never truncates a prior export at the same name.
@@ -2228,19 +2389,22 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                                  compresslevel=6) as zf:
                 for arc, path in csvs.items():
                     zf.write(path, arc)
+                    zf.fp.flush()
+                    if tmp_path.stat().st_size \
+                            > EXPORT_ALL_HARD_CAP_BYTES:
+                        raise ExportAllError(
+                            "export too large: the built ZIP "
+                            "exceeds the "
+                            f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB "
+                            "Telegram document cap — narrow "
+                            "the range or reduce tick_days")
 
         try:
-            size = _atomic_zip_write(out_dir, zip_path, _build)
+            size = _atomic_zip_write(
+                out_dir, zip_path, _build,
+                max_bytes=EXPORT_ALL_HARD_CAP_BYTES)
         except ValueError as exc:
             raise ExportAllError(str(exc)) from exc
-        if size > EXPORT_ALL_HARD_CAP_BYTES:
-            zip_path.unlink(missing_ok=True)
-            raise ExportAllError(
-                f"export too large: the built ZIP is "
-                f"{size / 1e6:.0f}MB, over the "
-                f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB Telegram "
-                f"document cap — narrow the range or reduce "
-                f"tick_days")
         manifest["zip_bytes"] = size
         return zip_path, manifest
     finally:
@@ -2363,21 +2527,31 @@ def _export_fx_parse_args(args: list[str]):
     return months, deduped or EXPORT_FX_MAJORS + ("XAUUSD",)
 
 
-def _export_fx_broker_symbol(feed, canonical: str) -> str:
-    """The terminal's name for a canonical pair: plain first, then
-    the Exness ``m`` suffix (gold is XAUUSDm on the owner's box).
-    Raises ExportAllError naming the pair when neither resolves —
-    never a silent skip that looks like short history."""
+def _export_fx_broker_point(feed, canonical: str):
+    """(broker_symbol, point, digits) from ONE terminal read:
+    resolving the name with one point/digits answer and then
+    re-reading them for the manifest let a changing feed
+    stamp a point the resolution never saw."""
     last: Exception | None = None
     for candidate in (canonical, canonical + "m"):
         try:
-            feed.symbol_point_digits(candidate)
-            return candidate
-        except Exception as exc:  # noqa: BLE001 - try the suffix
+            point, digits = feed.symbol_point_digits(candidate)
+        except Exception as exc:  # noqa: BLE001 - try suffix
             last = exc
+            continue
+        point, digits = _export_fx_validate_point_digits(
+            candidate, point, digits)
+        return candidate, point, digits
     raise ExportAllError(
         f"{canonical}: broker carries neither {canonical} nor "
         f"{canonical}m ({last})")
+
+
+def _export_fx_broker_symbol(feed, canonical: str) -> str:
+    """The terminal's name for a canonical pair: plain first,
+    then the Exness ``m`` suffix.  Raises ExportAllError
+    naming the pair when neither resolves."""
+    return _export_fx_broker_point(feed, canonical)[0]
 
 
 _EXPORT_FX_SYMBOL_RE = re.compile(r"^[A-Z]{6}$")
@@ -2439,8 +2613,9 @@ def _export_fx_validate_point_digits(broker, point, digits):
     return point_f, digits
 
 
-def _export_fx_validate_frame(frame, broker, tf, chunk_start,
-                              chunk_end, last_seen):
+def _export_validate_frame_snapshot(
+        frame, broker, tf, chunk_start, chunk_end, last_seen,
+        point=None):
     """Validate one chunk of bars before it is written.
 
     Every bar: timestamp inside [chunk_start, chunk_end),
@@ -2449,10 +2624,19 @@ def _export_fx_validate_frame(frame, broker, tf, chunk_start,
     max(open, close) >= min(open, close) >= low, non-negative
     finite volume/real_volume/spread, exact numerics only (a
     string cell is a formula-injection/corrupt feed, refused).
-    Returns the last timestamp seen (or ``last_seen``)."""
+    Returns (last timestamp seen, plain snapshot DataFrame
+    built from the exact validated arrays).  Bars must also
+    sit on their timeframe grid (whole minutes, sub-hour TFs
+    minute-aligned, spacing a whole multiple of the TF —
+    dense/off-grid prints are not that TF's bars), volume/
+    spread must be integral counts/points, and when the
+    symbol's measured ``point`` is known every price must be
+    a whole number of points."""
     import pandas as pd
     if frame is None or len(frame) == 0:
-        return last_seen
+        return last_seen, None
+    if tf not in EXPORT_ALL_TF_MINUTES:
+        raise ExportAllError(f"{broker} {tf}: unknown timeframe")
     required = ("open", "high", "low", "close", "volume",
                 "real_volume", "spread")
     if frame.columns.duplicated().any() \
@@ -2487,6 +2671,9 @@ def _export_fx_validate_frame(frame, broker, tf, chunk_start,
             f"{broker} {tf}: bar with missing timestamp")
     idx = index.tz_localize("UTC") if index.tz is None \
         else index.tz_convert("UTC")
+    if idx.min().year < 1980 or idx.max().year > 2100:
+        raise ExportAllError(
+            f"{broker} {tf}: bar stamps outside 1980-2100")
     if idx.min() < cs or idx.max() >= ce:
         bad = idx[(idx < cs) | (idx >= ce)][0]
         raise ExportAllError(
@@ -2496,6 +2683,27 @@ def _export_fx_validate_frame(frame, broker, tf, chunk_start,
             or (last_seen is not None and idx[0] <= last_seen):
         raise ExportAllError(
             f"{broker} {tf}: bars unsorted or duplicated")
+    tf_seconds = EXPORT_ALL_TF_MINUTES[tf] * 60
+    if bool((idx.second != 0).any()) \
+            or bool((idx.microsecond != 0).any()):
+        raise ExportAllError(
+            f"{broker} {tf}: bar stamps carry seconds — "
+            "not timeframe bar opens")
+    if EXPORT_ALL_TF_MINUTES[tf] < 60 and bool(
+            (idx.minute % EXPORT_ALL_TF_MINUTES[tf] != 0).any()):
+        raise ExportAllError(
+            f"{broker} {tf}: bar stamps are off the "
+            "timeframe minute grid")
+    stamps = idx.asi8 // 10 ** 9
+    diffs = np.diff(stamps)
+    if last_seen is not None:
+        diffs = np.concatenate(
+            ([stamps[0] - int(last_seen.timestamp())], diffs))
+    if len(diffs) and (bool((diffs < tf_seconds).any())
+                       or bool((diffs % tf_seconds != 0).any())):
+        raise ExportAllError(
+            f"{broker} {tf}: bar spacing is denser than or "
+            "not a whole multiple of the timeframe")
     vals = {}
     for col in required:
         if col not in frame.columns:
@@ -2543,7 +2751,29 @@ def _export_fx_validate_frame(frame, broker, tf, chunk_start,
     if np.any(vals["spread"] < 0) or np.any(vals["spread"] > 1e6):
         raise ExportAllError(
             f"{broker} {tf}: spread is out of band")
-    return idx[-1]
+    for col in ("volume", "real_volume", "spread"):
+        if np.any(vals[col] != np.round(vals[col])):
+            raise ExportAllError(
+                f"{broker} {tf}: {col} is fractional — "
+                "counts/points are integral")
+    if point is not None:
+        for col in ("open", "high", "low", "close"):
+            units = vals[col] / point
+            if np.any(np.abs(units - np.round(units)) > 1e-6):
+                raise ExportAllError(
+                    f"{broker} {tf}: {col} is not a whole "
+                    f"number of measured points ({point})")
+    snapshot = pd.DataFrame(
+        {col: vals[col].copy() for col in required}, index=idx)
+    return idx[-1], snapshot
+
+
+def _export_fx_validate_frame(frame, broker, tf, chunk_start,
+                              chunk_end, last_seen):
+    """Last-seen-only wrapper over the snapshot validator."""
+    return _export_validate_frame_snapshot(
+        frame, broker, tf, chunk_start, chunk_end,
+        last_seen)[0]
 
 def build_export_fx(feed, out_dir, *, months: int,
                     symbols: tuple[str, ...] = EXPORT_FX_SYMBOLS,
@@ -2602,6 +2832,7 @@ def build_export_fx(feed, out_dir, *, months: int,
         "to": now.date().isoformat(),
         "tfs": list(EXPORT_FX_TFS), "symbols": {},
         "estimate_bytes": estimate, "zip_bytes": None,
+        "zip_name": zip_path.name,
     }
     # mkdtemp work dir: a pre-planted symlinked name is never
     # followed and never left as our residue.
@@ -2610,16 +2841,14 @@ def build_export_fx(feed, out_dir, *, months: int,
     try:
         csvs: dict[str, Path] = {}
         for canonical in symbols:
-            broker = _export_fx_broker_symbol(feed, canonical)
+            broker, point, digits = _export_fx_broker_point(
+                feed, canonical)
             if not isinstance(broker, str) \
                     or not _EXPORT_FX_BROKER_RE.match(broker) \
                     or ".." in broker:
                 raise ExportAllError(
                     f"{canonical}: broker symbol {broker!r} is "
                     "not a safe filename component")
-            point, digits = feed.symbol_point_digits(broker)
-            point, digits = _export_fx_validate_point_digits(
-                broker, point, digits)
             entry: dict = {"broker_symbol": broker, "point": point,
                            "digits": digits, "bars": {}}
             for tf in EXPORT_FX_TFS:
@@ -2638,14 +2867,16 @@ def build_export_fx(feed, out_dir, *, months: int,
                     frame = MT5Feed._closed_only(frame, tf, now)
                     if frame is None or len(frame) == 0:
                         continue
-                    last_seen = _export_fx_validate_frame(
-                        frame, broker, tf, cs, ce, last_seen)
-                    _export_all_write_bars(frame, csv_path,
-                                           first=first)
+                    last_seen, snapshot = \
+                        _export_validate_frame_snapshot(
+                            frame, broker, tf, cs, ce,
+                            last_seen, point=point)
+                    _export_all_write_bars(
+                        snapshot, csv_path, first=first)
                     first = False
-                    total += len(frame)
-                    chunk_first = frame.index.min()
-                    chunk_last = frame.index.max()
+                    total += len(snapshot)
+                    chunk_first = snapshot.index[0]
+                    chunk_last = snapshot.index[-1]
                     if first_bar is None or chunk_first < first_bar:
                         first_bar = chunk_first
                     if last_bar is None or chunk_last > last_bar:
@@ -2656,6 +2887,7 @@ def build_export_fx(feed, out_dir, *, months: int,
                               if first_bar is not None else None),
                     "last": (last_bar.isoformat()
                              if last_bar is not None else None),
+                    "file": csv_path.name if total else None,
                 }
                 if total:
                     csvs[csv_path.name] = csv_path
@@ -2680,18 +2912,22 @@ def build_export_fx(feed, out_dir, *, months: int,
                                  compresslevel=6) as zf:
                 for arc, path in csvs.items():
                     zf.write(path, arc)
+                    zf.fp.flush()
+                    if tmp_path.stat().st_size \
+                            > EXPORT_ALL_HARD_CAP_BYTES:
+                        raise ExportAllError(
+                            "export too large: the built ZIP "
+                            "exceeds the "
+                            f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB "
+                            "Telegram document cap — fewer "
+                            "months or fewer pairs")
 
         try:
-            size = _atomic_zip_write(out_dir, zip_path, _build)
+            size = _atomic_zip_write(
+                out_dir, zip_path, _build,
+                max_bytes=EXPORT_ALL_HARD_CAP_BYTES)
         except ValueError as exc:
             raise ExportAllError(str(exc)) from exc
-        if size > EXPORT_ALL_HARD_CAP_BYTES:
-            zip_path.unlink(missing_ok=True)
-            raise ExportAllError(
-                f"export too large: the built ZIP is "
-                f"{size / 1e6:.0f}MB, over the "
-                f"{EXPORT_ALL_HARD_CAP_BYTES / 1e6:.0f}MB Telegram "
-                f"document cap — fewer months or fewer pairs")
         manifest["zip_bytes"] = size
         return zip_path, manifest
     finally:
@@ -2814,8 +3050,13 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
         book = stats.get("book", {}) or {}
 
         def _count(v):
-            return v if isinstance(v, int) \
-                and not isinstance(v, bool) and v >= 0 else 0
+            return v if type(v) is int \
+                and 0 <= v <= 10 ** 12 else 0
+
+        def _win(v):
+            return _num(v, "{:.1f}") if isinstance(
+                v, (int, float)) and not isinstance(v, bool) \
+                and 0.0 <= v <= 100.0 else "n/a"
 
         def _pf_text(v):
             return "∞" if v == float("inf") else _num(v, "{:.2f}")
@@ -2826,8 +3067,8 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
 
         lines += ["## Results (from MT5 journal)", "",
                   f"trades: {_count(book.get('trades'))}",
-                  f"win_rate: {_num(book.get('win_rate'), '{:.1f}')}"
-                  + ("%" if _num(book.get('win_rate')) != "n/a"
+                  f"win_rate: {_win(book.get('win_rate'))}"
+                  + ("%" if _win(book.get('win_rate')) != "n/a"
                      else ""),
                   f"total_R: {_num(book.get('total_r'))}R"
                   + _unknown_note(book, "r_unknown", "R"),
@@ -2842,8 +3083,8 @@ def _mt5_results_md(ctx: CommandContext, scope: str, manifest: dict) -> str:
             s = s if isinstance(s, dict) else {}
             lines.append(
                 f"- {_md(pb)}: {_count(s.get('trades'))} trades, "
-                f"{_num(s.get('win_rate'), '{:.1f}')}"
-                f"{'% win' if _num(s.get('win_rate')) != 'n/a' else ' win n/a'}, "
+                f"{_win(s.get('win_rate'))}"
+                f"{'% win' if _win(s.get('win_rate')) != 'n/a' else ' win n/a'}, "
                 f"{_num(s.get('total_r'))}R, "
                 f"PnL {_num(s.get('total_pnl'))}"
                 + _unknown_note(s, "pnl_unknown", "PnL")
@@ -2949,8 +3190,10 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
         "harvested_utc": harvested_utc,
         "scope": scope,
         "engine": "mt5",
-        "journal": str(ctx.journal_path) if ctx.journal_path else None,
-        "feed": str(ctx.feed_status) if ctx.feed_status else None,
+        "journal": (str(ctx.journal_path)[:500]
+                    if ctx.journal_path else None),
+        "feed": (str(ctx.feed_status)[:500]
+                 if ctx.feed_status else None),
         "last_bar_time": (ctx.last_bar_time
                           if isinstance(ctx.last_bar_time, str)
                           else None),
@@ -2960,6 +3203,7 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
                        if isinstance(ctx.last_price, (int, float))
                        and not isinstance(ctx.last_price, bool)
                        and math.isfinite(ctx.last_price)
+                       and abs(ctx.last_price) <= 1e15
                        else None),
     }
     # Step 12a: stamp the build that wrote the journal (its last boot
@@ -2969,7 +3213,8 @@ def build_mt5_harvest_bundle(ctx: CommandContext, scope: str = "all"
     extra_files: list[tuple[Path, str]] | None = None
     journal_file = Path(ctx.journal_path) if ctx.journal_path else None
     if journal_file is not None and journal_file.is_file() \
-            and not journal_file.is_symlink():
+            and not journal_file.is_symlink() \
+            and not _is_hardlinked(journal_file):
         build = last_journal_manifest(journal_file)
         if build:
             manifest_base["engine_build"] = build
@@ -3022,7 +3267,9 @@ def _mt5_harvest(ctx: CommandContext, args: list[str]) -> CommandResult:
         try:
             from ..execution.reporting import paper_book_stats
             book = paper_book_stats(ctx.journal).get("book", {}) or {}
-            n_trades = book.get("trades", 0)
+            _n = book.get("trades", 0)
+            n_trades = _n if type(_n) is int \
+                and 0 <= _n <= 10 ** 12 else "?"
             total_r = f", {_num(book.get('total_r'))}R"
         except Exception:
             pass

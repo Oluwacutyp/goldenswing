@@ -100,7 +100,9 @@ _SYMBOL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._#+-]*$")
 
 
 def _validate_symbol(symbol: str) -> str:
-    if not isinstance(symbol, str) or not _SYMBOL_OK.match(symbol) \
+    # Exact plain str: a lying subclass whose __format__
+    # traverses ("../planted") must never reach a glob pattern.
+    if type(symbol) is not str or not _SYMBOL_OK.match(symbol) \
             or ".." in symbol:
         raise ValueError(f"not a plain broker symbol: {symbol!r}")
     return symbol
@@ -234,9 +236,18 @@ def dedupe_ticks(ticks_df: pd.DataFrame) -> pd.DataFrame:
     if "time" in df.columns:
         parsed = _parse_times(df["time"])
         df = df[parsed.notna() & (parsed >= _EPOCH_FLOOR)
-                & (parsed <= _TIME_CEIL)]
+                & (parsed <= _TIME_CEIL)
+                & (parsed <= pd.Timestamp.now(tz="UTC"))]
         df = df.assign(time=parsed.loc[df.index]).sort_values("time")
-    return df.drop_duplicates().reset_index(drop=True)
+    # Exact-duplicate on the tick fields only: a junk extra
+    # column of unhashable cells must not crash the dedupe,
+    # and must not make two identical ticks distinct.
+    subset = [c for c in ("time", "bid", "ask", "volume",
+                          "real_volume", "spread", "last", "flags")
+              if c in df.columns]
+    if subset:
+        df = df.drop_duplicates(subset=subset)
+    return df.reset_index(drop=True)
 
 
 def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
@@ -263,7 +274,7 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     the flag exists and why native bars are preferred whenever
     the terminal has them.
     """
-    if tf not in BUILDABLE_FROM_TICKS:
+    if type(tf) is not str or tf not in BUILDABLE_FROM_TICKS:
         raise ValueError(
             f"{tf} is not a known timeframe — buildable TFs are "
             f"{BUILDABLE_FROM_TICKS}.")
@@ -275,10 +286,11 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
         raise TypeError(
             f"build_bars_from_ticks needs a DataFrame, got "
             f"{type(ticks_df).__name__}")
-    if isinstance(server_utc_offset_hours, bool) \
-            or not isinstance(server_utc_offset_hours, (int, float)) \
-            or not math.isfinite(server_utc_offset_hours) \
-            or abs(server_utc_offset_hours) > 24:
+    # Bound before isfinite: math.isfinite(10**400) raises
+    # OverflowError instead of refusing the junk offset.
+    if type(server_utc_offset_hours) not in (int, float) \
+            or not -24 <= server_utc_offset_hours <= 24 \
+            or not math.isfinite(server_utc_offset_hours):
         raise ValueError("server_utc_offset_hours must be finite, "
                          "within a day")
     df = _dedupe_columns(ticks_df.copy())
@@ -287,7 +299,9 @@ def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
     df["time"] = _parse_times(df["time"])
     df = df[df["time"].notna()
             & (df["time"] >= _EPOCH_FLOOR)
-            & (df["time"] <= _TIME_CEIL)].sort_values("time")
+            & (df["time"] <= _TIME_CEIL)
+            & (df["time"] <= pd.Timestamp.now(tz="UTC"))] \
+        .sort_values("time")
     if "bid" not in df.columns:
         if "mid" not in df.columns:
             raise ValueError(
@@ -407,7 +421,7 @@ class MissingNativeData(RuntimeError):
 
     def __init__(self, missing: list[str], coverage: dict | None = None):
         self.missing = list(missing)
-        self.coverage = coverage or {}
+        self.coverage = dict(coverage) if coverage else {}
         msg = ("Native backtest data missing for: "
                + ", ".join(self.missing)
                + ". " + AUTO_FETCH_NOTE)
@@ -449,7 +463,9 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     out["timestamp"] = _parse_times(out["timestamp"])
     out = out[out["timestamp"].notna()
               & (out["timestamp"] >= _EPOCH_FLOOR)
-              & (out["timestamp"] <= _TIME_CEIL)]
+              & (out["timestamp"] <= _TIME_CEIL)
+              & (out["timestamp"]
+                 <= pd.Timestamp.now(tz="UTC"))]
     if len(df) and not len(out):
         raise ValueError(f"{source}: no sound timestamps")
     out = out.set_index("timestamp").sort_index()
@@ -507,6 +523,8 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
 
 def _segments(index: pd.DatetimeIndex, tf: str) -> list[tuple[str, str, int]]:
     """Contiguous segments: a gap > 3x the TF length breaks a segment."""
+    if type(tf) is not str or tf not in TF_MINUTES:
+        raise ValueError(f"unknown timeframe {tf!r}")
     if len(index) == 0:
         return []
     step = pd.Timedelta(minutes=TF_MINUTES[tf] * GAP_MULTIPLE)
@@ -532,6 +550,8 @@ HOLE_DAYS = 14.0
 
 def _hole_threshold(tf: str) -> pd.Timedelta:
     """Gap length above which a TF's data has a hole."""
+    if type(tf) is not str or tf not in TF_MINUTES:
+        raise ValueError(f"unknown timeframe {tf!r}")
     return max(pd.Timedelta(days=HOLE_DAYS),
                pd.Timedelta(minutes=TF_MINUTES[tf] * GAP_MULTIPLE))
 
@@ -571,6 +591,35 @@ def _hole_free_segments(times, tf: str
     return [(idx[s], idx[e]) for s, e in zip(starts, ends)]
 
 
+def _csv_header(fh):
+    import csv as _csv
+
+    return _csv.reader(fh)
+
+
+def _spacing_proves_tf(index: pd.DatetimeIndex, tf: str) -> bool:
+    """Bar spacing proves the file's TF label: median step is
+    the TF step (regular 54/90-minute bars are not H1, D1 bars
+    in an M1 file are not M1), no finer prints, sub-hourly/
+    hourly stamps on the epoch grid, H4 hour-aligned. A
+    single bar cannot prove its timeframe."""
+    if type(tf) is not str or tf not in TF_MINUTES \
+            or len(index) < 2:
+        return False
+    minutes = TF_MINUTES[tf]
+    if minutes <= 60:
+        epoch_s = index.asi8 // 1_000_000_000
+        if (epoch_s % int(minutes * 60) != 0).any():
+            return False
+    elif minutes == 240 and (index.minute != 0).any():
+        return False
+    diffs = (index[1:] - index[:-1]).total_seconds() / 60.0
+    if (diffs < 0.9 * minutes).any():
+        return False
+    return bool(0.9 * minutes < float(pd.Series(diffs).median())
+                < 1.1 * minutes)
+
+
 def coverage_report(data_dir: Path | None = None,
                     symbol: str = DEFAULT_SYMBOL) -> dict[str, TFCoverage]:
     """Per-TF coverage from native files only. Never loads a fallback."""
@@ -582,7 +631,7 @@ def coverage_report(data_dir: Path | None = None,
         for pattern in candidates.get(tf, ()):  # pragma: no branch
             matches = sorted(
                 p for p in base.glob(pattern)
-                if not p.is_symlink()
+                if not p.is_symlink() and p.is_file()
                 and p.resolve().parent == base.resolve())
             if not matches:
                 continue
@@ -590,6 +639,14 @@ def coverage_report(data_dir: Path | None = None,
             # only). An empty/junk file marks the TF missing
             # (next candidate may still serve), never a crash.
             try:
+                for p in matches:
+                    with p.open(newline="", encoding="utf-8-sig",
+                                errors="replace") as fh:
+                        header = next(_csv_header(fh), [])
+                    lowered = [str(c).lower() for c in header]
+                    if len(set(lowered)) != len(lowered):
+                        raise ValueError(
+                            f"{p.name}: duplicate columns {header}")
                 frames = [_normalize_bars(pd.read_csv(p), p.name)
                           for p in matches]
             except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -618,6 +675,13 @@ def coverage_report(data_dir: Path | None = None,
                              f"bars at {divergent_ts}")
                 continue
             frame = frame[~frame.index.duplicated(keep="first")].sort_index()
+            if not _spacing_proves_tf(frame.index, tf):
+                # The filename claims this TF; the tape must
+                # prove it. M5/D1 bars in an H1 native file
+                # are a granularity mismatch, TF missing.
+                cov.error = (f"{pattern}: bar spacing does not "
+                             f"prove {tf} granularity")
+                continue
             cov.source = ", ".join(p.name for p in matches)
             cov.built_from_ticks = "_from_ticks" in pattern
             cov.rows = len(frame)
@@ -645,13 +709,25 @@ def _bar_window_covers(frame: pd.DataFrame, tf: str,
     ticks run to Oct 2026) does NOT cover the window — its bars
     are rebuilt from ticks instead of blocking the run.
     """
-    if frame is None or len(frame) == 0:
+    if frame is None or len(frame) == 0 \
+            or type(tf) is not str or tf not in TF_MINUTES:
         return False
     first = frame.index[0]
     last = frame.index[-1]
-    last_covers_to = last + pd.Timedelta(minutes=TF_MINUTES[tf])
-    return bool(first <= start
-                and last_covers_to >= end - pd.Timedelta(seconds=1))
+    step = pd.Timedelta(minutes=TF_MINUTES[tf])
+    last_covers_to = last + step
+    if not (first <= start
+            and last_covers_to >= end - pd.Timedelta(seconds=1)):
+        return False
+    # Endpoints alone are a coverage lie: two bars nine days
+    # apart do not cover an H1 window. Require a real density
+    # of bars overlapping the window (weekends/holidays keep
+    # honest tape well above a quarter of the naive count).
+    expected = max(1.0, (end - start).total_seconds()
+                   / step.total_seconds())
+    overlapping = int(((frame.index >= start - step)
+                       & (frame.index <= end)).sum())
+    return overlapping >= max(1, math.ceil(0.25 * expected))
 
 
 def _tick_window_coverage(frames: dict[str, pd.DataFrame],
@@ -773,9 +849,9 @@ def load_native_frames(data_dir: Path | None = None,
     missing = [tf for tf, c in cov.items() if c.missing]
     provenance = {tf: {"source": c.source, "rows": c.rows,
                        "start": c.start, "end": c.end,
-                       "segments": c.segments,
+                       "segments": list(c.segments),
                        "gap_days": round(c.gap_days, 1),
-                       "holes": c.holes,
+                       "holes": [dict(h) for h in c.holes],
                        "built_from_ticks": bool(c.built_from_ticks)}
                   for tf, c in cov.items()}
     # Ticks once: they define the run window when present.
@@ -924,13 +1000,13 @@ def load_native_ticks(data_dir: Path | None = None,
     for pattern in _tick_candidates(symbol):
         matches = sorted(
             q for q in base.glob(pattern)
-            if not q.is_symlink()
+            if not q.is_symlink() and q.is_file()
             and q.resolve().parent == base.resolve())
         if not matches:
             continue
         frames = []
         for q in matches:
-            with q.open(newline="", encoding="utf-8",
+            with q.open(newline="", encoding="utf-8-sig",
                         errors="replace") as fh:
                 header = next(_csv.reader(fh), [])
             dup = sorted({c for c in header if header.count(c) > 1})
@@ -956,9 +1032,11 @@ def load_native_ticks(data_dir: Path | None = None,
             bid, ask = d["bid"], d["ask"]
             vol = d.get("volume", 1.0)
             real_vol = d.get("real_volume", 0.0)
-            if pd.isna(d["time"]) or not (
-                    math.isfinite(bid) and math.isfinite(ask)
-                    and 0 < bid <= ask <= _MAX_PRICE):
+            if pd.isna(d["time"]) \
+                    or d["time"] > pd.Timestamp.now(tz="UTC") \
+                    or not (
+                        math.isfinite(bid) and math.isfinite(ask)
+                        and 0 < bid <= ask <= _MAX_PRICE):
                 continue  # corrupt tick = absent
             if not math.isfinite(vol) or vol < 0 \
                     or vol > _MAX_VOLUME:
@@ -984,13 +1062,12 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
     """
     ticks: list[dict] = []
     if not isinstance(m1, pd.DataFrame) \
-            or not isinstance(m1.index, pd.DatetimeIndex):
-        return ticks
+            or not isinstance(m1.index, pd.DatetimeIndex) \
+            or m1.index.tz is None:
+        return ticks  # naive clock is absent, never guessed UTC
     m1 = _dedupe_columns(m1)
-    floor = _EPOCH_FLOOR if m1.index.tz is not None \
-        else _EPOCH_FLOOR.tz_localize(None)
-    ceil = _TIME_CEIL if m1.index.tz is not None \
-        else _TIME_CEIL.tz_localize(None)
+    floor = _EPOCH_FLOOR
+    ceil = min(_TIME_CEIL, pd.Timestamp.now(tz="UTC"))
     # Proxy ticks are a tape: sorted, one bar per stamp (keep
     # last), never unsorted/duplicated lookahead fodder.
     m1 = m1[m1.index.notna()].sort_index()
@@ -1014,7 +1091,16 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
         if divergent:
             m1 = m1[~m1.index.isin(divergent)]
     m1 = m1[~m1.index.duplicated(keep="last")]
+    if len(m1) >= 2:
+        # H1 bars labelled M1 mint a sparse invented tape:
+        # spacing must prove M1 before any proxy tick exists.
+        diffs = m1.index.to_series().diff().dropna() \
+            .dt.total_seconds()
+        if (diffs < 54).any() or not 54 < diffs.median() < 66:
+            return ticks
     for ts, row in m1.iterrows():
+        if ts.second != 0 or ts.microsecond != 0:
+            continue  # off-minute stamp is not an M1 open
         if pd.isna(ts) or ts < floor or ts > ceil:
             continue
         raw = [row.get(c) for c in ("open", "high", "low", "close")]

@@ -114,7 +114,14 @@ def _safe_float(value):
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        # Underlying value (feed6b audit): a float subclass
+        # whose __float__ lies read 4000 as 999999.
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int):
+            v = float(int.__int__(value))
+        else:
+            v = float(value)
     except (OverflowError, ValueError):
         return None
     return v if math.isfinite(v) else None
@@ -269,14 +276,15 @@ def _clean_feed_bool(cfg, attr, default):
 
 
 def _clean_instrument(cfg):
+    # This is the XAU/USD feed (feed6b audit): a foreign
+    # instrument in config was fetched and relabeled gold.
+    # Only INSTRUMENT stands; fetch_oanda itself stays generic.
     val = cfg.instrument.strip() \
         if isinstance(cfg.instrument, str) else ""
-    if not val or any(c.isspace() or ord(c) < 32 for c in val):
+    if val != INSTRUMENT:
         _log.warning("feed config instrument=%r invalid — "
                      "%r stands", cfg.instrument, INSTRUMENT)
-        cfg.instrument = INSTRUMENT
-    else:
-        cfg.instrument = val
+    cfg.instrument = INSTRUMENT
 
 def _cfg_num(value, default, lo, hi):
     num = _safe_float(value)
@@ -607,11 +615,15 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
         _period = _GRANULARITY_PERIOD_S.get(granularity, 3600)
         _mins = df.index.minute
         _secs = df.index.second
+        # Sub-second stamps are off-grid too (feed6b audit):
+        # a .500000 open passed the minute/second grid.
+        _sub = (df.index.microsecond == 0) \
+            & (df.index.nanosecond == 0)
         if _period < 3600:
             _aligned = (_mins % max(1, _period // 60) == 0) \
-                & (_secs == 0)
+                & (_secs == 0) & _sub
         else:
-            _aligned = (_mins == 0) & (_secs == 0)
+            _aligned = (_mins == 0) & (_secs == 0) & _sub
         if not bool(_aligned.all()):
             raise RuntimeError(
                 f"OANDA candles are off the {granularity} grid "
@@ -627,6 +639,14 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
                 f"OANDA candles spacing is not {granularity} "
                 f"(median {float(diffs.median()):.0f}s, "
                 f"expected {period}s) — wrong series")
+        # Splice gap (feed6b audit): ancient bars welded to
+        # recent ones (median spacing exact) warmed healthy
+        # with a month-long hole.  Weekend/holiday closures
+        # stay well inside a week / four bar durations.
+        if float(diffs.max()) > max(7 * 86400.0, 4.0 * period):
+            raise RuntimeError(
+                f"OANDA candles gap {float(diffs.max()):.0f}s "
+                f"in {granularity} series (spliced history)")
     return df
 
 
@@ -662,6 +682,11 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
             raise RuntimeError(
                 f"OANDA pricing instrument mismatch: requested "
                 f"{instrument}, payload {p.get('instrument')!r}")
+        if isinstance(p, dict) and p.get("tradeable") is False:
+            # Halted instrument (feed6b audit): a tradeable=
+            # false quote served as a live mid.
+            raise RuntimeError(
+                "OANDA pricing instrument not tradeable")
         raw_bid = p["bids"][0]["price"]
         raw_ask = p["asks"][0]["price"]
         def _px(v):
@@ -689,6 +714,15 @@ def fetch_pricing_mid(instrument: str = INSTRUMENT,
             or not isinstance(stamp, str):
         raise RuntimeError(
             f"corrupt pricing response: bid={bid!r} ask={ask!r}")
+    # Stamp is evidence (feed6b audit): junk/future pricing
+    # stamps served as a live mid.  Staleness is the
+    # cross-check's call (weekend quote); a stamp that is
+    # not a real instant, or ahead of now, is corrupt here.
+    _pts = _stamp_or_none(stamp) if ":" in stamp else None
+    if _pts is None or _pts > pd.Timestamp.now(tz="UTC") \
+            + _FUTURE_SKEW:
+        raise RuntimeError(
+            f"corrupt pricing stamp: {stamp!r}")
     # bid+(ask-bid)/2: (bid+ask)/2 overflowed to inf at 1e308.
     return bid + (ask - bid) / 2.0, stamp
 
@@ -744,8 +778,11 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     if "volume" in df.columns:
         vol = _numeric_series(df["volume"])
         df["volume"] = vol.to_numpy()
+        # Fractional volume is corrupt (feed6b audit): counts
+        # are whole; 1.9 passed the gate as a real volume.
         bad = bad | (vol.isna() | (vol < 0)
-                     | (vol > _MAX_VOLUME)).to_numpy()
+                     | (vol > _MAX_VOLUME)
+                     | (vol % 1 != 0)).to_numpy()
     if bad.any():
         reasons.append(
             f"{int(bad.sum())} structurally impossible bar(s)")
@@ -788,8 +825,12 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
         reasons.append(f"{dropped} continuity-breaking bar(s)")
 
     def _mult(v, default=8.0):
+        # Re-capped at use (feed6b audit): a mutated 1e12
+        # multiple disabled the gate entirely.  The cap is
+        # the config's own construction bound.
         num = _safe_float(v)
-        return num if num is not None and num > 0 else default
+        return num if num is not None and 0 < num <= 1000.0 \
+            else default
     range_mult = _mult(cfg.max_range_atr_mult)
     gap_mult = _mult(cfg.max_gap_atr_mult)
     ref_applied = False
@@ -928,6 +969,7 @@ class OandaFeed:
         self._ref: pd.DataFrame | None = None  # ATR context
         self._account_id: str | None = None
         self._xcheck_note: str | None = None
+        self._warm_error: str | None = None
 
     # ------------------------------------------------------------ iface
     @property
@@ -944,7 +986,7 @@ class OandaFeed:
 
     def warm_start(self) -> pd.DataFrame:
         try:
-            df = fetch_oanda(self.cfg.instrument, self.cfg.granularity,
+            df = fetch_oanda(INSTRUMENT, self.cfg.granularity,
                              count=self.cfg.warm_bars)
             df, rej, why = sanity_gate(df, None, self.cfg)
             self._note_gate(rej, why)
@@ -954,9 +996,27 @@ class OandaFeed:
             if len(df) == 0:
                 # Zero bars is not a successful warm start:
                 # poll_status read ok True on an empty frame.
-                self._note_failure("warm start returned no bars")
+                self._warm_error = "warm start returned no bars"
+                self._note_failure(self._warm_error)
             else:
-                self._note_success(df)
+                # Thin warm (feed6b audit): 3 bars against a
+                # 2000-bar warm contract read healthy.  Served
+                # degraded, named; only a full warm clears it
+                # (MT5 warm-error shape).
+                want = self.cfg.warm_bars
+                want = want if isinstance(want, int) \
+                    and not isinstance(want, bool) \
+                    and 1 <= want <= 5000 else 2000
+                floor = min(want, max(20, want // 2))
+                if len(df) < floor:
+                    self._warm_error = (
+                        f"short warmup depth {len(df)}/{want}")
+                    self._note_failure(self._warm_error)
+                    if self._last_bar_time is None:
+                        self._last_bar_time = df.index[-1]
+                else:
+                    self._warm_error = None
+                    self._note_success(df)
         except Exception as exc:
             self._note_failure(str(exc))
             df = _empty_bars()
@@ -972,7 +1032,7 @@ class OandaFeed:
                 f"unreadable/future cursor {since!r}")
             return _empty_bars()
         try:
-            df = fetch_oanda(self.cfg.instrument, self.cfg.granularity,
+            df = fetch_oanda(INSTRUMENT, self.cfg.granularity,
                              count=500)
             if not isinstance(df, pd.DataFrame) \
                     or not isinstance(df.index, pd.DatetimeIndex):
@@ -983,6 +1043,24 @@ class OandaFeed:
                 # healthy while delivering nothing.
                 self._note_failure(
                     "empty fetch (no bars delivered)")
+                return _empty_bars()
+            # Backfill hole (feed6b audit): cursor far behind
+            # the fetched window — serving the recent chunk
+            # welded a silent hole into the loop frame and
+            # counted success.  A stale series ending long
+            # before the cursor is the same refusal.  Weekend
+            # closures stay inside the allowance.
+            _period = _GRANULARITY_PERIOD_S.get(
+                self.cfg.granularity, 3600)
+            _allow = pd.Timedelta(
+                seconds=max(4 * 86400.0, 3.0 * _period))
+            if df.index[0] > cursor + _allow \
+                    or df.index[-1] < cursor - _allow:
+                self._note_failure(
+                    "fetch window does not reach cursor "
+                    f"{cursor} (window {df.index[0]}.."
+                    f"{df.index[-1]}) — backfill hole, "
+                    "warm restart required")
                 return _empty_bars()
             # gate the bars the loop hasn't seen yet (overlap was
             # gated when new; OANDA revises recent candles and
@@ -1065,6 +1143,8 @@ class OandaFeed:
                     "reason": f"sanity gate: {self._gate_note}"}
         if self._xcheck_note:
             return {"ok": False, "reason": self._xcheck_note}
+        if getattr(self, "_warm_error", None):
+            return {"ok": False, "reason": self._warm_error}
         if self._last_bar_time is None:
             return {"ok": False, "reason": "no bars yet",
                     "consecutive_failures": self._failures}
@@ -1131,7 +1211,7 @@ class OandaFeed:
         try:
             if self._account_id is None:
                 self._account_id = self._discover_account()
-            mid, _ts = fetch_pricing_mid(self.cfg.instrument,
+            mid, _ts = fetch_pricing_mid(INSTRUMENT,
                                          self._account_id)
             # The pricing stamp is evidence, not decoration
             # (data5b audit): a stale/future quote agreeing
@@ -1154,7 +1234,7 @@ class OandaFeed:
                     "pricing cross-check failed: pricing stamp "
                     f"not current ({_ts!r})")
                 return
-            forming = fetch_oanda(self.cfg.instrument,
+            forming = fetch_oanda(INSTRUMENT,
                                   self.cfg.granularity,
                                   count=2, complete_only=False)
             if len(forming) == 0:
@@ -1313,7 +1393,7 @@ class MultiOandaFeed:
         self.cfg.granularities = _grans or STACK_TFS
         for tf in self.cfg.granularities:
             self.feeds[tf] = OandaFeed(OandaFeedConfig(
-                instrument=self.cfg.instrument, granularity=tf,
+                instrument=INSTRUMENT, granularity=tf,
                 warm_bars=_WARM_BARS.get(tf, 2000),
                 poll_seconds=self.cfg.poll_seconds,
                 stale_poll_minutes=self.cfg.stale_poll_minutes,

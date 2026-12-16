@@ -102,11 +102,29 @@ def _rows(trades) -> list[dict]:
     if not isinstance(trades, (list, tuple)):
         raise ValueError("trades must be a list of trade rows")  # noqa: TRY004 - domain validation
     rows = []
+    seen_ids: set = set()
     for t in trades:
         if not isinstance(t, dict):
             raise ValueError(f"trade row must be a dict, got {t!r}")  # noqa: TRY004 - domain validation
         _check_raw(t)
-        rows.append(dict(t))  # snapshot: no aliasing the caller
+        row = dict(t)  # snapshot: no aliasing the caller
+        # A named trade listed twice (alert_id 1 respelled
+        # "1"/1.0) is one trade double-counted in every
+        # aggregate, never two trades.
+        aid = row.get("alert_id")
+        if aid is not None and not isinstance(aid, bool) \
+                and isinstance(aid, (str, int, float)):
+            key = str(aid).strip()
+            try:
+                key = str(int(float(key))) \
+                    if float(key).is_integer() else key
+            except ValueError:
+                pass
+            if key in seen_ids:
+                raise ValueError(
+                    f"duplicate trade alert_id {aid!r} in export")
+            seen_ids.add(key)
+        rows.append(row)
     return rows
 
 
@@ -262,6 +280,11 @@ def format_summary(summary: dict) -> str:
                              "total R > 0, zero drawdown")
         if pf == 0 and n_wins != 0:
             raise ValueError("PF 0 summary cannot have wins")
+        if pf != float("inf") and values["max_drawdown_r"] == 0:
+            # A finite PF means a losing trade existed; the
+            # equity curve necessarily drew down from its peak.
+            raise ValueError(
+                "finite-PF summary cannot have zero drawdown")
         # Drawdown cannot exceed gross loss, which PF + total
         # determine: GL = total/(PF-1) for PF != 1.
         if pf != float("inf") and pf != 1:

@@ -55,7 +55,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..intelligence.data import sound_bars
+from .data import clean_bars
 from ..live.multitf import (PAPER_START_BALANCE_12, PRESETS,
                             TimeframeConfig, evaluate, get_preset)
 from .harness import _dir_ok, _fin, _frame_arrays, _pos
@@ -234,7 +234,16 @@ def _closed_pos(frame: pd.DataFrame, decision_close,
 
 
 def _clean_resample_source(df: pd.DataFrame) -> pd.DataFrame:
-    """Sorted, deduplicated, sound bars only (volume invalid -> 0)."""
+    """Sorted, deduplicated, sound bars only (volume invalid -> 0).
+
+    The shared loader gate: divergent duplicate prints are
+    absent (never keep-last), future/epoch stamps absent,
+    string/bool prices absent — the old local copy kept the
+    last divergent print and localized a naive clock by guess.
+    A naive DatetimeIndex here is the resample caller's own
+    frame (documented UTC convention in this module), so it
+    is localized before the gate; CSV ingest goes through
+    load_ohlc_csv's strict clock instead."""
     if not isinstance(df, pd.DataFrame) or not len(df) \
             or not isinstance(df.index, pd.DatetimeIndex):
         return pd.DataFrame(
@@ -242,14 +251,7 @@ def _clean_resample_source(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if out.index.tz is None:
         out.index = out.index.tz_localize("UTC")
-    out = out[out.index.notna()].sort_index()
-    out = out[~out.index.duplicated(keep="last")]
-    if "volume" in out.columns:
-        vol = pd.to_numeric(out["volume"], errors="coerce")
-        out["volume"] = vol.where(
-            vol.map(lambda v: pd.notna(v) and math.isfinite(v)
-                    and v >= 0), 0.0)
-    return sound_bars(out)
+    return clean_bars(out)
 
 
 def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
@@ -843,20 +845,27 @@ def format_report(result: dict) -> str:
 def load_ohlc_csv(path: str | Path) -> pd.DataFrame:
     """Load an OANDA-style CSV (``ts,open,high,low,close,volume``) with
     a UTC DatetimeIndex."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{path}: not a regular file")
+    import csv as _csv
+
+    with path.open(newline="", encoding="utf-8-sig",
+                   errors="replace") as fh:
+        header = next(_csv.reader(fh), [])
+    lowered = [str(c).lower() for c in header]
+    if len(set(lowered)) != len(lowered):
+        raise ValueError(f"{path}: duplicate columns {header}")
     df = pd.read_csv(path)
     if "ts" not in df.columns:
         raise ValueError(f"{path}: no ts column")
-    if df.columns.duplicated().any() or any(
-            c not in df.columns
-            for c in ("open", "high", "low", "close")):
+    if any(c not in df.columns
+           for c in ("open", "high", "low", "close")):
         raise ValueError(f"{path}: frame lacks usable OHLC columns")
-    df = df.rename(columns={"ts": "timestamp"})
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True,
-                                     errors="coerce")
-    df = df[df["timestamp"].notna()].set_index("timestamp")
-    # Corrupt bars absent, duplicates keep-last, clock sorted — the
-    # loader used to hand inf/inverted bars straight to the engine.
-    return _clean_resample_source(df)
+    # Strict loader gate: epoch-int/numeric ts is absent (never
+    # a fabricated 1970/2026 bar), divergent duplicate prints
+    # absent, future bars absent, clock sorted UTC.
+    return clean_bars(df.set_index("ts"))
 
 
 def infer_tf(df: pd.DataFrame) -> str:

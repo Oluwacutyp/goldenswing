@@ -128,7 +128,9 @@ def test_ticks_from_m1_no_negative_or_unsorted_proxy():
     tiny = CLEAN.assign(open=0.05, high=0.05, low=0.05, close=0.05)
     assert nd.ticks_from_m1(tiny) == []  # bid would be negative
     assert nd.ticks_from_m1(HUGE) == []
-    ticks = nd.ticks_from_m1(CLEAN.iloc[::-1])
+    m1 = CLEAN.set_axis(pd.date_range(
+        "2026-01-05", periods=len(CLEAN), freq="1min", tz="UTC"))
+    ticks = nd.ticks_from_m1(m1.iloc[::-1])
     times = [t["time"] for t in ticks]
     assert times == sorted(times) and len(ticks) == 16
 

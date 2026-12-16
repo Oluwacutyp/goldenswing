@@ -293,7 +293,8 @@ def test_export_all_honest_still_exports(tmp_path):
     zip_path, manifest = _build_all(_Feed(), tmp_path / "out")
     assert zip_path.exists() and manifest["ticks"] > 0
     with zipfile.ZipFile(zip_path) as zf:
-        assert len(zf.namelist()) == 10
+        assert len(zf.namelist()) == 11  # 9 TF + ticks + manifest
+        assert "manifest.json" in zf.namelist()
 
 
 def test_export_parse_args_strict():

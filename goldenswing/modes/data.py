@@ -21,7 +21,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..backtest.data import PEER_SYMBOLS, REPO_ROOT, clean_bars
+from ..backtest.data import (
+    PEER_SYMBOLS,
+    REPO_ROOT,
+    _read_cache_csv,
+    clean_bars,
+)
 
 GOLD_SYMBOL = "GC=F"
 
@@ -94,12 +99,40 @@ def _numeric_ohlcv(df: pd.DataFrame) -> bool:
         for c in ("volume",) if c in cols)
 
 
+def _spacing_proves_interval(df: pd.DataFrame,
+                             interval: str) -> bool:
+    """Bar spacing proves the requested interval: median step
+    is the interval step, no finer prints, stamps on the
+    epoch grid. D1 bars in a 15m cache/fetch are a
+    granularity mismatch served as requested."""
+    m = _INTERVAL_RE.match(interval) if type(interval) is str \
+        else None
+    if m is None or len(df) < 2 \
+            or not isinstance(df.index, pd.DatetimeIndex):
+        return False
+    minutes = int(m.group(1)) * {"m": 1, "h": 60, "d": 1440}[
+        m.group(2)]
+    if minutes <= 0:
+        return False
+    if minutes <= 60:
+        epoch_s = df.index.asi8 // 1_000_000_000
+        if (epoch_s % (minutes * 60) != 0).any():
+            return False
+    diffs = df.index.to_series().diff().dropna() \
+        .dt.total_seconds() / 60.0
+    if (diffs < 0.9 * minutes).any():
+        return False
+    if len(df) < 10:
+        return bool(diffs.min() <= 1.1 * minutes)
+    return bool(0.9 * minutes < diffs.median() < 1.1 * minutes)
+
+
 def fetch_intraday(symbol: str, interval: str, period: str,
                    cache_path: Path) -> pd.DataFrame | None:
     """Fetch one symbol at one interval; None on any failure (modes
     degrade the same way the RS peers do — missing data is data)."""
     try:
-        if not all(isinstance(v, str) and v.strip()
+        if not all(type(v) is str and v.strip()
                    for v in (symbol, interval, period)):
             return None
         cache_path = Path(cache_path)
@@ -120,8 +153,9 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _drop_forming(_no_future(clean_bars(raw)), interval)
-        if len(df) == 0:
-            return None
+        if len(df) == 0 or not _spacing_proves_interval(
+                df, interval):
+            return None  # wrong-granularity fetch, never cached
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         if cache_path.is_symlink() or cache_path.parent.is_symlink():
             return None
@@ -157,12 +191,14 @@ def _load_cached(cache_path: Path,
             or not cache_path.is_file():
         return None
     try:
-        raw = pd.read_csv(cache_path, index_col=0)
+        raw = _read_cache_csv(cache_path)
         if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _no_future(clean_bars(raw))
         if interval is not None:
             df = _drop_forming(df, interval)
+            if not _spacing_proves_interval(df, interval):
+                return None  # cache contents belie its filename
         if len(df) > 100:
             return df
     except Exception:
@@ -178,12 +214,12 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
         # refresh="false" / 1 used to read as no-refresh silently.
         raise ValueError(  # noqa: TRY004 - config refusal shape
                 f"refresh must be bool, got {refresh!r}")
-    if not all(isinstance(v, str) and v.strip()
+    if not all(type(v) is str and v.strip()
                for v in (symbol, interval, period)):
         raise ValueError(
             f"symbol/interval/period must be non-empty str, got "
             f"{(symbol, interval, period)!r}")
-    if not isinstance(tag, str) or not tag or tag != _safe_tag(tag):
+    if type(tag) is not str or not tag or tag != _safe_tag(tag):
         # Sanitizing here would alias distinct tags ("a/b", "a_b")
         # onto one cache file — one symbol reading another's bars.
         raise ValueError(f"cache tag must be a safe token, got {tag!r}")
@@ -233,7 +269,7 @@ def _tag(symbol: str, interval: str, period: str) -> str:
     GC=F's cache, "SILVER" read SI=F's, interval "15M" read
     "15m"'s, and "GC/F" / "GC_F" (likewise "60/d" / "60_d")
     collided."""
-    if not all(isinstance(v, str) and v
+    if not all(type(v) is str and v
                for v in (symbol, interval, period)):
         raise ValueError(
             f"symbol/interval/period must be non-empty str, got "

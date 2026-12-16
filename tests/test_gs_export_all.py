@@ -192,7 +192,8 @@ def test_export_all_zip_has_one_csv_per_timeframe(tmp_path):
         feed, tmp_path, _d("2026-11-15"), _d("2026-12-11"), 1)
     members = _zip_members(zip_path)
     names = sorted(members)
-    assert len(names) == 10  # 9 timeframes + ticks
+    assert len(names) == 11  # 9 timeframes + ticks + manifest
+    assert "manifest.json" in names
     for tf in ALL_TFS:
         assert any(f"-{tf}-" in n for n in names), tf
     assert any("ticks" in n for n in names)

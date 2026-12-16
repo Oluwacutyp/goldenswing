@@ -160,7 +160,14 @@ def _fin(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        # Underlying value (feed6b audit): a float subclass
+        # whose __float__ lies read bid 4000 as 999999.
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int):
+            v = float(int.__int__(value))
+        else:
+            v = float(value)
     except (OverflowError, ValueError):
         return None
     return v if math.isfinite(v) else None
@@ -171,6 +178,7 @@ def _exact_int(value) -> int | None:
     login/ticket/magic beyond it are corrupt, absent."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
+    value = int.__int__(value)  # lying __int__ subclass (feed6b)
     return value if -(2 ** 63) <= value <= 2 ** 63 - 1 else None
 
 
@@ -228,6 +236,17 @@ def _broker_rows(raw):
     return None
 
 
+
+
+def _regular_file(path) -> bool:
+    """True only for a real regular file (feed6b audit): a
+    symlinked/FIFO warmup-cache or offset file was read
+    through / hung the load forever.  lstat, never follow."""
+    try:
+        import stat as _stat
+        return _stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def _aware_utc(value):
@@ -956,9 +975,15 @@ class MT5Feed:
             return
         try:
             import json
+            import tempfile
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = f"{path}.{os.getpid()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            # mkstemp (feed6b audit): the predictable tmp name
+            # could be a planted symlink written through.
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(path),
+                prefix=os.path.basename(path) + ".",
+                suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({
                     "symbol": self.cfg.symbol,
                     "server": self._measured_server
@@ -978,7 +1003,7 @@ class MT5Feed:
         half-hour offset in broker range, saved within 14
         days); anything else is refused.  Never raises."""
         path = self._offset_state_path()
-        if path is None or not os.path.exists(path):
+        if path is None or not _regular_file(path):
             return False
         try:
             # Size bound before reading (feed5a audit): the
@@ -1240,10 +1265,38 @@ class MT5Feed:
         # at the new level (split / regime) re-anchors after
         # _JUMP_CONFIRM_PRINTS consistent bars, which are
         # then kept whole.
+        closes = df["close"].tolist()
+        # Provisional head (feed6b audit, oanda/poll parity):
+        # 1-2 bars divergent from the sustained level behind
+        # them are the poison, not the anchor the legit series
+        # must re-anchor against — the first-bar 40000 print
+        # was kept whole and warmed healthy.
+        start = 0
+        while len(closes) - start >= 5:
+            run = 1
+            while start + run < len(closes) and abs(
+                    closes[start + run] - closes[start]) \
+                    <= _MAX_BAR_JUMP_FRACTION * closes[start]:
+                run += 1
+            if run >= _JUMP_CONFIRM_PRINTS:
+                break
+            nxt = closes[start + run]
+            if abs(nxt - closes[start]) \
+                    <= _MAX_BAR_JUMP_FRACTION * closes[start] \
+                    or any(abs(closes[start + run + i] - nxt)
+                           > _MAX_BAR_JUMP_FRACTION * nxt
+                           for i in range(_JUMP_CONFIRM_PRINTS)):
+                break
+            start += run
+        if start:
+            _log.warning(
+                "MT5 frame: dropped %d provisional-head bar(s)",
+                start)
+            df = df.iloc[start:]
+            closes = closes[start:]
         keep = []
         anchor = None
         pending: list[int] = []
-        closes = df["close"].tolist()
         for i, close in enumerate(closes):
             if anchor is None or abs(close - anchor) \
                     <= _MAX_BAR_JUMP_FRACTION * anchor:
@@ -1270,6 +1323,25 @@ class MT5Feed:
                          len(pending))
         if len(keep) < len(df):
             df = df.iloc[keep]
+        # Divergent duplicate open (feed6b audit): two kept
+        # prints at one open farther apart than the warehouse
+        # divergence bound — neither is trustworthy, the stamp
+        # is absent whole (oanda/poll parity).  A jump
+        # duplicate already died in continuity above, so the
+        # good print survives that shape; a small revision
+        # still wins below.
+        if df.index.has_duplicates:
+            divergent = set()
+            for ts, grp in df.groupby(level=0):
+                if len(grp) > 1 and grp["close"].max() \
+                        - grp["close"].min() > max(
+                            1.0, 0.0025 * abs(grp["close"].iloc[0])):
+                    divergent.add(ts)
+            if divergent:
+                _log.warning(
+                    "MT5 frame: dropped %d divergent duplicate "
+                    "stamp(s)", len(divergent))
+                df = df[~df.index.isin(divergent)]
         return df[~df.index.duplicated(keep="last")]
 
     def _freshness_allowance(self, tf: str,
@@ -1298,6 +1370,31 @@ class MT5Feed:
                        exc_info=True)
         return base
 
+    @staticmethod
+    def _grid_error(tf: str, frame) -> str | None:
+        """Off-grid bar opens (feed6b audit): H1 bars stamped
+        :37 warmed healthy — spacing was exact, the clock was
+        not this timeframe's.  Broker offsets snap to whole/
+        half hours, so hourly+ opens sit at :00/:30 UTC and
+        sub-hourly opens on their minute grid."""
+        if frame is None or len(frame) < 3 \
+                or tf not in _TF_PERIOD_S:
+            # <3 bars cannot prove a series clock; depth
+            # floors already name those degraded.
+            return None
+        period = _TF_PERIOD_S[tf]
+        minutes = frame.index.minute
+        seconds = frame.index.second
+        if period < 3600:
+            aligned = (minutes % max(1, int(period) // 60) == 0) \
+                & (seconds == 0)
+        else:
+            aligned = ((minutes == 0) | (minutes == 30)) \
+                & (seconds == 0)
+        if not bool(aligned.all()):
+            return f"bar opens off the {tf} grid"
+        return None
+
     def _frame_shape_error(self, tf: str, frame,
                            now: datetime) -> str | None:
         """Freshness/spacing verdict for a live-fetched frame,
@@ -1314,6 +1411,9 @@ class MT5Feed:
         age = now - latest
         if age > self._freshness_allowance(tf, now):
             return f"stale latest bar {frame.index[-1]}"
+        grid = self._grid_error(tf, frame)
+        if grid is not None:
+            return grid
         if len(frame) >= 3 and tf in _TF_PERIOD_S:
             diffs = frame.index.to_series().diff() \
                 .dt.total_seconds().dropna()
@@ -1604,7 +1704,36 @@ class MT5Feed:
             lo = lo.tz_localize("UTC")
         if hi.tzinfo is None:
             hi = hi.tz_localize("UTC")
+        if len(frame) == 0:
+            # All-corrupt reply (feed6b audit): the terminal
+            # answered and nothing in it was a bar — loud,
+            # never the empty success a genuinely empty reply
+            # returns above.  (All-outside-window stays the
+            # established empty window below.)
+            raise MT5Unavailable(
+                f"copy_rates_range({symbol} {tf}) all rows "
+                "corrupt")
         frame = frame[(frame.index >= lo) & (frame.index < hi)]
+        grid = self._grid_error(tf, frame)
+        if grid is not None:
+            raise MT5Unavailable(
+                f"copy_rates_range({symbol} {tf}) {grid}")
+        if len(frame) >= 3 and tf != "MN1":
+            # Wrong-clock range (feed6b audit): H4-spaced bars
+            # served as an H1 range.  Sub-period spacing is a
+            # finer TF; a regular coarser grid with no
+            # period-spaced diff is a coarser TF.  A sparse
+            # honest range keeps period diffs beside its gaps.
+            diffs = frame.index.to_series().diff() \
+                .dt.total_seconds().dropna()
+            if bool((diffs < period_s - 1.0).any()) or (
+                    float(diffs.median()) > period_s and (
+                        bool((diffs == diffs.iloc[0]).all())
+                        or float(diffs.min()) > period_s)):
+                raise MT5Unavailable(
+                    f"copy_rates_range({symbol} {tf}) spacing "
+                    f"{float(diffs.median()):.0f}s is not {tf} "
+                    f"({period_s:.0f}s) — wrong series")
         if len(frame) > expected + 2:
             # More distinct opens inside the window than the
             # timeframe can hold: wrong-clock bars, not a
@@ -1719,7 +1848,8 @@ class MT5Feed:
         import json
 
         csv_path, sidecar = self._warmup_cache_paths(tf)
-        if csv_path is None or not os.path.exists(csv_path):
+        if csv_path is None or not _regular_file(csv_path) \
+                or not _regular_file(sidecar):
             return None
         try:
             # Size bounds before reading (feed5a audit): a
@@ -1823,14 +1953,21 @@ class MT5Feed:
                 or len(frame) == 0:
             return
         try:
+            import tempfile
             os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-            # Unique tmp names: two writers (restart overlap) must
-            # never interleave into one tmp file; fsync before the
-            # replace so a crash cannot leave a torn csv under a
-            # fresh sidecar (the pair check then refuses it).
-            tmp_csv = f"{csv_path}.{os.getpid()}.tmp"
-            frame.to_csv(tmp_csv)
-            with open(tmp_csv, "r+b") as f:
+            # mkstemp tmp names (feed6b audit): the predictable
+            # pid tmp could be a planted symlink written
+            # through; fsync before the replace so a crash
+            # cannot leave a torn csv under a fresh sidecar
+            # (the pair check then refuses it).
+            fd, tmp_csv = tempfile.mkstemp(
+                dir=os.path.dirname(csv_path),
+                prefix=os.path.basename(csv_path) + ".",
+                suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8",
+                           newline="") as f:
+                frame.to_csv(f)
+                f.flush()
                 os.fsync(f.fileno())
             replace_with_retry(tmp_csv, csv_path)
             meta = {"symbol": self.cfg.symbol, "tf": tf,
@@ -1847,8 +1984,11 @@ class MT5Feed:
                     "rows": len(frame),
                     "last_bar": str(frame.index[-1]),
                     "saved_at": datetime.now(timezone.utc).isoformat()}
-            tmp_json = f"{sidecar}.{os.getpid()}.tmp"
-            with open(tmp_json, "w", encoding="utf-8") as f:
+            fd, tmp_json = tempfile.mkstemp(
+                dir=os.path.dirname(sidecar),
+                prefix=os.path.basename(sidecar) + ".",
+                suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(meta, f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -1934,6 +2074,12 @@ class MT5Feed:
                 if delta is not None and len(delta):
                     merged = pd.concat([cached, delta])
                     merged = merged.sort_index()
+                    # Weld overlap: the later fetch supersedes
+                    # the cached print at a shared open
+                    # (feed6b audit); divergent duplicates
+                    # within one reply stay absent in clean.
+                    merged = merged[
+                        ~merged.index.duplicated(keep="last")]
                     # Seam continuity (feed5a audit): delta bars
                     # are cleaned within the delta alone, so a
                     # jump print at the seam replaced the cached
@@ -2259,6 +2405,10 @@ class MT5Feed:
                     if len(backfill):
                         frame = pd.concat([backfill, frame])
                         frame = frame.sort_index()
+                        # Weld overlap supersedes (feed6b
+                        # audit, warm-merge shape).
+                        frame = frame[
+                            ~frame.index.duplicated(keep="last")]
                         # Seam continuity (feed5a audit), as in
                         # the warmup merge: chunk-local cleaning
                         # cannot see a jump at the weld.
@@ -2698,8 +2848,44 @@ class MT5Feed:
         df = df[(df["time"] >= lo) & (df["time"] < hi)]
         # Exact re-sends dedupe (feed4a audit); same-second
         # prints that differ in any field are distinct ticks.
-        return df.drop_duplicates(keep="first") \
+        df = df.drop_duplicates(keep="first") \
             .reset_index(drop=True)
+        # Continuity + divergent same-stamp (feed6b audit):
+        # jump prints and a divergent print inside one stamp
+        # exported as real ticks (the logger/normalize floor
+        # refused both).  A sustained cluster re-anchors; a
+        # divergent stamp is absent whole.
+        keep = []
+        anchor = None
+        pending: list[int] = []
+        bids = df["bid"].tolist()
+        for i, bid in enumerate(bids):
+            if anchor is None or abs(bid - anchor) \
+                    <= _MAX_TICK_JUMP_FRACTION * anchor:
+                pending = []
+                keep.append(i)
+                anchor = bid
+                continue
+            if pending and abs(bid - bids[pending[0]]) \
+                    > _MAX_TICK_JUMP_FRACTION * bids[pending[0]]:
+                pending = []
+            pending.append(i)
+            if len(pending) >= _JUMP_CONFIRM_PRINTS:
+                keep.extend(pending)
+                anchor = bid
+                pending = []
+        df = df.iloc[keep].reset_index(drop=True)
+        if df["time"].duplicated().any():
+            divergent = set()
+            for ts, grp in df.groupby("time"):
+                if len(grp) > 1 and grp["bid"].max() \
+                        - grp["bid"].min() > max(
+                            1.0, 0.0025 * abs(grp["bid"].iloc[0])):
+                    divergent.add(ts)
+            if divergent:
+                df = df[~df["time"].isin(divergent)] \
+                    .reset_index(drop=True)
+        return df
 
     # ------------------------------------------------- account / positions
     def market_open(self) -> tuple[bool, str]:

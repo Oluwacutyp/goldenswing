@@ -34,7 +34,10 @@ elsewhere.  ``/help`` picks it up automatically.
 """
 from __future__ import annotations
 
+import copy
 import math
+import stat
+import unicodedata
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,8 +54,8 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from .bundle import (BUNDLE_MANIFEST_NAME, bundle_manifest_bytes,
-                     bytes_member)
+from .bundle import (BUNDLE_MANIFEST_NAME, _validate_member_name,
+                     bundle_manifest_bytes, bytes_member)
 from .callbacks import _redact_text, _safe_exc
 from .markup import _clean_text
 
@@ -424,16 +427,22 @@ class CommandContext:
 # CTA at the end.  Facts are unchanged — only presentation.
 
 def _finite_float(value) -> float | None:
-    """A finite float, else None.  Bools, junk, NaN/inf and
-    overflow-magnitude ints (``float(10**400)`` raises
-    OverflowError, not ValueError) are all unknown."""
-    if isinstance(value, bool) or value is None:
+    """A bounded finite float, else None.  Exact numerics only:
+    bool/str/NaN/inf and absurd magnitudes (1e308 renders as a
+    309-digit lie) are unknown, never coerced into a number a
+    report then presents as measured.  Lying float/int
+    subclasses are read through the base-class value."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
         return None
     try:
-        out = float(value)
+        out = float.__float__(value) \
+            if isinstance(value, float) \
+            else float(int.__int__(value))
     except (TypeError, ValueError, OverflowError):
         return None
-    return out if math.isfinite(out) else None
+    return out if math.isfinite(out) and abs(out) <= 1e15 \
+        else None
 
 
 def _single_line(value, limit: int = 300) -> str:
@@ -1601,6 +1610,19 @@ DB_DOCUMENT_LIMIT_BYTES = 50_000_000
 DB_ARTIFACT_TARGET_BYTES = 45_000_000
 
 
+def _is_hardlinked(path: Path) -> bool:
+    """True for a regular file with another directory entry:
+    packing/sending it exports whatever inode was linked into
+    the named slot, exactly like a symlink but invisible to
+    is_symlink.  Unstatable paths are not hardlinks here —
+    their own checks name them."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink > 1
+
+
 def _estimate_deflated_bytes(path: Path, samples: int = 3) -> float | None:
     """Estimated deflated size of a file from 1MB samples.
 
@@ -1652,7 +1674,8 @@ def _estimate_deflated_bytes(path: Path, samples: int = 3) -> float | None:
     return size / (sum(ratios) / len(ratios))
 
 
-def _gzip_journal(src: Path, out_path: Path) -> Path:
+def _gzip_journal(src: Path, out_path: Path,
+                  max_bytes: int | None = None) -> Path:
     """Stream-gzip a journal file (never whole-file in memory).
 
     Level 6, not 9: on the real 43k journal (183MB) level 9
@@ -1660,12 +1683,68 @@ def _gzip_journal(src: Path, out_path: Path) -> Path:
     12.9MB — a 2.6x speedup for 0.6MB, both far under the
     50MB cap. Level 9's extra squeeze is not worth the wait
     on a command path.
-    """
+
+    Atomic via mkstemp + replace: a pre-planted symlink at
+    the predictable ``.gz`` name is replaced itself, never
+    written through (it truncated the link target before);
+    a FIFO/directory target refuses; a hardlink victim keeps
+    its inode; and ``max_bytes`` aborts the copy instead of
+    filling the disk with an over-cap gzip."""
     import gzip
-    import shutil
-    with src.open("rb") as f_in, gzip.open(
-            out_path, "wb", compresslevel=6) as f_out:
-        shutil.copyfileobj(f_in, f_out, length=1 << 20)
+    src, out_path = Path(src), Path(out_path)
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(
+            f"journal {src.name} is a symlink/not a regular "
+            "file; gzip refused")
+    absolute = out_path if out_path.is_absolute() \
+        else Path.cwd() / out_path
+    if any(p.is_symlink() for p in absolute.parents) \
+            or (out_path.exists() and not out_path.is_symlink()
+                and not out_path.is_file()):
+        raise ValueError(
+            f"gzip target {out_path.name} is not a regular "
+            "file; refusing to write through it")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if any(p.is_symlink() for p in absolute.parents) \
+            or (out_path.exists() and not out_path.is_symlink()
+                and not out_path.is_file()):
+        raise ValueError(
+            f"gzip target {out_path.name} became a non-regular "
+            "file; refusing to write through it")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.name}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        written = 0
+        with src.open("rb") as f_in, gzip.open(
+                tmp_name, "wb", compresslevel=6) as f_out:
+            while True:
+                chunk = f_in.read(1 << 20)
+                if not chunk:
+                    break
+                f_out.write(chunk)
+                if max_bytes is not None:
+                    f_out.flush()
+                    written = os.path.getsize(tmp_name)
+                    if written > max_bytes:
+                        raise ValueError(
+                            "gzip exceeds the document cap")
+        if out_path.exists() and not out_path.is_symlink() \
+                and not out_path.is_file():
+            raise ValueError(
+                f"gzip target {out_path.name} became a "
+                "non-regular file; refusing")
+        # os.replace swaps the directory entry: a symlink or
+        # hardlink at the target name is unlinked, its victim
+        # inode is never truncated.
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return out_path
 
 
@@ -1684,7 +1763,21 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
     path = Path(ctx.journal_path) if ctx.journal_path else None
     if path is None or not path.exists():
         return CommandResult(text=not_found_text)
+    if path.is_symlink() or not path.is_file() \
+            or _is_hardlinked(path):
+        # A symlinked journal name packs/sends whatever the
+        # link points at; a directory/FIFO is not a journal
+        # document (the sender would block on the pipe).
+        return CommandResult(
+            text=(f"📓 journal export refused: {path.name} is "
+                  "a symlink, hardlink, or not a regular file"),
+            reply_markup=reply_markup)
     size = path.stat().st_size
+    if size == 0:
+        return CommandResult(
+            text=(f"📓 journal export refused: {path.name} is "
+                  "empty — an empty journal is not an export"),
+            reply_markup=reply_markup)
     size_mb = size / 1e6
     caption = f"{caption_prefix} ({path.name})"
     if size <= DB_DOCUMENT_LIMIT_BYTES:
@@ -1708,8 +1801,21 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
         gz_estimated = True
     if gz_mb is None:
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            gz_path = _gzip_journal(path, out_dir / f"{path.name}.gz")
+            out_dir = _prepare_out_dir(out_dir)
+            gz_path = _gzip_journal(
+                path, out_dir / f"{path.name}.gz",
+                max_bytes=DB_DOCUMENT_LIMIT_BYTES)
+        except ValueError as exc:
+            if "exceeds the document cap" not in str(exc):
+                return CommandResult(
+                    text=(f"📓 {path.name} is {size_mb:.1f}MB — over "
+                          "Telegram's 50MB bot document limit, so "
+                          "the raw journal can't be sent, and "
+                          "building a compressed copy failed: "
+                          f"{_safe_exc(exc)}"),
+                    reply_markup=reply_markup)
+            gz_mb = DB_DOCUMENT_LIMIT_BYTES / 1e6
+            gz_path = None
         except Exception as exc:
             return CommandResult(
                 text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
@@ -1717,9 +1823,12 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
                       f"be sent, and building a compressed copy failed: "
                       f"{_safe_exc(exc)}"),
                 reply_markup=reply_markup)
-        gz_size = gz_path.stat().st_size
-        gz_mb = gz_size / 1e6
-        if gz_size <= DB_DOCUMENT_LIMIT_BYTES:
+        gz_size = gz_path.stat().st_size \
+            if gz_path is not None else None
+        if gz_size is not None:
+            gz_mb = gz_size / 1e6
+        if gz_size is not None \
+                and gz_size <= DB_DOCUMENT_LIMIT_BYTES:
             return CommandResult(
                 text=(f"📓 {path.name} is {size_mb:.1f}MB — over Telegram's "
                       f"50MB bot document limit, so the raw journal can't "
@@ -1732,6 +1841,7 @@ def journal_db_result(ctx: CommandContext, *, not_found_text: str,
     # cannot fit): the newest records that fit.
     slice_error = None
     try:
+        out_dir = _prepare_out_dir(out_dir)
         slice_path = out_dir / f"{path.stem}_recent.jsonl"
         prov = write_journal_slice(path, slice_path,
                                     DB_ARTIFACT_TARGET_BYTES)
@@ -1816,6 +1926,14 @@ HARVEST_SCOPES = ("all", "journal", "state", "results")
 #: records rides instead (step 12a): a harvest must never carry zero
 #: journal — the SL-move sequence lives there and nowhere else.
 HARVEST_JOURNAL_SLICE_BYTES = 18 * 1024 * 1024
+#: Raw-input bound for one bundle shape: past this the full
+#: bundle is never written just to discover it exceeds the ZIP
+#: cap (a glob of tick CSVs could otherwise fill the disk
+#: before the slim fallback runs).
+HARVEST_MAX_RAW_BYTES = 256 * 1024 * 1024
+HARVEST_MAX_MEMBERS = 1000
+HARVEST_MAX_MANIFEST_BYTES = 1024 * 1024
+HARVEST_MAX_RESULTS_BYTES = 5 * 1024 * 1024
 
 
 def _sha256_file(path: Path) -> str:
@@ -1883,18 +2001,28 @@ def _validate_zip_prefix(zip_prefix) -> str:
 
 
 def _validate_arcname(arc) -> str:
-    """A safe ZIP member name: relative POSIX path, no traversal,
-    no absolute/drive/backslash shapes, no empty/dot segments."""
-    if not isinstance(arc, str) or not arc or len(arc) > 512 \
-            or "\\" in arc or arc.startswith("/") \
-            or ":" in arc.split("/")[0]:
+    """A safe ZIP member name, judged by the bundle contract's
+    own validator: relative POSIX path, NFC-canonical, no
+    traversal/absolute/drive/backslash shapes, no empty/dot
+    segments, no Windows ADS colon, trailing dot/space, or
+    reserved device name — respelled twins are refused at
+    plan time, not discovered by the contract manifest after
+    the zip is written."""
+    if not isinstance(arc, str) or not arc or len(arc) > 512:
         raise ValueError(f"bundle arcname {arc!r} is not safe")
-    parts = arc.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        raise ValueError(f"bundle arcname {arc!r} is not safe")
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in arc):
-        raise ValueError(f"bundle arcname {arc!r} is not safe")
-    return arc
+    try:
+        return _validate_member_name(arc)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"bundle arcname {arc!r} is not safe: {exc}"
+        ) from exc
+
+
+def _arc_key(arc: str) -> str:
+    """Canonical member identity: NFC + casefold, so ``A.txt``
+    and ``a.txt`` (and NFC/NFD twins) are one member, never
+    two that collide on the extracting filesystem."""
+    return unicodedata.normalize("NFC", arc).casefold()
 
 
 def _prepare_out_dir(out_dir: Path) -> Path:
@@ -1910,11 +2038,20 @@ def _prepare_out_dir(out_dir: Path) -> Path:
     return out_dir
 
 
-def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn) -> int:
+def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn,
+                      max_bytes: int | None = None) -> int:
     """Build the zip via mkstemp in ``out_dir`` + os.replace.
     A symlinked/non-regular final target is refused (never
     written through); any failure removes the temp and leaves
-    no partial zip at the final path.  Returns final size."""
+    no partial zip at the final path.  ``max_bytes`` refuses
+    an over-cap build before it replaces anything.  Returns
+    final size."""
+    out_dir, zip_path = Path(out_dir), Path(zip_path)
+    if _symlink_in_path(out_dir) \
+            or _symlink_in_path(zip_path.parent):
+        raise ValueError(
+            f"bundle out_dir {out_dir} is under a symlink; "
+            "refusing to follow it")
     if zip_path.is_symlink() or (zip_path.exists()
                                  and not zip_path.is_file()):
         raise ValueError(
@@ -1926,6 +2063,11 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn) -> int:
     os.close(fd)
     try:
         write_fn(Path(tmp_name))
+        if max_bytes is not None \
+                and os.path.getsize(tmp_name) > max_bytes:
+            raise ValueError(
+                f"bundle {zip_path.name} exceeds the "
+                f"{max_bytes}-byte cap; refusing the build")
         if zip_path.is_symlink():
             raise ValueError(
                 f"bundle target {zip_path.name} became a symlink; "
@@ -1939,6 +2081,51 @@ def _atomic_zip_write(out_dir: Path, zip_path: Path, write_fn) -> int:
             pass
         raise
     return zip_path.stat().st_size
+
+
+def _atomic_text_write(path: Path, text: str) -> Path:
+    """Write a generated document atomically, never through a
+    symlink/FIFO/hardlink victim: symlinked ancestors and a
+    symlinked/non-regular target refuse; the mkstemp+replace
+    shape means a hardlinked target name gets a fresh inode
+    and the other link keeps its bytes."""
+    if not isinstance(text, str):
+        raise TypeError("document text must be str")
+    path = Path(path)
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(p.is_symlink() for p in absolute.parents) \
+            or path.is_symlink() \
+            or (path.exists() and not path.is_file()):
+        raise ValueError(
+            f"document path {path} is a symlink/not a regular "
+            "file; refusing to write through it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if any(p.is_symlink() for p in absolute.parents) \
+            or path.is_symlink() \
+            or (path.exists() and not path.is_file()):
+        raise ValueError(
+            f"document path {path} became a symlink/not a "
+            "regular file; refusing to write through it")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.",
+        suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_symlink():
+            raise ValueError(
+                f"document path {path} became a symlink; "
+                "refusing to write through it")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def _strict_json_loads(text: str):
@@ -1964,8 +2151,8 @@ def _md(value, limit: int = 200) -> str:
 def _num(value, fmt: str = "{:+.2f}") -> str:
     """Finite exact number formatted, else 'n/a' — inf/NaN/bool/
     string stats never render as numbers (overflow totals too)."""
-    v = _finite_float(value) if not isinstance(value, str) else None
-    if v is None or isinstance(value, bool):
+    v = _finite_float(value)
+    if v is None:
         return "n/a"
     return fmt.format(v)
 
@@ -2217,8 +2404,13 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
         book = stats.get("book", {}) or {}
 
         def _count(v):
-            return v if isinstance(v, int) \
-                and not isinstance(v, bool) and v >= 0 else 0
+            return v if type(v) is int \
+                and 0 <= v <= 10 ** 12 else 0
+
+        def _win(v):
+            return _num(v, "{:.1f}") if isinstance(
+                v, (int, float)) and not isinstance(v, bool) \
+                and 0.0 <= v <= 100.0 else "n/a"
 
         def _pf_text(v):
             if v == float("inf"):
@@ -2231,8 +2423,8 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
 
         lines += ["## Results (from journal)", "",
                   f"trades: {_count(book.get('trades'))}",
-                  f"win_rate: {_num(book.get('win_rate'), '{:.1f}')}"
-                  + ("%" if _num(book.get('win_rate')) != "n/a"
+                  f"win_rate: {_win(book.get('win_rate'))}"
+                  + ("%" if _win(book.get('win_rate')) != "n/a"
                      else ""),
                   f"total_R: {_num(book.get('total_r'))}R"
                   + _unknown_note(book, "r_unknown", "R"),
@@ -2247,8 +2439,8 @@ def _harvest_results_md(ctx: CommandContext, scope: str,
             s = s if isinstance(s, dict) else {}
             lines.append(
                 f"- {_md(pb)}: {_count(s.get('trades'))} trades, "
-                f"{_num(s.get('win_rate'), '{:.1f}')}"
-                f"{'% win' if _num(s.get('win_rate')) != 'n/a' else ' win n/a'}, "
+                f"{_win(s.get('win_rate'))}"
+                f"{'% win' if _win(s.get('win_rate')) != 'n/a' else ' win n/a'}, "
                 f"{_num(s.get('total_r'))}R, "
                 f"PnL {_num(s.get('total_pnl'))}"
                 + _unknown_note(s, "pnl_unknown", "PnL")
@@ -2387,23 +2579,40 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
 
     def _plan(file_list, extra_list):
         """Validate one bundle shape before writing.  Returns
-        (members, skipped): members are (path, arcname)."""
+        (members, skipped, raw_bytes)."""
         members: list[tuple[Path, str]] = []
         skipped: list[dict] = []
-        seen: set[str] = {"RESULTS.md", "manifest.json",
-                          BUNDLE_MANIFEST_NAME}
+        seen: set[str] = {_arc_key(n) for n in (
+            "RESULTS.md", "manifest.json", BUNDLE_MANIFEST_NAME)}
+        file_keys: set[str] = set()
+        prefix_keys: set[str] = set()
         planned: list[tuple[Path, str]] = []
         for p in file_list or []:
             planned.append((Path(p), _arc_for(Path(p))))
         for p, arc in extra_list:
             planned.append((Path(p), arc))
+        if len(planned) > HARVEST_MAX_MEMBERS:
+            raise ValueError(
+                f"bundle carries {len(planned)} members, over "
+                f"the {HARVEST_MAX_MEMBERS} cap")
         for _p, arc in planned:
             _validate_arcname(arc)
-            if arc in seen:
+            key = _arc_key(arc)
+            if key in seen:
                 raise ValueError(
                     f"bundle arcname {arc!r} duplicates another "
                     "member or a generated file")
-            seen.add(arc)
+            ancestors = ["/".join(key.split("/")[:i])
+                         for i in range(1, len(key.split("/")))]
+            if any(a in file_keys for a in ancestors) \
+                    or key in prefix_keys:
+                raise ValueError(
+                    f"bundle arcname {arc!r} conflicts with "
+                    "another member as file/directory")
+            seen.add(key)
+            file_keys.add(key)
+            prefix_keys.update(ancestors)
+        raw_bytes = 0
         for p, arc in planned:
             if _member_is_symlinked(p, data_dir):
                 skipped.append({
@@ -2415,18 +2624,26 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                 skipped.append({"arcname": arc,
                                 "reason": "not a regular file"})
                 continue
+            if _is_hardlinked(p):
+                skipped.append({
+                    "arcname": arc,
+                    "reason": "hardlinked file; not packed "
+                              "(the inode is not provably "
+                              "this member)"})
+                continue
             size = p.stat().st_size
             if size > HARVEST_MAX_FILE_BYTES:
                 skipped.append({"arcname": arc,
                                 "reason": f"{size} bytes > 20MB cap"})
                 continue
+            raw_bytes += size
             members.append((p, arc))
-        return members, skipped
+        return members, skipped, raw_bytes
 
     # Validate BOTH shapes (full + slim) before opening anything:
     # a traversal/duplicate in the slim fallback must not surface
     # only after the full zip was written and deleted.
-    full_members, full_skipped = _plan(files, extras)
+    full_members, full_skipped, full_raw = _plan(files, extras)
     slim_plan = None
     if slim_files is not None:
         slim_plan = _plan(slim_files, extras)
@@ -2441,10 +2658,20 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
     # Strict-JSON check of the caller's manifest up front too:
     # non-finite numbers are the refusal that matters.
     try:
-        json.dumps(manifest_base, allow_nan=False, default=str)
+        manifest_blob = json.dumps(
+            manifest_base, allow_nan=False, default=str)
     except ValueError as exc:
         raise ValueError(
             f"bundle manifest is not strict JSON: {exc}") from exc
+    if len(manifest_blob.encode("utf-8")) \
+            > HARVEST_MAX_MANIFEST_BYTES:
+        raise ValueError(
+            "bundle manifest exceeds the "
+            f"{HARVEST_MAX_MANIFEST_BYTES}-byte cap; refusing "
+            "to pack an unbounded manifest")
+    # Snapshot: a lying/mutating caller dict must not rewrite
+    # the manifest between validation and packing.
+    manifest_base = copy.deepcopy(manifest_base)
     out_dir = _prepare_out_dir(Path(out_dir))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     manifest: dict = {**manifest_base, "files": [], "skipped": [],
@@ -2458,10 +2685,12 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             with zipfile.ZipFile(tmp_path, "w",
                                  zipfile.ZIP_DEFLATED) as zf:
                 for p, arc in members:
-                    if _member_is_symlinked(p, data_dir):
+                    if _member_is_symlinked(p, data_dir) \
+                            or _is_hardlinked(p):
                         raise ValueError(
                             f"bundle member {arc!r} became a "
-                            "symlink; refusing to follow it")
+                            "symlink/hardlink; refusing to "
+                            "follow it")
                     digest = hashlib.sha256()
                     written = 0
                     with p.open("rb") as src, \
@@ -2481,19 +2710,36 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
                     entries.append({
                         "arcname": arc, "bytes": written,
                         "sha256": digest.hexdigest()})
-                results_md = results_md_fn(
+                # The callback gets a deep snapshot: it cannot
+                # append a forged entry to the manifest or
+                # contract member list by mutating the lists
+                # it was shown.
+                results_md = results_md_fn(copy.deepcopy(
                     {**manifest, "files": entries,
-                     "skipped": skipped})
+                     "skipped": skipped}))
                 if not isinstance(results_md, str):
                     raise TypeError(
                         "RESULTS.md builder did not return text")
                 results_bytes = results_md.encode("utf-8")
+                if len(results_bytes) \
+                        > HARVEST_MAX_RESULTS_BYTES:
+                    raise ValueError(
+                        "RESULTS.md exceeds the "
+                        f"{HARVEST_MAX_RESULTS_BYTES}-byte cap")
                 full_manifest = {**manifest, "files": entries,
                                  "skipped": skipped,
-                                 "zip_bytes": 0}
+                                 # Unknown inside the zip it
+                                 # describes; the returned
+                                 # manifest carries the truth.
+                                 "zip_bytes": None}
                 family_bytes = json.dumps(
                     full_manifest, indent=2, allow_nan=False,
                     default=str).encode("utf-8")
+                if len(family_bytes) \
+                        > HARVEST_MAX_MANIFEST_BYTES \
+                        + HARVEST_MAX_MEMBERS * 256:
+                    raise ValueError(
+                        "bundle manifest exceeds its cap")
                 bundle_members = [
                     {"name": e["arcname"], "size": e["bytes"],
                      "sha256": e["sha256"], "is_dir": False}
@@ -2518,6 +2764,31 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
         return outcome
 
     zip_path = out_dir / f"{zip_prefix}-{stamp}.zip"
+    if full_raw > HARVEST_MAX_RAW_BYTES:
+        if slim_plan is None or not slim_plan[0]:
+            raise ValueError(
+                "bundle raw input exceeds the "
+                f"{HARVEST_MAX_RAW_BYTES}-byte cap and no slim "
+                "fallback can carry it; refusing before "
+                "writing a disk-filling full bundle")
+        # Skip the doomed full write entirely: slim is the
+        # honest deliverable, named as fallback in manifest.
+        slim_members, slim_skipped, _slim_raw = slim_plan
+        slim_path = out_dir / f"{zip_prefix}-{stamp}-slim.zip"
+        manifest["fallback_slim"] = True
+        outcome = _write_zip(slim_path, slim_members,
+                             slim_skipped)
+        manifest["files"] = outcome["files"]
+        manifest["skipped"] = outcome["skipped"] + [{
+            "arcname": "(full bundle)",
+            "reason": "raw input over cap — slim fallback"}]
+        if slim_path.stat().st_size > HARVEST_MAX_ZIP_BYTES:
+            slim_path.unlink(missing_ok=True)
+            raise ValueError(
+                "even the slim harvest exceeds the 45MB ZIP cap")
+        manifest["zip_bytes"] = slim_path.stat().st_size
+        manifest["zip_name"] = slim_path.name
+        return slim_path, manifest
     outcome = _write_zip(zip_path, full_members, full_skipped)
     manifest["files"] = outcome["files"]
     manifest["skipped"] = outcome["skipped"]
@@ -2526,7 +2797,7 @@ def build_zip_bundle(*, out_dir: Path, zip_prefix: str,
             zip_path.unlink(missing_ok=True)
             raise ValueError("bundle exceeds the 45MB ZIP cap "
                              "and no slim fallback was provided")
-        slim_members, slim_skipped = slim_plan
+        slim_members, slim_skipped, _slim_raw = slim_plan
         if not slim_members:
             zip_path.unlink(missing_ok=True)
             raise ValueError(
@@ -2565,11 +2836,21 @@ def build_harvest_bundle(ctx: CommandContext, scope: str = "all") -> tuple[Path,
     paper_state = None
     paper_path = data_dir / "paper_state" / "paper.json"
     if paper_path.is_file() \
-            and not _member_is_symlinked(paper_path, data_dir):
+            and not _member_is_symlinked(paper_path, data_dir) \
+            and not _is_hardlinked(paper_path) \
+            and paper_path.stat().st_size <= 5_000_000:
         try:
             parsed = _strict_json_loads(
                 paper_path.read_text(encoding="utf-8-sig"))
-            paper_state = parsed if isinstance(parsed, dict) else None
+            if isinstance(parsed, dict):
+                # Only the fields RESULTS.md renders ride the
+                # manifest — the whole paper state is packed
+                # as its own member, never duplicated unbounded
+                # into manifest.json.
+                paper_state = {
+                    k: parsed.get(k) for k in (
+                        "balance", "pending_orders", "tracked",
+                        "next_ticket")}
         except (ValueError, OSError, UnicodeDecodeError):
             paper_state = None
 
@@ -2672,6 +2953,10 @@ def verify_deterministic_journal(path: Path) -> tuple[int, str]:
     """
     from goldenswing.engine.journal import (CorruptionError, _HEADER,
                                             _ZERO_CHAIN, decode_frame)
+    if path.stat().st_size > HARVEST_MAX_RAW_BYTES:
+        raise StateBundleError(
+            "deterministic journal exceeds the raw bundle cap; "
+            "export refused rather than load it whole")
     buf = path.read_bytes()
     offset = 0
     prev = _ZERO_CHAIN
@@ -2786,10 +3071,10 @@ def build_state_bundle(ctx: CommandContext, *,
         journal_path = Path(ctx.journal.path)
     if journal_path is None or not journal_path.is_file():
         raise StateBundleError("no journal file to export")
-    if journal_path.is_symlink():
+    if journal_path.is_symlink() or _is_hardlinked(journal_path):
         raise StateBundleError(
-            f"journal {journal_path.name} is a symlink; export "
-            "refused rather than follow it")
+            f"journal {journal_path.name} is a symlink/hardlink; "
+            "export refused rather than follow it")
     data_dir = journal_path.parent
 
     # ---- verify BEFORE packing: any damage refuses the export.
@@ -2811,13 +3096,15 @@ def build_state_bundle(ctx: CommandContext, *,
     det_chain: str | None = None
     if det_path is not None and det_path.is_file() \
             and not _member_is_symlinked(det_path, data_dir) \
+            and not _is_hardlinked(det_path) \
             and not (det_dir is not None and det_dir.is_symlink()):
         det_frames, det_chain = verify_deterministic_journal(det_path)
     anchor_epochs: int | None = None
     anchor_through: int | None = None
     anchor_path = det_dir / "anchors.jsonl" if det_dir else None
     if anchor_path is not None and anchor_path.is_file() \
-            and not _member_is_symlinked(anchor_path, data_dir):
+            and not _member_is_symlinked(anchor_path, data_dir) \
+            and not _is_hardlinked(anchor_path):
         # Structure verified here (roots, epoch links, seq); the
         # threshold signatures are verified on the box by the
         # runtime, which holds the secret — the secret itself is
@@ -2868,29 +3155,30 @@ def build_state_bundle(ctx: CommandContext, *,
     skipped: list[dict] = []
     for p in candidates:
         arc = _state_arcname(p, data_dir)
-        if p != journal_path \
-                and _member_is_symlinked(p, data_dir):
+        if p != journal_path and (
+                _member_is_symlinked(p, data_dir)
+                or _is_hardlinked(p)):
             skipped.append({
                 "arcname": arc,
-                "reason": "symlinked file or ancestor; "
-                          "not followed"})
+                "reason": "symlinked/hardlinked file or "
+                          "ancestor; not followed"})
             continue
         files.append(p)
     # Arcname validation + duplicate refusal BEFORE opening.
     arcs: list[str] = []
-    seen_arcs: set[str] = {"STATE.md", "manifest.json",
-                           BUNDLE_MANIFEST_NAME}
+    seen_arcs: set[str] = {_arc_key(n) for n in (
+        "STATE.md", "manifest.json", BUNDLE_MANIFEST_NAME)}
     for p in files:
         arc = _state_arcname(p, data_dir)
         try:
             _validate_arcname(arc)
         except ValueError as exc:
             raise StateBundleError(str(exc)) from exc
-        if arc in seen_arcs:
+        if _arc_key(arc) in seen_arcs:
             raise StateBundleError(
                 f"state bundle arcname {arc!r} duplicates another "
                 "member — export refused")
-        seen_arcs.add(arc)
+        seen_arcs.add(_arc_key(arc))
         arcs.append(arc)
     for p in files:
         if p.suffix == ".jsonl" and p != journal_path:
@@ -2900,6 +3188,10 @@ def build_state_bundle(ctx: CommandContext, *,
                     f"journal integrity check failed: {cbad} "
                     f"unreadable line(s) in {p.name} — export refused")
         elif p.suffix == ".json":
+            if p.stat().st_size > HARVEST_MAX_FILE_BYTES:
+                raise StateBundleError(
+                    f"state file {p.name} exceeds the 20MB cap "
+                    "— export refused")
             try:
                 _strict_json_loads(p.read_text(encoding="utf-8-sig"))
             except (ValueError, OSError, UnicodeDecodeError) as exc:
@@ -2951,11 +3243,11 @@ def build_state_bundle(ctx: CommandContext, *,
         with zipfile.ZipFile(tmp_path, "w",
                              zipfile.ZIP_DEFLATED) as zf:
             for p, arc in zip(files, arcs):
-                if p != journal_path \
-                        and _member_is_symlinked(p, data_dir):
+                if _member_is_symlinked(p, data_dir) \
+                        or _is_hardlinked(p):
                     raise StateBundleError(
-                        f"state member {arc!r} became a symlink; "
-                        "export refused")
+                        f"state member {arc!r} became a "
+                        "symlink/hardlink; export refused")
                 digest = hashlib.sha256()
                 written = 0
                 with p.open("rb") as src, \
@@ -2969,6 +3261,12 @@ def build_state_bundle(ctx: CommandContext, *,
                         dst.write(chunk)
                 entries.append({"arcname": arc, "bytes": written,
                                 "sha256": digest.hexdigest()})
+                zf.fp.flush()
+                if os.path.getsize(tmp_path) \
+                        > HARVEST_MAX_ZIP_BYTES:
+                    raise StateBundleError(
+                        "state bundle exceeds the 45MB send "
+                        "cap while packing; refused whole")
             family.update({
                 "bundle": "goldenswing state export",
                 "exported_utc": datetime.now(
@@ -2981,7 +3279,7 @@ def build_state_bundle(ctx: CommandContext, *,
                 "anchor_journal_through": anchor_through,
                 "files": entries,
                 "skipped": skipped,
-                "zip_bytes": 0,
+                "zip_bytes": None,
             })
             md_lines = [
                 "# GoldenSwing state bundle", "",
@@ -3047,7 +3345,9 @@ def build_state_bundle(ctx: CommandContext, *,
                             kind="journal-state"))
 
     try:
-        size = _atomic_zip_write(out_dir, zip_path, _build)
+        size = _atomic_zip_write(
+            out_dir, zip_path, _build,
+            max_bytes=HARVEST_MAX_ZIP_BYTES)
     except ValueError as exc:
         raise StateBundleError(str(exc)) from exc
     if size > HARVEST_MAX_ZIP_BYTES:
@@ -3422,15 +3722,49 @@ def _report_count(value) -> int | None:
     return int(out)
 
 
+def _strict_report_json(report) -> str:
+    """Report JSON for the markdown fence: strict, bounded,
+    fence-safe.  Non-finite/huge numbers become null, never
+    Infinity/NaN literals; a string carrying ``` cannot break
+    out of the code fence into forged report sections."""
+    def clean(v, depth=0):
+        if depth > 8:
+            return None
+        if v is None or isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return _single_line(v, 500)
+        if isinstance(v, (int, float)):
+            f = _finite_float(v)
+            return f
+        if isinstance(v, dict):
+            return {_single_line(k, 128): clean(val, depth + 1)
+                    for k, val in list(v.items())[:200]}
+        if isinstance(v, (list, tuple)):
+            return [clean(x, depth + 1) for x in list(v)[:200]]
+        return None
+    try:
+        dumped = json.dumps(clean(report), indent=2,
+                            allow_nan=False)
+    except (TypeError, ValueError):
+        dumped = "{}"
+    if len(dumped) > 200_000:
+        dumped = dumped[:200_000] + "\n… (report JSON truncated)"
+    return dumped.replace("`", "'")
+
+
 def format_backtest_report(report: dict, *, days: int,
                             playbook: str | None,
                             d1_stale: bool) -> tuple[str, str]:
     """Septorch-style (summary, markdown) from a results.json report.
 
-    Every number is finite-or-unknown: NaN/inf/junk in the report
-    renders as unknown, never as a value and never a crash.  The
-    one legitimate infinity is profit factor (no losing trades).
-    """
+    Every number is finite-or-unknown and jointly possible:
+    NaN/inf/string/huge junk renders unknown, a zero-closed
+    book carries no win%/PF/total, PF infinity is only the
+    all-win convention, avg R must be total/closed, drawdown
+    must contain the loss, and per-playbook rows must
+    reconcile with the closed count — an impossible summary
+    is withheld field by field, never rendered as fact."""
     if not isinstance(report, dict):
         report = {}
     window = report.get("window")
@@ -3447,18 +3781,55 @@ def format_backtest_report(report: dict, *, days: int,
     total_r = _finite_float(trades.get("total_r"))
     total_dollar = _finite_float(trades.get("total_dollar"))
     pf_raw = trades.get("profit_factor")
-    if isinstance(pf_raw, float) and math.isinf(pf_raw) and pf_raw > 0:
-        pf_txt = "∞"
-    else:
-        pf = _finite_float(pf_raw)
-        pf_txt = f"{pf:.2f}" if pf is not None and pf >= 0 else "unknown"
+    pf_inf = isinstance(pf_raw, float) and math.isinf(pf_raw) \
+        and pf_raw > 0
+    pf = None if pf_inf else _finite_float(pf_raw)
+    if pf is not None and pf < 0:
+        pf = None
     max_dd = _finite_float(trades.get("max_drawdown_r"))
+    if max_dd is not None and max_dd < 0:
+        max_dd = None
+    unrealized_r = _finite_float(
+        trades.get("open_at_end_unrealized_r"))
+    avg_r = _finite_float(trades.get("avg_r"))
+    if closed == 0:
+        win_rate = total_r = total_dollar = avg_r = None
+        pf, pf_inf, max_dd = None, False, None
+    elif closed:
+        tol = 1e-6 * max(1.0, abs(total_r or 0.0)) + 0.011
+        if win_rate is not None:
+            wins = win_rate * closed
+            if abs(wins - round(wins)) > 1e-6 * max(1, closed):
+                win_rate = None
+        if avg_r is not None and total_r is not None \
+                and abs(avg_r - total_r / closed) > tol:
+            avg_r = None
+        if pf_inf and not (win_rate == 1.0
+                           and (total_r or 0) > 0
+                           and not max_dd):
+            pf_inf = False
+        if pf is not None and (
+                (win_rate == 1.0)
+                or (win_rate == 0.0 and pf > 0)
+                or (win_rate not in (None, 0.0) and pf == 0)
+                or (total_r is not None and (
+                    (pf < 1 and total_r > tol)
+                    or (pf > 1 and total_r < -tol)
+                    or (pf == 1 and abs(total_r) > tol)))):
+            pf = None
+        if max_dd is not None and total_r is not None \
+                and max_dd + tol < max(0.0, -total_r):
+            max_dd = None
+        if max_dd == 0 and pf is not None:
+            max_dd = None  # a finite PF means a loss drew down
+    if open_at_end == 0 and unrealized_r:
+        unrealized_r = None
+    pf_txt = "∞" if pf_inf else (
+        f"{pf:.2f}" if pf is not None else "unknown")
     pb_txt = playbook if isinstance(playbook, str) and playbook \
         else "all executing"
     ticks = _report_count(window.get("ticks"))
     ticks_txt = f"{ticks:,}" if ticks is not None else "unknown"
-    unrealized_r = _finite_float(trades.get("open_at_end_unrealized_r"))
-    avg_r = _finite_float(trades.get("avg_r"))
     days_txt = days if _report_count(days) is not None else "unknown"
     lines = [
         fmt_section("📊", "Backtest — Whole Engine"),
@@ -3483,33 +3854,45 @@ def format_backtest_report(report: dict, *, days: int,
         "",
         fmt_section("🎯", "Per-Playbook"),
     ]
-    shown = 0
+    pb_rows = []
     for name in sorted(per_pb, key=str):
-        if shown >= 20:
-            lines.append(
-                f"  … and {len(per_pb) - shown} more playbook(s) "
-                f"omitted")
-            break
         d = per_pb[name]
-        if not isinstance(d, dict):
-            continue
-        shown += 1
+        if isinstance(d, dict):
+            pb_rows.append((name, d))
+    pb_inconsistent = False
+    if closed is not None and pb_rows:
+        counts = [_report_count(d.get("trades"))
+                  for _n, d in pb_rows]
+        if all(c is not None for c in counts) \
+                and sum(counts) > closed:
+            pb_inconsistent = True
+        if closed == 0 and any(counts):
+            pb_inconsistent = True
+    shown = 0
+    if pb_inconsistent:
         lines.append(
-            f"  🎯 {fmt_code(name)}: "
-            f"{fmt_code(_report_count(d.get('trades')))} trades, "
-            f"{fmt_r(_finite_float(d.get('total_r')))} · "
-            f"{fmt_pnl(_finite_float(d.get('total_dollar')))}")
-    if not shown:
-        lines.append(f"  {fmt_none()} — no closed trades")
+            f"  {fmt_none()} — per-playbook rows do not "
+            "reconcile with the closed count; withheld")
+    else:
+        for name, d in pb_rows:
+            if shown >= 20:
+                lines.append(
+                    f"  … and {len(pb_rows) - shown} more "
+                    "playbook(s) omitted")
+                break
+            shown += 1
+            lines.append(
+                f"  🎯 {fmt_code(name)}: "
+                f"{fmt_code(_report_count(d.get('trades')))} "
+                f"trades, "
+                f"{fmt_r(_finite_float(d.get('total_r')))} · "
+                f"{fmt_pnl(_finite_float(d.get('total_dollar')))}")
+        if not shown:
+            lines.append(f"  {fmt_none()} — no closed trades")
     lines += ["", _backtest_limits_block(bool(d1_stale))]
     summary = "\n".join(lines)
-    try:
-        dumped = json.dumps(report, indent=2, default=str)
-    except (TypeError, ValueError):
-        dumped = "{}"
-    if len(dumped) > 200_000:
-        dumped = dumped[:200_000] + "\n… (report JSON truncated)"
-    md = summary + "\n\n```json\n" + dumped + "\n```\n"
+    md = summary + "\n\n```json\n" \
+        + _strict_report_json(report) + "\n```\n"
     return summary, md
 
 def _run_backtest_subprocess(job: BacktestJob) -> dict:
@@ -3537,10 +3920,14 @@ def _run_backtest_subprocess(job: BacktestJob) -> dict:
         tail = _redact_text(_single_line(combined[-500:], 500))
         raise RuntimeError(
             f"backtest subprocess failed (exit {proc.returncode}): {tail}")
-    if not results_path.exists():
-        raise RuntimeError("backtest subprocess finished but no "
-                           "results.json was written")
-    return json.loads(results_path.read_text(encoding="utf-8-sig"))
+    if results_path.is_symlink() \
+            or not results_path.is_file() \
+            or results_path.stat().st_size > 10_000_000:
+        raise RuntimeError(
+            "backtest subprocess finished but results.json is "
+            "missing, a symlink, or oversized")
+    return _strict_json_loads(
+        results_path.read_text(encoding="utf-8-sig"))
 
 
 def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
@@ -3558,7 +3945,7 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         pb_tag = job.playbook or "all"
         path = job.out_dir / f"backtest-{job.days}d-{pb_tag}-{stamp}.md"
-        path.write_text(md, encoding="utf-8")
+        _atomic_text_write(path, md)
         job.report = report
         job.report_path = path
         job.status = "done"

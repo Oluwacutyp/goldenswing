@@ -36,6 +36,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -52,8 +53,16 @@ from goldenswing.execution.evaluation import (
 
 def _one_line(value) -> str:
     """One markdown line fragment: journal paths and journal-born
-    stamps must not inject headings or forged verdict lines."""
-    return " ".join(str(value).splitlines()).strip()
+    stamps must not inject headings, ANSI escapes, backtick
+    fences or forged verdict lines; length is capped."""
+    text = str(value)
+    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"\x1b.", "", text)
+    text = "".join(
+        ch if ch >= " " and ch != "\x7f" else " "
+        for ch in text)
+    text = text.replace("`", "'")
+    return " ".join(text.split())[:300]
 
 
 def _nesting_depth(line: str) -> int:
@@ -216,6 +225,14 @@ def _honest_verdict(row, take, abstain) -> tuple[str, str]:
         return verdict, reason
     take_n, abstain_n = _count(take.get("paired")), \
         _count(abstain.get("paired"))
+    evaluated = _count(row.get("evaluated"))
+    if take_n is not None and abstain_n is not None \
+            and evaluated is not None \
+            and evaluated < take_n + abstain_n:
+        # Paired arms are subsets of evaluated candidates:
+        # 30+30 paired out of 1 evaluated is a forged snapshot.
+        return "unknown", ("verdict inconsistent with "
+                           "evaluated count; no verdict stated")
     if take_n is None or abstain_n is None \
             or take_n < MIN_PAIRED_PER_ARM \
             or abstain_n < MIN_PAIRED_PER_ARM:

@@ -48,7 +48,10 @@ class FakeFeed:
         idx = pd.date_range(start, end - step, freq=step, tz="UTC")
         base = 150.0 if symbol == "USDJPYm" else 1.08
         n = len(idx)
-        close = base + np.linspace(0, 0.01, n)
+        point = POINTS[symbol][0]
+        # Real MT5 prices are whole measured points.
+        close = np.round(
+            (base + np.linspace(0, 0.01, n)) / point) * point
         return pd.DataFrame(
             {"open": close, "high": close + 0.001,
              "low": close - 0.001, "close": close,

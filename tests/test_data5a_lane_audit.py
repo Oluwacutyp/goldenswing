@@ -305,7 +305,9 @@ def test_symlink_cache_never_written_through(tmp_path, monkeypatch):
     # Native loader: symlinked candidate file is missing data,
     # even when it aliases a sibling inside the data dir.
     real = tmp_path / "MT5_XAUUSDm_M1_native.csv"
-    pd.DataFrame({"time": IDX, "open": 100.0, "high": 101.0,
+    pd.DataFrame({"time": pd.date_range(
+        "2026-01-05", periods=6, freq="1min", tz="UTC"),
+        "open": 100.0, "high": 101.0,
                   "low": 99.0, "close": 100.0,
                   "volume": 1.0}).to_csv(real, index=False)
     (tmp_path / "MT5_XAUUSDm_H1_native.csv").symlink_to(real)

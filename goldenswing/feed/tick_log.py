@@ -233,6 +233,10 @@ class TickLogger:
                     or not str(directory):
                 raise ValueError("directory must be a path")
             self.directory = Path(directory)
+            if self.directory.is_symlink():
+                # Symlinked warehouse dir (feed6b audit):
+                # every day file wrote through it.
+                raise ValueError("tick directory is a symlink")
             self.directory.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError):
             # A file where the dir must be (or a junk path)
@@ -377,6 +381,16 @@ class TickLogger:
                         tail["cols"], day, now)
                     if row is not None:
                         valid.append(row)
+                if valid and any(
+                        valid[i][0] < valid[i - 1][0]
+                        for i in range(1, len(valid))):
+                    # Non-monotonic stored series (feed6b
+                    # audit): seeding from the last row let
+                    # the next append invert against the
+                    # file's newest stamp.  Blocked, never
+                    # appended past.
+                    tail["blocked"] = True
+                    valid = []
                 if valid:
                     key, bid, ask, tvol, rvol = valid[-1]
                     tail["key"] = key
@@ -431,7 +445,8 @@ class TickLogger:
             return None
         if not (math.isfinite(bid) and math.isfinite(ask)
                 and MIN_PRICE <= bid <= MAX_PRICE
-                and bid <= ask <= MAX_PRICE
+                # Locked bid==ask is degenerate (feed6b).
+                and bid < ask <= MAX_PRICE
                 and not _spread_degenerate(bid, ask)):
             return None
         # Stored spread must be the row's own ask-bid (5dp
@@ -536,6 +551,12 @@ class TickLogger:
         try:
             if self._disabled or not isinstance(tick, dict):
                 return False
+            if Path(self.directory).is_symlink() \
+                    or _clean_symbol(self.symbol) != self.symbol:
+                # Mutated warehouse dir/label (feed6b audit):
+                # a symlinked dir wrote through, an injected
+                # label stamped every row.
+                return False
             ts = tick.get("time")
             if ts is None:
                 return False
@@ -579,13 +600,20 @@ class TickLogger:
                         v, numbers.Real):
                     return None
                 try:
-                    f = float(v)
+                    # Underlying value (feed6b): lying
+                    # __float__ subclass read 4000 as 999999.
+                    if isinstance(v, float):
+                        f = float.__float__(v)
+                    elif isinstance(v, int):
+                        f = float(int.__int__(v))
+                    else:
+                        f = float(v)
                 except (OverflowError, ValueError):
                     return None  # 10**400 counted corrupt below
                 return f if math.isfinite(f) else None
             bid, ask = _num("bid"), _num("ask")
             if bid is None or ask is None or bid < MIN_PRICE \
-                    or ask < bid or ask > MAX_PRICE \
+                    or ask <= bid or ask > MAX_PRICE \
                     or _spread_degenerate(bid, ask):
                 # NaN/inf/inverted/absurd-magnitude prints were
                 # written verbatim into the warehouse.
@@ -755,7 +783,7 @@ class TickLogger:
         touched.
         """
         try:
-            if self._disabled:
+            if self._disabled or Path(self.directory).is_symlink():
                 return []
             retain = self.retain_days if isinstance(
                 self.retain_days, int) and not isinstance(
@@ -829,7 +857,12 @@ def _clean_numeric(series):
         if isinstance(v, bool) or not isinstance(v, numbers.Real):
             return np.nan
         try:
-            f = float(v)
+            if isinstance(v, float):
+                f = float.__float__(v)
+            elif isinstance(v, int):
+                f = float(int.__int__(v))
+            else:
+                f = float(v)
         except (OverflowError, ValueError):
             return np.nan
         return f if math.isfinite(f) else np.nan
@@ -944,7 +977,7 @@ def normalize_tick_frame(df, symbol: str = ""):
         & (times >= pd.Timestamp(MIN_TICK_YEAR, 1, 1, tz="UTC")) \
         & (times <= now + pd.Timedelta(seconds=60)) \
         & (work["bid"] >= MIN_PRICE) \
-        & (work["ask"] >= work["bid"]) \
+        & (work["ask"] > work["bid"]) \
         & (work["ask"] <= MAX_PRICE) \
         & ((work["ask"] - work["bid"]) <= spread_bound)
     if "symbol" in df.columns:

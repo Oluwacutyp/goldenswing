@@ -101,6 +101,20 @@ def _book_row(label: str, b: dict) -> str:
                             or (win == 100 and avg is not None
                                 and avg <= 0)):
         avg = None
+    # PF/avg/return signs are one fact in three columns:
+    # PF<1 cannot average positive R or return positive, and
+    # the mirrors hold.  Contradictory columns read n/a.
+    if pf is not None and avg is not None and (
+            (pf < 1 and avg > 0.001)
+            or (pf > 1 and avg < -0.001)
+            or (pf == 1 and abs(avg) > 0.001)
+            or (pf == 0 and avg > 0.001)):
+        avg = None
+        ret = None
+    if win is not None and ret is not None and (
+            (win == 100 and ret <= 0)
+            or (win == 0 and ret > 0)):
+        ret = None
     return (f"| {_md(label)} | "
             f"{trades if trades is not None else 'n/a'} | "
             f"{_fmt(win, '{:.1f}')} | "
@@ -419,17 +433,23 @@ def _write_atomic(path: Path, text: str) -> None:
     parent = path.parent
     if path.is_dir():
         raise ValueError(f"refusing to replace a directory: {path}")
-    if parent.is_symlink() or path.is_symlink():
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if any(p.is_symlink() for p in absolute.parents) \
+            or path.is_symlink() \
+            or (path.exists() and not path.is_file()):
         raise ValueError(f"refusing to write through symlink: {path}")
     parent.mkdir(parents=True, exist_ok=True)
-    if parent.is_symlink() or path.is_symlink():
+    if any(p.is_symlink() for p in absolute.parents) \
+            or path.is_symlink() \
+            or (path.exists() and not path.is_file()):
         raise ValueError(f"refusing to write through symlink: {path}")
     fd, tmp = tempfile.mkstemp(dir=parent, prefix=path.name + ".",
                                suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        if parent.is_symlink() or path.is_symlink():
+        if any(p.is_symlink() for p in absolute.parents) \
+                or path.is_symlink():
             raise ValueError(
                 f"refusing to write through symlink: {path}")
         os.replace(tmp, path)

@@ -124,7 +124,9 @@ def normalize_symbol(raw: str) -> tuple[str, str]:
     an Exness-style suffix (EURUSDm) is kept as the broker name and
     stripped for the canonical pair.  Only a single trailing letter
     after a known 6-letter pair is treated as a suffix."""
-    if not isinstance(raw, str):
+    if type(raw) is not str:
+        # Exact plain str: a lying subclass whose strip()/format
+        # traverses must never name a pair or a member file.
         raise TypeError(f"not an FX pair symbol: {raw!r}")
     broker = raw.strip()
     # Exact pair shapes only: stripping junk characters
@@ -158,8 +160,11 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
         return out
     df = _dedupe_columns(df.copy())
     df.index = _parse_times(df.index)
+    # A bar whose open is in the future cannot exist yet:
+    # poisoned ingest is lookahead, absent per bar.
     df = df[df.index.notna() & (df.index >= _EPOCH_FLOOR)
-            & (df.index <= _TIME_CEIL)].sort_index()
+            & (df.index <= _TIME_CEIL)
+            & (df.index <= pd.Timestamp.now(tz="UTC"))].sort_index()
     for col in CANONICAL_COLUMNS:
         if col not in df.columns:
             df[col] = np.nan
@@ -205,6 +210,39 @@ def _canonical(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ------------------------------------------------------------ loaders
+def _regular_path(path, what: str) -> Path:
+    """Ingest path must be a regular file: a FIFO/device path
+    is a blocking read (hang), a directory is not a CSV."""
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        raise ValueError(f"{what} {path}: not a regular file")
+    return p
+
+
+def _refuse_duplicate_header(path, what: str) -> None:
+    """Duplicate / case-variant duplicate CSV header is
+    ambiguous tape: pandas mangles it (open.1) and a loader
+    would silently serve the first print."""
+    import csv as _csv
+    import io as _io
+
+    if hasattr(path, "read"):
+        pos = path.tell() if hasattr(path, "tell") else None
+        first = path.readline()
+        if pos is not None:
+            path.seek(pos)
+        text = first.decode("utf-8-sig", "replace") \
+            if isinstance(first, (bytes, bytearray)) else first
+    else:
+        with Path(path).open(newline="", encoding="utf-8-sig",
+                             errors="replace") as fh:
+            text = fh.readline()
+    header = next(_csv.reader(_io.StringIO(text)), [])
+    lowered = [str(c).lower() for c in header]
+    if len(set(lowered)) != len(lowered):
+        raise ValueError(f"{what}: duplicate columns {header}")
+
+
 def load_mt5_export_csv(path, *,
                         point: float | None = None) -> pd.DataFrame:
     """One /export_all CSV (time,open,high,low,close,volume,
@@ -214,16 +252,18 @@ def load_mt5_export_csv(path, *,
     broker's symbol_info on the box).  With it, spread_price =
     spread_points * point; without it, spread_price is NaN and
     spread_points is preserved — conversion is never assumed."""
-    if point is not None and (isinstance(point, bool)
-                               or not isinstance(point, (int, float))
-                               or not math.isfinite(point)
-                               or not 1e-7 <= point <= 1.0):
+    if point is not None and (type(point) not in (int, float)
+                               or not 1e-7 <= point <= 1.0
+                               or not math.isfinite(point)):
         # A point is a measured price increment (EURUSD 1e-5,
         # gold/JPY 1e-3); an absurd magnitude (1e-12) converts
         # real spread points into a fake near-free spread.
         raise ValueError(
             f"point must be a measured increment in [1e-7, 1]: "
             f"{point!r}")
+    if not hasattr(path, "read"):
+        path = _regular_path(path, "MT5 export CSV")
+    _refuse_duplicate_header(path, "MT5 export CSV")
     raw = pd.read_csv(path)
     need = ("time", "open", "high", "low", "close", "volume")
     missing = [c for c in need if c not in raw.columns]
@@ -251,6 +291,7 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
     timestamps fixed EST (UTC-5 year-round, no DST) per HistData's
     FAQ — converted to UTC here.  No spread in M1 files:
     spread_price is NaN, honestly unknown."""
+    path = _regular_path(path, "HistData M1")
     try:
         raw = pd.read_csv(
             path, sep=";", header=None,
@@ -275,6 +316,20 @@ def load_histdata_m1(path: str | Path) -> pd.DataFrame:
             f"HistData M1 shape error in {path}: {len(raw)} rows "
             f"present but none parse as "
             f"YYYYMMDD HHMMSS;O;H;L;C;V")
+    if len(bars) >= 2:
+        # The filename/loader claims M1: H1-spaced (or
+        # off-minute) bars are a granularity mismatch served
+        # as requested, never M1 history.
+        diffs = bars.index.to_series().diff().dropna() \
+            .dt.total_seconds()
+        if (bars.index.second != 0).any() \
+                or (diffs < 54).any() or (
+                    not 54 < diffs.median() < 66
+                    if len(bars) >= 10
+                    else diffs.min() > 66):
+            raise ValueError(
+                f"HistData M1 spacing error in {path}: bar "
+                f"spacing does not prove M1 granularity")
     return bars
 
 
@@ -282,7 +337,8 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
     """Bid/ask ticks (UTC index, bid/ask columns — HistData tick
     files, TrueFX, Dukascopy tick export) -> bid OHLC bars with
     the median tick spread per bar in price units."""
-    if tf not in _RESAMPLE_RULE and tf != "M1":
+    if type(tf) is not str or (
+            tf not in _RESAMPLE_RULE and tf != "M1"):
         raise ValueError(f"cannot build {tf} bars from ticks here")
     rule = _RESAMPLE_RULE.get(tf, "1min")
     if isinstance(ticks, pd.DataFrame) and not len(ticks):
@@ -291,12 +347,16 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
             or not isinstance(ticks.index, pd.DatetimeIndex) \
             or "bid" not in ticks.columns or "ask" not in ticks.columns:
         raise ValueError("ticks need a DatetimeIndex and bid/ask columns")
+    if ticks.index.tz is None:
+        # Docstring contract is a UTC index: a naive clock is
+        # absent, never localized by guess (modes doctrine).
+        raise ValueError(
+            "ticks need a tz-aware UTC clock, not a naive index")
     t = _dedupe_columns(ticks.copy())
     # Bucket on the UTC clock: a non-UTC aware index resampled
     # as-is aligns H4/D1 to local midnight, not the canonical
     # UTC day start.
-    t.index = t.index.tz_localize("UTC") if t.index.tz is None \
-        else t.index.tz_convert("UTC")
+    t.index = t.index.tz_convert("UTC")
     t = t[t.index.notna() & (t.index >= _EPOCH_FLOOR)
           & (t.index <= _TIME_CEIL)].sort_index()
     for c in ("bid", "ask"):
@@ -324,6 +384,7 @@ def bars_from_ticks(ticks: pd.DataFrame, tf: str) -> pd.DataFrame:
 def load_histdata_ticks(path: str | Path, tf: str = "M5") -> pd.DataFrame:
     """HistData tick ASCII: ``YYYYMMDD HHMMSSmmm,Bid,Ask,Volume``,
     fixed EST -> UTC, then bars_from_ticks (real spread)."""
+    path = _regular_path(path, "HistData ticks")
     try:
         raw = pd.read_csv(path, header=None,
                           names=["ts", "bid", "ask", "volume"],
@@ -354,6 +415,19 @@ def merge_bid_ask_bars(bid: pd.DataFrame,
     two-sided archive supports)."""
     bid_c = _canonical(bid)
     ask_c = _canonical(ask)
+    if len(bid_c) >= 2 and len(ask_c) >= 2:
+        steps = []
+        for frame in (bid_c, ask_c):
+            diffs = frame.index.to_series().diff().dropna() \
+                .dt.total_seconds()
+            steps.append(float(diffs.median()))
+        # Same-TF contract: an M5 ask frame joined onto H1 bid
+        # bars prices spread from a different granularity.
+        if min(steps) <= 0 or max(steps) > 1.1 * min(steps):
+            raise ValueError(
+                f"bid/ask bar spacing mismatch "
+                f"({steps[0]:g}s vs {steps[1]:g}s): "
+                f"granularity mismatch refused")
     joined = bid_c.join(ask_c[["close"]].rename(
         columns={"close": "ask_close"}), how="inner")
     out = joined[["open", "high", "low", "close", "volume"]].copy()
@@ -368,7 +442,7 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     to UTC day start (the engine's _aggregate convention).
     spread_price is the median of the composed bars; source_bars
     counts them so a thin bar is visible, never hidden."""
-    if tf not in _RESAMPLE_RULE:
+    if type(tf) is not str or tf not in _RESAMPLE_RULE:
         raise ValueError(f"no resample rule for {tf!r}")
     rule = _RESAMPLE_RULE[tf]
     df = _canonical(df)
@@ -397,6 +471,15 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
                 f"cannot resample {step_min:g}min bars to {tf}: "
                 f"source step does not divide the target "
                 f"timeframe (or off-grid prints are present)")
+        if step_min < 1440:
+            # Off-grid source (:02 M5 bars) composed into a
+            # bucket labelled :00 fabricates the bucket open.
+            epoch_s = df.index.asi8 // 1_000_000_000
+            if (epoch_s % int(step_min * 60) != 0).any():
+                raise ValueError(
+                    f"cannot resample off-grid {step_min:g}min "
+                    f"bars to {tf}: source stamps are not "
+                    f"aligned to the timeframe grid")
     g = df.resample(rule, origin="start_day")
     out = pd.DataFrame({
         "open": g["open"].first(), "high": g["high"].max(),
@@ -412,7 +495,7 @@ def compose_method_frames(m1_or_m5: pd.DataFrame,
                           source_tf: str) -> dict[str, pd.DataFrame]:
     """The pairs-method frame set {M5,M15,H1,H4} from one fine
     frame.  M5 source composes upward; M1 source also yields M5."""
-    if source_tf not in ("M1", "M5"):
+    if type(source_tf) is not str or source_tf not in ("M1", "M5"):
         raise ValueError("method frames compose from M1 or M5 only")
     frames = {}
     if source_tf == "M1":
@@ -445,7 +528,7 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
     # Junk in -> ok=False with reasons, never a raise: this is
     # the acceptance read, it must survive what it rejects.
     report: dict = {"tf": tf, "bars": 0, "reasons": []}
-    if not isinstance(tf, str) or tf not in TF_MINUTES:
+    if type(tf) is not str or tf not in TF_MINUTES:
         report.update(ok=False, why=f"unknown tf {tf!r}",
                       reasons=[f"unknown tf {tf!r}"])
         return report
@@ -473,6 +556,21 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
         reasons.append("tz-naive index (canonical is UTC)")
     elif str(idx.tz) != "UTC":
         reasons.append(f"index tz {idx.tz} is not UTC")
+    elif len(idx) and idx.max() > pd.Timestamp.now(tz="UTC"):
+        reasons.append("future bars (open not yet reached)")
+    # Canonical shape: volume/spread_price columns are part of
+    # the contract — absent columns are not 0% coverage on an
+    # otherwise ok frame.
+    for col in ("volume", "spread_price"):
+        if col not in df.columns:
+            reasons.append(f"missing canonical column {col}")
+    if "source_bars" in df.columns:
+        sb = _clean_numeric(df["source_bars"])
+        if not sb.map(lambda v: pd.notna(v)
+                      and math.isfinite(v)
+                      and 1 <= v <= 100_000
+                      and v == int(v)).all():
+            reasons.append("impossible source_bars values")
     if len(idx) and idx.min() < (
             _EPOCH_FLOOR if idx.tz is not None
             else _EPOCH_FLOOR.tz_localize(None)):
@@ -512,11 +610,18 @@ def validate_frame(df: pd.DataFrame, tf: str) -> dict:
         # positive steps only.
         pos = diffs_min[diffs_min > 0]
         if len(pos) and (pos.min() < 0.9 * minutes
-                         or pos.median() > 1.5 * minutes
-                         or pos.median() < 0.9 * minutes):
+                         or pos.median() >= 1.1 * minutes
+                         or pos.median() <= 0.9 * minutes):
             reasons.append(
                 f"bar spacing (min {pos.min():g}min, median "
                 f"{pos.median():g}min) does not prove {tf}")
+    if minutes <= 60 and len(idx):
+        epoch_s = idx.asi8 // 1_000_000_000
+        if (epoch_s % int(minutes * 60) != 0).any():
+            reasons.append(
+                f"bar stamps off the {tf} grid (misaligned clock)")
+    elif minutes == 240 and len(idx) and (idx.minute != 0).any():
+        reasons.append("bar stamps off the H4 grid (not hour-aligned)")
     report["ohlc_violations"] = bad
     diffs = idx.to_series().diff().dt.total_seconds() / 60.0
     # Gaps inside the trading week (weekend gaps are the calendar,
@@ -610,10 +715,14 @@ def digits_from_price_strings(prices: list[str]) -> int:
     artifact, never assumed from the pair name."""
     digits = []
     for p in prices or []:
-        if not isinstance(p, str):
+        if type(p) is not str:
             continue
         s = p.strip()
-        if "." in s and s.replace(".", "", 1).lstrip("-").isdigit():
+        # ASCII digits only: str.isdigit() accepts Arabic-Indic
+        # and other Unicode digits no quote ever printed.
+        if "." in s and s.replace(".", "", 1).lstrip("+-") \
+                .isascii() and s.replace(".", "", 1) \
+                .lstrip("+-").isdigit():
             n = len(s.split(".")[1])
             if n <= 12:  # no real quote prints 5000 decimals
                 digits.append(n)
@@ -637,27 +746,62 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
     import json
     import zipfile
 
+    if type(path) not in (str, Path) and not isinstance(
+            path, Path):
+        raise ValueError(f"export_fx {path!r}: not a path")
     path = Path(path)
     zf = None
+
+    def _no_dup_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(
+                    f"export_fx {path}: duplicate manifest "
+                    f"key {key!r}")
+            obj[key] = value
+        return obj
+
+    # A manifest is a few KB of symbol records; a decompressed
+    # manifest beyond this is a zip bomb, refused on size
+    # before its bytes are read into memory.
+    _MANIFEST_CAP = 1_048_576
     try:
-        if path.is_dir():
+        if path.is_dir() and not path.is_symlink():
             # Extracted-directory form: a symlinked manifest or
             # member escapes the export directory (path
             # traversal by symlink) — refuse, never follow.
-            if (path / "manifest.json").is_symlink():
+            mpath = path / "manifest.json"
+            if mpath.is_symlink() or not mpath.is_file():
                 raise ValueError(
-                    f"export_fx {path}: manifest.json is a symlink")
+                    f"export_fx {path}: manifest.json is a symlink "
+                    f"or not a regular file")
+            if mpath.stat().st_size > _MANIFEST_CAP:
+                raise ValueError(
+                    f"export_fx {path}: manifest size exceeds "
+                    f"{_MANIFEST_CAP} bytes")
             manifest = json.loads(
-                (path / "manifest.json").read_text(encoding="utf-8-sig"))
+                mpath.read_text(encoding="utf-8-sig"),
+                object_pairs_hook=_no_dup_keys)
             names = [q.name for q in path.iterdir()]
         else:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(
+                    f"export_fx {path}: not a regular file")
             zf = zipfile.ZipFile(path)
             names = zf.namelist()
             dup = sorted({n for n in names if names.count(n) > 1})
             if dup:
                 raise ValueError(
                     f"export_fx {path}: duplicate zip members {dup}")
-            manifest = json.loads(zf.read("manifest.json"))
+            if zf.getinfo("manifest.json").file_size \
+                    > _MANIFEST_CAP:
+                raise ValueError(
+                    f"export_fx {path}: manifest size exceeds "
+                    f"{_MANIFEST_CAP} bytes")
+            manifest = json.loads(
+                zf.read("manifest.json"),
+                object_pairs_hook=_no_dup_keys)
     except ValueError:
         raise
     except Exception as exc:  # missing/bad manifest, bad zip
@@ -668,10 +812,12 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
         return ValueError(f"export_fx {path}: {msg}")
 
     if not isinstance(manifest, dict) \
-            or not isinstance(manifest.get("symbols"), dict):
+            or not isinstance(manifest.get("symbols"), dict) \
+            or len(manifest["symbols"]) > 128:
         raise _bad("manifest must be an object with a 'symbols' object")
 
     frames: dict[str, dict[str, pd.DataFrame]] = {}
+    consumed: set[str] = set()
     for canonical, entry in manifest["symbols"].items():
         if not isinstance(canonical, str) or not canonical \
                 or not isinstance(entry, dict):
@@ -696,10 +842,9 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 f"{canonical}: broker_symbol {broker!r} is "
                 f"{broker_canonical}, not {canonical}")
         point = entry.get("point")
-        if point is not None and (isinstance(point, bool)
-                                   or not isinstance(point, (int, float))
-                                   or not math.isfinite(point)
-                                   or not 1e-7 <= point <= 1.0):
+        if point is not None and (type(point) not in (int, float)
+                                   or not 1e-7 <= point <= 1.0
+                                   or not math.isfinite(point)):
             raise _bad(f"{canonical}: bad point {point!r}")
         digits = entry.get("digits")
         if digits is not None:
@@ -749,6 +894,7 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                 raise _bad(
                     f"{canonical} {tf}: duplicate members {matches}")
             name = matches[0]
+            consumed.add(name)
             # Member size is bounded by the manifest count
             # before any bytes are read: a decompression bomb
             # or a swapped giant file is refused on its size,
@@ -810,6 +956,14 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
                         f"{claimed!r} != member {key} bar {stamp}")
         if per_tf:
             frames[canonical] = per_tf
+    # An mt5-*.csv member the manifest never lists (another
+    # pair/TF riding in the archive) means archive and
+    # manifest disagree — neither is evidence.
+    unlisted = [n for n in names
+                if n.startswith("mt5-") and n.endswith(".csv")
+                and n not in consumed]
+    if unlisted:
+        raise _bad(f"unlisted member(s) {unlisted} not in manifest")
     return frames, manifest
 
 

@@ -456,10 +456,12 @@ def candles_to_frame(candles: Sequence[CandleLike],
             # Dropping most of the reply is a wrong series,
             # not off-grid corruption.
             return empty
-    # Duplicate stamps: divergent re-print dropped against the
-    # first print at that stamp; non-divergent keeps the last.
+    # Duplicate stamps (feed6b audit): a divergent pair is
+    # absent whole — keeping the first print kept the poison
+    # whenever it arrived first.  Non-divergent keeps the last.
     deduped = []
     anchor_ts, anchor_close = None, None
+    divergent_ts = set()
     for r in rows:
         if r["time"] != anchor_ts:
             anchor_ts, anchor_close = r["time"], r["close"]
@@ -468,8 +470,12 @@ def candles_to_frame(candles: Sequence[CandleLike],
         if abs(r["close"] - anchor_close) > max(
                 DIVERGENT_DUPLICATE_FLOOR,
                 DIVERGENT_DUPLICATE_FRACTION * abs(anchor_close)):
+            divergent_ts.add(r["time"])
             continue
         deduped[-1] = r
+    if divergent_ts:
+        deduped = [r for r in deduped
+                   if r["time"] not in divergent_ts]
     # Close continuity (MT5Feed parity, web4c): a lone bar
     # closing >50% from its neighbours (4000 -> 40000 as the
     # forming bar) is a corrupt/foreign print, not a market.

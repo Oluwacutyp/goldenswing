@@ -34,13 +34,20 @@ def test_per_tf_files_loaded_not_resampled(tmp_path):
     # One native file per TF, each with its OWN close values that
     # resampling could never reproduce (D1 close != last H1 close).
     import numpy as np
-    # Same span for every TF (loader-mechanics test, not TF spacing).
-    idx = pd.date_range("2024-10-01", "2024-11-10", periods=40, tz="UTC")
+    # Same span for every TF, each at its own real spacing
+    # (data6a: a file whose tape does not prove its TF label
+    # is missing data, never served under that label).
+    freqs = {"M1": "1min", "M5": "5min", "M15": "15min",
+             "M30": "30min", "H1": "1h", "H4": "4h", "D1": "1D",
+             "W1": "7D", "MN1": "MS"}
     for i, tf in enumerate(("M1", "M5", "M15", "M30", "H1", "H4",
                                  "D1", "W1", "MN1")):
+        idx = pd.date_range("2024-10-01", "2024-11-10",
+                            freq=freqs[tf], tz="UTC")
         df = pd.DataFrame(
             {"ts": idx, "open": 100.0, "high": 110.0, "low": 90.0,
-             "close": 100.0 + np.arange(40) * 0.01 + i * 0.5,
+             "close": 100.0 + (np.arange(len(idx)) % 50) * 0.01
+             + i * 0.5,
              "volume": 10.0})
         df.to_csv(tmp_path / f"MT5_XAUUSDm_{tf}_native.csv", index=False)
     frames, prov = load_native_frames(tmp_path)
@@ -91,8 +98,12 @@ def test_m1_proxy_labelled_approximation():
 def test_symbol_override_loads_that_symbols_files(tmp_path):
     # --symbol override: loader reads MT5_{symbol}_* files, and the
     # default (XAUUSDm) files do NOT satisfy a different symbol.
-    idx = pd.date_range("2024-10-01", "2024-11-10", periods=40, tz="UTC")
+    freqs = {"M1": "1min", "M5": "5min", "M15": "15min",
+             "M30": "30min", "H1": "1h", "H4": "4h", "D1": "1D",
+             "W1": "7D", "MN1": "MS"}
     for tf in ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"):
+        idx = pd.date_range("2024-10-01", "2024-11-10",
+                            freq=freqs[tf], tz="UTC")
         df = pd.DataFrame(
             {"ts": idx, "open": 100.0, "high": 110.0, "low": 90.0,
              "close": 100.0, "volume": 10.0})

@@ -13,9 +13,12 @@ be mislabelled as futures.
 """
 from __future__ import annotations
 
+import csv as _csv
 import datetime as _dt
 import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -119,29 +122,100 @@ def _drop_divergent_dupes(out: pd.DataFrame) -> pd.DataFrame:
 
 
 def _h1_spacing(df: pd.DataFrame) -> bool:
-    """True iff bar spacing proves H1: no sub-hour prints and
-    (with enough bars to judge) a median step of one hour. An
-    M1/D1 frame in an H1 cache/fetch is a granularity mismatch
-    served as requested, never H1 history."""
-    if len(df) < 2:
+    """True iff bar spacing proves H1: hour-aligned stamps, no
+    sub-hour prints and (with enough bars to judge) a median
+    step of one hour. An M1/D1 frame — or regular 54/90-minute
+    bars, or hourly bars stamped :30 — in an H1 cache/fetch is
+    a granularity mismatch served as requested, never H1
+    history."""
+    if len(df) < 2 or not isinstance(df.index, pd.DatetimeIndex):
+        return False
+    if (df.index.minute != 0).any() \
+            or (df.index.second != 0).any() \
+            or (df.index.microsecond != 0).any():
         return False
     diffs = df.index.to_series().diff().dropna().dt.total_seconds()
     if (diffs < 0.9 * 3600).any():
         return False
-    return len(df) < 10 or bool(diffs.median() <= 1.5 * 3600)
+    if len(df) < 10:
+        # Too few bars for a median: at least one adjacent
+        # pair must sit at the H1 step (a uniformly coarser
+        # tape proves a different granularity, not H1).
+        return bool(diffs.min() <= 1.1 * 3600)
+    return bool(0.9 * 3600 < diffs.median() < 1.1 * 3600)
+
+
+def _h1_bars(df: pd.DataFrame) -> pd.DataFrame:
+    """Hour-aligned bars only. Honest yfinance H1 tape carries
+    a handful of :30 stamps on early-close days (DX-Y.NYB:
+    20 of 11,891) — those session-boundary prints are absent
+    per bar, they do not nuke the whole H1 history; a frame
+    that is uniformly :30-shifted still fails _h1_spacing
+    on the empty remainder."""
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return df.iloc[0:0]
+    return df[(df.index.minute == 0) & (df.index.second == 0)
+              & (df.index.microsecond == 0)]
 
 
 def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
-    """Cache write that never follows a planted symlink: the
-    fetched bars are still returned by the caller, but a
-    symlinked cache path must not redirect the write onto an
-    unrelated file (e.g. the vendored feed)."""
-    if cache_path.is_symlink():
+    """Cache write that never writes through a planted link:
+    a symlinked cache path or parent must not redirect the
+    write onto an unrelated file (e.g. the vendored feed),
+    and a hardlinked cache path must not truncate its other
+    name. Unpredictable temp + atomic replace (modes/data
+    shape): replace breaks a hardlink instead of truncating
+    through it, and a partial write never replaces a complete
+    cache. The fetched bars are still returned by the caller."""
+    cache_path = Path(cache_path)
+    if cache_path.is_symlink() or cache_path.parent.is_symlink():
         logger.warning("refusing to write cache through symlink %s",
                        cache_path)
         return
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(cache_path)
+    if cache_path.is_symlink() or cache_path.parent.is_symlink():
+        logger.warning("refusing to write cache through symlink %s",
+                       cache_path)
+        return
+    fd, tmp = tempfile.mkstemp(dir=cache_path.parent,
+                               prefix=cache_path.name + ".",
+                               suffix=".tmp")
+    try:
+        os.close(fd)
+        df.to_csv(tmp)
+        if cache_path.is_symlink() \
+                or cache_path.parent.is_symlink():
+            os.unlink(tmp)
+            return
+        os.replace(tmp, cache_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
+    """Raw cache CSV (index_col=0), regular files only.
+
+    A FIFO/device cache path is absent, never a read that
+    blocks forever; a duplicate or case-variant duplicate
+    header (``open,Open``) is ambiguous tape — pandas would
+    mangle it to ``open.1`` and the loader would silently
+    serve the first print — so it raises for the caller to
+    fall through to fetch/fallback."""
+    cache_path = Path(cache_path)
+    if cache_path.is_symlink() or not cache_path.is_file():
+        raise ValueError(f"cache {cache_path} is not a regular file")
+    with cache_path.open(newline="", encoding="utf-8-sig",
+                         errors="replace") as fh:
+        header = next(_csv.reader(fh), [])
+    lowered = [str(c).lower() for c in header]
+    if len(set(lowered)) != len(lowered):
+        raise ValueError(
+            f"cache {cache_path}: duplicate columns {header}")
+    return pd.read_csv(cache_path, index_col=0)
 
 
 def clean_bars(df) -> pd.DataFrame:
@@ -168,10 +242,14 @@ def clean_bars(df) -> pd.DataFrame:
     out.index = _strict_times(df.index)
     # Per-bar clock band: one 2200/1970 print is absent, it does
     # not nuke the whole frame (sound_bars rejects the frame
-    # wholesale when any stamp is out of band).
+    # wholesale when any stamp is out of band). A bar whose
+    # open is still in the future cannot exist yet — poisoned
+    # cache / vendor clock skew is lookahead, absent per bar.
     out = out[out.index.notna()
               & (out.index >= pd.Timestamp("2000-01-01", tz="UTC"))
-              & (out.index <= _TIME_CEIL)].sort_index()
+              & (out.index <= _TIME_CEIL)
+              & (out.index <= pd.Timestamp.now(tz="UTC"))] \
+        .sort_index()
     for c in OHLCV:
         out[c] = _strict_numeric(out[c])
     out = _drop_divergent_dupes(out)
@@ -200,7 +278,8 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     out.index = _strict_times(out.index)
     out = out[out.index.notna()
               & (out.index >= _EPOCH_FLOOR)
-              & (out.index <= _TIME_CEIL)]
+              & (out.index <= _TIME_CEIL)
+              & (out.index <= pd.Timestamp.now(tz="UTC"))]
     for c in cols + (["volume"] if "volume" in out.columns else []):
         out[c] = _strict_numeric(out[c])
     o, h, l, cl = (out[c].to_numpy(dtype=float) for c in cols)
@@ -227,7 +306,7 @@ def _load_oanda_h1() -> pd.DataFrame:
     df.index = pd.to_datetime(df["ts"], utc=True)
     df = df.drop(columns=["ts"])
     df.columns = [str(c).lower() for c in df.columns]
-    df = clean_bars(df)
+    df = _h1_bars(clean_bars(df))
     if not _h1_spacing(df):
         raise RuntimeError(
             "vendored OANDA feed is not H1-spaced — refusing to "
@@ -247,7 +326,7 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
         raise RuntimeError("yfinance returned no GC=F data")
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = raw.columns.get_level_values(0)
-    df = clean_bars(raw.rename(columns=str.lower))
+    df = _h1_bars(clean_bars(raw.rename(columns=str.lower)))
     if not len(df) or not _h1_spacing(df):
         raise RuntimeError(
             "yfinance returned no sound H1-spaced GC=F bars")
@@ -269,14 +348,19 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
     "oanda_vendored") so a caller can tell spot bars from
     futures bars.  The OANDA data is never written into the GCF
     cache path."""
+    if type(refresh) is not bool:
+        # refresh="false" / 1 used to read as a fetch order.
+        raise ValueError(
+            f"refresh must be bool, got {refresh!r}")
     cache_path = Path(cache_path)
-    if cache_path.exists() and not cache_path.is_symlink() \
+    if cache_path.is_file() and not cache_path.is_symlink() \
             and not refresh:
         # A corrupt/wrong-shaped cache is not data: clean_bars
         # drops corrupt bars and an absent-shaped cache falls
         # through to fetch/fallback instead of being served.
+        # A FIFO/device path is absent, never a blocking read.
         try:
-            df = clean_bars(pd.read_csv(cache_path, index_col=0))
+            df = _h1_bars(clean_bars(_read_cache_csv(cache_path)))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("GC=F cache unusable (%s); refetching", exc)
             df = pd.DataFrame(columns=OHLCV)
@@ -307,6 +391,8 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
     """Fetch one symbol's 2y hourly series; None on any failure (the RS
     feature degrades gracefully — a missing peer is data, not an
     error)."""
+    if type(symbol) is not str or not symbol.strip():
+        return None  # junk/lying-subclass symbol is no peer
     try:
         import yfinance as yf
 
@@ -316,7 +402,7 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
-        df = clean_bars(raw.rename(columns=str.lower))
+        df = _h1_bars(clean_bars(raw.rename(columns=str.lower)))
         if len(df) == 0 or not _h1_spacing(df):
             return None
         _write_cache(df, Path(cache_path))
@@ -333,16 +419,23 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
 
     Returns None when unavailable — callers must treat that as "RS
     unavailable", never as zeros."""
-    symbol = PEER_SYMBOLS.get(name) if isinstance(name, str) else None
+    if type(refresh) is not bool:
+        raise ValueError(
+            f"refresh must be bool, got {refresh!r}")
+    # Exact plain name only: a lying str subclass whose upper()
+    # traverses ("../planted") must never name the cache file.
+    symbol = PEER_SYMBOLS.get(name) if type(name) is str else None
     if symbol is None:
         return None  # unknown peer is unavailable data, not a crash
     cache_path = REPO_ROOT / "data" / f"{name.upper()}_H1_2y.csv"
     cache_path = Path(cache_path)
-    if cache_path.exists() and not cache_path.is_symlink() \
+    if cache_path.is_file() and not cache_path.is_symlink() \
             and not refresh:
         try:
-            df = clean_bars(pd.read_csv(cache_path, index_col=0))
-            if len(df) > 100:
+            df = _h1_bars(clean_bars(_read_cache_csv(cache_path)))
+            # The cache filename claims H1; the contents must
+            # prove it (D1/M1/90-minute bars are not H1 peers).
+            if len(df) > 100 and _h1_spacing(df):
                 return df
         except Exception:
             pass
