@@ -88,7 +88,10 @@ ALTERNATES:
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -229,13 +232,39 @@ def _sub_setup(frame, m15_fvg: dict, direction: int,
     first entering the M15 FVG band; the sub-FVG (>= 0.1 ATR)
     must overlap the M15 FVG band.
     """
-    if frame is None or len(frame) < 2 * SWING_N + 5 or atr <= 0:
+    dir_v = _exact_direction(direction)
+    atr_v = _strict_num(atr)
+    fvg_s = _stored_dict(m15_fvg)
+    if frame is None or dir_v is None or atr_v is None \
+            or atr_v <= 0 or fvg_s is None:
         return None
-    top, bottom = float(m15_fvg["top"]), float(m15_fvg["bottom"])
-    n = len(frame)
-    h = frame["high"].to_numpy(dtype=float)
-    l = frame["low"].to_numpy(dtype=float)
-    c = frame["close"].to_numpy(dtype=float)
+    direction, atr = dir_v, atr_v
+    top = _strict_num(fvg_s.get("top"))
+    bottom = _strict_num(fvg_s.get("bottom"))
+    if top is None or bottom is None or top < bottom:
+        return None
+    try:
+        n = len(frame)
+        if n < 2 * SWING_N + 5:
+            return None
+        # Snapshot arrays read once (geo6b): masked/lying
+        # sub-TF frames fall back to the M15 limit, never
+        # crash or shift bars mid-search.
+        arrays = {}
+        for col in ("high", "low", "close"):
+            series = frame[col]
+            if getattr(series.dtype, "kind", "") not in "fiu" \
+                    or len(series) != n:
+                return None
+            arrays[col] = np.array(
+                series.to_numpy(dtype=float), dtype=float,
+                copy=True)
+        h, l, c = arrays["high"], arrays["low"], arrays["close"]
+        if not all(np.all(np.isfinite(a)) and np.all(a > 0)
+                   for a in (h, l, c)):
+            return None
+    except Exception:  # noqa: BLE001 - corrupt sub-TF frame
+        return None
     # First sub-TF bar whose range overlaps the M15 FVG band.
     entry_band = None
     for i in range(n):
@@ -244,13 +273,15 @@ def _sub_setup(frame, m15_fvg: dict, direction: int,
             break
     if entry_band is None:
         return None
-    window_end = min(n - 1, entry_band + SUB_CHOCH_MAX_BARS)
+    sub_bars_v = _strict_num(SUB_CHOCH_MAX_BARS)
+    sub_bars = int(sub_bars_v) if sub_bars_v is not None \
+        and sub_bars_v == int(sub_bars_v) \
+        and 1 <= sub_bars_v <= 6 else 6
+    window_end = min(n - 1, entry_band + sub_bars)
     for pos in range(entry_band, window_end + 1):
-        sub = frame.iloc[:pos + 1]
         try:
             highs, lows = find_swings(
-                sub["high"].to_numpy(dtype=float),
-                sub["low"].to_numpy(dtype=float), SWING_N)
+                h[:pos + 1], l[:pos + 1], SWING_N)
         except Exception:
             continue
         close = float(c[pos])
@@ -271,7 +302,8 @@ def _sub_setup(frame, m15_fvg: dict, direction: int,
                 stop_, sbottom = float(l[j - 2]), float(h[j])
             else:
                 continue
-            if stop_ - sbottom < SUB_FVG_MIN_ATR * atr:
+            if stop_ - sbottom < _cap_floor(
+                    SUB_FVG_MIN_ATR, 0.1, 5.0) * atr:
                 continue
             if stop_ < bottom or sbottom > top:
                 continue  # sub-FVG outside the M15 FVG band
@@ -311,12 +343,87 @@ def _nested_entry(m5_frame, m1_frame, m15_fvg: dict,
 # ---------------------------------------------------------------- entry
 
 def _strict_num(x) -> float | None:
-    """Finite float; bool/string/NaN/inf are not prices."""
-    if isinstance(x, (bool, np.bool_, str, bytes)) \
-            or not isinstance(x, (int, float, np.integer, np.floating)):
+    """Stored-value finite float (geo6b); bool/string/NaN/inf
+    are not prices, and a float subclass stored ATR 10
+    claiming 1000 must not stretch the no-chase distance —
+    base-class conversion judges the stored value, honest
+    numpy/Decimal/Fraction measure the same."""
+    if isinstance(x, (bool, np.bool_, str, bytes)):
         return None
-    v = float(x)
+    try:
+        if isinstance(x, float):
+            v = float.__float__(x)
+        elif isinstance(x, int):
+            v = float(int.__int__(x))
+        elif isinstance(x, np.floating):
+            v = np.floating.__float__(x)
+        elif isinstance(x, np.integer):
+            v = float(np.integer.__int__(x))
+        elif isinstance(x, Decimal):
+            v = Decimal.__float__(x)
+        elif isinstance(x, Fraction):
+            v = Fraction.__float__(x)
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
     return v if math.isfinite(v) else None
+
+
+def _exact_direction(value) -> int | None:
+    """Exact stored +/-1 (geo6b): int subclass stored 999
+    claiming +1 via __int__/__eq__ flipped the entry side."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, int):
+        stored = int.__int__(value)
+    elif isinstance(value, np.integer):
+        stored = np.integer.__int__(value)
+    else:
+        return None
+    return stored if stored in (1, -1) else None
+
+
+def _canonical_decision(value) -> str:
+    """STATE 4 decision from stored text (geo6b): stored
+    "missed" claiming "wait_retracement" via __eq__, and
+    respellings (zero-width/fullwidth/case/padding), bind as
+    the decision they store — never a market plan minted
+    from a do-not-chase verdict."""
+    if not isinstance(value, str):
+        return ""
+    folded = unicodedata.normalize("NFKC", str.__str__(value))
+    folded = "".join(ch for ch in folded
+                     if unicodedata.category(ch) != "Cf")
+    return folded.strip().lower()
+
+
+def _stored_dict(value) -> dict | None:
+    """Snapshot of a dict's stored items, read once (geo6b)."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {k: dict.__getitem__(value, k)
+                for k in dict.keys(value)}
+    except Exception:  # noqa: BLE001 - corrupt container
+        return None
+
+
+def _stored_items(value) -> list | None:
+    """Snapshot of a list/tuple's stored items (geo6b): an
+    iteration hook claiming a far opposite level over a
+    stored near one is judged on the stored items."""
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    return None
+
+
+def _cap_floor(value, canonical: float, hi: float) -> float:
+    out = _strict_num(value)
+    return out if out is not None and canonical <= out <= hi \
+        else canonical
 
 
 def _cap_ceiling(value, canonical: float) -> float:
@@ -342,12 +449,6 @@ def _invalidate(plan: EntryPlan, reason: str, log: str) -> EntryPlan:
     return plan
 
 
-def _zf(zone, name, default=None):
-    if isinstance(zone, dict):
-        return zone.get(name, default)
-    return getattr(zone, name, default)
-
-
 def evaluate_entry(frame_m15, *, confirmation, displacement,
                    sweep, direction: int, atr: float,
                    zone=None, opposite_levels=None,
@@ -371,33 +472,60 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     """
     plan = EntryPlan()
     atr_v = _strict_num(atr)
-    if isinstance(direction, (bool, np.bool_)) \
-            or not isinstance(direction, (int, np.integer)) \
-            or int(direction) not in (1, -1):
+    dir_v = _exact_direction(direction)
+    if dir_v is None:
         return _invalidate(plan, "no direction for entry",
                            "STATE 5: direction is not +/-1 — no entry")
-    direction = int(direction)
-    if frame_m15 is None or len(frame_m15) == 0 \
+    direction = dir_v
+    try:
+        n_bars = len(frame_m15) if frame_m15 is not None else 0
+    except Exception:  # noqa: BLE001 - hostile frame shape
+        n_bars = 0
+    if frame_m15 is None or n_bars == 0 \
             or atr_v is None or atr_v <= 0:
         plan.invalid_reason = "no bars for entry"
         plan.log = "STATE 5: no bars — no entry"
         return plan
     atr = atr_v
-    conf = confirmation or {}
-    conf_decision = conf.get("decision", "wait_structure") \
-        if isinstance(conf, dict) else getattr(
-            conf, "decision", "wait_structure")
-    conf_kind = conf.get("kind", "none") if isinstance(conf, dict) \
-        else getattr(conf, "kind", "none")
-    fvg = dict((conf.get("fvg") or {}) if isinstance(conf, dict)
-               else getattr(conf, "fvg", {}) or {})
-    choch_extreme = conf.get("choch_extreme") if isinstance(
-        conf, dict) else getattr(conf, "choch_extreme", None)
-    complex_pullback = bool((conf.get("flags") or [])
-                            and "complex_pullback" in
-                            (conf.get("flags") or [])) \
-        if isinstance(conf, dict) else bool(
-            "complex_pullback" in (getattr(conf, "flags", []) or []))
+    # Snapshot read-once (geo6b): confirmation dict judged on
+    # stored items, object attributes read exactly once into
+    # locals — a .get/property claiming "confirm" over a
+    # stored "missed", or flipping between reads, cannot mint
+    # a market plan from a do-not-chase verdict.
+    conf_s = _stored_dict(confirmation)
+    if conf_s is not None:
+        conf_decision_raw = conf_s.get("decision",
+                                       "wait_structure")
+        conf_kind_raw = conf_s.get("kind", "none")
+        fvg = _stored_dict(conf_s.get("fvg")) or {}
+        choch_extreme = conf_s.get("choch_extreme")
+        flags_raw = conf_s.get("flags")
+        bars_since_raw = conf_s.get("bars_since_choch", 0)
+        retraced_raw = conf_s.get("retraced", False)
+    elif confirmation is None:
+        conf_decision_raw, conf_kind_raw = "wait_structure", "none"
+        fvg, choch_extreme, flags_raw = {}, None, None
+        bars_since_raw, retraced_raw = 0, False
+    else:
+        conf_decision_raw = getattr(confirmation, "decision",
+                                    "wait_structure")
+        conf_kind_raw = getattr(confirmation, "kind", "none")
+        fvg = _stored_dict(getattr(confirmation, "fvg", None)) \
+            or {}
+        choch_extreme = getattr(confirmation, "choch_extreme",
+                                None)
+        flags_raw = getattr(confirmation, "flags", None)
+        bars_since_raw = getattr(confirmation,
+                                 "bars_since_choch", 0)
+        retraced_raw = getattr(confirmation, "retraced", False)
+    conf_decision = _canonical_decision(conf_decision_raw)
+    conf_kind = str.__str__(conf_kind_raw) \
+        if isinstance(conf_kind_raw, str) else "none"
+    flags_items = _stored_items(flags_raw)
+    complex_pullback = flags_items is not None and any(
+        isinstance(f, str)
+        and str.__str__(f) == "complex_pullback"
+        for f in flags_items)
     if conf_decision == "missed":
         plan.invalid_reason = "missed, price ran >1 ATR, no chase"
         plan.log = ("STATE 5: missed, price ran >1 ATR from FVG "
@@ -413,7 +541,10 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         plan.invalid_reason = "no FVG for entry"
         plan.log = "STATE 5: no FVG — no entry"
         return plan
-    last_close = _strict_num(frame_m15["close"].iloc[-1])
+    try:
+        last_close = _strict_num(frame_m15["close"].iloc[-1])
+    except Exception:  # noqa: BLE001 - corrupt frame shape
+        last_close = None
     if last_close is None or last_close <= 0:
         return _invalidate(plan, "corrupt last close",
                            "STATE 5: last close unreadable — no entry")
@@ -449,20 +580,16 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                                "— no entry")
     else:
         fvg_top = fvg_bottom = fvg_ce = last_close
-    bars_since = conf.get("bars_since_choch", 0) \
-        if isinstance(conf, dict) else getattr(
-            conf, "bars_since_choch", 0)
-    if isinstance(bars_since, (bool, np.bool_)) \
-            or not isinstance(bars_since, (int, np.integer)) \
-            or int(bars_since) < 0:
-        # String crashed, NaN/negative/float silently re-armed
-        # the market-confirm window (geo5b).
+    bars_since_v = _strict_num(bars_since_raw)
+    if bars_since_v is None or bars_since_v != int(bars_since_v) \
+            or bars_since_v < 0:
+        # String crashed, NaN/negative silently re-armed the
+        # market-confirm window (geo5b); a stored -5 claiming
+        # 1 via __int__ is judged stored (geo6b).
         return _invalidate(
             plan, "corrupt bars_since_choch",
             "STATE 5: bars since CHoCH unreadable — no entry")
-    bars_since = int(bars_since)
-    retraced_raw = conf.get("retraced", False) if isinstance(
-        conf, dict) else getattr(conf, "retraced", False)
+    bars_since = int(bars_since_v)
     # Exact True only: "false"/1 read truthy, suppressing the
     # market confirm and bypassing the no-chase retraced leg.
     retraced = retraced_raw is True
@@ -481,9 +608,15 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 "STATE 5: breakout edge already through the "
                 "last close — missed, no chase")
         plan.entry_type = "stop"
-        plan.entry_price = float(breakout_edge) + direction \
-            * STOP_EDGE_BUFFER_ATR * atr
-        plan.expiry_h1_bars = LIMIT_EXPIRY_H1_BARS
+        # Buffer re-judged as a ceiling (geo6b): a mutated
+        # buffer parks the stop-entry ATRs past the edge.
+        plan.entry_price = breakout_edge + direction \
+            * _cap_ceiling(STOP_EDGE_BUFFER_ATR, 0.1) * atr
+        expiry_v = _strict_num(LIMIT_EXPIRY_H1_BARS)
+        plan.expiry_h1_bars = int(expiry_v) \
+            if expiry_v is not None \
+            and expiry_v == int(expiry_v) \
+            and 1 <= expiry_v <= 1000 else 4
         plan.flags.append("breakout_stop_entry")
     elif conf_decision in ("confirm", "wait_retracement",
                            "complex_pullback"):
@@ -542,15 +675,20 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # Nested: the surgical stop is already buffered (sub-CHoCH
     # extreme +/- 0.25 ATR) — it replaces the HTF min/max SL as
     # the placed stop; the HTF SL stays the hard invalidation.
+    # SL buffer re-judged as a floor (geo6b): a shrunken
+    # buffer puts the stop inside the invalidation.
+    sl_buffer = _cap_floor(SL_BUFFER_ATR, 0.25, 5.0)
+    sweep_s = _stored_dict(sweep)
+    sweep_wick = sweep_s.get("wick") if sweep_s else None
     if plan.nested and plan.nested_extreme is not None:
         plan.stop = float(plan.nested_extreme) - direction \
-            * SL_BUFFER_ATR * atr
+            * sl_buffer * atr
         plan.flags.append("nested_tighter_sl")
         cands = []
     else:
         cands = []
-        if sweep and sweep.get("wick") is not None:
-            wick = _strict_num(sweep["wick"])
+        if sweep_wick is not None:
+            wick = _strict_num(sweep_wick)
             if wick is None or wick <= 0:
                 return _invalidate(plan, "corrupt sweep wick",
                                    "STATE 5: sweep wick unreadable "
@@ -566,16 +704,16 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                                    "unreadable — no entry")
             cands.append(choch_v)
         if breakout_edge is not None:
-            cands.append(float(breakout_edge))
+            cands.append(breakout_edge)
     if not cands and plan.stop is None:
         plan.invalid_reason = "no invalidation level for SL"
         plan.log = "STATE 5: no SL anchor — no entry"
         return plan
     if plan.stop is None:
         if direction > 0:
-            plan.stop = min(cands) - SL_BUFFER_ATR * atr
+            plan.stop = min(cands) - sl_buffer * atr
         else:
-            plan.stop = max(cands) + SL_BUFFER_ATR * atr
+            plan.stop = max(cands) + sl_buffer * atr
     if _strict_num(entry) is None or entry <= 0 \
             or _strict_num(plan.stop) is None or plan.stop <= 0:
         return _invalidate(plan, "corrupt entry/stop geometry",
@@ -589,12 +727,12 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             "STATE 5: SL sits ahead of entry — invalid, no entry")
     risk = signed_risk
     plan.risk_atr = risk / atr
-    if plan.risk_atr < SL_MIN_ATR:
+    if plan.risk_atr < _cap_floor(SL_MIN_ATR, 0.5, 5.0):
         plan.invalid_reason = "SL too tight, <0.5 ATR, invalid"
         plan.log = (f"STATE 5: SL too tight ({plan.risk_atr:.2f} "
                     "ATR < 0.5) — will get swept again, invalid")
         return plan
-    if plan.risk_atr > SL_MAX_ATR:
+    if plan.risk_atr > _cap_ceiling(SL_MAX_ATR, 3.0):
         plan.invalid_reason = "SL too wide, >3 ATR, invalid, skip"
         plan.log = (f"STATE 5: SL too wide ({plan.risk_atr:.2f} "
                     "ATR > 3.0) — R:R broken, invalid, skip")
@@ -602,7 +740,13 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # --- TP: TP1 +1R, TP2 +2R or opposite zone (closer), TP3
     # +3R or opposite zone. ---
     opp = None
-    for lv in (opposite_levels or []):
+    opp_items = _stored_items(opposite_levels)
+    if opp_items is None and opposite_levels is not None:
+        try:
+            opp_items = list(opposite_levels)[:10000]
+        except Exception:  # noqa: BLE001 - corrupt container
+            opp_items = []
+    for lv in (opp_items or []):
         lv_v = _strict_num(lv)
         if lv_v is None or lv_v <= 0:
             continue  # a corrupt level is absent, never coerced
@@ -634,35 +778,54 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         rr = plan.rr_tp2
         return _invalidate(
             plan,
-            "late confirm, R:R <2, skip" if late_confirm
+            "late confirm, R:R <2, skip" if late_confirm is True
             else "R:R <2, skip",
             f"STATE 5: R:R {rr:.2f} < 2 — skip"
-            + (" (late confirm)" if late_confirm else ""))
+            + (" (late confirm)" if late_confirm is True else ""))
     # --- Sizing multipliers (margin shield is runner-owned). ---
     mult = 1.0
-    tier = str(_zf(zone, "tier", "MAJOR") or "MAJOR")
+    zone_s = _stored_dict(zone)
+    if zone_s is not None:
+        tier_raw = zone_s.get("tier", "MAJOR")
+        zone_tf_raw = zone_s.get("tf", "?")
+        zone_level_raw = zone_s.get("level", 0.0)
+    elif zone is not None:
+        tier_raw = getattr(zone, "tier", "MAJOR")
+        zone_tf_raw = getattr(zone, "tf", "?")
+        zone_level_raw = getattr(zone, "level", 0.0)
+    else:
+        tier_raw, zone_tf_raw, zone_level_raw = "MAJOR", "?", 0.0
+    tier = str.__str__(tier_raw) \
+        if isinstance(tier_raw, str) else "MAJOR"
     if tier == "MINOR":
-        mult *= MINOR_SIZE_MULT
+        mult *= _cap_ceiling(MINOR_SIZE_MULT, 0.5)
         plan.flags.append("minor_half_size")
     if complex_pullback:
-        mult *= COMPLEX_SIZE_MULT
+        mult *= _cap_ceiling(COMPLEX_SIZE_MULT, 0.9)
         plan.flags.append("complex_pullback_minus_10pct")
-    if late_confirm:
-        mult *= LATE_CONFIRM_SIZE_MULT
+    if late_confirm is True:
+        mult *= _cap_ceiling(LATE_CONFIRM_SIZE_MULT, 0.5)
         plan.flags.append("late_confirm_half_size")
-    if risk_tier in TIER_SPECS:
-        mult = min(mult,
-                   float(TIER_SPECS[risk_tier]["size_mult"]))
-        plan.flags.append(f"risk_tier_{risk_tier.lower()}")
+    risk_tier_s = str.__str__(risk_tier) \
+        if isinstance(risk_tier, str) else None
+    if risk_tier_s in TIER_SPECS:
+        tier_mult = _strict_num(
+            TIER_SPECS[risk_tier_s]["size_mult"])
+        if tier_mult is not None and tier_mult > 0:
+            mult = min(mult, tier_mult)
+        plan.flags.append(f"risk_tier_{risk_tier_s.lower()}")
     smt = evaluate_smt(direction, dxy_frame=dxy_frame,
                        silver_frame=silver_frame)
     plan.smt = smt
     if smt["status"] == "fail":
-        mult *= SMT_FAIL_SIZE_MULT
+        mult *= _cap_ceiling(SMT_FAIL_SIZE_MULT, 0.8)
         plan.flags.append("smt_fail_minus_20pct")
     plan.size_mult = mult
-    if risk_amount is not None and risk > 0:
-        lots = float(risk_amount) / (risk * XAUUSD_OZ_PER_LOT) * mult
+    risk_amount_v = _strict_num(risk_amount)
+    equity_v = _strict_num(equity)
+    if risk_amount_v is not None and risk_amount_v > 0 \
+            and risk > 0:
+        lots = risk_amount_v / (risk * XAUUSD_OZ_PER_LOT) * mult
         if lots < 0.01:
             lots = 0.01
             plan.flags.append("lots_floored_0.01")
@@ -671,20 +834,21 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # 0.01 lots; the SL is invalidation and is NEVER shrunk
     # to fit a risk target.  Only runs when equity + target
     # risk are known; otherwise the floor logic is skipped.
-    if equity is not None and risk_amount is not None \
+    if equity_v is not None and risk_amount_v is not None \
             and risk > 0:
         decision = evaluate_min_lot(
-            sl_distance=risk, target_risk=float(risk_amount),
-            equity=float(equity), mode=mode,
-            free_margin=free_margin,
-            margin_required=margin_required,
+            sl_distance=risk, target_risk=risk_amount_v,
+            equity=equity_v, mode=mode,
+            free_margin=_strict_num(free_margin),
+            margin_required=_strict_num(margin_required),
             open_trades=open_trades)
         plan.min_lot = decision
         if decision["decision"] == "skip":
             return _invalidate(plan, decision["log"],
                                f"STATE 5: {decision['log']}")
-        if decision.get("lots") is not None:
-            plan.lots = float(decision["lots"])
+        decision_lots = _strict_num(decision.get("lots"))
+        if decision_lots is not None and decision_lots > 0:
+            plan.lots = decision_lots
             plan.flags.append("min_lot_floor")
         if decision.get("exceeds_halt_allowance"):
             plan.flags.append("min_lot_exceeds_halt_allowance")
@@ -694,19 +858,29 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     # --- Entry log: the full narrative. ---
     zone_txt = ""
     if zone is not None:
-        zone_txt = (f"{_zf(zone, 'tf', '?')} "
-                    f"{float(_zf(zone, 'level', 0.0)):.1f}")
+        zone_level_v = _strict_num(zone_level_raw)
+        zone_tf = str.__str__(zone_tf_raw) \
+            if isinstance(zone_tf_raw, str) else "?"
+        zone_txt = (f"{zone_tf} "
+                    f"{zone_level_v if zone_level_v is not None else 0.0:.1f}")
     sweep_txt = ""
-    if sweep and sweep.get("wick") is not None:
-        sweep_txt = f"sweep {float(sweep['wick']):.1f}"
-    disp = displacement or {}
+    sweep_wick_v = _strict_num(sweep_wick)
+    if sweep_wick_v is not None:
+        sweep_txt = f"sweep {sweep_wick_v:.1f}"
+    disp_s = _stored_dict(displacement)
     disp_txt = ""
-    if isinstance(disp, dict) and disp.get("strength"):
-        disp_txt = (f"displacement {disp.get('strength')} "
-                    f"{float(disp.get('move_atr', 0.0)):.1f} ATR")
-    elif hasattr(disp, "strength"):
-        disp_txt = (f"displacement {disp.strength} "
-                    f"{float(disp.move_atr):.1f} ATR")
+    if disp_s is not None:
+        strength_raw = disp_s.get("strength")
+        move_v = _strict_num(disp_s.get("move_atr", 0.0))
+    elif displacement is not None:
+        strength_raw = getattr(displacement, "strength", None)
+        move_v = _strict_num(
+            getattr(displacement, "move_atr", 0.0))
+    else:
+        strength_raw, move_v = None, None
+    if isinstance(strength_raw, str) and strength_raw:
+        disp_txt = (f"displacement {str.__str__(strength_raw)} "
+                    f"{move_v if move_v is not None else 0.0:.1f} ATR")
     nested_txt = ""
     if plan.nested:
         nested_txt = (f"nested: M15 FVG {fvg_bottom:.1f}-"
@@ -720,12 +894,12 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         f"{disp_txt} -> {conf_kind.upper()}+FVG "
         f"{fvg_bottom:.1f}-{fvg_top:.1f} -> entry "
         f"{plan.entry_type} {entry:.1f} -> SL {plan.stop:.1f} "
-        f"(sweep extreme + {SL_BUFFER_ATR} ATR buffer) -> "
+        f"(sweep extreme + {sl_buffer} ATR buffer) -> "
         f"TP1 {tp1:.1f} / TP2 {tp2:.1f} / TP3 {tp3:.1f} -> "
         f"R:R {plan.rr_tp2:.1f} -> score_adj "
         f"{float(smt.get('score_adj', 0.0)):+.0f} SMT "
         f"{smt['status']} -> size_mult {mult:.2f} "
-        + ("late confirm, 0.5x size" if late_confirm else "")
+        + ("late confirm, 0.5x size" if late_confirm is True else "")
         + (f"lots {plan.lots}" if plan.lots is not None else "")
         + (f" -> {nested_txt}" if nested_txt else ""))
     return plan

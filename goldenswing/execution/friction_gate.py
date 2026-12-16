@@ -41,6 +41,7 @@ from __future__ import annotations
 import math
 import numbers
 from dataclasses import dataclass
+from fractions import Fraction
 
 # The owner's bound: refusal is STRICTLY above 0.10 — a ratio of
 # exactly 0.10 passes.
@@ -84,39 +85,70 @@ class FrictionAssessment:
         # .refused.  A pass must carry consistent measurements
         # inside the bound; anything else is a refusal.  A
         # refusal's journaled fields are finite-or-absent.
+        # Exact type only (geo6): a subclass with a flipping
+        # refused property validated as a refusal and read as
+        # a pass.  Fields normalize from the stored dict —
+        # stored values, never claimed ones.
+        if type(self) is not FrictionAssessment:
+            raise TypeError(
+                "FrictionAssessment is exact-type: a subclass "
+                "verdict is not a gate reading")
+        stored = object.__getattribute__(self, "__dict__")
         for name in ("spread_price", "stop_distance", "ratio"):
-            v = _finite(getattr(self, name))
-            object.__setattr__(self, name, v)
-        if not isinstance(self.detail, str):
-            object.__setattr__(self, "detail", "")
-        object.__setattr__(self, "detail", self.detail[:500])
-        if self.refused is True:
-            return
-        spread, stop, ratio = (self.spread_price,
-                               self.stop_distance, self.ratio)
-        # Epsilon floors too (order4a): a forged spread 1e-6 /
-        # stop 1e-5 at ratio 0.10 was internally consistent and
-        # passed — both legs below the 1e-4 price floor (the
-        # executor's _PRICE_MIN; below one gold point) are
-        # quote-precision junk, never a measured cost.
-        ok = self.refused is False and spread is not None \
-            and stop is not None and ratio is not None \
-            and spread > _PASS_SPREAD_FLOOR \
-            and stop > _PASS_FLOOR \
-            and spread <= 5e6 and stop <= 5e6 \
-            and 0 < ratio <= FRICTION_RATIO_LIMIT \
-            and abs(ratio - spread / stop) <= 1e-6 * max(1.0, ratio)
-        if not ok:
-            object.__setattr__(self, "refused", True)
-            if not self.detail:
-                object.__setattr__(
-                    self, "detail",
-                    "friction gate: inconsistent/forged assessment "
-                    "— fail closed, no order")
+            stored[name] = _finite(stored.get(name))
+        detail = stored.get("detail")
+        stored["detail"] = str.__str__(detail)[:500] \
+            if isinstance(detail, str) else ""
+        if stored.get("refused") is not True \
+                and not _pass_consistent(stored):
+            stored["refused"] = True
+            if not stored["detail"]:
+                stored["detail"] = (
+                    "friction gate: inconsistent/forged "
+                    "assessment — fail closed, no order")
+
+    def __getattribute__(self, name):
+        # Verdict reads as stored + consistent (geo6): mutating
+        # refused to False (or one measurement into
+        # inconsistency) after construction never reads as a
+        # pass; measurements read as plain stored floats.
+        if name in ("refused", "spread_price", "stop_distance",
+                    "ratio", "detail"):
+            stored = object.__getattribute__(self, "__dict__")
+            if name == "refused":
+                return stored.get("refused") is not False \
+                    or not _pass_consistent(stored)
+            if name == "detail":
+                detail = stored.get("detail")
+                return str.__str__(detail)[:500] \
+                    if isinstance(detail, str) else ""
+            return _finite(stored.get(name))
+        return object.__getattribute__(self, name)
 
     @property
     def reason_code(self) -> str | None:
         return FRICTION_REASON_CODE if self.refused else None
+
+
+def _pass_consistent(stored: dict) -> bool:
+    """A stored pass carries consistent measurements inside
+    the bound, above the epsilon floors (order4a: a forged
+    spread 1e-6 / stop 1e-5 at ratio 0.10 passed on ratio
+    alone).  Geo6: the tolerance window is float noise only —
+    a true ratio above 0.10 with a claimed ratio inside the
+    old 1e-6 window is a refusal."""
+    spread = _finite(stored.get("spread_price"))
+    stop = _finite(stored.get("stop_distance"))
+    ratio = _finite(stored.get("ratio"))
+    return stored.get("refused") is False \
+        and spread is not None and stop is not None \
+        and ratio is not None \
+        and spread > _PASS_SPREAD_FLOOR \
+        and stop > _PASS_FLOOR \
+        and spread <= 5e6 and stop <= 5e6 \
+        and spread <= stop * FRICTION_RATIO_LIMIT * (1 + 1e-12) \
+        and 0 < ratio <= FRICTION_RATIO_LIMIT \
+        and abs(ratio - spread / stop) <= 1e-12 * max(1.0, ratio)
 
 
 def _finite(value) -> float | None:
@@ -128,22 +160,41 @@ def _finite(value) -> float | None:
     2026-12-13: entry=True/stop=0.5/spread=0.01 passed the gate).
     Geo5: only a real number counts — Decimal and a hostile
     ``__float__`` object passed here while every sibling gate
-    refused them; the hostile hook is never invoked."""
+    refused them; the hostile hook is never invoked.  Geo6:
+    judged on the STORED value — a float/int/Fraction/numpy
+    subclass claiming a tame spread while storing a wide one
+    converts through the base class; a custom ``numbers.Real``
+    registration has no stored value and is refused."""
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
     try:
-        out = float(value)
-    except Exception:  # noqa: BLE001 - hostile __float__
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        else:
+            out = None
+            for base in type(value).__mro__[1:]:
+                if base.__module__ == "numpy" \
+                        and base.__name__ == "generic":
+                    out = base.__dict__["__float__"](value)
+                    break
+            if out is None:
+                return None
+    except Exception:  # noqa: BLE001 - hostile conversion
         return None
     return out if math.isfinite(out) else None
 
 
 def _safe_repr(value) -> str:
-    try:
+    # Exact plain types only (geo6): a subclass repr claims
+    # whatever it wants journaled; name the type instead.
+    if type(value) in (int, float, str, bool, type(None)):
         return repr(value)[:80]
-    except Exception:  # noqa: BLE001 - hostile __repr__
-        return f"<{type(value).__name__}>"
+    return f"<{type(value).__name__}>"
 
 
 def assess_entry_friction(*, entry, stop, spread_price=None,

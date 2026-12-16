@@ -19,7 +19,10 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
+import stat
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -39,10 +42,52 @@ VARIANTS = {"current_0.50_1.00": (0.50, 1.00),
             "tight_inv_0.75_1.00": (0.75, 1.00),
             "tight_tgt_0.50_1.50": (0.50, 1.50),
             "tight_both_0.60_1.25": (0.60, 1.25)}
+#: The predeclared table, frozen: a mutated/respelled/
+#: duplicated variant id or loosened floor at runtime mints
+#: no verdict — main refuses (geo6c).
+_DECLARED_VARIANTS = dict(VARIANTS)
 
 
 
 from math import isfinite as _isfinite
+
+
+def _stored_seq(v, limit=1000000):
+    """Stored items of a list/tuple (geo6c): a lying list
+    subclass claimed expectancy rows over stored ones."""
+    if isinstance(v, list):
+        get, n = list.__getitem__, list.__len__(v)
+    elif isinstance(v, tuple):
+        get, n = tuple.__getitem__, tuple.__len__(v)
+    else:
+        return None
+    return [get(v, i) for i in range(min(n, limit))]
+
+
+def _fin(x):
+    """Finite float or None; bool/str/Decimal/masked never
+    coerced, subclasses read STORED (geo6c: a float subclass
+    stored 0.6 claiming 9.9 passed every floor), exact
+    Fraction is honest arithmetic."""
+    if isinstance(x, bool):
+        return None
+    try:
+        if isinstance(x, float):
+            v = float.__float__(x)
+        elif isinstance(x, int):
+            v = float(int.__int__(x))
+        elif type(x) is Fraction:
+            v = x.numerator / x.denominator
+        elif type(x) in (np.float16, np.float32, np.float64,
+                         np.int8, np.int16, np.int32, np.int64,
+                         np.uint8, np.uint16, np.uint32,
+                         np.uint64):
+            v = float(x.item())
+        else:
+            return None
+    except Exception:  # noqa: BLE001 — overflow/hostile shape
+        return None
+    return v if _isfinite(v) else None
 
 
 def _finite_rs(rs):
@@ -53,19 +98,18 @@ def _finite_rs(rs):
     counted, never silently vanished from the denominator story.
     """
     clean, nonfinite, censored = [], 0, 0
-    for r in rs or []:
+    items = _stored_seq(rs) if rs is not None else []
+    if items is None:
+        try:
+            items = list(rs)
+        except Exception:  # noqa: BLE001 — unreadable stream
+            return [], 1, 0
+    for r in items:
         if r is None:
             censored += 1
             continue
-        if isinstance(r, (bool, str)) or type(r).__name__ == "bool_":
-            nonfinite += 1
-            continue
-        try:
-            v = float(r)
-        except (TypeError, ValueError):
-            nonfinite += 1
-            continue
-        if not _isfinite(v) or abs(v) > 1e6:
+        v = _fin(r)
+        if v is None or abs(v) > 1e6:
             # |R|>1e6 is corrupt, not expectancy; it also
             # overflowed total/PF to inf in JSON reports.
             nonfinite += 1
@@ -74,31 +118,38 @@ def _finite_rs(rs):
     return clean, nonfinite, censored
 
 
-def _fin(x):
-    """Finite float or None; bool/str never coerced."""
-    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
-        return None
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return None
-    return v if _isfinite(v) else None
-
-
 def _dir_ok(d):
-    return type(d).__name__ in ("int", "int64", "int32") and int(d) in (1, -1)
+    # Exact types only (geo6c): a class NAMED int64 with a
+    # lying __int__ passed the type-name check.
+    if isinstance(d, bool):
+        return False
+    if isinstance(d, int):
+        return int.__int__(d) in (1, -1)
+    return type(d) in (np.int32, np.int64) and int(d.item()) in (1, -1)
 
 
 def _idx_ok(i, n):
-    return (type(i).__name__ in ("int", "int64", "int32")
-            and 0 <= int(i) < n)
+    if isinstance(i, bool):
+        return False
+    if isinstance(i, int):
+        v = int.__int__(i)
+    elif type(i) in (np.int32, np.int64):
+        v = int(i.item())
+    else:
+        return False
+    return 0 <= v < n
 
 def _summ(rs):
     rs, _nf, _cen = _finite_rs(rs)
     if not rs:
-        return {"n": 0, "nonfinite": _nf, "censored": _cen}
+        return {"n": 0, "nonfinite": _nf, "censored": _cen,
+                "thin": True}
     h = len(rs) // 2
-    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp_r": round(float(np.mean(rs)), 4),
+    # Thin samples are named, never minted as a verdict
+    # (geo6c): n=1 expectancy is one trade, not evidence.
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,
+            "thin": len(rs) < 30,
+            "exp_r": round(float(np.mean(rs)), 4),
             "total_r": round(float(np.sum(rs)), 2),
             "h1": round(float(np.mean(rs[:h])), 4) if h else None,
             "h2": round(float(np.mean(rs[h:])), 4) if h else None}
@@ -108,26 +159,98 @@ def _summ(rs):
 def _select_rows(rows, inv_f, tgt_f=1.00):
     """Rows passing inv/tgt/friction floors.  None/NaN/inf in any
     of inv_x/tgt_x/fric FAILS the floor -- unknown geometry never
-    passes a floor by absence."""
+    passes a floor by absence.
+
+    Geo6c: rows/dicts read stored, negative friction and
+    absurd ATR multiples are corrupt (fric=-5 passed <=0.10),
+    and floors below the declared measurement envelope
+    (inv >= 0.30 invariant, tgt >= 0.80 loosest declared
+    variant) select nothing — a mutated floor mints no pass."""
+    inv_f, tgt_f = _fin(inv_f), _fin(tgt_f)
+    if inv_f is None or tgt_f is None \
+            or not 0.30 <= inv_f <= 10.0 \
+            or not 0.80 <= tgt_f <= 10.0:
+        return []
+    items = _stored_seq(rows) if rows is not None else []
+    if items is None:
+        return []
     out = []
-    for r in rows or []:
-        inv_x, tgt_x, fric = (_fin(r.get("inv_x")), _fin(r.get("tgt_x")),
-                              _fin(r.get("fric")))
+    for r in items:
+        if not isinstance(r, dict):
+            continue
+        fields = dict(list(dict.items(r))[:64])
+        inv_x, tgt_x, fric = (_fin(fields.get("inv_x")),
+                              _fin(fields.get("tgt_x")),
+                              _fin(fields.get("fric")))
         if inv_x is None or tgt_x is None or fric is None:
+            continue
+        if not (0.0 <= fric and inv_x <= 1000.0
+                and tgt_x <= 1000.0):
             continue
         if inv_x >= inv_f and tgt_x >= tgt_f and fric <= 0.10:
             out.append(r)
     return out
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
+def _out_refused(out: str) -> bool:
+    """--out write-through guard, checked before compute:
+    symlink file, symlinked parent, FIFO/device/directory,
+    and HARDLINK (nlink>1: write_text truncates the victim
+    sharing the inode) all refuse (geo6c)."""
+    path = Path(out)
+    try:
+        if path.is_symlink():
+            return True
+        parent = path.parent
+        if parent != Path(".") and parent.resolve() != \
+                Path(os.path.abspath(parent)):
+            return True
+        st = path.stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return not stat.S_ISREG(st.st_mode) or st.st_nlink > 1
+
+
+def _write_out(out: str, text: str) -> bool:
+    """Write via fd with O_NOFOLLOW and an nlink check on
+    the OPEN file, so a swap between guard and write cannot
+    redirect the truncation (geo6c TOCTOU)."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(out, flags, 0o644)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, text.encode())
+        return True
+    finally:
+        os.close(fd)
+
+
+def main(argv=None) -> int:
+    # allow_abbrev off (geo6c): "--o" silently meant --out;
+    # junk argv returns 2, never runs the measurement.
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--out", default="")
-    args = ap.parse_args()
-    if args.out and (Path(args.out).is_symlink()
-                     or (Path(args.out).exists() and not Path(args.out).is_file())):
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if args.out and _out_refused(args.out):
         # Refuse before compute: write_text would follow the link
         # and overwrite the victim after a long measurement.
-        print(f"--out {args.out} is a symlink/directory — refusing")
+        print(f"--out {args.out} is a symlink/hardlink/directory"
+              " — refusing")
+        return 2
+    variants = dict(list(dict.items(VARIANTS))[:64]) \
+        if isinstance(VARIANTS, dict) else {}
+    if variants != _DECLARED_VARIANTS:
+        print("variant table differs from predeclared — refusing")
         return 2
     raw = {tf: obd.load(tf) for tf in ("M5", "M15", "H1", "H4", "D1")}
     frames = {tf: df.set_index(pd.DatetimeIndex(df["time"]))
@@ -137,7 +260,11 @@ def main() -> int:
         states[tf] = MarketReader().read(frames[tf])
     rows = []
     errors = {}
+    seen_specs = set()
     for spec in PLAYBOOK_REGISTRY:
+        if spec.name in seen_specs:
+            continue  # duplicate registry id double-counts
+        seen_specs.add(spec.name)
         pb = spec.playbook_class()
         if hasattr(pb, "set_frames"):
             params = inspect.signature(pb.set_frames).parameters
@@ -168,39 +295,62 @@ def main() -> int:
                 ok_ctx, _ = pb.check_context(c, ctx)
             except Exception:  # noqa: BLE001
                 ok_ctx = False
-            if not (ok_ctx and c.base_score >= pb.live_threshold):
+            # Snapshot candidate scalars ONCE, strict stored
+            # values (geo6c): flipping properties / lying
+            # subclasses were validated sane and measured
+            # inverted; string/bool scores never pass.
+            base_score = _fin(c.base_score)
+            threshold = _fin(pb.live_threshold)
+            if not (ok_ctx and base_score is not None
+                    and threshold is not None
+                    and base_score >= threshold):
                 continue
-            entry = sig.entry_ref or (
-                sum(sig.entry_zone) / 2.0 if sig.entry_zone else 0.0)
+            entry_ref = _fin(sig.entry_ref)
+            zone = _stored_seq(sig.entry_zone, 2) \
+                if sig.entry_zone else None
+            zone_vals = [_fin(z) for z in zone] if zone else []
+            entry = entry_ref if entry_ref else (
+                sum(zone_vals) / 2.0
+                if len(zone_vals) == 2
+                and all(z is not None for z in zone_vals)
+                else 0.0)
             atr = _fin(sig.atr) or 0.0
+            direction = sig.direction
+            invalidation = _fin(sig.invalidation)
             if (_fin(entry) is None or not float(entry) > 0
-                    or not atr > 0 or not _dir_ok(sig.direction)
-                    or _fin(sig.invalidation) is None):
+                    or not atr > 0 or not _dir_ok(direction)
+                    or invalidation is None):
                 continue
             entry = float(entry)
-            d = int(sig.direction)
-            inv_x = (entry - sig.invalidation) * d / atr
-            tgts = [float(t) for t in (sig.targets or [])
-                    if _fin(t) is not None]
+            d = int(direction.item()) \
+                if type(direction) in (np.int32, np.int64) \
+                else int.__int__(direction)
+            inv_x = (entry - invalidation) * d / atr
+            raw_targets = _stored_seq(sig.targets) \
+                if sig.targets else []
+            tgts = [_fin(t) for t in raw_targets or []]
+            tgts = [t for t in tgts if t is not None]
             ahead = sorted((t - entry) * d for t in tgts
                             if (t - entry) * d > 0)
             tgt_x = ahead[0] / atr if ahead else None
             first_x = ((tgts[0] - entry) * d / atr) if tgts else None
-            stop = sig.broker_stop or sig.invalidation
-            fric = (SPREAD / abs(entry - float(stop))
-                    if _fin(stop) is not None and entry != float(stop)
-                    else None)
-            risk = abs(entry - sig.invalidation)
+            stop = _fin(sig.broker_stop) or invalidation
+            fric = (SPREAD / abs(entry - stop)
+                    if entry != stop else None)
+            risk = abs(entry - invalidation)
             gaps = ([(ahead[i + 1] - ahead[i]) / risk
                      for i in range(len(ahead) - 1)]
                     if risk > 0 and len(ahead) > 1 else [])
-            rows.append({"pb": spec.name, "r": c.r_net,
+            r_net = c.r_net
+            rows.append({"pb": spec.name,
+                         "r": _fin(r_net)
+                         if r_net is not None else None,
                          "inv_x": inv_x, "tgt_x": tgt_x,
                          "first_x": first_x, "fric": fric,
                          "min_gap_r": min(gaps) if gaps else None})
         print(spec.name, len(rows), flush=True)
     out = {"population": len(rows), "errors": errors, "variants": {}}
-    for name, (inv_f, tgt_f) in VARIANTS.items():
+    for name, (inv_f, tgt_f) in variants.items():
         sel = [r["r"] for r in _select_rows(rows, inv_f, tgt_f)]
         out["variants"][name] = _summ(sel)
     base = _select_rows(rows, 0.50, 1.00)
@@ -242,9 +392,11 @@ def main() -> int:
     for r in disc:
         out["first_vs_nearest"]["by_pb"][r["pb"]] = (
             out["first_vs_nearest"]["by_pb"].get(r["pb"], 0) + 1)
-    print(json.dumps(out, indent=2, allow_nan=False))
-    if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=2, allow_nan=False))
+    text = json.dumps(out, indent=2, allow_nan=False)
+    print(text)
+    if args.out and not _write_out(args.out, text):
+        print(f"--out {args.out} write refused")
+        return 2
     return 0
 
 

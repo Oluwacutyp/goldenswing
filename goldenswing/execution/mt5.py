@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 from decimal import ROUND_FLOOR, Decimal
+from fractions import Fraction
 
 from .executor import (
     AccountState,
@@ -462,11 +463,82 @@ _PRICE_MIN = 1e-4
 _PRICE_MAX = 1e7
 
 
-def _envelope_price(value) -> float | None:
-    if isinstance(value, bool) or not _finite_positive(value):
+def _chase_num(value) -> float | None:
+    """Stored-value number for chase arithmetic (geo6b).
+
+    ``float(value)`` invokes a subclass ``__float__`` hook: a
+    float subclass stored 3800 claiming 3700 read at-level and
+    market-filled a 100-point chase, a stored ATR 10 claiming
+    1000 stretched the cap to fiction.  Base-class conversion
+    reads the STORED double/int/Decimal/Fraction/numpy scalar;
+    honest numpy/Decimal/Fraction producers measure the same,
+    bool/string/junk are corrupt, never coerced."""
+    if isinstance(value, (bool, str, bytes)):
         return None
-    out = float(value)
-    return out if _PRICE_MIN <= out <= _PRICE_MAX else None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, Decimal):
+            out = Decimal.__float__(value)
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        else:
+            import numpy as np
+
+            if isinstance(value, np.floating):
+                out = np.floating.__float__(value)
+            elif isinstance(value, np.integer) \
+                    and not isinstance(value, np.bool_):
+                out = float(np.integer.__int__(value))
+            else:
+                return None
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _chase_direction(value) -> int | None:
+    """Exact stored +/-1 (geo6b): an int subclass stored 999
+    whose ``__int__``/``__eq__`` claim +1 flipped the chase
+    side; ``int(value)`` judged the claim, not the stored
+    direction.  Honest numpy integers measure the same."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        stored = int.__int__(value)
+    else:
+        try:
+            import numpy as np
+        except Exception:  # noqa: BLE001 - no numpy, no claim
+            return None
+        if not isinstance(value, np.integer) \
+                or isinstance(value, np.bool_):
+            return None
+        stored = np.integer.__int__(value)
+    return stored if stored in (1, -1) else None
+
+
+def _stored_dict(value) -> dict | None:
+    """Snapshot of a dict's STORED items, read once (geo6b):
+    a dict subclass whose ``.get`` claims a sane zone/profile
+    (or flips between the envelope check and the geometry
+    read) is judged on what it actually holds; respelled
+    duplicate keys never override the exact stored key."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {k: dict.__getitem__(value, k)
+                for k in dict.keys(value)}
+    except Exception:  # noqa: BLE001 - corrupt container
+        return None
+
+
+def _envelope_price(value) -> float | None:
+    out = _chase_num(value)
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
 
 
 def _bounded_cap(value, canonical: float) -> float:
@@ -477,9 +549,9 @@ def _bounded_cap(value, canonical: float) -> float:
     canonical cap instead of licensing the chase it exists to
     refuse (mutated ``_AT_LEVEL_ATR=inf`` read every price as
     at-level and marketed unlimited past the POI)."""
-    if isinstance(value, bool) or not _finite_positive(value):
+    out = _chase_num(value)
+    if out is None or out <= 0:
         return canonical
-    out = float(value)
     return min(out, canonical)
 
 
@@ -495,20 +567,28 @@ def _atr_measurable(atr, price, entry_ref) -> float | None:
     epsilon) measures nothing: both stretch/shrink the cap to
     fiction, so both read unmeasurable."""
     out = _envelope_price(atr)
-    if out is None:
+    price_v, entry_v = _chase_num(price), _chase_num(entry_ref)
+    if out is None or price_v is None or entry_v is None:
         return None
-    anchor = max(float(price), float(entry_ref))
+    anchor = max(price_v, entry_v)
     return out if anchor * 1e-5 < out <= anchor * 0.5 else None
 
 
 def _chase_capped(direction, price, entry_ref, atr) -> bool:
-    # Fail CLOSED (geo4b): unmeasurable ATR means the cap cannot
-    # be proven un-breached, so a past-entry market intent rests
-    # as a retest limit instead of chasing unlimited.
-    measurable = _atr_measurable(atr, price, entry_ref)
+    # Fail CLOSED (geo4b/geo6b): unmeasurable ATR — or a lying
+    # direction/price/entry_ref judged on its stored value —
+    # means the cap cannot be proven un-breached, so a
+    # past-entry market intent rests as a retest limit instead
+    # of chasing unlimited.  Total: junk inputs cap, never
+    # crash or flip side.
+    dir_v = _chase_direction(direction)
+    price_v, entry_v = _chase_num(price), _chase_num(entry_ref)
+    if dir_v is None or price_v is None or entry_v is None:
+        return True
+    measurable = _atr_measurable(atr, price_v, entry_v)
     if measurable is None:
-        return direction * (float(price) - float(entry_ref)) > 0
-    return direction * (float(price) - float(entry_ref)) \
+        return dir_v * (price_v - entry_v) > 0
+    return dir_v * (price_v - entry_v) \
         > _bounded_cap(_MARKET_CHASE_CAP_ATR, 0.50) * measurable
 
 
@@ -575,48 +655,47 @@ def select_order_type(*, direction: int, price: float,
     The zone-failed INVALID verdict binds both families: when the
     premise is gone, no thesis resurrects it.
     """
-    # Exact direction VALUE (geo5b): an int subclass whose
-    # __eq__ claims +/-1 while carrying 999 flipped the chase
-    # side in the QM bucket and marketed past the level.
-    if isinstance(direction, bool) \
-            or not isinstance(direction, int) \
-            or int(direction) not in (1, -1) \
-            or _envelope_price(price) is None:
+    # Stored-value snapshot, read once (geo6b): direction,
+    # price, intent, skip declaration and entry_ref are judged
+    # on what they STORE, never a subclass hook's claim — a
+    # stored-3800 price claiming at-level, a stored-999
+    # direction claiming +1, a stored-junk intent claiming
+    # "market" each marketed past the level on the claim.
+    # Respelled intent ("market\u200b", fullwidth, case) is
+    # corrupt, never canonicalized into a market thesis.
+    dir_v = _chase_direction(direction)
+    price_v = _envelope_price(price)
+    if dir_v is None or price_v is None:
         return ("invalid", 0.0,
                 (f"degenerate selection inputs: direction "
                  f"{direction!r}, price {price!r}"))
-    direction = int(direction)
-    price = float(price)
-    if intent_family not in (None, "market", "limit"):
-        return ("invalid", 0.0,
-                (f"corrupt execution intent {intent_family!r}: "
-                 "thesis unmeasurable — no order selected blind"))
+    direction, price = dir_v, price_v
+    if intent_family is not None:
+        intent_family = str.__str__(intent_family) \
+            if isinstance(intent_family, str) else None
+        if intent_family not in ("market", "limit"):
+            return ("invalid", 0.0,
+                    ("corrupt execution intent: thesis "
+                     "unmeasurable — no order selected blind"))
     # A declared chase-skip bucket that is corrupt (NaN/inf/
     # string/bool/negative/beyond the registry bound) used to
     # read as "no skip declared" and rest the measured QM
     # loser.  0.0 is the only disable; anything else corrupt
-    # refuses named (geo5b).
-    if isinstance(chase_skip_atr, (bool, str, bytes)):
-        return ("invalid", 0.0,
-                ("chase skip declaration corrupt: "
-                 f"{chase_skip_atr!r} — bucket unmeasurable, "
-                 "no order"))
-    try:
-        _skip = float(chase_skip_atr)
-    except Exception:  # noqa: BLE001 - unreadable declaration
-        _skip = float("nan")
-    if not math.isfinite(_skip) or not 0.0 <= _skip <= 2.0:
+    # refuses named (geo5b).  Stored value only (geo6b): a
+    # stored 0.25 claiming 0 still binds the bucket.
+    _skip = _chase_num(chase_skip_atr)
+    if _skip is None or not 0.0 <= _skip <= 2.0:
         return ("invalid", 0.0,
                 ("chase skip declaration corrupt: "
                  f"{chase_skip_atr!r} — bucket unmeasurable, "
                  "no order"))
     chase_skip_atr = _skip
-    if isinstance(entry_ref, bool) or entry_ref is None \
-            or not _finite_positive(entry_ref) and entry_ref != 0:
+    entry_v = _chase_num(entry_ref)
+    if entry_v is None:
         return ("invalid", 0.0,
                 "entry_ref is not finite — no level to select "
                 "against")
-    if entry_ref <= 0:
+    if entry_v <= 0:
         # Legacy no-level fallback stays for limit/None intent
         # (pinned), but a MARKET thesis with no entry_ref has
         # no level to cap the chase against — unlimited market
@@ -626,24 +705,27 @@ def select_order_type(*, direction: int, price: float,
                     ("market intent with no entry_ref: chase "
                      "cannot be measured — no unlimited market"))
         return "market", price, "no entry_ref: market at price"
-    if _envelope_price(entry_ref) is None:
+    if _envelope_price(entry_v) is None:
         return ("invalid", 0.0,
                 ("entry_ref outside the price envelope — no "
                  "level to select against"))
-    entry_ref = float(entry_ref)
+    entry_ref = entry_v
     atr_measurable = _atr_measurable(atr, price, entry_ref)
     tol = (_bounded_cap(_AT_LEVEL_ATR, 0.25) * atr_measurable
            if atr_measurable is not None else 0.0)
     if zone is not None:
-        if not isinstance(zone, dict) \
-                or _envelope_price(zone.get("bottom")) is None \
-                or _envelope_price(zone.get("top")) is None \
-                or float(zone["top"]) <= float(zone["bottom"]):
+        # Stored-items snapshot (geo6b): a zone dict whose
+        # .get claims a sane band over a stored failed band
+        # (or flips between check and read) is judged stored.
+        zone_s = _stored_dict(zone)
+        bottom = _envelope_price(zone_s.get("bottom")) \
+            if zone_s is not None else None
+        top = _envelope_price(zone_s.get("top")) \
+            if zone_s is not None else None
+        if bottom is None or top is None or top <= bottom:
             return ("invalid", 0.0,
                     "corrupt zone — the zone-failed check cannot "
                     "run, no order selected blind")
-        bottom = float(zone["bottom"])
-        top = float(zone["top"])
         if direction > 0 and price < bottom - tol:
             return ("invalid", 0.0,
                     f"zone failed: price {price:.2f} below POI "
@@ -700,24 +782,36 @@ def select_order_type(*, direction: int, price: float,
             # Step 15: a MARKET-thesis setup (intent_family="market")
             # is exempt from the downgrade — its premise is the
             # trigger firing, not resting at the level.
+            # Stored snapshot (geo6b): a profile dict claiming
+            # a far POC over a stored at-price POC, or urgency
+            # stored 50 claiming 90, bypassed the downgrade
+            # and marketed at the thick level.
+            urgency_v = _chase_num(urgency)
+            profile_s = _stored_dict(profile)
+            poc_v = _chase_num(profile_s.get("poc")) \
+                if profile_s is not None else None
             if intent_family != "market" \
-                    and _finite_positive(urgency) \
-                    and float(urgency) < 70.0 \
-                    and isinstance(profile, dict) \
-                    and _finite_positive(profile.get("poc")):
+                    and urgency_v is not None \
+                    and 0.0 < urgency_v < 70.0 \
+                    and poc_v is not None and poc_v > 0:
                 tol_px = tol
                 from ..live.volume_profile import near_level
 
-                nodes = [n for n in
-                         (profile.get("high_vol_nodes") or [])
-                         if _finite_positive(n)] \
-                    if isinstance(profile.get("high_vol_nodes"),
-                                  (list, tuple)) else []
-                if near_level(price, [profile["poc"]] + nodes,
+                raw_nodes = profile_s.get("high_vol_nodes")
+                if isinstance(raw_nodes, list):
+                    raw_nodes = list(list.__iter__(raw_nodes))
+                elif isinstance(raw_nodes, tuple):
+                    raw_nodes = list(tuple.__iter__(raw_nodes))
+                else:
+                    raw_nodes = []
+                nodes = [n for n in (_chase_num(v)
+                                     for v in raw_nodes)
+                         if n is not None and n > 0]
+                if near_level(price, [poc_v] + nodes,
                               tolerance=tol_px):
                     return ("limit", float(entry_ref),
                             f"thick level: price {price:.2f} near POC / "
-                            f"high-volume node, urgency {urgency:.0f} "
+                            f"high-volume node, urgency {urgency_v:.0f} "
                             f"< 70 — resting limit at POI, not market")
             return ("market", float(price),
                     f"at level: price {price:.2f} within {tol:.2f} of "

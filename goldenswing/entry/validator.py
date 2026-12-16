@@ -13,9 +13,11 @@ is noise. The two together are a trade.
 from __future__ import annotations
 
 import math
-import numbers
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
+from fractions import Fraction
 
 import numpy as np
 
@@ -39,19 +41,22 @@ class CandleValidation:
         # consumers and strength 9/True/inf rested a limit in
         # choose_entry_type.  A pass is exact-True with a named
         # pattern and a strict strength in (0, 1]; anything else
-        # is no validation.
+        # is no validation.  Geo6c: the pattern vocabulary is
+        # exact — a respelled "rejection_wick\u200b" or a str
+        # subclass claiming it is no pattern; detail is exact
+        # str, surrogate-cleaned, never a lying slice.
         strength = _strict_num(self.strength)
-        if self.valid is not True or not isinstance(self.pattern, str) \
+        if self.valid is not True \
+                or type(self.pattern) is not str \
                 or not self.pattern or self.pattern == "none" \
+                or _canonical_kind(self.pattern) != self.pattern \
                 or strength is None or not 0 < strength <= 1:
             self.valid = False
             self.pattern = "none"
             self.strength = 0.0
         else:
             self.strength = strength
-        if not isinstance(self.detail, str):
-            self.detail = ""
-        self.detail = self.detail[:500]
+        self.detail = _clean_detail(self.detail)
 
 
 # Price envelope (risk5b, executor/geometry shape): ratio
@@ -60,42 +65,128 @@ _PRICE_MIN = 1e-4
 _PRICE_MAX = 1e7
 
 
+# Pattern names are canonical snake_case (geo6c): a respelled
+# "rejection_wick\u200b" is no pattern, an honest named
+# pattern stands.
+
+#: Exact numpy scalar types that are honest bars/prices.
+_NP_SCALARS = frozenset({
+    np.float16, np.float32, np.float64,
+    np.int8, np.int16, np.int32, np.int64,
+    np.uint8, np.uint16, np.uint32, np.uint64})
+
+
+def _clean_detail(v) -> str:
+    if type(v) is not str:
+        return ""
+    from ..finite import _clean_str
+    return _clean_str(v[:500])
+
+
+def _canonical_kind(v) -> str:
+    """Kind spelling folded for respelling detection only:
+    zero-width/BOM/fullwidth/combining variants of a real
+    kind are that kind attempted, never a fresh kind."""
+    if type(v) is not str:
+        return ""
+    text = unicodedata.normalize("NFD", v)
+    text = "".join(
+        c for c in text
+        if unicodedata.category(c)
+        not in ("Cf", "Cc", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text)
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def _stored_seq(v, limit=10000):
+    """Stored items of a list/tuple, never a lying
+    __iter__/__getitem__ claim (geo6c)."""
+    if isinstance(v, list):
+        get, n = list.__getitem__, list.__len__(v)
+    elif isinstance(v, tuple):
+        get, n = tuple.__getitem__, tuple.__len__(v)
+    else:
+        return None
+    return [get(v, i) for i in range(min(n, limit))]
+
+
 def _strict_num(value) -> float | None:
     """Finite real number or None.  Bool is not a price, a numeric
     string / Decimal is a corrupt shape, and a hostile __float__
-    is never invoked (geometry_floor shape)."""
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+    is never invoked (geometry_floor shape).
+
+    Geo6c: subclasses read at their STORED value — a float
+    subclass stored through the level claiming a sane candle,
+    and a flipping __float__ validated sane then executed
+    inverted.  Exact Fraction is honest arithmetic; a virtual
+    numbers.Real registrant, masked scalar or Decimal is not
+    a measurement."""
+    if isinstance(value, bool):
         return None
     try:
-        out = float(value)
-    except Exception:  # noqa: BLE001 - hostile __float__
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif type(value) is Fraction:
+            out = value.numerator / value.denominator
+        elif type(value) in _NP_SCALARS:
+            out = float(value.item())
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - overflow/hostile shape
         return None
     return out if math.isfinite(out) else None
 
 
+def _direction(value) -> int | None:
+    """Exact +1/-1 from stored payload; a lying int subclass
+    stored 0 claiming 1 (eq always True) is no direction."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        v = int.__int__(value)
+    elif type(value) in _NP_SCALARS:
+        v = value.item()
+        if type(v) is not int:
+            return None
+    else:
+        return None
+    return v if v in (1, -1) else None
 def _price(value) -> float | None:
     out = _strict_num(value)
     return out if out is not None \
         and _PRICE_MIN <= out <= _PRICE_MAX else None
 
 
-def _valid_bar(o, h, l, c) -> bool:
-    """Finite, in-envelope, geometrically possible OHLC."""
+def _bar_snapshot(o, h, l, c):
+    """Plain-float OHLC read ONCE, or None: finite, in
+    envelope, geometrically possible.  Callers use the
+    snapshot, never re-read the caller's scalars (TOCTOU)."""
     vals = [_price(v) for v in (o, h, l, c)]
     if any(v is None for v in vals):
-        return False
+        return None
     o, h, l, c = vals
-    return h >= max(o, c) and l <= min(o, c)
+    return vals if h >= max(o, c) and l <= min(o, c) else None
 
 
-def _valid_level_atr(level, atr) -> bool:
+def _valid_bar(o, h, l, c) -> bool:
+    return _bar_snapshot(o, h, l, c) is not None
+
+
+def _level_atr_snapshot(level, atr):
     level_f, atr_f = _price(level), _strict_num(atr)
     # Epsilon ATR (1e-12) made any wiggle 1e10 ATR at strength
     # 1.0; ATR beyond the price itself is corrupt (chase-gate
     # rule) and close_back's fixed strength validated on it.
-    return level_f is not None and atr_f is not None \
-        and level_f * 1e-5 < atr_f <= level_f
+    if level_f is None or atr_f is None \
+            or not level_f * 1e-5 < atr_f <= level_f:
+        return None
+    return level_f, atr_f
+
+
+def _valid_level_atr(level, atr) -> bool:
+    return _level_atr_snapshot(level, atr) is not None
 
 
 def validate_bearish_rejection(open_: float, high: float, low: float,
@@ -109,13 +200,14 @@ def validate_bearish_rejection(open_: float, high: float, low: float,
     2. Bearish engulfing: body engulfs prior candle, closes below level
     3. Close-back: wicked above level but closed back below it
     """
-    if not _valid_level_atr(level, atr):
+    la = _level_atr_snapshot(level, atr)
+    if la is None:
         return CandleValidation(False, "none", 0.0, "no ATR")
-    if not _valid_bar(open_, high, low, close):
+    bar = _bar_snapshot(open_, high, low, close)
+    if bar is None:
         return CandleValidation(False, "none", 0.0, "corrupt bar")
-    open_, high, low, close, level, atr = (
-        float(open_), float(high), float(low), float(close),
-        float(level), float(atr))
+    open_, high, low, close = bar
+    level, atr = la
 
     body = abs(close - open_)
     upper_wick = high - max(open_, close)
@@ -152,13 +244,14 @@ def validate_bullish_rejection(open_: float, high: float, low: float,
                                close: float, level: float,
                                atr: float) -> CandleValidation:
     """Mirror of bearish: bullish rejection at a support level."""
-    if not _valid_level_atr(level, atr):
+    la = _level_atr_snapshot(level, atr)
+    if la is None:
         return CandleValidation(False, "none", 0.0, "no ATR")
-    if not _valid_bar(open_, high, low, close):
+    bar = _bar_snapshot(open_, high, low, close)
+    if bar is None:
         return CandleValidation(False, "none", 0.0, "corrupt bar")
-    open_, high, low, close, level, atr = (
-        float(open_), float(high), float(low), float(close),
-        float(level), float(atr))
+    open_, high, low, close = bar
+    level, atr = la
 
     body = abs(close - open_)
     lower_wick = min(open_, close) - low
@@ -198,19 +291,33 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
     patient_kinds = {"sr_flip", "ob_retest", "liquidity_retest"}
     aggressive_kinds = {"breakout", "turtle_soup", "v_reversal"}
 
-    if isinstance(setup_kind, str):
+    # Exact kind vocabulary (geo6c): a str subclass stored
+    # "breakout" claiming "sr_flip" through __eq__ rested a
+    # limit, and a respelled patient kind is an attempted
+    # patient kind — fail closed to market, never limit.
+    if isinstance(setup_kind, str) \
+            and type(setup_kind) is not str:
+        return EntryType.MARKET_ON_CONFIRM
+    if type(setup_kind) is str:
         if setup_kind in patient_kinds:
             return EntryType.LIMIT_AT_ZONE
         if setup_kind in aggressive_kinds:
             return EntryType.MARKET_ON_CONFIRM
+        if _canonical_kind(setup_kind) in (
+                patient_kinds | aggressive_kinds):
+            return EntryType.MARKET_ON_CONFIRM
     # default: strong validation -> limit, weak -> market.  Only a
     # real, re-validated pass rests a limit: invalid/foreign/forged
     # validation (bool/over-range strength, valid=False at 0.9)
-    # never does, and never raises (risk5b).
+    # never does, and never raises (risk5b).  Stored fields read
+    # once (geo6c): subclass properties claiming a pass over a
+    # stored failure are ignored.
     if isinstance(validation, CandleValidation):
-        checked = CandleValidation(validation.valid,
-                                   validation.pattern,
-                                   validation.strength)
+        fields = validation.__dict__ \
+            if isinstance(validation.__dict__, dict) else {}
+        checked = CandleValidation(fields.get("valid"),
+                                   fields.get("pattern"),
+                                   fields.get("strength"))
         if checked.valid is True and checked.strength >= 0.7:
             return EntryType.LIMIT_AT_ZONE
     return EntryType.MARKET_ON_CONFIRM
@@ -343,27 +450,51 @@ class POIConfirmation:
         # caller's list/dict aliased into the verdict (later
         # mutation rewrote it).  A pass is exact-True with a
         # canonical shape; containers are copied and whitelisted.
-        if not isinstance(self.detail, str):
-            self.detail = ""
-        self.detail = self.detail[:500]
+        # Geo6c: shape is exact str (a str subclass claiming
+        # "rejection" over stored "banana" confirmed), the
+        # shape must be IN shapes with a bar label, and lying
+        # list/dict containers read stored.
+        self.detail = _clean_detail(self.detail)
+        stored_shapes = _stored_seq(self.shapes)
+        seen: list = []
+        if stored_shapes is not None:
+            for shape in stored_shapes:
+                if type(shape) is str \
+                        and shape in SHAPE_PRIORITY \
+                        and shape not in seen:
+                    seen.append(shape)
+        stored_idx = {}
+        if isinstance(self.bar_indices, dict):
+            for k, v in dict.items(self.bar_indices):
+                if type(k) is str and k in SHAPE_PRIORITY and (
+                        type(v) in (int, str)
+                        or (type(v) is float
+                            and math.isfinite(v))
+                        or type(v).__name__ in
+                        ("Timestamp", "datetime", "date")):
+                    stored_idx[k] = v
+        if self.confirmed is True \
+                and type(self.shape) is str \
+                and self.shape in SHAPE_PRIORITY \
+                and self.bar_index is not None \
+                and stored_shapes == []:
+            # Bare construction (shape + label, no shapes list)
+            # is the same assertion: record it consistently.
+            seen = [self.shape]
+            stored_idx.setdefault(self.shape, self.bar_index)
         if self.confirmed is not True \
-                or self.shape not in SHAPE_PRIORITY:
+                or type(self.shape) is not str \
+                or self.shape not in SHAPE_PRIORITY \
+                or self.shape not in seen \
+                or self.bar_index is None:
             self.confirmed = False
             self.shape = "none"
             self.bar_index = None
             self.shapes = []
             self.bar_indices = {}
             return
-        seen: list = []
-        if isinstance(self.shapes, (list, tuple)):
-            for shape in self.shapes:
-                if shape in SHAPE_PRIORITY and shape not in seen:
-                    seen.append(shape)
         self.shapes = seen
-        self.bar_indices = {
-            k: v for k, v in self.bar_indices.items()
-            if k in SHAPE_PRIORITY} \
-            if isinstance(self.bar_indices, dict) else {}
+        self.bar_indices = stored_idx
 
 
 def _atr14(high, low, close, i: int, n: int = ATR_N) -> float:
@@ -816,18 +947,29 @@ def _extract_arrays(df):
         # Numeric-string / bool columns coerce silently through
         # to_numpy(dtype=float) — a corrupt shape, not producer
         # bars (risk5b).  Only real int/float dtypes are bars.
-        if any(getattr(df[col].dtype, "kind", "") not in "fiu"
+        # Each column is read ONCE (geo6c TOCTOU: dtype checked
+        # on one object, values taken from a flipped second),
+        # volume takes the same dtype gate (string volume
+        # minted volume_spike), and arrays are copies so later
+        # frame mutation cannot rewrite bars mid-scan.
+        series = {}
+        for col in ("open", "high", "low", "close", "volume"):
+            if col in cols:
+                series[col] = df[col]
+        if any(getattr(series[col].dtype, "kind", "") not in "fiu"
                for col in ("open", "high", "low", "close")):
             return None
-        o = df["open"].to_numpy(dtype=float)
-        h = df["high"].to_numpy(dtype=float)
-        l = df["low"].to_numpy(dtype=float)
-        c = df["close"].to_numpy(dtype=float)
-        try:
-            v = df["volume"].to_numpy(dtype=float) \
-                if "volume" in cols else None
-        except Exception:  # noqa: BLE001 - corrupt volume degrades
-            v = None
+        o = series["open"].to_numpy(dtype=float).copy()
+        h = series["high"].to_numpy(dtype=float).copy()
+        l = series["low"].to_numpy(dtype=float).copy()
+        c = series["close"].to_numpy(dtype=float).copy()
+        v = None
+        if "volume" in series and getattr(
+                series["volume"].dtype, "kind", "") in "fiu":
+            try:
+                v = series["volume"].to_numpy(dtype=float).copy()
+            except Exception:  # noqa: BLE001 - corrupt volume
+                v = None
         return o, h, l, c, v, list(df.index)
     except Exception:
         return None
@@ -845,11 +987,11 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     ``frame``.  Never raises on data (NaN / empty) — only on a bad
     contract (bad direction, inverted band).
     """
-    if isinstance(direction, bool) \
-            or not isinstance(direction, numbers.Real) \
-            or direction not in (1, -1):
-        raise ValueError(f"direction must be +1/-1, got {direction!r}")
-    direction = int(direction)
+    snapped = _direction(direction)
+    if snapped is None:
+        raise ValueError(
+            f"direction must be +1/-1, got {direction!r}")
+    direction = snapped
     poi_bottom, poi_top = _price(poi_bottom), _price(poi_top)
     if poi_bottom is None or poi_top is None:
         # A corrupt zone never confirms — and never crashes the
@@ -883,10 +1025,24 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     candle = _candle_hits(o, h, l, c, labels, direction,
                           poi_bottom, poi_top)
     co, ch, cl, cc, cv, clabels = ctx_arrays
-    frame_labels = set(labels)
-    frame_positions = [p for p, lab in enumerate(clabels)
-                       if lab in frame_labels]
-    if not frame_positions and len(labels) and len(clabels):
+    # Duplicate index labels make "the confirming bar is in
+    # frame" ambiguous: a context bar sharing a frame label
+    # confirmed from outside the window (geo6c).  With
+    # duplicates, lookback shapes abstain unless context IS
+    # the frame (same extracted arrays, positions exact).
+    if ctx_arrays is f_arrays:
+        frame_positions = list(range(len(clabels)))
+    elif len(set(labels)) == len(labels) \
+            and len(set(clabels)) == len(clabels):
+        frame_labels = set(labels)
+        frame_positions = [p for p, lab in enumerate(clabels)
+                           if lab in frame_labels]
+    else:
+        frame_positions = []
+    if not frame_positions and ctx_arrays is not f_arrays \
+            and len(set(labels)) == len(labels) \
+            and len(set(clabels)) == len(clabels) \
+            and len(labels) and len(clabels):
         # Fall back to time-range overlap when labels do not align.
         # Incomparable label types are corrupt data, not a crash
         # in the live trigger (risk5b).

@@ -75,6 +75,7 @@ import itertools
 import math
 import numbers
 from dataclasses import dataclass
+from fractions import Fraction
 
 # Declared-measurement floor 2026-12-12 (see module docstring).
 MIN_INVALIDATION_ATR = 0.30
@@ -127,69 +128,125 @@ class GeometryAssessment:
         # pass must carry consistent measurements at/above
         # both floors; anything else is a refusal.  A
         # refusal's journaled fields are finite-or-absent.
+        # Exact type only (geo6): a subclass with a flipping
+        # refused property validated as a refusal and read as
+        # a pass.  Fields normalize from the stored dict.
+        if type(self) is not GeometryAssessment:
+            raise TypeError(
+                "GeometryAssessment is exact-type: a subclass "
+                "verdict is not a floor reading")
+        stored = object.__getattribute__(self, "__dict__")
         for name in ("inv_distance", "tgt_distance",
                      "range_distance", "atr", "inv_x", "tgt_x",
                      "range_x"):
-            object.__setattr__(
-                self, name, _finite(getattr(self, name)))
-        if not isinstance(self.detail, str):
-            object.__setattr__(self, "detail", "")
-        object.__setattr__(self, "detail", self.detail[:500])
-        if self.refused is True:
-            return
-        atr, inv_d, inv_x = self.atr, self.inv_distance, self.inv_x
-        tgt_d, tgt_x = self.tgt_distance, self.tgt_x
-        rng_d, rng_x = self.range_distance, self.range_x
-
-        def _consistent(dist, x):
-            return dist is not None and x is not None \
-                and _PASS_MIN < dist <= _PRICE_MAX \
-                and x <= _X_MAX \
-                and abs(x - dist / atr) <= 1e-6 * max(1.0, x)
-
-        ok = self.refused is False and atr is not None \
-            and _PASS_MIN < atr <= _PRICE_MAX \
-            and inv_x is not None and inv_x >= MIN_INVALIDATION_ATR \
-            and _consistent(inv_d, inv_x)
-        if ok and tgt_d is None and tgt_x is None:
-            # No declared target: range is the invalidation leg.
-            ok = rng_d is not None and rng_x is not None \
-                and rng_x <= _X_MAX \
-                and abs(rng_d - inv_d) <= 1e-6 * max(1.0, inv_d) \
-                and abs(rng_x - inv_x) <= 1e-6 * max(1.0, inv_x)
-        elif ok:
-            ok = tgt_x is not None and tgt_x >= MIN_TARGET_ATR \
-                and _consistent(tgt_d, tgt_x) \
-                and rng_d is not None and rng_x is not None \
-                and rng_x <= 2 * _X_MAX \
-                and abs(rng_d - (inv_d + tgt_d)) \
-                <= 1e-6 * max(1.0, rng_d) \
-                and abs(rng_x - (inv_x + tgt_x)) \
-                <= 1e-6 * max(1.0, rng_x)
-        if not ok:
-            object.__setattr__(self, "refused", True)
-            if not self.detail:
-                object.__setattr__(
-                    self, "detail",
+            stored[name] = _finite(stored.get(name))
+        detail = stored.get("detail")
+        stored["detail"] = str.__str__(detail)[:500] \
+            if isinstance(detail, str) else ""
+        if stored.get("refused") is not True \
+                and not _pass_consistent(stored):
+            stored["refused"] = True
+            if not stored["detail"]:
+                stored["detail"] = (
                     "geometry floor: inconsistent/forged "
                     "assessment — fail closed, no order")
+
+    def __getattribute__(self, name):
+        # Verdict reads as stored + consistent (geo6):
+        # mutating refused to False (or one measurement into
+        # inconsistency) after construction never reads as a
+        # pass; measurements read as plain stored floats.
+        if name in ("refused", "inv_distance", "tgt_distance",
+                    "range_distance", "atr", "inv_x", "tgt_x",
+                    "range_x", "detail"):
+            stored = object.__getattribute__(self, "__dict__")
+            if name == "refused":
+                return stored.get("refused") is not False \
+                    or not _pass_consistent(stored)
+            if name == "detail":
+                detail = stored.get("detail")
+                return str.__str__(detail)[:500] \
+                    if isinstance(detail, str) else ""
+            return _finite(stored.get(name))
+        return object.__getattribute__(self, name)
 
     @property
     def reason_code(self) -> str | None:
         return GEOMETRY_REASON_CODE if self.refused is True else None
 
 
+def _pass_consistent(stored: dict) -> bool:
+    """A stored pass carries consistent measurements at/above
+    both floors.  Geo6: tolerance is float noise only, and
+    the DISTANCES themselves must clear the floors — a true
+    invalidation leg below 0.30x ATR with a claimed inv_x
+    inside the old 1e-6 window is a refusal."""
+    atr = _finite(stored.get("atr"))
+    inv_d = _finite(stored.get("inv_distance"))
+    inv_x = _finite(stored.get("inv_x"))
+    tgt_d = _finite(stored.get("tgt_distance"))
+    tgt_x = _finite(stored.get("tgt_x"))
+    rng_d = _finite(stored.get("range_distance"))
+    rng_x = _finite(stored.get("range_x"))
+    if stored.get("refused") is not False or atr is None \
+            or not _PASS_MIN < atr <= _PRICE_MAX \
+            or inv_d is None or inv_x is None \
+            or inv_x < MIN_INVALIDATION_ATR \
+            or inv_d < MIN_INVALIDATION_ATR * atr * (1 - 1e-12) \
+            or not _PASS_MIN < inv_d <= _PRICE_MAX \
+            or inv_x > _X_MAX \
+            or abs(inv_x - inv_d / atr) > 1e-12 * max(1.0, inv_x):
+        return False
+    if tgt_d is None and tgt_x is None:
+        # No declared target: range is the invalidation leg.
+        return rng_d is not None and rng_x is not None \
+            and rng_x <= _X_MAX \
+            and abs(rng_d - inv_d) <= 1e-12 * max(1.0, inv_d) \
+            and abs(rng_x - inv_x) <= 1e-12 * max(1.0, inv_x)
+    return tgt_d is not None and tgt_x is not None \
+        and tgt_x >= MIN_TARGET_ATR \
+        and tgt_d >= MIN_TARGET_ATR * atr * (1 - 1e-12) \
+        and _PASS_MIN < tgt_d <= _PRICE_MAX \
+        and tgt_x <= _X_MAX \
+        and abs(tgt_x - tgt_d / atr) <= 1e-12 * max(1.0, tgt_x) \
+        and rng_d is not None and rng_x is not None \
+        and rng_x <= 2 * _X_MAX \
+        and abs(rng_d - (inv_d + tgt_d)) \
+        <= 1e-12 * max(1.0, rng_d) \
+        and abs(rng_x - (inv_x + tgt_x)) \
+        <= 1e-12 * max(1.0, rng_x)
+
+
 def _finite(value) -> float | None:
     """float(value) when it is a real, finite number, else None.
 
     Bool is not a price (True == 1.0 minted a 1.0 entry) and a
-    numeric string is a corrupt shape, not a producer price."""
+    numeric string is a corrupt shape, not a producer price.
+    Geo6: judged on the STORED value — a float/int/Fraction/
+    numpy subclass claiming a tame ATR/target while storing
+    another converts through the base class; a custom
+    ``numbers.Real`` registration has no stored value and is
+    refused, its ``__float__`` never invoked."""
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
     try:
-        out = float(value)
-    except Exception:  # noqa: BLE001 - hostile __float__
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        else:
+            out = None
+            for base in type(value).__mro__[1:]:
+                if base.__module__ == "numpy" \
+                        and base.__name__ == "generic":
+                    out = base.__dict__["__float__"](value)
+                    break
+            if out is None:
+                return None
+    except Exception:  # noqa: BLE001 - hostile conversion
         return None
     return out if math.isfinite(out) else None
 
@@ -201,18 +258,22 @@ def _price(value) -> float | None:
 
 
 def _safe_repr(value) -> str:
-    try:
+    # Exact plain types only (geo6): a subclass repr claims
+    # whatever it wants journaled; name the type instead.
+    if type(value) in (int, float, str, bool, type(None)):
         return repr(value)[:80]
-    except Exception:  # noqa: BLE001 - hostile __repr__
-        return f"<{type(value).__name__}>"
+    return f"<{type(value).__name__}>"
 
 
 def _direction(value) -> int:
-    """Exactly +1/-1 (int or float); True/1.9/"1" are corrupt."""
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
-        return 0
-    return int(value) if value in (1, -1) else 0
+    """Exactly +1/-1 on the stored value; True/1.9/"1"/2 and a
+    lying int subclass are corrupt, never believed."""
+    out = _finite(value)
+    if out == 1.0:
+        return 1
+    if out == -1.0:
+        return -1
+    return 0
 
 
 def _nearest_target(targets, entry: float, direction: int):
@@ -232,9 +293,21 @@ def _nearest_target(targets, entry: float, direction: int):
         return None, "corrupt"
     try:
         # Cap consumption: read at most cap+1 — an unbounded
-        # iterable must not drain to prove it is over.
-        seq = list(itertools.islice(iter(targets),
-                                    _MAX_TARGETS + 1))
+        # iterable must not drain to prove it is over.  A
+        # list/tuple/set subclass is read through the base
+        # iterator (geo6): stored targets, never a lying
+        # ``__iter__`` claiming a far rung.
+        if isinstance(targets, list):
+            it = list.__iter__(targets)
+        elif isinstance(targets, tuple):
+            it = tuple.__iter__(targets)
+        elif isinstance(targets, frozenset):
+            it = frozenset.__iter__(targets)
+        elif isinstance(targets, set):
+            it = set.__iter__(targets)
+        else:
+            it = iter(targets)
+        seq = list(itertools.islice(it, _MAX_TARGETS + 1))
     except TypeError:
         seq = [targets]
     except Exception:  # noqa: BLE001 - hostile iterable
@@ -432,19 +505,24 @@ def _revalidated(geo) -> GeometryAssessment:
     a floor reading: only a real GeometryAssessment whose
     measurements re-validate through the constructor may
     read as passed (geo4).  Anything else refuses."""
-    if not isinstance(geo, GeometryAssessment):
+    if type(geo) is not GeometryAssessment:
+        # Exact type (geo6): a subclass overriding attribute
+        # access could claim a pass its stored fields deny.
         return GeometryAssessment(
             refused=True,
             detail="geometry floor: foreign verdict object — "
                    "fail closed, no order")
     try:
+        stored = object.__getattribute__(geo, "__dict__")
         return GeometryAssessment(
-            refused=geo.refused,
-            inv_distance=geo.inv_distance,
-            tgt_distance=geo.tgt_distance,
-            range_distance=geo.range_distance, atr=geo.atr,
-            inv_x=geo.inv_x, tgt_x=geo.tgt_x,
-            range_x=geo.range_x, detail=geo.detail)
+            refused=stored.get("refused"),
+            inv_distance=stored.get("inv_distance"),
+            tgt_distance=stored.get("tgt_distance"),
+            range_distance=stored.get("range_distance"),
+            atr=stored.get("atr"),
+            inv_x=stored.get("inv_x"), tgt_x=stored.get("tgt_x"),
+            range_x=stored.get("range_x"),
+            detail=stored.get("detail", ""))
     except Exception:  # noqa: BLE001 - hostile attribute
         return GeometryAssessment(
             refused=True,

@@ -46,7 +46,9 @@ from __future__ import annotations
 import itertools
 import math
 import numbers
+import unicodedata
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 #: The R floor, in net risk multiples on the actual fill.
 #: Conservative fallback — the hot-scalp planner standard
@@ -97,18 +99,51 @@ _DIST_MAX_REL = 0.5
 
 
 def _num(value) -> float | None:
-    """Finite real number or None.  Bool is not a price, a
-    numeric string is a corrupt shape, and a hostile
-    ``__float__`` is never invoked — only a real number
-    (int/float/numpy scalar) is a producer number."""
+    """Finite real number or None, judged on the STORED value.
+
+    Bool is not a price and a numeric string is a corrupt
+    shape.  Geo6: a lying subclass (float stored 3705 claiming
+    3715 via ``__float__``, int stored 2 claiming 1 via
+    ``__eq__``, Fraction / numpy-scalar subclasses likewise)
+    is converted through the base class's own conversion, so
+    the gate measures what is stored, never what is claimed.
+    A custom ``numbers.Real`` registration has no stored
+    value to judge — refused, its ``__float__`` never invoked.
+    Decimal stays refused (geo5): not a producer number here.
+    Honest numpy scalars convert through numpy's own generic
+    base, found in the MRO (no numpy import in this module)."""
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Real):
         return None
     try:
-        out = float(value)
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        else:
+            out = None
+            for base in type(value).__mro__[1:]:
+                if base.__module__ == "numpy" \
+                        and base.__name__ == "generic":
+                    out = base.__dict__["__float__"](value)
+                    break
+            if out is None:
+                return None
     except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _stored_str(value) -> str | None:
+    """The stored text of a string, as a plain str, or None.
+    A str subclass claiming another role/source via ``__eq__``
+    (stored "junk", claiming "tp1") reads as its stored text."""
+    if not isinstance(value, str):
+        return None
+    out = str.__str__(value)
+    return out if type(out) is str else None
 
 
 def _price(value) -> float | None:
@@ -118,11 +153,15 @@ def _price(value) -> float | None:
 
 
 def _direction(value) -> int:
-    """Exactly +1/-1; True/1.9/"1" are corrupt, never truncated."""
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
-        return 0
-    return int(value) if value in (1, -1) else 0
+    """Exactly +1/-1 on the stored value; True/1.9/"1"/2/-2/
+    "long" and a lying int subclass are corrupt, never
+    truncated or believed."""
+    out = _num(value)
+    if out == 1.0:
+        return 1
+    if out == -1.0:
+        return -1
+    return 0
 
 
 def _bounded_seq(values, cap=_MAX_LEVELS):
@@ -133,8 +172,23 @@ def _bounded_seq(values, cap=_MAX_LEVELS):
         return []
     if isinstance(values, (str, bytes, dict)):
         return None
+    # Geo6: a list/tuple/set subclass is read through the base
+    # class iterator — its stored items, never a lying
+    # ``__iter__`` claiming a valid ladder/target list.  Any
+    # other iterable (generator, numpy array) is read once
+    # into a snapshot; its elements are judged stored.
     try:
-        seq = list(itertools.islice(iter(values), cap + 1))
+        if isinstance(values, list):
+            it = list.__iter__(values)
+        elif isinstance(values, tuple):
+            it = tuple.__iter__(values)
+        elif isinstance(values, frozenset):
+            it = frozenset.__iter__(values)
+        elif isinstance(values, set):
+            it = set.__iter__(values)
+        else:
+            it = iter(values)
+        seq = list(itertools.islice(it, cap + 1))
     except TypeError:
         return [values]
     except Exception:  # noqa: BLE001 - hostile iterable
@@ -169,11 +223,55 @@ def _net_r(*, attainable: float, stop: float, target: float,
     return net if math.isfinite(net) else 0.0
 
 
-def _safe_get(mapping, key):
+def _dict_snapshot(mapping) -> dict | None:
+    """A dict's STORED items as a plain dict, read once, or
+    None.  Geo6: a dict subclass whose ``get`` claims a valid
+    leg/ladder while storing junk is read through
+    ``dict.items`` — stored content only.  Keys must be exact
+    plain strings: a lying str-subclass key (stored "junk",
+    claiming "price" via hash/eq) is corrupt, never a field."""
+    if not isinstance(mapping, dict):
+        return None
     try:
-        return mapping.get(key)
+        items = list(dict.items(mapping))
     except Exception:  # noqa: BLE001 - hostile dict subclass
         return None
+    if any(type(k) is not str for k, _ in items):
+        return None
+    # A dict whose own ``get`` disagrees with its stored items
+    # (or raises — geo5's hostile dict) is corrupt shape, even
+    # when the stored items look valid: two readings of one
+    # record is exactly the ambiguity fail-closed rejects.
+    # The snapshot above is what gets judged either way.
+    for key, value in items:
+        try:
+            if mapping.get(key) is not value:
+                return None
+        except Exception:  # noqa: BLE001 - hostile dict subclass
+            return None
+    return dict(items)
+
+
+# Homoglyphs that respell a field name without changing how
+# it reads (Cyrillic/Greek lookalikes of Latin letters).
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "А": "A", "В": "B", "Е": "E",
+    "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "Х": "X", "ο": "o", "ρ": "p",
+    "τ": "t", "ν": "v", "ι": "i", "κ": "k",
+})
+
+
+def _canonical_key(key: str) -> str:
+    """A field name with every respelling folded away:
+    fullwidth (NFKC), homoglyphs, zero-width/BOM, case,
+    underscores/spaces/hyphens — "tp_1", "TP1", "tp1\\u200b"
+    and "ｔｐ１" all canonicalize to "tp1"."""
+    folded = unicodedata.normalize("NFKC", key) \
+        .translate(_HOMOGLYPHS).casefold()
+    return "".join(ch for ch in folded
+                   if ch not in "_- .\u200b\u200c\u200d\ufeff")
 
 
 def _extension_levels(values) -> list[tuple[float, str]]:
@@ -191,23 +289,41 @@ def _extension_levels(values) -> list[tuple[float, str]]:
     out: list[tuple[float, str]] = []
     for item in seq:
         if isinstance(item, dict):
-            price = _price(_safe_get(item, "level")
-                           if _safe_get(item, "level") is not None
-                           else _safe_get(item, "target")
-                           if _safe_get(item, "target") is not None
-                           else _safe_get(item, "price"))
-            source = _safe_get(item, "source")
-        elif isinstance(item, (list, tuple)) and len(item) == 2:
-            price, source = _price(item[0]), item[1]
+            # Stored items, read once (geo6): a lying dict
+            # subclass, a respelled/extra key, or two price
+            # fields disagreeing (level vs price) is ambiguous
+            # provenance — the entry is dropped, never guessed.
+            snap = _dict_snapshot(item)
+            if snap is None or not set(snap) <= {
+                    "level", "target", "price", "source"}:
+                continue
+            price_keys = [k for k in ("level", "target", "price")
+                          if k in snap]
+            if len(price_keys) != 1 or "source" not in snap:
+                continue
+            price = _price(snap[price_keys[0]])
+            source = _stored_str(snap["source"])
+        elif isinstance(item, (list, tuple)):
+            # Stored pair (geo6): a tuple subclass lying via
+            # __getitem__/__len__ reads as what it stores.
+            pair = _bounded_seq(item, cap=2)
+            if pair is None or len(pair) != 2:
+                continue
+            price, source = _price(pair[0]), _stored_str(pair[1])
         else:
             continue
         # Provenance is a named real source family, not any
         # string: the runner stamps census pattern/PD/block
         # levels, structural zones, the opposing zone.
         # Family boundary, not a bare prefix: "censusXYZ
-        # forged" is not the census (geo5).
-        src = source.strip().lower() \
-            if isinstance(source, str) else ""
+        # forged" is not the census (geo5).  Stored text only
+        # (geo6): a str subclass overriding strip/lower, or a
+        # zero-width/BOM/homoglyph/fullwidth respelling of the
+        # family name, is not the family.
+        if source is None or not source.isascii() \
+                or any(ord(ch) < 32 for ch in source):
+            continue
+        src = source.strip().lower()
         if price is None or len(src) > 128 or not any(
                 src == fam or src.startswith(fam + " ")
                 for fam in ("census", "structural zone",
@@ -272,7 +388,12 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                 "reason": "r_floor: entry/stop/direction unreadable "
                           "— cannot measure the floor"}
     if spread_f is None or spread_f < 0 \
-            or spread_f > _PRICE_MAX or spread_f > fill:
+            or spread_f > _PRICE_MAX or spread_f > fill \
+            or 0 < spread_f < _PRICE_MIN:
+        # A denormal/epsilon spread (geo6) is corrupt quote
+        # precision, not a measured cost: it shaved the net R
+        # invisibly below the floor while the float reading
+        # still showed 1.50R.  Zero stays "unmeasured".
         return {**refuse,
                 "reason": "r_floor: spread is not a finite "
                           "non-negative price distance — cannot "
@@ -515,15 +636,21 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
     legs = []
     for leg, role, frac in zip(seq, ("tp1", "tp2", "runner"),
                                LADDER_FRACTIONS):
-        if not isinstance(leg, dict) \
-                or _safe_get(leg, "role") != role:
+        # Stored items, exact declared keys (geo6): a lying
+        # dict subclass, an extra/respelled key ("price\\u200b"
+        # beside "price"), a str subclass claiming the role/
+        # source, or a lying price scalar is no declared leg.
+        snap = _dict_snapshot(leg)
+        if snap is None or set(snap) != {
+                "role", "price", "fraction", "r_multiple",
+                "source"} \
+                or _stored_str(snap["role"]) != role:
             return None
-        price = _price(_safe_get(leg, "price"))
-        fraction = _num(_safe_get(leg, "fraction"))
-        mult = _num(_safe_get(leg, "r_multiple"))
-        source = _safe_get(leg, "source")
-        if price is None or fraction is None \
-                or abs(fraction - frac) > 1e-12 \
+        price = _price(snap["price"])
+        fraction = _num(snap["fraction"])
+        mult = _num(snap["r_multiple"])
+        source = _stored_str(snap["source"])
+        if price is None or fraction != frac \
                 or mult is None or source not in (
                     "structural_target", "r_rung"):
             return None
@@ -531,9 +658,11 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
                      "fraction": frac, "r_multiple": mult,
                      "source": source})
     mults = [leg["r_multiple"] for leg in legs]
-    if mults[0] < R_FLOOR - 1e-9 or mults[2] > _R_MAX \
-            or mults[1] - mults[0] < LADDER_MIN_STEP_R - 1e-9 \
-            or mults[2] - mults[1] < LADDER_MIN_STEP_R - 1e-9:
+    # Tolerance is float-division noise only (geo6): the old
+    # 1e-9 window banked a 1.50R-minus-5e-10 TP1.
+    if mults[0] < R_FLOOR - 1e-12 or mults[2] > _R_MAX \
+            or mults[1] - mults[0] < LADDER_MIN_STEP_R - 1e-12 \
+            or mults[2] - mults[1] < LADDER_MIN_STEP_R - 1e-12:
         return None
     gaps = [legs[1]["price"] - legs[0]["price"],
             legs[2]["price"] - legs[1]["price"]]
@@ -565,6 +694,40 @@ class LadderDeclaration:
     runner: float | None
     legs: list = field(default_factory=list)
 
+    def __post_init__(self):
+        # Exact type only (geo6): a subclass with flipping
+        # tp1/legs properties validated as one ladder and
+        # banked as another (TOCTOU).  The declaration is a
+        # snapshot: tp fields normalize to their stored plain
+        # float (junk -> None), and legs are copied out of the
+        # caller's containers, so mutating the input list/dicts
+        # after declaration cannot rewrite the ladder.
+        if type(self) is not LadderDeclaration:
+            raise TypeError(
+                "LadderDeclaration is exact-type: a subclass "
+                "declaration is not a declared ladder")
+        stored = object.__getattribute__(self, "__dict__")
+        for name in ("tp1", "tp2", "runner"):
+            stored[name] = _num(stored.get(name))
+        raw_legs = stored.get("legs")
+        if isinstance(raw_legs, (list, tuple)):
+            snapshot = []
+            for leg in _bounded_seq(raw_legs, cap=_MAX_LEVELS) \
+                    or []:
+                snap = _dict_snapshot(leg)
+                snapshot.append(snap if snap is not None else leg)
+            stored["legs"] = snapshot
+
+    def __getattribute__(self, name):
+        # Fields read as stored (geo6): a mutated/forged
+        # attribute dict is the only source, read once per
+        # access; nothing else can claim a different ladder.
+        if name in ("tp1", "tp2", "runner", "legs"):
+            stored = object.__getattribute__(self, "__dict__")
+            return stored.get(
+                name, [] if name == "legs" else None)
+        return object.__getattribute__(self, name)
+
     def journal(self) -> dict:
         """JSON-safe record for the management block / journal.
 
@@ -574,13 +737,17 @@ class LadderDeclaration:
         ladder, never as geometry management could bank."""
         empty = {"tp1": None, "tp2": None, "runner": None,
                  "legs": [], "fractions": list(LADDER_FRACTIONS)}
-        legs = _valid_legs(self.legs)
+        if type(self) is not LadderDeclaration:
+            return empty
+        stored = object.__getattribute__(self, "__dict__")
+        legs = _valid_legs(stored.get("legs"))
         if legs is None:
             return empty
-        fields = [_price(v)
-                  for v in (self.tp1, self.tp2, self.runner)]
-        if any(f is None or abs(f - leg["price"])
-               > 1e-9 * max(1.0, f)
+        fields = [_price(stored.get(name))
+                  for name in ("tp1", "tp2", "runner")]
+        # Exact agreement (geo6): a tp field a hair off its
+        # leg price is not the declared ladder.
+        if any(f is None or f != leg["price"]
                for f, leg in zip(fields, legs)):
             return empty
         return {"tp1": fields[0], "tp2": fields[1],
@@ -622,7 +789,10 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
     d = _direction(direction)
     if entry_f is None or stop_f is None or d == 0 \
             or spread_f is None or spread_f < 0 \
-            or spread_f > _PRICE_MAX:
+            or spread_f > _PRICE_MAX \
+            or 0 < spread_f < _PRICE_MIN:
+        # Epsilon spread: corrupt quote precision (geo6,
+        # assess_r_floor shape) declares no ladder.
         return LadderDeclaration(None, None, None, [])
     risk = (entry_f - stop_f) * d
     if risk <= 0 or not math.isfinite(risk) \
@@ -699,14 +869,47 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
                              runner=float(runner_p), legs=legs)
 
 
+_JOURNAL_KEYS = ("tp1", "tp2", "runner", "legs", "fractions")
+
+
 def _ladder_legs(ladder, direction: int = 0) -> list | None:
-    if isinstance(ladder, LadderDeclaration):
-        raw = ladder.legs
-    elif isinstance(ladder, dict):
-        raw = _safe_get(ladder, "legs")
-    else:
-        return None
-    return _valid_legs(raw, direction)
+    if type(ladder) is LadderDeclaration:
+        stored = object.__getattribute__(ladder, "__dict__")
+        legs = _valid_legs(stored.get("legs"), direction)
+        if legs is None:
+            return None
+        fields = [_price(stored.get(name))
+                  for name in ("tp1", "tp2", "runner")]
+        if any(f is None or f != leg["price"]
+               for f, leg in zip(fields, legs)):
+            return None
+        return legs
+    if isinstance(ladder, dict):
+        # Journal dict, stored items read once (geo6): a lying
+        # dict subclass, a respelled duplicate key ("tp_1",
+        # "TP1", "legs " beside "legs"), or tp/fraction fields
+        # disagreeing with the legs is a forged journal — the
+        # legs alone never bank against a contradictory record.
+        snap = _dict_snapshot(ladder)
+        if snap is None or "legs" not in snap:
+            return None
+        known = {_canonical_key(k) for k in _JOURNAL_KEYS}
+        if any(_canonical_key(k) in known
+               and k not in _JOURNAL_KEYS for k in snap):
+            return None
+        legs = _valid_legs(snap["legs"], direction)
+        if legs is None:
+            return None
+        for name, leg in zip(("tp1", "tp2", "runner"), legs):
+            if name in snap and _price(snap[name]) != leg["price"]:
+                return None
+        if "fractions" in snap:
+            fracs = _bounded_seq(snap["fractions"], cap=3)
+            if fracs is None or [_num(f) for f in fracs] \
+                    != list(LADDER_FRACTIONS):
+                return None
+        return legs
+    return None
 
 
 def _banked_roles(banked) -> set | None:
@@ -716,9 +919,16 @@ def _banked_roles(banked) -> set | None:
     junk roles are corrupt state — re-banking a leg is the
     failure this guards, so corrupt state banks nothing."""
     if isinstance(banked, str):
-        roles = [banked] if banked else []
+        stored = _stored_str(banked)
+        roles = [stored] if stored else []
     elif isinstance(banked, (list, tuple, set, frozenset)):
-        roles = list(banked)
+        # Stored items, stored text (geo6): a set/list subclass
+        # claiming "tp1" via __iter__, or a str subclass
+        # claiming it via __eq__, reads as what it stores.
+        seq = _bounded_seq(banked, cap=2)
+        if seq is None:
+            return None
+        roles = [_stored_str(r) for r in seq]
     else:
         return None
     if len(roles) != len(set(roles)) or any(

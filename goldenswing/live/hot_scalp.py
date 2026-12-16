@@ -38,9 +38,12 @@ import math
 import numbers
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ..finite import clamp_finite
@@ -66,14 +69,32 @@ _MAX_HIERARCHY = 1024
 
 
 def _num(value) -> float | None:
-    """Finite real number or None — bool/string/hostile
-    ``__float__`` are never coerced."""
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+    """Stored-value finite number or None (geo6b) —
+    bool/string are never coerced, and a float subclass
+    stored entry 3790 claiming 3700 (or stored spread 500
+    claiming 0.4) is judged on the STORED value via
+    base-class conversion; honest numpy/Decimal/Fraction
+    producers measure the same."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
         return None
     try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, np.floating):
+            out = np.floating.__float__(value)
+        elif isinstance(value, np.integer):
+            out = float(np.integer.__int__(value))
+        elif isinstance(value, Decimal):
+            out = Decimal.__float__(value)
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        elif isinstance(value, numbers.Real):
+            out = float(value)
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
 
@@ -85,11 +106,71 @@ def _price(value) -> float | None:
 
 
 def _direction(value) -> int:
-    """Exactly +1/-1; 0/2/True/"1" are corrupt, never a side."""
-    if isinstance(value, bool) \
-            or not isinstance(value, numbers.Real):
+    """Exactly stored +1/-1 (geo6b); 0/2/True/"1" and an int
+    subclass stored 999 claiming +1 via __eq__/__int__ are
+    corrupt, never a side.  Honest 1.0/Fraction(1) measure
+    the same as 1."""
+    out = _num(value)
+    if out is None or out not in (1.0, -1.0):
         return 0
-    return int(value) if value in (1, -1) else 0
+    return int(out)
+
+
+def _stored_dict(value) -> dict | None:
+    """Snapshot of a dict's stored items, read once (geo6b)."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {k: dict.__getitem__(value, k)
+                for k in dict.keys(value)}
+    except Exception:  # noqa: BLE001 - corrupt container
+        return None
+
+
+def _stored_items(value) -> list | None:
+    """Snapshot of a list/tuple's stored items (geo6b): an
+    iteration/len hook claiming a far hierarchy or an HTF
+    anchor kind over stored near/m5 items is judged stored."""
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    return None
+
+
+def _snapshot_frame(frame):
+    """Plain frame copied from validated OHLC arrays, read
+    once (geo6b), or None: a lying/masked frame cannot
+    shift bars between swing detection and the fallback
+    extreme, and corrupt bars yield no levels."""
+    if frame is None:
+        return None
+    try:
+        n = len(frame)
+        cols = list(frame.columns)
+        index = list(frame.index)
+        arrays = {}
+        for col in ("open", "high", "low", "close"):
+            if col not in cols:
+                return None
+            series = frame[col]
+            if getattr(series.dtype, "kind", "") not in "fiu" \
+                    or len(series) != n or len(index) != n:
+                return None
+            arrays[col] = np.array(
+                series.to_numpy(dtype=float), dtype=float,
+                copy=True)
+        if not all(np.all(np.isfinite(a)) and np.all(a > 0)
+                   and np.all(a <= _PRICE_MAX)
+                   for a in arrays.values()) \
+                or not np.all(arrays["high"] >= np.maximum(
+                    arrays["open"], arrays["close"])) \
+                or not np.all(arrays["low"] <= np.minimum(
+                    arrays["open"], arrays["close"])):
+            return None
+        return pd.DataFrame(arrays, index=index)
+    except Exception:  # noqa: BLE001 - corrupt frame shape
+        return None
 
 
 @dataclass(frozen=True)
@@ -606,6 +687,7 @@ def _htf_swings(frame: pd.DataFrame, direction: int, edge: float,
     """
     direction = _direction(direction)
     edge = _price(edge)
+    frame = _snapshot_frame(frame)
     if direction == 0 or edge is None or frame is None \
             or len(frame) < 2 * 3 + 1:
         return []
@@ -639,6 +721,7 @@ def _targets_from_structure(m5: pd.DataFrame, direction: int,
     """
     direction = _direction(direction)
     entry = _price(entry)
+    m5 = _snapshot_frame(m5)
     if direction == 0 or entry is None or m5 is None:
         return []
     try:
@@ -726,6 +809,7 @@ def _target_hierarchy(m5: pd.DataFrame, direction: int,
     extreme) when no confirmed swing exists beyond the edge.
     """
     direction = _direction(direction)
+    m5 = _snapshot_frame(m5)
     if direction == 0 or m5 is None:
         return []
     edge = _price(zone_high) if direction > 0 else _price(zone_low)
@@ -919,8 +1003,12 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     mid = _price(entry_mid)
     stop_f = _price(stop)
     spread_f = _num(spread)
+    # cfg fields read exactly once (geo6b): a flipping
+    # property cannot validate at the 1.50R floor and plan
+    # at a claimed lower one.
     floor = _num(getattr(cfg, "min_planned_net_rr", None))
     step_r = _num(getattr(cfg, "min_ladder_step_r", None))
+    min_net_rr = _num(getattr(cfg, "min_net_reward_risk", None))
     cfg_ok = isinstance(cfg, HotScalpConfig) \
         and floor is not None and 0 < floor <= 100 \
         and step_r is not None and 0 < step_r <= 100
@@ -946,7 +1034,16 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         risk = risk if math.isfinite(risk) and risk > 0 else 0.0
     # Hierarchy: bounded consumption, never an unbounded drain.
     raw_prices: list = []
-    if isinstance(hierarchy_prices, (str, bytes, dict)):
+    stored_prices = _stored_items(hierarchy_prices)
+    if stored_prices is not None:
+        # Stored items only (geo6b): iteration hooks claiming
+        # a far clearing hierarchy over stored sub-floor
+        # prices never select.
+        raw_prices = stored_prices[:_MAX_HIERARCHY + 1]
+        if len(raw_prices) > _MAX_HIERARCHY:
+            corrupt = True
+            raw_prices = raw_prices[:_MAX_HIERARCHY]
+    elif isinstance(hierarchy_prices, (str, bytes, dict)):
         corrupt = True
     else:
         try:
@@ -970,13 +1067,18 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # bug — both fall back to M5-only.  Unknown kinds or
     # multiple anchors are corrupt, never selectable.
     kinds = ["m5"] * len(raw_prices)
-    if isinstance(leg_kinds, (list, tuple)) \
-            and len(leg_kinds) == len(raw_prices):
-        if all(isinstance(k, str)
-               and k in ("m5", "htf", "htf_anchor")
-               for k in leg_kinds) \
-                and list(leg_kinds).count("htf_anchor") <= 1:
-            kinds = list(leg_kinds)
+    stored_kinds = _stored_items(leg_kinds)
+    if stored_kinds is not None \
+            and len(stored_kinds) == len(raw_prices):
+        # Stored kind text only (geo6b): iteration claiming
+        # an HTF anchor over stored m5 kinds, or a str
+        # subclass claiming "htf_anchor", never anchors.
+        kinds_s = [str.__str__(k) if isinstance(k, str) else None
+                   for k in stored_kinds]
+        if all(k in ("m5", "htf", "htf_anchor")
+               for k in kinds_s) \
+                and kinds_s.count("htf_anchor") <= 1:
+            kinds = kinds_s
         else:
             corrupt = True
     elif leg_kinds is not None \
@@ -992,11 +1094,16 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                        if k == "htf_anchor"), None)
     anchor = None
     if anchor_idx is not None:
-        src = htf_objective if isinstance(
-            htf_objective, dict) else {}
-        tf = src.get("timeframe")
-        source = src.get("source")
+        src = _stored_dict(htf_objective) or {}
+        tf_raw = src.get("timeframe")
+        tf = str.__str__(tf_raw) \
+            if isinstance(tf_raw, str) else None
+        source_raw = src.get("source")
+        source = str.__str__(source_raw) \
+            if isinstance(source_raw, str) else None
         swing_ts = src.get("swing_ts")
+        if isinstance(swing_ts, str):
+            swing_ts = str.__str__(swing_ts)
         expected_source = (
             f"{tf.lower()}_swing_"
             f"{'high' if d > 0 else 'low'}"
@@ -1137,8 +1244,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
         "risk": risk,
         "spread": spread_f if spread_f is not None
                   and spread_f >= 0 else 0.0,
-        "min_net_reward_risk": _num(
-            getattr(cfg, "min_net_reward_risk", None)) or 0.0,
+        "min_net_reward_risk": min_net_rr or 0.0,
         "min_planned_net_rr": floor,
         "min_ladder_step_r": step_r,
         "legs": legs,

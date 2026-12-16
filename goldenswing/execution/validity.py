@@ -63,6 +63,7 @@ the setup is more likely dead than alive), not a fit.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import unicodedata
@@ -132,17 +133,103 @@ _MAX_DETAIL = 500
 
 def _fin(v):
     """Finite real or None.  Bool/string/None are not readings
-    (True fabricated +1 support; "false" is not a number)."""
+    (True fabricated +1 support; "false" is not a number).
+
+    Subclasses read at their STORED value (geo6c): a float
+    subclass stored -1 claiming +1 through __float__ argued
+    support, and a flipping __float__ was validated sane and
+    executed inverted (TOCTOU).  float.__float__/int.__int__
+    read the payload the object actually carries; numpy
+    float64 is a float subclass and reads stored honestly.
+    Decimal/Fraction/masked scalars are corrupt shapes here."""
     tv = type(v)
     if tv is float:
         return v if math.isfinite(v) else None
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool):
         return None
     try:
-        f = float(v)  # float(10**400) raises OverflowError
-    except OverflowError:
+        if isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, int):
+            f = float(int.__int__(v))  # 10**400 overflows
+        else:
+            return None
+    except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _stored_items(d, limit=1000):
+    """(key, value) pairs from a dict's stored payload.
+
+    A dict subclass lying through get/items/keys claimed a
+    live setup over a stored dead one (geo6c); dict.items
+    unbound reads what is actually stored, bounded."""
+    if not isinstance(d, dict):
+        return []
+    try:
+        return list(islice(dict.items(d), limit))
+    except Exception:  # noqa: BLE001 — unreadable dict
+        return []
+
+
+def _stored_seq(v, limit=_MAX_EVIDENCE):
+    """Items from a list/tuple's stored payload, bounded.
+
+    A list subclass lying through __iter__/__getitem__
+    claimed support readings over stored kill readings."""
+    if isinstance(v, list):
+        get, n = list.__getitem__, list.__len__(v)
+    elif isinstance(v, tuple):
+        get, n = tuple.__getitem__, tuple.__len__(v)
+    else:
+        return None
+    return [get(v, i) for i in range(min(n, limit))]
+
+
+#: Sentinel: JSON text that failed strict parsing.  A state
+#: record that cannot be read honestly is DEAD, never the
+#: plain alive prior (geo6c); weights fall back to defaults.
+_CORRUPT_RECORD = object()
+
+
+def _load_record(d):
+    """Persisted record as a plain stored dict, or None.
+
+    Accepts the dict shape callers pass today AND raw JSON
+    text: text is parsed with duplicate keys REJECTED at
+    every level (last-wins resurrected a dead setup:
+    {"alive": false, "alive": true}) and NaN/Infinity
+    tokens refused (1e999 parses to inf and _fin refuses
+    it downstream).  A lying dict subclass reads stored."""
+    if isinstance(d, (str, bytes)):
+        def _no_dup(pairs):
+            out = {}
+            for k, v in pairs:
+                if k in out:
+                    raise ValueError(f"duplicate key {k!r}")
+                out[k] = v
+            return out
+
+        def _no_const(tok):
+            raise ValueError(f"non-finite token {tok}")
+
+        try:
+            d = json.loads(d, object_pairs_hook=_no_dup,
+                           parse_constant=_no_const)
+        except Exception:  # noqa: BLE001 — corrupt record
+            return _CORRUPT_RECORD
+    if not isinstance(d, dict):
+        return None
+    return dict(_stored_items(d))
+
+
+def _canonical_values(record, name):
+    """Every value in ``record`` whose key canonicalizes to
+    ``name`` — respelled critical keys ("alive\u200b": false)
+    were ignored and the dead marker never capped."""
+    return [v for k, v in record.items()
+            if type(k) is str and _canonical_name(k) == name]
 
 
 def _pos(v):
@@ -186,11 +273,15 @@ def _canonical_name(v) -> str:
     Producer names are ASCII snake_case by contract."""
     if type(v) is not str:
         return "unknown"
-    text = unicodedata.normalize("NFKC", _clean_text(v))
+    # NFD first: NFKC composes "a"+combining-grave into the
+    # single non-ASCII "à" before marks can strip (geo6c).
+    text = unicodedata.normalize("NFD", _clean_text(v))
     text = "".join(
         c for c in text
         if c.isspace()
-        or unicodedata.category(c) not in ("Cf", "Cc"))
+        or unicodedata.category(c)
+        not in ("Cf", "Cc", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text)
     # Homoglyph respellings fold to the Latin producer they
     # imitate (Cyrillic/Greek lookalikes); any other
     # non-ASCII name is the single "unknown" voice.
@@ -231,6 +322,9 @@ def _evidence_items(evidence) -> list:
     if isinstance(evidence, (str, bytes, dict)) \
             or evidence is None:
         return []
+    stored = _stored_seq(evidence)
+    if stored is not None:
+        return stored
     out = []
     try:
         for item in evidence:
@@ -251,6 +345,7 @@ def _count(v):
     """Exact non-negative count or None (1.9/True/"3" refuse)."""
     if isinstance(v, bool) or not isinstance(v, int):
         return None
+    v = int.__int__(v)  # stored, never a lying __int__/__le__
     return v if 0 <= v <= 10 ** 9 else None
 
 
@@ -423,7 +518,7 @@ class EvidenceWeights:
             # persisted "Structure" must be structure's weight,
             # not a second producer's.
             canon: dict[str, object] = {}
-            for k, v in islice(self.weights.items(), 1000):
+            for k, v in _stored_items(self.weights):
                 name = _weight_key(k)
                 if name is not None:
                     canon.setdefault(name, v)
@@ -444,17 +539,14 @@ class EvidenceWeights:
         if type(stored) is not dict:
             if not isinstance(stored, dict):
                 return 1.0
-            try:
-                stored = dict(islice(stored.items(), 1000))
-            except Exception:  # noqa: BLE001 — unreadable dict
-                return 1.0
+            stored = dict(_stored_items(stored))
         if name in stored:
             raw = stored[name]
         else:
             # Forged in after construction under a variant
             # spelling: still the same producer's weight.
             raw = 1.0
-            for k, v in islice(stored.items(), 1000):
+            for k, v in _stored_items(stored):
                 if _weight_key(k) == name:
                     raw = v
                     break
@@ -540,10 +632,7 @@ class EvidenceWeights:
         stored = self.__dict__.get("weights") \
             if isinstance(self.__dict__, dict) else None
         if isinstance(stored, dict):
-            try:
-                keys = list(islice(stored, 1000))
-            except Exception:  # noqa: BLE001 — unreadable dict
-                keys = []
+            keys = [k for k, _v in _stored_items(stored)]
             for k in keys:
                 name = _weight_key(k)
                 if name is not None:
@@ -554,34 +643,43 @@ class EvidenceWeights:
                     self.__dict__.get("outcomes")) or 0}
 
     @classmethod
-    def from_dict(cls, d: dict | None) -> EvidenceWeights:
+    def from_dict(cls, d) -> EvidenceWeights:
         """Total: ANY persisted shape loads to sane weights.
 
         A list state, a list ``weights``, a string/NaN
         ``outcomes`` used to raise here — the runner caught it
         and silently fell back to priors, discarding every
-        learned weight for one corrupt field."""
-        if not isinstance(d, dict) or not d:
+        learned weight for one corrupt field.  Raw JSON text
+        loads with duplicate keys rejected (geo6c); a lying
+        dict subclass reads stored; canonical-duplicate
+        producer keys take the SMALLER weight, never the
+        claimed maximum."""
+        record = _load_record(d)
+        if record is _CORRUPT_RECORD or not record:
             return cls()
         w = dict(DEFAULT_WEIGHTS)
-        raw = d.get("weights")
+        raw = record.get("weights")
         if isinstance(raw, dict):
-            seen = set()
-            for k, v in islice(raw.items(), 1000):
+            seen: set = set()
+            for k, v in _stored_items(raw):
                 name = _weight_key(k)
                 if name is None:
                     continue
-                if name in seen:
-                    continue  # one producer, one voice
-                seen.add(name)
                 fv = _fin(v)
                 if fv is None:
                     continue  # keep default; NaN is not dominance
-                w[name] = (0.0 if name == "age" else
-                           max(WEIGHT_MIN,
-                               min(WEIGHT_MAX, fv)))
+                cand = (0.0 if name == "age" else
+                        max(WEIGHT_MIN, min(WEIGHT_MAX, fv)))
+                # One producer, one voice: respelled duplicates
+                # cannot raise the weight above the stored min
+                # (a single honest learned weight stands).
+                w[name] = min(w[name], cand) if name in seen else cand
+                seen.add(name)
+        outcomes = [_count(v) for v in
+                    _canonical_values(record, "outcomes")]
+        outcomes = [o for o in outcomes if o is not None]
         return cls(weights=w,
-                   outcomes=_count(d.get("outcomes")) or 0)
+                   outcomes=min(outcomes) if outcomes else 0)
 
 def _copy_evidence(ev) -> Evidence:
     """A fresh Evidence with the sound fields: state/verdict
@@ -600,13 +698,17 @@ def _copy_plain(v, depth: int = 0):
         return None
     if isinstance(v, dict):
         return {k: _copy_plain(val, depth + 1)
-                for k, val in islice(v.items(), 64)
+                for k, val in _stored_items(v, 64)
                 if type(k) is str}
-    if isinstance(v, (list, tuple)):
-        return [_copy_plain(x, depth + 1)
-                for x in islice(v, 200)]
-    if v is None or isinstance(v, (bool, int, str)):
+    stored = _stored_seq(v, 200)
+    if stored is not None:
+        return [_copy_plain(x, depth + 1) for x in stored]
+    if v is None or type(v) is bool:
         return v
+    if isinstance(v, str):
+        return _clean_text(str.__str__(v))
+    if isinstance(v, int):
+        return int.__int__(v)
     if type(v) is float:
         return v if math.isfinite(v) else None
     return None
@@ -639,17 +741,17 @@ class ValidityState:
             self.bars_judged = 0
         # Copies, never aliases: mutating the caller's list
         # or mover/history dicts must not rewrite the state.
+        stored_ev = _stored_seq(self.last_evidence)
         self.last_evidence = (
-            [_copy_evidence(e)
-             for e in self.last_evidence[:_MAX_EVIDENCE]
+            [_copy_evidence(e) for e in stored_ev
              if isinstance(e, Evidence)]
-            if isinstance(self.last_evidence, (list, tuple))
-            else [])
+            if stored_ev is not None else [])
         self.last_movers = _sound_movers(self.last_movers)
+        stored_hist = _stored_seq(self.history, 100000)
         self.history = (
-            [_copy_plain(h) for h in self.history[-200:]
+            [_copy_plain(h) for h in stored_hist[-200:]
              if isinstance(h, dict)]
-            if isinstance(self.history, (list, tuple)) else [])
+            if stored_hist is not None else [])
 
     def _log_odds(self) -> float:
         """Current log-odds, revalidated: forged/persisted
@@ -693,24 +795,44 @@ class ValidityState:
         capped by every recorded reading (the lower reading
         wins); junk restores to the plain prior, never an
         extreme.  Legacy records carrying only
-        prior/log_odds/bars_judged restore as before."""
-        if not isinstance(d, dict):
+        prior/log_odds/bars_judged restore as before.
+
+        Geo6c: raw JSON text loads with duplicate keys
+        rejected whole (last-wins resurrected the dead), a
+        lying dict subclass reads stored, and respelled
+        critical keys ("alive\u200b": false) still cap —
+        canonical duplicates take the most conservative
+        reading on every field."""
+        record = _load_record(d)
+        if record is _CORRUPT_RECORD:
+            return cls(prior=0.05, log_odds=-LOG_ODDS_MAX)
+        if record is None:
             return cls()
+        priors = [_prior(v) for v in
+                  _canonical_values(record, "prior")]
+        log_odds = [_fin(v) for v in
+                    _canonical_values(record, "log_odds")]
+        log_odds = [v for v in log_odds if v is not None]
+        bars = [_count(v) for v in
+                _canonical_values(record, "bars_judged")]
+        bars = [b for b in bars if b is not None]
         state = cls(
-            prior=_prior(d.get("prior")),
-            log_odds=_fin(d.get("log_odds")),
-            bars_judged=_count(d.get("bars_judged")) or 0,
-            last_movers=d.get("movers")
-            if isinstance(d.get("movers"), (list, tuple))
-            else d.get("last_movers"))
+            prior=min(priors) if priors else 0.6,
+            log_odds=min(log_odds) if log_odds else None,
+            bars_judged=min(bars) if bars else 0,
+            last_movers=record.get("movers")
+            if isinstance(record.get("movers"), (list, tuple))
+            else record.get("last_movers"))
         caps = []
-        if d.get("alive") is False:
+        if any(v is False for v in
+               _canonical_values(record, "alive")):
             caps.append(_logit(KILL_CONVICTION) - 0.01)
-        conv = _fin(d.get("conviction"))
-        if conv is not None and 0.0 <= conv <= 1.0:
-            # +0.001: to_dict rounds conviction to 4dp; the
-            # honest round-trip must not erode itself.
-            caps.append(_logit(min(0.95, conv + 0.001)))
+        for raw in _canonical_values(record, "conviction"):
+            conv = _fin(raw)
+            if conv is not None and 0.0 <= conv <= 1.0:
+                # +0.001: to_dict rounds conviction to 4dp; the
+                # honest round-trip must not erode itself.
+                caps.append(_logit(min(0.95, conv + 0.001)))
         if caps:
             state.log_odds = min(state.log_odds, min(caps))
         return state
@@ -739,9 +861,10 @@ def _sound_movers(movers) -> list:
     text) never journal or persist, and the copies break
     aliasing with the caller's dicts."""
     out = []
-    if not isinstance(movers, (list, tuple)):
+    stored = _stored_seq(movers)
+    if stored is None:
         return out
-    for m in islice(movers, _MAX_EVIDENCE):
+    for m in stored:
         if type(m) is not dict:
             continue
         contrib = _fin(m.get("contribution"))
@@ -775,11 +898,11 @@ class Verdict:
         # conviction (NaN + alive=True journaled a keep).
         self.alive = self.conviction >= KILL_CONVICTION
         self.movers = _sound_movers(self.movers)
+        stored_ev = _stored_seq(self.evidence)
         self.evidence = (
-            [_copy_evidence(e)
-             for e in islice(self.evidence, _MAX_EVIDENCE)
+            [_copy_evidence(e) for e in stored_ev
              if isinstance(e, Evidence)]
-            if isinstance(self.evidence, (list, tuple)) else [])
+            if stored_ev is not None else [])
         self.detail = _detail(self.detail) \
             if type(self.detail) is str else ""
 
@@ -937,12 +1060,10 @@ def rejudge(state: ValidityState, evidence: list,
     if type(history) is not list:
         # A list subclass that raises on append (or junk)
         # cannot crash the judgment after conviction moved.
-        try:
-            history = [_copy_plain(h) for h in islice(
-                history, 200) if isinstance(h, dict)] \
-                if isinstance(history, (list, tuple)) else []
-        except Exception:  # noqa: BLE001 — unreadable history
-            history = []
+        stored_hist = _stored_seq(history, 200)
+        history = ([_copy_plain(h) for h in stored_hist
+                    if isinstance(h, dict)]
+                   if stored_hist is not None else [])
     elif len(history) > 199:
         history = [_copy_plain(h) if isinstance(h, dict) else h
                    for h in history[-199:]]
@@ -999,19 +1120,18 @@ def _copy_ctx_value(v, depth: int = 0):
     if depth > 4:
         return v
     if isinstance(v, dict):
-        try:
-            return {k: _copy_ctx_value(val, depth + 1)
-                    for k, val in v.items()}
-        except Exception:  # noqa: BLE001 — unreadable dict
-            return {}
-    if isinstance(v, (list, tuple)):
-        if len(v) > _MAX_BARS:
+        return {k: _copy_ctx_value(val, depth + 1)
+                for k, val in _stored_items(v, 10000)}
+    stored = _stored_seq(v, _MAX_BARS + 1)
+    if stored is not None:
+        if len(stored) > _MAX_BARS:
             # Never truncate: a frame list cut to its first
             # bars is stale evidence read as current.  The
             # container copy still breaks append/mutation of
             # the list itself; _arr abstains past the cap.
-            return list(v) if isinstance(v, list) else tuple(v)
-        copied = [_copy_ctx_value(x, depth + 1) for x in v]
+            full = _stored_seq(v, 10 ** 9)
+            return full if isinstance(v, list) else tuple(full)
+        copied = [_copy_ctx_value(x, depth + 1) for x in stored]
         return copied if isinstance(v, list) else tuple(copied)
     if isinstance(v, (set, frozenset)):
         return type(v)(v)
@@ -1031,7 +1151,8 @@ def _ctx_snapshot(ctx: dict) -> dict:
     copied, so a producer cannot rewrite the bars,
     direction, zone or extra readings a later producer (or
     the caller) reads."""
-    return {k: _copy_ctx_value(v) for k, v in ctx.items()}
+    return {k: _copy_ctx_value(v)
+            for k, v in _stored_items(ctx, 10000)}
 
 
 def producers() -> list:
@@ -1047,10 +1168,7 @@ def gather_evidence(ctx: dict) -> list:
     # Snapshot: a producer mutating ctx must not rewrite the
     # context later producers (or the caller) read — a vandal
     # producer flipped direction/price for the breach read.
-    try:
-        ctx = dict(ctx)
-    except Exception:  # noqa: BLE001 — unreadable ctx abstains
-        return []
+    ctx = dict(_stored_items(ctx, 10000))
     out: list = []
     try:
         registry = tuple(_PRODUCERS)
@@ -1082,10 +1200,14 @@ def _arr(frame: dict, key: str):
     if v is None or isinstance(
             v, (str, bytes, dict, set, frozenset)):
         return None
-    try:
-        raw = list(islice(iter(v), _MAX_BARS + 1))
-    except Exception:  # noqa: BLE001 — broken stream = absent
-        return None
+    stored = _stored_seq(v, _MAX_BARS + 1)
+    if stored is not None:
+        raw = stored
+    else:
+        try:
+            raw = list(islice(iter(v), _MAX_BARS + 1))
+        except Exception:  # noqa: BLE001 — broken stream
+            return None
     if not raw or len(raw) > _MAX_BARS:
         return None
     vals = []
@@ -1122,6 +1244,7 @@ def _frame_arrays(frame):
         return {}
     if not isinstance(frame, dict):
         return None
+    frame = dict(_stored_items(frame, 64))
     arrays = {}
     for key in ("open", "high", "low", "close"):
         if frame.get(key) is None:
@@ -1150,14 +1273,31 @@ def _frame_arrays(frame):
 
 
 def _frames(ctx: dict) -> dict:
+    """Frame map with canonical clock keys: a respelled
+    "H4\u200b" is the H4 clock (it silently read as absent),
+    and canonical duplicates are ambiguous — dropped, never
+    last-wins (geo6c)."""
     f = ctx.get("frames")
-    return f if isinstance(f, dict) else {}
+    if not isinstance(f, dict):
+        return {}
+    out: dict = {}
+    ambiguous = set()
+    for k, v in _stored_items(f, 64):
+        if type(k) is not str:
+            continue
+        name = _canonical_name(k).upper()
+        if name in out:
+            ambiguous.add(name)
+        out[name] = v
+    for name in ambiguous:
+        out.pop(name, None)
+    return out
 
 
 def _entry_tf(ctx: dict) -> str:
     tf = ctx.get("entry_tf")
     if type(tf) is str and tf.strip():
-        return tf.strip().upper()
+        return _canonical_name(tf).upper()
     return "H1"
 
 

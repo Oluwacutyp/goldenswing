@@ -62,6 +62,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
+
+import numpy as np
 
 # Next-bar thresholds (spec).
 NEXT_CLOSE_BEYOND_ATR = 0.25
@@ -76,14 +80,58 @@ VOTE_ADJUST = 23.0
 
 
 def _strict_num(value) -> float | None:
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
+    """Stored-value finite number or None (geo6b): a float
+    subclass stored ATR 10 claiming 1000 shrank the missed
+    distance to nothing; base-class conversion judges the
+    stored value, honest numpy/Decimal/Fraction measure the
+    same, bool/string/junk never coerce."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
         return None
     try:
-        out = float(value)
-    except Exception:  # noqa: BLE001 - hostile __float__
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, np.floating):
+            out = np.floating.__float__(value)
+        elif isinstance(value, np.integer):
+            out = float(np.integer.__int__(value))
+        elif isinstance(value, Decimal):
+            out = Decimal.__float__(value)
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+
+def _exact_int(value) -> int | None:
+    """Exact stored int (geo6b): direction/waits subclasses
+    stored 999/-5 claiming +1/0 via __int__/__eq__ flipped
+    the breakout side and re-armed the wait forever."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, np.integer):
+        return np.integer.__int__(value)
+    return None
+
+
+def _stored_dict(value) -> dict | None:
+    """Snapshot of a dict's stored items, read once (geo6b):
+    a bar dict whose .get claims a near close over a stored
+    runaway close, or flips volume_ratio between reads, is
+    judged on what it stores."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {k: dict.__getitem__(value, k)
+                for k in dict.keys(value)}
+    except Exception:  # noqa: BLE001 - corrupt container
+        return None
 
 
 def _price(value) -> float | None:
@@ -117,8 +165,11 @@ class NextBarDecision:
 
 
 def _body_wick(bar: dict) -> float:
-    o, h, l, c = (float(bar["open"]), float(bar["high"]),
-                  float(bar["low"]), float(bar["close"]))
+    vals = [_strict_num(bar.get(k))
+            for k in ("open", "high", "low", "close")]
+    if any(v is None for v in vals):
+        return 0.0
+    o, h, l, c = vals
     body = abs(c - o)
     wick = (h - max(o, c)) + (min(o, c) - l)
     return body / wick if wick > 0 else float("inf")
@@ -126,8 +177,10 @@ def _body_wick(bar: dict) -> float:
 
 def _is_doji(bar: dict, atr: float) -> bool:
     bw = _body_wick(bar)
-    rng = (float(bar["high"]) - float(bar["low"])) / atr \
-        if atr > 0 else 0.0
+    hi, lo = _strict_num(bar.get("high")), \
+        _strict_num(bar.get("low"))
+    rng = (hi - lo) / atr if atr > 0 and hi is not None \
+        and lo is not None else 0.0
     return bw < _cap_ceiling(DOJI_BODY_WICK_MAX, 0.5) \
         and rng < _cap_ceiling(DOJI_RANGE_ATR, 0.25)
 
@@ -137,9 +190,14 @@ def is_high_vol(atr: float, atr_avg: float, *,
                 news: bool = False) -> bool:
     """High-volatility gate for the fast path: ATR > 1.5x its
     own average, or the NY open killzone, or a news session."""
-    if news:
+    # Exact stored vocabulary (geo6b): news="false" read
+    # truthy and a stored-junk session claiming
+    # "ny_killzone" via __eq__ both forced the fast path;
+    # respelled killzone text is not the killzone.
+    if news is True:
         return True
-    if session_killzone == "ny_killzone":
+    if isinstance(session_killzone, str) \
+            and str.__str__(session_killzone) == "ny_killzone":
         return True
     atr_v, avg_v = _strict_num(atr), _strict_num(atr_avg)
     return atr_v is not None and avg_v is not None \
@@ -170,30 +228,34 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
     # read dist 0 and waited/institutionalised past a runaway,
     # corrupt FVG top bypassed the missed check entirely,
     # string shapes crashed, negative waits re-armed forever.
-    score = _strict_num(attempt.get("score", 55.0)) \
-        if isinstance(attempt, dict) else None
+    # Snapshot read-once (geo6b): attempt/bar/FVG judged on
+    # stored items; every scalar judged on its stored value.
+    attempt_s = _stored_dict(attempt)
+    bar_s = _stored_dict(next_bar)
+    fvg_s = _stored_dict(fvg)
+    score = _strict_num(attempt_s.get("score", 55.0)) \
+        if attempt_s is not None else None
     bar = {}
-    if isinstance(next_bar, dict):
-        bar = {k: _price(next_bar.get(k))
+    if bar_s is not None:
+        bar = {k: _price(bar_s.get(k))
                for k in ("open", "high", "low", "close")}
-    vol_ratio = next_bar.get("volume_ratio") \
-        if isinstance(next_bar, dict) else None
-    if vol_ratio is not None:
-        vol_ratio = _strict_num(vol_ratio)
+    vol_raw = bar_s.get("volume_ratio") \
+        if bar_s is not None else None
+    vol_ratio = _strict_num(vol_raw) \
+        if vol_raw is not None else None
     edge_v, atr_v = _price(edge), _strict_num(atr)
-    dir_ok = not isinstance(breakout_dir, bool) \
-        and isinstance(breakout_dir, int) \
-        and int(breakout_dir) in (1, -1)
-    waits_ok = not isinstance(waits_used, bool) \
-        and isinstance(waits_used, int) and waits_used >= 0
+    dir_v = _exact_int(breakout_dir)
+    dir_ok = dir_v in (1, -1)
+    waits_v = _exact_int(waits_used)
+    waits_ok = waits_v is not None and waits_v >= 0
+    zone_low_v, zone_high_v = _price(zone_low), _price(zone_high)
     zone_ok = (zone_low is None and zone_high is None) or (
-        _price(zone_low) is not None
-        and _price(zone_high) is not None
-        and _price(zone_low) <= _price(zone_high))
-    fvg_top = _price(fvg.get("top")) if isinstance(fvg, dict) \
-        else None
-    fvg_bottom = _price(fvg.get("bottom")) \
-        if isinstance(fvg, dict) else None
+        zone_low_v is not None and zone_high_v is not None
+        and zone_low_v <= zone_high_v)
+    fvg_top = _price(fvg_s.get("top")) \
+        if fvg_s is not None else None
+    fvg_bottom = _price(fvg_s.get("bottom")) \
+        if fvg_s is not None else None
     fvg_ok = fvg is None or (fvg_top is not None
                              and fvg_bottom is not None
                              and fvg_bottom <= fvg_top)
@@ -203,8 +265,7 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
             or len(bar) < 4 \
             or bar["high"] < max(bar["open"], bar["close"]) \
             or bar["low"] > min(bar["open"], bar["close"]) \
-            or (isinstance(next_bar, dict)
-                and next_bar.get("volume_ratio") is not None
+            or (vol_raw is not None
                 and (vol_ratio is None or vol_ratio < 0)) \
             or edge_v is None or atr_v is None \
             or not edge_v * 1e-5 < atr_v <= edge_v * 0.5 \
@@ -216,9 +277,10 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
                    "ATR / edge / FVG / direction — invalidate, "
                    "no chase")
         return out
-    breakout_dir, edge, atr = int(breakout_dir), edge_v, atr_v
+    breakout_dir, edge, atr = dir_v, edge_v, atr_v
+    waits_used = waits_v
     if zone_low is not None:
-        zone_low, zone_high = _price(zone_low), _price(zone_high)
+        zone_low, zone_high = zone_low_v, zone_high_v
     if swing_level is not None:
         swing_level = _price(swing_level)
     if fvg is not None:
@@ -274,7 +336,8 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
         if swing_level is not None and \
                 (close - swing_level) * breakout_dir < 0:
             out.evidence.append("reclaim_bos")
-        if vol_ratio is not None and vol_ratio < RETAIL_VOLUME_MAX:
+        if vol_ratio is not None and vol_ratio < _cap_ceiling(
+                RETAIL_VOLUME_MAX, 0.8):
             out.evidence.append("volume_fade")
         if fvg is not None and float(fvg["bottom"]) <= close \
                 <= float(fvg["top"]):
@@ -368,6 +431,13 @@ def decide_m5_pair(attempt: dict, m5_bar1: dict, m5_bar2: dict,
     they disagree, the test waits — the caller maps that to
     INVALIDATE in the fast path (max 2 M5 bars, never a 3rd
     M5 bar and never an M15 wait)."""
+    # Snapshot once (geo6b): a container flipping between the
+    # two bars cannot agree with itself into institutional.
+    attempt = _stored_dict(attempt) or {}
+    m5_bar1 = _stored_dict(m5_bar1) or {}
+    m5_bar2 = _stored_dict(m5_bar2) or {}
+    if isinstance(kwargs.get("fvg"), dict):
+        kwargs = dict(kwargs, fvg=_stored_dict(kwargs["fvg"]))
     v1 = decide_next_bar(attempt, m5_bar1, **kwargs)
     v2 = decide_next_bar(attempt, m5_bar2, **kwargs)
     if v1.decision == v2.decision and v1.decision in (
@@ -393,16 +463,14 @@ def tick_reclaim(tick_price: float, *, edge: float,
     decisive test still decides.
     """
     tick_v, edge_v = _price(tick_price), _price(edge)
-    if tick_v is None or edge_v is None \
-            or isinstance(breakout_dir, bool) \
-            or not isinstance(breakout_dir, int) \
-            or int(breakout_dir) not in (1, -1):
+    dir_v = _exact_int(breakout_dir)
+    if tick_v is None or edge_v is None or dir_v not in (1, -1):
         return {"early_retail": False,
                 "back_inside": False, "bos_reclaim": False,
                 "log": "tick reclaim unmeasurable: degenerate "
                        "tick / edge / direction"}
     tick_price, edge = tick_v, edge_v
-    breakout_dir = int(breakout_dir)
+    breakout_dir = dir_v
     if swing_level is not None:
         swing_level = _price(swing_level)
     back_inside = (edge - tick_price) * breakout_dir > 0

@@ -30,6 +30,9 @@ exit R is measured against that locked SL, never a moved one.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
+from fractions import Fraction
 
 from ..finite import sanitize_finite
 
@@ -52,10 +55,101 @@ _ALIASES = {
 }
 
 
+#: Cyrillic/Greek lookalikes that imitate Latin reason text.
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ѕ": "s", "һ": "h",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ο": "o",
+    "ρ": "p", "τ": "t", "χ": "x",
+})
+
+
+def _canonical_reason(v) -> str:
+    """One exit, one spelling (geo6c): zero-width/BOM/
+    fullwidth/combining/homoglyph respellings of "sl" split
+    the journal vocabulary; they fold to the canonical word.
+    A str subclass reads stored, never its claimed __str__."""
+    if isinstance(v, str):
+        v = str.__str__(v)
+    elif v is None:
+        return ""
+    else:
+        return ""
+    text = unicodedata.normalize("NFD", v)
+    text = "".join(
+        c for c in text
+        if c.isspace() or unicodedata.category(c)
+        not in ("Cf", "Cc", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text)
+    text = text.lower().translate(_CONFUSABLES)
+    if not text.isascii():
+        return "unknown"
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+
+
+def _num(v):
+    """Strict finite number or None (geo6c): bool/string/
+    Decimal/masked are corrupt shapes, subclasses read at
+    their STORED value (a stop stored 3690 claiming 3699
+    minted 15R from a 1.5R exit), exact Fraction is honest
+    arithmetic, numpy scalars read their item."""
+    if isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, float):
+            out = float.__float__(v)
+        elif isinstance(v, int):
+            out = float(int.__int__(v))
+        elif type(v) is Fraction:
+            out = v.numerator / v.denominator
+        elif type(v).__module__ == "numpy" \
+                and type(v).__name__ in (
+                    "float16", "float32", "float64",
+                    "int8", "int16", "int32", "int64",
+                    "uint8", "uint16", "uint32", "uint64"):
+            out = float(v.item())
+        else:
+            return None
+    except Exception:  # noqa: BLE001 — overflow/hostile shape
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _direction(v):
+    """Exact +1/-1 stored; True and a lying int subclass
+    stored 0 claiming 1 are no direction."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        v = int.__int__(v)
+    elif type(v).__module__ == "numpy" and type(v).__name__ in (
+            "int8", "int16", "int32", "int64"):
+        v = v.item()
+    else:
+        return None
+    return v if v in (1, -1) else None
+
+
+def _stored_seq(v, limit=10000):
+    if isinstance(v, list):
+        get, n = list.__getitem__, list.__len__(v)
+    elif isinstance(v, tuple):
+        get, n = tuple.__getitem__, tuple.__len__(v)
+    else:
+        return None
+    return [get(v, i) for i in range(min(n, limit))]
+
+
+def _stored_items(d, limit=1000):
+    if not isinstance(d, dict):
+        return []
+    return list(dict.items(d))[:limit]
+
+
 def normalize_exit_reason(reason: str) -> str:
     """Canonical exit reason.  Unknown reasons pass through
     lower-cased (never silently re-labelled as something else)."""
-    r = str(reason or "").strip().lower().replace(" ", "_")
+    r = _canonical_reason(reason)
     if not r:
         return "unknown"
     if r in EXIT_REASONS:
@@ -65,18 +159,24 @@ def normalize_exit_reason(reason: str) -> str:
 
 def partial_r(*, entry_price: float, stop: float, direction: int,
               exit_price: float) -> float:
-    """R of one exit price against the locked entry/stop."""
-    try:
-        entry_price = float(entry_price)
-        stop = float(stop)
-        exit_price = float(exit_price)
-    except (TypeError, ValueError):
+    """R of one exit price against the locked entry/stop.
+
+    Fail-closed geometry (geo6c): strict stored numbers, the
+    stop must sit on the LOSS side (a long stop above entry
+    is widened/inverted geometry, not risk — abs() graded it
+    as risk), and epsilon risk / absurd prices mint no R."""
+    entry_price = _num(entry_price)
+    stop = _num(stop)
+    exit_price = _num(exit_price)
+    direction = _direction(direction)
+    if entry_price is None or stop is None or exit_price is None \
+            or direction is None:
         return 0.0
-    if not all(math.isfinite(v)
+    if not all(1e-4 <= v <= 1e7
                for v in (entry_price, stop, exit_price)):
         return 0.0
-    risk = abs(entry_price - stop)
-    if risk <= 0 or direction not in (1, -1):
+    risk = (entry_price - stop) * direction
+    if risk <= max(1e-9, abs(entry_price) * 1e-6):
         return 0.0
     return (exit_price - entry_price) * direction / risk
 
@@ -88,18 +188,35 @@ def realized_r(partials, final_r: float) -> float:
     of the original position banked at R ``r``).  ``final_r`` is
     the R of the final exit on the remainder.  Fractions must sum
     to <= 1.0 — over-banking is a bug, never silently clipped.
-    """
+
+    Geo6c: containers read stored (a lying list/dict claimed
+    small fractions over stored full banking), numbers are
+    strict stored values (string/bool/Decimal refuse), a
+    respelled duplicate key is corrupt, and |R| beyond 1e6
+    is corrupt, never expectancy."""
+    if partials is None:
+        items = []
+    else:
+        items = _stored_seq(partials)
+        if items is None:
+            raise TypeError(f"partials is not a list: {partials!r}")
     total_frac = 0.0
     total = 0.0
-    for p in partials or []:
+    for p in items:
         if not isinstance(p, dict):
             raise TypeError(f"partial is not a dict: {p!r}")
-        try:
-            frac = float(p.get("fraction", 0.0))
-            r = float(p.get("r", 0.0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"partial not numeric: {p!r}") from exc
-        if not (math.isfinite(frac) and math.isfinite(r)):
+        fields = {}
+        for k, v in _stored_items(p):
+            canon = _canonical_reason(k) \
+                if isinstance(k, str) else None
+            if canon in ("fraction", "r"):
+                if canon in fields:
+                    raise ValueError(
+                        f"partial duplicate key: {p!r}")
+                fields[canon] = v
+        frac = _num(fields.get("fraction", 0.0))
+        r = _num(fields.get("r", 0.0))
+        if frac is None or r is None or abs(r) > 1e6:
             raise ValueError(f"partial not finite: {p!r}")
         if frac < 0.0 or frac > 1.0:
             raise ValueError(f"partial fraction out of range: {frac}")
@@ -108,13 +225,13 @@ def realized_r(partials, final_r: float) -> float:
     if total_frac > 1.0 + 1e-9:
         raise ValueError(
             f"partial fractions sum to {total_frac:.3f} > 1.0")
-    try:
-        final_r = float(final_r)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"final_r not numeric: {final_r!r}") from exc
-    if not math.isfinite(final_r):
+    final_r = _num(final_r)
+    if final_r is None or abs(final_r) > 1e6:
         raise ValueError(f"final_r not finite: {final_r!r}")
-    return total + max(0.0, 1.0 - total_frac) * final_r
+    out = total + max(0.0, 1.0 - total_frac) * final_r
+    if not math.isfinite(out):
+        raise ValueError("realized R not finite")
+    return out
 
 
 def build_journal_entry(state_payload: dict, *, reason: str,
@@ -133,43 +250,95 @@ def build_journal_entry(state_payload: dict, *, reason: str,
     opposing + TP adjustment, and the exit.  JSON-safe: the
     payload is already JSON-safe, so the entry is too.
     """
+    # Snapshot stored payload once (geo6c): a lying dict
+    # subclass claimed direction/regime/flags over stored
+    # values, "false" journaled late_confirm=True, string
+    # numbers rode through, and partials/narrative aliased
+    # the caller's containers for later mutation.
     if hasattr(state_payload, "payload"):
-        payload = state_payload.payload()
+        raw_payload = state_payload.payload()
     else:
-        payload = dict(state_payload or {})
-    entry = dict(payload.get("entry") or {}) \
-        if isinstance(payload.get("entry"), dict) else {}
-    try:
-        realized_v = float(realized)
-        if not math.isfinite(realized_v):
-            realized_v = None
-    except (TypeError, ValueError):
-        realized_v = None
+        raw_payload = state_payload
+    payload = dict(_stored_items(raw_payload)) \
+        if isinstance(raw_payload, dict) else {}
+
+    def _clean_value(v, depth=0):
+        # Stored scalars only: sanitize_finite would journal a
+        # lying float subclass at its claimed finiteness.
+        if depth > 4:
+            return None
+        if v is None or type(v) is bool:
+            return v
+        if isinstance(v, str):
+            from ..finite import _clean_str
+            return _clean_str(str.__str__(v)[:500])
+        if isinstance(v, (int, float)) or type(v) is Fraction:
+            return _num(v)
+        if isinstance(v, dict):
+            return {str.__str__(k): _clean_value(val, depth + 1)
+                    for k, val in _stored_items(v, 64)
+                    if isinstance(k, str)}
+        seq = _stored_seq(v, 200)
+        if seq is not None:
+            return [_clean_value(x, depth + 1) for x in seq]
+        return None
+
+    def _section(name):
+        v = payload.get(name)
+        return _clean_value(v) if isinstance(v, dict) else {}
+
+    def _text(name, default):
+        v = payload.get(name, default)
+        if type(v) is not str:
+            return default
+        from ..finite import _clean_str
+        return _clean_str(v[:500])
+
+    def _flag(name):
+        return payload.get(name) is True
+
+    clean_partials = []
+    stored_partials = _stored_seq(partials) \
+        if partials is not None else []
+    for part in stored_partials or []:
+        if isinstance(part, dict):
+            fields = dict(_stored_items(part))
+            frac, r = _num(fields.get("fraction")), \
+                _num(fields.get("r"))
+            if frac is not None and r is not None \
+                    and 0.0 <= frac <= 1.0 and abs(r) <= 1e6:
+                clean_partials.append(
+                    {"fraction": frac, "r": r})
+    narrative = _stored_seq(payload.get("narrative")) or []
+    atr_ratio = _num(payload["atr_ratio"]) \
+        if "atr_ratio" in payload else 0.0
+    direction = _direction(payload.get("direction"))
     return sanitize_finite({
         "kind": "narrative_exit",
         "exit_reason": normalize_exit_reason(reason),
-        "realized_r": realized_v,
-        "pnl_dollars": pnl_dollars,
-        "exit_price": exit_price,
-        "partials": list(partials or []),
-        "direction": payload.get("direction")
-        if payload.get("direction") in (1, -1) else 0,
-        "regime": payload.get("regime", "unknown"),
-        "entry": entry,
-        "zone": payload.get("zone") or {},
-        "sweep": payload.get("sweep") or {},
-        "displacement": payload.get("displacement") or {},
-        "confirm": payload.get("confirm") or {},
-        "management": payload.get("management") or {},
-        "opposing": payload.get("opposing") or {},
-        "entry_tier": payload.get("entry_tier", ""),
-        "tp_adjustment": payload.get("tp_adjustment") or {},
-        "atr_regime": payload.get("atr_regime", "NORMAL"),
-        "atr_ratio": payload.get("atr_ratio", 0.0),
-        "late_confirm": bool(payload.get("late_confirm", False)),
-        "high_vol": bool(payload.get("high_vol", False)),
-        "complex_pullback": bool(
-            payload.get("complex_pullback", False)),
-        "narrative": list(payload.get("narrative") or [])
-        if isinstance(payload.get("narrative"), list) else [],
+        "realized_r": _num(realized),
+        "pnl_dollars": _num(pnl_dollars)
+        if pnl_dollars is not None else None,
+        "exit_price": _num(exit_price)
+        if exit_price is not None else None,
+        "partials": clean_partials,
+        "direction": direction if direction is not None else 0,
+        "regime": _text("regime", "unknown"),
+        "entry": _section("entry"),
+        "zone": _section("zone"),
+        "sweep": _section("sweep"),
+        "displacement": _section("displacement"),
+        "confirm": _section("confirm"),
+        "management": _section("management"),
+        "opposing": _section("opposing"),
+        "entry_tier": _text("entry_tier", ""),
+        "tp_adjustment": _section("tp_adjustment"),
+        "atr_regime": _text("atr_regime", "NORMAL"),
+        "atr_ratio": atr_ratio,
+        "late_confirm": _flag("late_confirm"),
+        "high_vol": _flag("high_vol"),
+        "complex_pullback": _flag("complex_pullback"),
+        "narrative": [x for x in narrative
+                      if type(x) in (str, int, float, bool)
+                      or x is None],
     })

@@ -77,7 +77,10 @@ close).
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -116,22 +119,75 @@ CONFIRM_DEAD_DECISIONS = frozenset({
 
 
 def _strict_num(value) -> float | None:
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float, np.integer,
-                                      np.floating)):
+    """Stored-value finite number or None (geo6b): a float
+    subclass stored 10 claiming ATR 1000 stretched every
+    overlap/missed distance; base-class conversion judges
+    the stored value, honest numpy/Decimal/Fraction measure
+    the same, bool/string/junk never coerce."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
         return None
     try:
-        out = float(value)
-    except Exception:  # noqa: BLE001 - hostile __float__
+        if isinstance(value, float):
+            out = float.__float__(value)
+        elif isinstance(value, int):
+            out = float(int.__int__(value))
+        elif isinstance(value, np.floating):
+            out = np.floating.__float__(value)
+        elif isinstance(value, np.integer):
+            out = float(np.integer.__int__(value))
+        elif isinstance(value, Decimal):
+            out = Decimal.__float__(value)
+        elif isinstance(value, Fraction):
+            out = Fraction.__float__(value)
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
 
 
 def _exact_direction(value) -> int | None:
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, np.integer)):
+    """Exact stored +/-1 (geo6b): int subclass stored 999
+    claiming -1 via __int__/__eq__ proved a false
+    other-direction verdict and dropped the dead gate."""
+    if isinstance(value, (bool, np.bool_)):
         return None
-    return int(value) if int(value) in (1, -1) else None
+    if isinstance(value, int):
+        stored = int.__int__(value)
+    elif isinstance(value, np.integer):
+        stored = np.integer.__int__(value)
+    else:
+        return None
+    return stored if stored in (1, -1) else None
+
+
+def _canonical_decision(value) -> str:
+    """Decision vocabulary from the STORED text (geo6b):
+    a str subclass stored "missed" whose strip/lower claim
+    "confirm", and respellings ("missed\\u200b", fullwidth,
+    case, padding) all read as the decision they store —
+    the do-not-chase verdict binds however it is spelled.
+    Unknown stored text stays unknown (documented fail-open
+    for verdicts this gate does not know)."""
+    if not isinstance(value, str):
+        return ""
+    stored = str.__str__(value)
+    folded = unicodedata.normalize("NFKC", stored)
+    folded = "".join(ch for ch in folded
+                     if unicodedata.category(ch) != "Cf")
+    return folded.strip().lower()
+
+
+def _stored_dict(value) -> dict | None:
+    """Snapshot of a dict's stored items, read once (geo6b):
+    .get claims / TOCTOU flips are judged on stored items."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {k: dict.__getitem__(value, k)
+                for k in dict.keys(value)}
+    except Exception:  # noqa: BLE001 - corrupt container
+        return None
 
 
 def _cap_ceiling(value, canonical: float) -> float:
@@ -164,8 +220,7 @@ def confirmation_gate_action(confirm_decision, *, direction: int,
     is still awaited; ``("dead", "path.confirmation_dead")``
     when the chain is dead.
     """
-    decision = confirm_decision.strip().lower() \
-        if isinstance(confirm_decision, str) else ""
+    decision = _canonical_decision(confirm_decision)
     if not decision or decision == "confirm":
         return "proceed", ""
     cand_dir = _exact_direction(direction)
@@ -240,10 +295,13 @@ def _prior_trend(frame, pos: int) -> int:
 
 
 def _body_wick(row) -> float:
-    o, h, l, c = (float(row["open"]), float(row["high"]),
-                  float(row["low"]), float(row["close"]))
-    if not all(np.isfinite(v) and v > 0 for v in (o, h, l, c)):
+    # Stored values only (geo6b): a lying float element
+    # claiming a body-dominated bar is judged stored.
+    vals = [_strict_num(row[k])
+            for k in ("open", "high", "low", "close")]
+    if any(v is None or v <= 0 for v in vals):
         return 0.0  # corrupt bar is never body-dominated
+    o, h, l, c = vals
     body = abs(c - o)
     wick = (h - max(o, c)) + (min(o, c) - l)
     return body / wick if wick > 0 else float("inf")
@@ -257,8 +315,13 @@ def _fvg_state(frame, fvg: dict, direction: int, *,
     (filled, then a close back on the entry side)."""
     if not fvg:
         return "missing"
-    top, bottom = float(fvg["top"]), float(fvg["bottom"])
-    start = int(fvg.get("bar_pos", -1)) + 1
+    top, bottom = _strict_num(fvg.get("top")), \
+        _strict_num(fvg.get("bottom"))
+    bar_pos_v = _strict_num(fvg.get("bar_pos", -1))
+    if top is None or bottom is None or bar_pos_v is None \
+            or bar_pos_v != int(bar_pos_v):
+        return "filled"  # corrupt reference: fail closed
+    start = int(bar_pos_v) + 1
     end = len(frame) - 1 if upto_pos is None \
         else min(upto_pos, len(frame) - 1)
     if start > end:
@@ -312,7 +375,8 @@ def _find_breaks(frame, direction: int, atr: float, *,
         if not np.isfinite(beyond) or beyond < _cap_floor(
                 BREAK_MIN_ATR, 0.1, 2.0):
             continue
-        if _body_wick(row) < BREAK_BODY_WICK_MIN:
+        if _body_wick(row) < _cap_floor(
+                BREAK_BODY_WICK_MIN, 1.2, 10.0):
             continue
         trend = _prior_trend(frame, pos)
         kind = "bos" if trend == direction else "choch"
@@ -338,22 +402,56 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         base.log = "no bars for STATE 4 confirmation"
         return base
     atr, direction = atr_v, dir_v
-    disp = displacement if isinstance(displacement, dict) else {}
-    fvg_raw = disp.get("fvg")
-    fvg = dict(fvg_raw) if isinstance(fvg_raw, dict) else {}
+    # Snapshot read-once (geo6b): displacement/FVG dicts judged
+    # on stored items; the frame is copied into a plain frame
+    # from validated arrays so a lying/masked frame cannot
+    # shift bars between the break search and the missed
+    # distance, and corrupt bars invalidate instead of
+    # crashing or confirming blind.
+    disp = _stored_dict(displacement) or {}
+    fvg = _stored_dict(disp.get("fvg")) or {}
     if not fvg:
         base.decision = "wait_fvg"
         base.log = "FVG without CHoCH/BOS — awaiting FVG"
         return base
+    try:
+        cols = list(frame.columns)
+        index = list(frame.index)
+        arrays = {}
+        for col in ("open", "high", "low", "close"):
+            if col not in cols:
+                raise ValueError("corrupt OHLC shape")
+            series = frame[col]
+            if getattr(series.dtype, "kind", "") not in "fiu" \
+                    or len(series) != n_bars \
+                    or len(index) != n_bars:
+                raise ValueError("corrupt OHLC shape")
+            arrays[col] = np.array(
+                series.to_numpy(dtype=float), dtype=float,
+                copy=True)
+        if not all(np.all(np.isfinite(a)) and np.all(a > 0)
+                   and np.all(a <= 1e7)
+                   for a in arrays.values()) \
+                or not np.all(arrays["high"] >= np.maximum(
+                    arrays["open"], arrays["close"])) \
+                or not np.all(arrays["low"] <= np.minimum(
+                    arrays["open"], arrays["close"])):
+            raise ValueError("corrupt OHLC bars")
+        frame = pd.DataFrame(arrays, index=index)
+    except Exception:  # noqa: BLE001 - corrupt frame, fail closed
+        base.decision = "invalid"
+        base.log = ("STATE 4: corrupt entry-clock frame — "
+                    "chase distance unmeasurable, invalid")
+        return base
     n = n_bars
     top = _strict_num(fvg.get("top"))
     bottom = _strict_num(fvg.get("bottom"))
-    fvg_pos_raw = fvg.get("bar_pos", -1)
+    fvg_pos_v = _strict_num(fvg.get("bar_pos", -1))
     if top is None or bottom is None or top <= 0 or bottom <= 0 \
             or top < bottom \
-            or isinstance(fvg_pos_raw, bool) \
-            or not isinstance(fvg_pos_raw, (int, np.integer)) \
-            or not 0 <= int(fvg_pos_raw) < n \
+            or fvg_pos_v is None \
+            or fvg_pos_v != int(fvg_pos_v) \
+            or not 0 <= int(fvg_pos_v) < n \
             or not bottom * 1e-5 < atr <= top * 0.5:
         # Corrupt FVG reference / degenerate ATR (geo5b): the
         # overlap and missed distances measured against it are
@@ -362,8 +460,11 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         base.log = ("STATE 4: FVG geometry or ATR degenerate — "
                     "chase distance unmeasurable, invalid")
         return base
+    fvg_pos = int(fvg_pos_v)
+    # Plain snapshot values ride out: no lying element can
+    # re-price the FVG for the STATE 5 consumer.
+    fvg = dict(fvg, top=top, bottom=bottom, bar_pos=fvg_pos)
     base.fvg = fvg
-    fvg_pos = int(fvg_pos_raw)
     # Break events from 1 bar before FVG formation (CHoCH-before-
     # FVG case) to the last bar.
     breaks = _find_breaks(frame, direction, atr,
@@ -382,7 +483,8 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     # CHoCH-before-FVG: valid only if the FVG forms within 1 bar
     # after CHoCH and the break price is inside the FVG.
     if first["pos"] < fvg_pos:
-        if fvg_pos - first["pos"] > CHoCH_BEFORE_FVG_MAX:
+        if fvg_pos - first["pos"] > _cap_ceiling(
+                CHoCH_BEFORE_FVG_MAX, 1.0):
             base.decision = "stale"
             base.log = ("CHoCH stale: FVG formed > 1 M15 bar "
                         "after CHoCH — awaiting new FVG")
@@ -396,7 +498,7 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     # Time overlap: break within <= 3 M15 bars after FVG.
     bars_after = first["pos"] - fvg_pos
     base.bars_after_fvg = max(0, bars_after)
-    if bars_after > TIME_OVERLAP_M15:
+    if bars_after > _cap_ceiling(TIME_OVERLAP_M15, 3.0):
         base.decision = "stale"
         base.log = (f"FVG stale, CHoCH too late "
                     f"({bars_after} M15 bars after FVG > 3) — "
@@ -424,7 +526,7 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         return base
     if state_at_choch == "inverted":
         base.inversion = True
-        base.score_adj += INVERSION_ADJ
+        base.score_adj += _cap_ceiling(INVERSION_ADJ, 5.0)
         base.flags.append("inversion_fvg")
     # Price overlap: break price within FVG or <= 0.25 ATR of an
     # FVG edge.  > 0.5 ATR away = wait for retracement.
@@ -448,10 +550,10 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     # Kind + score: CHoCH +10 vs BOS; MSB +15 (strongest).
     if msb:
         base.kind = "msb"
-        base.score_adj += MSB_ADJ
+        base.score_adj += _cap_ceiling(MSB_ADJ, 15.0)
     elif first["kind"] == "choch":
         base.kind = "choch"
-        base.score_adj += CHoCH_ADJ
+        base.score_adj += _cap_ceiling(CHoCH_ADJ, 10.0)
     else:
         base.kind = "bos"
     # Retracement: after CHoCH, a close inside the FVG band =
@@ -479,7 +581,7 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         state_now = _fvg_state(frame, fvg, direction)
         if state_now == "inverted":
             base.inversion = True
-            base.score_adj += INVERSION_ADJ
+            base.score_adj += _cap_ceiling(INVERSION_ADJ, 5.0)
             base.flags.append("inversion_fvg")
         else:
             base.decision = "mitigated"
@@ -488,7 +590,9 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
             return base
     if retraced or base.inversion:
         base.decision = "confirm"
-        base.entry_price = float(fvg.get("ce", (top + bottom) / 2.0))
+        ce_v = _strict_num(fvg.get("ce", (top + bottom) / 2.0))
+        base.entry_price = ce_v if ce_v is not None \
+            and bottom <= ce_v <= top else (top + bottom) / 2.0
         base.log = (f"STATE 4 confirmed: {base.kind.upper()} "
                     f"{first['price']:.1f} + FVG "
                     f"{bottom:.1f}-{top:.1f}, overlap "
@@ -522,13 +626,13 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         base.log = ("FVG mitigated while awaiting retracement — "
                     "back to STATE 3")
         return base
-    if bars_since <= RETRACE_WINDOW_M15:
+    if bars_since <= _cap_ceiling(RETRACE_WINDOW_M15, 3.0):
         base.decision = "wait_retracement"
         base.log = ("CHoCH without retracement yet — awaiting "
                     "retracement into FVG "
                     f"({bars_since}/3 M15 bars)")
         return base
-    if bars_since <= COMPLEX_WINDOW_M15:
+    if bars_since <= _cap_ceiling(COMPLEX_WINDOW_M15, 12.0):
         base.decision = "complex_pullback"
         base.flags.append("complex_pullback")
         base.log = ("complex pullback, FVG unmitigated, BOS "
