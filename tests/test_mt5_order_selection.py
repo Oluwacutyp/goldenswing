@@ -232,9 +232,12 @@ def test_executor_pending_orders_and_cancel():
     assert pendings[0].direction == 1
     assert pendings[0].price == pytest.approx(1995.0)
     # Comment identity is the strict GS_<id> shape (comment
-    # lane): MT5-test-1 rides as GS_test_1, so the recovered
-    # pending identity is test_1, not the original alert_id.
-    assert pendings[0].alert_id == "test_1"
+    # lane): MT5-test-1 rides as GS_test_1_<hash6> — cleaning
+    # the hyphens is lossy, so exec5 appends a hash of the
+    # raw identity (a-b vs a_b must not alias to one alert).
+    # The recovered pending identity is that exact string,
+    # not the original alert_id.
+    assert pendings[0].alert_id == "test_1_8daf8a"
     assert ex.cancel_pending(res.ticket).ok
     assert ex.pending_orders("XAUUSD") == []
     # Cancelling a gone ticket fails cleanly (never a fake success).

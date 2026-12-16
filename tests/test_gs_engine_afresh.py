@@ -281,6 +281,29 @@ def test_full_warmup_status_order_on_fake_mt5(tmp_path, monkeypatch,
     monkeypatch.setattr(_mh, "xauusd_market_open",
                         lambda dt: True)
     feed, executor = runner.feed, runner.executor
+    # Fresh tick before the order leg: FakeMT5's tick clock
+    # advances 1s per tick call while warmup advances the wall
+    # clock in real seconds — under CPU contention the last
+    # noted tick goes stale (>120s) and the audit-P0 feed gate
+    # rightly refuses the order (battery36 red, classified
+    # order.unclassified).  The prove is the order path on a
+    # live feed, like the market-hours override above: pull
+    # ticks through the worker until the tick clock is fresh
+    # against the wall, then note it exactly as _on_tick does.
+    # The stale gate itself still runs for real.
+    from datetime import datetime, timedelta, timezone
+
+    for _ in range(20000):
+        tick = feed.tick()
+        if tick is None:
+            break
+        runner._last_tick = tick
+        runner._health.note_tick(tick.get("time"))
+        tick_time = tick.get("time")
+        if tick_time is not None and tick_time >= (
+                datetime.now(timezone.utc)
+                - timedelta(seconds=30)):
+            break
     # Same fresh-touch slice as (b); reset the qm_d1 cursor so the
     # crafted frame's touch is evaluated, not deduped against the
     # warmup frame's cursor.

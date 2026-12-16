@@ -89,8 +89,19 @@ _TIMEOUT = 288
 def heikin_ashi(df):
     """Shared seam (goldenswing/heikin_ashi.py): a corrupt bar
     reads absent and the recursion reseeds — it used to poison
-    every later HA bar in the frame."""
-    if not sound_ohlc_frame(df):
+    every later HA bar in the frame.  Only STRUCTURAL junk
+    (not a frame, missing/duplicate OHLC columns, bool/text/
+    complex dtypes) reads all-absent here; per-bar corruption
+    is the seam's job.  Gating on sound_ohlc_frame (every bar
+    possible) re-poisoned the whole frame for one bad bar —
+    the exact death the seam exists to end (battery36)."""
+    cols = list(df.columns) if isinstance(df, pd.DataFrame) else []
+    if not isinstance(df, pd.DataFrame) or any(
+            cols.count(col) != 1
+            or pd.api.types.is_bool_dtype(df[col].dtype)
+            or pd.api.types.is_complex_dtype(df[col].dtype)
+            or not pd.api.types.is_numeric_dtype(df[col].dtype)
+            for col in ("open", "high", "low", "close")):
         n = len(df) if hasattr(df, "__len__") else 0
         return tuple(np.full(n, np.nan) for _ in range(4))
     return heikin_ashi_arrays(

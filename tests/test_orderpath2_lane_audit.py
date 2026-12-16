@@ -65,7 +65,7 @@ def test_all_129_playbook_shapes_place_strict():
                     sent = fake.sent[-1]
                     assert _COMMENT.match(sent["comment"]), sent
                     assert fake._validate(sent) is None, sent
-    assert shapes == 1596  # 133 registry x 12 shapes (Paul +4)
+    assert shapes == 1668  # 139 registry x 12 shapes (entry-approach +6)
 
 
 # --------------------------------------------------- owner three cases

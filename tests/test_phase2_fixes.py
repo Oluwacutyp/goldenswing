@@ -552,7 +552,12 @@ def test_all_20_evaluate_on_their_clocks_without_trigger(tmp_path):
         frames["M15"], frames["H4"], {}, source="live_close")
     # Registered earners (hierarchy/indicator/candle lanes): same
     # contract — every earner evaluates on its native clock.
-    for _clock in ("M5", "M15", "H1", "H4"):
+    # Clocks DERIVED from the registry (entry-approach lane added
+    # M1-native earners; a hand-listed clock tuple silently left
+    # them not_called — the dead-live shape EARNER_CLOCKS exists
+    # to prevent in production).
+    from goldenswing.execution.mt5_runner import EARNER_CLOCKS
+    for _clock in sorted(EARNER_CLOCKS):
         runner._run_earners(_clock, {}, source="live_close")
     summary = summarize_evaluations(runner.journal.records(),
                                     PLAYBOOK_NAMES)

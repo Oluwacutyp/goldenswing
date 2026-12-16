@@ -403,7 +403,7 @@ def test_entry_gates_fingerprint_distinct():
     assert signal_fingerprint("pb", 1, NAN, INF) \
         == "pb:+1:invalid:invalid"
     assert signal_fingerprint("pb", 1, 2000.0, 1990.0) \
-        == "pb:+1:2000.00:1990.00"
+        == "pb:+1:2000.000:1990.000"
 
 
 def test_entry_gates_cooldown_unknown_trigger_no_lift():

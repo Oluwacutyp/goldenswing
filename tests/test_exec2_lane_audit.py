@@ -109,5 +109,5 @@ def test_entry_gate_degenerate_clock_and_config():
         assert not ok and reason == "bad_clock"
         gate.record_open(now, "fp")  # must not raise
     assert signal_fingerprint("p", 1, HUGE, 3720).endswith(
-        ":invalid:3720.00")
+        ":invalid:3720.000")
     assert session_multiplier(None, {"x": HUGE}) == 1.0

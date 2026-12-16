@@ -61,7 +61,10 @@ def test_qm_specs_declare_skip_registry_129():
     assert declared == {
         "range_qm", "qm_m5", "qm_m15", "qm_m15_daily", "qm_d1",
         "levels_qm", "qm_m5_hier", "qm_m15_hier",
-        "qm_m15_daily_hier", "qm_m5_hier_m1", "qm_m5_hier_m5bos"}
+        "qm_m15_daily_hier", "qm_m5_hier_m1", "qm_m5_hier_m5bos",
+        # Entry-approach lane: retest-limit QM declares the
+        # same chase skip as every other QM spec.
+        "qm_m5_hier_retest"}
     assert all(s.chase_skip_atr == 0.0
                for s in PLAYBOOK_REGISTRY
                if s.name not in declared)

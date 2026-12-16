@@ -167,6 +167,38 @@ def _update_from(text, chat_id, from_id, update_id=1):
                         "text": text}}
 
 
+def _drain_command_workers(runner, timeout=30.0):
+    """Wait until every typed-command worker has delivered.
+
+    Typed commands dispatch on a worker thread and the poller
+    returns after the ack window (0.25s) with the worker owning
+    delivery — under battery CPU contention a /status render
+    outlives that window, so asserting sender.texts right
+    after a poll raced the worker and read [] (battery36).
+    Acquiring every worker slot proves no worker is in flight;
+    a worker stuck past the timeout leaves the asserts to
+    fail honestly on the missing reply."""
+    import time
+
+    from goldenswing.execution.mt5_runner import (
+        _MAX_COMMAND_WORKERS,
+        _command_worker_sem,
+    )
+    sem = _command_worker_sem(runner)
+    deadline = time.monotonic() + timeout
+    acquired = 0
+    try:
+        while acquired < _MAX_COMMAND_WORKERS:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not sem.acquire(
+                    timeout=remaining):
+                break
+            acquired += 1
+    finally:
+        for _ in range(acquired):
+            sem.release()
+
+
 def _poll_env(runner, api, *, synced=True):
     """Drive one _poll_telegram_commands with the owner gate set."""
     old_chat = os.environ.get("GS_TELEGRAM_CHAT_ID")
@@ -184,6 +216,7 @@ def _poll_env(runner, api, *, synced=True):
         # stub that itself calls this helper — resolving through
         # the instance would recurse.
         MT5Runner._poll_telegram_commands(runner)
+        _drain_command_workers(runner)
     finally:
         if old_chat is None:
             os.environ.pop("GS_TELEGRAM_CHAT_ID", None)

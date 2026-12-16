@@ -284,8 +284,8 @@ def test_session_multiplier_missing_entry_never_oversizes():
 
 def test_signal_fingerprint_hostile_shapes():
     assert signal_fingerprint("p", _EvilEq(), 2005, 1990) == \
-        "p:+0:2005.00:1990.00"
+        "p:+0:2005.000:1990.000"
     assert signal_fingerprint("p", 1.0, 2005, 1990).startswith("p:+0:")
     assert len(signal_fingerprint("x" * 100_000, 1, 2005, 1990)) < 64
     assert signal_fingerprint("p", 1, 1e308, 1990).endswith(
-        ":invalid:1990.00")
+        ":invalid:1990.000")

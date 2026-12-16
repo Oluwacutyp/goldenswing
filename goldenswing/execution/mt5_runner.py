@@ -31236,6 +31236,16 @@ class MT5Runner:
         base = _counter_value(legs0.get("market_closed", 0))
         if cur is not None and base is not None and cur > base:
             return "refused_in_order_path", "path.market_closed"
+        # Degraded-feed guard (audit P0): same shape — the leg
+        # carries it, and feed.stale is its taxonomy code.  It
+        # fell through to order.unclassified (battery36: a
+        # contention-slowed warmup left the tick stale).
+        cur = _counter_value(legs.get("feed", 0))
+        base = _counter_value(legs0.get("feed", 0))
+        if cur is None or base is None:
+            _invalid = True
+        elif cur > base:
+            return "refused_in_order_path", "feed.stale"
         if holding:
             layer = getattr(self, "_last_layer_refusal", None)
             code = _reason_code(layer.get("code")) \

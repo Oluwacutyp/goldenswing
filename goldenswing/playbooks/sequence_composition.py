@@ -493,7 +493,13 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
     from goldenswing.playbooks.owner_method import swings
     sw = swings(h, lo)
     out: list[Trigger] = []
-    funnel = {"pool": len(pools), "swept": 0, "expired_bias": 0,
+    # Funnel "pool" counts pools PRESENTED (as funnel0 does on
+    # the early return), not pools surviving the junk/dup
+    # filter below it in the scan: reporting the filtered
+    # count hid how many pools arrived (battery36: 4 junk
+    # pools read as pool=0).  Junk still never reaches a scan.
+    funnel = {"pool": funnel0["pool"], "swept": 0,
+              "expired_bias": 0,
               "expired_location": 0, "expired_inducement": 0,
               "expired_displacement": 0, "expired_retest": 0,
               "entered": 0}

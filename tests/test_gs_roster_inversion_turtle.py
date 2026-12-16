@@ -329,9 +329,10 @@ def test_turtle_level_rescope_experiment():
         arms[mode] = _arm(kept, mid)
         _print_arm(f"turtle_soup level {mode}", arms[mode])
     # Every re-scoped arm must fire strictly fewer trades than the
-    # 78-trade control (the level, not the chain, is being tested).
+    # 70-trade deduped control (the level, not the chain, is
+    # being tested).
     for mode, arm in arms.items():
-        assert arm["full"]["trades"] < 78, mode
+        assert arm["full"]["trades"] < 70, mode
     # Pre-registered decision: only the primary arm (either) can
     # restore the edge, and only if it clears the bar on both
     # halves with >= 30 trades each.  The experiment did NOT
@@ -414,7 +415,9 @@ def test_turtle_no_ladder_without_restored_edge():
 def test_turtle_live_playbook_still_grades():
     df = _load_oanda()
     cands = TurtleSoupPlaybook().candidates(_ctx(df))
-    assert len(cands) == 78
+    # 70, not the recorded 78: play5c dedup removed 8 same-bar/
+    # same-entry duplicates (see RECORDED above, already trued).
+    assert len(cands) == RECORDED["turtle_soup"]["trades"] == 70
     assert TurtleSoupPlaybook.live is True
 
 

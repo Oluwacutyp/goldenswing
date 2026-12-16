@@ -63,7 +63,7 @@ from goldenswing.reader import session_timeframes
 
 
 def test_full_roster_executes_and_is_live():
-    """All 133 registered playbooks execute and are live — no
+    """All 139 registered playbooks execute and are live — no
     shadow tier (owner order 2026-12-10)."""
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == (
         "sweep_reversal", "fvg_midline", "trendline_retest", "fvg_limit",
@@ -162,7 +162,14 @@ def test_full_roster_executes_and_is_live():
         "left_shoulder_retest_counter_m1",
         # Remeasure lane +4 M5 BOS rescue (registry 129 -> 133).
         "qm_m5_hier_m5bos", "ifvg_hier_m5bos",
-        "ha_bearish_harami_m15_hier_m5bos", "cci_hier_m5bos")
+        "ha_bearish_harami_m15_hier_m5bos", "cci_hier_m5bos",
+        # Entry-approach lane +6 wire rescues (registry
+        # 133 -> 139): M1-close market + retest-limit forms.
+        "keltner_hier_m1close",
+        "ha_bearish_harami_m15_hier_m1close",
+        "bb_reversion_counter_m1close", "ifvg_hier_retest",
+        "ha_bearish_harami_m15_hier_retest",
+        "qm_m5_hier_retest")
     for cls in (SweepReversalPlaybook, FVGMidlinePlaybook,
                 TrendlineRetestPlaybook, FVGLimitPlaybook,
                 KillzoneOpenPlaybook,

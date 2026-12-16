@@ -382,7 +382,15 @@ def _wrap_candidates(fn):
         if not isinstance(out, list):
             return []
         ctx = bound.arguments.get("ctx")
-        n_bars = len(ctx.df)
+        try:
+            n_bars = len(ctx.df)
+        except Exception:  # noqa: BLE001 - degenerate frame
+            # df=None/junk: the body may still have emitted,
+            # but no emission can be checked against a frame
+            # that has no length — fail closed, never crash
+            # in the wrapper after the body returned [].
+            self.last_error = "degenerate ctx.df: no length"
+            return []
         return _filter_emitted(
             self, out,
             lambda c: _sound_candidate(c, self.name, n_bars),

@@ -268,6 +268,10 @@ def test_snapshot_carries_anchor_independent_from_the_registry(
     class _Dummy(Playbook):
         name = "sweep_test"
         live = True
+        # Spec construction now refuses junk gate attrs: a
+        # live playbook must declare what it fishes for.
+        description = "anchor-independence probe"
+        context_description = "probe context"
 
         def candidates(self, ctx):
             return []

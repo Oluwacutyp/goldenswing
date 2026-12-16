@@ -131,10 +131,18 @@ def test_registry_57_earners_native_macd_absent():
         assert spec is not None and spec.route == ROUTE_NATIVE
         assert spec.entry_thesis == "market"
         assert name in PLAYBOOK_EVIDENCE
+    # Entry-approach lane: the M1-close rescues enter at the
+    # BOS close (market thesis, declared in the registry);
+    # every other OB earner rests a limit, retest forms
+    # included.
+    m1close = {"keltner_hier_m1close",
+               "ha_bearish_harami_m15_hier_m1close",
+               "bb_reversion_counter_m1close"}
     for name in OB_EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
-        assert spec.entry_thesis == "limit"
+        assert spec.entry_thesis == (
+            "market" if name in m1close else "limit"), name
         assert name in PLAYBOOK_EVIDENCE
     # Measured -0.046R: registering it would be bleeding.
     assert spec_for("macd_momentum") is None

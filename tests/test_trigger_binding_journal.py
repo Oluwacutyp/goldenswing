@@ -67,6 +67,11 @@ def _sweep(runner, frame, name="fvg_midline", *,
            entry_zone=None, validity_bars=None):
     sig = _sig(direction=direction, entry=entry, stop=stop,
                index=len(frame) - 1)
+    # _sig's fixed 2030 target is wrong-side for entries away
+    # from 2000 (2100 / 3917 longs): the insane-geometry gate
+    # rightly refuses registration.  Carry a sane target
+    # ahead of entry (identical to _sig's at the default).
+    sig.targets = [entry + 30.0 * direction]
     if entry_zone is not None:
         sig.entry_zone = entry_zone
     spec = SimpleNamespace(

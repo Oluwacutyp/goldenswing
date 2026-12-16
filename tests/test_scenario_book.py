@@ -199,9 +199,21 @@ def test_insane_geometry_is_refused_not_proposed(tmp_path):
     at all, is REFUSED with a journaled reason — it never
     reaches the book and can never reach an order."""
     book = _book(tmp_path)
+    # Wrong-side geometry now fails closed at TrackedSetup
+    # construction itself (exec5) — it cannot even be built.
+    with pytest.raises(ValueError, match="invalidation wrong side"):
+        _setup("bad:stop", direction=1, entry=4000.0,
+               stop=4010.0, targets=(4020.0,))
+    with pytest.raises(ValueError, match="target wrong side"):
+        _setup("bad:targets", direction=1, entry=4000.0,
+               stop=3990.0, targets=(3980.0,))
+    # The book gate is the second layer: a setup corrupted
+    # AFTER construction (mutated invalidation/targets) must
+    # still be refused, journaled, never proposed.
     # Long with the stop ABOVE the entry (wrong side).
     bad_stop = _setup("bad:stop", direction=1, entry=4000.0,
-                      stop=4010.0, targets=(4020.0,))
+                      stop=3990.0, targets=(4020.0,))
+    bad_stop.invalidation = 4010.0
     recs = book.propose_from_setup(bad_stop, ts=1)
     assert recs and recs[0]["type"] == "scenario_refused"
     assert "stop" in recs[0]["reason"]
@@ -210,7 +222,8 @@ def test_insane_geometry_is_refused_not_proposed(tmp_path):
     # Long with every target BEHIND the entry.
     bad_targets = _setup("bad:targets", direction=1,
                          entry=4000.0, stop=3990.0,
-                         targets=(3980.0,))
+                         targets=(4020.0,))
+    bad_targets.targets = [3980.0]
     recs = book.propose_from_setup(bad_targets, ts=1)
     assert recs and recs[0]["type"] == "scenario_refused"
     assert "target" in recs[0]["reason"]

@@ -166,8 +166,12 @@ def _run(pb, ctx):
     return eng.run(ctx)
 
 
-def _cand(index=5, direction=1, base=70.0):
-    return Candidate(playbook="x", outcome=_oc(index, 0.5, direction),
+def _cand(index=5, direction=1, base=70.0, playbook="london_only"):
+    # Candidate carries its OWN playbook's name: the emission
+    # seam drops forged/alias names (play3 hardening), so a
+    # shared "x" never reached the context gates under test.
+    return Candidate(playbook=playbook,
+                     outcome=_oc(index, 0.5, direction),
                      base_score=base, thesis="t")
 
 
@@ -187,34 +191,36 @@ def test_session_scope_any_fires_everywhere():
     class _Any(_ScopedPB):
         name = "any_pb"
         session_scope = "any"
-    rep = _run(_Any([_cand()]), _ctx_for(session="off"))
+    rep = _run(_Any([_cand(playbook="any_pb")]),
+               _ctx_for(session="off"))
     assert rep.live_metrics["trades"] == 1
 
 
 def test_hunting_ground_exclusion_blocks_trade():
-    rep = _run(_HGPB([_cand()]), _ctx_for(trend="down"))
+    rep = _run(_HGPB([_cand(playbook="hg")]),
+               _ctx_for(trend="down"))
     assert rep.skips.get("context-violation") == 1
     assert rep.live_metrics["trades"] == 0
 
 
 def test_map_bonus_applies_in_proven_cell():
-    pb = _HGPB([_cand(base=70.0)])
+    pb = _HGPB([_cand(base=70.0, playbook="hg")])
     ctx = _ctx_for(session="london", trend="up")
     tmp = Path(tempfile.mkdtemp())
     eng = ConfluenceEngine([pb], RiskGuards(tmp / "r.json"),
                            TradeJournal(tmp / "j.jsonl"))
-    sc = eng.score(_cand(base=70.0), ctx, pb)
+    sc = eng.score(_cand(base=70.0, playbook="hg"), ctx, pb)
     assert sc.confluence == 72.0
     assert any("proven session=london" in b for b in sc.bonuses)
 
 
 def test_map_bonus_absent_outside_proven_cell():
-    pb = _HGPB([_cand(base=70.0)])
+    pb = _HGPB([_cand(base=70.0, playbook="hg")])
     ctx = _ctx_for(session="asia", trend="up")
     tmp = Path(tempfile.mkdtemp())
     eng = ConfluenceEngine([pb], RiskGuards(tmp / "r.json"),
                            TradeJournal(tmp / "j.jsonl"))
-    sc = eng.score(_cand(base=70.0), ctx, pb)
+    sc = eng.score(_cand(base=70.0, playbook="hg"), ctx, pb)
     assert sc.confluence == 70.0
 
 
@@ -225,6 +231,6 @@ def test_check_context_tripwire_still_enforced():
         def check_live_signal(self, signal, ctx, context=None):
             return False, "always fails in test"
 
-    rep = _run(_Strict([_cand()]), _ctx_for())
+    rep = _run(_Strict([_cand(playbook="strict")]), _ctx_for())
     assert rep.skips.get("context-violation") == 1
     assert rep.live_metrics["trades"] == 0

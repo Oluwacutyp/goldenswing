@@ -257,7 +257,7 @@ def test_check_live_signal_gates():
     assert ok
     sigs[0].targets = [sigs[0].entry_ref]
     ok, reason = pb.check_live_signal(sigs[0], _ctx(df))
-    assert not ok and "0.00R" in reason
+    assert not ok and "target not ahead of entry" in reason
 
 
 def test_router_maps_qm_d1_kind():

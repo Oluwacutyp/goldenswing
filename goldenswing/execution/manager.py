@@ -451,9 +451,23 @@ class ExitStepper:
     def apply(pos: TrackedPosition, event: ExitEvent) -> None:
         """Reduce the tracked volume after an event was executed."""
         kind = getattr(event, "kind", None)
-        # Size5c: no object-id idempotency — a discarded event's
-        # id is reused by the next event, which silently ate a
-        # close apply.  State markers below are the idempotency.
+        # Union idempotency (exec5 + size5c + battery36): hold
+        # the event OBJECTS, never id(event) — a discarded
+        # event's id is reused by the next event, which silently
+        # ate a close apply.  Same-object re-apply returns here;
+        # a distinct second partial is stopped by the state
+        # markers below.  Both layers, neither alone.
+        seen = getattr(pos, "_applied_events", None)
+        if not isinstance(seen, list):
+            seen = []
+            try:
+                pos._applied_events = seen
+            except Exception:  # noqa: BLE001
+                seen = None
+        if seen is not None:
+            if any(e is event for e in seen):
+                return
+            seen.append(event)
         if kind == "partial":
             if getattr(pos, "closed", False) is True:
                 return

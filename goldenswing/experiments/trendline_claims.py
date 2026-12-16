@@ -531,6 +531,7 @@ def scan_retests(df: pd.DataFrame, states, line_states,
     # broken lines awaiting a retest
     pending: list[dict] = []
     signals: list[GoldenSignal] = []
+    emitted: set[tuple] = set()
     for t in range(n):
         s = states[t]
         atr = pos(s.atr)
@@ -584,8 +585,22 @@ def scan_retests(df: pd.DataFrame, states, line_states,
                 continue
             if retest:
                 if t + 1 < n and _passes_gates(det, s, d, extreme):
-                    signals.append(_make_signal(s, d, extreme,
-                                                "trendline_retest"))
+                    sig = _make_signal(s, d, extreme,
+                                       "trendline_retest")
+                    # Two broken lines retesting on the same bar
+                    # in the same direction produce the IDENTICAL
+                    # signal (entry = close, stop = bar extreme,
+                    # targets = pools ahead): one trade, not
+                    # two.  The live wrapper dedupes exactly
+                    # this key (_filter_emitted); the batch
+                    # scanner must too, or candidates()/the book
+                    # double-count it and live parity breaks
+                    # (battery36: duplicate at bar 1126).
+                    key = (sig.index, sig.direction, sig.entry_ref,
+                           sig.invalidation)
+                    if key not in emitted:
+                        emitted.add(key)
+                        signals.append(sig)
                 b["traded"] = True  # one trade per break, gated or not
     return signals
 

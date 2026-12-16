@@ -278,7 +278,10 @@ def test_check_live_signal_gates():
     # Tampered: neckline target moved to the entry -> 0R, must fail.
     sigs[0].targets = [sigs[0].entry_ref]
     ok, reason = pb.check_live_signal(sigs[0], _ctx(df))
-    assert not ok and "0.00R" in reason
+    # signal_sane now fires first: target == entry is not
+    # ahead of entry (earlier, stricter than the neckline
+    # 0.00R floor it used to reach).
+    assert not ok and "target not ahead of entry" in reason
 
 
 def test_router_maps_qm_kind():
