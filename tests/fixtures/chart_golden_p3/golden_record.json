@@ -6,9 +6,9 @@
   "as_of": "2026-09-09T20:40:00Z",
   "renderer": "matplotlib-fallback",
   "provenance": {
-    "commit": "032793c",
+    "commit": "27d492f",
     "dirty_tree": true,
-    "run_id": "battery35c-golden-regen"
+    "run_id": "battery40b-golden-regen"
   },
   "objects": [
     {
@@ -19,7 +19,7 @@
       "ts": "2026-09-09T20:40:00Z",
       "price": 4399.575,
       "label": " ENTRY 4,399.6 (planned)",
-      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00-trade:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -31,7 +31,7 @@
       "ts": "2026-09-09T20:40:00Z",
       "price": 4448.546423720048,
       "label": " STOP 4,448.5 (structural)",
-      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00-trade:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -43,7 +43,7 @@
       "ts": "2026-09-09T20:40:00Z",
       "price": 4282.625,
       "label": " T1 4,282.6 (planned)",
-      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00-trade:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -159,11 +159,11 @@
       "kind": "zone-level",
       "role": "support",
       "panel": "context",
-      "tf": "M5",
-      "ts": "2026-09-09T16:15:00+00:00",
-      "price": 4391.54,
-      "label": " M5 MAJOR 4,391.5 ",
-      "source_obs_id": "bar:M5:2026-09-09T16:15:00+00:00",
+      "tf": "H1",
+      "ts": "2026-09-09T10:00:00+00:00",
+      "price": 4386.335,
+      "label": " H1 MAJOR 4,386.3 ",
+      "source_obs_id": "bar:H1:2026-09-09T10:00:00+00:00",
       "source_kind": "bar",
       "edge_label": true
     },
@@ -379,7 +379,7 @@
       "ts": "2026-09-09T20:40:00Z",
       "price": 4399.575,
       "label": " ENTRY 4,399.6 (ref)",
-      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00-trade:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -391,7 +391,7 @@
       "ts": "2026-09-09T20:40:00Z",
       "price": 4448.546423720048,
       "label": " STOP 4,448.5 (ref)",
-      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00-trade:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -403,7 +403,7 @@
       "ts": "2026-09-09T20:40:00Z",
       "price": 4282.625,
       "label": " T1 4,282.6 (ref)",
-      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00-trade:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     }
@@ -418,8 +418,8 @@
         4460.160923380451
       ],
       "height_px": 977.777777777778,
-      "frame_start": "2026-06-10 03:00:00+00:00",
-      "frame_end": "2026-09-09 19:00:00+00:00"
+      "frame_start": "2026-06-10T03:00:00+00:00",
+      "frame_end": "2026-09-09T19:00:00+00:00"
     },
     {
       "role": "context",
@@ -429,8 +429,8 @@
         4726.1186
       ],
       "height_px": 977.777777777778,
-      "frame_start": "2026-06-29 16:00:00+00:00",
-      "frame_end": "2026-09-09 16:00:00+00:00"
+      "frame_start": "2026-06-29T16:00:00+00:00",
+      "frame_end": "2026-09-09T16:00:00+00:00"
     },
     {
       "role": "entry",
@@ -440,9 +440,9 @@
         4505.473900000001
       ],
       "height_px": 977.777777777778,
-      "frame_start": "2026-06-10 04:00:00+00:00",
-      "frame_end": "2026-09-09 18:00:00+00:00"
+      "frame_start": "2026-06-10T04:00:00+00:00",
+      "frame_end": "2026-09-09T18:00:00+00:00"
     }
   ],
-  "record_sha": "cb7ac075e4b3d671895c959d101a4fa57e240df5291c8bb29bb48561b1fa6219"
+  "record_sha": "82d8cd6275df7ce83778ff0d20ad806f69e384ddfceb6ecd04ad4522fe02a0dc"
 }

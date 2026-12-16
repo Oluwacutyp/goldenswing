@@ -304,9 +304,19 @@ def test_compute_status_junk_server_time_absent():
         out = compute_status(server_time=junk, market_open=True,
                              last_bars={})
         assert out["server_time"] == ""
-    out = compute_status(server_time="2026-12-14T12:00:00+00:00",
+    # A real stamp near now stands; charts5's plausibility
+    # window (|server_time - now| <= 3600) names a stamp days
+    # off the wall clock corrupt/absent, never a live server
+    # time — the old fixed-date fixture was a time bomb.
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat()
+    out = compute_status(server_time=stamp,
                          market_open=True, last_bars={})
-    assert out["server_time"].startswith("2026-12-14")
+    assert out["server_time"] == stamp
+    stale = (now - timedelta(days=2)).isoformat()
+    out = compute_status(server_time=stale,
+                         market_open=True, last_bars={})
+    assert out["server_time"] == ""
 
 
 # --- bind / instrument --------------------------------------------------
@@ -365,4 +375,9 @@ def test_page_js_stale_and_race_guards():
     assert "s.age_s<0" in page          # future bar never LIVE
     assert "cannot reach the engine" in page  # poll failure named
     assert "autocomplete='off'" in page  # dashboard token not saved
-    assert "arr(d.divergences)" in page
+    # charts5: a malformed divergences payload is unknown,
+    # never all-clear — the old arr(d.divergences) leniency
+    # filtered junk to an empty banner hiding live rows.
+    assert "!Array.isArray(d.divergences)" in page
+    assert "malformed divergences payload" in page
+    assert "divergence status unknown" in page

@@ -102,8 +102,34 @@ class Thesis:
                 "invalidates": clean.invalidates}
 
 
+def _present_bars(frame_index, fill_ts, exit_ts):
+    """Present-bar count fill->exit on a frame index, or None
+    when the frame cannot testify (not a sound tz-aware
+    monotonic unique DatetimeIndex, or fill/exit not bars of
+    it — e.g. an exit in forward bars past the bundle's
+    as_of frame).  None never fabricates a count."""
+    idx = frame_index
+    if not isinstance(idx, pd.DatetimeIndex) or idx.tz is None \
+            or not idx.is_monotonic_increasing \
+            or idx.has_duplicates:
+        return None
+    try:
+        fill = to_utc(fill_ts)
+        exit_ = to_utc(exit_ts)
+        fill_pos = idx.get_loc(fill)
+        exit_pos = idx.get_loc(exit_)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(fill_pos, int) \
+            or not isinstance(exit_pos, int) \
+            or exit_pos < fill_pos:
+        return None
+    return exit_pos - fill_pos
+
+
 def _outcome_coherence(direction, entry, stop, targets, outcome,
-                       formed_ts=None, entry_tf=None) -> None:
+                       formed_ts=None, entry_tf=None,
+                       frame_index=None) -> None:
     """A filled outcome must be THIS setup's outcome: fill at
     the entry, exit on the claimed side of stop/target, R the
     geometry's own arithmetic, bars_held the fill->exit span
@@ -145,8 +171,24 @@ def _outcome_coherence(direction, entry, stop, targets, outcome,
                 - to_utc(outcome.fill_ts)).total_seconds()
         step = TF_MINUTES[tf] * 60
         held = exact_int(outcome.bars_held, 0, 100000)
-        bad_span = span < 0 or span % step != 0 \
-            or int(span // step) != held
+        # bars_held counts bars actually examined (simulate's
+        # contract: exit index - fill index on the replay
+        # stream), NOT wall-clock steps: the daily break and
+        # weekends are genuinely missing bars, so held is
+        # legitimately BELOW span/step (battery40: M15 fill
+        # 19:30 -> exit 02:00 across the 21:00-22:00 break is
+        # 22 present bars in a 26-step span).  The wall span
+        # is the upper bound; when the bundle's own entry
+        # frame covers fill->exit, the present-bar count is
+        # exact and a fabricated held is refused outright.
+        bad_span = held is None or span < 0 \
+            or span % step != 0 or held > int(span // step) \
+            or (span == 0) != (held == 0)
+        if not bad_span and frame_index is not None:
+            expected = _present_bars(
+                frame_index, outcome.fill_ts, outcome.exit_ts)
+            if expected is not None and held != expected:
+                bad_span = True
         if bad_span:
             raise ValueError(
                 "bundle outcome bars_held != fill->exit span")
@@ -268,10 +310,15 @@ class Bundle:
         direction, entry, stop, targets = _validate_geometry(
             self.setup.direction, self.setup.entry,
             self.setup.stop, self.setup.targets)
+        _lead_tf = plain_tf(self.setup.role_map.entry_tf)
+        _lead_frame = self.frames.get(_lead_tf) \
+            if _lead_tf is not None else None
         _outcome_coherence(
             direction, entry, stop, targets, self.outcome,
             formed_ts=self.setup.formed_ts,
-            entry_tf=self.setup.role_map.entry_tf)
+            entry_tf=self.setup.role_map.entry_tf,
+            frame_index=_lead_frame.index
+            if isinstance(_lead_frame, pd.DataFrame) else None)
         setups = plain_list(self.setups)
         if setups is None or len(setups) > 512:
             raise ValueError("bundle setups must be a bounded list")
@@ -353,6 +400,12 @@ class Bundle:
                     raise ValueError(
                         "bundle setup record r_net != outcome R")
                 if {"direction", "entry", "stop"} <= set(rec):
+                    _rec_tf = plain_tf(
+                        (plain_dict(rec["role_map"])
+                         or {}).get("entry_tf")
+                        if "role_map" in rec else None)
+                    _rec_frame = self.frames.get(_rec_tf) \
+                        if _rec_tf is not None else None
                     _outcome_coherence(
                         rec["direction"], rec["entry"],
                         rec["stop"],
@@ -360,9 +413,10 @@ class Bundle:
                                reverse=rec["direction"] < 0),
                         outcome,
                         formed_ts=rec.get("formed_ts"),
-                        entry_tf=(plain_dict(rec["role_map"])
-                                  or {}).get("entry_tf")
-                        if "role_map" in rec else None)
+                        entry_tf=_rec_tf,
+                        frame_index=_rec_frame.index
+                        if isinstance(_rec_frame, pd.DataFrame)
+                        else None)
             if "role_map" in rec:
                 rm = plain_dict(rec["role_map"])
                 if rm is None or set(rm) != {

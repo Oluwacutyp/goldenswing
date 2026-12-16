@@ -228,7 +228,7 @@ def test_db_gzip_failure_is_a_text_answer(tmp_path, monkeypatch):
     j = _padded_journal(tmp_path)
     monkeypatch.setattr(C, "DB_DOCUMENT_LIMIT_BYTES", 1_000)
 
-    def _boom(src, out):
+    def _boom(src, out, max_bytes=None):
         raise OSError("no space left")
 
     monkeypatch.setattr(C, "_gzip_journal", _boom)

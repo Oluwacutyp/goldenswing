@@ -1868,6 +1868,12 @@ def _mt5_ticks(ctx: CommandContext, args: list[str]) -> CommandResult:
     stamp = end.strftime("%Y%m%d-%H%M%S")
     out_path = out_dir / f"mt5-ticks-{days}d-{stamp}.csv"
     try:
+        # Same out-dir contract as /d1: create reports_dir,
+        # never through a symlink (data6 dropped the bare
+        # mkdir here without the prepare step, so a missing
+        # reports dir failed the export outright).
+        out_dir = _prepare_out_dir(out_dir)
+        out_path = out_dir / out_path.name
         path, rows = export_tick_history(ctx.feed, start, end, out_path)
     except Exception as exc:
         return CommandResult(

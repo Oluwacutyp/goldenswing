@@ -9,8 +9,12 @@ write sites. This test proves the handler passes that argument
 (by recording the call — the platform codec itself is not
 mockable, since CPython resolves it below the Python attribute)
 and that the written bytes round-trip as UTF-8 with 🧭 intact.
+data6 moved the export to ``_atomic_text_write`` (mkstemp +
+``os.fdopen(..., encoding="utf-8")`` + replace), so the recorded
+call is fdopen's, not Path.write_text's.
 """
 
+import os
 import pathlib
 from unittest import mock
 
@@ -40,14 +44,14 @@ def test_assess_all_writes_utf8_explicitly(tmp_path):
         journal=_Journal([_record(long_text)]),
         reports_dir=tmp_path)
     calls = []
-    orig = pathlib.Path.write_text
+    orig = os.fdopen
 
-    def recording(self, data, encoding=None, errors=None, newline=None):
-        calls.append({"encoding": encoding})
-        return orig(self, data, encoding=encoding, errors=errors,
-                    newline=newline)
+    def recording(fd, mode="r", *args, **kwargs):
+        calls.append({"mode": mode,
+                      "encoding": kwargs.get("encoding")})
+        return orig(fd, mode, *args, **kwargs)
 
-    with mock.patch.object(pathlib.Path, "write_text", recording):
+    with mock.patch.object(os, "fdopen", recording):
         result = _mt5_assess(ctx, ["all"])
     assert result.document is not None
     assert calls and calls[-1]["encoding"] == "utf-8"

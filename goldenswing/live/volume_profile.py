@@ -285,10 +285,18 @@ def volume_profile(frame: pd.DataFrame | None, *,
         return {**empty, "status": status}
     centers, bin_vol, _edges = hist
     total = float(bin_vol.sum())
-    poc = float(centers[int(np.argmax(bin_vol))])
+    poc_idx = int(np.argmax(bin_vol))
+    poc = float(centers[poc_idx])
     order = np.argsort(bin_vol)[::-1]
+    # The POC bin anchors the value area: on tied volumes
+    # argsort's reversed order reaches the argmax (lowest)
+    # tied bin last, so a top-bins-only VA could exclude the
+    # POC itself — poc outside [val, vah] then read as a
+    # contradiction downstream and the POC was dropped.
+    va_order = [poc_idx] + [int(i) for i in order
+                            if int(i) != poc_idx]
     va_bins, acc = [], 0.0
-    for idx in order:
+    for idx in va_order:
         if acc >= total * float(va_pct):
             break
         va_bins.append(idx)

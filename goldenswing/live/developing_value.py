@@ -150,8 +150,13 @@ def _value_area_core(centers, bin_vol, total, va_pct):
     # series) skip re-validating 24 bins per bar; the
     # arithmetic — numpy total/argmax/argsort, list
     # accumulation in argsort order — is verbatim.
-    poc = float(centers[int(np.argmax(bin_vol))])
-    order = np.argsort(bin_vol)[::-1]
+    poc_idx = int(np.argmax(bin_vol))
+    poc = float(centers[poc_idx])
+    # POC bin anchors the VA (volume_profile's construction):
+    # tied volumes otherwise exclude the argmax bin from the
+    # top-bins VA, leaving poc outside [val, vah].
+    order = [poc_idx] + [int(i) for i in np.argsort(bin_vol)[::-1]
+                         if int(i) != poc_idx]
     # List reads (perf3): identical accumulation order and
     # max/min values, no fancy-index copy for the VA prices.
     vol_list = bin_vol.tolist()

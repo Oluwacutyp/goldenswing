@@ -172,8 +172,19 @@ def _identity_key(value):
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     text = unicodedata.normalize("NFKC", text).casefold().strip()
-    text = "".join(ch for ch in text
-                   if ch.isalnum() or ch in "_-.")
+    # Separator spellings are one identity: "Structure Group",
+    # "structure_group" and "structure-group" are the same
+    # evidence group, never two votes (judge5b).  A run of
+    # separators (space/underscore/hyphen/dot) canonicalizes
+    # to one underscore; other punctuation is dropped.
+    out = []
+    for ch in text:
+        if ch.isalnum():
+            out.append(ch)
+        elif (ch in "_-. " or ch.isspace()) \
+                and out and out[-1] != "_":
+            out.append("_")
+    text = "".join(out).strip("_")
     return text or None
 
 

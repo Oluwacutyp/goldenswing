@@ -340,7 +340,7 @@ def test_chart_read_validation_sanitizes():
         fib_levels=[(0.5, 4000.0), (2.0, 1.0), (0.5, 4001.0)],
         zones=[{"kind": "support", "level": 4000.0, "top": 3990.0,
                 "bottom": 4010.0, "index": 1}],
-        last_bar_time="2026-12-01T00:00:00", bars_count=-3,
+        last_bar_time="2026-12-01T00:00:00", bars_count=10,
         displacement="moon", acceptance_closes="x")
     assert read.bias == 0 and read.poc is None
     assert read.swings_high == [(1, 3999.0), (2, 4000.0)]
@@ -348,7 +348,19 @@ def test_chart_read_validation_sanitizes():
     assert read.fib_levels == [(0.5, 4000.0)]
     assert read.zones == []
     assert read.last_bar_time == "2026-12-01T00:00:00"
-    assert read.bars_count == 0 and read.displacement == "absent"
+    assert read.bars_count == 10 and read.displacement == "absent"
+    # charts5 cross-field: a junk bars_count sanitizes to 0,
+    # and a 0-bar read cannot carry swings/zones/trendlines
+    # at bar indices that do not exist — contradictions clear.
+    junk = ChartRead(
+        tf="H1", swings_high=[(1, 3999.0), (2, 4000.0)],
+        trendline_high=((1, 3999.0), (2, 4000.0)),
+        zones=[{"kind": "support", "level": 4000.0, "top": 4010.0,
+                "bottom": 3990.0, "index": 1}],
+        bars_count=-3)
+    assert junk.bars_count == 0
+    assert junk.swings_high == [] and junk.zones == []
+    assert junk.trendline_high is None
     assert read.acceptance_closes == 0
     read.poc = float("inf")  # mutation past construction
     read.swings_high = [("x", None)]
@@ -409,7 +421,10 @@ def test_webterminal_dup_divergent_and_corrupt_volume_spread():
     frame = candles_to_frame([
         wt_candle(t0, 4000.0), wt_candle(t0, 4600.0),
         wt_candle(t0 + 3600, 4001.0)])
-    assert frame["close"].tolist() == [4000.0, 4001.0]
+    # Divergent duplicate stamp absent whole (feed6b): neither
+    # print is trustworthy, whichever arrived first — keeping
+    # the first kept the poison when it arrived first.
+    assert frame["close"].tolist() == [4001.0]
     # Non-divergent re-send still supersedes (forming bar).
     frame = candles_to_frame([wt_candle(t0, 4000.0),
                               wt_candle(t0, 4001.0)])

@@ -763,11 +763,16 @@ def _paths_alias(a, b) -> bool:
                     == str(pb.resolve()).casefold():
                 return True
         except (OSError, RuntimeError):
+            # resolve() unreadable (symlink loop): fall through
+            # to the samefile probe, never assume distinct.
             pass
         try:
             return pa.exists() and pb.exists() \
                 and os.path.samefile(pa, pb)
         except OSError:
+            # samefile unreadable: not proven same (the paths
+            # were validated upstream; a looped kill link still
+            # reads present via _kill_switch_present).
             return False
     except Exception:  # noqa: BLE001 - unreadable paths: not proven same
         return False
@@ -819,6 +824,8 @@ def _warm_frame_problem(frame, tf: str) -> str | None:
         ohlc = frame[["open", "high", "low", "close"]].to_numpy(
             dtype=float)
     except (TypeError, ValueError):
+        # Non-numeric OHLC: named problem, frame refused —
+        # never coerced into history.
         return "OHLC is not numeric"
     if bool(frame[["open", "high", "low", "close"]]
             .isna().to_numpy().any()) \

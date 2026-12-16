@@ -615,7 +615,18 @@ def assess_market(*, context: dict | None,
 
     smt_stem = _funded(smt, ("diverg", "confirm")) if smt \
         else None
-    if smt_stem:
+    if smt in ("smt_bearish", "smt_bullish"):
+        # The runner's SMT vocabulary is the event kind
+        # (live/smt.py SmtEvent.kind, passed verbatim as
+        # context["smt"]): a measured divergence event, not
+        # free text.  It is one evidence line with no
+        # directional funding — exactly how the journaled
+        # Nov 3 assessment priced it.  Without this, the
+        # recompute validator rejected that real assessment
+        # and the keeper silently skipped the cycle where
+        # price crossed the thesis invalidation (battery40).
+        evidence_lines += 1
+    elif smt_stem:
         # Only a funding SMT read is evidence: junk SMT text
         # ("hello world") inflated evidence_quality/confidence.
         evidence_lines += 1

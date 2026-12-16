@@ -1,38 +1,80 @@
-"""perf14 audit: typed snapshot copies, _pos_num/midpoint fast
-paths, tag_sessions zone-conversion reuse — all parity-pinned
-against the generic/junk verdicts they replaced."""
+"""perf14 audit: snapshot materialization isolation (reader6:
+validated plain objects, no _copy_* helpers), _pos_num/midpoint
+fast paths, tag_sessions zone-conversion reuse — all
+parity-pinned against the generic/junk verdicts they replaced."""
 import math
 
 import numpy as np
 import pandas as pd
 
 from goldenswing.features.aoc import _pos_num
-from goldenswing.reader.reader import (
-    MarketReader,
-    _copy_flip,
-    _copy_fvg,
-    _copy_ob,
-    _copy_pool,
-)
+from goldenswing.reader.reader import MarketReader
 from goldenswing.reader.session_timeframes import session_of, tag_sessions
 from goldenswing.reader.state import FairValueGap, FlipLevel, LiquidityPool, OrderBlock
 
 
-def test_typed_copies_equal_and_independent():
-    pool = LiquidityPool(3700.0, "bsl", 3, 10, None, None)
+def _snap(**over):
+    kw = {"t": 20, "ts": pd.Timestamp("2026-01-01", tz="UTC"),
+          "close": 3700.0, "atr": 2.0, "trend": "up",
+          "swing_highs": [], "swing_lows": [], "pools": [],
+          "fvgs": [], "obs": [], "last_event": None,
+          "last_sweep": None, "atr_pct": 50.0, "momentum": 0.0,
+          "body": 0.0, "bull_disp": 0.0, "bear_disp": 0.0,
+          "session": "london", "killzone": True,
+          "sess_hi": 3710.0, "sess_lo": 3690.0,
+          "high": np.full(25, 3710.0), "low": np.full(25, 3690.0)}
+    kw.update(over)
+    return MarketReader()._snapshot(**kw)
+
+
+def test_snapshot_materializes_equal_independent_plain_objects():
+    # reader6 replaced the perf14 _copy_* typed copies: the
+    # snapshot materializes validated PLAIN objects from the
+    # exact validated values, so history cannot be rewritten
+    # by mutating the live structures afterwards.
+    pool = LiquidityPool(3710.0, "bsl", 3, 10, None, None)
     fvg = FairValueGap(3710.0, 3700.0, 1, 12, None)
     ob = OrderBlock(3710.0, 3690.0, -1, 9, 7, None)
     flip = FlipLevel(3680.0, 8, 1, 5, True)
-    for orig, cp in ((pool, _copy_pool(pool)), (fvg, _copy_fvg(fvg)),
-                     (ob, _copy_ob(ob)), (flip, _copy_flip(flip))):
-        assert cp == orig and cp is not orig
+    snap = _snap(pools=[pool], fvgs=[fvg], obs=[ob], flips=[flip])
+    for orig, materialized in ((pool, snap.pools_above[0]),
+                               (fvg, snap.active_fvgs[0]),
+                               (ob, snap.active_obs[0]),
+                               (flip, snap.active_flips[0])):
+        assert materialized == orig
+        assert materialized is not orig
+        assert type(materialized) is type(orig)
+    # Later live mutation (sweep/mitigation/reprice) never
+    # rewrites the snapshot.
     pool.swept_at = 99
-    assert _copy_pool(pool).swept_at == 99
-    # subclass keeps generic copy (exact type preserved)
+    pool.price = 1.0
+    fvg.mitigated_at = 99
+    ob.top = 1.0
+    flip.active = False
+    flip.price = 1.0
+    assert snap.pools_above[0].swept_at is None
+    assert snap.pools_above[0].price == 3710.0
+    assert snap.active_fvgs[0].mitigated_at is None
+    assert snap.active_obs[0].top == 3710.0
+    assert snap.active_flips[0].active is True
+    assert snap.active_flips[0].price == 3680.0
+    # A subclass does NOT survive materialization: the plain
+    # validated type stands (a lying subclass never reaches
+    # consumers) — the opposite of the old _copy_* pin.
     class SubPool(LiquidityPool):
         pass
-    sub = SubPool(1.0, "ssl", 1, 0)
-    assert type(_copy_pool(sub)) is SubPool
+    sub = SubPool(3690.0, "ssl", 1, 0)
+    snap = _snap(pools=[sub])
+    assert type(snap.pools_below[0]) is LiquidityPool
+    assert snap.pools_below[0].price == 3690.0
+    # Swept/mitigated/inactive structures are absent, not copied.
+    snap = _snap(
+        pools=[LiquidityPool(3710.0, "bsl", 3, 10, swept_at=15)],
+        fvgs=[FairValueGap(3710.0, 3700.0, 1, 12, mitigated_at=15)],
+        obs=[OrderBlock(3710.0, 3690.0, -1, 9, 7, mitigated_at=15)],
+        flips=[FlipLevel(3680.0, 8, 1, 5, False)])
+    assert snap.pools_above == [] and snap.active_fvgs == []
+    assert snap.active_obs == [] and snap.active_flips == []
 
 
 def test_pos_num_verdicts():

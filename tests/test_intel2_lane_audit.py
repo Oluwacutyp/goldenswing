@@ -39,7 +39,11 @@ def test_scaled_time_stop_never_above_baseline():
 
 
 def test_remaining_time_stop_clamped():
-    assert remaining_time_stop(-5, 8) == 8
+    # intel6b tightened the contract: negative elapsed is
+    # corrupt, not zero elapsed handing back the full stop —
+    # the stop is treated as already passed (exit now),
+    # matching apply_in_trade_atr's elapsed<0 branch.
+    assert remaining_time_stop(-5, 8) == 0
     assert remaining_time_stop(0, -3) == 0
     assert remaining_time_stop(3, 8) == 5
 

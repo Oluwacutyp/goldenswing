@@ -363,10 +363,11 @@ def candles_to_frame(candles: Sequence[CandleLike],
     in points, as reported per bar.
     Rows are sorted by time; a duplicate timestamp keeps the LAST
     non-divergent record (a re-sent forming bar supersedes its
-    earlier copy) — a divergent duplicate print is corrupt and
-    dropped, never welded over the real bar.  With ``timeframe``
-    given, bars off the series' own grid (misaligned stamps) are
-    dropped.  Corrupt volume/spread is a corrupt record, absent —
+    earlier copy) — a divergent duplicate stamp is absent whole
+    (neither print is trustworthy, whichever arrived first).
+    With ``timeframe`` given, bars off the series' own grid
+    (misaligned stamps) are dropped.  Corrupt volume/spread is
+    a corrupt record, absent —
     never a fabricated zero (magnitude overflow alone reads 0).
     """
     empty = pd.DataFrame(columns=BAR_COLUMNS)

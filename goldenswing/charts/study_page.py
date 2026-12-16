@@ -1243,8 +1243,13 @@ def stamp(png: bytes, rung: str | None) -> bytes:
     # (newlines, forged labels) is the fallback stamp, never text.
     import re as _re
     import struct as _struct
+    # The ladder's rung label is "<kind>:<exe-name>"
+    # (screenshot_html) — the colon is part of the real
+    # label; rejecting it stamped every JS render as
+    # matplotlib-fallback.  Spaces/newlines (forged labels)
+    # still refuse.
     clean_rung = rung if isinstance(rung, str) and _re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", rung) else None
+        r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", rung) else None
     if isinstance(png, (bytes, bytearray)) and \
             bytes(png[:8]) == b"\x89PNG\r\n\x1a\n":
         out = bytearray(png[:8])

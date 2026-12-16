@@ -246,7 +246,16 @@ def test_except_return_census():
     # removed in the dedupe); bare-raise (7), raise-ending (18)
     # and break (0) unchanged, reason/surface assertions below
     # verify every one.
-    assert len(ending) == 186
+    # 189 on 27d492f (battery40): +3 net ending handlers since
+    # battery37 = four single-statement fail-closed config5c
+    # guards (_paths_alias x2 not-proven-same, _warm_frame_
+    # problem OHLC-not-numeric named refusal, _snapshot_map
+    # unreadable-map None -> defaults stand; 72 -> 76 singles)
+    # minus one multi-statement handler (_names removed in
+    # the config5c rework; 96 -> 95 multi); bare-raise (7)
+    # and break (0) unchanged, reason/surface assertions
+    # below verify every one.
+    assert len(ending) == 189
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -286,7 +295,10 @@ def test_except_return_census():
     # 72 on 322ac1d (battery37): the net single-statement
     # handler above (_open_slot_count full-on-unreadable),
     # reasoned in place (asserted below).
-    assert len(single) == 72
+    # 76 on 27d492f (battery40): the four config5c singles
+    # above, each fail-closed and reasoned in place
+    # (asserted below).
+    assert len(single) == 76
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -311,7 +323,10 @@ def test_except_return_census():
     # 96 on 322ac1d (battery37): five net surfacing multi
     # handlers since battery34 (see census note above),
     # token-asserted below.
-    assert len(multi) == 96
+    # 95 on 27d492f (battery40): _names multi handler removed
+    # in the config5c rework (see census note above),
+    # token-asserted below.
+    assert len(multi) == 95
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

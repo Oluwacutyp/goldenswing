@@ -1764,6 +1764,7 @@ class ScenarioBook:
         by_authority: dict[str, int] = {}
         exposure: dict[str, dict] = {}
         group_funders: dict[str, list[str]] = {}
+        group_names: dict[str, str] = {}
         rows = []
         for scenario in self.live():
             by_state[scenario["state"]] = \
@@ -1785,8 +1786,18 @@ class ScenarioBook:
             for group in groups if isinstance(
                     groups, (list, tuple)) else []:
                 if isinstance(group, str) and group.strip():
-                    group_funders.setdefault(group, []).append(
-                        scenario["scenario_id"])
+                    # Spelling variants of one group are one
+                    # group (judge5b identity): the summary
+                    # must not count "Structure Group" and
+                    # "structure_group" as two votes.  First
+                    # spelling is the displayed name.
+                    from .judgment_book import _identity_key
+                    key = _identity_key(group)
+                    name = group_names.setdefault(
+                        key or group, group)
+                    funders = group_funders.setdefault(name, [])
+                    if scenario["scenario_id"] not in funders:
+                        funders.append(scenario["scenario_id"])
             rows.append({
                 "scenario_id": scenario["scenario_id"],
                 "family": scenario.get("family"),

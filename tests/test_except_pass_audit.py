@@ -217,7 +217,11 @@ def test_except_pass_census_is_the_benign_set_only():
     # render/evidence/best-effort only (incl. heartbeat tmp
     # unlink, original exception re-raised), every site
     # reasoned below.
-    assert len(sites) == 46
+    # 47 on 27d492f (battery40): +1 config5c _paths_alias
+    # resolve() guard — unreadable resolve falls through to
+    # the samefile probe, never assumes paths distinct;
+    # reason-carrying (asserted below), all sites re-read.
+    assert len(sites) == 47
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

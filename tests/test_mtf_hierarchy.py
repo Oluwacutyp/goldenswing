@@ -482,6 +482,13 @@ def test_multi_oanda_feed_interface(monkeypatch):
 
     requested: list = []
     monkeypatch.setattr(oanda_mod, "_get", _fake_get)
+    # The fake serves 3 bars per TF; configure that as the warm
+    # contract (feed6b thin-warm gate: 3 bars against the real
+    # 600-3000-bar warm depth reads degraded, pinned in
+    # test_feed6b_lane_audit — this test is the interface).
+    monkeypatch.setattr(oanda_mod, "_WARM_BARS",
+                        {tf: 3 for tf in
+                         ("D1", "H4", "H1", "M15", "M30", "M5")})
     feed = MultiOandaFeed()
     all_frames = feed.warm_start_all()
     assert set(all_frames) == {"D1", "H4", "H1", "M15", "M30", "M5"}

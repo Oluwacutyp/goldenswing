@@ -15,7 +15,9 @@ NAN, INF, HUGE = float("nan"), float("inf"), 10 ** 400
 def test_remaining_time_stop_corrupt_elapsed_is_passed():
     for bad in (NAN, INF, -INF, "3", None, True, HUGE, -HUGE):
         assert remaining_time_stop(bad, 5) == 0
-    assert remaining_time_stop(-5, 8) == 8
+    # intel6b: negative elapsed joins the corrupt set — not
+    # zero elapsed handing back the full stop.
+    assert remaining_time_stop(-5, 8) == 0
     assert remaining_time_stop(3, 8) == 5
     assert remaining_time_stop(8, 8) == 0
 

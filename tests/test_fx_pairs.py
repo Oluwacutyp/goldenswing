@@ -40,6 +40,14 @@ class FxFeed:
         open_[0] = close[0]
         hi = np.maximum(open_, close) + np.abs(rng.normal(0, vol, len(idx)))
         lo = np.minimum(open_, close) - np.abs(rng.normal(0, vol, len(idx)))
+        # Real MT5 bars sit on the symbol's point grid (data6
+        # export gate: a price that is not a whole number of
+        # measured points is refused) — round the synthetic
+        # walk to the broker digits like a terminal print.
+        # Rounding is monotone, so OHLC order survives.
+        digits = POINTS[symbol][1]
+        open_, hi, lo, close = (np.round(a, digits)
+                                for a in (open_, hi, lo, close))
         return pd.DataFrame(
             {"open": open_, "high": hi, "low": lo, "close": close,
              "volume": 100, "real_volume": 0, "spread": 12},
