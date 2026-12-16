@@ -74,8 +74,14 @@ def test_expected_path_validates_level_and_cap():
         f, [dict(lvl[0], low=NAN)]) is None
     assert st.expected_path(f, "junk") is None
     assert st.expected_path(f, [None]) is None
-    path = st.expected_path(f, lvl, swing_cap=-1)
-    assert path["target_price"] == 4100.0
+    # A hand-written level the frame never printed is fabricated:
+    # only a session this frame completed can be the target.
+    assert st.expected_path(f, lvl, swing_cap=-1) is None
+    big = _frame(400)
+    real = st.session_levels(big, count=2)
+    assert real
+    path = st.expected_path(big, real, swing_cap=-1)
+    assert path["target_price"] == real[-1]["low"]
 
 
 def test_studies_params_and_corrupt_bars():
@@ -183,7 +189,7 @@ def test_ticker_corrupt_is_dash_not_nan():
         {"price": NAN, "tick_state": "stale",
          "tick_age_s": INF, "dxy": NAN})
     assert "nan" not in line and "inf" not in line
-    assert desk.ticker_line("junk").startswith("XAUUSD —")
+    assert desk.ticker_line("junk").startswith("symbol —")  # junk symbol not invented
     assert desk._age_words(-5) == "age unknown"
     assert desk._age_words("x") == "age unknown"
 

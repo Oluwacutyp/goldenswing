@@ -339,8 +339,22 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                      stats.get("by_risk_class") or {})
         + _split_table("Expectancy by playbook",
                        stats.get("by_playbook") or {}))
+    # Whitelist the embedded payload: extra keys a stats bug
+    # attached (paths, tokens) never ride into the page.
+    _keys = ("evaluated", "proposed", "rejected", "absorbed",
+             "held", "participation_rate", "expectancy",
+             "win_rate", "closed", "missed", "justified")
+    _clean = {k: stats[k] for k in _keys if k in stats}
+    for _sk in ("by_risk_class", "by_playbook"):
+        _split = stats.get(_sk)
+        if isinstance(_split, dict):
+            _clean[_sk] = {
+                k: {f: v[f] for f in
+                    ("closed", "expectancy", "win_rate") if f in v}
+                for k, v in islice(_split.items(), 500)
+                if isinstance(v, dict)}
     payload = html.escape(dumps_strict(
-        _payload(stats), sort_keys=True))
+        _payload(_clean), sort_keys=True))
     # Only a real past/present calendar day rides the brand:
     # "LIVE"/True/a future date dressed stale stats as current.
     day_ok = ""

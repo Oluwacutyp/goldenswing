@@ -277,7 +277,7 @@ function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);ret
       ctx.fillStyle='#2e7d32';ctx.font='bold 13px monospace';
       ctx.fillText('$',Math.min(last.x+4,W-20),last.y-6);
       ctx.fillStyle=TXT;ctx.font='11px monospace';
-      ctx.fillText(fin(p.target_price)?((p.target_label||'target')+' '+fmt(p.target_price)):'',,Math.max(8,Math.min(last.x-140,W-170)),last.y+16);}}}
+      ctx.fillText(fin(p.target_price)?((p.target_label||'target')+' '+fmt(p.target_price)):'',Math.max(8,Math.min(last.x-140,W-170)),last.y+16);}}}
   if(hasVol){let vmax=0;for(let i=lo;i<hi;i++)vmax=Math.max(vmax,bars[i][5]||0);
     const vTop=priceH+6,vH=H-vTop-4;
     for(let i=lo;i<hi;i++){const b=bars[i];if(!b[5]||!vmax)continue;
@@ -311,10 +311,11 @@ function showFresh(){const el=document.getElementById('fresh');
   const s=(status.tfs&&typeof status.tfs==='object')?status.tfs[tf]:null;
   let hist='';
   if(before){hist=' · viewing up to '+esc(before.replace('T',' '))+' (historical)';}
-  if(status.market_open!==true){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
-  else if(!s||s.age_s==null||!isFinite(s.age_s)||s.age_s<0||!s.last_bar){
+  const TF_SEC={M1:60,M5:300,M15:900,M30:1800,H1:3600,H4:14400,D1:86400};
+  if(status.market_open===false){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
+  else if(status.market_open!==true||!s||s.age_s==null||!isFinite(s.age_s)||s.age_s<0||!s.last_bar){
     el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar unknown (age unknown)</span>'+hist;}
-  else if(s.stale){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
+  else if(s.stale!==false||!(tf in TF_SEC)||s.age_s>2*TF_SEC[tf]){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   else{el.innerHTML='<span class="live">LIVE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   const pv=document.getElementById('prov');
   if(studies&&studies.signal){pv.textContent='Studies from latest signal '+studies.signal+(studies.signal_time?' at '+studies.signal_time:'')+'.';}
@@ -337,7 +338,7 @@ function showMtf(){const el=document.getElementById('mtf');
     el.appendChild(chip);});}
 async function loadTF(t,keepWin){tf=t;const seq=++loadSeq;
   document.querySelectorAll('button.tf').forEach(b=>b.classList.toggle('on',b.dataset.tf===t));
-  try{let url='/api/frames?tf='+t+'&overlays='+encodeURIComponent(overlayParam());
+  try{let url='/api/frames?tf='+encodeURIComponent(t)+'&overlays='+encodeURIComponent(overlayParam());
     if(before)url+='&before='+encodeURIComponent(before);
     const r=await fetchT(url);
     // A slow response for a previous TF/overlay set must not
@@ -358,12 +359,18 @@ async function showDivergences(){
   const box=document.getElementById('divergences');
   let rows=[],total=0,truncated=false;
   try{const r=await fetchT('/api/divergences');
-    if(!r.ok){box.style.display='none';return;}
+    if(r.status===404){box.style.display='none';box.innerHTML='';return;}
+    if(!r.ok)throw new Error('status '+r.status);
     const d=await r.json();
     rows=arr(d.divergences).filter(x=>x&&typeof x==='object'
-      &&typeof x.trade_id==='string').slice(0,500);
-    total=fin(d.total)?d.total:rows.length;truncated=d.truncated===true;}
-  catch(e){box.style.display='none';return;}
+      &&typeof x.trade_id==='string'&&x.trade_id
+      &&Number.isInteger(x.divergence_seq)&&x.divergence_seq>=0).slice(0,500);
+    total=(Number.isInteger(d.total)&&d.total>=rows.length)?d.total:rows.length;
+    truncated=d.truncated===true&&total>rows.length;}
+  catch(e){box.style.display='block';box.innerHTML='';
+    const t=document.createElement('div');t.className='dtitle';
+    t.textContent='⚠ divergence status unknown — the engine read failed; entries may be blocked.';
+    box.appendChild(t);return;}
   if(!rows.length){box.style.display='none';box.innerHTML='';return;}
   box.style.display='block';box.innerHTML='';
   const title=document.createElement('div');title.className='dtitle';

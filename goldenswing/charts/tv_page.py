@@ -857,10 +857,10 @@ def _fresh_line(tf: str, freshness) -> str:
     if not isinstance(row, dict):
         return ""
     bits = []
-    if row.get("last_bar"):
-        bits.append(f"last bar {row['last_bar']}")
-    if row.get("quality"):
-        bits.append(f"data {row['quality']}")
+    if isinstance(row.get("last_bar"), str) and row["last_bar"]:
+        bits.append(f"last bar {row['last_bar'][:64]}")
+    if isinstance(row.get("quality"), str) and row["quality"]:
+        bits.append(f"data {row['quality'][:64]}")
     return " · ".join(bits)
 
 
@@ -1260,11 +1260,10 @@ def role_page(cfg, *, instrument: str, playbook: str,
     cfg["width"] = PAGE_W - 8
     cfg["height"] = chart_h
     cfg["ledger"] = ledger
-    bars = [b for b in cfg["bars"]
-            if isinstance(b, dict)
-            and all(_exact(b.get(k)) is not None
-                    for k in ("open", "close"))] \
-        if isinstance(cfg.get("bars"), (list, tuple)) else []
+    # Same cleaning as construction: impossible/duplicate/
+    # out-of-order bars never reach LWC (it throws / draws a
+    # bar that never traded).
+    bars = clean_bar_dicts(cfg.get("bars"))
     cfg["bars"] = bars
     last = bars[-1] if bars else None
     ohlc = ""
@@ -1309,8 +1308,13 @@ def role_page(cfg, *, instrument: str, playbook: str,
 
 
 def _html_escape(text) -> str:
-    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;"))
+    # Total + bounded: junk types are absent, never str() of a
+    # huge int / NaN dressed as a label.
+    if not isinstance(text, str):
+        return ""
+    clean = "".join(c if c.isprintable() else " " for c in text)
+    return (clean[:512].replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
 
 
 def unavailable_page(*, instrument: str, playbook: str,

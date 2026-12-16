@@ -167,9 +167,12 @@ def _rows(value) -> list:
 
 
 def _text(value) -> str:
-    if value is None or isinstance(value, (dict, list, tuple, set)):
+    # Only real text renders: numbers/bool/objects stringified
+    # ("nan", "inf", a 5000-digit int crash) are absent data.
+    if not isinstance(value, str):
         return ""
-    return html.escape(str(value)[:4096])
+    clean = "".join(c if c.isprintable() else " " for c in value)
+    return html.escape(clean[:4096])
 
 
 def render_evidence_section(model) -> str:
@@ -188,6 +191,8 @@ def render_evidence_section(model) -> str:
     # Census first: what votes, what is recorded only and why.
     rows = []
     for c in _rows(model.get("census")):
+        if c.get("state") not in ("votes", "recorded_only"):
+            continue  # junk state is not a measured state
         badge = ("votes" if c.get("state") == "votes"
                  else "recorded only")
         cls = "agree" if c.get("state") == "votes" else "missing"

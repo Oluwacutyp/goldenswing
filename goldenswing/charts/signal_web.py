@@ -104,7 +104,7 @@ import numbers
 import re
 import time as _time
 from datetime import datetime, timezone
-from itertools import islice
+from itertools import islice, pairwise
 from pathlib import Path
 
 import pandas as pd
@@ -252,6 +252,55 @@ def _geometry_ok(c) -> bool:
     if target is None or not entry / 2 <= target <= entry * 2:
         return False
     return (target - entry) * (entry - stop) > 0
+
+
+def _stamp_epoch(value) -> float:
+    """Sort key by instant, not spelling: "02:00+02:00" is
+    00:00Z and sorts before "01:00+00:00"."""
+    text = _stamp(value)
+    if text is None:
+        return float("inf")
+    try:
+        parsed = datetime.fromisoformat(
+            text.replace("Z", "+00:00"))
+    except ValueError:
+        return float("inf")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _r_consistent(row) -> bool:
+    """The claimed R must be a result this geometry can produce.
+
+    Each field alone can look clean while the row fabricates:
+    1R geometry banking 50R on a target, +100R on a timeout
+    (price would have hit the target first), -100R on a stop.
+    Bounds are generous — gaps through the level, costs, and a
+    broker-stop risk denominator tighter than the structural
+    stop in the row — but they are bounds. An open trade has
+    no result yet: any r on it is fabricated."""
+    reason, r = row.get("reason"), row.get("r")
+    if reason == "open":
+        return r is None
+    if r is None:
+        return False
+    entry, stop = _price(row.get("entry")), _price(row.get("stop"))
+    if entry is None or stop is None or entry == stop:
+        return False
+    risk = abs(entry - stop)
+    target = _price(row.get("target"))
+    geom_r = abs(target - entry) / risk if target is not None \
+        else None
+    ceiling = (geom_r + max(1.0, 0.5 * geom_r)
+               if geom_r is not None else MAX_ABS_R)
+    if reason == "target":
+        return 0 < r <= ceiling
+    if reason == "stop":
+        return -5.0 <= r < 0
+    if reason in ("timeout", "invalidation"):
+        return -5.0 <= r <= ceiling
+    return False
 
 
 def _bounded_copy(obj, depth=0, _budget=None):
@@ -469,14 +518,14 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         # verdict: NaN/inf r (web2), entry==stop, wrong-side
         # target, a "stop" banking +2R or a "target" losing —
         # the row is excluded from the math and counted.
+        if row["reason"] == "open":
+            row["r"] = None  # still running: no result exists
         if row["time"] is None or not _geometry_ok(row) or (
-                row["reason"] == "target"
-                and not (row["r"] is not None and row["r"] > 0)) or (
-                row["reason"] == "stop"
-                and not (row["r"] is not None and row["r"] < 0)):
+                row["reason"] in _FINISHED
+                and not _r_consistent(row)):
             row["r"] = None
         rows.append(row)
-    rows.sort(key=lambda c: c.get("time") or "")
+    rows.sort(key=lambda c: _stamp_epoch(c.get("time")))
     # Only a KNOWN finished reason closes a trade: an unknown /
     # missing reason with a fat r earned TAKE while appearing in
     # no outcome group — judged nowhere, counted everywhere.
@@ -1163,11 +1212,10 @@ def _clean_candidate(c, code) -> dict:
         "reason": code,
         "hold": _count_or_none(c.get("hold")),
     }
+    if code == "open":
+        row["r"] = None
     if row["time"] is None or not _geometry_ok(row) or (
-            code == "target"
-            and not (row["r"] is not None and row["r"] > 0)) or (
-            code == "stop"
-            and not (row["r"] is not None and row["r"] < 0)):
+            code in _FINISHED and not _r_consistent(row)):
         row["r"] = None
     return row
 
@@ -1433,6 +1481,16 @@ def _coverage_section(model: dict) -> str:
             "total_r": total_r,
             "expectancy": total_r / fin if fin else None,
             "present": cand > 0})
+    if sessions:
+        # A missing canonical session is blind, not omitted:
+        # a subset report read as "across all 1 sessions".
+        present_codes = {s["session"] for s in sessions}
+        for code in _SESSION_COLORS:
+            if code != "unknown" and code not in present_codes:
+                sessions.append({
+                    "session": code, "plain": _SESSION_PLAIN[code],
+                    "candidates": 0, "finished": 0, "total_r": 0.0,
+                    "expectancy": None, "present": False})
     order = {c: i for i, c in enumerate(_SESSION_COLORS)}
     sessions.sort(key=lambda s: order[s["session"]])
     present = [s for s in sessions if s["present"]]
@@ -1627,6 +1685,16 @@ def _clean_coverage(cov):
             "total_r": total_r,
             "expectancy": total_r / fin if fin else None,
             "present": cand > 0})
+    if sessions:
+        present_codes = {s["session"] for s in sessions}
+        for code in _SESSION_COLORS:
+            if code != "unknown" and code not in present_codes:
+                sessions.append({
+                    "session": code, "plain": _SESSION_PLAIN[code],
+                    "candidates": 0, "finished": 0, "total_r": 0.0,
+                    "expectancy": None, "present": False})
+        order = {c: i for i, c in enumerate(_SESSION_COLORS)}
+        sessions.sort(key=lambda s: order[s["session"]])
     return {"sessions": sessions,
             "absent_sessions": [s["session"] for s in sessions
                                 if s["session"] != "unknown"
@@ -1680,11 +1748,35 @@ def _clean_charts(model) -> dict:
         entry = charts.get(tf)
         if not isinstance(entry, dict):
             continue
-        bars = [b for b in clean_bar_dicts(
-            entry.get("bars") if isinstance(
-                entry.get("bars"), (list, tuple)) else [])
-            if _price(b["close"]) is not None
-            and b["time"] <= _time.time() + 3600][-MAX_BARS:]
+        bars = []
+        for b in clean_bar_dicts(
+                entry.get("bars") if isinstance(
+                    entry.get("bars"), (list, tuple)) else []):
+            # Every OHLC leg is a price (a 9e14 high beside a
+            # sane close destroyed the axis), the time is an
+            # epoch int (a day string crashed the future check
+            # and LWC ordering), and a bar spanning >2x its own
+            # low is corrupt for this instrument.
+            if any(_price(b[k]) is None for k in
+                   ("open", "high", "low", "close")):
+                continue
+            if b["high"] > 2.0 * b["low"]:
+                continue
+            t = b["time"]
+            if isinstance(t, str):
+                try:
+                    t = int(datetime.strptime(
+                        t, "%Y-%m-%d").replace(
+                        tzinfo=timezone.utc).timestamp())
+                except ValueError:
+                    continue
+            if not 0 <= t <= _time.time() + 3600:
+                continue
+            vol = _exact(b.get("volume"))
+            bars.append({**b, "time": t, "volume":
+                         vol if vol is not None
+                         and 0 < vol <= 1e12 else 0.0})
+        bars = bars[-MAX_BARS:]
         times = {b["time"] for b in bars}
         rsi, seen = [], set()
         raw_rsi = entry.get("rsi")
@@ -1719,6 +1811,39 @@ def build_signal_web_page(model) -> str:
     lwc = _LWC_BUNDLE.read_text(encoding="utf-8")
     summary, summary_ok = _normalized_summary(model)
     groups = _normalized_groups(model)
+    if summary_ok and groups:
+        # The summary must agree with the candidate groups it
+        # summarizes: TAKE on a forged summary beside a book of
+        # stop-outs is a fabricated verdict.
+        finished_groups = [g for g in groups
+                           if g["code"] in _FINISHED]
+        group_n = sum(g["count"] for g in finished_groups)
+        # Group counts include corrupt rows (r absent) the
+        # summary rightly excludes, so exact agreement is only
+        # checkable when every finished group is fully listed.
+        if all(g["count"] == len(g["candidates"])
+               for g in finished_groups):
+            judged = [c for g in finished_groups
+                      for c in g["candidates"] if c["r"] is not None]
+            if summary["n"] != len(judged) or summary["wins"] != sum(
+                    1 for c in judged if c["r"] > 0) or (
+                    summary["total_r"] is not None and abs(
+                        summary["total_r"]
+                        - sum(c["r"] for c in judged))
+                    > 0.01 * max(1, len(judged))):
+                summary_ok = False
+        elif summary["n"] is None or summary["n"] > group_n or (
+                all(g["total_r"] is not None
+                    for g in finished_groups)
+                and summary["total_r"] is not None
+                and abs(summary["total_r"] - sum(
+                    g["total_r"] for g in finished_groups))
+                > 0.01 * max(1, group_n)):
+            summary_ok = False
+        if not summary_ok:
+            summary = {"n": None, "wins": None, "expectancy": None,
+                       "total_r": None, "win_rate": None,
+                       "profit_factor": None}
     hub = _normalized_hub(model)
     charts = _clean_charts(model)
     h1_raw = model.get("h1")
@@ -1760,11 +1885,23 @@ def build_signal_web_page(model) -> str:
         verdict_line = _text(model.get("verdict_line"), 512) or \
             "No verdict measured on this replay."
     fib_raw = model.get("fib")
-    fib = [{"frac": f["frac"], "price": _price(f.get("price"))}
-           for f in fib_raw[:len(FIB_FRACS)]
-           if isinstance(f, dict) and f.get("frac") in FIB_FRACS
-           and _price(f.get("price")) is not None] \
-        if isinstance(fib_raw, (list, tuple)) else []
+    fib, _seen_frac = [], set()
+    if isinstance(fib_raw, (list, tuple)):
+        for f in fib_raw[:len(FIB_FRACS) * 4]:
+            if not isinstance(f, dict) \
+                    or f.get("frac") not in FIB_FRACS \
+                    or f.get("frac") in _seen_frac \
+                    or _price(f.get("price")) is None:
+                continue
+            _seen_frac.add(f["frac"])
+            fib.append({"frac": f["frac"],
+                        "price": _price(f.get("price"))})
+        fib.sort(key=lambda f: f["frac"])
+        _prices = [f["price"] for f in fib]
+        if _prices and not (
+                all(a <= b for a, b in pairwise(_prices))
+                or all(a >= b for a, b in pairwise(_prices))):
+            fib = []  # non-monotonic ladder is not a fib
     levels = _clean_levels(model.get("session_levels"))
     r_seq_raw = model.get("r_sequence")
     r_sequence = [v for v in (_r_value(x) for x in

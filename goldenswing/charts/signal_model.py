@@ -21,6 +21,7 @@ Honesty rules, enforced here so neither renderer can drift:
 from __future__ import annotations
 
 import math
+import re as _re
 from dataclasses import dataclass, field
 
 _NATIVE_PLAYBOOKS = ("qm_m5", "qm_d1")
@@ -100,6 +101,14 @@ def _price_list(values):
 
 
 
+#: Clocks a chart role may name (the nine-ladder plus W1/MN1,
+#: mirroring the registry's KNOWN_TFS — charts sits below
+#: execution, so the vocabulary is restated, not imported).
+_KNOWN_TFS = frozenset({
+    "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4", "D1",
+    "W1", "MN1"})
+
+
 def panel_role(tf: str, *, playbook: str, entry_clock: str) -> str:
     """Role of one timeframe panel for this signal's route.
 
@@ -110,6 +119,12 @@ def panel_role(tf: str, *, playbook: str, entry_clock: str) -> str:
     """
     tf, playbook, entry_clock = _text(tf), _text(playbook), \
         _text(entry_clock)
+    # Junk vocabulary is not a clock: "EVIL" == "EVIL" named a
+    # fabricated entry panel.
+    if tf not in _KNOWN_TFS:
+        return "context"
+    if entry_clock not in _KNOWN_TFS:
+        entry_clock = ""
     if tf and tf == entry_clock:
         return "entry"
     if playbook in _NATIVE_PLAYBOOKS:
@@ -121,12 +136,19 @@ def panel_role(tf: str, *, playbook: str, entry_clock: str) -> str:
     return "context"
 
 
+def score_value(x) -> float | None:
+    """A plausible decision score or None: 1e14 rendered as a
+    measured score is corrupt data wearing a number."""
+    v = _fin(x)
+    return v if v is not None and abs(v) <= 10000.0 else None
+
+
 def score_text(decision_score: float | None, *,
                fallback: float | None = None) -> str:
     """Score line for a page: the decision score, or the honest gap."""
-    v = _fin(decision_score)
+    v = score_value(decision_score)
     if v is None:
-        v = _fin(fallback)
+        v = score_value(fallback)
     if v is None:
         return "Score unavailable"
     return f"Score {v:.0f}"
@@ -147,12 +169,6 @@ _FAMILY_ROUTES = frozenset({
     "mean_reversion", "session_range",
 })
 
-#: Clocks a chart role may name (the nine-ladder plus W1/MN1,
-#: mirroring the registry's KNOWN_TFS — charts sits below
-#: execution, so the vocabulary is restated, not imported).
-_KNOWN_TFS = frozenset({
-    "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4", "D1",
-    "W1", "MN1"})
 
 
 def _tf(x) -> str:
@@ -189,9 +205,14 @@ class ChartClocks:
                               ("formation_tf", "")):
             object.__setattr__(
                 self, name, _tf(getattr(self, name)) or default)
+        # Provenance is a closed vocabulary: a forged source
+        # ("LIVE") stamps the standing fallback, never itself.
         object.__setattr__(
             self, "source",
-            _text(self.source)[:32] or "route_default")
+            self.source if self.source in (
+                "scenario_clocks", "route_default",
+                "registry_native", "standing_default",
+                "legacy_entry_clock") else "standing_default")
         object.__setattr__(self, "context_hold",
                            self.context_hold is True)
 
@@ -228,8 +249,9 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
     if isinstance(clocks, dict):
         declared = {k: _tf(v) for k, v in clocks.items()
                     if isinstance(k, str) and _tf(v)}
-    if not isinstance(available, (list, tuple, set, frozenset)):
-        available = None
+    if available is not None and not isinstance(
+            available, (list, tuple, set, frozenset)):
+        available = ()  # junk availability proves nothing is up
 
     hold = False
     if pb == "hot_scalp" or rt == "hot_scalp":
@@ -272,11 +294,13 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
     # Role B is the formation clock whenever the scenario declared
     # one; the route row's context otherwise (H4 zones for the
     # roster, D1 for range, W1/D1-hold for qm_d1).
-    context = formation if declared.get("formation_tf") \
-        else row["context_tf"]
+    context = declared.get("context_tf") or (
+        formation if declared.get("formation_tf")
+        else row["context_tf"])
     source = "scenario_clocks" if (
         declared.get("management_tf") or declared.get("entry_tf")
-        or declared.get("formation_tf")) else row_source
+        or declared.get("formation_tf")
+        or declared.get("context_tf")) else row_source
     return ChartClocks(
         management_tf=mgmt, context_tf=context, entry_tf=entry,
         formation_tf=formation, source=source, context_hold=hold)
@@ -356,9 +380,13 @@ def admit_level_bounds(lo: float, hi: float, values, *,
         mult = 1.6
     span = max(hi - lo, 1e-9)
     out_lo, out_hi = lo, hi
-    if isinstance(values, (str, bytes, dict)):
+    if isinstance(values, (str, bytes, dict)) or values is None:
         values = ()
-    for i, raw in enumerate(values or ()):
+    try:
+        iterator = iter(values)
+    except TypeError:
+        return out_lo, out_hi
+    for i, raw in enumerate(iterator):
         if i >= 10000:
             break
         v = _fin(raw)
@@ -450,6 +478,26 @@ MAX_ROLE_OVERLAYS = 4
 # by a renderer.
 
 
+def _deep_copy(obj, depth=0, budget=None):
+    """Bounded deep copy of plain containers (aliasing guard)."""
+    if budget is None:
+        budget = [10000]
+    if depth > 8 or budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    if isinstance(obj, dict):
+        return {k: _deep_copy(v, depth + 1, budget)
+                for k, v in list(obj.items())[:256]
+                if isinstance(k, str)}
+    if isinstance(obj, (list, tuple)):
+        copied = [_deep_copy(v, depth + 1, budget)
+                  for v in obj[:1000]]
+        return copied if isinstance(obj, list) else tuple(copied)
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    return obj
+
+
 @dataclass(frozen=True)
 class StudySpec:
     """One declared chart study (SPEC §8.4).
@@ -471,8 +519,12 @@ class StudySpec:
             self, "pane",
             self.pane if self.pane in ("price", "sub") else "price")
         params = self.params if isinstance(self.params, dict) else {}
-        object.__setattr__(self, "params",
-                           dict(list(params.items())[:64]))
+        # Deep copy: a shallow copy aliased nested levels lists,
+        # so a caller mutating its dict after construction
+        # rewrote the frozen spec's geometry.
+        object.__setattr__(self, "params", {
+            k: _deep_copy(v) for k, v in list(params.items())[:64]
+            if isinstance(k, str)})
         object.__setattr__(self, "label", _text(self.label)[:128])
         object.__setattr__(self, "clock_tf",
                            _text(self.clock_tf)[:32])
@@ -641,6 +693,18 @@ class LifecycleStudy:
             self, "entry_zone",
             (min(zone[:2]), max(zone[:2]))
             if len(zone) >= 2 and zone[0] != zone[1] else None)
+        # Wrong-side geometry is corrupt, never drawn as the
+        # plan: a long's structural invalidation above entry, an
+        # initial broker stop on the profit side, a target on
+        # the loss side. (A CURRENT stop profit-side is a
+        # profit lock and stays — that is stop_events, below.)
+        d, ref = self.direction, self.entry_ref
+        if d and ref is not None:
+            if self.structural_stop is not None and \
+                    (self.structural_stop - ref) * d >= 0:
+                object.__setattr__(self, "structural_stop", None)
+            object.__setattr__(self, "targets", tuple(
+                t for t in self.targets if (t - ref) * d > 0))
         object.__setattr__(
             self, "state",
             self.state if self.state in ("planned", "open", "closed")
@@ -695,6 +759,25 @@ class LifecycleStudy:
         object.__setattr__(self, "partials", tuple(legs))
         object.__setattr__(self, "exit_reason",
                            _text(self.exit_reason)[:256])
+        if self.direction and self.initial_broker_stop is not None:
+            anchor = self.fill_price if self.fill_price is not None \
+                else self.entry_ref
+            if anchor is not None and \
+                    (self.initial_broker_stop - anchor) \
+                    * self.direction >= 0:
+                object.__setattr__(self, "initial_broker_stop", None)
+        # State follows the actuals, never the label: a fill /
+        # stop move / partial is not "planned", an exit is
+        # "closed", and "open"/"closed" with no actuals at all
+        # is a plan wearing a lifecycle it never lived.
+        if self.exit_price is not None or self.exit_ts is not None:
+            state = "closed"
+        elif self.fill_price is not None or self.stop_events \
+                or self.partials:
+            state = "open"
+        else:
+            state = "planned"
+        object.__setattr__(self, "state", state)
 
     @property
     def current_broker_stop(self) -> float | None:
@@ -776,7 +859,7 @@ class ContextStudy:
         for z in raw_z[:500]:
             if isinstance(z, ZoneBand) and z.kind in ("FVG", "OB") \
                     and _price(z.top) and _price(z.bottom) \
-                    and _price(z.top) >= _price(z.bottom) \
+                    and _price(z.top) > _price(z.bottom) \
                     and _direction(z.direction) \
                     and isinstance(z.created_bar, int) \
                     and not isinstance(z.created_bar, bool) \
@@ -901,6 +984,11 @@ class EntryStudy:
         for name in ("formation_ts", "first_touch_ts"):
             object.__setattr__(self, name,
                                _epoch(getattr(self, name)))
+        if self.formation_ts is not None \
+                and self.first_touch_ts is not None \
+                and self.first_touch_ts < self.formation_ts:
+            # A touch before the zone formed is corrupt sequence.
+            object.__setattr__(self, "first_touch_ts", None)
         object.__setattr__(self, "zone_kind",
                            _text(self.zone_kind)[:64])
         object.__setattr__(self, "trigger_label",
@@ -1034,13 +1122,24 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
             prev = _price(p.price)
         return out
 
+    _raw_index = getattr(state, "index", None)
+    _index_known = isinstance(_raw_index, int) \
+        and not isinstance(_raw_index, bool) \
+        and 0 <= _raw_index < 10 ** 9
     swings += _labs(getattr(state, "recent_swing_highs", []) or [],
                     "high")
     swings += _labs(getattr(state, "recent_swing_lows", []) or [],
                     "low")
+    if _index_known:
+        # A swing past the state bar is lookahead, not structure
+        # the decision read.
+        swings = [sw for sw in swings if sw[0] <= _raw_index]
     ev = getattr(state, "last_structure_event", None)
     event = None
     if ev is not None and _price(getattr(ev, "level", None)) \
+            and not (_index_known
+                     and isinstance(getattr(ev, "index", None), int)
+                     and ev.index > _raw_index) \
             and _direction(getattr(ev, "direction", None)) \
             and isinstance(getattr(ev, "index", None), int) \
             and not isinstance(ev.index, bool) \
@@ -1065,7 +1164,10 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
             top, bottom = _price(getattr(g, "top", None)), \
                 _price(getattr(g, "bottom", None))
             created = getattr(g, "created_at", None)
-            if top is None or bottom is None or top < bottom \
+            if top is None or bottom is None or top <= bottom \
+                    or (_index_known and isinstance(created, int)
+                        and not isinstance(created, bool)
+                        and created > _raw_index) \
                     or not _direction(getattr(g, "direction", None)) \
                     or not isinstance(created, int) \
                     or isinstance(created, bool) \
@@ -1094,7 +1196,12 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
             if _price(getattr(q, "price", None))
             and isinstance(getattr(q, "strength", None), int)
             and not isinstance(q.strength, bool)
-            and 0 <= q.strength < 10 ** 6]
+            and 0 <= q.strength < 10 ** 6
+            and (_price(entry) is None
+                 or (side == "above"
+                     and _price(q.price) > _price(entry))
+                 or (side == "below"
+                     and _price(q.price) < _price(entry)))]
         if clean:
             p = pick(clean, key=lambda q: _price(q.price))
             pools.append((_price(p.price), side, int(p.strength)))
@@ -1117,6 +1224,10 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
         bias_h4=_bias(bias_h4))
 
 
+_COLOR_RE = _re.compile(
+    r"^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})$")
+
+
 def label_spec(value: float, text: str, color: str, *, bold: bool = False,
                size: float = 9.0) -> dict:
     """One right-edge label spec — the renderer's shared currency.
@@ -1127,9 +1238,14 @@ def label_spec(value: float, text: str, color: str, *, bold: bool = False,
     whole-surface law). Tests assert on these lists directly.
     """
     size_v = _fin(size)
-    return {"value": _fin(value),
+    price = _price(value)
+    # Color is a closed shape (hex or a plain named color): a
+    # payload color rides into HTML/CSS sinks downstream.
+    if not isinstance(color, str) or not _COLOR_RE.match(color):
+        color = "#888888"
+    return {"value": price,
             "text": text[:256] if isinstance(text, str) else "",
-            "color": color[:32] if isinstance(color, str) else "",
+            "color": color,
             "bold": bold is True,
             "size": size_v if size_v is not None
             and 0 < size_v <= 72 else 9.0}
@@ -1143,7 +1259,17 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
     broker stops are separate labels with separate names, always.
     """
     specs: list[dict] = []
-    d = lc.direction
+    d = _direction(getattr(lc, "direction", 0))
+
+    def fmt(v, _fmt=fmt):
+        try:
+            out = _fmt(v)
+        except Exception:  # noqa: BLE001 — formatter is a sink
+            out = None
+        if isinstance(out, str) and out:
+            return out[:64]
+        pv = _price(v)
+        return f"{pv:,.1f}" if pv is not None else "—"
     if lc.fill_price is not None:
         specs.append(label_spec(
             lc.fill_price, f" FILL {fmt(lc.fill_price)}", "#7e57c2",
@@ -1152,7 +1278,11 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
         specs.append(label_spec(
             lc.entry_ref, f" ENTRY {fmt(lc.entry_ref)} (planned)",
             "#b8860b", bold=True))
-    if lc.initial_broker_stop is not None:
+    _anchor = lc.fill_price if lc.fill_price is not None \
+        else lc.entry_ref
+    if lc.initial_broker_stop is not None and not (
+            d and _anchor is not None
+            and (lc.initial_broker_stop - _anchor) * d >= 0):
         specs.append(label_spec(
             lc.initial_broker_stop,
             f" BROKER SL {fmt(lc.initial_broker_stop)} (initial)",
@@ -1161,7 +1291,9 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
     if cur is not None and lc.stop_events:
         specs.append(label_spec(
             cur, f" BROKER SL {fmt(cur)} (now)", "#ff7043", bold=True))
-    if lc.structural_stop is not None:
+    if lc.structural_stop is not None and not (
+            d and lc.entry_ref is not None
+            and (lc.structural_stop - lc.entry_ref) * d >= 0):
         specs.append(label_spec(
             lc.structural_stop,
             f" STOP {fmt(lc.structural_stop)} (structural)",

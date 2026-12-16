@@ -216,11 +216,37 @@ def build_render_model(df, state, signal=None, *, style="classic",
     trendlines, fib relevance, trade levels + 2R, crop) — the
     medium changes, the read does not.
     """
-    sig_i = state.index
-    if style == "signal":
-        window = window if window != 120 else 64
+    # Degenerate inputs fail closed: junk style/window/margin/
+    # text are defaults/absent, a junk state index anchors at
+    # the last real bar, never a crash or invented geometry.
+    if style not in ("classic", "heikin_ashi", "line",
+                     "blueprint", "signal"):
+        style = "classic"
+    window = _dim(window, 120, 1, 2000)
+    margin = _dim(margin, 12, 0, 100)
+    instrument = instrument[:64] if isinstance(
+        instrument, str) else ""
+    timeframe = timeframe[:16] if isinstance(timeframe, str) else ""
+    annotation_lines = [x[:500] for x in annotation_lines[:50]
+                        if isinstance(x, str)] \
+        if isinstance(annotation_lines, (list, tuple)) else []
+    try:
+        n_df = len(df)
+    except Exception:  # noqa: BLE001
+        n_df = 0
+    raw_i = getattr(state, "index", None)
+    sig_i = int(raw_i) if isinstance(raw_i, numbers.Integral) \
+        and not isinstance(raw_i, bool) and n_df else max(n_df - 1, 0)
+    sig_i = max(0, min(sig_i, n_df - 1)) if n_df else 0
+    if style == "signal" and window == 120:
+        window = 64
     start = max(0, sig_i - window + 1)
-    view = df.iloc[start:sig_i + 1]
+    try:
+        view = df.iloc[start:sig_i + 1]
+    except Exception:  # noqa: BLE001
+        import pandas as _pd
+        view = _pd.DataFrame(
+            columns=["open", "high", "low", "close"])
     dark = style == "blueprint"
     cfg: dict = {
         "style": style, "dark": dark,
@@ -253,8 +279,9 @@ def build_render_model(df, state, signal=None, *, style="classic",
 
     if style != "signal":
         cfg["timeBands"] = _killzone_bands(view)
-        rh, rl = state.range_high, state.range_low
-        if np.isfinite(rh) and np.isfinite(rl) and rh > rl:
+        rh = _exact(getattr(state, "range_high", None))
+        rl = _exact(getattr(state, "range_low", None))
+        if rh is not None and rl is not None and rh > rl > 0:
             eq = 0.5 * (rh + rl)
             cfg["bands"] += [
                 {"top": float(rh), "bottom": float(eq),
@@ -337,54 +364,70 @@ def build_render_model(df, state, signal=None, *, style="classic",
                         width=1, style=_DOTTED))
 
     if signal is not None:
-        d = signal.direction
-        zlo, zhi = signal.entry_zone
-        cfg["bands"].append({
-            "top": float(zhi), "bottom": float(zlo),
-            "from": times[-1], "fill": "rgba(247,185,36,0.28)",
-            "stroke": "#f7b924"})
-        cfg["lines"].append(_line(signal.entry_ref, "#c99700",
-                                  f"ENTRY {_fmt(signal.entry_ref)}",
-                                  width=3))
-        cfg["lines"].append(_line(signal.invalidation, "#d32f2f",
-                                  f"STOP {_fmt(signal.invalidation)}",
-                                  width=3))
-        risk = abs(signal.entry_ref - signal.invalidation)
-        for j, t in enumerate(signal.targets):
+        d = _direction(getattr(signal, "direction", None))
+        entry_ref = _exact(getattr(signal, "entry_ref", None))
+        invalidation = _exact(getattr(signal, "invalidation", None))
+        zone = getattr(signal, "entry_zone", None)
+        zlo = _exact(zone[0]) if isinstance(
+            zone, (list, tuple)) and len(zone) >= 2 else None
+        zhi = _exact(zone[1]) if isinstance(
+            zone, (list, tuple)) and len(zone) >= 2 else None
+        if zlo is not None and zhi is not None and zhi >= zlo > 0 \
+                and times:
+            cfg["bands"].append({
+                "top": zhi, "bottom": zlo,
+                "from": times[-1], "fill": "rgba(247,185,36,0.28)",
+                "stroke": "#f7b924"})
+        if entry_ref is not None and entry_ref > 0:
+            cfg["lines"].append(_line(
+                entry_ref, "#c99700", f"ENTRY {_fmt(entry_ref)}",
+                width=3))
+        if invalidation is not None and invalidation > 0:
+            cfg["lines"].append(_line(
+                invalidation, "#d32f2f",
+                f"STOP {_fmt(invalidation)}", width=3))
+        risk = abs(entry_ref - invalidation) \
+            if entry_ref is not None and invalidation is not None \
+            else 0.0
+        raw_targets = getattr(signal, "targets", None)
+        targets = [t for t in (_exact(t) for t in raw_targets)
+                   if t is not None and t > 0][:20] \
+            if isinstance(raw_targets, (list, tuple)) else []
+        for j, t in enumerate(targets):
             cfg["lines"].append(_line(t, "#2e7d32",
                                       f"T{j + 1} {_fmt(t)}",
                                       width=2, style=_DASHED))
-        if risk > 0:
-            t2r = signal.entry_ref + d * 2.0 * risk
+        if risk > 0 and d:
+            t2r = entry_ref + d * 2.0 * risk
             if style != "signal" or not any(
                     abs(t2r - t) < 0.25 * risk
-                    for t in signal.targets):
+                    for t in targets):
                 cfg["lines"].append(_line(t2r, "#2e7d32", "2R",
                                           width=1, style=_DOTTED))
-        cfg["markers"].append({
+        if times and d:
+            cfg["markers"].append({
             "time": times[-1],
             "position": "belowBar" if d == 1 else "aboveBar",
             "color": "#f7b924",
             "shape": "arrowUp" if d == 1 else "arrowDown",
             "text": ""})
-        candidates += [signal.invalidation, signal.entry_ref] \
-            + list(signal.targets)
+        candidates += [v for v in (invalidation, entry_ref)
+                       if v is not None] + targets
+        kind = getattr(signal, "kind", None)
         cfg["header"].update({
-            "direction": _direction(d),
-            "score_value": _exact(signal.score),
-            "kind": str(signal.kind),
-            "is_golden": bool(getattr(signal, "is_golden", False)),
-            "entry": _exact(signal.entry_ref),
-            "zone": [_exact(zlo), _exact(zhi)],
-            "stop": _exact(signal.invalidation),
-            "targets": [t for t in
-                        (_exact(t) for t in signal.targets)
-                        if t is not None][:20]
-            if isinstance(signal.targets, (list, tuple)) else [],
+            "direction": d,
+            "score_value": _exact(getattr(signal, "score", None)),
+            "kind": kind[:128] if isinstance(kind, str) else "",
+            "is_golden": getattr(signal, "is_golden", False) is True,
+            "entry": entry_ref,
+            "zone": [zlo, zhi],
+            "stop": invalidation,
+            "targets": targets,
             "atr": _exact(getattr(signal, "atr", None))})
-    ts = state.timestamp
+    ts = getattr(state, "timestamp", None)
     cfg["header"]["timestamp"] = ts.strftime("%Y-%m-%d %H:%M UTC") \
-        if hasattr(ts, "strftime") else str(ts)
+        if hasattr(ts, "strftime") else (
+            ts[:64] if isinstance(ts, str) else "")
     return _finish_cfg(cfg, candidates)
 
 
@@ -735,7 +778,10 @@ _THEMES = {
 
 
 def _esc(text) -> str:
-    return _html.escape(str(text), quote=True)
+    if not isinstance(text, str):
+        return ""
+    clean = "".join(c if c.isprintable() else " " for c in text)
+    return _html.escape(clean[:1024], quote=True)
 
 
 def build_chart_page(cfg: dict) -> str:
@@ -822,11 +868,8 @@ def build_chart_page(cfg: dict) -> str:
         bits = " · ".join(x for x in (header.get("playbook"),
                                       header.get("score"))
                           if isinstance(x, str) and x)
-        bars = [b for b in cfg["bars"]
-                if isinstance(b, dict)
-                and all(_exact(b.get(k)) is not None
-                        for k in ("open", "high", "low", "close"))] \
-            if isinstance(cfg.get("bars"), (list, tuple)) else []
+        from .safe_json import clean_bar_dicts
+        bars = clean_bar_dicts(cfg.get("bars"))
         ohlc = ""
         if bars:
             last = bars[-1]
@@ -854,10 +897,13 @@ def build_chart_page(cfg: dict) -> str:
     foot_h = 30
     chart_h = max(120, height - header_h - ledger_h - foot_h)
     chart_cfg = dict(cfg)
+    from .safe_json import clean_bar_dicts as _clean_bars
+    chart_cfg["bars"] = _clean_bars(cfg.get("bars"))
     chart_cfg["width"] = width - 8
     chart_cfg["height"] = chart_h
     chart_cfg["ledger"] = ledger
-    if cfg.get("unavailable"):
+    if isinstance(cfg.get("unavailable"), str) \
+            and cfg["unavailable"]:
         body_chart = (f'<div class="msg" style="height:{chart_h}px">'
                       f'{_esc(cfg["unavailable"])}</div>')
         scripts = ""
@@ -956,21 +1002,32 @@ def build_bento_model(stats: dict, *, kind: str,
     if pnl is None:
         pnl = 0.0
     r_net = _bento_fin(stats.get("r_net"))
-    trades = _bento_count(stats.get("trades")) or 0
+    trades_raw = _bento_count(stats.get("trades"))
+    trades = trades_raw or 0
     wins = _bento_count(stats.get("wins")) or 0
     losses = _bento_count(stats.get("losses")) or 0
+    book_unknown = False
     if wins + losses > trades:
-        # Inconsistent book: counts cannot be stated as fact.
+        # Inconsistent book: counts are unknown, never
+        # fabricated zeros dressed as an empty day.
+        book_unknown = True
         trades = wins = losses = 0
+    if trades_raw is None and stats.get("trades") is not None:
+        book_unknown = True
     win_rate = _bento_fin(stats.get("win_rate"))
     if win_rate is not None and not 0.0 <= win_rate <= 100.0:
         win_rate = None
     if not trades:
         win_rate = None
-    # Fully decided book: the rate must match W/L counts.
-    if win_rate is not None and trades \
-            and wins + losses == trades \
-            and abs(win_rate - 100.0 * wins / trades) > 1.0:
+    # The rate must be reachable from W/L counts: fully decided
+    # it must match; partially decided it must lie between the
+    # decided-win floor and ceiling.
+    if win_rate is not None and trades:
+        lo = 100.0 * wins / trades
+        hi = 100.0 * (wins + trades - wins - losses) / trades
+        if not lo - 1.0 <= win_rate <= hi + 1.0:
+            win_rate = None
+    if book_unknown:
         win_rate = None
     open_positions = _bento_count(stats.get("open_positions"))
     equity = _bento_fin(stats.get("equity"))
@@ -992,6 +1049,8 @@ def build_bento_model(stats: dict, *, kind: str,
     month_label = _line(stats.get("month_label"), 32)
     if not pnl_known:
         pnl_sub = "P&L unavailable — journal read corrupt"
+    elif book_unknown:
+        pnl_sub = "trade counts unavailable — journal read corrupt"
     elif trades:
         r_txt = f"{r_net:+.2f}R · " if r_net is not None else ""
         pnl_sub = f"{r_txt}{trades} closed · {wins}W / {losses}L"
@@ -1046,8 +1105,13 @@ def build_bento_model(stats: dict, *, kind: str,
         lab = "MONTH TARGET"
         if month_label:
             lab += " — " + month_label.upper()
-        strip = {"label": lab, "pct": month_pct,
-                 "unavailable": month_pnl is None or month_pct is None}
+        # % must agree with month P&L / target; a contradicting
+        # percent is unavailable, never drawn as progress.
+        pct_ok = month_pnl is not None and month_pct is not None \
+            and abs(month_pct - 100.0 * month_pnl / target) <= 1.0
+        strip = {"label": lab,
+                 "pct": month_pct if pct_ok else None,
+                 "unavailable": not pct_ok}
         if not strip["unavailable"]:
             strip["pct_text"] = f"{month_pct:+.0f}%"
             amt = f"{month_pnl:+,.2f} of {target:,.2f}"

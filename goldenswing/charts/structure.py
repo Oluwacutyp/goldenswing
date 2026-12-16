@@ -62,8 +62,8 @@ class SwingPoint:
 
 def _fin(x):
     """Finite non-bool, non-string float, else None."""
-    if isinstance(x, bool) or x is None \
-            or isinstance(x, (str, bytes)):
+    if isinstance(x, bool) or type(x).__name__ == "bool_" \
+            or x is None or isinstance(x, (str, bytes)):
         return None
     try:
         v = float(x)
@@ -72,12 +72,36 @@ def _fin(x):
     return v if np.isfinite(v) and abs(v) < 1e15 else None
 
 
+def _numeric_dtype(series) -> bool:
+    """A genuinely numeric column: bool/boolean, string,
+    category, datetime/timedelta and complex dtypes are not
+    prices, however eagerly ``to_numeric`` would coerce them."""
+    try:
+        return bool(pd.api.types.is_numeric_dtype(series.dtype)
+                    and not pd.api.types.is_bool_dtype(series.dtype)
+                    and not pd.api.types.is_complex_dtype(
+                        series.dtype))
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _text(x, cap=64):
+    """Bounded single-line text: controls/surrogates stripped,
+    so a label can never inject lines or break strict UTF-8."""
+    if not isinstance(x, str):
+        return ""
+    clean = "".join(c if 32 <= ord(c) != 127 else " " for c in x)
+    clean = clean.encode("utf-8", "replace").decode("utf-8")
+    return clean[:cap]
+
+
 _FRAME_CAP = 50000  # bars; bounds every scan, keeps real M5 history whole
 
 
 def _count(x, default, *, lo=0, hi=100000):
     """Exact bounded int config, else the default."""
-    if isinstance(x, (bool, str, bytes)):
+    if isinstance(x, (bool, str, bytes)) \
+            or type(x).__name__ == "bool_":
         return default
     try:
         v = int(x)
@@ -113,9 +137,10 @@ def _frame(frame) -> pd.DataFrame:
     cols = {}
     for col in ("open", "high", "low", "close"):
         series = out[col]
-        if series.dtype == object or str(series.dtype) == "bool":
-            # String/bool prices are corrupt reads, not numbers
-            # to coerce into bars that never traded.
+        if not _numeric_dtype(series):
+            # String/bool/category/complex prices are corrupt
+            # reads, not numbers to coerce into bars that never
+            # traded (pandas boolean -> 1.0, string -> parsed).
             cols[col] = np.full(len(out), np.nan)
         else:
             cols[col] = pd.to_numeric(series, errors="coerce") \
@@ -139,12 +164,18 @@ def _frame(frame) -> pd.DataFrame:
     return out
 
 
-def _clean_swings(swings, n):
-    """Only real SwingPoints inside the frame survive: exact int
-    index in range, finite positive price, kind high/low. A
-    negative index wrapped to the last bars and minted breaks
-    from before the swing existed."""
+def _clean_swings(swings, df):
+    """Only swings the frame itself attests survive: exact int
+    index in range, kind high/low, the price IS that bar's
+    high/low, and the timestamp IS that bar's stamp. A swing
+    priced where price never printed minted breaks/sweeps from
+    a level that never existed; a negative index wrapped to the
+    last bars and minted breaks from before the swing existed."""
+    n = len(df)
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
     out = []
+    seen = set()
     raw = swings if isinstance(swings, (list, tuple)) else ()
     for s in raw[:20000]:
         if not isinstance(s, SwingPoint):
@@ -153,20 +184,28 @@ def _clean_swings(swings, n):
             continue
         if isinstance(s.index, bool) or not isinstance(s.index, int):
             continue
-        if not 0 <= s.index < n:
+        if not 0 <= s.index < n or (s.index, s.kind) in seen:
             continue
         price = _fin(s.price)
         if price is None or price <= 0:
             continue
+        printed = high[s.index] if s.kind == "high" else low[s.index]
+        if abs(price - printed) > max(1e-9, abs(printed) * 1e-12):
+            continue
+        try:
+            if pd.Timestamp(s.ts) != df.index[s.index]:
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        seen.add((s.index, s.kind))
         out.append(s)
     return out[-2000:]
 
 
 def _iso(ts) -> str:
-    try:
-        return pd.Timestamp(ts).isoformat()
-    except Exception:
-        return str(ts)
+    if not isinstance(ts, pd.Timestamp) or pd.isna(ts):
+        return ""
+    return ts.isoformat()
 
 
 # ------------------------------------------------------------------ swings
@@ -218,12 +257,21 @@ def label_swings(points) -> list[dict]:
     out = []
     prev: dict[str, float] = {}
     raw = points if isinstance(points, (list, tuple)) else ()
-    clean = [p for p in raw[:20000]
-             if isinstance(p, SwingPoint)
-             and p.kind in ("high", "low")
-             and isinstance(p.index, int)
-             and not isinstance(p.index, bool) and p.index >= 0
-             and _fin(p.price) is not None and p.price > 0]
+    clean = []
+    _seen = set()
+    for p in raw[:20000]:
+        if not (isinstance(p, SwingPoint)
+                and p.kind in ("high", "low")
+                and isinstance(p.index, int)
+                and not isinstance(p.index, bool) and p.index >= 0
+                and _fin(p.price) is not None and p.price > 0):
+            continue
+        if (p.index, p.kind) in _seen:
+            continue  # contradictory duplicate: first read stands
+        if not isinstance(p.ts, pd.Timestamp) or pd.isna(p.ts):
+            continue  # a junk ts is an injection vector, not a time
+        _seen.add((p.index, p.kind))
+        clean.append(p)
     for p in sorted(clean, key=lambda q: q.index):
         kind = p.kind
         if kind not in prev:
@@ -261,7 +309,7 @@ def detect_breaks(frame, swings, *, fail_bars: int = 5
     close = df["close"].to_numpy(dtype=float)
     n = len(df)
     events: list[dict] = []
-    for s in _clean_swings(swings, n):
+    for s in _clean_swings(swings, df):
         tail = close[s.index + 1:]
         if len(tail) == 0:
             continue
@@ -323,7 +371,7 @@ def detect_liquidity(frame, swings) -> list[dict]:
     low = df["low"].to_numpy(dtype=float)
     close = df["close"].to_numpy(dtype=float)
     events: list[dict] = []
-    for s in _clean_swings(swings, len(df)):
+    for s in _clean_swings(swings, df):
         if s.kind == "high":
             hits = np.where(
                 (high[s.index + 1:] > _fin(s.price))
@@ -419,15 +467,24 @@ def _day_groups(frame) -> list[tuple[object, int, int]]:
     idx = frame.index
     days: list[tuple[object, int, int]] = []
     cur = None
+    seen = set()
     for i, key in enumerate(trading_day_keys(idx)):
         d = key.date() if key is not None else None
         if d is None or d.weekday() >= 5:
             cur = None
             continue
+        if d != cur and d in seen:
+            # The same trading day reappearing after another day
+            # (corrupt clock/key mapping): its later bars are not
+            # a second session, and must never become the
+            # "completed prior" of the day still forming.
+            cur = ("dup", d)
+            continue
         if d != cur:
             days.append((d, i, i))
+            seen.add(d)
             cur = d
-        else:
+        elif days and days[-1][0] == d:
             days[-1] = (d, days[-1][1], i)
     return days
 
@@ -539,6 +596,11 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
             return "contraction"
         return "normal"
 
+    if len(df) < 2 or not np.isfinite(atr[-1]) or atr[-1] <= 0 \
+            or not np.isfinite(med[-1]) or med[-1] <= 0:
+        # One bar (or a flat frame) has no regime: ratio 1.0
+        # against itself fabricated a "normal" read.
+        last = float("nan")
     regime = _label(last)
     run_start = len(df) - 1
     while run_start > 0 and _label(float(ratio[run_start - 1])) == regime:
@@ -587,8 +649,23 @@ def expected_path(frame, levels, *, target: str = "prior_low",
             or not isinstance(end_bar, int) \
             or not 0 <= end_bar < len(df):
         return None
-    _lab = prior.get(f"label_{key}")
-    target_label = _lab[:128] if isinstance(_lab, str) else ""
+    # The named level must be a session this frame actually
+    # completed, at the price that session actually printed —
+    # a caller dict alone fabricated a target (and its label)
+    # from a session that never happened, including the day
+    # still forming presented as prior.
+    real = None
+    for cand in session_levels(df, count=30):
+        if cand["end_bar"] == end_bar \
+                and abs(cand[key] - target_price) <= max(
+                    1e-9, abs(target_price) * 1e-12) \
+                and cand.get("date") == prior.get("date"):
+            real = cand
+            break
+    if real is None:
+        return None
+    target_price = real[key]
+    target_label = _text(real.get(f"label_{key}"), 128)
     swings = swing_points(df)
     current_start = end_bar + 1
     recent = [s for s in swings if s.index >= current_start]
@@ -611,7 +688,14 @@ def expected_path(frame, levels, *, target: str = "prior_low",
             if np.any(deltas > 0) else 3600.0
     else:
         step = 3600.0
-    end_ts = pd.Timestamp(idx[-1]) + pd.Timedelta(seconds=3 * step)
+    # A years-wide median gap projected the endpoint past the
+    # Timestamp range and crashed the measurement.
+    step = min(max(step, 1.0), 30 * 86400.0)
+    try:
+        end_ts = pd.Timestamp(idx[-1]) + pd.Timedelta(
+            seconds=3 * step)
+    except (TypeError, ValueError, OverflowError):
+        return None
     points.append({"bar": None, "ts": _iso(end_ts),
                    "price": target_price, "kind": "target",
                    "projected": True})
@@ -655,8 +739,7 @@ def measure_workspace(frame, *, session_count: int = 2) -> dict:
     if vol_col is not None:
         _v = pd.to_numeric(df[vol_col], errors="coerce") \
             .to_numpy(dtype=float) \
-            if str(df[vol_col].dtype) != "bool" \
-            and df[vol_col].dtype != object else np.array([])
+            if _numeric_dtype(df[vol_col]) else np.array([])
         vol_ok = bool(len(_v) and np.isfinite(_v).any()
                       and (np.nanmax(np.where(
                           np.isfinite(_v), _v, -np.inf)) > 0))
@@ -683,7 +766,7 @@ def mtf_state(frame, *, tf: str) -> dict:
     from its own prior session range.  Nothing is borrowed from
     another timeframe.
     """
-    tf = tf[:32] if isinstance(tf, str) and tf else "unknown"
+    tf = _text(tf, 32) or "unknown"
     try:
         df = _frame(frame)
     except ValueError as exc:
@@ -698,9 +781,9 @@ def mtf_state(frame, *, tf: str) -> dict:
         down = (highs[-1]["price"] < highs[-2]["price"]
                 and lows[-1]["price"] < lows[-2]["price"])
         trend = "up" if up else "down" if down else "mixed"
-    elif swings:
-        trend = "flat"
     else:
+        # Fewer than two highs and two lows is no trend read at
+        # all — "flat" claimed a measured sideways market.
         trend = "unknown"
     levels = session_levels(df, count=1)
     band = session_range_band(df)

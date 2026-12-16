@@ -21,7 +21,7 @@ import json
 import math
 import numbers
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..finite import sanitize_finite as sanitize
 
@@ -31,9 +31,88 @@ _EPOCH_MIN, _EPOCH_MAX = 0, 4_102_444_800
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+#: JS numbers are IEEE doubles: an int beyond 2**53 parses back
+#: as a different number, and 10**400 parses as Infinity — the
+#: exact poison this seam exists to keep out. Absurd ints (and
+#: the 4300-digit int->str crash) are absent data, like NaN.
+_MAX_SAFE_INT = 2 ** 53
+
+
+def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
+    """Bounded strict-JSON copy, total on degenerate input.
+
+    ``sanitize`` alone passed huge ints through (Infinity in
+    JS, ValueError past 4300 digits) and crashed on a dict key
+    whose ``__str__`` raises. Keys are whitelisted here: str
+    keys ride (bounded), exact int/float/bool/None keys take
+    their JSON spelling, anything else is dropped with its
+    entry — never a crash, never a payload key.
+    """
+    if budget is None:
+        budget = [2_000_000]
+    if depth > 32 or budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        return obj if abs(obj) <= _MAX_SAFE_INT else None
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, str):
+        return sanitize(obj)
+    if isinstance(obj, dict):
+        if id(obj) in seen:
+            return None
+        seen = seen | {id(obj)}
+        out = {}
+        try:
+            items = list(obj.items())[:100_000]
+        except Exception:  # noqa: BLE001 — degenerate mapping
+            return None
+        for k, v in items:
+            if isinstance(k, str):
+                key = sanitize(k)[:512]
+            elif isinstance(k, bool):
+                key = "true" if k else "false"
+            elif k is None:
+                key = "null"
+            elif isinstance(k, int) and abs(k) <= _MAX_SAFE_INT:
+                key = str(k)
+            elif isinstance(k, float) and math.isfinite(k):
+                key = repr(k)
+            else:
+                continue
+            out[key] = _clean_json(v, depth + 1, seen, budget)
+        return out
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        if id(obj) in seen:
+            return None
+        seen = seen | {id(obj)}
+        items = obj
+        if isinstance(obj, (set, frozenset)):
+            try:
+                items = sorted(obj, key=repr)
+            except Exception:  # noqa: BLE001 — evil __repr__
+                return None
+        return [_clean_json(v, depth + 1, seen, budget)
+                for v in list(items)[:1_000_000]]
+    # Dates, numpy scalars, Decimal: sanitize's leaf handling,
+    # then re-clean its result (a huge-int item() is absent).
+    try:
+        leaf = sanitize(obj)
+    except Exception:  # noqa: BLE001 — degenerate leaf
+        return None
+    if leaf is obj:
+        return None
+    return _clean_json(leaf, depth + 1, seen, budget)
+
+
 def dumps_strict(obj, **kw) -> str:
     """JSON a browser's ``JSON.parse`` accepts, always."""
-    return json.dumps(sanitize(obj), allow_nan=False, **kw)
+    kw.pop("allow_nan", None)   # never caller-overridable
+    kw.pop("default", None)     # cleaned data needs no default
+    return json.dumps(_clean_json(obj), allow_nan=False, **kw)
 
 
 def dumps_for_html(obj, **kw) -> str:
@@ -71,39 +150,52 @@ def _ohlc(bar_get) -> list | None:
     return ohlc
 
 
-def _epoch_time(t) -> int | None:
-    """LWC dict-bar time: int epoch in range, or a real
-    YYYY-MM-DD business day. Float/string/bool/huge times are
-    corrupt — LWC setData throws on them."""
+def _instant(t) -> float | None:
+    """Epoch seconds of a bar time, or None: int epoch, a real
+    YYYY-MM-DD day, or an ISO datetime (naive read as UTC) —
+    all inside the plausible 1970..2100 window. A year-9999
+    stamp is corrupt however well-formed, and the same instant
+    spelled three ways (``Z``, ``+00:00``, ``+01:00`` shifted)
+    is ONE bar: dedup/order key on the instant, never the
+    string, or LWC setData throws on duplicate/unsorted times
+    and the whole chart blanks."""
+    if isinstance(t, bool):
+        return None
+    if isinstance(t, numbers.Integral):
+        v = int(t)
+        return float(v) if _EPOCH_MIN <= v <= _EPOCH_MAX else None
+    if isinstance(t, str) and t:
+        try:
+            parsed = datetime.fromisoformat(
+                t.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        try:
+            v = parsed.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+        return v if _EPOCH_MIN <= v <= _EPOCH_MAX else None
+    return None
+
+
+def _epoch_time(t):
+    """LWC dict-bar time: int epoch or YYYY-MM-DD day, in range."""
     if isinstance(t, bool):
         return None
     if isinstance(t, numbers.Integral):
         t = int(t)
         return t if _EPOCH_MIN <= t <= _EPOCH_MAX else None
-    if isinstance(t, str) and _DAY_RE.match(t):
-        try:
-            datetime.strptime(t, "%Y-%m-%d")
-        except ValueError:
-            return None
+    if isinstance(t, str) and _DAY_RE.match(t) \
+            and _instant(t) is not None:
         return t
     return None
 
 
 def _row_time(t):
-    """Row-bar time: ISO date/datetime string (the terminal's
-    shape) or int epoch in range; anything else is corrupt."""
-    if isinstance(t, bool):
-        return None
-    if isinstance(t, numbers.Integral):
-        t = int(t)
-        return t if _EPOCH_MIN <= t <= _EPOCH_MAX else None
-    if isinstance(t, str) and t:
-        try:
-            datetime.fromisoformat(t.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        return t
-    return None
+    """Row-bar time: ISO date/datetime string or int epoch."""
+    return t if _instant(t) is not None else None
 
 
 def clean_bar_dicts(bars) -> list:
@@ -133,12 +225,8 @@ def clean_bar_dicts(bars) -> list:
         if "volume" in bar:
             vol = _finite(bar.get("volume"))
             clean["volume"] = vol if vol is not None and vol > 0 else 0.0
-        by_time[t] = clean
-    try:
-        ordered = sorted(by_time)
-    except TypeError:  # mixed day/epoch times — string order
-        ordered = sorted(by_time, key=str)
-    return [by_time[t] for t in ordered]
+        by_time[_instant(t)] = clean
+    return [by_time[t] for t in sorted(by_time)]
 
 
 def clean_bar_rows(rows) -> list:
@@ -161,9 +249,5 @@ def clean_bar_rows(rows) -> list:
         if len(row) > 5:
             vol = _finite(row[5])
             clean.append(vol if vol is not None and vol > 0 else None)
-        by_time[t] = clean
-    try:
-        ordered = sorted(by_time)
-    except TypeError:  # mixed time types — ISO strings sort true
-        ordered = sorted(by_time, key=str)
-    return [by_time[t] for t in ordered]
+        by_time[_instant(t)] = clean
+    return [by_time[t] for t in sorted(by_time)]

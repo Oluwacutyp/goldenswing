@@ -116,7 +116,9 @@ def asof_align(src_index, values, panel_index) -> np.ndarray:
 
 
 def _sma(values: pd.Series, window: int) -> pd.Series:
-    return values.rolling(window, min_periods=1).mean()
+    # Full period or absent: a partial-window mean dressed as
+    # the study is a fabricated warmup value.
+    return values.rolling(window, min_periods=window).mean()
 
 
 def _study_series_impl(frame, kind: str, params: dict | None = None
@@ -150,7 +152,7 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         # rolling_std), so the chart draws the same bands — the
         # chart used ddof=0 and drew narrower bands than the
         # squeeze the detector measured.
-        sd = close.rolling(period, min_periods=1).std(ddof=1)
+        sd = close.rolling(period, min_periods=period).std(ddof=1)
         return {"mid": mid.to_numpy(dtype=float),
                 "upper": (mid + mult * sd).to_numpy(dtype=float),
                 "lower": (mid - mult * sd).to_numpy(dtype=float)}
@@ -169,7 +171,7 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         tr = pd.concat([(high - low), (high - prev).abs(),
                         (low - prev).abs()], axis=1).max(axis=1)
         atr = tr.ewm(span=period, adjust=False,
-                     min_periods=1).mean()
+                     min_periods=period).mean()
         return {"upper": (close + mult * atr).to_numpy(dtype=float),
                 "lower": (close - mult * atr).to_numpy(dtype=float)}
     if kind == "vwap":
@@ -197,9 +199,12 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
         vol = vol.where(np.isfinite(vol) & (vol >= 0)
                         & (vol < 1e15))
         typical = (high + low + close) / 3.0
-        weighted = (typical * vol).where(
-            typical.notna() & vol.notna())
-        cum_vol = vol.fillna(0.0).cumsum()
+        traded = typical.notna() & vol.notna()
+        weighted = (typical * vol).where(traded)
+        # Volume on a bar with no readable price never enters
+        # the denominator — it would dilute the VWAP of the
+        # bars that actually traded.
+        cum_vol = vol.where(traded).fillna(0.0).cumsum()
         vwap = weighted.fillna(0.0).cumsum() / cum_vol.where(
             cum_vol > 0)
         vwap = vwap.where(typical.notna())
@@ -239,10 +244,12 @@ def _study_series_impl(frame, kind: str, params: dict | None = None
             out[name[:128]] = np.full(len(frame), p)
         return out or None
     if kind == "ema_pair":
-        fast = close.ewm(span=_period(params.get("fast", 9), 9),
-                         adjust=False).mean()
-        slow = close.ewm(span=_period(params.get("slow", 21), 21),
-                         adjust=False).mean()
+        fp = _period(params.get("fast", 9), 9)
+        sp = _period(params.get("slow", 21), 21)
+        fast = close.ewm(span=fp, adjust=False,
+                         min_periods=fp).mean()
+        slow = close.ewm(span=sp, adjust=False,
+                         min_periods=sp).mean()
         return {"fast": fast.to_numpy(dtype=float),
                 "slow": slow.to_numpy(dtype=float)}
     return None

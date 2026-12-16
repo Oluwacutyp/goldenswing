@@ -980,6 +980,46 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self._send_json(400, {"status": "error",
                                       "error": "body must be JSON"})
                 return
+            # The mutation route fails closed at THIS seam too:
+            # a missing/malformed Bearer credential or a body
+            # that is not exactly the clearance shape never
+            # reaches the hook (a hook that forgot its auth
+            # check must not become an unauthenticated write).
+            # Token validity itself stays the hook's call.
+            auth = self.headers.get("Authorization") or ""
+            parts = auth.split()
+            if len(parts) != 2 or parts[0].lower() != "bearer" \
+                    or not parts[1] or len(parts[1]) > 4096:
+                self._send_json(401, {"status": "error",
+                                      "error": "unauthorized"})
+                return
+            # Shape gate: an object carrying only known fields,
+            # each correctly typed when present. Completeness
+            # stays the hook's validation (its error names the
+            # missing field); junk types/extras never reach it.
+            if not isinstance(body, dict) or set(body) - {
+                    "trade_id", "divergence_seq", "reason",
+                    "idempotency_key"} \
+                    or ("trade_id" in body and (
+                        not isinstance(body["trade_id"], str)
+                        or not body["trade_id"].strip()
+                        or len(body["trade_id"]) > 256)) \
+                    or ("divergence_seq" in body and (
+                        isinstance(body["divergence_seq"], bool)
+                        or not isinstance(body["divergence_seq"], int)
+                        or not 0 <= body["divergence_seq"]
+                        <= 2 ** 63 - 1)) \
+                    or ("reason" in body and (
+                        not isinstance(body["reason"], str)
+                        or not body["reason"].strip()
+                        or len(body["reason"]) > 2000)) \
+                    or ("idempotency_key" in body and (
+                        not isinstance(body["idempotency_key"], str)
+                        or not body["idempotency_key"].strip()
+                        or len(body["idempotency_key"]) > 256)):
+                self._send_json(400, {"status": "error",
+                                      "error": "bad clearance body"})
+                return
             headers = {k: v for k, v in self.headers.items()}
             try:
                 code, payload = hook(headers, body)
@@ -993,7 +1033,18 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self._send_json(500, {"status": "error",
                                       "error": "internal error"})
                 return
-            self._send_json(code, payload)
+            # Whitelist + bound the hook's reply: extra keys a
+            # hook bug attached (paths, secrets) and unbounded
+            # strings/ints never ride to the browser.
+            clean = {k: _bounded_payload(payload[k]) for k in
+                     ("status", "error", "journal_seq", "trade_id",
+                      "divergence_seq", "idempotency_key", "actor",
+                      "channel") if k in payload}
+            if not isinstance(clean.get("status"), str):
+                clean = {"status": "error",
+                         "error": "internal error"}
+                code = 500
+            self._send_json(code, clean)
 
         def _method_not_allowed(self, guarded: bool = False) -> None:
             self.close_connection = True

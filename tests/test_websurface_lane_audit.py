@@ -135,7 +135,7 @@ def test_security_headers_and_status_totality(server):
 def test_junk_hook_and_methods_answer_not_drop(server):
     code, _, _ = _req(server, "POST", "/api/divergences/resolve",
                       {"Content-Type": "application/json"}, b"{}")
-    assert code == 500
+    assert code == 401  # no Bearer: mutation fails closed at seam
     assert _req(server, "HEAD", "/")[0] == 405
     assert _req(server, "OPTIONS", "/")[0] == 405
     assert _req(server, "GET", "/api/frames?tf=" + "A" * 9000)[0] == 414

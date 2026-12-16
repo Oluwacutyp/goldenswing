@@ -99,8 +99,11 @@ def drawdown_bar(ax, *, x0: float, x1: float, y: float, h: float,
     x0, x1, y, h = (_coord(x0), _coord(x1, 1.0),
                     _coord(y), _coord(h, 0.05))
     dd, lim = _num(drawdown), _num(limit)
-    dd = dd if dd is not None and dd >= 0 else 0.0
-    lim = lim if lim is not None and lim > 0 else 0.0
+    if dd is None or dd < 0 or lim is None or lim <= 0:
+        ax.text((x0 + x1) / 2, y + h / 2,
+                "— drawdown unavailable", fontsize=10.5,
+                color=MUTED, ha="center", va="center")
+        return
     halted = halted is True
     frac = max(0.0, min(1.0, dd / lim)) if lim > 0 else 0.0
     breached = lim > 0 and dd >= lim
@@ -132,7 +135,11 @@ def target_bar(ax, *, x0: float, x1: float, y: float, h: float,
     x0, x1, y, h = (_coord(x0), _coord(x1, 1.0),
                     _coord(y), _coord(h, 0.05))
     pct_v = _num(pct)
-    pct_v = pct_v if pct_v is not None else 0.0
+    if pct_v is None:
+        ax.text((x0 + x1) / 2, y + h / 2,
+                "— target unavailable", fontsize=10.5,
+                color=MUTED, ha="center", va="center")
+        return
     tick_label = tick_label[:64] if isinstance(tick_label, str) \
         else ""
     frac = max(0.0, min(1.0, pct_v / 100.0))

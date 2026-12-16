@@ -29,6 +29,7 @@ from __future__ import annotations
 import html
 import math
 import numbers
+import os
 from pathlib import Path
 
 from ..features.divergence import rsi_wilder
@@ -55,6 +56,15 @@ _TRENDLINE_COLORS = {"support": "#26a69a", "resistance": "#ef5350"}
 #: to nothing; string/bool/huge-int prices are absent.
 _PRICE_CAP = 1e7
 _MAX_TARGETS = 20
+
+
+def _text(value, cap=256):
+    """Bounded printable text or '': junk types (huge int, NaN,
+    objects) are absent, never str()-rendered as fact."""
+    if not isinstance(value, str):
+        return ""
+    clean = "".join(c if c.isprintable() else " " for c in value)
+    return " ".join(clean.split())[:cap]
 
 
 def _price(value) -> float | None:
@@ -259,9 +269,14 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
             "text": "entry",
         })
     side = {1: "+1", -1: "-1", 0: "no direction"}[direction]
-    title = f"{symbol} {entry_clock} — {playbook} {side} {alert_id}"
-    note = " ".join(str(p) for p in (confluence_note,
-                                     entry_source_note) if p)
+    symbol = _text(symbol, 32)
+    entry_clock = _text(entry_clock, 16)
+    title = " ".join(x for x in (
+        symbol, entry_clock, "—", _text(playbook, 128), side,
+        _text(alert_id, 128)) if x)[:512]
+    note = " ".join(x for x in (_text(confluence_note, 512),
+                                _text(entry_source_note, 512))
+                    if x)[:1024]
     return {
         "symbol": symbol, "tf": entry_clock, "title": title,
         "note": note, "bars": bars, "fib": fib,
@@ -278,11 +293,12 @@ def _reader_html(reader) -> str:
     then the per-TF bias table — the chart below is the picture of
     this evidence, not a substitute for naming it.
     """
-    if not isinstance(reader, dict) or not reader.get("available"):
-        line = (reader.get("verdict_line")
-                if isinstance(reader, dict) else None) \
-            or "Reader: no measurement on this page."
-        return f'<p class="note">{html.escape(str(line))}</p>'
+    if not isinstance(reader, dict) \
+            or reader.get("available") is not True:
+        line = _text(reader.get("verdict_line"), 512) \
+            if isinstance(reader, dict) else ""
+        line = line or "Reader: no measurement on this page."
+        return f'<p class="note">{html.escape(line)}</p>'
     state_word = {"agree": "agrees", "conflict": "fights it",
                   "neutral": "no direction", "missing": "no data"}
     rows = []
@@ -294,19 +310,19 @@ def _reader_html(reader) -> str:
         poc_v = _price(r.get("poc"))
         poc = f"{poc_v:,.1f}" if poc_v is not None else "—"
         rows.append(
-            f"<tr><td>{html.escape(str(r.get('tf') or ''))}</td>"
-            f"<td>{html.escape(str(r.get('bias_word') or '—'))}</td>"
-            f"<td>{html.escape(str(r.get('phase') or '—'))}</td>"
+            f"<tr><td>{html.escape(_text(r.get('tf'), 32))}</td>"
+            f"<td>{html.escape(_text(r.get('bias_word'), 64) or '—')}</td>"
+            f"<td>{html.escape(_text(r.get('phase'), 64) or '—')}</td>"
             f"<td>{html.escape(state_word.get(r.get('state') if isinstance(r.get('state'), str) else '', '—'))}</td>"
             f"<td>{poc}</td>"
-            f"<td>{html.escape(str(r.get('reaction') or '—'))}</td></tr>")
+            f"<td>{html.escape(_text(r.get('reaction'), 128) or '—')}</td></tr>")
     lines = "".join(
-        f'<p class="note">{html.escape(str(reader[k]))}</p>'
+        f'<p class="note">{html.escape(_text(reader[k], 512))}</p>'
         for k in ("confluence_line", "entry_line", "validity_line")
-        if reader.get(k))
+        if _text(reader.get(k), 512))
     return (
         f'<p class="verdict">'
-        f'{html.escape(str(reader.get("verdict_line") or ""))}</p>'
+        f'{html.escape(_text(reader.get("verdict_line"), 512))}</p>'
         f"{lines}"
         f'<table class="reader"><thead><tr><th>TF</th><th>Bias</th>'
         f"<th>Phase</th><th>State</th><th>POC</th><th>Reaction</th>"
@@ -326,8 +342,9 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
         lwc_js = _LWC_BUNDLE.read_text(encoding="utf-8")
         reader_js = _READER_JS.read_text(encoding="utf-8")
         model_json = dumps_for_html(model, separators=(",", ":"))
-        title = html.escape(str(model.get("title") or "reader chart"))
-        note = html.escape(str(model.get("note") or ""))
+        title = html.escape(_text(model.get("title"), 512)
+                            or "reader chart")
+        note = html.escape(_text(model.get("note"), 1024))
         reader_html = _reader_html(model.get("reader"))
     except Exception:  # noqa: BLE001 — never raises into the
         # signal path; the text alert still goes out
@@ -363,8 +380,23 @@ buildReaderChart(document.getElementById('chart'), window.__READER_MODEL);
 """
     try:
         out = Path(path)
+        # Symlink write-through: a planted link at the page path
+        # (or any parent component) must not redirect the write
+        # onto another file. Refuse, never follow.
+        probe = out
+        while True:
+            if probe.is_symlink():
+                return None
+            if probe.parent == probe:
+                break
+            probe = probe.parent
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(page, encoding="utf-8")
+        if out.is_symlink() or out.parent.is_symlink():
+            return None
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(page)
         return out
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return None

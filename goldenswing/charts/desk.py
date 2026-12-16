@@ -127,9 +127,11 @@ def ticker_line(ticker: dict) -> str:
         ticker = {}
     parts: list[str] = []
     _sym = ticker.get("symbol")
-    symbol = (" ".join(_sym.split())[:24]
-              if isinstance(_sym, str) and _sym.strip()
-              else "XAUUSD")
+    # Junk symbol is unnamed, never invented as XAUUSD.
+    symbol = (" ".join(
+        "".join(c if c.isprintable() else " " for c in _sym)
+        .split())[:24]
+        if isinstance(_sym, str) and _sym.strip() else "symbol")
     price = _fin(ticker.get("price"))
     if price is not None and price <= 0:
         price = None
@@ -138,6 +140,14 @@ def ticker_line(ticker: dict) -> str:
             "live", "stale", "no_ticks", "closed_expected") \
         else "unknown"
     age = ticker.get("tick_age_s")
+    # A "live" label contradicted by its own age (engine stale
+    # threshold 120s) or with no readable age is stale/unknown,
+    # never dressed live.
+    _age_v = _fin(age)
+    if state == "live" and (_age_v is None or _age_v < 0):
+        state = "unknown"
+    elif state == "live" and _age_v > 120.0:
+        state = "stale"
     if price is None:
         reason = ("market closed — no tick yet"
                   if state == "closed_expected" else "no tick yet")
@@ -159,9 +169,11 @@ def ticker_line(ticker: dict) -> str:
         parts.append(f"DXY {dxy:,.2f}")
     else:
         _st = ticker.get("dxy_status")
-        status = (" ".join(_st.split())[:64]
-                  if isinstance(_st, str) and _st.strip()
-                  else "unavailable")
+        status = (" ".join(
+            "".join(c if c.isprintable() else " " for c in _st)
+            .split())[:64]
+            if isinstance(_st, str) and _st.strip()
+            else "unavailable")
         if status.startswith("fetch failed"):
             status = "feed fetch failed"
         parts.append("DXY — " + status)

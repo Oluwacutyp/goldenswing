@@ -39,8 +39,8 @@ JetBrains Mono stack), distinct from the signal web's serif display.
 """
 from __future__ import annotations
 
-import html as _html
 import math
+from itertools import pairwise
 
 from ..reader import session_timeframes as sessions  # Step 3: DST-aware authority (was fixed-UTC sessions)
 from .safe_json import clean_bar_rows, dumps_for_html
@@ -49,6 +49,7 @@ from .signal_model import (  # Step 7: one shared signal-view model
     effective_r,
     panel_role,
     score_text,
+    score_value,
 )
 
 TF_ORDER = ("D1", "H4", "H2", "H1", "M30", "M15", "M5", "M3", "M1")
@@ -195,6 +196,23 @@ def _lc_events(lifecycle, name):
     return raw[:1000] if isinstance(raw, (list, tuple)) else ()
 
 
+def _epoch_or_none(x):
+    v = _num(x)
+    return v if v is not None and 0 <= v <= 4102444800 else None
+
+
+def _ticket_or_none(x):
+    return x if isinstance(x, int) and not isinstance(x, bool) \
+        and 0 < x < 10 ** 15 else None
+
+
+def _sorted_events(lifecycle, name):
+    events = [e for e in _lc_events(lifecycle, name)
+              if _price(getattr(e, "level", None)) is not None
+              and _epoch_or_none(getattr(e, "ts", None)) is not None]
+    return sorted(events, key=lambda e: _epoch_or_none(e.ts))
+
+
 def _lifecycle_lines(lifecycle) -> list[str]:
     """Lifecycle facts for the entry-timeframe analysis: the same
     LifecycleStudy the PNG role A renders — fill, every confirmed
@@ -205,30 +223,29 @@ def _lifecycle_lines(lifecycle) -> list[str]:
     lines: list[str] = []
     fill = _price(getattr(lifecycle, "fill_price", None))
     if fill is not None:
-        fill_ts = _num(getattr(lifecycle, "fill_ts", None))
-        ticket = getattr(lifecycle, "ticket", None)
+        fill_ts = _epoch_or_none(getattr(lifecycle, "fill_ts", None))
+        ticket = _ticket_or_none(getattr(lifecycle, "ticket", None))
         lines.append(f"Filled {_fmt(fill)}"
                      + (f" at {_hhmm(fill_ts)} UTC"
                         if fill_ts else "")
-                     + (f" · ticket {ticket}"
-                        if isinstance(ticket, int)
-                        and not isinstance(ticket, bool)
-                        and ticket > 0 else ""))
-    for ev in _lc_events(lifecycle, "stop_events"):
+                     + (f" · ticket {ticket}" if ticket else ""))
+    for ev in _sorted_events(lifecycle, "stop_events"):
         level = _price(getattr(ev, "level", None))
-        ts = _num(getattr(ev, "ts", None))
-        if level is None or ts is None:
-            continue
+        ts = _epoch_or_none(getattr(ev, "ts", None))
         reason = getattr(ev, "reason", "")
         lines.append(f"{_hhmm(ts)} SL → {_fmt(level)}"
                      + (f" ({reason[:128]})"
                         if isinstance(reason, str) and reason
                         else ""))
-    for leg in _lc_events(lifecycle, "partials"):
+    partials = [leg for leg in _lc_events(lifecycle, "partials")
+                if _price(getattr(leg, "price", None)) is not None]
+    partials.sort(key=lambda leg: _epoch_or_none(
+        getattr(leg, "ts", None)) or 0.0)
+    for leg in partials:
         price = _price(getattr(leg, "price", None))
         vol = _num(getattr(leg, "volume", None))
-        ts = _num(getattr(leg, "ts", None))
-        if price is None or vol is None or vol <= 0:
+        ts = _epoch_or_none(getattr(leg, "ts", None))
+        if price is None or vol is None or not 0 < vol < 1e9:
             continue
         lines.append(f"Partial {vol:g} @ {_fmt(price)}"
                      + (f" at {_hhmm(ts)} UTC" if ts else ""))
@@ -245,35 +262,44 @@ def _lifecycle_lines(lifecycle) -> list[str]:
 def _lifecycle_payload(lifecycle):
     if lifecycle is None:
         return None
-    state = getattr(lifecycle, "state", None)
-    ticket = getattr(lifecycle, "ticket", None)
     reason = getattr(lifecycle, "exit_reason", "")
+    fill = _price(getattr(lifecycle, "fill_price", None))
+    exit_price = _price(getattr(lifecycle, "exit_price", None))
+    stops = _sorted_events(lifecycle, "stop_events")
+    partials = []
+    for x in _lc_events(lifecycle, "partials"):
+        price = _price(getattr(x, "price", None))
+        vol = _num(getattr(x, "volume", None))
+        if price is None or vol is None or not 0 < vol < 1e9:
+            continue
+        partials.append({
+            "ts": _epoch_or_none(getattr(x, "ts", None)),
+            "price": price, "volume": vol})
+    partials.sort(key=lambda leg: leg["ts"] or 0.0)
+    initial = _price(getattr(lifecycle, "initial_broker_stop", None))
+    # Current stop is the LAST confirmed event, never a stale
+    # attribute contradicting the event book; state follows the
+    # actuals (a fill is not "planned").
+    current = _price(stops[-1].level) if stops else initial
+    state = ("closed" if exit_price is not None
+             else "open" if fill is not None or stops or partials
+             else "planned")
     return {
-        "state": state if state in ("planned", "open", "closed")
-        else "planned",
-        "ticket": ticket if isinstance(ticket, int)
-        and not isinstance(ticket, bool) and ticket > 0 else None,
-        "fill": _price(getattr(lifecycle, "fill_price", None)),
-        "fill_ts": _num(getattr(lifecycle, "fill_ts", None)),
-        "initial_broker_stop": _price(
-            getattr(lifecycle, "initial_broker_stop", None)),
-        "current_broker_stop": _price(
-            getattr(lifecycle, "current_broker_stop", None)),
+        "state": state,
+        "ticket": _ticket_or_none(getattr(lifecycle, "ticket", None)),
+        "fill": fill,
+        "fill_ts": _epoch_or_none(getattr(lifecycle, "fill_ts", None)),
+        "initial_broker_stop": initial,
+        "current_broker_stop": current,
         "stop_events": [
-            {"ts": _num(getattr(e, "ts", None)),
+            {"ts": _epoch_or_none(getattr(e, "ts", None)),
              "level": _price(getattr(e, "level", None)),
              "reason": (getattr(e, "reason", "")[:128]
                         if isinstance(getattr(e, "reason", ""),
                                       str) else "")}
-            for e in _lc_events(lifecycle, "stop_events")
-            if _price(getattr(e, "level", None)) is not None],
-        "partials": [
-            {"ts": _num(getattr(x, "ts", None)),
-             "price": _price(getattr(x, "price", None)),
-             "volume": _num(getattr(x, "volume", None))}
-            for x in _lc_events(lifecycle, "partials")
-            if _price(getattr(x, "price", None)) is not None],
-        "exit": _price(getattr(lifecycle, "exit_price", None)),
+            for e in stops],
+        "partials": partials,
+        "exit": exit_price,
         "exit_reason": reason[:256]
         if isinstance(reason, str) else "",
     }
@@ -334,22 +360,24 @@ def _analysis_for_tf(tf: str, *, verdict, entry_clock, zone,
                 lines.append("Price is in the OTE band (short entry zone).")
         if not lines:
             lines.append("No H1 read recorded.")
-    elif tf == entry_clock:
+    if tf == entry_clock:
         arrow = "▲ LONG" if direction == 1 else "▼ SHORT" if direction == -1 else "FLAT"
         lines.append(f"Entry timeframe {tf}: {arrow}.")
         stop_line = (f"Entry {_fmt(entry)} · "
                      f"Structural stop {_fmt(stop)}")
         if broker_stop is not None:
             stop_line += f" · Broker SL {_fmt(broker_stop)}"
-            if _num(eff_r) is not None:
-                stop_line += f" (effective R {eff_r:.2f})"
+            if _num(eff_r) is not None and abs(_num(eff_r)) <= 1000:
+                stop_line += f" (effective R {_num(eff_r):.2f})"
         else:
             stop_line += " · Broker SL pending at placement"
         lines.append(stop_line)
-        if targets:
-            lines.append(f"Targets {', '.join(_fmt(t) for t in targets)}.")
+        clean_targets = _price_list(targets)[:20]
+        if clean_targets:
+            lines.append(
+                f"Targets {', '.join(_fmt(t) for t in clean_targets)}.")
         lines.extend(_lifecycle_lines(lifecycle))
-    else:
+    elif not lines:
         lines.append("Bars + studies only — the verdict names no read "
                      "for this timeframe.")
     return lines
@@ -390,9 +418,20 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
     entry, stop = _price(entry), _price(stop)
     broker_stop = _price(broker_stop)
     fill_price = _price(fill_price)
-    score, decision_score = _num(score), _num(decision_score)
+    score = score_value(score)
+    decision_score = score_value(decision_score)
     targets = _price_list(targets)
     direction = _direction(direction)
+    # Wrong-side stops are corrupt, never drawn as the plan: a
+    # long's structural stop at/above entry, and — with no fill
+    # to profit-lock from — a broker SL on the profit side.
+    # With a fill, a profit-side broker SL is a lock and stays.
+    if direction and entry is not None:
+        if stop is not None and (stop - entry) * direction >= 0:
+            stop = None
+        if broker_stop is not None and fill_price is None \
+                and (broker_stop - entry) * direction >= 0:
+            broker_stop = None
     verdict = verdict if isinstance(verdict, dict) else {}
     zone = zone if isinstance(zone, dict) else None
     fib_info = fib_info if isinstance(fib_info, dict) else None
@@ -412,7 +451,16 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
                 continue
             fib_clean[frac] = price
     fib_levels = [[f, fib_clean[f]] for f in sorted(fib_clean)]
+    prices = [price for _f, price in fib_levels]
+    if prices and not (
+            all(a <= b for a, b in pairwise(prices))
+            or all(a >= b for a, b in pairwise(prices))):
+        fib_levels = []  # a non-monotonic ladder is not a fib
     fib_range, ote_band = _pair(fib_range), _pair(ote_band)
+    if ote_band is not None and fib_range is not None and not (
+            fib_range[0] <= ote_band[0]
+            and ote_band[1] <= fib_range[1]):
+        ote_band = None  # OTE outside the dealing range is junk
     nearby_clean = []
     seen_levels = set()
     if isinstance(nearby_zones, (list, tuple)):
@@ -435,6 +483,19 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         and instrument else "XAUUSD"
     signal_time = signal_time[:64] \
         if isinstance(signal_time, str) else ""
+    if signal_time:
+        # A stamp, not a claim: "LIVE NOW" on a frozen page is
+        # stale-as-live fabrication.
+        from datetime import datetime, timezone
+        try:
+            parsed = datetime.fromisoformat(
+                signal_time.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if not 0 <= parsed.timestamp() <= 4102444800:
+                signal_time = ""
+        except (ValueError, OverflowError, OSError):
+            signal_time = ""
     # A timeframe whose bars are all corrupt/impossible is
     # unavailable, not a fabricated empty axis.
     bars_by_tf = {}
@@ -480,7 +541,7 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
         header_lines.append(f"QM: {qm['status'][:128]}")
     vol = v.get("volume") if isinstance(v.get("volume"), dict) else {}
     vr = _num(vol.get("volume_ratio"))
-    if vr is not None and vr >= 0:
+    if vr is not None and 0 <= vr <= 1000:
         header_lines.append(f"Volume ratio: {vr:g}")
     if _total_t > len(drawn_targets):
         header_lines.append(
@@ -517,6 +578,11 @@ def build_signal_view_html(*, frames, entry: float, stop: float,
                     "side": (z.get("side", "")
                              if z.get("side") in ("support",
                                                   "resistance")
+                             and (entry is None
+                                  or (z.get("side") == "support"
+                                      and _price(z["level"]) <= entry)
+                                  or (z.get("side") == "resistance"
+                                      and _price(z["level"]) >= entry))
                              else "")}
                    for z in nearby_zones],
         "fib": {

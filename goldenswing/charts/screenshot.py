@@ -23,6 +23,7 @@ is never mistaken for the TradingView render.
 from __future__ import annotations
 
 import glob
+import math
 import os
 import shutil
 import struct
@@ -78,6 +79,16 @@ def _valid_png_head(png) -> int | None:
     return 33
 
 
+def _complete_png(png) -> bool:
+    """IHDR-valid AND terminated by IEND: a truncated file is
+    not a chart and carries no provenance."""
+    if _valid_png_head(png) is None or len(png) < 45:
+        return False
+    tail = bytes(png[-12:])
+    return tail[4:8] == b"IEND" and zlib.crc32(b"IEND") & 0xFFFFFFFF \
+        == struct.unpack(">I", tail[8:12])[0]
+
+
 def stamp_png_text(png: bytes, fields: dict) -> bytes:
     """Insert tEXt chunks right after IHDR (provenance record).
 
@@ -88,7 +99,8 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
     NUL in a key would forge the key/value split, and an
     unbounded value bloats every alert PNG."""
     insert_at = _valid_png_head(png)
-    if insert_at is None or not isinstance(fields, dict):
+    if insert_at is None or not _complete_png(png) \
+            or not isinstance(fields, dict):
         return png
     chunks = b""
     for key, value in list(fields.items())[:_MAX_TEXT_FIELDS]:
@@ -98,7 +110,15 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
             ch for ch in key if 32 <= ord(ch) < 127).strip()[:64]
         if not clean_key:
             continue
-        text = value if isinstance(value, str) else str(value)
+        if isinstance(value, bool) or not isinstance(
+                value, (str, int, float)):
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        text = value if isinstance(value, str) else (
+            str(value) if abs(value) < 10 ** 15 else "")
+        if not text:
+            continue
         text = text.replace("\x00", "")[:_MAX_TEXT_VALUE]
         # tEXt is latin-1; a non-latin-1 value (emoji in a
         # rung label) must degrade, not drop provenance.
@@ -121,7 +141,7 @@ def read_png_text(png: bytes) -> dict:
     not provenance — it is skipped/rejected, never read back as
     a stamp the chart supposedly carries."""
     out: dict = {}
-    if _valid_png_head(png) is None:
+    if not _complete_png(png):
         return out
     pos = 8
     while pos + 12 <= len(png) and len(out) < 256:
@@ -137,7 +157,10 @@ def read_png_text(png: bytes) -> dict:
             key, _, value = data.partition(b"\x00")
             if key and len(key) <= 256 \
                     and len(value) <= 65536:
-                out[key.decode("latin-1")] = value.decode("latin-1")
+                # First stamp wins: a later forged tEXt appended
+                # to the file must not override provenance.
+                out.setdefault(key.decode("latin-1"),
+                               value.decode("latin-1"))
         pos += 12 + length
         if ctype == b"IEND":
             break
@@ -171,7 +194,8 @@ def _provisioned_candidates() -> list:
 def find_browser() -> tuple | None:
     """(exe_path, rung) — rung "system" or "provisioned"."""
     override = os.environ.get("GS_CHART_BROWSER")
-    if override and Path(override).is_file():
+    if override and Path(override).is_file() \
+            and not Path(override).is_symlink():
         return override, "system"
     for name in _SYSTEM_NAMES:
         path = shutil.which(name)
@@ -181,7 +205,9 @@ def find_browser() -> tuple | None:
         if Path(path).is_file():
             return path, "system"
     for path in _provisioned_candidates():
-        if Path(path).is_file():
+        # A planted symlink in a tools/cache dir pointing at an
+        # arbitrary executable is not a provisioned browser.
+        if Path(path).is_file() and not Path(path).is_symlink():
             return path, "provisioned"
     return None
 

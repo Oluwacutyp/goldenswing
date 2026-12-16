@@ -91,8 +91,8 @@ _SIGNAL_FIGSIZE = (12, 15)   # phone-first alert chart -> 1200x1500 px
 def _fin(x):
     """Finite non-bool, non-string float, else None (a string
     price and a 10**400 int are corrupt, not levels)."""
-    if isinstance(x, bool) or x is None \
-            or isinstance(x, (str, bytes)):
+    if isinstance(x, bool) or type(x).__name__ == "bool_" \
+            or x is None or isinstance(x, (str, bytes)):
         return None
     try:
         v = float(x)
@@ -108,7 +108,8 @@ def _price(x):
 
 def _direction(x):
     """Exactly +/-1, else 0 (FLAT — never a fabricated side)."""
-    if isinstance(x, (bool, str, bytes)):
+    if isinstance(x, (bool, str, bytes)) \
+            or type(x).__name__ == "bool_":
         return 0
     try:
         v = int(x)
@@ -118,13 +119,48 @@ def _direction(x):
 
 
 def _text(x, cap=256):
-    return x[:cap] if isinstance(x, str) else ""
+    """Bounded single-line text: control chars and lone
+    surrogates stripped, so a kind/factor/label can never
+    inject extra annotation lines or break strict UTF-8."""
+    if not isinstance(x, str):
+        return ""
+    clean = "".join(c if 32 <= ord(c) != 127 else " " for c in x)
+    clean = clean.encode("utf-8", "replace").decode("utf-8")
+    return clean[:cap]
+
+
+def _mpl_safe(x, cap=512):
+    """Text for a matplotlib draw: single-line, with ``$``
+    escaped so caller text can never enter mathtext and render
+    as a formula the chart never claimed."""
+    return _text(x, cap).replace("$", r"\$")
+
+
+def _score(x):
+    """A detector score is 0-100; anything else is unavailable,
+    never a 15-digit fabricated score in the header."""
+    v = _fin(x)
+    return v if v is not None and 0.0 <= v <= 100.0 else None
+
+
+def _numeric_dtype(series) -> bool:
+    """Genuinely numeric column (bool/boolean/string/category/
+    complex/datetime dtypes are not prices, however eagerly
+    ``to_numeric`` would coerce them into bars)."""
+    try:
+        return bool(pd.api.types.is_numeric_dtype(series.dtype)
+                    and not pd.api.types.is_bool_dtype(series.dtype)
+                    and not pd.api.types.is_complex_dtype(
+                        series.dtype))
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def _window(x, default, *, lo=1, hi=10000):
     """Exact bounded window/margin; window=0 is junk, never
     "the whole frame" (iloc[-0:] silently was)."""
-    if isinstance(x, (bool, str, bytes)):
+    if isinstance(x, (bool, str, bytes)) \
+            or type(x).__name__ == "bool_":
         return default
     try:
         v = int(x)
@@ -141,7 +177,7 @@ def _col_array(view, col):
     if cols.count(col) != 1:
         return None
     series = view[col]
-    if series.dtype == object or str(series.dtype) == "bool":
+    if not _numeric_dtype(series):
         return np.full(len(view), np.nan)
     v = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
     return np.where(np.isfinite(v) & (v > 0) & (v < 1e15), v, np.nan)
@@ -162,9 +198,17 @@ def _ohlc(view):
 
 
 def _frame_usable(frame) -> bool:
-    """At least one bar that could have traded."""
-    if frame is None or not hasattr(frame, "columns") \
+    """At least one bar that could have traded, on an honest
+    clock: an unsorted/duplicate/NaT DatetimeIndex would draw
+    future bars inside the signal window (lookahead) or the
+    same bar twice, so it is not chartable at all."""
+    if frame is None or not isinstance(frame, pd.DataFrame) \
             or len(frame) == 0:
+        return False
+    idx = frame.index
+    if isinstance(idx, pd.DatetimeIndex) and (
+            idx.isna().any() or not idx.is_monotonic_increasing
+            or idx.has_duplicates):
         return False
     arrs = _ohlc(frame)
     return arrs is not None and bool(np.isfinite(arrs[3]).any())
@@ -188,8 +232,7 @@ def _volume_array(view):
         if cols.count(col) != 1:
             continue
         series = view[col]
-        if series.dtype == object \
-                or str(series.dtype) == "bool":
+        if not _numeric_dtype(series):
             return None
         v = pd.to_numeric(series, errors="coerce") \
             .to_numpy(dtype=float)
@@ -228,7 +271,7 @@ class ForecastNote:
     def line(self) -> str | None:
         parts = []
         if isinstance(self.text, str) and self.text:
-            parts.append(self.text[:512])
+            parts.append(_text(self.text, 512))
         prob = _fin(self.prob_direction)
         if prob is not None and 0.0 <= prob <= 1.0:
             parts.append(f"P(move) {prob:.2f}")
@@ -311,6 +354,11 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     end = sig_i + 1                       # bars drawn: [start, sig_i]
     x_lo, x_hi = start - 0.6, sig_i + margin + 0.4
     view = df.iloc[start:end]
+    if _sound_bounds(view) is None:
+        # No sound bar inside the signal window (a sound bar
+        # after sig_i does not count): refuse before a figure
+        # exists, so repeated refusals leak no figures.
+        raise ValueError("chart frame has no usable bars")
 
     fig, (ax, axv) = _mpl().subplots(
         2, 1, figsize=_FIGSIZE, dpi=_DPI, sharex=True,
@@ -416,7 +464,10 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
                     or not _direction(getattr(z, "direction", None)) \
                     or isinstance(created, bool) \
                     or not isinstance(created, int) \
-                    or not 0 <= created < 10 ** 9:
+                    or not 0 <= created <= sig_i:
+                # A zone created after the signal bar is
+                # lookahead: its rectangle clipped off-panel but
+                # its FVG/OB label still drew at the right edge.
                 continue
             mid = _price(getattr(z, "midpoint", None)) \
                 or 0.5 * (top + bottom)
@@ -532,7 +583,8 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
             for line in trendlines[:64]:
                 anchor = getattr(line, "anchor1_index", None)
                 if isinstance(anchor, bool) \
-                        or not isinstance(anchor, int):
+                        or not isinstance(anchor, int) \
+                        or not 0 <= anchor <= sig_i:
                     continue
                 xa = max(start, anchor)
                 xb = sig_i + margin
@@ -615,7 +667,8 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
             ax.text(x_hi - 0.3, t, f" T{rank} {_fmt(t)}", ha="right",
                     va="bottom" if d == 1 else "top", fontsize=8.5,
                     color="#2e7d32")
-        if d != 0 and sig_entry is not None and sig_stop is not None:
+        if d != 0 and sig_entry is not None and sig_stop is not None \
+                and (sig_stop - sig_entry) * d < 0:
             risk = abs(sig_entry - sig_stop)
             if risk > 0:
                 t2r = sig_entry + d * 2.0 * risk
@@ -637,11 +690,12 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     # staircase of levels ratcheted the axis (see signal_model.
     # admit_level_bounds; the 540791314 ladder charts).
     lo_v, hi_v = admit_level_bounds(lo_v, hi_v, cand, mult=1.6)
-    pad = 0.07 * (hi_v - lo_v)
+    pad = 0.07 * max(hi_v - lo_v, abs(hi_v) * 0.002, 1e-6)
     ax.set_ylim(lo_v - pad, hi_v + pad)
 
     # ---------- annotation box --------------------------------------------
-    lines = _annotation_lines(state, signal, forecast, instrument, mode)
+    lines = [_mpl_safe(x) for x in _annotation_lines(
+        state, signal, forecast, instrument, mode)]
     ax.text(0.008, 0.992, "\n".join(lines), transform=ax.transAxes,
             va="top", ha="left", fontsize=8.6, family="monospace",
             color=theme["text"], zorder=7,
@@ -653,7 +707,7 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     axv.set_xticks(ticks)
     axv.set_xticklabels(
         [ts[i].strftime("%m-%d %H:%M") if hasattr(ts[i], "strftime")
-         else str(ts[i]) for i in ticks], fontsize=8)
+         else _mpl_safe(str(ts[i]), 32) for i in ticks], fontsize=8)
     ax.set_ylabel("Price", fontsize=9, color=theme["text"])
     style_label = {"classic": "Candles", "heikin_ashi": "Heikin-Ashi",
                    "line": "Line + structure",
@@ -662,8 +716,9 @@ def _render_mpl(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
     ts_txt = getattr(state, "timestamp", "")
     ts_txt = ts_txt.strftime("%Y-%m-%d %H:%M UTC") \
         if hasattr(ts_txt, "strftime") else _text(ts_txt, 64)
-    ax.set_title(f"{instrument} · {timeframe} · {style_label} · {ts_txt}",
-                 fontsize=11, color=theme["text"], loc="left")
+    ax.set_title(_mpl_safe(
+        f"{instrument} · {timeframe} · {style_label} · {ts_txt}"),
+        fontsize=11, color=theme["text"], loc="left")
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=_DPI, facecolor=theme["bg"],
@@ -737,17 +792,19 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
             else "FLAT"
         golden = "  ★ GOLDEN" \
             if getattr(signal, "is_golden", None) is True else ""
-        axh.text(0.015, 0.88, f"{arrow} {instrument}{golden}",
+        axh.text(0.015, 0.88,
+                 _mpl_safe(f"{arrow} {instrument}{golden}"),
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=24, fontweight="bold", color=dir_col)
-        score = _fin(getattr(signal, "score", None))
+        score = _score(getattr(signal, "score", None))
         axh.text(0.985, 0.88,
                  f"score {score:.0f}" if score is not None
                  else "score unavailable",
                  transform=axh.transAxes, va="top", ha="right",
                  fontsize=20, fontweight="bold", color=theme["text"])
         risk = abs(entry_v - stop_v) \
-            if entry_v is not None and stop_v is not None else 0.0
+            if entry_v is not None and stop_v is not None \
+            and d != 0 and (stop_v - entry_v) * d < 0 else 0.0
         axh.text(0.015, 0.60, f"ENTRY  {_fmt(entry_v)}",
                  transform=axh.transAxes, va="top", ha="left",
                  fontsize=19, fontweight="bold", color="#8a6d00")
@@ -770,7 +827,7 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
                      transform=axh.transAxes, va="top", ha="left",
                      fontsize=15, fontweight="bold", color=theme["up"])
         kind = _text(getattr(signal, "kind", ""), 128)
-        axh.text(0.985, 0.06, f"{kind} · {ts_txt}",
+        axh.text(0.985, 0.06, _mpl_safe(f"{kind} · {ts_txt}"),
                  transform=axh.transAxes, va="bottom", ha="right",
                  fontsize=11, color=theme["text"], alpha=0.75)
     else:
@@ -837,7 +894,8 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
                               facecolor=theme["down"],
                               edgecolor="none", alpha=0.95), zorder=6)
         risk = abs(entry_v - stop_v) \
-            if entry_v is not None and stop_v is not None else 0.0
+            if entry_v is not None and stop_v is not None \
+            and d != 0 and (stop_v - entry_v) * d < 0 else 0.0
         # target labels: merge ones that would collide
         groups: list[list[tuple[int, float]]] = []
         min_sep = 0.30 * risk if risk > 0 else 0.0
@@ -869,7 +927,7 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
         cand = [v for v in (stop_v, entry_v) if v is not None] \
             + [t for _r, t in shown_t]
         lo_v, hi_v = admit_level_bounds(lo_v, hi_v, cand, mult=1.2)
-    pad = 0.06 * max(hi_v - lo_v, 1e-9)
+    pad = 0.06 * max(hi_v - lo_v, abs(hi_v) * 0.002, 1e-6)
     ax.set_ylim(lo_v - pad, hi_v + pad)
 
     ticks = np.linspace(start, sig_i, 5).astype(int)
@@ -877,7 +935,8 @@ def _render_signal(df: pd.DataFrame, state, signal=None, *, window: int = 64,
     ax.set_xticks(ticks)
     ax.set_xticklabels(
         [ts_idx[i].strftime("%m-%d %H:%M")
-         if hasattr(ts_idx[i], "strftime") else _text(str(ts_idx[i]), 32)
+         if hasattr(ts_idx[i], "strftime")
+         else _mpl_safe(str(ts_idx[i]), 32)
          for i in ticks], fontsize=10.5)
 
     buf = io.BytesIO()
@@ -893,14 +952,15 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     instrument = _text(instrument, 32) or "XAUUSD"
     if signal is None:
         return [f"{instrument} — market read @ {ts_txt}",
-                f"trend {_text(getattr(state, 'trend', ''), 64)} · "
-                f"{_text(getattr(state, 'vol_regime', ''), 64)} vol · "
-                f"{_text(getattr(state, 'session', ''), 64)}"]
+                (f"trend {_text(getattr(state, 'trend', ''), 64)} · "
+                 f"{_text(getattr(state, 'vol_regime', ''), 64)} vol · "
+                 f"{_text(getattr(state, 'session', ''), 64)}")]
     d = _direction(getattr(signal, "direction", None))
     arrow = "LONG ▲" if d == 1 else "SHORT ▼" if d == -1 \
         else "DIRECTION UNKNOWN"
-    golden = " · ★ GOLDEN" if signal.is_golden is True else ""
-    score = _fin(getattr(signal, "score", None))
+    golden = " · ★ GOLDEN" \
+        if getattr(signal, "is_golden", None) is True else ""
+    score = _score(getattr(signal, "score", None))
     score_txt = f"{score:.0f}" if score is not None else "unavailable"
     zone = getattr(signal, "entry_zone", None)
     zone_vals = []
@@ -929,7 +989,8 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     entry_v = _price(getattr(signal, "entry_ref", None))
     stop_v = _price(getattr(signal, "invalidation", None))
     atr_v = _fin(getattr(signal, "atr", None))
-    if entry_v is not None and stop_v is not None \
+    if entry_v is not None and stop_v is not None and d != 0 \
+            and (stop_v - entry_v) * d < 0 \
             and atr_v is not None and atr_v > 0:
         risk = abs(entry_v - stop_v)
         lines.append(f"Risk dist {risk:.1f} ({risk / atr_v:.2f}x ATR)")
@@ -937,7 +998,7 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
     raw_factors = getattr(signal, "factors", None)
     factors = raw_factors if isinstance(
         raw_factors, (list, tuple)) else ()
-    factors = [f[:256] for f in factors[:100]
+    factors = [_text(f, 256) for f in factors[:100]
                if isinstance(f, str)]
     for f in factors[:8]:
         lines.append(f" • {f}")
@@ -948,8 +1009,8 @@ def _annotation_lines(state, signal, forecast, instrument, mode) -> list[str]:
             fl = forecast.line()
         except Exception:
             fl = None
-        if fl:
-            lines.append(fl)
+        if isinstance(fl, str) and fl:
+            lines.append(_text(fl, 512))
     return lines
 
 
@@ -1008,11 +1069,30 @@ def render(df: pd.DataFrame, state, signal=None, *, style: str = "classic",
 
 
 def render_to_file(path, df, state, signal=None, **kwargs) -> str:
-    """Render and write the PNG to ``path``; returns the path."""
+    """Render and write the PNG to ``path``; returns the path.
+
+    The final component is opened O_NOFOLLOW: a symlink planted
+    at the chart path must never redirect the write onto
+    another file (write-through)."""
+    import os
+    from pathlib import Path
+
+    if not isinstance(path, (str, os.PathLike)) \
+            or not str(path) or "\x00" in str(path):
+        raise ValueError(f"chart path is not usable: {path!r}")
+    target = Path(path)
     data = render(df, state, signal, **kwargs)
-    with open(path, "wb") as fh:
-        fh.write(data)
-    return str(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags, 0o644)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+    return str(target)
 
 
 # ------------------------------------------------------------------ MT5
@@ -1067,8 +1147,18 @@ def _mt5_trade_levels(ax, x_hi, *, entry: float, stop: float,
     entry, stop = _price(entry), _price(stop)
     broker_stop, fill_price = _price(broker_stop), _price(fill_price)
     direction = _direction(direction)
-    risk_v = _fin(risk)
-    risk = risk_v if risk_v is not None and risk_v > 0 else 0.0
+    # Risk is DERIVED from the levels actually drawn (broker
+    # stop first, as the caller computes it), never trusted
+    # from the argument: a stale/huge risk minted a 2R line at
+    # a price no stop geometry supports, and a wrong-side stop
+    # has no 2R at all.
+    risk = 0.0
+    if direction != 0 and entry is not None:
+        for stop_v in (broker_stop, stop):
+            if stop_v is not None \
+                    and (stop_v - entry) * direction < 0:
+                risk = abs(entry - stop_v)
+                break
 
     def _line(value, color, width, style, label, bold=False, size=9):
         if value is None:
@@ -1098,8 +1188,8 @@ def _mt5_trade_levels(ax, x_hi, *, entry: float, stop: float,
               + (" (ladder top)" if rank == _total and _total > 3
                  else ""))
     if direction != 0 and risk > 0 and entry is not None:
-        _line(entry + direction * 2.0 * risk, "#2e7d32", 0.8,
-              (0, (2, 2)), " 2R ", size=8)
+        _line(_price(entry + direction * 2.0 * risk), "#2e7d32",
+              0.8, (0, (2, 2)), " 2R ", size=8)
     if fill_price is not None:
         _line(fill_price, "#7e57c2", 1.4, (0, (8, 3)),
               f" FILL {_fmt(fill_price)}", bold=True)
@@ -1119,6 +1209,8 @@ def _mt5_edge_labels(ax, x_hi, specs: list[dict]) -> None:
     and value; a shifted label gets a short vertical leader back
     to its line.
     """
+    if _fin(x_hi) is None:
+        return
     specs = [sp for sp in (specs or [])
              if isinstance(sp, dict)
              and _fin(sp.get("value")) is not None]
@@ -1131,15 +1223,21 @@ def _mt5_edge_labels(ax, x_hi, specs: list[dict]) -> None:
                              top=bbox.y1 - 4, bottom=bbox.y0 + 4)
     for s, o_px, a_px in zip(specs, orig, adj):
         a_val = ax.transData.inverted().transform((0, a_px))[1]
-        color = s.get("color") if isinstance(
-            s.get("color"), str) else "#131722"
+        _c = s.get("color")
+        color = _c if isinstance(_c, str) and (
+            _c in ("k", "r", "g", "b", "c", "m", "y", "w",
+                   "black", "red", "green", "blue", "white",
+                   "gray", "grey", "orange", "purple")
+            or (len(_c) in (4, 7, 9) and _c.startswith("#")
+                and all(ch in "0123456789abcdefABCDEF"
+                        for ch in _c[1:]))) else "#131722"
         size = _fin(s.get("size"))
         size = size if size is not None and 1 <= size <= 72 else 9.0
         if abs(a_px - o_px) > 1.0:
             ax.plot([x_hi - 0.3, x_hi - 0.3],
                     [_fin(s["value"]), a_val],
                     color=color, linewidth=0.7, zorder=5)
-        ax.text(x_hi - 0.3, a_val, _text(s.get("text"), 256),
+        ax.text(x_hi - 0.3, a_val, _mpl_safe(s.get("text"), 256),
                 ha="right", va="center",
                 fontsize=size, color=color,
                 fontweight="bold" if s.get("bold") is True
@@ -1178,6 +1276,21 @@ def _mt5_panel_ylim(view, *, entry: float, stop: float,
     return lo_v - pad, hi_v + pad
 
 
+def _swing_ts_text(value) -> str:
+    """ISO text of a real timestamp, else "" — an arbitrary
+    ``isoformat()``/string rode into the page model as the
+    zone's source time (injection + fabricated provenance)."""
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return "" if pd.isna(value) else value.isoformat()
+    if isinstance(value, str) and value:
+        try:
+            ts = pd.Timestamp(value)
+        except (TypeError, ValueError, OverflowError):
+            return ""
+        return "" if pd.isna(ts) else ts.isoformat()
+    return ""
+
+
 def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list[dict]:
     """ZoneCache zones -> chart-ready dicts, nearest-first, capped.
 
@@ -1212,9 +1325,7 @@ def zones_to_study_dicts(zones, entry: float, signal_zone, cap: int = 8) -> list
                     # HTF level with where it came from, and age
                     # is computed against the frame, never guessed.
                     "tf": _text(getattr(z, "tf", ""), 32),
-                    "swing_ts": (_swing_ts.isoformat()
-                                 if hasattr(_swing_ts, "isoformat")
-                                 else _text(_swing_ts, 64))})
+                    "swing_ts": _swing_ts_text(_swing_ts)})
     if entry_v is not None:
         out.sort(key=lambda d: abs(d["level"] - entry_v))
     return out[:cap]
@@ -1368,7 +1479,9 @@ def _mt5_qm_pattern(ax, x_hi, pattern: dict, view_index,
     if touch_ts is not None and view_index is not None:
         try:
             pos = view_index.get_loc(pd.Timestamp(touch_ts))
-            if isinstance(pos, (int, np.integer)):
+            if isinstance(pos, (int, np.integer)) \
+                    and not isinstance(pos, bool) \
+                    and 0 <= pos < len(view_index):
                 ax.axvline(float(pos), color=_QM_COLOR, linewidth=0.8,
                            linestyle=(0, (2, 2)), alpha=0.75, zorder=1)
                 ax.text(float(pos), 0.985, " QM TOUCH ",
@@ -1438,7 +1551,10 @@ def _mt5_session_range(ax, view_len, offset, band, theme
             or isinstance(end_bar, bool) \
             or not isinstance(end_bar, int) \
             or isinstance(offset, bool) \
-            or not isinstance(offset, int):
+            or not isinstance(offset, int) \
+            or isinstance(view_len, bool) \
+            or not isinstance(view_len, int) or view_len <= 0 \
+            or start_bar > end_bar:
         return specs
     x0 = max(start_bar - offset, 0) - 0.5
     x1 = min(end_bar - offset, view_len - 1) + 0.5
@@ -1465,37 +1581,57 @@ def _mt5_expected_path(ax, view_len, offset, path, theme
     so by naming the target level, never a price that will be.
     """
     specs: list[dict] = []
-    if not isinstance(path, dict):
+    if not isinstance(path, dict) \
+            or isinstance(view_len, bool) \
+            or not isinstance(view_len, int) or view_len <= 0 \
+            or isinstance(offset, bool) \
+            or not isinstance(offset, int) or offset < 0:
         return specs
     target_price = _price(path.get("target_price"))
     points = path.get("points")
     if target_price is None \
-            or not isinstance(points, (list, tuple)):
+            or not isinstance(points, (list, tuple)) \
+            or not 2 <= len(points) <= 200:
         return specs
     xs: list[float] = []
     ys: list[float] = []
-    for pt in points[:200]:
+    prev_bar = None
+    for i, pt in enumerate(points):
         if not isinstance(pt, dict):
-            continue
+            return []
         price = _price(pt.get("price"))
         bar = pt.get("bar")
         if price is None:
-            continue
+            return []
         if bar is None:
+            # Exactly one projected endpoint, last, AT the
+            # named target price — anything else is a drawn
+            # path to a level the label does not name.
+            if i != len(points) - 1 or abs(price - target_price) \
+                    > max(1e-9, abs(target_price) * 1e-12):
+                return []
             xs.append(float(view_len - 1 + 3))
         elif isinstance(bar, int) and not isinstance(bar, bool) \
-                and isinstance(offset, int):
+                and bar < offset + view_len \
+                and (prev_bar is None or bar > prev_bar):
+            # Measured points only, in time order: a future/
+            # unsorted/huge bar drew a lookahead polyline (or
+            # crashed on float(10**400)). Points before the
+            # window are simply not drawn.
+            prev_bar = bar
+            if bar < offset:
+                continue
             xs.append(float(bar - offset))
         else:
-            continue
+            return []
         ys.append(price)
-    if len(xs) < 2:
+    if len(xs) < 2 or points[-1].get("bar") is not None:
         return specs
     ax.plot(xs, ys, color="#111111", linewidth=1.6, zorder=4)
     ax.annotate("", xy=(xs[-1], ys[-1]), xytext=(xs[-2], ys[-2]),
                 arrowprops=dict(arrowstyle="->", color="#111111",
                                 lw=1.6), zorder=4)
-    ax.text(xs[-1] + 0.3, ys[-1], "$", fontsize=11,
+    ax.text(xs[-1] + 0.3, ys[-1], r"\$", fontsize=11,
             color="#2e7d32", fontweight="bold", ha="left",
             va="center", zorder=6)
     specs.append({"value": target_price,
@@ -1503,7 +1639,6 @@ def _mt5_expected_path(ax, view_len, offset, path, theme
                           f"{_fmt(target_price)} $ ",
                   "color": "#111111", "bold": True, "size": 8.0})
     return specs
-
 
 def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
                        entry: float, stop: float,
@@ -1591,15 +1726,12 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
     shown_score = score_text(decision_score, fallback=score)
     _clock = entry_clock if isinstance(entry_clock, str) \
         and entry_clock else verdict.get("entry_clock")
-    clock = _clock[:32] if isinstance(_clock, str) and _clock \
-        else "M15"
+    clock = _text(_clock, 32) or "M15"
     if clocks is not None:
         clock = _text(getattr(clocks, "entry_tf", ""), 32) or clock
     bias_d1 = _direction(verdict.get("bias_d1", 0))
     bias_h4 = _direction(verdict.get("bias_h4", 0))
-    _trigger = verdict.get("trigger")
-    trigger = _trigger[:128] if isinstance(_trigger, str) \
-        and _trigger else "?"
+    trigger = _text(verdict.get("trigger"), 128) or "?"
 
     if clocks is not None:
         # SPEC §8.1: the panels are the resolved role clocks —
@@ -1669,8 +1801,9 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         # saved or forwarded panel still names its signal.
         fig = _mpl().figure(figsize=(16, 5.6), dpi=_DPI)
         fig.patch.set_facecolor(theme["bg"])
-        fig.suptitle(f"{instrument} · MT5 signal · {playbook} · "
-                     f"{shown_score}",
+        fig.suptitle(_mpl_safe(
+            f"{instrument} · MT5 signal · {playbook} · "
+            f"{shown_score}"),
                      fontsize=12, color=theme["text"], x=0.02,
                      ha="left")
         ax = fig.add_subplot(1, 1, 1)
@@ -1683,14 +1816,16 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         for spine in ax.spines.values():
             spine.set_color(theme["grid"])
         ax.grid(True, color=theme["grid"], linewidth=0.5, alpha=0.7)
-        ax.set_title(title, fontsize=11, color=theme["text"], loc="left")
+        ax.set_title(_mpl_safe(title), fontsize=11,
+                     color=theme["text"], loc="left")
         if not _frame_usable(frame):
             # Missing/all-corrupt frame: label the gap, never
             # invent bars or a fabricated axis.
             ax.set_xlim(0, 10)
             ax.set_ylim(0, 1)
-            ax.text(5, 0.5, f"{title.split(' —')[0]} frame unavailable — "
-                    "panel not charted (no bars invented)",
+            ax.text(5, 0.5, _mpl_safe(
+                f"{title.split(' —')[0]} frame unavailable — "
+                "panel not charted (no bars invented)"),
                     ha="center", va="center", fontsize=10,
                     color=theme["text"], alpha=0.8)
             ax.set_xticks([])
@@ -1718,10 +1853,10 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
                            linestyle=(0, (4, 3)), zorder=2)
                 ax.axhline(zbot, color="#b8860b", linewidth=0.9,
                            linestyle=(0, (4, 3)), zorder=2)
-                ax.text(x_lo + 0.4, ztop,
-                        f" {panel_tfs[_pi]} ZONE "
-                        f"{_text(zone.get('kind', ''), 64)} "
-                        f"{_fmt(zbot)}–{_fmt(ztop)}",
+                ax.text(x_lo + 0.4, ztop, _mpl_safe(
+                    f" {panel_tfs[_pi]} ZONE "
+                    f"{_text(zone.get('kind', ''), 64)} "
+                    f"{_fmt(zbot)}–{_fmt(ztop)}"),
                         va="bottom", fontsize=8.5, color="#8a6d00",
                         fontweight="bold")
         study_specs = _mt5_nearby_lines(ax, x_hi, nearby_zones, theme)
@@ -1755,7 +1890,8 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
             last = len(view) - 1
             ax.axvspan(last - 0.5, last + 0.5, color="#7e57c2",
                        alpha=0.12, zorder=1)
-            ax.text(last, hi_v - 0.02 * (hi_v - lo_v), f" {marker} ",
+            ax.text(last, hi_v - 0.02 * (hi_v - lo_v),
+                    _mpl_safe(f" {marker} "),
                     ha="center", va="top", fontsize=8.5,
                     color="#ffffff", fontweight="bold",
                     bbox=dict(boxstyle="round,pad=0.25",
@@ -1777,7 +1913,8 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
                 trigger=trigger, clock=clock, entry=entry, stop=stop,
                 broker_stop=broker_stop, fill_price=fill_price,
                 targets=targets)
-            ax.text(0.008, 0.992, "\n".join(vlines),
+            ax.text(0.008, 0.992,
+                    "\n".join(_mpl_safe(x) for x in vlines),
                     transform=ax.transAxes, va="top", ha="left",
                     fontsize=8.6, family="monospace",
                     color=theme["text"], zorder=7,
@@ -1791,7 +1928,7 @@ def _render_mt5_signal_mpl(h1: pd.DataFrame, *, zone: dict | None,
         ax.set_xticklabels(
             [ts[i].strftime("%m-%d %H:%M")
              if hasattr(ts[i], "strftime")
-             else _text(str(ts[i]), 32)
+             else _mpl_safe(str(ts[i]), 32)
              for i in ticks], fontsize=8)
         ax.set_ylabel("Price", fontsize=9, color=theme["text"])
 
@@ -1911,6 +2048,9 @@ def _ts_to_pos(index, ts_epoch) -> int | None:
     if v is None or not 0 <= v <= 4102444800:
         return None
     try:
+        if isinstance(index, pd.DatetimeIndex) and (
+                index.isna().any() or index.has_duplicates):
+            return None  # NaT/duplicate clock: position is a guess
         ns = index.asi8
         if len(ns) == 0 or np.any(np.diff(ns) < 0):
             return None  # unsorted clock: position would be a guess
@@ -1946,9 +2086,10 @@ def _role_scaffold(title: str, header: str):
     axv.yaxis.tick_right()
     axv.yaxis.set_label_position("right")
     _mpl().setp(ax.get_xticklabels(), visible=False)
-    fig.text(0.045, 0.978, header, fontsize=15.0, fontweight="bold",
+    fig.text(0.045, 0.978, _mpl_safe(header), fontsize=15.0,
+             fontweight="bold",
              color=theme["text"], ha="left", va="top")
-    fig.text(0.045, 0.948, title, fontsize=13.0,
+    fig.text(0.045, 0.948, _mpl_safe(title), fontsize=13.0,
              color=theme["text"], ha="left", va="top")
     return fig, ax, axv, theme
 
@@ -1979,9 +2120,10 @@ def _role_scaffold_sub(title: str, header: str):
     axv.yaxis.set_label_position("right")
     _mpl().setp(ax.get_xticklabels(), visible=False)
     _mpl().setp(axsub.get_xticklabels(), visible=False)
-    fig.text(0.045, 0.978, header, fontsize=15.0, fontweight="bold",
+    fig.text(0.045, 0.978, _mpl_safe(header), fontsize=15.0,
+             fontweight="bold",
              color=theme["text"], ha="left", va="top")
-    fig.text(0.045, 0.948, title, fontsize=13.0,
+    fig.text(0.045, 0.948, _mpl_safe(title), fontsize=13.0,
              color=theme["text"], ha="left", va="top")
     return fig, ax, axsub, axv, theme
 
@@ -2027,6 +2169,10 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
                               f"value area yet")
                 continue
             for name, price in levels.items():
+                price = _price(price)
+                if price is None:
+                    continue
+                name = _text(name, 32)
                 ax.axhline(price, color="#7e57c2",
                            linewidth=1.6 if name == "POC" else 1.0,
                            linestyle="-" if name == "POC"
@@ -2036,7 +2182,7 @@ def _draw_studies_mpl(ax, *, panel_frame, view, studies,
                     size=8.0))
             if "POC" in levels:
                 legend.append(f"{label} · {src_tf} · POC "
-                              f"{_fmt(levels['POC'])}")
+                              f"{_fmt(_price(levels.get('POC')))}")
             else:
                 legend.append(f"{label} · {src_tf}")
             continue
@@ -2115,12 +2261,15 @@ def _role_volume(axv, view, xs, theme) -> bool:
 
 def _role_time_axis(axv, view) -> None:
     n = len(view)
+    if n == 0:
+        axv.set_xticks([])
+        return
     ticks = np.linspace(0, n - 1, 5).astype(int)
     ts = view.index
     axv.set_xticks(ticks)
     axv.set_xticklabels(
         [ts[i].strftime("%m-%d %H:%M") if hasattr(ts[i], "strftime")
-         else _text(str(ts[i]), 32) for i in ticks], fontsize=9)
+         else _mpl_safe(str(ts[i]), 32) for i in ticks], fontsize=9)
 
 
 def _role_finish(fig, ax, x_hi, specs) -> bytes:
@@ -2259,7 +2408,7 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
     if isinstance(qm_pattern, dict) and qm_pattern:
         overlays.append("qm")
     raw_factors = getattr(sig, "factors", None)
-    factors = [f[:256] for f in
+    factors = [_text(f, 256) for f in
                (raw_factors[:100]
                 if isinstance(raw_factors, (list, tuple)) else ())
                if isinstance(f, str)]
@@ -2307,8 +2456,8 @@ def build_entry_study(*, sig, verdict, qm_pattern=None,
                 if s.kind == "trend_geometry" else s
                 for s in studies]
     reasons: list[str] = []
-    if isinstance(v.get("trigger"), str) and v["trigger"]:
-        reasons.append(f"trigger: {v['trigger'][:256]}")
+    if _text(v.get("trigger"), 256):
+        reasons.append(f"trigger: {_text(v['trigger'], 256)}")
     reasons.extend(factors[:3])
 
     def _num(x):
@@ -2336,6 +2485,17 @@ def _hdr(instrument: str, playbook: str, score_line: str) -> str:
                     _text(score_line, 128)) if x)
 
 
+def _zone_pair(zone):
+    """(low, high) from a recorded entry zone, else None:
+    string/NaN/inverted bounds are not a band to draw."""
+    if not isinstance(zone, (list, tuple)) or len(zone) < 2:
+        return None
+    a, b = _price(zone[0]), _price(zone[1])
+    if a is None or b is None or a == b:
+        return None
+    return (min(a, b), max(a, b))
+
+
 def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
                        playbook: str, score_line: str,
                        fresh: str = "") -> bytes:
@@ -2359,8 +2519,9 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
     _role_volume(axv, view, xs, theme)
     _role_time_axis(axv, view)
 
-    if lc.entry_zone:
-        zlo, zhi = lc.entry_zone
+    _zp = _zone_pair(getattr(lc, "entry_zone", None))
+    if _zp is not None:
+        zlo, zhi = _zp
         ax.axhspan(zlo, zhi, color="#f7b924", alpha=0.20, zorder=1)
         ax.text(x_lo + 0.4, zhi, f" ENTRY ZONE {_fmt(zlo)}–{_fmt(zhi)}",
                 va="bottom", fontsize=8.5, color="#8a6d00",
@@ -2445,35 +2606,52 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
     # its time — the chart's audit trail, in the chart.
     arrow = "▲ LONG" if lc.direction == 1 else \
         "▼ SHORT" if lc.direction == -1 else "FLAT"
-    lines = [f"{arrow} {instrument} · {playbook} · {score_line}"]
+    lines = [(f"{arrow} {_text(instrument, 32)} · "
+              f"{_text(playbook, 128)} · "
+              f"{_text(score_line, 128)}")]
     if lc.state == "planned":
         lines.append("plan — no fill yet · broker SL pending "
                      "at placement")
     else:
-        state_line = f"ticket {lc.ticket} · {lc.state.upper()}"
-        if lc.volume is not None:
-            state_line += f" · {lc.volume:g} lots"
+        _ticket = lc.ticket if isinstance(lc.ticket, int) \
+            and not isinstance(lc.ticket, bool) \
+            and 0 <= lc.ticket < 10 ** 15 else "unknown"
+        state_line = (f"ticket {_ticket} · "
+                      f"{_text(lc.state, 32).upper() or 'UNKNOWN'}")
+        _vol = _fin(getattr(lc, "volume", None))
+        if _vol is not None and 0 < _vol < 1e6:
+            state_line += f" · {_vol:g} lots"
         lines.append(state_line)
     if lc.fill_price is not None and lc.fill_ts:
         lines.append(f"{_hhmm(lc.fill_ts)} fill @ "
                      f"{_fmt(lc.fill_price)}")
-    for ev in lc.stop_events:
-        lines.append(f"{_hhmm(ev.ts)} SL → {_fmt(ev.level)}"
-                     + (f" ({ev.reason})" if ev.reason else ""))
-    for p in lc.partials:
-        lines.append(f"{_hhmm(p.ts) if p.ts else '--:--'} partial "
-                     f"{p.volume:g} @ {_fmt(p.price)}")
+    for ev in list(lc.stop_events)[:64]:
+        _reason = _text(getattr(ev, "reason", ""), 128)
+        lines.append(f"{_hhmm(getattr(ev, 'ts', None))} SL → "
+                     f"{_fmt(getattr(ev, 'level', None))}"
+                     + (f" ({_reason})" if _reason else ""))
+    for p in list(lc.partials)[:64]:
+        _pv = _fin(getattr(p, "volume", None))
+        lines.append(
+            f"{_hhmm(p.ts) if getattr(p, 'ts', None) else '--:--'} "
+            f"partial {_pv:g} @ {_fmt(getattr(p, 'price', None))}"
+            if _pv is not None and 0 < _pv < 1e6 else
+            f"{_hhmm(p.ts) if getattr(p, 'ts', None) else '--:--'} "
+            f"partial @ {_fmt(getattr(p, 'price', None))}")
     if lc.exit_price is not None:
         lines.append(f"{_hhmm(lc.exit_ts) if lc.exit_ts else '--:--'} "
                      f"exit {_fmt(lc.exit_price)}"
-                     + (f" — {lc.exit_reason}" if lc.exit_reason
+                     + (f" — {_text(lc.exit_reason, 128)}"
+                        if _text(getattr(lc, "exit_reason", ""), 128)
                         else ""))
     _shown, _total = chart_targets(lc.targets, entry=lc.entry_ref,
                                    direction=lc.direction)
     if _total > len(_shown):
         lines.append(f"targets: {_total} planned legs — first "
                      f"{len(_shown) - 1} + ladder top charted")
-    ax.text(0.008, 0.985, "\n".join(lines), transform=ax.transAxes,
+    ax.text(0.008, 0.985,
+            "\n".join(_mpl_safe(x) for x in lines),
+            transform=ax.transAxes,
             va="top", ha="left", fontsize=8.6, family="monospace",
             color=theme["text"], zorder=8,
             bbox=dict(boxstyle="round,pad=0.45", facecolor=theme["bg"],
@@ -2488,9 +2666,10 @@ def _render_role_trade(frame, lc, *, instrument: str, tf_label: str,
               lc.current_broker_stop, lc.exit_price):
         if v is not None:
             cand.append(v)
-    cand += [p.price for p in lc.partials]
-    if lc.entry_zone:
-        cand += list(lc.entry_zone)
+    cand += [v for v in (_price(getattr(p, "price", None))
+                         for p in lc.partials) if v is not None]
+    if _zp is not None:
+        cand += list(_zp)
     lo_v, hi_v = admit_level_bounds(lo_v, hi_v, cand, mult=1.6)
     pad = 0.07 * max(hi_v - lo_v, 1e-9)
     ax.set_ylim(lo_v - pad, hi_v + pad)
@@ -2507,8 +2686,11 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
     header = _hdr(instrument, playbook, score_line)
     title = f"B · {_text(tf_label, 32)} — context"
     if ctx is not None:
-        title += (f" · D1 {ctx.bias_d1:+d} / H4 {ctx.bias_h4:+d}"
-                  + (f" / {ctx.trigger}" if ctx.trigger else ""))
+        title += (f" · D1 {_direction(getattr(ctx, 'bias_d1', 0)):+d} "
+                  f"/ H4 {_direction(getattr(ctx, 'bias_h4', 0)):+d}"
+                  + (f" / {_text(ctx.trigger, 128)}"
+                     if _text(getattr(ctx, "trigger", ""), 128)
+                     else ""))
     else:
         title += " · structure read unavailable"
     if fresh:
@@ -2534,19 +2716,43 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
     specs: list[dict] = []
 
     if ctx is not None:
-        for z in ctx.zones:
-            col = theme["up"] if z.direction >= 0 else theme["down"]
-            x0 = max(z.created_bar - offset, 0) - 0.5
+        for z in list(getattr(ctx, "zones", ()) or ())[:200]:
+            top = _price(getattr(z, "top", None))
+            bottom = _price(getattr(z, "bottom", None))
+            created = getattr(z, "created_bar", None)
+            if top is None or bottom is None or top <= bottom \
+                    or isinstance(created, bool) \
+                    or not isinstance(created, int) \
+                    or not 0 <= created < len(h1):
+                continue  # future/corrupt zone: lookahead, absent
+            age = getattr(z, "age_bars", None)
+            age = age if isinstance(age, int) \
+                and not isinstance(age, bool) \
+                and 0 <= age < 10 ** 6 else len(h1) - 1 - created
+            kind = _text(getattr(z, "kind", ""), 32) or "ZONE"
+            col = theme["up"] if _direction(
+                getattr(z, "direction", 0)) >= 0 else theme["down"]
+            x0 = max(created - offset, 0) - 0.5
             ax.add_patch(_rect(
-                (x0, z.bottom), x_hi - x0, z.top - z.bottom,
+                (x0, bottom), x_hi - x0, top - bottom,
                 facecolor=col,
-                alpha=0.10 if z.kind == "FVG" else 0.06,
+                alpha=0.10 if kind == "FVG" else 0.06,
                 edgecolor=col, linewidth=0.7, zorder=1))
             specs.append(label_spec(
-                0.5 * (z.top + z.bottom),
-                f" {z.kind} · {tf_label} · {z.age_bars}b ", col,
+                0.5 * (top + bottom),
+                f" {kind} · {_text(tf_label, 32)} · {age}b ", col,
                 size=8.0))
-        for price, side, strength in ctx.pools:
+        for item in list(getattr(ctx, "pools", ()) or ())[:200]:
+            try:
+                price, side, strength = item
+            except (TypeError, ValueError):
+                continue
+            price = _price(price)
+            if price is None or side not in ("above", "below") \
+                    or isinstance(strength, bool) \
+                    or not isinstance(strength, int) \
+                    or not 0 <= strength < 10 ** 6:
+                continue
             col = "#e08a00" if side == "above" else "#00838f"
             ax.axhline(price, color=col, linewidth=1.0,
                        linestyle=(0, (6, 3)), alpha=0.85, zorder=2)
@@ -2554,7 +2760,15 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
                 price,
                 f" {'BSL' if side == 'above' else 'SSL'} "
                 f"{_fmt(price)} x{strength}", col, size=8.5))
-        for price, tf, tier in ctx.htf_levels:
+        for item in list(getattr(ctx, "htf_levels", ()) or ())[:200]:
+            try:
+                price, tf, tier = item
+            except (TypeError, ValueError):
+                continue
+            price = _price(price)
+            if price is None:
+                continue
+            tf, tier = _text(tf, 32), _text(tier, 32)
             ax.axhline(price, color="#7e57c2",
                        linewidth=1.0 if tier == "MAJOR" else 0.7,
                        linestyle="-" if tier == "MAJOR" else (0, (6, 3)),
@@ -2562,11 +2776,21 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
             specs.append(label_spec(
                 price, f" {tf} {tier} {_fmt(price)} ", "#7e57c2",
                 size=8.0))
-        for bar, price, lab in ctx.swings:
+        for item in list(getattr(ctx, "swings", ()) or ())[:500]:
+            try:
+                bar, price, lab = item
+            except (TypeError, ValueError):
+                continue
+            price = _price(price)
+            if price is None or isinstance(bar, bool) \
+                    or not isinstance(bar, int) \
+                    or lab not in ("H", "L", "HH", "LH", "HL", "LL",
+                                   "EH", "EL"):
+                continue
             x = bar - offset
             if not (0 <= x < len(view)):
                 continue
-            above = lab in ("H", "HH", "LH")
+            above = lab in ("H", "HH", "LH", "EH")
             ax.plot([x], [price], marker="v" if above else "^",
                     markersize=5, color=theme["text"], alpha=0.75,
                     zorder=5)
@@ -2575,18 +2799,27 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
                         textcoords="offset points", ha="center",
                         fontsize=7.5, color=theme["text"], alpha=0.85,
                         zorder=5)
-        ev = ctx.structure_event
-        if ev is not None:
-            x = ev["bar"] - offset
-            if 0 <= x < len(view):
-                ax.axvline(x, color="#37474f", linewidth=0.9,
-                           linestyle=(0, (4, 3)), alpha=0.65, zorder=2)
-                ax.plot([x, x_hi], [ev["level"], ev["level"]],
-                        color="#37474f", linewidth=0.8,
-                        linestyle=(0, (4, 3)), alpha=0.7, zorder=2)
-                ax.text(x, 0.985,
-                        f" {ev['kind']} "
-                        f"{'↑' if ev['direction'] >= 0 else '↓'} ",
+        ev = getattr(ctx, "structure_event", None)
+        if isinstance(ev, dict):
+            bar = ev.get("bar")
+            level = _price(ev.get("level"))
+            kind = _text(ev.get("kind"), 32)
+            direction = _direction(ev.get("direction"))
+            if level is not None and kind and direction != 0 \
+                    and isinstance(bar, int) \
+                    and not isinstance(bar, bool):
+                x = bar - offset
+                if 0 <= x < len(view):
+                    ax.axvline(x, color="#37474f", linewidth=0.9,
+                               linestyle=(0, (4, 3)), alpha=0.65,
+                               zorder=2)
+                    ax.plot([x, x_hi], [level, level],
+                            color="#37474f", linewidth=0.8,
+                            linestyle=(0, (4, 3)), alpha=0.7,
+                            zorder=2)
+                    ax.text(x, 0.985, _mpl_safe(
+                        f" {kind} "
+                        f"{'↑' if direction > 0 else '↓'} "),
                         transform=ax.get_xaxis_transform(),
                         ha="center", va="top", fontsize=8,
                         color="#ffffff", fontweight="bold",
@@ -2594,14 +2827,15 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
                                   facecolor="#37474f",
                                   edgecolor="none", alpha=0.9),
                         zorder=6)
-                specs.append(label_spec(
-                    ev["level"], f" {ev['kind']} {_fmt(ev['level'])} ",
-                    "#37474f", size=8.0))
-        if ctx.trigger:
+                    specs.append(label_spec(
+                        level, f" {kind} {_fmt(level)} ",
+                        "#37474f", size=8.0))
+        _trigger = _text(getattr(ctx, "trigger", ""), 128)
+        if _trigger:
             last = len(view) - 1
             ax.axvspan(last - 0.5, last + 0.5, color="#7e57c2",
                        alpha=0.10, zorder=1)
-            ax.text(last, 0.985, f" TRIGGER {ctx.trigger} ",
+            ax.text(last, 0.985, _mpl_safe(f" TRIGGER {_trigger} "),
                     transform=ax.get_xaxis_transform(), ha="center",
                     va="top", fontsize=8.5, color="#ffffff",
                     fontweight="bold",
@@ -2626,18 +2860,20 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
             theme)
 
     # Trade references — thin, muted, named as references.
-    if lc.entry_ref is not None:
-        specs.append(label_spec(lc.entry_ref,
-                                f" ENTRY {_fmt(lc.entry_ref)} (ref)",
+    _ref_entry = _price(getattr(lc, "entry_ref", None))
+    _ref_stop = _price(getattr(lc, "structural_stop", None))
+    if _ref_entry is not None:
+        specs.append(label_spec(_ref_entry,
+                                f" ENTRY {_fmt(_ref_entry)} (ref)",
                                 "#b8860b", size=8.5))
-        ax.axhline(lc.entry_ref, color="#f7b924", linewidth=1.0,
+        ax.axhline(_ref_entry, color="#f7b924", linewidth=1.0,
                    alpha=0.8, zorder=3)
-    if lc.structural_stop is not None:
+    if _ref_stop is not None:
         specs.append(label_spec(
-            lc.structural_stop,
-            f" STOP {_fmt(lc.structural_stop)} (ref)", "#d32f2f",
+            _ref_stop,
+            f" STOP {_fmt(_ref_stop)} (ref)", "#d32f2f",
             size=8.5))
-        ax.axhline(lc.structural_stop, color="#d32f2f", linewidth=1.0,
+        ax.axhline(_ref_stop, color="#d32f2f", linewidth=1.0,
                    alpha=0.8, zorder=3)
     shown, _total = chart_targets(lc.targets, entry=lc.entry_ref,
                                   direction=lc.direction)
@@ -2657,7 +2893,8 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
             _draw_sub_studies_mpl(axsub, view=view,
                                   sub_specs=sub_specs, theme=theme)
         if legend:
-            ax.text(0.008, 0.02, "\n".join(legend),
+            ax.text(0.008, 0.02,
+                    "\n".join(_mpl_safe(x) for x in legend),
                     transform=ax.transAxes, va="bottom", ha="left",
                     fontsize=8.4, family="monospace",
                     color=theme["text"], zorder=8,
@@ -2667,13 +2904,21 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
 
     bounds = _sound_bounds(view)
     lo_v, hi_v = bounds if bounds is not None else (0.0, 1.0)
-    cand = [v for v in (lc.entry_ref, lc.structural_stop)
+    cand = [v for v in (_ref_entry, _ref_stop)
             if v is not None] + [t for _r, t in shown]
     if ctx is not None:
-        cand += [p for p, _s, _n in ctx.pools]
-        cand += [p for p, _tf, _tier in ctx.htf_levels]
-        for z in ctx.zones:
-            cand += [z.top, z.bottom]
+        for _attr in ("pools", "htf_levels"):
+            for _item in list(getattr(ctx, _attr, ()) or ())[:200]:
+                try:
+                    _pv = _price(_item[0])
+                except (TypeError, IndexError, KeyError):
+                    _pv = None
+                if _pv is not None:
+                    cand.append(_pv)
+        for z in list(getattr(ctx, "zones", ()) or ())[:200]:
+            cand += [v for v in (_price(getattr(z, "top", None)),
+                                 _price(getattr(z, "bottom", None)))
+                     if v is not None]
     if isinstance(workspace, dict):
         raw_lvls = workspace.get("session_levels")
         for lvl in raw_lvls[:64] if isinstance(
@@ -2700,9 +2945,25 @@ def _render_role_context(h1, ctx, lc, *, instrument: str,
 
 
 def _ema(values: np.ndarray, span: int) -> np.ndarray:
-    """EMA identical to the evidence pipeline's (pandas ewm)."""
-    return pd.Series(values).ewm(span=span, adjust=False) \
-        .mean().to_numpy(dtype=float)
+    """EMA identical to the evidence pipeline's (pandas ewm).
+
+    A corrupt (NaN) bar reseeds the recursion on the next sound
+    bar instead of poisoning every later value — the same
+    absent-bar rule the Heikin-Ashi seam uses."""
+    span = _window(span, 9, lo=1, hi=1000)
+    arr = np.asarray(values, dtype=float)
+    out = np.full(len(arr), np.nan)
+    start = None
+    for i in range(len(arr) + 1):
+        sound = i < len(arr) and np.isfinite(arr[i]) \
+            and abs(arr[i]) < 1e15
+        if sound and start is None:
+            start = i
+        if not sound and start is not None:
+            out[start:i] = pd.Series(arr[start:i]).ewm(
+                span=span, adjust=False).mean().to_numpy(dtype=float)
+            start = None
+    return out
 
 
 def _render_role_entry(frame, es, lc, *, instrument: str,
@@ -2737,24 +2998,27 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
     _role_time_axis(axv, view)
     specs: list[dict] = []
 
-    if es.entry_zone:
-        zlo, zhi = es.entry_zone
+    _ezp = _zone_pair(getattr(es, "entry_zone", None))
+    if _ezp is not None:
+        zlo, zhi = _ezp
         ax.add_patch(_rect(
             (x_lo, zlo), x_hi - x_lo, zhi - zlo, facecolor="#f7b924",
             alpha=0.22, edgecolor="#f7b924", linewidth=0.8, zorder=1))
         for zb in (zlo, zhi):
             ax.axhline(zb, color="#b8860b", linewidth=0.9,
                        linestyle=(0, (4, 3)), zorder=2)
-        ax.text(x_lo + 0.4, zhi,
-                f" {es.zone_kind + ' ' if es.zone_kind else ''}ZONE "
-                f"{_fmt(zlo)}–{_fmt(zhi)}",
+        _zk = _text(getattr(es, "zone_kind", ""), 64)
+        ax.text(x_lo + 0.4, zhi, _mpl_safe(
+            f" {_zk + ' ' if _zk else ''}ZONE "
+            f"{_fmt(zlo)}–{_fmt(zhi)}"),
                 va="bottom", fontsize=8.5, color="#8a6d00",
                 fontweight="bold", zorder=5,
                 bbox=dict(boxstyle="round,pad=0.2", facecolor="#ffffff",
                           edgecolor="none", alpha=0.75))
     for ts_val, tag, col in (
-            (es.formation_ts, "FORMED", "#b8860b"),
-            (es.first_touch_ts, "FIRST TOUCH", "#00838f")):
+            (getattr(es, "formation_ts", None), "FORMED", "#b8860b"),
+            (getattr(es, "first_touch_ts", None), "FIRST TOUCH",
+             "#00838f")):
         if ts_val is None:
             continue
         pos = _ts_to_pos(frame.index, ts_val)
@@ -2774,8 +3038,9 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
     trig_x = anchor - offset
     ax.axvspan(trig_x - 0.5, trig_x + 0.5, color="#7e57c2",
                alpha=0.12, zorder=1)
-    if es.trigger_label:
-        ax.text(trig_x, 0.985, f" TRIGGER {es.trigger_label} ",
+    _tl = _text(getattr(es, "trigger_label", ""), 128)
+    if _tl:
+        ax.text(trig_x, 0.985, _mpl_safe(f" TRIGGER {_tl} "),
                 transform=ax.get_xaxis_transform(), ha="center",
                 va="top", fontsize=8.5, color="#ffffff",
                 fontweight="bold",
@@ -2784,7 +3049,10 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
                           alpha=0.95), zorder=6)
 
     legend: list[str] = []
-    if "ema_pair" in es.overlays:
+    _overlays = getattr(es, "overlays", ())
+    _overlays = _overlays if isinstance(_overlays, (list, tuple)) \
+        else ()
+    if "ema_pair" in _overlays:
         arrs = _ohlc(frame)
         closes = arrs[3] if arrs is not None else np.array([])
         e9 = _ema(closes, 9)
@@ -2796,7 +3064,8 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
                 alpha=0.9, zorder=3)
         legend.append(f"EMA9 {_fmt(e9[anchor])} · "
                       f"EMA21 {_fmt(e21[anchor])}")
-    if "qm" in es.overlays and es.qm_pattern:
+    if "qm" in _overlays and isinstance(
+            getattr(es, "qm_pattern", None), dict):
         specs += _mt5_qm_pattern(ax, x_hi, es.qm_pattern,
                                  view.index, theme)
     if studies:
@@ -2808,18 +3077,19 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
             _draw_sub_studies_mpl(axsub, view=view,
                                   sub_specs=sub_specs, theme=theme)
 
-    if lc.entry_ref is not None:
-        ax.axhline(lc.entry_ref, color="#c99700", linewidth=1.8,
+    _entry = _price(getattr(lc, "entry_ref", None))
+    _stop = _price(getattr(lc, "structural_stop", None))
+    if _entry is not None:
+        ax.axhline(_entry, color="#c99700", linewidth=1.8,
                    zorder=4)
-        specs.append(label_spec(lc.entry_ref,
-                                f" ENTRY {_fmt(lc.entry_ref)}",
+        specs.append(label_spec(_entry,
+                                f" ENTRY {_fmt(_entry)}",
                                 "#8a6d00", bold=True))
-    if lc.structural_stop is not None:
-        ax.axhline(lc.structural_stop, color="#d32f2f", linewidth=1.8,
+    if _stop is not None:
+        ax.axhline(_stop, color="#d32f2f", linewidth=1.8,
                    zorder=4)
         specs.append(label_spec(
-            lc.structural_stop,
-            f" STOP {_fmt(lc.structural_stop)} (structural)",
+            _stop, f" STOP {_fmt(_stop)} (structural)",
             "#d32f2f", bold=True))
     shown, _total = chart_targets(lc.targets, entry=lc.entry_ref,
                                   direction=lc.direction)
@@ -2828,19 +3098,25 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
                    linestyle=(0, (6, 3)), zorder=3)
         specs.append(label_spec(t, f" T{rank} {_fmt(t)} (planned)",
                                 "#2e7d32"))
-    if lc.fill_price is not None:
-        ax.axhline(lc.fill_price, color="#7e57c2", linewidth=1.5,
+    _fill = _price(getattr(lc, "fill_price", None))
+    if _fill is not None:
+        ax.axhline(_fill, color="#7e57c2", linewidth=1.5,
                    linestyle=(0, (8, 3)), zorder=4)
-        specs.append(label_spec(lc.fill_price,
-                                f" FILL {_fmt(lc.fill_price)}",
+        specs.append(label_spec(_fill,
+                                f" FILL {_fmt(_fill)}",
                                 "#7e57c2", bold=True))
-        ax.plot([trig_x], [lc.fill_price], marker="D", markersize=8,
+        ax.plot([trig_x], [_fill], marker="D", markersize=8,
                 color="#7e57c2", markeredgecolor=theme["text"],
                 zorder=7)
 
-    box_lines = legend + list(es.reason_lines)
+    _reasons = getattr(es, "reason_lines", ())
+    box_lines = legend + [_text(x, 256) for x in
+                          list(_reasons)[:16]
+                          if isinstance(x, str)] \
+        if isinstance(_reasons, (list, tuple)) else legend
     if box_lines:
-        ax.text(0.008, 0.02, "\n".join(box_lines),
+        ax.text(0.008, 0.02,
+                "\n".join(_mpl_safe(x) for x in box_lines),
                 transform=ax.transAxes, va="bottom", ha="left",
                 fontsize=8.4, family="monospace", color=theme["text"],
                 zorder=8,
@@ -2850,12 +3126,12 @@ def _render_role_entry(frame, es, lc, *, instrument: str,
 
     bounds = _sound_bounds(view)
     lo_v, hi_v = bounds if bounds is not None else (0.0, 1.0)
-    cand = [v for v in (lc.entry_ref, lc.structural_stop)
+    cand = [v for v in (_entry, _stop)
             if v is not None] + [t for _r, t in shown]
-    if lc.fill_price is not None:
-        cand.append(lc.fill_price)
-    if es.entry_zone:
-        cand += list(es.entry_zone)
+    if _fill is not None:
+        cand.append(_fill)
+    if _ezp is not None:
+        cand += list(_ezp)
     lo_v, hi_v = admit_level_bounds(lo_v, hi_v, cand, mult=1.6)
     pad = 0.07 * max(hi_v - lo_v, 1e-9)
     ax.set_ylim(lo_v - pad, hi_v + pad)
@@ -2870,11 +3146,22 @@ def _fresh_str(tf: str, freshness) -> str:
     if not isinstance(row, dict):
         return ""
     bits = []
-    if isinstance(row.get("last_bar"), str) and row["last_bar"]:
-        bits.append(f"last bar {row['last_bar'][:64]}")
-    if isinstance(row.get("quality"), str) and row["quality"]:
-        bits.append(f"data {row['quality'][:64]}")
+    if _text(row.get("last_bar"), 64):
+        bits.append(f"last bar {_text(row['last_bar'], 64)}")
+    if _text(row.get("quality"), 64):
+        bits.append(f"data {_text(row['quality'], 64)}")
     return " · ".join(bits)
+
+
+def _clean_roles(roles):
+    """Known roles, deduped, order kept; junk -> the trio."""
+    if not isinstance(roles, (list, tuple)):
+        return list(ROLE_ORDER)
+    out = []
+    for role in roles[:16]:
+        if role in ROLE_ORDER and role not in out:
+            out.append(role)
+    return out or list(ROLE_ORDER)
 
 
 def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
@@ -2905,8 +3192,7 @@ def _render_mt5_roles_mpl(*, frames: dict, lifecycle, context=None,
         entry_tf=entry_clock, source="legacy_entry_clock")
     if not isinstance(frames, dict):
         frames = {}
-    if not isinstance(roles, (list, tuple)):
-        roles = ROLE_ORDER
+    roles = _clean_roles(roles)
     header = _hdr(instrument, playbook, score_line)
     out: list[bytes] = []
     for role in roles[:16]:
@@ -2999,21 +3285,36 @@ def _chart_provenance(clocks, context, entry_study, *,
                 "pane": _text(getattr(s, "pane", ""), 32),
                 "clock_tf": _text(getattr(s, "clock_tf", ""), 32),
                 "label": _text(getattr(s, "label", ""), 128)})
-    return {"style": style, "clocks": clocks.as_dict(),
-            "studies": studies}
+    return {"style": _text(style, 64), "clocks": {
+        "management_tf": _text(
+            getattr(clocks, "management_tf", ""), 32),
+        "context_tf": _text(getattr(clocks, "context_tf", ""), 32),
+        "entry_tf": _text(getattr(clocks, "entry_tf", ""), 32),
+        "formation_tf": _text(
+            getattr(clocks, "formation_tf", ""), 32),
+        "source": _text(getattr(clocks, "source", ""), 32),
+        "context_hold": getattr(clocks, "context_hold", None)
+        is True},
+        "studies": studies}
 
 
 def _provenance_stamps(prov: dict) -> dict:
     """PNG tEXt stamps carrying the provenance on the artifact
     itself (§8.4: freshness/provenance rendered from the model)."""
-    c = prov["clocks"]
-    clocks_line = (f"A={c['management_tf']} B={c['context_tf']} "
-                   f"C={c['entry_tf']} · {c['source']}")
+    c = prov.get("clocks") if isinstance(prov, dict) else {}
+    if not isinstance(c, dict):
+        c = {}
+    clocks_line = (f"A={_text(c.get('management_tf'), 32)} "
+                   f"B={_text(c.get('context_tf'), 32)} "
+                   f"C={_text(c.get('entry_tf'), 32)} · "
+                   f"{_text(c.get('source'), 32)}")
     if c.get("context_hold"):
         clocks_line += " · context-hold"
     studies = prov.get("studies") or []
     studies_line = ",".join(
-        f"{s['kind']}@{s['clock_tf'] or 'panel'}" for s in studies)
+        f"{_text(s.get('kind'), 64)}@"
+        f"{_text(s.get('clock_tf'), 32) or 'panel'}"
+        for s in studies if isinstance(s, dict))
     return {"Chart-Clocks": clocks_line,
             "Chart-Studies": studies_line or "none"}
 
@@ -3044,6 +3345,7 @@ def render_mt5_roles(*, frames: dict, lifecycle, context=None,
     the same session levels, range band and expected path.
     """
     global _LAST_ROLE_RUNGS, _LAST_TV_ERROR, _LAST_CHART_PROVENANCE
+    roles = _clean_roles(roles)
     from . import screenshot, tv_page
     from .signal_model import ChartClocks
     eff = clocks or ChartClocks(
@@ -3060,6 +3362,9 @@ def render_mt5_roles(*, frames: dict, lifecycle, context=None,
               freshness=freshness, workspace=workspace)
     try:
         pages = tv_page.build_role_pages(**kw)
+        if not isinstance(pages, (list, tuple)) \
+                or len(pages) != len(roles):
+            raise RuntimeError("role pages do not match roles")
         pngs: list = []
         rungs: list = []
         for role, page in zip(roles, pages):
