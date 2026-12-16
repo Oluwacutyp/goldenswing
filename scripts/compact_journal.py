@@ -66,11 +66,33 @@ def _is_droppable(line: bytes, cutoff: str) -> bool:
             obj[key] = value
         return obj
 
+    # Depth prescan: json.loads recursion behaviour varies
+    # with the caller's stack; a deeply nested line is kept,
+    # never dropped on a parse that may crash elsewhere.
+    depth = 0
+    in_str = False
+    escaped = False
+    for byte in line:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # quote
+                in_str = False
+        elif byte == 0x22:
+            in_str = True
+        elif byte in (0x5B, 0x7B):  # [ {
+            depth += 1
+            if depth > 64:
+                return False
+        elif byte in (0x5D, 0x7D):  # ] }
+            depth -= 1
     try:
         rec = json.loads(line.decode("utf-8-sig"),
                          parse_constant=reject_constant,
                          object_pairs_hook=no_duplicates)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return False
     if not isinstance(rec, dict):
         return False
@@ -93,6 +115,10 @@ def _is_droppable(line: bytes, cutoff: str) -> bool:
         parsed = dt.datetime.fromisoformat(
             ts.replace("Z", "+00:00").replace(" ", "T", 1)) \
             if len(ts) > 10 else None
+        if parsed is not None and parsed.tzinfo is not None:
+            # The cutoff is a UTC day: deciding on the local
+            # date kept/dropped a day wrong at offsets.
+            parsed = parsed.astimezone(dt.timezone.utc)
         day = (parsed.date() if parsed is not None
                else dt.date.fromisoformat(ts)).isoformat()
     except ValueError:
@@ -230,13 +256,27 @@ def main(argv: list[str] | None = None) -> int:
                           f"{time.monotonic()-t0:.0f}s")
             fout.flush()
             os.fsync(fout.fileno())
-        if kept_n + dropped_n == 0:
-            # Every line was blank: there is no journal here,
-            # and a "done, kept N records" over whitespace is a
-            # fabricated compaction.  Remove the empty result.
+        if kept_n == 0:
+            # Blank-only source, or every record droppable:
+            # an empty result renamed over the journal erases
+            # it under a "done" success.  Refuse both.
             os.unlink(dst)
-            print(f"source holds no records (blank lines only): {src}")
+            if dropped_n:
+                print("every record is droppable; refusing to "
+                      f"write an empty journal: {src}")
+            else:
+                print("source holds no records (blank lines "
+                      f"only): {src}")
             return 2
+        # The result name itself must survive a crash.
+        try:
+            dir_fd = os.open(dst.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     except BaseException:
         # A partial compact file must not stand as the result
         # (and block every rerun as "already exists").

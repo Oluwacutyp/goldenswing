@@ -73,25 +73,46 @@ def _line(v, cap=200) -> str:
 
 
 def _md(v) -> str:
-    return _line(v).replace("\\", "\\\\").replace("|", "\\|")
+    text = (_line(v).replace("\\", "\\\\")
+            .replace("|", "\\|").replace("[", "\\[")
+            .replace("]", "\\]").replace("`", "'")
+            .replace("<", "‹").replace(">", "›")
+            .replace("*", "\\*"))
+    # Spreadsheet-formula label, never a name.
+    return "'" + text if text[:1] in ("=", "+", "-", "@") \
+        else text
 
 
 def _book_row(label: str, b: dict) -> str:
     trades = _count(b.get("trades")) if isinstance(b, dict) else None
+    if trades == 0:
+        # Empty evidence: no win%/PF/return was measured.
+        return (f"| {_md(label)} | 0 | n/a | n/a | n/a | "
+                "n/a | n/a | n/a | n/a |")
     ret = _num(b, "return_pct")
     dd = _num(b, "max_dd_pct", 0.0, 100.0)
+    win = _num(b, "win_rate", 0.0, 100.0)
+    pf = _num(b, "pf", 0.0)
+    avg = _num(b, "avg_r")
+    if win is not None and ((win == 0 and pf) or win == 100):
+        pf = None   # 0% wins cannot profit; 100% PF is not finite
+    if win is not None and ((win == 0 and avg is not None
+                             and avg > 0)
+                            or (win == 100 and avg is not None
+                                and avg <= 0)):
+        avg = None
     return (f"| {_md(label)} | "
             f"{trades if trades is not None else 'n/a'} | "
-            f"{_fmt(_num(b, 'win_rate', 0.0, 100.0), '{:.1f}')} | "
-            f"{_fmt(_num(b, 'pf', 0.0))} | "
+            f"{_fmt(win, '{:.1f}')} | "
+            f"{_fmt(pf)} | "
             f"{_fmt(ret, '{:+.2f}') + '%' if ret is not None else 'n/a'} | "
             f"{_fmt(dd) + '%' if dd is not None else 'n/a'} | "
             f"{_fmt(_num(b, 'sharpe'))} | "
-            f"{_fmt(_num(b, 'avg_r'), '{:+.3f}')} | "
+            f"{_fmt(avg, '{:+.3f}')} | "
             f"{_fmt(_num(b, 'avg_hold', 0.0), '{:.1f}')} |")
 
 
-def _strict(obj, _seen=None):
+def _strict(obj, _seen=None, _depth=0):
     """Strict-JSON seam: non-finite floats become null, never bare
     NaN/Infinity tokens that blank strict parsers.
 
@@ -107,6 +128,8 @@ def _strict(obj, _seen=None):
     if isinstance(obj, int):
         return obj if abs(obj) <= 10 ** 15 else None
     if isinstance(obj, (dict, list, tuple)):
+        if _depth > 100:
+            return None   # absurd nesting: unknown, not a crash
         seen = set() if _seen is None else _seen
         if id(obj) in seen:
             raise ValueError("circular structure is not strict JSON")
@@ -119,12 +142,20 @@ def _strict(obj, _seen=None):
                         raise ValueError(  # noqa: TRY004 - refusal
                             f"non-str JSON key {k!r} would collide "
                             f"or fabricate on stringification")
-                    out[k] = _strict(v, seen)
+                    out[k] = _strict(v, seen, _depth + 1)
                 return out
-            return [_strict(v, seen) for v in obj]
+            return [_strict(v, seen, _depth + 1) for v in obj]
         finally:
             seen.discard(id(obj))
     return None
+
+
+def _shadow_num(b, key, lo=None, hi=None):
+    """Shadow stat, n/a on an empty shadow book: n=0 measured
+    no win rate, however the dict is dressed."""
+    if isinstance(b, dict) and _count(b.get("n")) == 0:
+        return None
+    return _num(b, key, lo, hi)
 
 
 def _mode_section(r: ModeRun) -> list[str]:
@@ -154,6 +185,13 @@ def _mode_section(r: ModeRun) -> list[str]:
     n_sim = _count(getattr(r, "n_simulated", None))
     skipped = (n_filt - n_sim if n_filt is not None
                and n_sim is not None and n_filt >= n_sim else None)
+    signals_bad = (
+        (n_scan is not None and n_filt is not None
+         and n_filt > n_scan)
+        or (n_scan is not None and n_sim is not None
+            and n_sim > n_scan)
+        or (n_filt is not None and n_sim is not None
+            and n_sim > n_filt))
     def _n(v):
         return str(v) if v is not None else "n/a"
     lines = [
@@ -179,7 +217,10 @@ def _mode_section(r: ModeRun) -> list[str]:
         f"horizon={_n(horizon)} bars, "
         f"cost=${_fmt(cost)}/oz.",
         "",
-        (f"Signals: {_n(n_scan)} scanned → {_n(n_filt)} after mode "
+        ("Signals: counts inconsistent (filtered/simulated "
+         "exceed scanned) — withheld, never rendered as "
+         "measured." if signals_bad else
+         f"Signals: {_n(n_scan)} scanned → {_n(n_filt)} after mode "
          f"filters → {_n(n_sim)} simulated "
          f"({_n(skipped)} skipped by the simulator)."),
         "",
@@ -191,30 +232,41 @@ def _mode_section(r: ModeRun) -> list[str]:
         "",
         f"Shadow (all simulated signals, standalone): n="
         f"{_n(r.shadow.get('n')) if isinstance(r.shadow, dict) else 'n/a'}, "
-        f"win {_fmt(_num(r.shadow, 'win_rate', 0.0, 100.0), '{:.1f}')}%, "
-        f"avg R {_fmt(_num(r.shadow, 'avg_r'), '{:+.3f}')}, "
-        f"PF {_fmt(_num(r.shadow, 'pf', 0.0))}. "
+        f"win {_fmt(_shadow_num(r.shadow, 'win_rate', 0.0, 100.0), '{:.1f}')}%, "
+        f"avg R {_fmt(_shadow_num(r.shadow, 'avg_r'), '{:+.3f}')}, "
+        f"PF {_fmt(_shadow_num(r.shadow, 'pf', 0.0))}. "
         f"Shadow @≥60: "
         f"n={_n(r.shadow60.get('n')) if isinstance(r.shadow60, dict) else 'n/a'}, "
-        f"avg R {_fmt(_num(r.shadow60, 'avg_r'), '{:+.3f}')}.",
+        f"avg R {_fmt(_shadow_num(r.shadow60, 'avg_r'), '{:+.3f}')}.",
     ]
     cost_mean = _num({"v": getattr(r, "cost_r_mean", None)}, "v", 0.0)
     if cost_mean is not None:
+        _median = _num({"v": r.cost_r_median}, "v", 0.0)
+        _p90 = _num({"v": r.cost_r_p90}, "v", 0.0)
+        if _median is not None and _p90 is not None \
+                and _median > _p90:
+            _median = _p90 = None   # impossible quantiles
         lines += [
             "",
             f"**Cost in R** (per simulated trade, cost / risk at the "
             f"buffered stop): mean {cost_mean:.3f}R, median "
-            f"{_fmt(_num({'v': r.cost_r_median}, 'v', 0.0), '{:.3f}')}R, "
-            f"p90 {_fmt(_num({'v': r.cost_r_p90}, 'v', 0.0), '{:.3f}')}R. "
+            f"{_fmt(_median, '{:.3f}')}R, "
+            f"p90 {_fmt(_p90, '{:.3f}')}R. "
             f"For scale, the same $0.45 costs 0.022R on the swing "
             f"mode's H1 stops (VALIDATION.md).",
         ]
         mix = r.exit_mix if isinstance(r.exit_mix, dict) else {}
-        parts = []
+        parts, shares = [], []
         for k in sorted(mix, key=str):
             v = _num({"v": mix[k]}, "v", 0.0, 100.0)
+            shares.append(v)
             parts.append(f"{_line(k, 64)} {_fmt(v, '{:.1f}')}%")
-        if parts:
+        if parts and all(v is not None for v in shares) \
+                and abs(sum(shares) - 100.0) > 1.0:
+            lines.append(
+                "Book exit mix: unknown (shares do not "
+                "sum to 100%).")
+        elif parts:
             lines.append("Book exit mix: " + ", ".join(parts) + ".")
     lines.append("")
     return lines
@@ -254,7 +306,9 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         for pb in PLAYBOOKS:
             c = cells.get((ph, pb))
             n = _count(getattr(c, "n", None)) if c is not None else None
-            if c is None or n == 0:
+            if c is None:
+                row.append("— (n unknown)")
+            elif n == 0:
                 row.append("— (n=0)")
             elif n is None:
                 row.append("— (n unknown)")

@@ -193,6 +193,8 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     # journal took a DIFFERENT lock file, so two writers
     # derived duplicate seqs concurrently (journal4a).
     # Device/ADS paths fail closed like every journal seam.
+    if type(blocking) is not bool:
+        raise TypeError("blocking must be a bool")
     from goldenswing.state_io import validate_state_path
     journal_path = os.path.realpath(str(validate_state_path(
         journal_path, what="journal path")))
@@ -227,6 +229,16 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     # the file at lock_path; otherwise re-acquire.  A FIFO /
     # device / directory at the lock path is refused, never
     # locked as if it were the lock file.
+    if os.path.islink(lock_path):
+        # A planted symlink lock locks an arbitrary target
+        # file instead of the journal's own lock (journal5a).
+        raise OSError(
+            f"journal lock path is a symlink: {lock_path}")
+    if os.path.exists(lock_path) and not stat.S_ISREG(
+            os.stat(lock_path).st_mode):
+        raise OSError(
+            "journal lock path is not a regular file: "
+            f"{lock_path}")
     f = None
     for _attempt in range(100):
         f = open(lock_path, "a+", encoding="utf-8",
@@ -329,10 +341,11 @@ def call_with_timeout(fn, timeout_s, *, label="call"):
     """
     if not callable(fn):
         raise TypeError("fn must be callable")
-    if isinstance(timeout_s, bool) or not isinstance(
-            timeout_s, (int, float)):
+    if type(label) is not str:
+        raise TypeError("label must be an exact str")
+    if type(timeout_s) not in (int, float):
         # ValueError is this API's documented contract.
-        raise ValueError(  # noqa: TRY004
+        raise ValueError(
             f"timeout_s must be positive, got {timeout_s!r}")
     try:
         timeout_s = float(timeout_s)
@@ -402,25 +415,29 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             f"journal record must be a dict, "
             f"got {type(record).__name__}")
 
-    def check_keys(value, seen=None):
-        # {1: "a", "1": "b"} wrote duplicate wire keys and
-        # read back as one (journal4a).
-        if seen is None:
-            seen = set()
-        if id(value) in seen:
-            return
-        if isinstance(value, dict):
-            seen.add(id(value))
-            for key, sub in value.items():
-                if not isinstance(key, str):
-                    raise TypeError(
-                        "journal record keys must be str, got "
-                        f"{type(key).__name__}")
-                check_keys(sub, seen)
-        elif isinstance(value, (list, tuple)):
-            seen.add(id(value))
-            for sub in value:
-                check_keys(sub, seen)
+    def check_keys(value):
+        # {1: "a", "1": "b"} wrote duplicate wire keys;
+        # lying str-subclass keys collapse; deep nesting
+        # crashed untyped (journal5a).
+        seen: set[int] = set()
+        stack = [(value, 0)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > 64:
+                raise TypeError("journal record nesting too deep")
+            if id(node) in seen:
+                continue
+            if isinstance(node, dict):
+                seen.add(id(node))
+                for key, sub in dict.items(node):
+                    if type(key) is not str:
+                        raise TypeError(
+                            "journal record keys must be exact "
+                            f"str, got {type(key).__name__}")
+                    stack.append((sub, depth + 1))
+            elif isinstance(node, (list, tuple)):
+                seen.add(id(node))
+                stack.extend((sub, depth + 1) for sub in node)
 
     check_keys(record)
     from goldenswing.state_io import validate_state_path
@@ -432,16 +449,21 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         # Stamp a copy: the caller's record claimed a seq
         # even when the write then failed (journal4a).
         stamped = {**record, "seq": seq}
+        # Serialize BEFORE opening: a huge-int record raised
+        # inside f.write(json.dumps(...)) after open("a") had
+        # already created an empty journal file (journal5a).
+        from goldenswing.finite import sanitize_finite
+        line = json.dumps(sanitize_finite(stamped),
+                          allow_nan=False) + "\n"
+        if os.path.exists(journal_path) and not stat.S_ISREG(
+                os.stat(journal_path).st_mode):
+            raise OSError(
+                f"journal path is not a regular file: {journal_path}")
         with open(journal_path, "a", encoding="utf-8", errors="replace") as f:
-            # Strict JSON like every other journal seam: a NaN
-            # field wrote a bare NaN token strict readers reject,
-            # losing the whole record (conc4a).
-            from goldenswing.finite import sanitize_finite
-            f.write(json.dumps(sanitize_finite(stamped),
-                               allow_nan=False) + "\n")
+            f.write(line)
             f.flush()
             os.fsync(f.fileno())
-    record["seq"] = seq
+    dict.__setitem__(record, "seq", seq)
     return seq
 
 
@@ -485,8 +507,7 @@ def _skip_count(value) -> int:
     """A count from the skip file: exact non-negative int or 0.
     A corrupt/partial file ("many", null, -3, 1.5) crashed the
     tick on ``+ 1`` instead of restarting the count."""
-    if isinstance(value, bool) or not isinstance(value, int) \
-            or value < 0:
+    if type(value) is not int or value < 0 or value > 10 ** 9:
         return 0
     return value
 
@@ -572,21 +593,19 @@ def run_tick_guarded(journal_path: str, tick_fn, *,
     # sleep() or alerted every tick (journal4a).
     if not callable(tick_fn):
         raise TypeError("tick_fn must be callable")
-    if isinstance(retry_attempts, bool) or not isinstance(
-            retry_attempts, int) or retry_attempts < 1:
+    if type(retry_attempts) is not int \
+            or not 1 <= retry_attempts <= 1000:
         raise ValueError(
             f"retry_attempts must be an exact int >= 1, "
             f"got {retry_attempts!r}")
-    if isinstance(retry_delay_s, bool) or not isinstance(
-            retry_delay_s, (int, float)) \
+    if type(retry_delay_s) not in (int, float) \
             or not math.isfinite(retry_delay_s) \
-            or retry_delay_s < 0:
+            or not 0 <= retry_delay_s <= 3600:
         raise ValueError(
             f"retry_delay_s must be finite >= 0, "
             f"got {retry_delay_s!r}")
-    if isinstance(contention_alert_after, bool) or not isinstance(
-            contention_alert_after, int) \
-            or contention_alert_after < 1:
+    if type(contention_alert_after) is not int \
+            or not 1 <= contention_alert_after <= 10 ** 6:
         raise ValueError(
             f"contention_alert_after must be an exact int >= 1, "
             f"got {contention_alert_after!r}")

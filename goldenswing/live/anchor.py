@@ -46,6 +46,7 @@ import hmac
 import json
 import os
 import re
+import stat
 from datetime import datetime, timezone
 
 from ..state_io import fsync_dir, validate_state_path
@@ -65,9 +66,11 @@ SIGNER_IDS = ("signer-1", "signer-2", "signer-3")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
-def _exact_int(value, name: str, minimum: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) \
-            or value < minimum:
+def _exact_int(value, name: str, minimum: int = 0,
+               maximum: int | None = None) -> int:
+    # Exact type: a lying int subclass passed range checks.
+    if type(value) is not int or value < minimum \
+            or (maximum is not None and value > maximum):
         raise TypeError(
             f"{name} must be an exact int >= {minimum}, "
             f"got {value!r}")
@@ -85,8 +88,9 @@ def _field_text(value, name: str) -> str:
     # carrying one aliases a different field split
     # (leaf_hash(1, "a|b", "c") == leaf_hash(1, "a", "b|c"))
     # — a leaf transplantable to another seq (journal4a).
-    if not isinstance(value, str) or not value \
-            or "|" in value or "\n" in value or "\r" in value:
+    if type(value) is not str or not value or len(value) > 512 \
+            or "|" in value \
+            or any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise TypeError(
             f"{name} must be a non-empty str without '|'")
     return value
@@ -125,6 +129,11 @@ def leaves_from_entries(entries: list[dict]) -> list[str]:
     for e in entries:
         if not isinstance(e, dict):
             raise TypeError("anchor entries must be dicts")
+        if not {"anchor_seq", "chain_head_hash",
+                "timestamp"} <= set(e):
+            raise TypeError(
+                "anchor entry missing anchor_seq/"
+                "chain_head_hash/timestamp")
         # No int()/str() coercion: "1", True and 1.9 all
         # anchored as seq 1 (journal4a).
         out.append(leaf_hash(e["anchor_seq"],
@@ -246,11 +255,13 @@ class ThresholdSigner:
     def __init__(self, seed: bytes = b"goldenswing-anchor-sim",
                  n: int = DEFAULT_N, m: int = DEFAULT_M,
                  signer_ids: tuple[str, ...] | None = None):
-        n = _exact_int(n, "n", 1)
-        m = _exact_int(m, "m", 1)
+        # A huge n generated that many signer keys (hang /
+        # memory) before any validation could refuse it.
+        n = _exact_int(n, "n", 1, 64)
+        m = _exact_int(m, "m", 1, 64)
         if m > n:
             raise ValueError(f"m must satisfy 1 <= m <= n, got m={m} n={n}")
-        if not isinstance(seed, (bytes, bytearray)) or not seed:
+        if type(seed) not in (bytes, bytearray) or not seed:
             # An empty seed is public key material: anyone
             # could forge the threshold set (journal4a).
             raise TypeError("seed must be non-empty bytes")
@@ -282,13 +293,15 @@ class ThresholdSigner:
         distinct known signer ids are requested — a sub-threshold signature
         set must never be produced as if it were valid.
         """
-        if not isinstance(message, (bytes, bytearray)):
+        if type(message) not in (bytes, bytearray):
             raise TypeError("message must be bytes")
         if signer_ids is not None and (
                 isinstance(signer_ids, (str, bytes))
                 or not isinstance(signer_ids, (list, tuple))):
             raise TypeError("signer_ids must be a list/tuple of ids")
         ids = list(self.signer_ids[: self.m]) if signer_ids is None else list(signer_ids)
+        if any(type(sid) is not str for sid in ids):
+            raise ValueError("signer ids must be exact strs")
         unique = list(dict.fromkeys(ids))
         unknown = [s for s in unique if s not in self._keys]
         if unknown:
@@ -304,19 +317,19 @@ class ThresholdSigner:
 
     def verify(self, message: bytes, signatures: dict) -> bool:
         """True iff >= M DISTINCT known signers have valid signatures."""
-        if not isinstance(signatures, dict) or not isinstance(
-                message, (bytes, bytearray)):
+        if not isinstance(signatures, dict) or type(message) \
+                not in (bytes, bytearray):
             return False
         valid: set[str] = set()
         for sid, sig in signatures.items():
-            key = self._keys.get(sid) if isinstance(sid, str) else None
+            key = self._keys.get(sid) if type(sid) is str else None
             if key is None:
                 continue  # unknown signer never counts toward threshold
             expect = hmac.new(key, bytes(message),
                               hashlib.sha256).hexdigest()
             # compare_digest raises on non-ASCII str: a forged
             # signature must read False, never crash verify.
-            if isinstance(sig, str) and sig.isascii() \
+            if type(sig) is str and sig.isascii() \
                     and hmac.compare_digest(expect, sig):
                 valid.add(sid)
         return len(valid) >= self.m
@@ -352,6 +365,20 @@ def _signing_message(record: dict) -> bytes:
     return "|".join(parts).encode("utf-8")
 
 
+def _parse_ts(value):
+    """ISO timestamp as an aware datetime, or None if unparseable."""
+    if type(value) is not str:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 class AnchorStore:
     """Append-only anchor log.
 
@@ -379,6 +406,10 @@ class AnchorStore:
     def _read_all(self) -> list[dict]:
         if not os.path.exists(self.log_path):
             return []
+        if not stat.S_ISREG(os.stat(self.log_path).st_mode):
+            # FIFO/device anchor log hung verify forever.
+            raise OSError(
+                f"anchor log is not a regular file: {self.log_path}")
         records = []
         with open(self.log_path, "rb") as f:
             for raw in f:
@@ -402,10 +433,14 @@ class AnchorStore:
                         obj[key] = value
                     return obj
 
-                rec = json.loads(
-                    line.decode("utf-8-sig"),
-                    parse_constant=reject_constant,
-                    object_pairs_hook=no_duplicates)
+                try:
+                    rec = json.loads(
+                        line.decode("utf-8-sig"),
+                        parse_constant=reject_constant,
+                        object_pairs_hook=no_duplicates)
+                except RecursionError as exc:
+                    raise ValueError(
+                        "anchor record nesting too deep") from exc
                 if not isinstance(rec, dict):
                     raise TypeError("anchor record is not an object")
                 records.append(rec)
@@ -461,6 +496,27 @@ class AnchorStore:
                     "leaf count does not match journal range")
         prev = self.last_record()
         if prev is not None:
+            # Shape alone let append chain onto a forged-
+            # signature tail, laundering it under a new signed
+            # epoch (journal5a).  The whole existing chain
+            # must verify before it gains a successor.
+            ok, reason = self.verify_chain()
+            if not ok:
+                raise ValueError(
+                    f"refusing to anchor onto broken chain: {reason}")
+            if journal_from is not None and isinstance(
+                    prev.get("journal_to"), int) and \
+                    journal_from != prev["journal_to"] + 1:
+                raise ValueError(
+                    "journal range gap/overlap after prev epoch: "
+                    f"{prev['journal_to']} -> {journal_from}")
+            prev_ts = _parse_ts(prev.get("timestamp"))
+            new_ts = _parse_ts(ts)
+            if prev_ts is not None and new_ts is not None \
+                    and new_ts < prev_ts:
+                raise ValueError(
+                    "anchor timestamp goes backwards: "
+                    f"{ts} < {prev.get('timestamp')}")
             # Never chain onto a corrupt/forged tail record:
             # its seq/root shape is validated before it can
             # become this epoch's prev link (journal4a).
@@ -495,6 +551,10 @@ class AnchorStore:
         # fragment already failed _read_all above.
         prefix = ""
         existed = os.path.exists(self.log_path)
+        if existed and not stat.S_ISREG(
+                os.stat(self.log_path).st_mode):
+            raise OSError(
+                f"anchor log is not a regular file: {self.log_path}")
         if existed and os.path.getsize(self.log_path) > 0:
             with open(self.log_path, "rb") as fh:
                 fh.seek(-1, os.SEEK_END)
@@ -524,10 +584,12 @@ class AnchorStore:
         """
         try:
             records = self._read_all()
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError,
+                RecursionError) as exc:
             return False, f"anchor log unreadable: {exc}"
         prev_root = GENESIS_EPOCH_ROOT
         prev_journal_to = 0
+        prev_ts = None
         for i, rec in enumerate(records):
             expect_seq = i + 1
             # Exact types: True == 1 passed as anchor_seq, and
@@ -539,6 +601,15 @@ class AnchorStore:
                 return False, (
                     f"epoch {i + 1}: anchor_seq {rec.get('anchor_seq')!r} "
                     f"!= expected {expect_seq} (seq not monotonic)")
+            if set(rec) - {"anchor_seq", "merkle_root",
+                           "epoch_root", "prev_epoch_root",
+                           "timestamp", "signatures",
+                           "leaf_count", "leaves",
+                           "journal_from", "journal_to"}:
+                # Unsigned extra fields verified clean.
+                return False, (
+                    f"epoch {expect_seq}: unsigned extra fields "
+                    f"{sorted(set(rec) - {'anchor_seq', 'merkle_root', 'epoch_root', 'prev_epoch_root', 'timestamp', 'signatures', 'leaf_count', 'leaves', 'journal_from', 'journal_to'})}")
             try:
                 leaves = _validated_leaves(rec.get("leaves"))
                 _hex64(rec.get("merkle_root"), "merkle_root")
@@ -565,7 +636,9 @@ class AnchorStore:
                         or journal_from < 1 \
                         or journal_to < journal_from \
                         or journal_to - journal_from + 1 != len(leaves) \
-                        or journal_from <= prev_journal_to:
+                        or journal_from <= prev_journal_to \
+                        or (prev_journal_to
+                            and journal_from != prev_journal_to + 1):
                     return False, (
                         f"epoch {expect_seq}: journal range "
                         f"{journal_from!r}-{journal_to!r} invalid "
@@ -588,10 +661,24 @@ class AnchorStore:
                     f"epoch {expect_seq}: epoch_root mismatch "
                     f"(stored {rec.get('epoch_root')!r} != "
                     f"recomputed {recomputed_epoch!r})")
+            rec_ts = _parse_ts(rec.get("timestamp"))
+            if prev_ts is not None and rec_ts is not None \
+                    and rec_ts < prev_ts:
+                return False, (
+                    f"epoch {expect_seq}: timestamp goes backwards")
+            if rec_ts is not None:
+                prev_ts = rec_ts
             try:
                 msg = _signing_message(rec)
             except KeyError as exc:
                 return False, f"epoch {expect_seq}: record missing field {exc}"
+            if check_signatures and isinstance(
+                    rec.get("signatures"), dict) and any(
+                    sid not in self.signer.signer_ids
+                    for sid in rec["signatures"]):
+                return False, (
+                    f"epoch {expect_seq}: unknown signer in "
+                    "signature set")
             if check_signatures and not self.signer.verify(
                     msg, rec.get("signatures") or {}):
                 return False, (
@@ -642,25 +729,36 @@ class AnchorPublisher:
         provider_name = self._provider_name(provider_name)
         if not isinstance(record, dict):
             raise TypeError("epoch record must be a dict")
+        # An empty/garbage record published as a successful
+        # epoch (journal5a): require the epoch identity fields.
+        if type(record.get("anchor_seq")) is not int \
+                or record["anchor_seq"] < 1:
+            raise ValueError(
+                "epoch record needs anchor_seq exact int >= 1")
+        _hex64(record.get("epoch_root"), "epoch_root")
         # Strict JSON, str keys: a NaN record published as a
         # bare NaN token no strict reader can load, and
         # {1:..,"1":..} aliased to one key (journal4a).
-        def check_keys(value, seen=None):
-            if seen is None:
-                seen = set()
-            if id(value) in seen:
-                return
-            if isinstance(value, dict):
-                seen.add(id(value))
-                for key, sub in value.items():
-                    if not isinstance(key, str):
-                        raise TypeError(
-                            "epoch record keys must be str")
-                    check_keys(sub, seen)
-            elif isinstance(value, (list, tuple)):
-                seen.add(id(value))
-                for sub in value:
-                    check_keys(sub, seen)
+        def check_keys(value):
+            seen: set[int] = set()
+            stack = [(value, 0)]
+            while stack:
+                node, depth = stack.pop()
+                if depth > 64:
+                    raise TypeError("epoch record nesting too deep")
+                if id(node) in seen:
+                    continue
+                if isinstance(node, dict):
+                    seen.add(id(node))
+                    for key, sub in dict.items(node):
+                        if type(key) is not str:
+                            raise TypeError(
+                                "epoch record keys must be exact str")
+                        stack.append((sub, depth + 1))
+                elif isinstance(node, (list, tuple)):
+                    seen.add(id(node))
+                    stack.extend(
+                        (sub, depth + 1) for sub in node)
 
         check_keys(record)
         line = json.dumps(record, allow_nan=False)
@@ -677,6 +775,10 @@ class AnchorPublisher:
         path = os.path.join(out_dir, "epochs.jsonl")
         if os.path.islink(path):
             raise ValueError(f"epochs file is a symlink: {path}")
+        if os.path.exists(path) and not stat.S_ISREG(
+                os.stat(path).st_mode):
+            raise ValueError(
+                f"epochs file is not a regular file: {path}")
         prefix = ""
         existed = os.path.exists(path)
         if existed and os.path.getsize(path) > 0:

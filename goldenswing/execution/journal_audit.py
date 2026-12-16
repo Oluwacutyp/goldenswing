@@ -43,6 +43,7 @@ carry so the renderer can print them truthfully:
 """
 from __future__ import annotations
 
+import heapq
 import math
 
 #: Bar period in seconds per timeframe (MT5 clock: a bar's
@@ -83,7 +84,7 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
     bar, unknown timeframe) — an unmeasured feed must not
     render as fresh.
     """
-    if not isinstance(timeframe, str):
+    if type(timeframe) is not str:
         return None
     period = TF_PERIOD_SECONDS.get(timeframe.upper())
     if period is None or now is None or last_bar_ts is None \
@@ -107,6 +108,11 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
         seconds = (now_ts - close_ts).total_seconds()
         if not math.isfinite(seconds):
             return None
+        if seconds < -period:
+            # Close more than a full period in the future is
+            # a forged/skewed bar, not "just now": clamping
+            # rendered a year-future bar fresh (journal5a).
+            return None
         return max(0.0, seconds)
     except Exception:
         return None
@@ -114,14 +120,56 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
 
 def is_live_decision_source(source) -> bool:
     """True only for evaluations that are live decisions."""
-    return isinstance(source, str) \
+    # Exact str: a subclass with lying __eq__ read as live.
+    return type(source) is str \
         and source in LIVE_DECISION_SOURCES
 
 
 def source_note(source) -> str | None:
     """The analytical-only note for a non-live source, else None."""
     return (NON_LIVE_SOURCE_NOTES.get(source)
-            if isinstance(source, str) else None)
+            if type(source) is str else None)
+
+
+def _clean_facts(ctx, frame=None) -> dict:
+    """Scalar journal facts from a mapping, injection-safe."""
+    facts: dict = {}
+    # Non-str / huge / control-carrying keys are dropped, not
+    # journaled; NaN/inf/huge values read None (absent).
+    keys = [k for k in ctx
+            if type(k) is str and len(k) <= 128
+            and not any(ord(c) < 32 or ord(c) == 127 for c in k)]
+    for key in heapq.nsmallest(64, keys):
+        value = ctx[key]
+        if isinstance(value, bool):
+            facts[key] = value
+        elif isinstance(value, int):
+            # Plain snapshot bypassing subclass lies; numpy
+            # ints are not int subclasses and stay dropped.
+            plain = int.__int__(value)
+            facts[key] = plain if abs(plain) <= 10 ** 15 else None
+        elif isinstance(value, float):
+            plain = float.__float__(value)
+            facts[key] = plain if math.isfinite(plain) else None
+        elif isinstance(value, str):
+            plain = str.encode(
+                value, "utf-8", "surrogatepass").decode(
+                "utf-8", "surrogatepass")
+            facts[key] = "".join(
+                c if ord(c) >= 32 and ord(c) != 127 else " "
+                for c in plain[:512])
+        elif value is None:
+            facts[key] = None
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and key.endswith("_idx") and frame is not None:
+            try:
+                if 0 <= int.__int__(value) < len(frame):
+                    facts[key + "_ts"] = str(frame.index[int.__int__(value)])
+            except Exception:
+                pass
+        if len(facts) >= 32:
+            break
+    return facts
 
 
 def detector_facts(signal, frame=None) -> dict:
@@ -137,32 +185,7 @@ def detector_facts(signal, frame=None) -> dict:
     ctx = getattr(signal, "live_context", None) or {}
     if not isinstance(ctx, dict):
         return {}
-    facts: dict = {}
-    # Non-str keys crashed sorted() on mixed types and
-    # collided under str(); NaN/inf/huge facts are not
-    # journalable measurements — they read None (absent).
-    for key in sorted(k for k in ctx if isinstance(k, str)):
-        value = ctx[key]
-        if isinstance(value, bool):
-            facts[key] = value
-        elif isinstance(value, int):
-            facts[key] = value if abs(value) <= 10 ** 15 else None
-        elif isinstance(value, float):
-            facts[key] = value if math.isfinite(value) else None
-        elif isinstance(value, str):
-            facts[key] = value[:512]
-        elif value is None:
-            facts[key] = None
-        if isinstance(value, int) and not isinstance(value, bool) \
-                and key.endswith("_idx") and frame is not None:
-            try:
-                if 0 <= value < len(frame):
-                    facts[key + "_ts"] = str(frame.index[value])
-            except Exception:
-                pass
-        if len(facts) >= 32:
-            break
-    return facts
+    return _clean_facts(ctx, frame)
 
 
 def trigger_decision_block(*, route: str, source: str,
@@ -181,21 +204,29 @@ def trigger_decision_block(*, route: str, source: str,
     nothing shadowed) — the trigger path routes it, the scan
     itself never orders.
     """
+    def _text(value):
+        if not isinstance(value, str):
+            return None
+        # Plain snapshot bypassing a subclass __str__ lie.
+        plain = str.encode(
+            value, "utf-8", "surrogatepass").decode(
+            "utf-8", "surrogatepass")
+        return "".join(
+            c if ord(c) >= 32 and ord(c) != 127 else " "
+            for c in plain[:256])
+
     authority = ("none — scheduled scan: the scan observes, "
                  "journals and registers the candidate as a live "
                  "setup; only the trigger-path streaming "
                  "evaluation on the playbook's own trigger clock "
                  "can route it to orders")
-    if source == "live_close":
+    if type(source) is str and source == "live_close":
         eligibility = ("live-close scan — the candidate is "
                        "registered live; order authority belongs "
                        "to the trigger path (see above)")
     else:
         eligibility = (source_note(source) or
-                       f"source {source!r} — analytical record")
-    def _text(value):
-        return value[:256] if isinstance(value, str) else None
-
+                       f"source {_text(source)!r} — analytical record")
     return {
         "route": _text(route),
         "order_authority": authority,
@@ -212,7 +243,9 @@ def trigger_decision_block(*, route: str, source: str,
             "the trigger record for the same playbook and "
             "instance key"),
         "reason_code": _text(reason_code),
-        "detector_facts": (dict(detector_facts)
+        # Sanitized, never a shallow copy: caller-supplied
+        # NaN / nested / huge-key facts rode the block raw.
+        "detector_facts": (_clean_facts(detector_facts)
                            if isinstance(detector_facts, dict)
                            else {}),
     }

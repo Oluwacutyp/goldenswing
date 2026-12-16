@@ -24,8 +24,10 @@ import copy
 import hashlib
 import json
 import math
+import re
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,41 +39,115 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+#: Exact-numeric magnitude bound shared with r_or_none/pnl_or_none:
+#: beyond it a value is corrupt, not a measurement.
+_MAGNITUDE_CAP = 1e15
+
+
+def _exact_float(value) -> float | None:
+    """An exact int/float as a bounded finite float, else None.
+
+    Exact type only (journal5c): a string is not a number a
+    journal ever wrote, bool is not 1, and a lying float/int
+    subclass whose __float__ returns a different value than it
+    stores must not smuggle that value into aggregates."""
+    if type(value) is int:
+        return float(value) if abs(value) <= _MAGNITUDE_CAP else None
+    if type(value) is float:
+        return value if math.isfinite(value) \
+            and abs(value) <= _MAGNITUDE_CAP else None
+    return None
+
+
 def _to_float(value, default=0.0) -> float:
-    if isinstance(value, bool):
-        return default
-    try:
-        v = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    # A NaN/inf read from a poisoned journal line is absent
-    # data, not a number: it must not poison aggregates.
-    return v if math.isfinite(v) else default
+    v = _exact_float(value)
+    return default if v is None else v
 
 
 def _to_int(value, default=0) -> int:
-    if isinstance(value, bool):
-        return default
-    try:
+    if type(value) is int:
+        return value if abs(value) <= _MAGNITUDE_CAP else default
+    if type(value) is float and math.isfinite(value) \
+            and abs(value) <= _MAGNITUDE_CAP:
         return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
+    return default
+
+
+# Zero-width / BOM / soft-hyphen spellings and Cyrillic/Greek
+# homoglyphs of Latin letters: generated alert ids and playbook
+# names are plain ASCII, so a respelling with any of these is
+# the SAME identity/label wearing a disguise — it must pool
+# with the original, never double-count beside it (journal5c).
+_INVISIBLE = dict.fromkeys(
+    map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u0442": "t", "\u0432": "b", "\u043d": "h",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e",
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+    "\u2014": "-", "\u2212": "-",
+})
+_INT_SPELLING = re.compile(r"[+-]?\d+")
+
+
+def _canonical_text(value: str) -> str:
+    """NFKC + invisible/confusable folding + whitespace
+    collapse: ' pb\u200b', fullwidth spelling and 'pb' are
+    one label; composed/decomposed accents are one identity."""
+    text = unicodedata.normalize("NFKC", value)
+    text = text.translate(_INVISIBLE).translate(_CONFUSABLES)
+    return " ".join(text.split())
 
 
 def _identity_key(value) -> str | None:
-    """Join identity for an alert_id: None/empty is NOT an
-    identity (unrelated no-id records must never join to
-    each other); anything else joins on its string form, so
-    123 and "123" are one trade in every fold and an
-    unhashable id from a corrupt line cannot crash the book."""
-    if value is None or isinstance(value, bool) or (
-            isinstance(value, str) and not value) or (
-            isinstance(value, float)
-            and not math.isfinite(value)):
-        # Bool/NaN/inf is no identity (journal4c): True joined
-        # True and every NaN id joined every other NaN id.
+    """Join identity for an alert_id: None/empty/whitespace is
+    NOT an identity (unrelated no-id records must never join
+    to each other); respellings of one id are one trade —
+    123, "123", "0123", "+123", 123.0, " 123 " with invisible
+    marks and the fullwidth spelling all join, so a duplicate
+    outcome in a respelled id cannot double-count
+    (journal5c).  Container ids and lying subclasses are no
+    identity: their repr is not a name a journal ever issued."""
+    if type(value) is int:
+        return str(value)
+    if type(value) is float:
+        if not math.isfinite(value):
+            return None
+        return str(int(value)) if value == int(value) \
+            and abs(value) <= _MAGNITUDE_CAP else repr(value)
+    if type(value) is str:
+        text = _canonical_text(value)
+        if not text:
+            return None
+        if _INT_SPELLING.fullmatch(text):
+            return str(int(text))
+        return text
+    return None
+
+
+def _parse_ts(value) -> datetime | None:
+    """A journal ts as an aware datetime, else None.  Naive
+    stamps read as UTC (the journal writes UTC); offsets are
+    honoured, so lexical spelling never decides order."""
+    if type(value) is not str:
         return None
-    return str(value)
+    text = value.strip()
+    if not text:
+        return None
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _check_str_keys(value, _seen=None) -> None:
@@ -154,6 +230,7 @@ class TradeBookFold:
         self.closed_cap = closed_cap
         self.duplicate_opens = 0
         self.duplicate_closes = 0
+        self.time_inverted_closes = 0
 
     def add(self, rec: dict) -> dict | None:
         """Fold one record.  Returns the open record a grading
@@ -167,7 +244,10 @@ class TradeBookFold:
             if aid in self.opens:
                 self.duplicate_opens += 1
                 return None
-            self.opens[aid] = rec
+            # Deep copy (journal5c): the stored open is history
+            # as yielded — a caller mutating its dict after
+            # the yield must not rewrite the graded trade.
+            self.opens[aid] = copy.deepcopy(rec)
             # A fresh open after a close is a new trade
             # reusing the id, not a duplicate outcome.
             self.closed_ids.pop(aid, None)
@@ -178,6 +258,18 @@ class TradeBookFold:
         if aid is not None and aid in self.closed_ids:
             self.duplicate_closes += 1
             return None
+        if aid is not None and aid in self.opens:
+            # A close timestamped BEFORE its open (both stamps
+            # parseable, offsets honoured) cannot be that
+            # trade's outcome — grading it would learn from a
+            # future entry (journal5c).  Refuse it named, keep
+            # the open for its real close, do not mark closed.
+            opened_ts = _parse_ts(self.opens[aid].get("ts"))
+            closed_ts = _parse_ts(rec.get("ts"))
+            if opened_ts is not None and closed_ts is not None \
+                    and closed_ts < opened_ts:
+                self.time_inverted_closes += 1
+                return None
         if aid is not None:
             self.closed_ids[aid] = None
             if self.closed_cap is not None:
@@ -197,14 +289,8 @@ def pnl_or_none(value) -> float | None:
     to a lying $0.  Aggregates exclude it and count it.
     Exact numerics only: bool is not $1 and a string is not
     money a journal ever wrote."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        v = float(value)
-    except OverflowError:
-        return None
     # 1e308 money is corrupt, not a measurement (render bound).
-    return v if math.isfinite(v) and abs(v) <= 1e15 else None
+    return _exact_float(value)
 
 
 def r_or_none(value) -> float | None:
@@ -213,13 +299,7 @@ def r_or_none(value) -> float | None:
     fabricated 0R (which read as a breakeven loss in stats,
     diluted Kelly's population, and labelled training rows
     as losers).  Exact numerics only."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        v = float(value)
-    except OverflowError:
-        return None
-    return v if math.isfinite(v) and abs(v) <= 1e15 else None
+    return _exact_float(value)
 
 
 def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
@@ -237,6 +317,53 @@ def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
     return total, unknown
 
 
+def _scalar_id(value):
+    """An alert_id as served on a row: the original exact
+    str/int/float, else None — a container/lying id must not
+    alias caller state into every reader's row (journal5c)."""
+    if type(value) is str:
+        return value[:256] if _canonical_text(value) else None
+    if type(value) is int:
+        return value if abs(value) <= 10 ** 18 else None
+    if type(value) is float and math.isfinite(value):
+        return value
+    return None
+
+
+def _bounded_or_none(value, lo=None, hi=None):
+    """Exact finite numeric inside [lo, hi], else None
+    (unknown).  Write-side sanitizer for log_*: a degenerate
+    field is recorded as absent, never as a fact — and never
+    raises, because a placed trade's journal write must not
+    become the failure (confluence legitimately passes NaN
+    score/risk and volume 0 for an absent measurement)."""
+    v = _exact_float(value)
+    if v is None:
+        return None
+    if lo is not None and v < lo:
+        return None
+    if hi is not None and v > hi:
+        return None
+    return v
+
+
+def _text_or_empty(value, cap=256) -> str:
+    return _canonical_text(value)[:cap] \
+        if type(value) is str else ""
+
+
+def _direction_or_zero(value) -> int:
+    if type(value) is int and value in (1, -1):
+        return value
+    return 0
+
+
+def _ticket_or_none(value):
+    if type(value) is int and abs(value) <= 10 ** 18:
+        return value
+    return None
+
+
 def _join_open_close(o: dict, r: dict) -> dict:
     """One closed trade joined to its open record — the shape
     :func:`goldenswing.execution.reporting.iter_paper_trades`
@@ -244,18 +371,23 @@ def _join_open_close(o: dict, r: dict) -> dict:
     journal's incremental index can join without importing
     reporting — reporting imports this module, so the reverse
     import would be a cycle.  Reporting re-exports it."""
+    ticket = _ticket_or_none(r.get("ticket"))
+    if ticket is None:
+        ticket = _ticket_or_none(o.get("ticket"))
     return {
-        "alert_id": r.get("alert_id"),
-        "ticket": r.get("ticket") or o.get("ticket"),
-        "playbook": o.get("playbook", "?"),
-        "direction": _to_int(o.get("direction")),
+        "alert_id": _scalar_id(r.get("alert_id")),
+        "ticket": ticket,
+        "playbook": _label(o.get("playbook"), "?"),
+        "direction": (o.get("direction")
+                      if type(o.get("direction")) is int
+                      and o.get("direction") in (1, -1) else 0),
         "score": _to_float(o.get("score")),
         "entry": _to_float(o.get("entry")),
         "stop": _to_float(o.get("stop")),
         "volume": _to_float(o.get("volume")),
         "risk_money": _to_float(o.get("risk_money")),
         "exit": _to_float(r.get("exit")),
-        "reason": r.get("reason", "?"),
+        "reason": _label(r.get("reason"), "?"),
         "pnl_money": pnl_or_none(r.get("pnl_money")),
         # Unknown R stays None (r_or_none), never a fabricated
         # 0.0 breakeven: missing/NaN/inf/bool/string r_net is
@@ -370,6 +502,7 @@ class TradeJournal:
         self._index_building = False
         self._index_ready = False
         self._index_offset = 0
+        self._index_stamp = None
         self._index_dev = None
         self._index_ino = None
         self._index_record_count = 0
@@ -591,36 +724,66 @@ class TradeJournal:
         # it plus the signed slippage (price units, adverse-positive:
         # direction * (fill - intended)) so M5-scale friction can be
         # measured against the stop it eats into.
+        # Degenerate fields sanitize to absent (journal5c): a
+        # bool/string/NaN entry, negative volume, direction 7,
+        # prob 5.0 or factors="abc" (chars!) were written as
+        # facts every later fold then learned from.
+        entry_v = _bounded_or_none(entry, lo=0.0)
+        stop_v = _bounded_or_none(stop, lo=0.0)
+        score_v = _bounded_or_none(score)
+        prob_v = _bounded_or_none(forecaster_prob, 0.0, 1.0)
+        rank_v = _bounded_or_none(forecaster_rank, 0.0, 100.0)
+        risk_atr_v = _bounded_or_none(risk_atr, lo=0.0)
+        direction_v = _direction_or_zero(direction)
+        factor_list = ([_text_or_empty(f) for f in factors[:64]
+                        if type(f) is str]
+                       if isinstance(factors, (list, tuple)) else [])
+        aid_v = _scalar_id(alert_id)
         record = {
-            "type": "open", "alert_id": alert_id, "instrument": instrument,
-            "mode": mode, "playbook": playbook, "phase": phase,
-            "direction": direction, "score": score, "source": source,
-            "ticket": ticket, "entry": entry, "stop": stop,
-            "stop_distance": abs(float(entry) - float(stop)),
-            "volume": volume, "risk_money": risk_money,
-            "factors": list(factors),
-            "forecaster_prob": forecaster_prob,
-            "forecaster_rank": forecaster_rank,
+            "type": "open",
+            "alert_id": aid_v if aid_v is not None else "",
+            "instrument": _text_or_empty(instrument),
+            "mode": _text_or_empty(mode),
+            "playbook": _text_or_empty(playbook),
+            "phase": _text_or_empty(phase),
+            "direction": direction_v, "score": score_v,
+            "source": _text_or_empty(source),
+            "ticket": _ticket_or_none(ticket),
+            "entry": entry_v, "stop": stop_v,
+            "stop_distance": (abs(entry_v - stop_v)
+                              if entry_v is not None
+                              and stop_v is not None else None),
+            "volume": _bounded_or_none(volume, lo=0.0),
+            "risk_money": _bounded_or_none(risk_money, lo=0.0),
+            "factors": factor_list,
+            "forecaster_prob": prob_v,
+            "forecaster_rank": rank_v,
             "features": {
-                "score": score, "direction": direction, "phase": phase,
-                "playbook": playbook, "mode": mode,
-                "forecaster_prob": forecaster_prob,
-                "forecaster_rank": forecaster_rank,
-                "risk_atr": risk_atr,
-                "n_factors": len(factors),
+                "score": score_v, "direction": direction_v,
+                "phase": _text_or_empty(phase),
+                "playbook": _text_or_empty(playbook),
+                "mode": _text_or_empty(mode),
+                "forecaster_prob": prob_v,
+                "forecaster_rank": rank_v,
+                "risk_atr": risk_atr_v,
+                "n_factors": len(factor_list),
             },
         }
+        broker_v = _bounded_or_none(broker_sl, lo=0.0)
         if broker_sl is not None:
             # Step 2: the broker stop that owns the trade, kept
             # distinct from the structural ``stop`` — close R divides
             # by this distance, so it must be on the record.
-            record["broker_sl"] = float(broker_sl)
-            record["broker_stop_distance"] = abs(
-                float(entry) - float(broker_sl))
+            record["broker_sl"] = broker_v
+            record["broker_stop_distance"] = (
+                abs(entry_v - broker_v)
+                if entry_v is not None and broker_v is not None
+                else None)
         if intended_entry is not None:
-            record["intended_entry"] = float(intended_entry)
+            record["intended_entry"] = _bounded_or_none(
+                intended_entry, lo=0.0)
         if slippage is not None:
-            record["slippage"] = float(slippage)
+            record["slippage"] = _bounded_or_none(slippage)
         return self.append(record)
 
     def log_close(self, *, alert_id: str, ticket: int | None = None,
@@ -628,20 +791,33 @@ class TradeJournal:
                   pnl_money: float | None,
                   r_net: float, hold_bars: int = 0,
                   partial_taken: bool = False) -> dict:
+        aid_v = _scalar_id(alert_id)
         return self.append({
-            "type": "close", "alert_id": alert_id, "ticket": ticket,
-            "exit": exit_price, "reason": reason, "pnl_money": pnl_money,
-            "r_net": r_net, "hold_bars": hold_bars,
-            "partial_taken": partial_taken,
+            "type": "close",
+            "alert_id": aid_v if aid_v is not None else "",
+            "ticket": _ticket_or_none(ticket),
+            "exit": _bounded_or_none(exit_price, lo=0.0),
+            "reason": _text_or_empty(reason),
+            "pnl_money": pnl_or_none(pnl_money),
+            "r_net": r_or_none(r_net),
+            "hold_bars": (hold_bars if type(hold_bars) is int
+                          and 0 <= hold_bars <= 10 ** 9 else 0),
+            "partial_taken": partial_taken is True,
         })
 
     def log_skip(self, *, alert_id: str, instrument: str = "", mode: str = "",
                  direction: int = 0, score: float = 0.0,
                  phase: str = "unknown", playbook: str = "unknown") -> dict:
+        aid_v = _scalar_id(alert_id)
         return self.append({
-            "type": "skip", "alert_id": alert_id, "instrument": instrument,
-            "mode": mode, "direction": direction, "score": score,
-            "phase": phase, "playbook": playbook,
+            "type": "skip",
+            "alert_id": aid_v if aid_v is not None else "",
+            "instrument": _text_or_empty(instrument),
+            "mode": _text_or_empty(mode),
+            "direction": _direction_or_zero(direction),
+            "score": _bounded_or_none(score),
+            "phase": _text_or_empty(phase) or "unknown",
+            "playbook": _text_or_empty(playbook) or "unknown",
         })
 
     def log_note(self, text: str, **context) -> dict:
@@ -822,6 +998,7 @@ class TradeJournal:
         are reset too — their folds rebuild from the new file."""
         self._index_ready = False
         self._index_offset = 0
+        self._index_stamp = None
         self._index_dev = None
         self._index_ino = None
         self._index_record_count = 0
@@ -870,30 +1047,44 @@ class TradeJournal:
                 del into["closed"][:len(into["closed"])
                                     - INDEX_CLOSED_CAP]
         if rtype == "open":
-            # The last open by timestamp (the paper /status
-            # "last signal" is max-ts, not last-in-file — the
-            # two agree on append-ordered journals, and max-ts
-            # stays right when they do not).
+            # The last open by REAL timestamp (journal5c):
+            # lexical compare made 10:00+02:00 (08:00Z) beat
+            # 09:00Z, and a junk-ts open could displace a
+            # stamped one.  Parsed order decides; an
+            # unparseable ts sorts as absent, never as newest.
             cur = into["last_open"]
-            # Only str ts compares: a numeric/dict ts from a
-            # corrupt line raised TypeError against the str
-            # incumbent and wedged the index not-ready forever
-            # (journal4a).  Non-str ts sorts as absent.
-            ts = rec.get("ts")
-            cur_ts = cur.get("ts") if cur is not None else None
-            if cur is None or (ts if isinstance(ts, str) else "") > (
-                    cur_ts if isinstance(cur_ts, str) else ""):
+            ts = _parse_ts(rec.get("ts"))
+            cur_ts = _parse_ts(cur.get("ts")) \
+                if cur is not None else None
+            if cur is None or (ts is not None and (
+                    cur_ts is None or ts >= cur_ts)):
                 into["last_open"] = rec
         elif rtype == "evaluation" and rec.get("kind") in (
                 None, "playbook_eval"):
             name = rec.get("playbook")
-            if isinstance(name, str) and name:
-                into["latest_eval"][name] = rec
+            name = _canonical_text(name) if type(name) is str else ""
+            if name:
+                # Latest by real time, not file position: a
+                # replayed older evaluation appended later is
+                # stale evidence, not the latest (journal5c).
+                # Canonical key pools respelled playbooks.
+                cur = into["latest_eval"].get(name)
+                ts = _parse_ts(rec.get("ts"))
+                cur_ts = _parse_ts(cur.get("ts")) \
+                    if cur is not None else None
+                if cur is None or (ts is None and cur_ts is None) \
+                        or (ts is not None and (
+                            cur_ts is None or ts >= cur_ts)):
+                    into["latest_eval"][name] = rec
         for sub in list(self._index_subscribers):
             fn = getattr(sub, "index_record", None)
             if callable(fn):
                 try:
-                    fn(rec)
+                    # Deep copy (journal5c): the subscriber's
+                    # record is not the index's record — a
+                    # mutating subscriber rewrote opens,
+                    # last_record and latest_eval for readers.
+                    fn(copy.deepcopy(rec))
                 except Exception:  # noqa: BLE001, S110 - a
                     # subscriber failure must not break the index
                     pass
@@ -999,9 +1190,19 @@ class TradeJournal:
             return True
         identity = (st.st_dev, st.st_ino)
         with self._index_lock:
+            # Same-size in-place replacement (journal5c): size
+            # and identity alone served the stale fold forever
+            # after a restore rewrote records at identical
+            # length.  A changed mtime/ctime stamp at unchanged
+            # size forces a rebuild; growth is the normal
+            # append and stays incremental.
+            stamp = (st.st_mtime_ns, st.st_ctime_ns)
             fresh = (not self._index_ready
                      or (self._index_dev, self._index_ino) != identity
-                     or st.st_size < self._index_offset)
+                     or st.st_size < self._index_offset
+                     or (st.st_size == self._index_offset
+                         and self._index_stamp is not None
+                         and stamp != self._index_stamp))
             if fresh:
                 self._index_reset_locked()
                 start = 0
@@ -1010,6 +1211,7 @@ class TradeJournal:
             if st.st_size <= start:
                 self._index_ready = True
                 self._index_dev, self._index_ino = identity
+                self._index_stamp = stamp
                 return True
         into: dict = {
             "record_count": 0, "bad_lines": 0,
@@ -1063,6 +1265,7 @@ class TradeJournal:
             self._index_latest_eval = into["latest_eval"]
             self._index_offset = consumed
             self._index_dev, self._index_ino = identity
+            self._index_stamp = (st2.st_mtime_ns, st2.st_ctime_ns)
             self.last_read_bad_lines = into["bad_lines"]
             self._index_ready = True
         return True
@@ -1147,8 +1350,14 @@ def _stats(rows: list[dict]) -> dict:
 
 
 def _label(value, default: str = "unknown") -> str:
-    return value[:256] if isinstance(value, str) and value \
-        else default
+    # Canonical spelling (journal5c): a respelled playbook/
+    # phase/mode pools with the original cell instead of
+    # splitting measured evidence into thin disguised cells.
+    if type(value) is str:
+        text = _canonical_text(value)
+        if text:
+            return text[:256]
+    return default
 
 
 class PerformanceBook:
@@ -1174,7 +1383,7 @@ class PerformanceBook:
             if o is None:
                 continue
             self.rows.append({
-                "alert_id": r.get("alert_id"),
+                "alert_id": _scalar_id(r.get("alert_id")),
                 # Labels are words or honestly unknown: a
                 # list/dict label rode into rows and aggregate
                 # keys as its repr (journal4c).
@@ -1183,9 +1392,8 @@ class PerformanceBook:
                 "mode": _label(o.get("mode")),
                 "source": _label(o.get("source")),
                 "direction": (o.get("direction")
-                              if o.get("direction") in (1, -1)
-                              and not isinstance(
-                                  o.get("direction"), bool)
+                              if type(o.get("direction")) is int
+                              and o.get("direction") in (1, -1)
                               else 0),
                 "score": _to_float(o.get("score")),
                 "r_net": r_or_none(r.get("r_net")),
@@ -1195,6 +1403,7 @@ class PerformanceBook:
             })
         self.duplicate_opens = fold.duplicate_opens
         self.duplicate_closes = fold.duplicate_closes
+        self.time_inverted_closes = fold.time_inverted_closes
 
     def aggregate(self) -> dict:
         groups: dict[str, list[dict]] = {}
@@ -1215,6 +1424,7 @@ class PerformanceBook:
             "skips": len(self.skips),
             "duplicate_opens": self.duplicate_opens,
             "duplicate_closes": self.duplicate_closes,
+            "time_inverted_closes": self.time_inverted_closes,
         }
 
 
@@ -1257,40 +1467,40 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
             # as label 0 / r 0.0 fabricates a losing example
             # the retrain then learns from.
             continue
-        features = o.get("features")
-        features = dict(features) if isinstance(features, dict) \
-            else {}
-        if features:
-            # Absurd-magnitude features read absent (None, the
-            # sanitize_finite convention for NaN), never a
-            # 1e308 training value a retrain learns from.
-            features = {
-                k: (None if isinstance(v, (int, float))
-                    and not isinstance(v, bool)
-                    and (not math.isfinite(float(v))
-                         or abs(float(v)) > 1e15) else v)
-                for k, v in features.items()}
+        raw_features = o.get("features")
+        features = {}
+        if isinstance(raw_features, dict):
+            # Flat exact features only (journal5c): a huge-int
+            # feature crashed the export (OverflowError), a
+            # nested dict/list smuggled 1e308/NaN past the
+            # flat magnitude check, and {1:..,"1":..} plus a
+            # fullwidth respelling wrote duplicate features.
+            # Canonical key, first wins; absurd/nested/lying
+            # values read absent (None), never learned from.
+            for k, v in raw_features.items():
+                if type(k) is int and abs(k) <= 10 ** 18:
+                    key = str(k)
+                elif type(k) is str:
+                    key = _canonical_text(k)
+                else:
+                    continue
+                if not key or key in features:
+                    continue
+                if type(v) is str:
+                    features[key] = _canonical_text(v)[:256]
+                elif type(v) is bool or v is None:
+                    features[key] = v
+                else:
+                    features[key] = _exact_float(v)
         if not features:
-            direction = o.get("direction")
-            score = o.get("score")
             features = {
-                "score": (float(score)
-                          if not isinstance(score, bool)
-                          and isinstance(score, (int, float))
-                          and math.isfinite(float(score))
-                          and abs(float(score)) <= 1e15 else 0.0),
-                "direction": (direction
-                              if direction in (1, -1)
-                              and not isinstance(direction, bool)
-                              else 0),
+                "score": _to_float(o.get("score")),
+                "direction": _direction_or_zero(o.get("direction")),
                 "phase": _label(o.get("phase")),
                 "playbook": _label(o.get("playbook")),
                 "mode": _label(o.get("mode"))}
-        aid = r.get("alert_id")
-        if isinstance(aid, bool) or not (
-                (isinstance(aid, str) and len(aid) <= 200)
-                or (isinstance(aid, int)
-                    and abs(aid) <= 10 ** 18)):
+        aid = _scalar_id(r.get("alert_id"))
+        if type(aid) is float:
             aid = None
         lines.append(json.dumps(sanitize_finite({
             "alert_id": aid, "features": features,

@@ -33,7 +33,9 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import os
+import stat
 import struct
 import threading
 import zlib
@@ -55,13 +57,30 @@ _ZERO_CHAIN = b"\x00" * 32
 # one) must serialize, or each appends at its cached head and
 # the chain forks into permanent corruption.
 _path_locks: dict[str, threading.RLock] = {}
+_inode_locks: dict[tuple[int, int], threading.RLock] = {}
 _path_locks_guard = threading.Lock()
 
 
 def _lock_for_path(path: str) -> threading.RLock:
     key = os.path.realpath(os.path.abspath(path))
+    # Hardlink aliases share an inode but not a realpath: two
+    # spellings took different locks and concurrent appends
+    # forked the chain (journal5a).  Alias by (dev, ino) once
+    # the file exists; the path key covers pre-creation.
+    try:
+        st = os.stat(key)
+        inode = (st.st_dev, st.st_ino)
+    except OSError:
+        inode = None
     with _path_locks_guard:
-        return _path_locks.setdefault(key, threading.RLock())
+        if inode is not None and inode in _inode_locks:
+            lock = _inode_locks[inode]
+            _path_locks.setdefault(key, lock)
+            return lock
+        lock = _path_locks.setdefault(key, threading.RLock())
+        if inode is not None:
+            _inode_locks.setdefault(inode, lock)
+        return lock
 
 
 _U64_MAX = 2 ** 64 - 1
@@ -74,7 +93,9 @@ def _exact_int(value, name: str, maximum: int = _U64_MAX) -> int:
     writer passing the fence by coercion, and a negative or
     >u64 epoch passed the fence then died in struct.pack —
     after validation, as an untyped crash."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    # Exact type: an int subclass with lying __le__/__ge__
+    # passed the range check at 2**70 (journal5a).
+    if type(value) is not int:
         raise TypeError(
             f"{name} must be an exact int, "
             f"got {type(value).__name__}")
@@ -108,9 +129,9 @@ class IdempotencyConflict(JournalError):
 def fencing_token(secret: bytes, epoch: int, term: int, leader_id: str,
                   token_version: int) -> str:
     """HMAC fencing token for one (epoch, term, leader, version)."""
-    if not isinstance(secret, (bytes, bytearray)) or not secret:
+    if type(secret) not in (bytes, bytearray) or not secret:
         raise TypeError("secret must be non-empty bytes")
-    if not isinstance(leader_id, str) or not leader_id:
+    if type(leader_id) is not str or not leader_id:
         raise TypeError("leader_id must be a non-empty str")
     epoch = _exact_int(epoch, "epoch")
     term = _exact_int(term, "term")
@@ -120,26 +141,32 @@ def fencing_token(secret: bytes, epoch: int, term: int, leader_id: str,
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()
 
 
-def _check_str_keys(value, _seen=None) -> None:
-    """JSON object keys are strings: {1: "a"} and {"1": "a"}
-    hashed identically and replayed as each other, and
-    {1: "a", "1": "b"} wrote duplicate wire keys."""
-    if _seen is None:
-        _seen = set()
-    if id(value) in _seen:
-        return
-    if isinstance(value, dict):
-        _seen.add(id(value))
-        for key, sub in value.items():
-            if not isinstance(key, str):
-                raise TypeError(
-                    "payload keys must be str, got "
-                    f"{type(key).__name__}")
-            _check_str_keys(sub, _seen)
-    elif isinstance(value, (list, tuple)):
-        _seen.add(id(value))
-        for sub in value:
-            _check_str_keys(sub, _seen)
+def _check_str_keys(value) -> None:
+    """JSON object keys are exact strings, nesting is bounded.
+
+    {1: "a"} and {"1": "a"} hashed identically and replayed as
+    each other; a str-subclass key with lying __eq__/__hash__
+    collapses distinct keys; unbounded nesting crashed with
+    RecursionError instead of a typed refusal (journal5a)."""
+    seen: set[int] = set()
+    stack = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > 64:
+            raise TypeError("payload nesting too deep")
+        if id(node) in seen:
+            continue
+        if isinstance(node, dict):
+            seen.add(id(node))
+            for key, sub in dict.items(node):
+                if type(key) is not str:
+                    raise TypeError(
+                        "payload keys must be exact str, got "
+                        f"{type(key).__name__}")
+                stack.append((sub, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            seen.add(id(node))
+            stack.extend((sub, depth + 1) for sub in node)
 
 
 def payload_hash(payload: dict) -> str:
@@ -174,21 +201,39 @@ def _parse_payload(raw: bytes) -> dict:
             obj[key] = value
         return obj
 
+    def finite_float(token):
+        # 1e999 overflows to inf WITHOUT parse_constant firing:
+        # a forged frame carried inf data whose sanitized hash
+        # (inf -> None) matched, and verified clean (journal5a).
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite JSON number {token!r}")
+        return value
+
     try:
         payload = json.loads(raw.decode("utf-8-sig"),
                              parse_constant=reject_constant,
+                             parse_float=finite_float,
                              object_pairs_hook=no_duplicates)
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise CorruptionError(f"frame payload is not JSON: {exc}") \
             from exc
     if not isinstance(payload, dict) \
             or not isinstance(payload.get("data"), dict):
         raise CorruptionError("frame payload has no data dict")
-    if payload.get("payload_hash") != payload_hash(payload["data"]):
+    if set(payload) - {"data", "payload_hash", "idempotency_key"}:
+        # Unsigned extra fields rode a forged frame clean.
+        raise CorruptionError("frame payload has extra fields")
+    try:
+        actual_hash = payload_hash(payload["data"])
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise CorruptionError(
+            f"frame payload unhashable: {exc}") from exc
+    if payload.get("payload_hash") != actual_hash:
         raise CorruptionError(
             "frame payload_hash does not match its data")
     key = payload.get("idempotency_key")
-    if key is not None and not (isinstance(key, str) and key):
+    if key is not None and not (type(key) is str and key):
         raise CorruptionError(
             "frame idempotency_key is not a non-empty str")
     return payload
@@ -272,12 +317,12 @@ class FencedAuthority:
                  token_version: int, secret: bytes):
         self.epoch = _exact_int(epoch, "epoch")
         self.term = _exact_int(term, "term")
-        if not isinstance(leader_id, str) or not leader_id:
+        if type(leader_id) is not str or not leader_id:
             raise TypeError("leader_id must be a non-empty str")
         self.leader_id = leader_id
         self.token_version = _exact_int(token_version,
                                         "token_version", _U32_MAX)
-        if not isinstance(secret, (bytes, bytearray)) or not secret:
+        if type(secret) not in (bytes, bytearray) or not secret:
             raise TypeError("secret must be non-empty bytes")
         self.secret = bytes(secret)
 
@@ -304,14 +349,15 @@ class FencedAuthority:
             # Range junk is a fence refusal; type junk keeps
             # the historical TypeError contract.
             raise FencingError(str(exc)) from exc
-        if not isinstance(self.leader_id, str) \
+        if type(self.leader_id) is not str \
                 or not self.leader_id \
-                or not isinstance(self.secret,
-                                  (bytes, bytearray)) \
+                or type(self.secret) not in (bytes, bytearray) \
                 or not self.secret:
             raise FencingError("authority is corrupt")
-        if not isinstance(leader_id, str):
-            raise FencingError("leader_id must be a str")
+        if type(leader_id) is not str:
+            # A str subclass with lying __eq__ read as the
+            # leader while naming someone else (journal5a).
+            raise FencingError("leader_id must be an exact str")
         if term < cur_term or epoch < cur_epoch:
             raise FencingError(
                 f"stale epoch/term: got epoch={epoch} term={term}, "
@@ -325,7 +371,8 @@ class FencedAuthority:
                 f"stale token_version: {token_version} < {cur_version}")
         expected = fencing_token(self.secret, epoch, term,
                                  leader_id, token_version)
-        if not hmac.compare_digest(str(token), expected):
+        if type(token) is not str or not hmac.compare_digest(
+                token, expected):
             raise FencingError("fencing token HMAC mismatch")
 
 
@@ -359,6 +406,11 @@ class DeterministicJournal:
         if not os.path.exists(self.path):
             self._fingerprint = None
             return
+        if not stat.S_ISREG(os.stat(self.path).st_mode):
+            # FIFO/device at the journal path hung the open
+            # forever instead of failing closed (journal5a).
+            raise CorruptionError(
+                f"journal path is not a regular file: {self.path}")
         with open(self.path, "rb") as fh:
             buf = fh.read()
         offset = 0
@@ -469,7 +521,7 @@ class DeterministicJournal:
     def idempotency_lookup(self, key: str):
         """Committed-only lookup: None, or the committed record."""
         with _lock_for_path(self.path):
-            if not isinstance(key, str):
+            if type(key) is not str:
                 return None
             rec = self._idempotency.get(key)
             return copy.deepcopy(rec) if rec is not None else None
@@ -480,7 +532,7 @@ class DeterministicJournal:
         action: "new" | "replay" | "conflict".  Conflict raises
         :class:`IdempotencyConflict` (409).
         """
-        if not isinstance(key, str) or not key:
+        if type(key) is not str or not key:
             raise TypeError("idempotency key must be a non-empty str")
         # win5b: public callers raced append's dict mutation;
         # the path lock is an RLock, append's internal call
@@ -492,7 +544,7 @@ class DeterministicJournal:
         rec = self._idempotency.get(key)
         if rec is None:
             return "new", None
-        if isinstance(phash, str) and rec["payload_hash"] == phash:
+        if type(phash) is str and rec["payload_hash"] == phash:
             return "replay", copy.deepcopy(rec)
         raise IdempotencyConflict(key, rec["seq"])
 
@@ -537,7 +589,7 @@ class DeterministicJournal:
             item = {**item, "data": sanitize_finite(item["data"])}
             items[_idx] = item
             key = item.get("idempotency_key")
-            if key is not None and not (isinstance(key, str) and key):
+            if key is not None and not (type(key) is str and key):
                 raise TypeError(
                     "idempotency_key must be a non-empty str or None")
         with _lock_for_path(self.path), self._lock:
@@ -635,6 +687,11 @@ class DeterministicJournal:
                 existed = os.path.exists(self.path)
                 size_before = (os.path.getsize(self.path)
                                if existed else 0)
+                if existed and not stat.S_ISREG(
+                        os.stat(self.path).st_mode):
+                    raise CorruptionError(
+                        "journal path is not a regular file: "
+                        f"{self.path}")
                 try:
                     with open(self.path, "ab") as fh:
                         for blob in blobs:
@@ -709,13 +766,22 @@ class DeterministicJournal:
         if fingerprint == self._fingerprint:
             return
         old_head, old_chain = self.head, self._head_chain
+        snapshot = (self._frames, self._head_chain,
+                    self._idempotency, self._file_size,
+                    self._fingerprint)
         self._load()  # truncates only a torn tail; raises on rot
-        if self.head < old_head or (
-                self.head == old_head
-                and self._head_chain != old_chain):
+        if self.head < old_head or (old_head and (
+                self._frames[old_head - 1]["chain"] != old_chain)):
+            # A LONGER forged chain swapped in was adopted
+            # wholesale: only regression / same-head divergence
+            # were poison.  The prefix at the old head must be
+            # the chain this handle committed (journal5a).
+            diverged_head = self.head
+            (self._frames, self._head_chain, self._idempotency,
+             self._file_size, self._fingerprint) = snapshot
             self._poisoned = (
                 f"journal head regressed/diverged externally: "
-                f"{old_head} -> {self.head}")
+                f"{old_head} -> {diverged_head}")
             raise CorruptionError(self._poisoned)
 
     # ---------------------------------------------------------- verify / replay
@@ -778,5 +844,5 @@ class DeterministicJournal:
             return disk_head >= self.head and not (
                 disk_head == self.head and self.head
                 and prev != self._head_chain)
-        except (CorruptionError, OSError):
+        except (CorruptionError, OSError, RecursionError):
             return False

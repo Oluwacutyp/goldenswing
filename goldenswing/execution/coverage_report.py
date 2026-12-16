@@ -225,6 +225,14 @@ def classify_gap(config: dict, situation: dict | None
             "activity.news_blackout is true in the latest "
             "situation — the desk stands aside around the "
             "news by its own rule")
+    if not _config_tfs(config):
+        # No timeframe named: readiness was never read, so
+        # the basis must not claim the timeframes are ready.
+        return CLASS_UNWATCHED, (
+            "the configuration names no timeframe, so no "
+            "readiness/missing fact can explain the absence "
+            "and no news blackout is reported — unwatched "
+            "until a readable configuration adjudicates it")
     return CLASS_UNWATCHED, (
         "no stand-aside fact in the latest situation "
         "(data gate not halted, the configuration's "
@@ -270,7 +278,8 @@ def _snapshot(state: dict, *, situation: dict | None,
         open_rows.append({
             "config_key": key,
             "label": ep.get("label"),
-            "configuration": ep.get("configuration"),
+            "configuration": copy.deepcopy(
+                ep.get("configuration")),
             "first_seen_ts": ep.get("first_seen_ts"),
             "fired_ts": ep.get("fired_ts"),
             "age_hours": _age_hours(
@@ -299,7 +308,7 @@ def _snapshot(state: dict, *, situation: dict | None,
         configs = deduped
         for config in configs:
             covering = sorted({
-                str(sc.get("family") or "?")
+                _line(sc.get("family") or "?", 128) or "?"
                 for sc in live
                 if _covered(config, [sc])})
             covered = bool(covering)
@@ -315,18 +324,24 @@ def _snapshot(state: dict, *, situation: dict | None,
             "uncovered": len(configs) - covered_n,
             "rows": rows,
             "live_families": sorted({
-                str(sc.get("family") or "?") for sc in live}),
+                _line(sc.get("family") or "?", 128) or "?"
+                for sc in live}),
         }
     return {
         "classification_basis": _CLASSIFICATION_BASIS,
         "coverage": coverage,
         "open_gaps": open_rows,
         "open_by_class": counts,
-        "episodes_total": _count(state.get("episodes_total")),
-        "closed_total": _count(state.get("closed_total")),
+        # Junk/negative totals are unknown (None), never a
+        # clamped fabricated 0; only the three real classes.
+        "episodes_total": _count_or_none(
+            state.get("episodes_total")),
+        "closed_total": _count_or_none(
+            state.get("closed_total")),
         "closed_by_class": {
-            str(k): _count(v) for k, v in
-            _dict(state.get("closed_by_class")).items()},
+            k: _count_or_none(v) for k, v in
+            _dict(state.get("closed_by_class")).items()
+            if k in counts},
     }
 
 
@@ -381,13 +396,23 @@ def cycle(*, state: dict, records: list[dict], now=None,
                 or row.get("type") != "coverage_gap":
             continue
         key = row.get("config_key")
-        key = key if isinstance(key, str) else "" 
+        # Respelled whitespace is one configuration, not a
+        # phantom second episode beside the first.
+        key = " ".join(key.split()) \
+            if isinstance(key, str) else ""
         if not key:
             continue
         existing = episodes.get(key)
         if isinstance(existing, dict) \
                 and existing.get("status") == "open":
             continue  # one open episode per configuration
+        if isinstance(existing, dict) \
+                and existing.get("status") == "closed" \
+                and str(existing.get("fired_ts")) \
+                == str(row.get("ts")) \
+                and str(existing.get("first_seen_ts")) \
+                == str(row.get("first_seen_ts")):
+            continue  # exact re-emit, not a resurrection
         config = copy.deepcopy(_dict(row.get("configuration")))
         classification, basis = (
             classify_gap(config, situation)
@@ -413,7 +438,7 @@ def cycle(*, state: dict, records: list[dict], now=None,
 
     # --- adjudicate open episodes against the latest read.
     if situation is not None:
-        present = {config["key"]: config
+        present = {" ".join(config["key"].split()): config
                    for config in _configurations(situation)}
         for key, ep in list(episodes.items()):
             if not isinstance(ep, dict) or ep.get("status") != "open":
@@ -455,10 +480,14 @@ def cycle(*, state: dict, records: list[dict], now=None,
     if snap == state.get("last_journaled"):
         return None
     state["cycles"] = _count(state.get("cycles")) + 1
-    state["last_journaled"] = snap
+    # Copies, never aliases: a caller mutating the returned
+    # record must not rewrite the standing snapshot or the
+    # journaled comparison baseline.
+    state["last_journaled"] = copy.deepcopy(snap)
     return {
         "type": RECORD_TYPE, "bar": bar, "run_id": run_id,
-        "window": window, **snap,
+        "window": copy.deepcopy(window),
+        **copy.deepcopy(snap),
         "note": (
             "Standing coverage account (AMENDMENTS-1 §A6 "
             "consumed): the book's configurations, which "
@@ -531,6 +560,12 @@ def render_lines(state: dict) -> list[str]:
             lines.append(
                 "coverage (Pass 9): covered count unknown "
                 "(inconsistent coverage snapshot)")
+        elif total == 0:
+            # Empty evidence is unmeasured, never a clean
+            # "0 of 0 covered · 0 uncovered" pass.
+            lines.append(
+                "coverage (Pass 9): coverage unmeasured "
+                "(no configurations in the situation read)")
         else:
             lines.append(
                 f"coverage (Pass 9): {cov} "
@@ -549,8 +584,19 @@ def render_lines(state: dict) -> list[str]:
             "— those windows were not read, never guessed")
     counts = _dict(snap.get("open_by_class"))
     _gaps = snap.get("open_gaps")
-    gaps = [g for g in _gaps if isinstance(g, dict)] \
-        if isinstance(_gaps, (list, tuple)) else []
+    gaps = []
+    _seen_gap_keys = set()
+    for g in _gaps if isinstance(_gaps, (list, tuple)) else []:
+        if not isinstance(g, dict):
+            continue
+        gkey = g.get("config_key")
+        gkey = " ".join(gkey.split()) \
+            if isinstance(gkey, str) else None
+        if gkey is not None:
+            if gkey in _seen_gap_keys:
+                continue  # forged duplicate row: one gap
+            _seen_gap_keys.add(gkey)
+        gaps.append(g)
     by_class = [_count_or_none(counts.get(k)) for k in (
         CLASS_UNWATCHED, CLASS_DELIBERATE_DATA,
         CLASS_DELIBERATE_NEWS)]
@@ -622,16 +668,24 @@ def _response_line(response: dict) -> str:
     rate_ok = isinstance(hit_rate, (int, float)) \
         and not isinstance(hit_rate, bool) \
         and math.isfinite(hit_rate) and 0.0 <= hit_rate <= 1.0 \
-        and hits is not None and hits <= evaluated
+        and hits is not None and hits <= evaluated \
+        and abs(hit_rate - hits / evaluated) <= 0.0051
     rate_txt = f"{hit_rate:.2f}" if rate_ok else "n/a"
-    def _atr(v):
-        return f"{v:.2f}" if isinstance(v, (int, float)) \
-            and not isinstance(v, bool) \
-            and math.isfinite(v) and abs(v) <= 1e6 else "n/a"
+    def _atr(v, sign=0):
+        if not (isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v) and abs(v) <= 1e6):
+            return "n/a"
+        # Favourable excursion cannot average negative,
+        # adverse cannot average positive.
+        if sign > 0 and v < -0.001 or sign < 0 and v > 0.001:
+            return "n/a"
+        return f"{v:.2f}"
     return (f"detector {key}: "
             f"{hits if hits is not None and hits <= evaluated else 'unknown'}/{evaluated} "
             f"hit (rate {rate_txt}) · mean "
-            f"{_atr(evaluation.get('mean_favourable_atr'))} ATR "
-            "favourable, "
-            f"{_atr(evaluation.get('mean_adverse_atr'))} ATR adverse "
+            f"{_atr(evaluation.get('mean_favourable_atr'), 1)} "
+            "ATR favourable, "
+            f"{_atr(evaluation.get('mean_adverse_atr'), -1)} "
+            "ATR adverse "
             f"over {evaluated} episodes")

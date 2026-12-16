@@ -30,6 +30,7 @@ import contextlib
 import ctypes
 import math
 import os
+import re
 import threading
 import time
 
@@ -46,6 +47,34 @@ _TIGHT_RSS_FRACTION = 0.80
 
 # ------------------------------------------------------------- own process
 
+#: A byte count beyond this is a corrupt reading, not memory.
+_MAX_BYTES = 2 ** 63 - 1
+
+
+def _clean_bytes(value) -> int:
+    """A memory reading as a sane byte count (0 = unknown):
+    exact int/float only, finite, non-negative, bounded.
+    Negative/huge/lying-subclass readings are unknown, never
+    printed as "-0 MB" or a 10**30 MB RSS (journal5c)."""
+    if type(value) is int:
+        return value if 0 <= value <= _MAX_BYTES else 0
+    if type(value) is float and math.isfinite(value) \
+            and 0 <= value <= _MAX_BYTES:
+        return int(value)
+    return 0
+
+
+def _parse_kb_line(line: str) -> int | None:
+    """'VmRSS:\t 1234 kB' -> bytes, else None.  Negative,
+    unit-mismatched or absurd values are corrupt, not data."""
+    parts = line.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        return None
+    if len(parts) > 2 and parts[2] != "kB":
+        return None
+    return _clean_bytes(int(parts[1]) * 1024) or None
+
+
 def rss_bytes() -> int:
     """This process's resident set size, bytes (0 = unknown)."""
     if os.name == "nt":
@@ -58,9 +87,10 @@ def _rss_proc_status() -> int:
         with open("/proc/self/status", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("VmRSS:"):
-                    parts = line.split()
-                    return int(parts[1]) * 1024
-    except (OSError, ValueError, IndexError):
+                    # First occurrence is the fact; a duplicate
+                    # later line cannot rewrite it.
+                    return _parse_kb_line(line) or 0
+    except OSError:
         pass
     return 0
 
@@ -86,7 +116,7 @@ def _rss_windows() -> int:
         counters.cb = ctypes.sizeof(counters)
         if psapi.GetProcessMemoryInfo(proc, ctypes.byref(counters),
                                       counters.cb):
-            return int(counters.WorkingSetSize)
+            return _clean_bytes(counters.WorkingSetSize)
     return 0
 
 
@@ -98,10 +128,12 @@ def peak_rss_bytes() -> int:
         return 0
     try:
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if type(peak) is not int or peak < 0:
+            return 0
         # Linux reports KB, macOS reports bytes.
         if os.uname().sysname == "Darwin":
-            return int(peak)
-        return int(peak) * 1024
+            return _clean_bytes(peak)
+        return _clean_bytes(peak * 1024)
     except Exception:  # noqa: BLE001 - best-effort probe
         return 0
 
@@ -127,7 +159,7 @@ def _peak_rss_windows() -> int:
         counters.cb = ctypes.sizeof(counters)
         if psapi.GetProcessMemoryInfo(proc, ctypes.byref(counters),
                                       counters.cb):
-            return int(counters.PeakWorkingSetSize)
+            return _clean_bytes(counters.PeakWorkingSetSize)
     return 0
 
 
@@ -145,11 +177,14 @@ def _system_memory_meminfo() -> tuple[int, int]:
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
             for line in fh:
-                if line.startswith("MemTotal:"):
-                    total = int(line.split()[1]) * 1024
-                elif line.startswith("MemAvailable:"):
-                    available = int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
+                # First occurrence wins (journal5c): a duplicate
+                # MemTotal line cannot rewrite the total.
+                if line.startswith("MemTotal:") and not total:
+                    total = _parse_kb_line(line) or 0
+                elif line.startswith("MemAvailable:") \
+                        and not available:
+                    available = _parse_kb_line(line) or 0
+    except OSError:
         pass
     return total, available
 
@@ -171,39 +206,84 @@ def _system_memory_windows() -> tuple[int, int]:
         status.dwLength = ctypes.sizeof(status)
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(
                 ctypes.byref(status)):
-            return (int(status.ullTotalPhys),
-                    int(status.ullAvailPhys))
+            return (_clean_bytes(status.ullTotalPhys),
+                    _clean_bytes(status.ullAvailPhys))
     return 0, 0
 
 
 # ------------------------------------------------------------ lines + verdict
 
-def _mb(n: int) -> str:
-    return f"{n / (1024 * 1024):.0f}"
+def _mb(n) -> str:
+    return f"{_clean_bytes(n) / (1024 * 1024):.0f}"
+
+
+def _snapshot() -> tuple[int, int, int, int]:
+    """(rss, peak, total, avail), mutually consistent and
+    sanitized (journal5c): corrupt readings read unknown,
+    avail never exceeds total, peak never below a known RSS.
+    One snapshot per verdict — the line and the TIGHT call
+    must describe the same instant, not three probe races."""
+    rss = _clean_bytes(rss_bytes())
+    peak = max(_clean_bytes(peak_rss_bytes()), rss)
+    total, avail = system_memory()
+    total = _clean_bytes(total)
+    avail = _clean_bytes(avail)
+    if total <= 0:
+        avail = 0
+    elif avail > total:
+        avail = total
+    return rss, peak, total, avail
+
+
+def _line_from(rss, peak, total, avail, tag: str = "") -> str:
+    line = (f"MT5 memory: RSS {_mb(rss)} MB (peak {_mb(peak)} MB), "
+            f"system {_mb(total)} MB total / {_mb(avail)} MB free")
+    # Single-line tag only: a newline in the tag forged a
+    # second "MT5 memory: TIGHT" log line (journal5c).
+    clean_tag = " ".join(str(tag).split())[:64] \
+        if tag is not None else ""
+    if clean_tag:
+        line += f" [{clean_tag}]"
+    return line
 
 
 def memory_line(tag: str = "") -> str:
     """One plain line: RSS, peak, system total/free."""
-    rss = rss_bytes()
-    peak = peak_rss_bytes()
-    total, avail = system_memory()
-    line = (f"MT5 memory: RSS {_mb(rss)} MB (peak {_mb(peak)} MB), "
-            f"system {_mb(total)} MB total / {_mb(avail)} MB free")
-    if tag:
-        line += f" [{tag}]"
-    return line
+    return _line_from(*_snapshot(), tag=tag)
+
+
+def _tight_from(rss, total, avail) -> bool:
+    if total <= 0:
+        return False
+    if avail <= total * _TIGHT_FREE_FRACTION:
+        return True
+    return rss > 0 and rss > total * _TIGHT_RSS_FRACTION
 
 
 def memory_tight() -> bool:
     """True when memory is tight: free system memory below 15%
     of total, or this process's RSS above 80% of total."""
-    total, avail = system_memory()
-    if total <= 0:
-        return False
-    if avail <= total * _TIGHT_FREE_FRACTION:
-        return True
-    rss = rss_bytes()
-    return rss > 0 and rss > total * _TIGHT_RSS_FRACTION
+    rss, _peak, total, avail = _snapshot()
+    return _tight_from(rss, total, avail)
+
+
+def _clean_interval(value) -> float:
+    """A watch interval in [1, 86400]s.  Junk interval
+    (win5b/c): inf waited forever (watch silently dead),
+    "300"/None/huge-int crashed construction; a mutated
+    NaN/negative interval made Event.wait return False
+    instantly and the watch busy-looped (journal5c)."""
+    if type(value) is str:
+        text = value.strip()
+        if not re.fullmatch(r"\d+(\.\d+)?", text):
+            return 300.0
+        value = float(text)
+    if type(value) not in (int, float):
+        return 300.0
+    interval = float(value)
+    if not math.isfinite(interval) or interval <= 0:
+        return 300.0
+    return min(86_400.0, max(1.0, interval))
 
 
 class MemoryWatch:
@@ -212,21 +292,17 @@ class MemoryWatch:
     per minute). Best-effort: never raises, never blocks exit."""
 
     def __init__(self, log_fn=None, interval_s: float = 300.0):
-        self._log = log_fn or (lambda line: print(line, flush=True))
-        # Junk interval (win5b/c): inf waited forever (watch
-        # silently dead), "300"/None/huge-int crashed construction.
-        try:
-            interval = float(interval_s)
-        except (TypeError, ValueError, OverflowError):
-            interval = 300.0
-        if isinstance(interval_s, bool) \
-                or not math.isfinite(interval) or interval <= 0:
-            interval = 300.0
-        self._interval = min(86_400.0, max(1.0, interval))
+        # A non-callable log_fn is a dead watch that still
+        # looks started; fall back to printing (journal5c).
+        self._log = log_fn if callable(log_fn) \
+            else (lambda line: print(line, flush=True))
+        self._interval = _clean_interval(interval_s)
         self._check_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_tight_log = 0.0
+        # None, not 0.0: monotonic near zero at fresh boot
+        # throttled the FIRST TIGHT warning away (journal5c).
+        self._last_tight_log = None
         self._state_lock = threading.Lock()
 
     def check_once(self) -> None:
@@ -236,20 +312,22 @@ class MemoryWatch:
         # callback simultaneously with the old thread's final
         # check (interleaved/duplicated lines).
         with self._check_lock, contextlib.suppress(Exception):
-            self._log(memory_line())
-            if memory_tight():
+            rss, peak, total, avail = _snapshot()
+            self._log(_line_from(rss, peak, total, avail))
+            if _tight_from(rss, total, avail):
                 now = time.monotonic()
                 with self._state_lock:
-                    due = now - self._last_tight_log >= 60.0
+                    last = self._last_tight_log
+                    due = last is None or now < last \
+                        or now - last >= 60.0
                     if due:
                         self._last_tight_log = now
                 if due:
-                    total, avail = system_memory()
                     self._log(
                         f"MT5 memory: TIGHT — only "
                         f"{_mb(avail)} MB free of "
                         f"{_mb(total)} MB total; RSS "
-                        f"{_mb(rss_bytes())} MB — the box is close "
+                        f"{_mb(rss)} MB — the box is close "
                         f"to killing a process (OOM)")
 
     def start(self) -> MemoryWatch:
@@ -278,7 +356,12 @@ class MemoryWatch:
 
     def _run(self, stop: threading.Event | None = None) -> None:
         stop = stop if stop is not None else self._stop
-        while not stop.wait(self._interval):
+        while True:
+            # Revalidate every wait: a mutated junk interval
+            # must not busy-loop or sleep forever (journal5c).
+            self._interval = _clean_interval(self._interval)
+            if stop.wait(self._interval):
+                return
             self.check_once()
 
     def stop(self) -> None:
