@@ -161,6 +161,10 @@ def _split_table(title: str, split) -> str:
     def _row(k, v):
         exp = _expectancy(v.get("expectancy"))
         win = _rate(v.get("win_rate"))
+        _closed = _count_or_none(v.get("closed"))
+        if win is not None and _closed and abs(
+                win * _closed - round(win * _closed)) > 0.02 + _closed * 0.0005:
+            win = None  # 50% of 3 is 1.5 wins: impossible
         if exp is not None and win is not None and (
                 (win == 0.0 and exp > 0)
                 or (win == 1.0 and exp < 0)):
@@ -274,6 +278,11 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         contradictions.append(
             "participation without its counts")
     win_rate = _rate(stats.get("win_rate"))
+    if win_rate is not None and closed and abs(
+            win_rate * closed - round(win_rate * closed)) > 0.02 + closed * 0.0005:
+        contradictions.append(
+            "win rate is not reachable from the closed count")
+        win_rate = None
     if closed and win_rate is not None and exp is not None and (
             (win_rate == 0.0 and exp > 0)
             or (win_rate == 1.0 and exp < 0)):
@@ -400,6 +409,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                 continue
             _e = _expectancy(_v.get("expectancy"))
             _w = _rate(_v.get("win_rate"))
+            _c = _count_or_none(_v.get("closed"))
+            if _w is not None and _c and abs(
+                    _w * _c - round(_w * _c)) > 0.02 + _c * 0.0005:
+                _w = None
             if _e is not None and _w is not None and (
                     (_w == 0.0 and _e > 0)
                     or (_w == 1.0 and _e < 0)):

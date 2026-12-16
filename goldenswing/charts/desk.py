@@ -156,7 +156,14 @@ def ticker_line(ticker: dict) -> str:
             _cand = "".join(
                 c for c in _tok[0][:24]
                 if c.isascii() and (c.isalnum() or c in "._/-"))
-            if _cand and any(c.isalpha() for c in _cand):
+            # A symbol spelling a freshness claim (LIVE/OPEN/…)
+            # forges the strip's verdict; it stays unnamed.
+            _parts = [p for p in _cand.upper().replace(
+                "_", "-").replace(".", "-").replace("/", "-"
+                ).split("-") if p]
+            if _cand and any(c.isalpha() for c in _cand) and not (
+                    set(_parts) & {"LIVE", "OPEN", "CLOSED",
+                                   "STALE", "FRESH"}):
                 symbol = _cand
     price = _fin(ticker.get("price"))
     if price is not None and not 0 < price <= _MAX_TICKER_PRICE:
@@ -207,7 +214,8 @@ def ticker_line(ticker: dict) -> str:
                 status = "feed fetch failed"
             elif _clean.startswith("measured (") \
                     and _clean.endswith(" bars)") \
-                    and _clean[10:-6].isdigit():
+                    and _clean[10:-6].isdigit() \
+                    and 0 < int(_clean[10:-6]) <= 1000000:
                 status = _clean
         parts.append("DXY — " + status)
     _sess = ticker.get("session")
@@ -450,9 +458,11 @@ def _render_desk_card_mpl(stats: dict, _model=None) -> bytes:
             ha="left", va="center")
 
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=_DPI, facecolor=_BG,
-                metadata={"Software": "GoldenSwing charts"})
-    _mpl().close(fig)
+    try:
+        fig.savefig(buf, format="png", dpi=_DPI, facecolor=_BG,
+                    metadata={"Software": "GoldenSwing charts"})
+    finally:
+        _mpl().close(fig)  # a failed save must not leak figures
     return buf.getvalue()
 
 

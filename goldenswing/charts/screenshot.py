@@ -95,31 +95,36 @@ def stamp_png_text(png: bytes, fields: dict) -> bytes:
     Pure-python chunk surgery — works on any PNG (browser
     screenshots and matplotlib output alike). A non-PNG input, a
     corrupt IHDR (length/CRC), or a junk fields dict is returned
-    untouched. Keys/values are NUL-stripped and size-capped: a
-    NUL in a key would forge the key/value split, and an
-    unbounded value bloats every alert PNG."""
+    untouched. Only exact str/int/float fields ride along (a
+    subclass can lie through iteration/repr), keys/values are
+    control-stripped and sliced BEFORE cleaning so a huge value
+    costs O(cap), and a NUL in a key can never forge the
+    key/value split."""
     insert_at = _valid_png_head(png)
     if insert_at is None or not _complete_png(png) \
-            or not isinstance(fields, dict):
+            or type(fields) is not dict:
         return png
     chunks = b""
     for key, value in list(fields.items())[:_MAX_TEXT_FIELDS]:
-        if not isinstance(key, str):
+        if type(key) is not str:
             continue
         clean_key = "".join(
-            ch for ch in key if 32 <= ord(ch) < 127).strip()[:64]
+            ch for ch in key[:128] if 32 <= ord(ch) < 127).strip()[:64]
         if not clean_key:
             continue
-        if isinstance(value, bool) or not isinstance(
-                value, (str, int, float)):
+        if type(value) is str:
+            text = value[:_MAX_TEXT_VALUE]
+        elif type(value) is int and abs(value) < 10 ** 15:
+            text = str(value)
+        elif type(value) is float and math.isfinite(value) \
+                and abs(value) < 10 ** 15:
+            text = repr(value)
+        else:
             continue
-        if isinstance(value, float) and not math.isfinite(value):
-            continue
-        text = value if isinstance(value, str) else (
-            str(value) if abs(value) < 10 ** 15 else "")
+        text = "".join(ch if 32 <= ord(ch) != 127 else " "
+                       for ch in text).strip()
         if not text:
             continue
-        text = text.replace("\x00", "")[:_MAX_TEXT_VALUE]
         # tEXt is latin-1; a non-latin-1 value (emoji in a
         # rung label) must degrade, not drop provenance.
         data = (clean_key.encode("latin-1", "replace")
@@ -139,9 +144,12 @@ def read_png_text(png: bytes) -> dict:
 
     A chunk with a bad CRC or a length running past the file is
     not provenance — it is skipped/rejected, never read back as
-    a stamp the chart supposedly carries."""
+    a stamp the chart supposedly carries. Oversize tEXt chunks
+    are never copied out of the file, and only printable-ASCII
+    keys with control-free values are provenance."""
     out: dict = {}
-    if not _complete_png(png):
+    if type(png) not in (bytes, bytearray) \
+            or len(png) > 64_000_000 or not _complete_png(png):
         return out
     pos = 8
     while pos + 12 <= len(png) and len(out) < 256:
@@ -149,18 +157,23 @@ def read_png_text(png: bytes) -> dict:
         ctype = bytes(png[pos + 4:pos + 8])
         if length > len(png) - pos - 12:
             break
-        data = bytes(png[pos + 8:pos + 8 + length])
-        crc = struct.unpack(
-            ">I", png[pos + 8 + length:pos + 12 + length])[0]
-        if zlib.crc32(ctype + data) & 0xFFFFFFFF == crc \
-                and ctype == b"tEXt" and b"\x00" in data:
-            key, _, value = data.partition(b"\x00")
-            if key and len(key) <= 256 \
-                    and len(value) <= 65536:
-                # First stamp wins: a later forged tEXt appended
-                # to the file must not override provenance.
-                out.setdefault(key.decode("latin-1"),
-                               value.decode("latin-1"))
+        if ctype == b"tEXt" and length <= 65792:
+            data = bytes(png[pos + 8:pos + 8 + length])
+            crc = struct.unpack(
+                ">I", png[pos + 8 + length:pos + 12 + length])[0]
+            if zlib.crc32(ctype + data) & 0xFFFFFFFF == crc \
+                    and b"\x00" in data:
+                key, _, value = data.partition(b"\x00")
+                if key and len(key) <= 256 \
+                        and len(value) <= 65536 \
+                        and all(32 <= b < 127 for b in key) \
+                        and all(b >= 32 and b != 127
+                                for b in value):
+                    # First stamp wins: a later forged tEXt
+                    # appended to the file must not override
+                    # provenance.
+                    out.setdefault(key.decode("latin-1"),
+                                   value.decode("latin-1"))
         pos += 12 + length
         if ctype == b"IEND":
             break
@@ -191,11 +204,21 @@ def _provisioned_candidates() -> list:
     return out
 
 
+def _no_symlink_file(path) -> bool:
+    """A real file reached without any symlink component: a
+    planted link (final component OR a parent directory)
+    pointing at an arbitrary executable is not a browser."""
+    try:
+        p = Path(path)
+        return p.is_file() and p.resolve() == p.absolute()
+    except (OSError, RuntimeError):
+        return False
+
+
 def find_browser() -> tuple | None:
     """(exe_path, rung) — rung "system" or "provisioned"."""
     override = os.environ.get("GS_CHART_BROWSER")
-    if override and Path(override).is_file() \
-            and not Path(override).is_symlink():
+    if override and _no_symlink_file(override):
         return override, "system"
     for name in _SYSTEM_NAMES:
         path = shutil.which(name)
@@ -207,7 +230,7 @@ def find_browser() -> tuple | None:
     for path in _provisioned_candidates():
         # A planted symlink in a tools/cache dir pointing at an
         # arbitrary executable is not a provisioned browser.
-        if Path(path).is_file() and not Path(path).is_symlink():
+        if _no_symlink_file(path):
             return path, "provisioned"
     return None
 
@@ -237,13 +260,12 @@ def screenshot_html(html: str, *, width: int, height: int,
     or 10**9 width is not a screenshot request.
     """
     def _dim(v):
-        return isinstance(v, int) and not isinstance(v, bool) \
-            and 16 <= v <= 8192
+        return type(v) is int and 16 <= v <= 8192
     if not _dim(width) or not _dim(height) \
-            or not isinstance(html, str) or len(html) > 20_000_000:
+            or type(html) is not str or len(html) > 20_000_000:
         return None
-    if isinstance(timeout, bool) \
-            or not isinstance(timeout, (int, float)) \
+    if type(timeout) not in (int, float) \
+            or not math.isfinite(timeout) \
             or not 0 < timeout <= 600:
         return None
     found = ensure_browser()
@@ -277,6 +299,10 @@ def screenshot_html(html: str, *, width: int, height: int,
         if not out.is_file():
             return None
         png = out.read_bytes()
-        if not png.startswith(PNG_SIGNATURE):
+        # The shot must be a complete PNG at the exact geometry
+        # requested: a truncated file or a wrong-size render is
+        # not the chart rung it would be stamped as.
+        if not _complete_png(png) or len(png) < 24 \
+                or struct.unpack(">II", png[16:24]) != (width, height):
             return None
         return png, f"{kind}:{Path(exe).name}"

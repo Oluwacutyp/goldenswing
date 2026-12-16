@@ -149,7 +149,7 @@ function setTheme(name){PAL=PALETTES[name];UP=PAL.UP;DN=PAL.DN;GOLD=PAL.GOLD;TXT
   document.body.dataset.theme=name;
   document.getElementById('theme-btn').textContent=name==='dark'?'Light theme':'Dark theme';draw();}
 let tf='H1',bars=[],sessions=[],studies=null,status=null,structure=null,mtf=null;
-let start=0,end=0,hover=-1,dragX=null,before=null,xDiv=1,loadSeq=0;
+let start=0,end=0,hover=-1,dragX=null,before=null,xDiv=1,loadSeq=0,pollSeq=0;
 async function fetchT(url,opts){const ctl=new AbortController();
   const timer=setTimeout(()=>ctl.abort(),10000);
   try{return await fetch(url,Object.assign({},opts,{signal:ctl.signal}));}
@@ -184,7 +184,8 @@ function yRange(bs,lo,hi){let mn=Infinity,mx=-Infinity;
     if(structure.session_range&&structure.session_range.prior)extra.push(structure.session_range.prior.top,structure.session_range.prior.bottom);
     if(structure.expected_path)extra.push(structure.expected_path.target_price);}
   extra.forEach(v=>{if(fin(v)&&v>=mn-1.6*span&&v<=mx+1.6*span){mn=Math.min(mn,v);mx=Math.max(mx,v)}});
-  const pad=0.07*(mx-mn);return [mn-pad,mx+pad];}
+  const pad=Math.max(0.07*(mx-mn),Math.abs(mx)*0.001,0.5);
+  return [mn-pad,mx+pad];}
 function draw(){if(!bars.length){ctx.clearRect(0,0,cv.clientWidth,cv.height);return;}
   const W=cv.clientWidth,H=cv.height;cv.width=W;
   const hasVol=bars[0].length>5;
@@ -301,7 +302,8 @@ function barAt(e){const r=cv.getBoundingClientRect();const x=(e.clientX-r.left)/
 cv.addEventListener('mousemove',e=>{hover=barAt(e);draw();});
 cv.addEventListener('mouseleave',()=>{hover=-1;draw();});
 cv.addEventListener('wheel',e=>{e.preventDefault();const c=barAt(e);const n=end-start;
-  const f=e.deltaY<0?0.8:1.25;let nn=Math.max(10,Math.round(n*f));
+  const f=e.deltaY<0?0.8:1.25;
+  let nn=Math.min(bars.length,Math.max(10,Math.round(n*f)));
   let ns=Math.round(c-(c-start)*nn/n);ns=Math.max(0,Math.min(bars.length-nn,ns));
   start=ns;end=ns+nn;draw();},{passive:false});
 cv.addEventListener('mousedown',e=>{dragX=e.clientX;});
@@ -319,7 +321,7 @@ function showFresh(){const el=document.getElementById('fresh');
   const TF_SEC={M1:60,M5:300,M15:900,M30:1800,H1:3600,H4:14400,D1:86400};
   if(before){el.innerHTML='<span class="stale">HISTORICAL · '+esc(tf)+' viewing up to '+esc(before.replace('T',' '))+'</span>';}
   else if(status.market_open===false){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
-  else if(status.market_open!==true||!s||typeof s.age_s!=='number'||!isFinite(s.age_s)||s.age_s<0||typeof s.last_bar!=='string'||!s.last_bar){
+  else if(status.market_open!==true||!s||typeof s.age_s!=='number'||!isFinite(s.age_s)||s.age_s<0||typeof s.last_bar!=='string'||!s.last_bar||!isFinite(Date.parse(s.last_bar))||Date.parse(s.last_bar)>Date.now()+120000){
     el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar unknown (age unknown)</span>'+hist;}
   else if(s.stale!==false||!(tf in TF_SEC)||s.age_s>2*TF_SEC[tf]){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   else{el.innerHTML='<span class="live">LIVE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
@@ -341,7 +343,7 @@ function showMtf(){const el=document.getElementById('mtf');
     if(!s||s.available!==true){chip.innerHTML='<span class="t">'+esc(t)+'</span> · unavailable';}
     else{const trend=['up','down','mixed','flat','unknown'].includes(s.trend)?s.trend:'unknown';
       const regime=['expansion','contraction','normal','unknown'].includes(s.regime)?s.regime:'unknown';
-      chip.innerHTML='<span class="t">'+esc(t)+'</span> · '+esc(trend)+' · '+esc(regime);}
+      chip.innerHTML='<span class="t">'+esc(t)+'</span> · '+esc(trend)+' · '+esc(regime)+(s.stale!==false?' · stale':'');}
     chip.addEventListener('click',()=>loadTF(t,false));
     el.appendChild(chip);});}
 async function loadTF(t,keepWin){tf=t;const seq=++loadSeq;
@@ -366,19 +368,32 @@ async function loadTF(t,keepWin){tf=t;const seq=++loadSeq;
   catch(e){if(seq!==loadSeq)return;
     bars=[];sessions=[];studies=null;structure=null;draw();
     document.getElementById('fresh').textContent='Cannot reach the engine.';}}
-async function showDivergences(){
+async function showDivergences(seq){
   const box=document.getElementById('divergences');
   let rows=[],total=0,truncated=false;
   try{const r=await fetchT('/api/divergences');
+    if(seq!==undefined&&seq!==pollSeq)return;
     if(r.status===404){box.style.display='none';box.innerHTML='';return;}
     if(!r.ok)throw new Error('status '+r.status);
     const d=await r.json();
-    rows=arr(d.divergences).filter(x=>x&&typeof x==='object'
+    if(seq!==undefined&&seq!==pollSeq)return;
+    // Malformed payload is unknown, never all-clear: rows that
+    // filter away, a missing list, or total>0 with no readable
+    // row hid live divergences behind an empty banner.
+    if(!d||typeof d!=='object'||Array.isArray(d)
+      ||!Array.isArray(d.divergences)
+      ||!Number.isInteger(d.total)||d.total<d.divergences.length)
+      throw new Error('malformed divergences payload');
+    rows=d.divergences.filter(x=>x&&typeof x==='object'
       &&typeof x.trade_id==='string'&&x.trade_id
       &&Number.isInteger(x.divergence_seq)&&x.divergence_seq>=0).slice(0,500);
-    total=(Number.isInteger(d.total)&&d.total>=rows.length)?d.total:rows.length;
+    if(rows.length!==Math.min(d.divergences.length,500)
+      ||(d.total>0&&!rows.length))
+      throw new Error('malformed divergence rows');
+    total=d.total;
     truncated=d.truncated===true&&total>rows.length;}
-  catch(e){box.style.display='block';box.innerHTML='';
+  catch(e){if(seq!==undefined&&seq!==pollSeq)return;
+    box.style.display='block';box.innerHTML='';
     const t=document.createElement('div');t.className='dtitle';
     t.textContent='⚠ divergence status unknown — the engine read failed; entries may be blocked.';
     box.appendChild(t);return;}
@@ -423,18 +438,20 @@ async function showDivergences(){
     });
     row.append(note,reason,token,btn,msg);box.appendChild(row);});
 }
-async function poll(){showDivergences();
+async function poll(){const seq=++pollSeq;showDivergences(seq);
   // A failed status poll must not freeze the last LIVE age on
   // screen forever: unreachable is stale, named.
   try{const r=await fetchT('/api/status');
-    if(r.ok){status=await r.json();showFresh();}
-    else{status=null;document.getElementById('fresh').innerHTML='<span class="stale">STALE · engine status unavailable</span>';}}
-  catch(e){status=null;document.getElementById('fresh').innerHTML='<span class="stale">STALE · cannot reach the engine</span>';}
+    if(seq!==pollSeq)return;
+    if(r.ok){status=await r.json();if(seq!==pollSeq)return;showFresh();}
+    else{if(seq!==pollSeq)return;status=null;document.getElementById('fresh').innerHTML='<span class="stale">STALE · engine status unavailable</span>';}}
+  catch(e){if(seq!==pollSeq)return;status=null;document.getElementById('fresh').innerHTML='<span class="stale">STALE · cannot reach the engine</span>';}
   try{const r=await fetchT('/api/mtf');
-    if(r.ok){mtf=await r.json();showMtf();}
-    else{mtf=null;showMtf();}}
-  catch(e){mtf=null;showMtf();}
-  loadTF(tf,true);}
+    if(seq!==pollSeq)return;
+    if(r.ok){mtf=await r.json();if(seq!==pollSeq)return;showMtf();}
+    else{if(seq!==pollSeq)return;mtf=null;showMtf();}}
+  catch(e){if(seq!==pollSeq)return;mtf=null;showMtf();}
+  if(seq===pollSeq)loadTF(tf,true);}
 document.querySelectorAll('button.tf').forEach(b=>b.addEventListener('click',()=>loadTF(b.dataset.tf,false)));
 ['ov-sess','ov-nearby','ov-fib','ov-prem','ov-zone','ov-slevels','ov-srange','ov-swings','ov-breaks','ov-fvg','ov-liq','ov-vol','ov-path'].forEach(id=>
   document.getElementById(id).addEventListener('change',()=>loadTF(tf,true)));

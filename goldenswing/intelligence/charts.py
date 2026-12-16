@@ -144,6 +144,15 @@ def copy_library(out_dir: Path) -> Path:
     if not isinstance(out_dir, (str, Path)) or not str(out_dir):
         raise ValueError(f"out_dir must be a path: {out_dir!r}")
     out_dir = Path(out_dir)
+    _probe = out_dir.absolute()
+    while True:
+        if _probe.is_symlink():
+            raise ValueError(
+                f"chart library out_dir {out_dir} is a symlink; "
+                "refusing to follow it")
+        if _probe.parent == _probe:
+            break
+        _probe = _probe.parent
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -443,7 +452,7 @@ class ChartSpec:
     def as_dict(self) -> dict:
         spec = self._revalidated()
         title = spec.title
-        if spec.stale and "STALE" not in title:
+        if spec.stale and "[STALE]" not in title:
             title = f"{title} [STALE]".strip()
         return {
             "timeframe": spec.timeframe,
@@ -508,6 +517,7 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
             "ts": idx.isoformat(), "open": vals[0], "high": vals[1],
             "low": vals[2], "close": vals[3], "volume": vol})
     candle_ts = {_candle_ts(c) for c in candles}
+    _candle_by_ts = {_candle_ts(c): c for c in candles}
     vis_lo = min((c["low"] for c in candles), default=None)
     vis_hi = max((c["high"] for c in candles), default=None)
     ovs: list[Overlay] = []
@@ -538,6 +548,12 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
         # A swing marker outside the visible candles is invisible
         # on the chart — absent, never a QA-failing phantom.
         if price is None or ts is None or ts not in candle_ts:
+            continue
+        # A swing price that is not its bar's high/low is a
+        # fabricated marker, however plausible the timestamp.
+        _bar = _candle_by_ts[ts]
+        _want = _bar["high"] if sw["kind"] == "high" else _bar["low"]
+        if abs(price - _want) > 0.01:
             continue
         kind = "swing_high" if sw["kind"] == "high" else "swing_low"
         if _add(_clean_overlay(Overlay(
@@ -614,8 +630,19 @@ SESSION_TFS = ("M30", "M15", "M5", "M3", "M1")
 
 
 def _esc(v) -> str:
-    """Escape any interpolated value for HTML text/attribute."""
-    return _html.escape("" if v is None else str(v), quote=True)
+    """Escape any interpolated value for HTML text/attribute.
+    Bounded: a megabyte thesis / huge int is capped/absent,
+    never str()-rendered whole into the page."""
+    if v is None:
+        text = ""
+    elif isinstance(v, str):
+        text = str.__str__(v)[:2000]
+    elif isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or (isinstance(v, int) and abs(v) > 10 ** 15):
+        text = ""
+    else:
+        text = str(v)
+    return _html.escape(text, quote=True)
 
 
 def _fmt(v) -> str:
@@ -839,7 +866,7 @@ def _chart_data(spec: ChartSpec, symbol: str) -> dict:
     has_volume = any(c["volume"] not in (None, 0.0)
                      for c in spec.candles)
     title = spec.title
-    if spec.stale and "STALE" not in title:
+    if spec.stale and "[STALE]" not in title:
         title = f"{title} [STALE]".strip()
     return {
         "symbol": symbol,
@@ -938,7 +965,7 @@ def _chart_head_html(spec: ChartSpec, data: dict) -> str:
         title = spec.title if isinstance(spec.title, str) else ""
     subtitle = title.split(" — ", 1)[1] if " — " in title else title
     if isinstance(data, dict) and data.get("stale") \
-            and "STALE" not in subtitle:
+            and "[STALE]" not in subtitle:
         subtitle = f"{subtitle} [STALE]".strip()
     return (
         f'<div class="chart-head"><b>{_esc(data.get("symbol"))} '
@@ -959,6 +986,17 @@ def _write_page(path, html: str, what: str) -> str:
         raise ValueError(f"{what} path must be a file path: {path!r}")
     target = Path(path)
     parent = target.parent if str(target.parent) else Path(".")
+    # Symlinked parent component: the write (and the library
+    # copy beside it) would land in the link's target tree.
+    _probe = parent.absolute()
+    while True:
+        if _probe.is_symlink():
+            raise ValueError(
+                f"{what} directory {parent} is a symlink; "
+                "refusing to follow it")
+        if _probe.parent == _probe:
+            break
+        _probe = _probe.parent
     try:
         parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1090,7 +1128,16 @@ def render_bundle_page(bundle, path: str) -> str:
             "target", "stop", "invalidated", "expired")
         and (getattr(outcome, "r_net", None) is None
              or finite_number(getattr(outcome, "r_net", None))
-             is not None))
+             is not None)
+        # Exit kind and R sign must agree: a target exit at
+        # -2R (or stop exit at +2R) is not a fill fact.
+        and not (finite_number(getattr(outcome, "r_net", None))
+                 is not None and (
+                     (getattr(outcome, "exit", None) == "target"
+                      and finite_number(outcome.r_net) < 0)
+                     or (getattr(outcome, "exit", None) in (
+                         "stop", "invalidated")
+                         and finite_number(outcome.r_net) > 0))))
     if outcome_ok:
         r = finite_number(getattr(outcome, "r_net", None))
         outcome_text = (
@@ -1114,7 +1161,7 @@ def render_bundle_page(bundle, path: str) -> str:
     role = getattr(setup, "role_map", None)
     targets = getattr(setup, "targets", None)
     target_text = ", ".join(
-        _fmt(t) for t in targets) if isinstance(
+        _fmt(t) for t in targets[:20]) if isinstance(
             targets, (list, tuple)) else ""
     thesis = getattr(bundle, "thesis", None)
     direction = exact_int(getattr(setup, "direction", None), -1, 1)

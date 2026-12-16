@@ -122,8 +122,9 @@ def test_security_headers_and_status_totality(server):
     code, headers, body = _req(server, "GET", "/api/status")
     assert code == 200
     payload = json.loads(body)
-    # "false" is not True: closed, and junk last_bar is absent.
-    assert payload["market_open"] is False
+    # "false" is junk: unknown market, junk last_bar absent.
+    # Junk market state is UNKNOWN (None), never fabricated CLOSED.
+    assert payload["market_open"] is None
     assert payload["tfs"]["H1"]["last_bar"] is None
     assert headers["X-Content-Type-Options"] == "nosniff"
     assert headers["X-Frame-Options"] == "DENY"
@@ -167,7 +168,7 @@ def test_compute_status_degenerate():
         last_bars={"H1": "2999-01-01T00:00:00+00:00"})
     assert out["tfs"]["H1"]["age_s"] is None
     assert compute_status(server_time="", market_open="false",
-                          last_bars=None)["market_open"] is False
+                          last_bars=None)["market_open"] is None
 
 
 # --- XSS / escaping ----------------------------------------------------

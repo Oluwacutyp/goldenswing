@@ -59,17 +59,20 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import re
 import math
+import re
 import threading
+import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
+from fractions import Fraction
 from itertools import pairwise
 
 import numpy as np
 import pandas as pd
 
-from .screenshot import read_png_text, stamp_png_text
+from .screenshot import _complete_png, read_png_text, stamp_png_text
 from .signal_model import (
     admit_level_bounds,
     chart_targets,
@@ -106,9 +109,11 @@ def _fmt(x: float) -> str:
 
 
 def _fin(x):
-    """Finite non-bool, non-string float, else None."""
-    if isinstance(x, bool) or type(x).__name__ == "bool_" \
-            or x is None or isinstance(x, (str, bytes)):
+    """Finite exact-numeric float, else None: an arbitrary
+    ``__float__`` or a lying float subclass is not a price."""
+    if type(x) not in (int, float, Decimal, Fraction) and not (
+            isinstance(x, (np.integer, np.floating))
+            and not isinstance(x, np.bool_)):
         return None
     try:
         v = float(x)
@@ -123,25 +128,40 @@ def _price(x):
 
 
 def _direction(x):
-    if isinstance(x, (bool, str, bytes)) \
-            or type(x).__name__ == "bool_":
-        return 0
-    try:
-        v = int(x)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return v if v == x and v in (1, -1) else 0
+    v = _fin(x)
+    return int(v) if v in (1.0, -1.0) else 0
 
 
 def _text(x, cap=512):
-    """Bounded single-line text: controls/lone surrogates
-    stripped, so ids/labels can never inject lines, break a
-    <script> embed, or crash a strict UTF-8 encode."""
-    if not isinstance(x, str):
+    """Bounded single-line canonical text: exact str only,
+    sliced before cleaning, NFKC-normalized (fullwidth
+    respellings are the same label), format/bidi/zero-width
+    characters stripped."""
+    if type(x) is not str:
         return ""
-    clean = "".join(c if 32 <= ord(c) != 127 else " " for c in x)
+    clean = unicodedata.normalize("NFKC", x[:cap])
+    clean = "".join(
+        c if unicodedata.category(c) not in
+        ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
+        for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
     return clean[:cap]
+
+
+def _exact_int(x):
+    if type(x) is int or (isinstance(x, np.integer)
+                          and not isinstance(x, np.bool_)):
+        v = int(x)
+        return v if abs(v) < 10 ** 15 else None
+    return None
+
+
+def _seq(x, cap):
+    return list(x[:cap]) if type(x) in (list, tuple) else []
+
+
+def _dict(x):
+    return x if type(x) is dict else {}
 
 
 def _numeric_dtype(series) -> bool:
@@ -158,8 +178,9 @@ def _numeric_dtype(series) -> bool:
 
 def _attained(frame, price) -> bool:
     """Price actually printed as a high or low in the frame."""
+    price = _price(price)
     if not isinstance(frame, pd.DataFrame) or len(frame) == 0 \
-            or _price(price) is None:
+            or len(frame) > 2000000 or price is None:
         return False
     for col in ("high", "low"):
         if list(frame.columns).count(col) != 1 \
@@ -182,17 +203,26 @@ def _epoch(x):
 # ------------------------------------------------------- source IDs
 def bar_obs_id(tf: str, ts) -> str:
     """``bar:{tf}:{iso_ts}`` for one bar of one owned frame."""
-    if not _text(tf, 32) or isinstance(ts, (bool, list, dict)):
+    tf = _text(tf, 32)
+    if not tf or ":" in tf or " " in tf:
         return ""
-    try:
-        ts = pd.Timestamp(ts)
-    except (TypeError, ValueError, OverflowError):
-        return ""
+    if isinstance(ts, (pd.Timestamp, datetime)):
+        try:
+            ts = pd.Timestamp(ts)
+        except (TypeError, ValueError, OverflowError):
+            return ""
+    elif type(ts) is str and ts:
+        try:
+            ts = pd.Timestamp(ts[:64])
+        except (TypeError, ValueError, OverflowError):
+            return ""
+    else:
+        return ""  # a bare number is not a bar timestamp
     if pd.isna(ts):
         return ""
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
-    return f"bar:{_text(tf, 32)}:{ts.isoformat()}"
+    return f"bar:{tf}:{ts.isoformat()}"
 
 
 def signal_obs_id(alert_id: str, as_of: str) -> str:
@@ -209,34 +239,39 @@ def signal_obs_id(alert_id: str, as_of: str) -> str:
 def event_obs_id(kind: str, ts_epoch: float) -> str:
     """``event:{kind}:{epoch_ts}`` for one journaled event."""
     ts = _epoch(ts_epoch)
-    if kind not in ("fill", "sl", "partial", "exit") or ts is None:
+    if type(kind) is not str or kind not in (
+            "fill", "sl", "partial", "exit") or ts is None:
         return ""
     return f"event:{kind}:{ts:.3f}"
 
 
 def situation_obs_id(situation_id: str) -> str:
     """``situation:{situation_id}`` — state-derived, weaker."""
-    return f"situation:{_text(situation_id, 256)}" \
-        if _text(situation_id, 256) else ""
+    safe = _text(situation_id, 256).replace(":", "_")
+    return f"situation:{safe}" if safe else ""
 
 
 def _parse_bar_obs(obs_id: str):
     """(tf, Timestamp) from a ``bar:`` observation id, else None."""
-    if not isinstance(obs_id, str) or not obs_id.startswith("bar:"):
+    if type(obs_id) is not str or len(obs_id) > 512 \
+            or not obs_id.startswith("bar:"):
         return None
     rest = obs_id[4:]
     tf, _, iso = rest.partition(":")
-    if not tf or not iso:
+    if not tf or not iso or tf != _text(tf, 32) or " " in tf:
         return None
     try:
-        return tf, pd.Timestamp(iso)
-    except (ValueError, TypeError):
+        ts = pd.Timestamp(iso)
+    except (ValueError, TypeError, OverflowError):
         return None
+    return (tf, ts) if not pd.isna(ts) else None
 
 
 def _ts_within_ms(ts_iso, epoch) -> bool:
     """Event ids carry epoch to ms; object ts carries full
     microseconds — same event iff within the rounding window."""
+    if type(ts_iso) is not str or len(ts_iso) > 64:
+        return False
     try:
         ts = pd.Timestamp(ts_iso)
     except (TypeError, ValueError, OverflowError):
@@ -430,12 +465,12 @@ def _panel_ylim_trade(frame, lc) -> tuple[float, float]:
         if pv is not None:
             cand.append(pv)
     partials = getattr(lc, "partials", None)
-    if isinstance(partials, (list, tuple)):
+    if type(partials) in (list, tuple):
         cand += [v for v in (_price(getattr(x, "price", None))
                              for x in partials[:1000])
                  if v is not None]
     zone = getattr(lc, "entry_zone", None)
-    if isinstance(zone, (list, tuple)):
+    if type(zone) in (list, tuple):
         cand += [v for v in (_price(x) for x in zone[:2])
                  if v is not None]
     lo_v, hi_v = admit_level_bounds(bounds[0], bounds[1], cand,
@@ -456,7 +491,7 @@ def _panel_ylim_context(frame, lc, ctx, workspace=None
     if ctx is not None:
         for attr in ("pools", "htf_levels"):
             items = getattr(ctx, attr, None)
-            if isinstance(items, (list, tuple)):
+            if type(items) in (list, tuple):
                 for item in items[:200]:
                     try:
                         pv = _price(item[0])
@@ -465,27 +500,27 @@ def _panel_ylim_context(frame, lc, ctx, workspace=None
                     if pv is not None:
                         cand.append(pv)
         zones = getattr(ctx, "zones", None)
-        if isinstance(zones, (list, tuple)):
+        if type(zones) in (list, tuple):
             for z in zones[:200]:
                 cand += [v for v in
                          (_price(getattr(z, "top", None)),
                           _price(getattr(z, "bottom", None)))
                          if v is not None]
-    if isinstance(workspace, dict):
+    if type(workspace) is dict:
         raw = workspace.get("session_levels")
-        for lvl in raw[:64] if isinstance(raw, (list, tuple)) else ():
-            if isinstance(lvl, dict):
+        for lvl in raw[:64] if type(raw) in (list, tuple) else ():
+            if type(lvl) is dict:
                 cand += [v for v in (_price(lvl.get("high")),
                                      _price(lvl.get("low")))
                          if v is not None]
         sr = workspace.get("session_range")
-        band = sr.get("prior") if isinstance(sr, dict) else None
-        if isinstance(band, dict):
+        band = sr.get("prior") if type(sr) is dict else None
+        if type(band) is dict:
             cand += [v for v in (_price(band.get("top")),
                                  _price(band.get("bottom")))
                      if v is not None]
         path = workspace.get("expected_path")
-        if isinstance(path, dict):
+        if type(path) is dict:
             pv = _price(path.get("target_price"))
             if pv is not None:
                 cand.append(pv)
@@ -507,7 +542,7 @@ def _panel_ylim_entry(frame, lc, es) -> tuple[float, float]:
     if fill is not None:
         cand.append(fill)
     zone = getattr(es, "entry_zone", None) if es is not None else None
-    if isinstance(zone, (list, tuple)):
+    if type(zone) in (list, tuple):
         cand += [v for v in (_price(x) for x in zone[:2])
                  if v is not None]
     lo_v, hi_v = admit_level_bounds(bounds[0], bounds[1], cand,
@@ -520,9 +555,9 @@ def _panel_ylim_entry(frame, lc, es) -> tuple[float, float]:
 def _nearby_by_level(studies) -> dict:
     """(level, tf) -> nearby zone dict, from the ``st`` dict."""
     out = {}
-    raw = studies.get("nearby") if isinstance(studies, dict) else None
-    for z in raw[:500] if isinstance(raw, (list, tuple)) else ():
-        if not isinstance(z, dict):
+    raw = studies.get("nearby") if type(studies) is dict else None
+    for z in raw[:500] if type(raw) in (list, tuple) else ():
+        if type(z) is not dict:
             continue
         lvl = _price(z.get("level"))
         if lvl is not None:
@@ -572,10 +607,12 @@ def collect_chart_objects(*, lifecycle, context=None,
     else:
         mgmt_tf = ctx_tf = "H1"
         entry_tf = "M15"
-    frames = {k: v for k, v in frames.items()
-              if isinstance(v, pd.DataFrame)} \
-        if isinstance(frames, dict) else {}
-    studies = studies if isinstance(studies, dict) else {}
+    frames = {_text(k, 32): v for k, v in
+              list(frames.items())[:64]
+              if type(k) is str and _text(k, 32)
+              and isinstance(v, pd.DataFrame)} \
+        if type(frames) is dict else {}
+    studies = studies if type(studies) is dict else {}
 
     def refuse(kind, role, price, reason):
         if len(refused) >= 1000:
@@ -619,7 +656,7 @@ def collect_chart_objects(*, lifecycle, context=None,
             elif text.startswith(" BROKER SL") \
                     and "(now)" in text:
                 evs = getattr(lc, "stop_events", None)
-                latest = evs[-1] if isinstance(evs, (list, tuple)) \
+                latest = evs[-1] if type(evs) in (list, tuple) \
                     and evs else None
                 if latest is not None:
                     src = event_obs_id(
@@ -657,7 +694,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                     (p for p in raw_p[:1000]
                      if _price(getattr(p, "price", None)) is not None
                      and abs(_price(p.price) - value) < 1e-9),
-                    None) if isinstance(raw_p, (list, tuple)) else None
+                    None) if type(raw_p) in (list, tuple) else None
                 if match is not None and _epoch(
                         getattr(match, "ts", None)) is not None:
                     src = event_obs_id("partial", match.ts)
@@ -686,7 +723,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                     tf=mgmt_tf, ts=ts, price=value, label=text,
                     source_obs_id=src, source_kind=kind))
         _ez = getattr(lc, "entry_zone", None)
-        if isinstance(_ez, (list, tuple)) and len(_ez) >= 2:
+        if type(_ez) in (list, tuple) and len(_ez) >= 2:
             _a, _b = _price(_ez[0]), _price(_ez[1])
             zlo, zhi = (min(_a, _b), max(_a, _b)) \
                 if _a is not None and _b is not None and _a != _b \
@@ -715,7 +752,23 @@ def collect_chart_objects(*, lifecycle, context=None,
             _stop = _price(getattr(lc, "structural_stop", None))
             _dir = _direction(getattr(lc, "direction", None))
             risk = abs(_entry - _stop) \
-                if _entry is not None and _stop is not None else 0.0
+                if _entry is not None and _stop is not None \
+                and _dir in (1, -1) \
+                and (_stop - _entry) * _dir < 0 else 0.0
+            if _entry is not None and _stop is not None \
+                    and _dir in (1, -1) \
+                    and (_stop - _entry) * _dir >= 0:
+                refuse("trade-level", "stop", _stop,
+                       "stop is not on the loss side of entry — "
+                       "the drawn stop geometry is fabricated")
+            _broker_raw = _price(
+                getattr(lc, "initial_broker_stop", None))
+            if _entry is not None and _broker_raw is not None \
+                    and _dir in (1, -1) \
+                    and (_broker_raw - _entry) * _dir >= 0:
+                refuse("trade-level", "broker-stop", _broker_raw,
+                       "broker stop is not on the loss side of "
+                       "entry")
             shown, _total = chart_targets(
                 getattr(lc, "targets", None), entry=_entry,
                 direction=_dir)
@@ -772,7 +825,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                         tf=tf, ts=ts, price=_fill,
                         label=f" FILL {_fmt(_fill)}",
                         source_obs_id=src, source_kind=kind))
-        if isinstance(zone, dict):
+        if type(zone) is dict:
             _zt, _zb = _price(zone.get("top")), _price(zone.get("bottom"))
             if _zt is not None and _zb is not None and _zt != _zb:
                 ztop, zbot = max(_zt, _zb), min(_zt, _zb)
@@ -786,9 +839,9 @@ def collect_chart_objects(*, lifecycle, context=None,
                     source_obs_id=sig_id, source_kind="signal",
                     edge_label=False))
         _raw_nearby = studies.get("nearby")
-        for z in _raw_nearby[:500] if isinstance(
-                _raw_nearby, (list, tuple)) else ():
-            if not isinstance(z, dict):
+        for z in _raw_nearby[:500] if type(
+                _raw_nearby) in (list, tuple) else ():
+            if type(z) is not dict:
                 continue
             side = _text(z.get("side", ""), 32)
             price = _price(z.get("level"))
@@ -805,7 +858,15 @@ def collect_chart_objects(*, lifecycle, context=None,
                 continue
             swing_ts = _text(z.get("swing_ts", ""), 64)
             tf = _text(z.get("tf", ""), 32) or ctx_tf
-            if not swing_ts or not bar_obs_id(tf, swing_ts):
+            _src_frame = frames.get(tf)
+            _bar_ok = bool(swing_ts and bar_obs_id(tf, swing_ts))
+            if _bar_ok and _src_frame is not None:
+                try:
+                    _bar_ok = pd.Timestamp(swing_ts) \
+                        in _src_frame.index
+                except (TypeError, ValueError, OverflowError):
+                    _bar_ok = False
+            if not _bar_ok:
                 refuse("zone-level", role, price,
                        "nearby zone swing_ts names no real bar — "
                        "the source bar cannot be named (drawn on "
@@ -821,9 +882,9 @@ def collect_chart_objects(*, lifecycle, context=None,
                     source_kind="bar"))
         _raw_fib = studies.get("fib_levels")
         fib_levels = []
-        for _item in _raw_fib[:200] if isinstance(
-                _raw_fib, (list, tuple)) else ():
-            if not isinstance(_item, (list, tuple)) \
+        for _item in _raw_fib[:200] if type(
+                _raw_fib) in (list, tuple) else ():
+            if type(_item) not in (list, tuple) \
                     or len(_item) < 2:
                 continue
             _frac, _fp = _fin(_item[0]), _price(_item[1])
@@ -832,7 +893,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                 fib_levels.append((_frac, _fp))
         _raw_ote = studies.get("ote_band")
         ote = None
-        if isinstance(_raw_ote, (list, tuple)) and len(_raw_ote) >= 2:
+        if type(_raw_ote) in (list, tuple) and len(_raw_ote) >= 2:
             _oa, _ob = _price(_raw_ote[0]), _price(_raw_ote[1])
             if _oa is not None and _ob is not None and _oa != _ob:
                 ote = (min(_oa, _ob), max(_oa, _ob))
@@ -875,7 +936,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                             label=" OTE ",
                             source_obs_id=bar_obs_id(tf, ts),
                             source_kind="bar"))
-        if isinstance(qm_pattern, dict):
+        if type(qm_pattern) is dict:
             entry_frame = frames.get(entry_tf)
             for key, role in (("head", "qm-head"),
                               ("neckline", "qm-neckline"),
@@ -918,7 +979,7 @@ def collect_chart_objects(*, lifecycle, context=None,
     if ctx is not None:
         ctx_frame = frames.get(ctx_tf)
         _zones = getattr(ctx, "zones", None)
-        for z in _zones[:200] if isinstance(_zones, (list, tuple)) else ():
+        for z in _zones[:200] if type(_zones) in (list, tuple) else ():
             _zt, _zb = _price(getattr(z, "top", None)), _price(getattr(z, "bottom", None))
             if _zt is None or _zb is None or _zt <= _zb:
                 continue
@@ -943,7 +1004,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                 source_obs_id=bar_obs_id(ctx_tf, ts),
                 source_kind="bar"))
         _pools = getattr(ctx, "pools", None)
-        for _pool in _pools[:200] if isinstance(_pools, (list, tuple)) else ():
+        for _pool in _pools[:200] if type(_pools) in (list, tuple) else ():
             try:
                 price, side, strength = _pool
             except (TypeError, ValueError):
@@ -977,7 +1038,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                       f"{_fmt(price)} x{strength}",
                 source_obs_id=sit_id, source_kind="situation"))
         _htf = getattr(ctx, "htf_levels", None)
-        for _item in _htf[:200] if isinstance(_htf, (list, tuple)) else ():
+        for _item in _htf[:200] if type(_htf) in (list, tuple) else ():
             try:
                 price, tf, tier = _item
             except (TypeError, ValueError):
@@ -1031,7 +1092,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                 and len(ctx_frame):
             view_start = max(0, len(ctx_frame) - _CONTEXT_VIEW_BARS)
             _swings = getattr(ctx, "swings", None)
-            for _item in _swings[:2000] if isinstance(_swings, (list, tuple)) else ():
+            for _item in _swings[:2000] if type(_swings) in (list, tuple) else ():
                 try:
                     bar, price, lab = _item
                 except (TypeError, ValueError):
@@ -1066,7 +1127,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                     source_obs_id=bar_obs_id(ctx_tf, ts),
                     source_kind="bar", edge_label=False))
             ev = getattr(ctx, "structure_event", None)
-            if isinstance(ev, dict):
+            if type(ev) is dict:
                 bar = ev.get("bar")
                 _lvl = _price(ev.get("level"))
                 _ev_kind = _text(ev.get("kind"), 32).lower()
@@ -1125,11 +1186,11 @@ def collect_chart_objects(*, lifecycle, context=None,
                     price=t,
                     label=f" T{rank} {_fmt(t)} (ref)",
                     source_obs_id=sig_id, source_kind="signal"))
-        if isinstance(workspace, dict):
+        if type(workspace) is dict:
             _raw_lvls = workspace.get("session_levels")
-            for lvl in _raw_lvls[:64] if isinstance(
-                    _raw_lvls, (list, tuple)) else ():
-                if not isinstance(lvl, dict):
+            for lvl in _raw_lvls[:64] if type(
+                    _raw_lvls) in (list, tuple) else ():
+                if type(lvl) is not dict:
                     continue
                 _hi, _lo = _price(lvl.get("high")), _price(lvl.get("low"))
                 if _hi is None or _lo is None or _hi < _lo:
@@ -1157,8 +1218,8 @@ def collect_chart_objects(*, lifecycle, context=None,
                         source_obs_id=sit_id,
                         source_kind="situation"))
             _sr = workspace.get("session_range")
-            band = _sr.get("prior") if isinstance(_sr, dict) else None
-            if isinstance(band, dict):
+            band = _sr.get("prior") if type(_sr) is dict else None
+            if type(band) is dict:
                 top, bottom = _price(band.get("top")), _price(band.get("bottom"))
                 _sb, _eb = band.get("start_bar"), band.get("end_bar")
                 if top is not None and bottom is not None \
@@ -1190,7 +1251,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                                   f"{_fmt(top)} ",
                             source_obs_id=src, source_kind=kind))
             path = workspace.get("expected_path")
-            if isinstance(path, dict):
+            if type(path) is dict:
                 _tp = _price(path.get("target_price"))
                 if _tp is not None:
                     if not _attained(ctx_frame, _tp):
@@ -1216,7 +1277,7 @@ def collect_chart_objects(*, lifecycle, context=None,
     es = entry_study
     if es is not None:
         qm = getattr(es, "qm_pattern", None)
-        if isinstance(qm, dict):
+        if type(qm) is dict:
             for key, role in (("head", "qm-head"),
                               ("neckline", "qm-neckline"),
                               ("level", "qm-level")):
@@ -1238,7 +1299,7 @@ def collect_chart_objects(*, lifecycle, context=None,
                     label=f" QM {key.upper()} {_fmt(price)} ",
                     source_obs_id=src, source_kind=kind))
         _ez = getattr(es, "entry_zone", None)
-        if isinstance(_ez, (list, tuple)) and len(_ez) >= 2:
+        if type(_ez) in (list, tuple) and len(_ez) >= 2:
             _a, _b = _price(_ez[0]), _price(_ez[1])
             if _a is not None and _b is not None and _a != _b:
                 zlo, zhi = min(_a, _b), max(_a, _b)
@@ -1274,10 +1335,8 @@ def _attaining_bar(frame, price, start_bar, end_bar):
     """Last bar in [start_bar, end_bar] whose high attains price."""
     if not isinstance(frame, pd.DataFrame) \
             or len(frame) == 0 or _price(price) is None \
-            or isinstance(start_bar, bool) \
-            or not isinstance(start_bar, int) \
-            or isinstance(end_bar, bool) \
-            or not isinstance(end_bar, int) \
+            or _exact_int(start_bar) is None \
+            or _exact_int(end_bar) is None \
             or list(frame.columns).count("high") != 1 \
             or not _numeric_dtype(frame["high"]):
         return None
@@ -1303,7 +1362,7 @@ def _fib_anchor_bar(h1, fib_range):
     """(tf, iso ts) of the bar that made the dealing range high —
     the single bar every Fib level of that range derives from."""
     if not isinstance(h1, pd.DataFrame) or len(h1) == 0 \
-            or not isinstance(fib_range, (list, tuple)) \
+            or type(fib_range) not in (list, tuple) \
             or len(fib_range) < 2 \
             or list(h1.columns).count("high") != 1 \
             or not _numeric_dtype(h1["high"]):
@@ -1316,35 +1375,60 @@ def _fib_anchor_bar(h1, fib_range):
     hits = np.flatnonzero(
         np.isfinite(highs)
         & (np.abs(highs - hi) <= max(1e-9, abs(hi) * 1e-12)))
-    if len(hits) == 0:
-        return None
+    if len(hits) == 0 or not _attained(h1, _lo):
+        return None  # range low never printed: no dealing range
     return "H1", _text(str(h1.index[int(hits[-1])]), 64)
 
 
 # ------------------------------------------------------- the record
-def _bounded_json(value, _depth=0):
+def _bounded_json(value, _depth=0, _budget=None, _seen=None):
     """Strict-JSON-safe, bounded copy: non-finite floats and
     absurd ints become None, strings are single-line capped,
-    containers are depth/size capped, cycles become None.
+    containers are depth/size capped, cycles become None, and a
+    TOTAL node budget bounds the whole structure — a cyclic
+    dict with branching keys otherwise expands exponentially
+    (depth cap alone does not bound it). Exact container/str
+    types only: a subclass can lie through items()/iteration.
     The record is a JSON sidecar — an Infinity token or a
     100k-char smuggled field in it is a corrupt artifact."""
-    if value is None or isinstance(value, bool):
+    if _budget is None:
+        _budget = [10000]
+    if _budget[0] <= 0:
+        return None
+    _budget[0] -= 1
+    if value is None or type(value) is bool:
         return value
-    if isinstance(value, str):
+    if type(value) is str:
         return _text(value, 512)
-    if isinstance(value, int) and not isinstance(value, bool):
+    if type(value) is int:
         return value if abs(value) < 10 ** 15 else None
     v = _fin(value)
     if v is not None:
         return v
     if _depth > 6:
         return None
-    if isinstance(value, dict):
-        return {_text(str(k), 128): _bounded_json(val, _depth + 1)
-                for k, val in list(value.items())[:64]}
-    if isinstance(value, (list, tuple)):
-        return [_bounded_json(v, _depth + 1)
-                for v in list(value)[:2000]]
+    if type(value) is dict:
+        if _seen is None:
+            _seen = set()
+        if id(value) in _seen:
+            return None
+        _seen = _seen | {id(value)}
+        out = {}
+        for k, val in list(value.items())[:64]:
+            key = _text(k, 128) if type(k) is str else ""
+            if not key or key in out:
+                continue  # truncated-key collision: first wins
+            out[key] = _bounded_json(val, _depth + 1,
+                                     _budget, _seen)
+        return out
+    if type(value) in (list, tuple):
+        if _seen is None:
+            _seen = set()
+        if id(value) in _seen:
+            return None
+        _seen = _seen | {id(value)}
+        return [_bounded_json(v, _depth + 1, _budget, _seen)
+                for v in list(value[:2000])]
     return None
 
 
@@ -1363,10 +1447,15 @@ def build_artifact_record(*, chart_id: str, instrument: str,
     dict never reaches the sidecar."""
     def _objects(items):
         out = []
-        for o in items[:2000] if isinstance(items, (list, tuple)) else ():
+        for o in items[:2000] if type(items) in (list, tuple) else ():
             if isinstance(o, ChartObject):
-                out.append(o.as_dict())
-            elif isinstance(o, dict):
+                out.append(ChartObject(
+                    kind=o.kind, role=o.role, panel=o.panel,
+                    tf=o.tf, ts=o.ts, price=o.price,
+                    label=o.label, source_obs_id=o.source_obs_id,
+                    source_kind=o.source_kind,
+                    edge_label=o.edge_label is True).as_dict())
+            elif type(o) is dict:
                 out.append(ChartObject(
                     kind=o.get("kind"), role=o.get("role"),
                     panel=o.get("panel"), tf=o.get("tf"),
@@ -1380,8 +1469,8 @@ def build_artifact_record(*, chart_id: str, instrument: str,
 
     def _refused(items):
         out = []
-        for o in items[:2000] if isinstance(items, (list, tuple)) else ():
-            if isinstance(o, dict):
+        for o in items[:2000] if type(items) in (list, tuple) else ():
+            if type(o) is dict:
                 out.append({
                     "kind": _text(o.get("kind"), 64),
                     "role": _text(o.get("role"), 64),
@@ -1391,8 +1480,8 @@ def build_artifact_record(*, chart_id: str, instrument: str,
 
     def _panels(items):
         out = []
-        for o in items[:16] if isinstance(items, (list, tuple)) else ():
-            if isinstance(o, dict):
+        for o in items[:16] if type(items) in (list, tuple) else ():
+            if type(o) is dict:
                 ylim = o.get("ylim")
                 try:
                     lo, hi = _fin(ylim[0]), _fin(ylim[1])
@@ -1418,7 +1507,7 @@ def build_artifact_record(*, chart_id: str, instrument: str,
         "as_of": _text(as_of),
         "renderer": _text(renderer),
         "provenance": _bounded_json(provenance)
-        if isinstance(provenance, dict) else {},
+        if type(provenance) is dict else {},
         "objects": _objects(objects),
         "refused": _refused(refused),
         "panels": _panels(panels),
@@ -1428,7 +1517,7 @@ def build_artifact_record(*, chart_id: str, instrument: str,
 
 def record_sha(record: dict) -> str:
     """SHA-256 of the record's canonical JSON (minus the hash)."""
-    if not isinstance(record, dict):
+    if type(record) is not dict:
         record = {}
     body = {k: v for k, v in record.items() if k != "record_sha"}
     raw = json.dumps(_bounded_json(body), sort_keys=True,
@@ -1450,8 +1539,14 @@ def panel_record(role: str, tf: str, ylim, height_px: float,
     start = end = ""
     try:
         if frame is not None and len(frame):
-            start = _text(str(frame.index[0]), 64)
-            end = _text(str(frame.index[-1]), 64)
+            start = _text(frame.index[0].isoformat()
+                          if isinstance(frame.index[0],
+                                        pd.Timestamp)
+                          else "", 64)
+            end = _text(frame.index[-1].isoformat()
+                        if isinstance(frame.index[-1],
+                                      pd.Timestamp)
+                        else "", 64)
     except Exception:
         start = end = ""
     return {
@@ -1479,9 +1574,11 @@ def panels_for_trio(*, frames, lifecycle, context=None,
     geo = panel_geometry(sub=False)
     geo_sub = panel_geometry(sub=True) if sub_entry else geo
     panels = []
-    frames = {k: v for k, v in frames.items()
-              if isinstance(v, pd.DataFrame)} \
-        if isinstance(frames, dict) else {}
+    frames = {_text(k, 32): v for k, v in
+              list(frames.items())[:64]
+              if type(k) is str and _text(k, 32)
+              and isinstance(v, pd.DataFrame)} \
+        if type(frames) is dict else {}
     mgmt_frame = frames.get(mgmt_tf)
     if lifecycle is not None and mgmt_frame is not None \
             and hasattr(mgmt_frame, "iloc") and len(mgmt_frame) \
@@ -1575,9 +1672,11 @@ def panels_for_blueprint(*, frames, entry: float, stop: float,
 
     wins = [_win(window, 120), _win(h4_window, 60),
             _win(entry_window, 60)]
-    frames = {k: v for k, v in frames.items()
-              if isinstance(v, pd.DataFrame)} \
-        if isinstance(frames, dict) else {}
+    frames = {_text(k, 32): v for k, v in
+              list(frames.items())[:64]
+              if type(k) is str and _text(k, 32)
+              and isinstance(v, pd.DataFrame)} \
+        if type(frames) is dict else {}
     show_zone = [False, True, False]
     geo = panel_geometry_blueprint()
     panels = []
@@ -1591,7 +1690,7 @@ def panels_for_blueprint(*, frames, entry: float, stop: float,
         if _sound_bounds(view) is None:
             continue  # unavailable panel, not a fabricated axis
         qm_extra = []
-        if i == 2 and isinstance(qm_pattern, dict):
+        if i == 2 and type(qm_pattern) is dict:
             qm_extra = [v for v in (_price(qm_pattern.get(k))
                                     for k in ("head", "neckline",
                                               "level"))
@@ -1600,8 +1699,8 @@ def panels_for_blueprint(*, frames, entry: float, stop: float,
             view, entry=_price(entry), stop=_price(stop),
             broker_stop=_price(broker_stop),
             targets=[v for v in (_price(t) for t in
-                                 (targets[:1000] if isinstance(
-                                     targets, (list, tuple))
+                                 (targets[:1000] if type(
+                                     targets) in (list, tuple)
                                   else ()))
                      if v is not None],
             fill_price=_price(fill_price),
@@ -1633,44 +1732,70 @@ def review_chart(record: dict, *, frames, signal) -> dict:
     defects: list[dict] = []
 
     def defect(kind, detail, obj=None):
-        d = {"kind": kind, "detail": detail}
+        if len(defects) >= 500:
+            return
+        d = {"kind": _text(kind, 64),
+             "detail": _text(detail, 512)}
         if obj is not None:
-            d["object"] = obj
+            d["object"] = _text(obj, 256)
         defects.append(d)
 
     try:
-        if not isinstance(record, dict) or not record:
+        if type(record) is not dict or not record:
             raise ValueError("empty artifact record")
+        # Exact schema: an extra field (a smuggled verdict /
+        # score) or a missing identity field is not a record
+        # the builder emitted, however honest its hash is —
+        # the hash is recomputable, the schema is the contract.
+        if set(record) != {"chart_id", "instrument", "playbook",
+                           "tf", "as_of", "renderer",
+                           "provenance", "objects", "refused",
+                           "panels", "record_sha"}:
+            raise ValueError("record schema is not the artifact "
+                             "record schema")
+        for _f in ("chart_id", "instrument", "playbook", "tf",
+                   "as_of", "renderer"):
+            if not _text(record.get(_f), 512) \
+                    or record.get(_f) != _text(record.get(_f), 512):
+                raise ValueError(f"record {_f} is corrupt")
+        if type(record.get("provenance")) is not dict:
+            raise ValueError("record provenance is corrupt")
         objects = record.get("objects")
         refused = record.get("refused")
         panel_list = record.get("panels")
-        if not isinstance(objects, list) or not objects \
+        if type(objects) is not list or not objects \
                 or len(objects) > 2000:
             raise ValueError("record carries no objects")
-        if not isinstance(panel_list, list) or not panel_list \
+        if type(panel_list) is not list or not panel_list \
                 or len(panel_list) > 16:
             raise ValueError("record carries no panels")
-        if not isinstance(frames, dict):
+        if type(frames) is not dict:
             frames = {}
         _sha = record.get("record_sha")
-        if not isinstance(_sha, str) or _sha != record_sha(record):
+        if type(_sha) is not str or _sha != record_sha(record):
             # A missing hash is tampering too: deleting the
             # field must not skip the integrity check.
             defect("record-sha",
                    "record_sha is missing or does not match the "
                    "record body — the record was tampered with "
                    "after hashing")
-        if refused is None:
-            refused = []
-        if not isinstance(refused, list) or len(refused) > 2000:
+        if type(refused) is not list or len(refused) > 2000:
             raise ValueError(
                 "record refused list is corrupt")
         panels = {}
         for panel in panel_list:
-            if not isinstance(panel, dict) \
+            if type(panel) is not dict \
+                    or set(panel) != {"role", "tf", "ylim",
+                                      "height_px", "frame_start",
+                                      "frame_end"} \
                     or panel.get("role") not in (
                         "trade", "context", "entry") \
-                    or not _text(panel.get("tf"), 32):
+                    or not _text(panel.get("tf"), 32) \
+                    or panel.get("tf") != _text(panel.get("tf"), 32) \
+                    or type(panel.get("ylim")) is not list \
+                    or len(panel.get("ylim")) != 2 \
+                    or type(panel.get("frame_start")) is not str \
+                    or type(panel.get("frame_end")) is not str:
                 raise ValueError("record panel is corrupt")
             if panel["role"] in panels:
                 defect("duplicate-panel",
@@ -1710,31 +1835,106 @@ def review_chart(record: dict, *, frames, signal) -> dict:
             "stop-ref", "entry-zone", "zone", "ote", "qm-head",
             "qm-neckline", "qm-level", "qm-touch", "formed",
             "first-touch", "session-range", "expected-path"}
+        # The collector's kind/role/source-kind matrix: a pool
+        # is situation-sourced, a swing is bar-sourced, a trade
+        # level is the signal's own — any other pairing is a
+        # source the collector never emits.
+        _matrix = {
+            "trade-level": (
+                {"entry", "stop", "broker-stop", "2r",
+                 "entry-ref", "stop-ref"}, {"signal"}),
+            "entry-zone": ({"entry-zone"}, {"signal"}),
+            "zone-band": ({"zone"}, {"signal"}),
+            "zone-level": ({"support", "resistance"}, {"bar"}),
+            "fib-level": ({"fib"}, {"bar"}),
+            "ote-band": ({"ote"}, {"bar"}),
+            "qm-head": ({"qm-head"}, {"bar", "signal"}),
+            "qm-neckline": ({"qm-neckline"}, {"bar", "signal"}),
+            "qm-level": ({"qm-level"}, {"bar", "signal"}),
+            "marker": ({"qm-touch", "formed", "first-touch"},
+                       {"bar"}),
+            "pool": ({"bsl", "ssl"}, {"situation"}),
+            "htf-level": ({"htf"}, {"situation"}),
+            "swing-marker": ({"swing"}, {"bar"}),
+            "structure-event": (
+                {"break", "failed_break", "sweep", "bos",
+                 "choch"}, {"bar"}),
+            "session-level": ({"session-high", "session-low"},
+                              {"situation"}),
+            "session-range": ({"session-range"},
+                              {"bar", "situation"}),
+            "expected-path": ({"expected-path"}, {"situation"}),
+        }
+        _event_roles = {"fill": "fill",
+                        "broker-stop-now": "sl",
+                        "partial": "partial", "exit": "exit"}
         _seen_exact = set()
         _seen_single = set()
         _signal_ids = set()
         for o in objects:
-            if not isinstance(o, dict):
+            if type(o) is not dict or set(o) != {
+                    "kind", "role", "panel", "tf", "ts", "price",
+                    "label", "source_obs_id", "source_kind",
+                    "edge_label"}:
                 raise ValueError(
                     "record object is corrupt")
             kind, role = o.get("kind"), o.get("role")
-            _target_role = isinstance(role, str) and (
-                (role.startswith("target-")
-                 and role[7:].isdigit() and len(role[7:]) <= 6)
-                or (role.startswith("target-")
-                    and role.endswith("-ref")
-                    and role[7:-4].isdigit()
-                    and len(role[7:-4]) <= 6))
-            if kind not in _known_kinds or not (
-                    role in _known_roles or _target_role):
+            _core = role[7:-4] if type(role) is str \
+                and role.startswith("target-") \
+                and role.endswith("-ref") else \
+                role[7:] if type(role) is str \
+                and role.startswith("target-") else ""
+            # Canonical ASCII rank only: target-01 / target-<arabic
+            # digit> are respelled duplicates of target-1.
+            _target_role = bool(_core) and _core.isascii() \
+                and _core.isdigit() and len(_core) <= 6 \
+                and str(int(_core)) == _core and int(_core) >= 1
+            if type(kind) is not str or type(role) is not str \
+                    or kind not in _known_kinds or not (
+                        role in _known_roles or _target_role):
                 defect("unknown-object",
                        f"object kind {kind!r} role {role!r} is not "
                        f"a chart object the collector emits",
                        _text(o.get("source_obs_id"), 256))
-            if not isinstance(o.get("edge_label"), bool) \
+            elif _target_role:
+                if kind != "trade-level" \
+                        or o.get("source_kind") != "signal":
+                    defect("unverifiable-source",
+                           f"target {role!r} is not a "
+                           f"signal-sourced trade level",
+                           _text(o.get("source_obs_id"), 256))
+            elif role in _event_roles:
+                if kind != "trade-level" or o.get(
+                        "source_kind") not in ("signal", "event"):
+                    defect("unverifiable-source",
+                           f"trade level {role!r} is sourced "
+                           f"from {o.get('source_kind')!r}",
+                           _text(o.get("source_obs_id"), 256))
+            elif kind == "zone-band" and role in ("fvg", "ob"):
+                if o.get("source_kind") != "bar":
+                    defect("unverifiable-source",
+                           "zone band is not bar-sourced",
+                           _text(o.get("source_obs_id"), 256))
+            else:
+                _roles_ok, _src_ok = _matrix.get(
+                    kind, (set(), set()))
+                if role not in _roles_ok \
+                        or o.get("source_kind") not in _src_ok:
+                    defect("unverifiable-source",
+                           f"object {kind!r}/{role!r} sourced "
+                           f"from {o.get('source_kind')!r} is not "
+                           f"a collector object",
+                           _text(o.get("source_obs_id"), 256))
+            if type(o.get("edge_label")) is not bool \
                     or not _text(o.get("tf"), 32) \
+                    or o.get("tf") != _text(o.get("tf"), 32) \
                     or not _text(o.get("label"), 512) \
-                    or not _text(o.get("ts"), 64):
+                    or o.get("label") != _text(o.get("label"), 512) \
+                    or not _text(o.get("ts"), 64) \
+                    or o.get("ts") != _text(o.get("ts"), 64) \
+                    or type(o.get("source_obs_id")) is not str \
+                    or len(o.get("source_obs_id")) > 512 \
+                    or type(o.get("panel")) is not str:
                 defect("corrupt-object",
                        f"object {role!r} carries junk "
                        f"tf/ts/label/edge_label fields",
@@ -1752,24 +1952,60 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                        f"usable positive price",
                        _text(o.get("source_obs_id"), 256))
             # The label must name the price the object sits at:
-            # a label claiming 9,999.9 on a 2,000.0 line is a
-            # fabricated level however honest the price field is.
-            if kind in ("trade-level", "session-level",
-                        "zone-level", "htf-level", "pool",
-                        "qm-head", "qm-neckline", "qm-level",
-                        "session-range", "expected-path") \
-                    and _price(price) is not None:
-                for _num in re.findall(
-                        r"\d{1,3}(?:,\d{3})+\.\d+|\d+\.\d+",
-                        _text(o.get("label"), 512)):
-                    if abs(float(_num.replace(",", ""))
-                           - _price(price)) > 0.06:
+            # a label claiming 9999 (integer, fullwidth, or
+            # scientific respelling) on a 2,000.0 line is a
+            # fabricated level however honest the price field
+            # is. Rank/strength/age/volume numbers are not
+            # prices and are excluded by context.
+            if _price(price) is not None and kind in (
+                    "trade-level", "session-level", "zone-level",
+                    "htf-level", "pool", "qm-head", "qm-neckline",
+                    "qm-level", "session-range", "entry-zone",
+                    "zone-band"):
+                _label = _text(o.get("label"), 512)
+                _nums = []
+                for _m in re.finditer(
+                        r"(?<![A-Za-z0-9_.])-?\d[\d,]*"
+                        r"(?:\.\d+)?(?:[eE][-+]?\d+)?",
+                        _label):
+                    _tok = _m.group(0)
+                    _before = _label[:_m.start()].rstrip()
+                    _after = _label[_m.end():].lstrip()
+                    if _before.endswith(("T", "x", "X")) \
+                            or _after.startswith(
+                                ("b ", "b)", "%", "R ", "R)")):
+                        continue
+                    if "@" in _label and _m.start() < \
+                            _label.index("@"):
+                        continue  # partial volume, not the price
+                    try:
+                        _nums.append(float(
+                            _tok.replace(",", "")))
+                    except ValueError:
+                        continue
+                if kind in ("entry-zone", "zone-band"):
+                    # Range label: price is the band midpoint.
+                    if len(_nums) >= 2 and abs(
+                            0.5 * (_nums[0] + _nums[1])
+                            - _price(price)) > 0.06:
                         defect("label-price",
-                               f"object {role!r} label "
-                               f"{o.get('label')!r} names a price "
-                               f"the object does not sit at",
+                               f"object {role!r} label range "
+                               f"does not midpoint at its price",
                                _text(o.get("source_obs_id"), 256))
-                        break
+                    elif kind == "entry-zone" and len(_nums) < 2:
+                        defect("label-price",
+                               "entry-zone label names no range",
+                               _text(o.get("source_obs_id"), 256))
+                elif role == "2r":
+                    pass  # label is " 2R ", checked vs signal
+                elif not _nums or any(
+                        abs(_n - _price(price)) > 0.06
+                        for _n in _nums):
+                    defect("label-price",
+                           f"object {role!r} label "
+                           f"{o.get('label')!r} does not name "
+                           f"the price the object sits at",
+                           _text(o.get("source_obs_id"), 256))
             # No lookahead: an object timestamped after the
             # record's as_of was drawn from the future.
             try:
@@ -1792,8 +2028,13 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                        f"object {role!r} ts/as_of is not a real "
                        f"timestamp",
                        _text(o.get("source_obs_id"), 256))
-            _exact = tuple(sorted(
-                (str(k), repr(v)[:256]) for k, v in o.items()))
+            _exact = (o.get("kind"), o.get("role"),
+                      o.get("panel"), o.get("tf"), o.get("ts"),
+                      _price(o.get("price")),
+                      _text(o.get("label"), 512),
+                      _text(o.get("source_obs_id"), 512),
+                      o.get("source_kind"),
+                      o.get("edge_label"))
             if _exact in _seen_exact:
                 defect("duplicate-object",
                        f"object {role!r} on panel "
@@ -1816,7 +2057,8 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                    "signal-sourced objects name different signals: "
                    + ", ".join(sorted(_signal_ids)[:4]))
         for r in refused:
-            if not isinstance(r, dict):
+            if type(r) is not dict or set(r) != {
+                    "kind", "role", "price", "reason"}:
                 raise ValueError(
                     "record refused entry is corrupt")
         for r in refused:
@@ -1874,10 +2116,15 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                             _ep = _epoch(float(_parts[2]))
                         except (TypeError, ValueError):
                             _ep = None
-                    if _ep is None:
+                    if _ep is None or _parts[2] != f"{_ep:.3f}":
                         defect("unverifiable-source",
                                f"event source {_sid!r} is not a "
                                f"valid event observation id", _sid)
+                    elif _event_roles.get(_role) != _parts[1]:
+                        defect("unverifiable-source",
+                               f"event-sourced object {_role!r} "
+                               f"rides a {_parts[1]!r} event",
+                               _sid)
                     elif _text(o.get("ts"), 64) \
                             and o["ts"] != _iso_from_epoch(_ep) \
                             and not _ts_within_ms(o["ts"], _ep):
@@ -1889,26 +2136,6 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                     defect("unverifiable-source",
                            "situation source names no situation",
                            _sid)
-                # Trade levels are the signal's own geometry (or
-                # its fill/stop/partial/exit events) — a situation
-                # or bar cannot attest an entry/stop/target.
-                if _role in ("entry", "stop", "2r", "entry-ref",
-                             "stop-ref", "broker-stop",
-                             "entry-zone") \
-                        or (isinstance(_role, str)
-                            and _role.startswith("target-")):
-                    if _sk != "signal":
-                        defect("unverifiable-source",
-                               f"trade level {_role!r} is sourced "
-                               f"from {_sk!r}, not the signal",
-                               _text(_sid, 256))
-                elif _role in ("fill", "broker-stop-now",
-                               "partial", "exit") \
-                        and _sk not in ("signal", "event"):
-                    defect("unverifiable-source",
-                           f"trade level {_role!r} is sourced "
-                           f"from {_sk!r}, not the signal or "
-                           f"its event", _text(_sid, 256))
             if o.get("source_kind") == "bar":
                 parsed = _parse_bar_obs(o.get("source_obs_id", ""))
                 if parsed is None:
@@ -1953,6 +2180,53 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                         except Exception:
                             _exact = False
                             _lo_ts = _hi_ts = None
+                        if _exact and o.get("kind") in (
+                                "swing-marker", "session-range",
+                                "structure-event"):
+                            # The price must be one this bar (or,
+                            # for a structure event, a bar up to
+                            # it) actually printed.
+                            try:
+                                _pos = frame.index.get_loc(ts)
+                            except (TypeError, ValueError,
+                                    KeyError):
+                                _pos = None
+                            _price_v = _price(o.get("price"))
+                            _ok = False
+                            if type(_pos) is int \
+                                    and _price_v is not None:
+                                if o.get("kind") == \
+                                        "swing-marker":
+                                    _lab = _text(
+                                        o.get("label"), 16).strip()
+                                    _col = "high" if _lab in (
+                                        "H", "HH", "LH", "EH") \
+                                        else "low"
+                                    _ok = _attained(
+                                        frame.iloc[_pos:_pos + 1],
+                                        _price_v) and abs(
+                                        _price_v - float(
+                                            frame[_col].iloc[_pos])
+                                    ) <= max(1e-9, _price_v * 1e-12) \
+                                        if list(frame.columns).count(
+                                            _col) == 1 else False
+                                elif o.get("kind") == \
+                                        "session-range":
+                                    _ok = _attained(
+                                        frame.iloc[_pos:_pos + 1],
+                                        _price_v)
+                                else:
+                                    _ok = _attained(
+                                        frame.iloc[:_pos + 1],
+                                        _price_v)
+                            if not _ok:
+                                defect(
+                                    "unverifiable-source",
+                                    f"bar-sourced object "
+                                    f"{o.get('role', '?')} price "
+                                    f"{o.get('price')!r} never "
+                                    f"printed at its source bar",
+                                    o.get("source_obs_id", ""))
                         if not _exact:
                             if _lo_ts is not None and not (
                                     _lo_ts <= ts <= _hi_ts):
@@ -2033,13 +2307,13 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                            f"{MIN_LABEL_GAP_PX:.0f}px minimum")
                     break
         # ---- signal mismatch (one tick)
-        if not isinstance(signal, dict) or not signal:
+        if type(signal) is not dict or not signal:
             # No signal to check against is not a pass: the
             # trade levels would be unattested fabrications.
             defect("signal-mismatch",
                    "no signal supplied — trade levels cannot be "
                    "checked against the signal they claim")
-        if isinstance(signal, dict) and signal:
+        if type(signal) is dict and signal:
             tol = SIGNAL_MISMATCH_TOL + 1e-9
             by_role = {}
             for o in objects:
@@ -2059,23 +2333,29 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                         return v
                 return None
 
+            # A partial signal attests nothing: entry, stop,
+            # direction and targets are the signal's geometry,
+            # and a chart checked against half of it passes
+            # fabricated levels on the unchecked half.
+            for _req in ("entry", "stop", "direction",
+                         "targets"):
+                if _req not in signal or signal[_req] is None:
+                    defect("signal-mismatch",
+                           f"{_req}: signal does not carry it — "
+                           f"the chart cannot be checked")
             entry = _sig_price("entry")
             stop = _sig_price("stop")
             fill_sig = _sig_price("fill_price", "fill")
             broker_sig = _sig_price("broker_stop")
+            exit_sig = _sig_price("exit_price", "exit")
+            direction = _direction(signal.get("direction"))
             if "direction" in signal \
-                    and signal["direction"] is not None:
-                direction = _direction(signal["direction"])
-                if direction == 0:
-                    defect("signal-mismatch",
-                           f"direction: signal value "
-                           f"{signal['direction']!r} is not an "
-                           f"exact +/-1 direction")
-            elif entry is not None and stop is not None \
-                    and entry != stop:
-                direction = 1 if entry > stop else -1
-            else:
-                direction = 0
+                    and signal["direction"] is not None \
+                    and direction == 0:
+                defect("signal-mismatch",
+                       f"direction: signal value "
+                       f"{signal['direction']!r} is not an "
+                       f"exact +/-1 direction")
             if entry is not None and stop is not None \
                     and direction in (1, -1) \
                     and (stop - entry) * direction >= 0:
@@ -2086,7 +2366,10 @@ def review_chart(record: dict, *, frames, signal) -> dict:
             _targets_raw = signal.get("targets")
             targets = []
             if _targets_raw is not None:
-                if not isinstance(_targets_raw, (list, tuple)) \
+                _targets_raw = list(_targets_raw[:10001]) \
+                    if type(_targets_raw) in (list, tuple) \
+                    else _targets_raw
+                if type(_targets_raw) not in (list, tuple) \
                         or len(_targets_raw) > 10000:
                     defect("signal-mismatch",
                            "targets: signal targets are not a "
@@ -2204,6 +2487,29 @@ def review_chart(record: dict, *, frames, signal) -> dict:
                            f"{o.get('price')!r}, signal says "
                            f"{broker_sig:.2f}",
                            _text(o.get("source_obs_id"), 256))
+                if o.get("role") == "exit" \
+                        and exit_sig is not None and (
+                            _price(o.get("price")) is None or abs(
+                                _price(o["price"]) - exit_sig)
+                            > tol):
+                    defect("signal-mismatch",
+                           f"exit: chart shows "
+                           f"{o.get('price')!r}, signal says "
+                           f"{exit_sig:.2f}",
+                           _text(o.get("source_obs_id"), 256))
+                if o.get("role") == "entry-zone" and type(
+                        signal.get("entry_zone")) in (list, tuple):
+                    _ez = signal["entry_zone"]
+                    _za = _price(_ez[0]) if len(_ez) >= 2 else None
+                    _zb = _price(_ez[1]) if len(_ez) >= 2 else None
+                    if _za is None or _zb is None or _za == _zb \
+                            or _price(o.get("price")) is None \
+                            or abs(_price(o["price"])
+                                   - 0.5 * (_za + _zb)) > tol:
+                        defect("signal-mismatch",
+                               "entry-zone: chart zone does not "
+                               "match the signal zone",
+                               _text(o.get("source_obs_id"), 256))
                 if o.get("role") == "2r":
                     if entry is None or stop is None \
                             or direction not in (1, -1):
@@ -2239,14 +2545,14 @@ def stamp_chart_png(png: bytes, record: dict) -> bytes:
     Chart-Record (the record hash), Chart-Commit and Chart-Run
     (P0 provenance).  The stamp is the chart's own claim about
     itself; the sidecar JSON carries the full record."""
-    if not isinstance(record, dict):
+    if type(record) is not dict:
         record = {}
     prov = record.get("provenance")
-    if not isinstance(prov, dict):
+    if type(prov) is not dict:
         prov = {}
     _sha = record.get("record_sha")
     stamps = {
-        "Chart-Record": _sha if isinstance(_sha, str)
+        "Chart-Record": _sha if type(_sha) is str
         and re.fullmatch(r"[0-9a-f]{64}", _sha) else "",
         "Chart-Commit": _text(prov.get("commit"), 128),
         "Chart-Run": _text(prov.get("run_id"), 128),
@@ -2265,11 +2571,14 @@ def png_pixel_diff(a: bytes, b: bytes) -> dict:
     small diff."""
     import matplotlib.image as mpimg
 
-    if not isinstance(a, (bytes, bytearray)) \
-            or not isinstance(b, (bytes, bytearray)) \
+    if type(a) not in (bytes, bytearray) \
+            or type(b) not in (bytes, bytearray) \
             or not a or not b \
-            or len(a) > 64_000_000 or len(b) > 64_000_000:
-        raise ValueError("not a readable PNG: junk or oversize input")
+            or len(a) > 64_000_000 or len(b) > 64_000_000 \
+            or not _complete_png(bytes(a)) \
+            or not _complete_png(bytes(b)):
+        raise ValueError("not a readable PNG: junk, truncated, "
+                         "or oversize input")
     for _png in (a, b):
         # Dimensions from the IHDR header BEFORE decoding: a
         # small compressed PNG can expand to gigapixels, and
@@ -2311,4 +2620,5 @@ def read_chart_stamps(png: bytes) -> dict:
     """The Chart-* tEXt stamps carried by a stamped PNG."""
     text = read_png_text(png)
     return {k: v for k, v in text.items()
-            if k.startswith("Chart-")}
+            if k.startswith("Chart-")
+            and all(32 <= ord(c) < 127 for c in k)}

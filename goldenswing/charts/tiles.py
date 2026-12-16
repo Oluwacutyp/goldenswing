@@ -34,11 +34,13 @@ MONO = "DejaVu Sans Mono"
 
 
 def _num(x):
-    """Exact finite measurement or None: bool/str/huge absent."""
+    """Exact finite measurement or None: bool/str/huge absent.
+    Subclass __float__ lies read the exact underlying value."""
     if isinstance(x, bool) or not isinstance(x, (int, float)):
         return None
     try:
-        v = float(x)
+        v = float(int.__int__(x)) if isinstance(x, int) \
+            else float.__float__(x)
     except OverflowError:
         return None
     return v if math.isfinite(v) and abs(v) < 1e15 else None
@@ -62,7 +64,8 @@ def tile(ax, x: float, y: float, w: float, h: float) -> None:
 def tile_label(ax, x: float, y: float, text: str) -> None:
     """A tile's small caps label, top-left inside the tile."""
     ax.text(_coord(x), _coord(y),
-            text[:256] if isinstance(text, str) else "",
+            str.__str__(text)[:256]
+            if isinstance(text, str) else "",
             fontsize=11, fontweight="bold",
             color=MUTED, ha="left", va="top")
 
@@ -80,7 +83,8 @@ def unavailable(ax, cx: float, cy: float, reason: str, *,
     ax.text(cx, cy + 0.045, "—", fontsize=size, fontweight="bold",
             family=MONO, color=MUTED, ha="center", va="center")
     ax.text(cx, cy - 0.075,
-            reason[:256] if isinstance(reason, str) else "",
+            str.__str__(reason)[:256]
+            if isinstance(reason, str) else "",
             fontsize=10.5,
             color=MUTED, ha="center", va="center")
 
@@ -140,8 +144,8 @@ def target_bar(ax, *, x0: float, x1: float, y: float, h: float,
                 "— target unavailable", fontsize=10.5,
                 color=MUTED, ha="center", va="center")
         return
-    tick_label = tick_label[:64] if isinstance(tick_label, str) \
-        else ""
+    tick_label = str.__str__(tick_label)[:64] \
+        if isinstance(tick_label, str) else ""
     frac = max(0.0, min(1.0, pct_v / 100.0))
     ax.add_patch(_rect((x0, y), x1 - x0, h,
                            facecolor=EDGE, edgecolor="none"))

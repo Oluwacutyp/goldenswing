@@ -106,13 +106,13 @@ import re
 import stat as _stat
 import time as _time
 from datetime import datetime, timezone
-from itertools import islice, pairwise
+from itertools import pairwise
 from pathlib import Path
 
 import pandas as pd
 
 from ..features.divergence import rsi_wilder
-from .safe_json import clean_bar_dicts, dumps_for_html
+from .safe_json import clean_bar_dicts, dumps_for_html, is_secret_key
 from .structure import (
     label_swings,
     measure_workspace,
@@ -174,15 +174,38 @@ _FINISHED = ("target", "stop", "timeout", "invalidation")
 
 
 def _exact(value):
-    """Exact finite float or None: bool/str/bytes, 10**400 and
-    absurd magnitudes are absent, never a measurement."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    """Exact finite float or None (chart5b): bool/str/bytes,
+    Decimal, a custom Real / lying __float__ subclass, 10**400
+    and absurd magnitudes are absent, never a measurement.
+    Exact int/float (underlying value), numpy and Fraction
+    exact forms ride."""
+    if isinstance(value, (bool, str, bytes)):
         return None
     try:
-        v = float(value)
+        if isinstance(value, int):
+            v = float(int.__int__(value))
+        elif isinstance(value, float):
+            v = float.__float__(value)
+        elif type(value).__module__ in ("numpy", "fractions"):
+            v = float(value)
+        else:
+            return None
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and abs(v) < 1e15 else None
+
+
+def _plain_seq(values, cap=10000):
+    if isinstance(values, list):
+        return list.__getitem__(values, slice(cap))
+    if isinstance(values, tuple):
+        return tuple.__getitem__(values, slice(cap))
+    return []
+
+
+def _get(mapping, key):
+    return dict.get(mapping, key) if isinstance(mapping, dict) \
+        else None
 
 
 def _price(value):
@@ -211,7 +234,7 @@ def _text(value, cap=128):
     if not isinstance(value, str):
         return None
     text = "".join(ch if ch.isprintable() else " "
-                   for ch in value).strip()[:cap]
+                   for ch in str.__str__(value)).strip()[:cap]
     return text or None
 
 
@@ -247,19 +270,28 @@ def _geometry_ok(c) -> bool:
     (opposite the stop), ATR a volatility not a price. Junk
     geometry (entry==stop, negative prices, wrong-side target)
     earned TAKE on its r alone."""
-    entry, stop = _price(c.get("entry")), _price(c.get("stop"))
-    atr = _price(c.get("atr"))
+    entry = _price(_get(c, "entry"))
+    stop = _price(_get(c, "stop"))
+    atr = _price(_get(c, "atr"))
     if entry is None or stop is None or atr is None:
         return False
-    if entry == stop or atr >= entry:
+    # Qualified geometry (chart5b): ATR a volatility for this
+    # instrument (not ~the price itself), risk a real fraction
+    # of ATR (a 0.01 stop under a 5 ATR is friction, not risk),
+    # and a first target within a plausible R of the stop.
+    if entry == stop or atr > entry / 4:
+        return False
+    if abs(entry - stop) < atr / 100:
         return False
     if not entry / 2 <= stop <= entry * 2:
         return False
-    target = c.get("target")
+    target = _get(c, "target")
     if target is None:
-        return c.get("reason") != "target"
+        return _text(_get(c, "reason"), 32) != "target"
     target = _price(target)
     if target is None or not entry / 2 <= target <= entry * 2:
+        return False
+    if abs(target - entry) > 100 * abs(entry - stop):
         return False
     return (target - entry) * (entry - stop) > 0
 
@@ -290,20 +322,24 @@ def _r_consistent(row) -> bool:
     broker-stop risk denominator tighter than the structural
     stop in the row — but they are bounds. An open trade has
     no result yet: any r on it is fabricated."""
-    reason, r = row.get("reason"), row.get("r")
+    reason = _text(_get(row, "reason"), 32)
+    r = _r_value(_get(row, "r"))
     if reason == "open":
         return r is None
     if r is None:
         return False
-    entry, stop = _price(row.get("entry")), _price(row.get("stop"))
+    entry, stop = _price(_get(row, "entry")), _price(_get(row, "stop"))
     if entry is None or stop is None or entry == stop:
         return False
     risk = abs(entry - stop)
-    target = _price(row.get("target"))
+    target = _price(_get(row, "target"))
     geom_r = abs(target - entry) / risk if target is not None \
         else None
+    # No recorded target: a timeout/invalidation exit is bounded
+    # like a stop (-5..+5R); +100R with no target to reach is
+    # fabricated however clean the row looks.
     ceiling = (geom_r + max(1.0, 0.5 * geom_r)
-               if geom_r is not None else MAX_ABS_R)
+               if geom_r is not None else 5.0)
     if reason == "target":
         return 0 < r <= ceiling
     if reason == "stop":
@@ -313,9 +349,13 @@ def _r_consistent(row) -> bool:
     return False
 
 
-def _bounded_copy(obj, depth=0, _budget=None):
+def _bounded_copy(obj, depth=0, _budget=None, _seen=frozenset()):
     """Deep copy into bounded plain data (aliasing/flood guard
-    for caller-supplied reader/coverage/model sections)."""
+    for caller-supplied reader/coverage/model sections).
+
+    Secret-named keys are stripped (chart5b), cycles are
+    absent, lying containers read as underlying data, and
+    numbers are exact plain values."""
     if _budget is None:
         _budget = [20000]
     if depth > 8 or _budget[0] <= 0:
@@ -324,45 +364,57 @@ def _bounded_copy(obj, depth=0, _budget=None):
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
-        return obj if abs(obj) <= 10 ** 15 else None
+        v = int.__int__(obj)
+        return v if abs(v) <= 10 ** 15 else None
     if isinstance(obj, float):
-        return obj if math.isfinite(obj) and abs(obj) <= 1e15 else None
+        v = float.__float__(obj)
+        return v if math.isfinite(v) and abs(v) <= 1e15 else None
     if isinstance(obj, str):
         return "".join(ch if ch.isprintable() else " "
-                       for ch in obj[:512])
+                       for ch in str.__str__(obj)[:512])
     if isinstance(obj, dict):
+        if id(obj) in _seen:
+            return None
+        seen = _seen | {id(obj)}
         out = {}
-        try:
-            items = islice(obj.items(), 500)
-            for k, v in items:
-                key = _text(k, 128) if isinstance(k, str) else None
-                # First wins: a truncated/respelled key must not
-                # silently overwrite an earlier entry.
-                if key is not None and key not in out:
-                    out[key] = _bounded_copy(v, depth + 1, _budget)
-        except Exception:  # noqa: BLE001 — lying mapping
-            return out
+        for k, v in list(dict.items(obj))[:500]:
+            if isinstance(k, str) and is_secret_key(k):
+                continue
+            key = _text(k, 128) if isinstance(k, str) else None
+            # First wins: a truncated/respelled key must not
+            # silently overwrite an earlier entry.
+            if key is not None and key not in out:
+                out[key] = _bounded_copy(
+                    v, depth + 1, _budget, seen)
         return out
     if isinstance(obj, (list, tuple)):
-        try:
-            return [_bounded_copy(v, depth + 1, _budget)
-                    for v in islice(obj, 2000)]
-        except Exception:  # noqa: BLE001 — lying sequence
-            return []
+        if id(obj) in _seen:
+            return None
+        seen = _seen | {id(obj)}
+        return [_bounded_copy(v, depth + 1, _budget, seen)
+                for v in _plain_seq(obj, 2000)]
     return None
 
 
 def _ts_of(index_value):
     """Unix seconds for a bar timestamp (LWC time), or None for
     bool/string/huge junk — int(True)=1 drew a 1970 bar."""
-    if isinstance(index_value, bool):
+    if isinstance(index_value, (bool, str, bytes)):
         return None
-    try:
-        ts = int(index_value.timestamp())
-    except Exception:  # noqa: BLE001 — maybe already epoch seconds
-        if not isinstance(index_value, numbers.Integral):
-            return None
+    if isinstance(index_value, int):
+        ts = int.__int__(index_value)
+    elif type(index_value).__module__ == "numpy" and \
+            isinstance(index_value, numbers.Integral):
         ts = int(index_value)
+    else:
+        try:
+            stamp = index_value.timestamp()
+        except Exception:  # noqa: BLE001 — not a timestamp
+            return None
+        v = _exact(stamp)
+        if v is None:
+            return None
+        ts = int(v)
     return ts if 0 <= ts <= _time.time() + 3600 else None
 
 
@@ -485,18 +537,19 @@ def _clean_levels(levels) -> list:
     real prices, high above low, plain bounded labels. A junk
     level (negative price, huge label) is dropped, never drawn."""
     out = []
-    if not isinstance(levels, (list, tuple)):
-        return out
-    for lv in levels[:20]:
+    for lv in _plain_seq(levels, 20):
         if not isinstance(lv, dict):
             continue
-        high, low = _price(lv.get("high")), _price(lv.get("low"))
+        high = _price(_get(lv, "high"))
+        low = _price(_get(lv, "low"))
         if high is None or low is None or high < low:
             continue
         out.append({
-            "label_high": _text(lv.get("label_high"), 64) or "level",
+            "label_high": _text(_get(lv, "label_high"), 64)
+            or "level",
             "high": high,
-            "label_low": _text(lv.get("label_low"), 64) or "level",
+            "label_low": _text(_get(lv, "label_low"), 64)
+            or "level",
             "low": low})
     return out
 
@@ -518,8 +571,7 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     # (payload smuggling, aliasing), and one trade repeated —
     # same object or same content — is one trade, never ten
     # copies earning TAKE.
-    raw = candidates[:MAX_CANDIDATES] \
-        if isinstance(candidates, (list, tuple)) else []
+    raw = _plain_seq(candidates, MAX_CANDIDATES)
     rows, seen_ids, seen_rows, duplicates = [], set(), set(), 0
     for c in raw:
         if not isinstance(c, dict):
@@ -528,25 +580,24 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             duplicates += 1
             continue
         seen_ids.add(id(c))
+        reason = _text(_get(c, "reason"), 32)
         row = {
-            "bar": _count_or_none(c.get("bar")),
-            "time": _stamp(c.get("time")),
-            "entry": _price(c.get("entry")),
-            "stop": _price(c.get("stop")),
-            "target": _price(c.get("target")),
-            "atr": _price(c.get("atr")),
-            "r": _r_value(c.get("r")),
-            "reason": c.get("reason") if isinstance(
-                c.get("reason"), str)
-            and c.get("reason") in OUTCOMES else None,
-            "hold": _count_or_none(c.get("hold")),
+            "bar": _count_or_none(_get(c, "bar")),
+            "time": _stamp(_get(c, "time")),
+            "entry": _price(_get(c, "entry")),
+            "stop": _price(_get(c, "stop")),
+            "target": _price(_get(c, "target")),
+            "atr": _price(_get(c, "atr")),
+            "r": _r_value(_get(c, "r")),
+            "reason": reason if reason in OUTCOMES else None,
+            "hold": _count_or_none(_get(c, "hold")),
         }
-        # Identity is the instant + geometry + result: the same
-        # trade respelled ("Z" vs "+01:00" shifted, a different
-        # bar/hold claim) is one trade, never ten earning TAKE.
+        # Identity is the instant + trade geometry: the same
+        # trade respelled ("Z" vs "+01:00" shifted, jittered
+        # atr/bar/hold claims) is one trade, never ten copies
+        # earning TAKE (chart5b).
         key = (_stamp_epoch(row["time"]),) + tuple(
-            row[k] for k in ("entry", "stop", "target", "atr",
-                             "r", "reason"))
+            row[k] for k in ("entry", "stop", "target"))
         if key in seen_rows:
             duplicates += 1
             continue
@@ -793,31 +844,35 @@ def _clean_expected_path(path):
     never rides the model/page JSON."""
     if not isinstance(path, dict):
         return None
-    target = _price(path.get("target_price"))
-    raw_points = path.get("points")
+    target = _price(_get(path, "target_price"))
+    raw_points = _get(path, "points")
     if target is None or not isinstance(raw_points, (list, tuple)):
         return None
     points = []
-    for pt in raw_points[:20]:
+    for pt in _plain_seq(raw_points, 20):
         if not isinstance(pt, dict):
             continue
-        price = _price(pt.get("price"))
+        price = _price(_get(pt, "price"))
         if price is None:
             continue
-        bar = pt.get("bar")
+        raw_ts = _get(pt, "ts")
+        ts = _stamp(raw_ts)
+        if raw_ts is not None and ts is None:
+            continue  # future/junk-stamped point is absent
+        bar = _count_or_none(_get(pt, "bar"))
+        kind = _text(_get(pt, "kind"), 32)
         points.append({
-            "bar": bar if isinstance(bar, int)
-            and not isinstance(bar, bool) and 0 <= bar <= 10 ** 7
+            "bar": bar if bar is not None and bar <= 10 ** 7
             else None,
-            "ts": _stamp(pt.get("ts")),
+            "ts": ts,
             "price": price,
-            "kind": pt.get("kind") if pt.get("kind") in (
+            "kind": kind if kind in (
                 "close", "swing", "target") else "swing",
-            "projected": pt.get("projected") is True})
+            "projected": _get(pt, "projected") is True})
     if not points:
         return None
     return {"points": points, "target_price": target,
-            "target_label": _text(path.get("target_label"), 128)
+            "target_label": _text(_get(path, "target_label"), 128)
             or "target"}
 
 
@@ -1258,8 +1313,8 @@ def _count(value) -> int:
 
 
 def _rows(value) -> list:
-    return [r for r in value[:5000] if isinstance(r, dict)] \
-        if isinstance(value, (list, tuple)) else []
+    return [r for r in _plain_seq(value, 5000)
+            if isinstance(r, dict)]
 
 
 def _esc(value, cap=512) -> str:
@@ -1282,15 +1337,15 @@ def _fmt_price(value) -> str:
 
 def _clean_candidate(c, code) -> dict:
     row = {
-        "bar": _count_or_none(c.get("bar")),
-        "time": _stamp(c.get("time")),
-        "entry": _price(c.get("entry")),
-        "stop": _price(c.get("stop")),
-        "target": _price(c.get("target")),
-        "atr": _price(c.get("atr")),
-        "r": _r_value(c.get("r")),
+        "bar": _count_or_none(_get(c, "bar")),
+        "time": _stamp(_get(c, "time")),
+        "entry": _price(_get(c, "entry")),
+        "stop": _price(_get(c, "stop")),
+        "target": _price(_get(c, "target")),
+        "atr": _price(_get(c, "atr")),
+        "r": _r_value(_get(c, "r")),
         "reason": code,
-        "hold": _count_or_none(c.get("hold")),
+        "hold": _count_or_none(_get(c, "hold")),
     }
     if code == "open":
         row["r"] = None
@@ -1306,28 +1361,28 @@ def _normalized_groups(model) -> list:
     exact counts, total R recomputed or bounded — a forged
     group/total/count never renders as measured."""
     groups, seen, seen_trades = [], set(), set()
-    for g in _rows(model.get("groups") if isinstance(model, dict)
-                   else None):
-        code = g.get("code")
-        if not isinstance(code, str) or code not in OUTCOMES \
-                or code in seen:
+    for g in _rows(_get(model, "groups")):
+        code = _text(_get(g, "code"), 32)
+        if code not in OUTCOMES or code in seen:
             continue
         seen.add(code)
         # One trade once, across groups too: ten copies of one
         # winner (or the same row in target AND stop) earned
         # TAKE on a forged page model.
         cands, duplicates = [], 0
-        for c in _rows(g.get("candidates"))[:MAX_GROUP_ROWS]:
+        for c in _rows(_get(g, "candidates"))[:MAX_GROUP_ROWS]:
             row = _clean_candidate(c, code)
-            key = (_stamp_epoch(row["time"]), code) + tuple(
-                row[k] for k in ("entry", "stop", "target",
-                                 "atr", "r"))
+            # One trade once across groups too (chart5b): the
+            # same instant+geometry in target AND stop, or with
+            # jittered atr/r claims, is one trade.
+            key = (_stamp_epoch(row["time"]),) + tuple(
+                row[k] for k in ("entry", "stop", "target"))
             if key in seen_trades:
                 duplicates += 1
                 continue
             seen_trades.add(key)
             cands.append(row)
-        count = _count_or_none(g.get("count"))
+        count = _count_or_none(_get(g, "count"))
         if count is not None:
             count = max(len(cands), count - duplicates)
         else:
@@ -1336,7 +1391,7 @@ def _normalized_groups(model) -> list:
                 c["r"] is not None for c in cands):
             total_r = sum(c["r"] for c in cands)
         elif count > len(cands):
-            total = _exact(g.get("total_r"))
+            total = _exact(_get(g, "total_r"))
             total_r = total if total is not None and abs(
                 total) <= MAX_ABS_R * count else None
         else:
@@ -1352,30 +1407,32 @@ def _normalized_groups(model) -> list:
 
 def _normalized_hub(model) -> list:
     hub, seen = [], set()
-    for h in _rows(model.get("hub") if isinstance(model, dict)
-                   else None):
-        tf = h.get("tf")
+    for h in _rows(_get(model, "hub")):
+        tf = _text(_get(h, "tf"), 16)
         if tf not in ("H1", "M15", "M30", "H4", "D1") \
                 or tf in seen:
             continue
         seen.add(tf)
-        last, atr = _price(h.get("last_close")), _price(h.get("atr"))
-        if h.get("available") is not True or last is None \
+        last = _price(_get(h, "last_close"))
+        atr = _price(_get(h, "atr"))
+        if _get(h, "available") is not True or last is None \
                 or atr is None or atr >= last:
             hub.append({"tf": tf, "available": False,
                         "reason": "no bars in this export"})
             continue
         hub.append({
             "tf": tf, "available": True,
-            "trend": h.get("trend") if h.get("trend") in (
+            "trend": _text(_get(h, "trend"), 32)
+            if _text(_get(h, "trend"), 32) in (
                 "up", "down", "mixed", "flat", "unknown")
             else "unknown",
-            "regime": h.get("regime") if h.get("regime") in (
+            "regime": _text(_get(h, "regime"), 32)
+            if _text(_get(h, "regime"), 32) in (
                 "expansion", "contraction", "normal", "unknown")
             else "unknown",
             "last_close": last, "atr": atr,
-            "last_ts": _stamp(h.get("last_ts")),
-            "bars": _count_or_none(h.get("bars"))})
+            "last_ts": _stamp(_get(h, "last_ts")),
+            "bars": _count_or_none(_get(h, "bars"))})
     return hub
 
 
@@ -1470,10 +1527,10 @@ def _cand_rows(model: dict) -> str:
 
 def _reader_section(model: dict) -> str:
     """The reader evidence section, or its named absence."""
-    reader = model.get("reader") if isinstance(model, dict) else None
+    reader = _get(model, "reader") if isinstance(model, dict) else None
     if not isinstance(reader, dict) \
-            or reader.get("available") is not True:
-        line = _text(reader.get("verdict_line"), 512) \
+            or _get(reader, "available") is not True:
+        line = _text(_get(reader, "verdict_line"), 512) \
             if isinstance(reader, dict) else None
         return ('<p class="reader-verdict">'
                 + html.escape(line or
@@ -1483,44 +1540,44 @@ def _reader_section(model: dict) -> str:
                   "neutral": "no direction", "missing": "no data"}
     rows = []
     seen_tf = set()
-    for r in _rows(reader.get("rows"))[:20]:
-        tf = _text(r.get("tf"), 16)
+    for r in _rows(_get(reader, "rows"))[:20]:
+        tf = _text(_get(r, "tf"), 16)
         if tf is None or tf in seen_tf:
             continue
         seen_tf.add(tf)
-        poc_v = _price(r.get("poc"))
+        poc_v = _price(_get(r, "poc"))
         poc = f"{poc_v:,.1f}" if poc_v is not None else "—"
-        band = r.get("ote_band")
+        band = _plain_seq(_get(r, "ote_band"), 2)
         ote = "—"
-        if isinstance(band, (list, tuple)) and len(band) == 2:
+        if len(band) == 2:
             lo, hi = _price(band[0]), _price(band[1])
             if lo is not None and hi is not None and lo <= hi:
                 ote = f"{lo:,.1f}–{hi:,.1f}"
-        bias = r.get("bias_word") if r.get("bias_word") in (
+        bias = _text(_get(r, "bias_word"), 32)
+        bias = bias if bias in (
             "long", "short", "flat", "no data") else "no data"
         bias_cls = ("up" if bias == "long"
                     else "dn" if bias == "short" else "")
-        state = r.get("state") if isinstance(r.get("state"), str) \
-            and r.get("state") in state_word \
-            else "missing"
+        state = _text(_get(r, "state"), 32)
+        state = state if state in state_word else "missing"
         rows.append(
             f"<tr><td>{_esc(tf, 16)}</td>"
             f"<td class=\"{bias_cls}\">{bias}</td>"
-            f"<td>{_esc(r.get('phase'), 64) or '—'}</td>"
+            f"<td>{_esc(_get(r, 'phase'), 64) or '—'}</td>"
             f"<td><span class=\"pillstate {state}\">"
             f"{state_word[state]}</span></td>"
             f"<td>{poc}</td><td>{ote}</td>"
-            f"<td>{_esc(r.get('reaction'), 128) or '—'}</td></tr>")
+            f"<td>{_esc(_get(r, 'reaction'), 128) or '—'}</td></tr>")
     lines = "".join(
         f"<p>{_esc(reader[k], 512)}</p>"
         for k in ("confluence_line", "entry_line", "validity_line")
         if _text(reader.get(k), 512))
-    as_of = _stamp(reader.get("as_of"))
+    as_of = _stamp(_get(reader, "as_of"))
     as_of_html = (f'<p class="mut">Read on closed bars as of '
                   f"{html.escape(as_of)} UTC.</p>" if as_of else "")
     return (
         f'<p class="reader-verdict">'
-        f"{_esc(reader.get('verdict_line'), 512)}</p>"
+        f"{_esc(_get(reader, 'verdict_line'), 512)}</p>"
         f'<div class="reader-lines">{lines}</div>'
         f'<div class="tblwrap"><table class="reader"><thead><tr>'
         f"<th>Timeframe</th><th>Bias</th><th>Phase</th><th>State</th>"
@@ -1550,20 +1607,19 @@ def _coverage_section(model: dict) -> str:
     exact counts, finished <= candidates, bounded total R —
     expectancy and absent/blind are derived, never supplied
     (a junk verdict_line crashed; finished=99 of 2 fabricated)."""
-    cov = model.get("coverage") if isinstance(model, dict) else None
+    cov = _get(model, "coverage") if isinstance(model, dict) else None
     if not isinstance(cov, dict) or not cov:
         return ('<p class="reader-verdict">Coverage: no '
                 'measurement on this page.</p>')
     sessions, seen = [], set()
-    for row in _rows(cov.get("sessions")):
-        code = row.get("session")
-        if not isinstance(code, str) \
-                or code not in _SESSION_COLORS or code in seen:
+    for row in _rows(_get(cov, "sessions")):
+        code = _text(_get(row, "session"), 32)
+        if code not in _SESSION_COLORS or code in seen:
             continue
         seen.add(code)
-        cand = _count_or_none(row.get("candidates"))
-        fin = _count_or_none(row.get("finished"))
-        total_r = _exact(row.get("total_r"))
+        cand = _count_or_none(_get(row, "candidates"))
+        fin = _count_or_none(_get(row, "finished"))
+        total_r = _exact(_get(row, "total_r"))
         if cand is None or fin is None or fin > cand \
                 or total_r is None \
                 or abs(total_r) > MAX_ABS_R * fin:
@@ -1721,35 +1777,36 @@ def _clean_reader(reader):
     JSON even where the visible section already dashed it."""
     if not isinstance(reader, dict):
         return None
-    if reader.get("available") is not True:
+    if _get(reader, "available") is not True:
         return {"available": False,
-                "verdict_line": _text(reader.get("verdict_line"), 512)}
+                "verdict_line": _text(_get(reader, "verdict_line"), 512)}
     rows, seen = [], set()
-    for r in _rows(reader.get("rows"))[:20]:
-        tf = _text(r.get("tf"), 16)
+    for r in _rows(_get(reader, "rows"))[:20]:
+        tf = _text(_get(r, "tf"), 16)
         if tf is None or tf in seen:
             continue
         seen.add(tf)
-        band = r.get("ote_band")
+        band = _plain_seq(_get(r, "ote_band"), 2)
         ote = None
-        if isinstance(band, (list, tuple)) and len(band) == 2:
+        if len(band) == 2:
             lo, hi = _price(band[0]), _price(band[1])
             if lo is not None and hi is not None and lo <= hi:
                 ote = [lo, hi]
         rows.append({
             "tf": tf,
-            "bias_word": r.get("bias_word")
-            if r.get("bias_word") in ("long", "short", "flat",
-                                      "no data") else "no data",
-            "phase": _text(r.get("phase"), 64) or "",
-            "state": r.get("state") if r.get("state") in (
+            "bias_word": _text(_get(r, "bias_word"), 32)
+            if _text(_get(r, "bias_word"), 32) in (
+                "long", "short", "flat", "no data") else "no data",
+            "phase": _text(_get(r, "phase"), 64) or "",
+            "state": _text(_get(r, "state"), 32)
+            if _text(_get(r, "state"), 32) in (
                 "agree", "conflict", "neutral", "missing")
             else "missing",
-            "poc": _price(r.get("poc")), "ote_band": ote,
-            "reaction": _text(r.get("reaction"), 128) or ""})
+            "poc": _price(_get(r, "poc")), "ote_band": ote,
+            "reaction": _text(_get(r, "reaction"), 128) or ""})
     out = {"available": True,
-           "verdict_line": _text(reader.get("verdict_line"), 512),
-           "rows": rows, "as_of": _stamp(reader.get("as_of"))}
+           "verdict_line": _text(_get(reader, "verdict_line"), 512),
+           "rows": rows, "as_of": _stamp(_get(reader, "as_of"))}
     for k in ("confluence_line", "entry_line", "validity_line"):
         out[k] = _text(reader.get(k), 512)
     return out
@@ -1759,15 +1816,14 @@ def _clean_coverage(cov):
     if not isinstance(cov, dict):
         return None
     sessions, seen = [], set()
-    for row in _rows(cov.get("sessions")):
-        code = row.get("session")
-        if not isinstance(code, str) \
-                or code not in _SESSION_COLORS or code in seen:
+    for row in _rows(_get(cov, "sessions")):
+        code = _text(_get(row, "session"), 32)
+        if code not in _SESSION_COLORS or code in seen:
             continue
         seen.add(code)
-        cand = _count_or_none(row.get("candidates"))
-        fin = _count_or_none(row.get("finished"))
-        total_r = _exact(row.get("total_r"))
+        cand = _count_or_none(_get(row, "candidates"))
+        fin = _count_or_none(_get(row, "finished"))
+        total_r = _exact(_get(row, "total_r"))
         if cand is None or fin is None or fin > cand \
                 or total_r is None \
                 or abs(total_r) > MAX_ABS_R * fin:
@@ -1793,7 +1849,7 @@ def _clean_coverage(cov):
                                 if s["session"] != "unknown"
                                 and not s["present"]],
             "candidates": sum(s["candidates"] for s in sessions),
-            "verdict_line": _text(cov.get("verdict_line"), 512)}
+            "verdict_line": _text(_get(cov, "verdict_line"), 512)}
 
 
 def _normalized_summary(model):
@@ -1801,15 +1857,15 @@ def _normalized_summary(model):
     win_rate in [0,1] agreeing with wins/n, total agreeing with
     expectancy*n, PF non-negative. A contradictory summary
     (TAKE on n=0, 500% winners) never renders as measured."""
-    s = model.get("summary") if isinstance(model, dict) else None
+    s = _get(model, "summary") if isinstance(model, dict) else None
     s = s if isinstance(s, dict) else {}
-    n = _count_or_none(s.get("n"))
-    wins = _count_or_none(s.get("wins"))
-    exp = _r_value(s.get("expectancy"))
-    total = _exact(s.get("total_r"))
-    win_rate = _exact(s.get("win_rate"))
-    pf = _exact(s.get("profit_factor"))
-    if pf is not None and pf < 0:
+    n = _count_or_none(_get(s, "n"))
+    wins = _count_or_none(_get(s, "wins"))
+    exp = _r_value(_get(s, "expectancy"))
+    total = _exact(_get(s, "total_r"))
+    win_rate = _exact(_get(s, "win_rate"))
+    pf = _exact(_get(s, "profit_factor"))
+    if pf is not None and not 0 <= pf <= 1e6:
         pf = None
     if pf is not None and wins is not None and n is not None \
             and wins == n and n:
@@ -1837,17 +1893,17 @@ def _clean_charts(model) -> dict:
     """Chart payload LWC can draw: known TFs, cleaned bars
     (finite positive OHLC, unique ascending non-future times),
     RSI in [0,100] at bar times. Junk bars blanked the chart."""
-    charts = model.get("charts") if isinstance(model, dict) else None
+    charts = _get(model, "charts") if isinstance(model, dict) else None
     charts = charts if isinstance(charts, dict) else {}
     out = {}
     for tf in CHART_TFS:
-        entry = charts.get(tf)
+        entry = _get(charts, tf)
         if not isinstance(entry, dict):
             continue
         bars = []
         for b in clean_bar_dicts(
-                entry.get("bars") if isinstance(
-                    entry.get("bars"), (list, tuple)) else []):
+                _get(entry, "bars") if isinstance(
+                    _get(entry, "bars"), (list, tuple)) else []):
             # Every OHLC leg is a price (a 9e14 high beside a
             # sane close destroyed the axis), the time is an
             # epoch int (a day string crashed the future check
@@ -1875,12 +1931,13 @@ def _clean_charts(model) -> dict:
         bars = bars[-MAX_BARS:]
         times = {b["time"] for b in bars}
         rsi, seen = [], set()
-        raw_rsi = entry.get("rsi")
-        for point in raw_rsi[:5000] if isinstance(
-                raw_rsi, (list, tuple)) else []:
+        for point in _plain_seq(_get(entry, "rsi"), 5000):
             if not isinstance(point, dict):
                 continue
-            t, v = point.get("time"), _exact(point.get("value"))
+            raw_t = _get(point, "time")
+            t = int.__int__(raw_t) if isinstance(raw_t, int) \
+                and not isinstance(raw_t, bool) else None
+            v = _exact(_get(point, "value"))
             if t in times and t not in seen and v is not None \
                     and 0.0 <= v <= 100.0:
                 seen.add(t)
@@ -1928,6 +1985,16 @@ def build_signal_web_page(model) -> str:
                         - sum(c["r"] for c in judged))
                     > 0.01 * max(1, len(judged))):
                 summary_ok = False
+            else:
+                # PF is the book's own, never the claimed one:
+                # a forged 999 beside a 1.2 book earned TAKE.
+                gross_win = sum(c["r"] for c in judged
+                                if c["r"] > 0)
+                gross_loss = -sum(c["r"] for c in judged
+                                  if c["r"] <= 0)
+                summary["profit_factor"] = (
+                    gross_win / gross_loss
+                    if gross_loss > 0 else None)
         elif summary["n"] is None or summary["n"] > group_n or (
                 all(g["total_r"] is not None
                     for g in finished_groups)
@@ -1942,22 +2009,22 @@ def build_signal_web_page(model) -> str:
                        "profit_factor": None}
     hub = _normalized_hub(model)
     charts = _clean_charts(model)
-    h1_raw = model.get("h1")
+    h1_raw = _get(model, "h1")
     h1 = h1_raw if isinstance(h1_raw, dict) else {}
-    last_close = _price(h1.get("last_close"))
-    h1_atr = _price(h1.get("atr"))
+    last_close = _price(_get(h1, "last_close"))
+    h1_atr = _price(_get(h1, "atr"))
     if h1_atr is not None and (last_close is None
                                or h1_atr >= last_close):
         h1_atr = None
-    rsi_v = _exact(h1.get("rsi"))
+    rsi_v = _exact(_get(h1, "rsi"))
     h1_rsi = rsi_v if rsi_v is not None and 0.0 <= rsi_v <= 100.0 \
         else None
     # The count is the groups' own total: a supplied larger
     # count rendered millions of trades that appear nowhere.
     candidate_count = sum(g["count"] for g in groups)
-    symbol = _text(model.get("symbol"), 32) or "unknown"
-    playbook = _text(model.get("playbook"), 64) or "unknown"
-    as_of = _stamp(model.get("as_of")) or "unknown"
+    symbol = _text(_get(model, "symbol"), 32) or "unknown"
+    playbook = _text(_get(model, "playbook"), 64) or "unknown"
+    as_of = _stamp(_get(model, "as_of")) or "unknown"
     exp, total_r = summary["expectancy"], summary["total_r"]
     win_rate, pf = summary["win_rate"], summary["profit_factor"]
     n, wins = summary["n"], summary["wins"]
@@ -1978,9 +2045,9 @@ def build_signal_web_page(model) -> str:
                  and derived_wr >= VERDICT_MIN_WIN_RATE
                  and ((pf is None and wins == n)
                       or (pf is not None and pf >= VERDICT_MIN_PF)))
-    verdict = "TAKE" if model.get("verdict") == "TAKE" \
-        and earns else "HOLD"
-    if model.get("verdict") == "TAKE" and not earns:
+    claimed = _text(_get(model, "verdict"), 32)
+    verdict = "TAKE" if claimed == "TAKE" and earns else "HOLD"
+    if claimed == "TAKE" and not earns:
         verdict_line = ("The summary does not earn a TAKE on this "
                         "replay — hold, and do not take the next "
                         "signal on this route's word alone.")
@@ -1989,27 +2056,27 @@ def build_signal_web_page(model) -> str:
                         "other — nothing here is trusted as "
                         "measured.")
     else:
-        verdict_line = _text(model.get("verdict_line"), 512) or \
+        verdict_line = _text(_get(model, "verdict_line"), 512) or \
             "No verdict measured on this replay."
-    fib_raw = model.get("fib")
     fib, _seen_frac = [], set()
-    if isinstance(fib_raw, (list, tuple)):
-        for f in fib_raw[:len(FIB_FRACS) * 4]:
-            if not isinstance(f, dict) \
-                    or f.get("frac") not in FIB_FRACS \
-                    or f.get("frac") in _seen_frac \
-                    or _price(f.get("price")) is None:
-                continue
-            _seen_frac.add(f["frac"])
-            fib.append({"frac": f["frac"],
-                        "price": _price(f.get("price"))})
-        fib.sort(key=lambda f: f["frac"])
-        _prices = [f["price"] for f in fib]
-        if _prices and not (
-                all(a <= b for a, b in pairwise(_prices))
-                or all(a >= b for a, b in pairwise(_prices))):
-            fib = []  # non-monotonic ladder is not a fib
-    levels = _clean_levels(model.get("session_levels"))
+    for f in _plain_seq(_get(model, "fib"), len(FIB_FRACS) * 4):
+        if not isinstance(f, dict):
+            continue
+        frac = _exact(_get(f, "frac"))
+        if frac is None or frac not in FIB_FRACS \
+                or frac in _seen_frac \
+                or _price(_get(f, "price")) is None:
+            continue
+        _seen_frac.add(frac)
+        fib.append({"frac": frac,
+                    "price": _price(_get(f, "price"))})
+    fib.sort(key=lambda f: f["frac"])
+    _prices = [f["price"] for f in fib]
+    if _prices and not (
+            all(a <= b for a, b in pairwise(_prices))
+            or all(a >= b for a, b in pairwise(_prices))):
+        fib = []  # non-monotonic ladder is not a fib
+    levels = _clean_levels(_get(model, "session_levels"))
     if last_close is not None:
         # A fib/level orders of magnitude from the traded price
         # is corrupt, not analysis (axis-destroying lines).
@@ -2018,11 +2085,11 @@ def build_signal_web_page(model) -> str:
         levels = [lv for lv in levels
                   if last_close / 2 <= lv["low"]
                   and lv["high"] <= last_close * 2]
-    r_seq_raw = model.get("r_sequence")
     r_sequence = [v for v in (_r_value(x) for x in
-                              r_seq_raw[-5000:])
-                  if v is not None] \
-        if isinstance(r_seq_raw, (list, tuple)) else []
+                              _plain_seq(
+                                  _get(model, "r_sequence"),
+                                  100000)[-5000:])
+                  if v is not None]
     # The sparkline must be the summary's own trades: a forged
     # sequence banked +100R fifty times beside a summary of
     # zero finished trades.
@@ -2034,25 +2101,31 @@ def build_signal_web_page(model) -> str:
                 wins is not None and sum(
                     1 for v in r_sequence if v > 0) != wins)):
         r_sequence = []
-    fib_note_text = _text(model.get("fib_note"), 256) \
+    fib_note_text = _text(_get(model, "fib_note"), 256) \
         or "not measured"
     fib_note = ("Fib 0–1.2 " + html.escape(fib_note_text) if fib
                 else "No fib: " + html.escape(fib_note_text))
-    reader = _clean_reader(model.get("reader"))
-    coverage = _clean_coverage(model.get("coverage"))
+    expected = _clean_expected_path(_get(model, "expected_path"))
+    if expected is not None and last_close is not None and not (
+            last_close / 2 <= expected["target_price"]
+            <= last_close * 2 and all(
+                last_close / 2 <= pt["price"] <= last_close * 2
+                for pt in expected["points"])):
+        expected = None  # far expected path destroys the axis
+    reader = _clean_reader(_get(model, "reader"))
+    coverage = _clean_coverage(_get(model, "coverage"))
     embedded = {
         "symbol": symbol, "playbook": playbook, "as_of": as_of,
         "verdict": verdict, "verdict_line": verdict_line,
         "summary": summary, "groups": groups,
         "r_sequence": r_sequence, "hub": hub,
-        "reader_line": _text(model.get("reader_line"), 256)
+        "reader_line": _text(_get(model, "reader_line"), 256)
         or "reader: not measured in this export",
         "h1": {"atr": h1_atr, "rsi": h1_rsi,
                "last_close": last_close},
         "fib": fib, "fib_note": fib_note_text,
         "session_levels": levels,
-        "expected_path": _clean_expected_path(
-            model.get("expected_path")),
+        "expected_path": expected,
         "charts": charts, "candidate_count": candidate_count,
         "reader": reader,
         "evidence": None,

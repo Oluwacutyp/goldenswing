@@ -142,6 +142,13 @@ def _ts_to_pos(index, ts_epoch) -> int | None:
         ns = index.asi8
         pos = int(np.searchsorted(
             ns, int(v * 1e9), side="right")) - 1
+        if pos == len(index) - 1 and len(index) > 1:
+            # Beyond the last bar's own interval is the future:
+            # clamping it to the last bar fabricated a fill /
+            # exit marker on a bar that never saw the event.
+            spacing = (int(ns[-1]) - int(ns[-2])) / 1e9
+            if spacing > 0 and v > int(ns[-1]) / 1e9 + spacing:
+                return None
     except Exception:  # noqa: BLE001
         return None
     return pos if 0 <= pos < len(index) else None
@@ -868,17 +875,26 @@ def _studies_cfg(studies, panel_frame, view, times, frames):
 
 
 def _fresh_line(tf: str, freshness) -> str:
-    """The SPEC §8.4 freshness stamp for one role's header."""
+    """The SPEC §8.4 freshness stamp for one role's header.
+    Only the runner's own shapes ride: a "%m-%d %H:%M" / ISO
+    last-bar stamp and a known health word — free text
+    ("LIVE NOW", "perfect") forged freshness."""
     if not isinstance(freshness, dict):
         return ""
     row = freshness.get(tf)
     if not isinstance(row, dict):
         return ""
     bits = []
-    if isinstance(row.get("last_bar"), str) and row["last_bar"]:
-        bits.append(f"last bar {row['last_bar'][:64]}")
-    if isinstance(row.get("quality"), str) and row["quality"]:
-        bits.append(f"data {row['quality'][:64]}")
+    last = row.get("last_bar")
+    if isinstance(last, str) and re.fullmatch(
+            r"\d{2}-\d{2} \d{2}:\d{2}|"
+            r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?"
+            r"([+-]\d{2}:?\d{2}|Z)?", last.strip()):
+        bits.append(f"last bar {last.strip()[:64]}")
+    quality = row.get("quality")
+    if quality in ("healthy", "degraded", "halt", "ok",
+                   "stale", "missing", "unknown", "closed"):
+        bits.append(f"data {quality}")
     return " · ".join(bits)
 
 
@@ -1173,9 +1189,13 @@ def _context_cfg(h1, ctx, lc, *, window: int = 120,
 
 # ------------------------------------------------------------------ role C
 def _ema(values: np.ndarray, span: int) -> np.ndarray:
-    """EMA identical to the evidence pipeline's (pandas ewm)."""
-    return pd.Series(values).ewm(span=span, adjust=False) \
+    """EMA identical to the evidence pipeline's (pandas ewm).
+    Warmup bars are absent (NaN), never the close dressed as a
+    21-period EMA on bar zero."""
+    out = pd.Series(values).ewm(
+        span=span, adjust=False, min_periods=span) \
         .mean().to_numpy(dtype=float)
+    return out
 
 
 def _entry_cfg(frame, es, lc, *, tf_label: str,
@@ -1472,10 +1492,13 @@ def _clean_cfg(cfg: dict) -> dict:
             if top is None or bottom is None \
                     or top < bottom or bottom <= 0:
                 continue
+            _frm, _to = (_epoch_ok(band.get("from")),
+                         _epoch_ok(band.get("to")))
+            if _frm is not None and _to is not None and _to < _frm:
+                continue  # reversed band span is corrupt
             bands.append({
                 "top": top, "bottom": bottom,
-                "from": _epoch_ok(band.get("from")),
-                "to": _epoch_ok(band.get("to")),
+                "from": _frm, "to": _to,
                 "fill": _color(band.get("fill"),
                                "rgba(247,185,36,0.20)"),
                 "stroke": _color(band["stroke"])
@@ -1541,7 +1564,8 @@ def _clean_cfg(cfg: dict) -> dict:
                     "top", "bottom") else "top",
                 "color": _color(tag.get("color")),
                 "text": _text_cap(tag.get("text"))})
-    out["edgeTags"] = [t for t in tags if t["text"]]
+    out["edgeTags"] = [t for t in tags
+                       if t["text"] and t["price"] is not None]
     rng = cfg.get("priceRange")
     lo = hi = None
     if isinstance(rng, (list, tuple)) and len(rng) >= 2:

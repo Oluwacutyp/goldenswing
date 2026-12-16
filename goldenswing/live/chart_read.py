@@ -56,7 +56,7 @@ def poc_window_bars(tf: str) -> int:
     """Bars spanning ~10 trading days on ``tf`` (bounded).
     A junk timeframe is a named refusal, never a guessed H1
     window profiling the wrong span as if it were measured."""
-    if tf not in _TF_MINUTES:
+    if not isinstance(tf, str) or tf not in _TF_MINUTES:
         raise ValueError(f"unknown reader timeframe {tf!r}")
     minutes = _TF_MINUTES[tf]
     return max(20, min(3000, int(10 * 1440 / minutes)))
@@ -87,7 +87,16 @@ def _price(value) -> float | None:
             or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        # Exact underlying value: a lying __float__ subclass
+        # must not journal its lie as a measured price.
+        if isinstance(value, int):
+            v = float(int.__int__(value))
+        elif isinstance(value, float):
+            v = float.__float__(value)
+        elif type(value).__module__ in ("numpy", "fractions"):
+            v = float(value)
+        else:
+            return None
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and MIN_PRICE <= v <= MAX_PRICE \
@@ -409,6 +418,53 @@ class ChartRead:
         self.bars_count = _exact_count(
             self.bars_count, 0, _MAX_BARS) or 0
         self.last_bar_time = _clean_clock(self.last_bar_time)
+        # Cross-field contradictions are corrupt, not measured:
+        # bias vs phase, indices past the frame, fib prices off
+        # their range, POC outside the value area, reaction
+        # fields beside an absent reaction.
+        if (self.bias != 0 and self.phase == "range") or (
+                self.bias == 0 and self.phase == "trend"):
+            self.phase = "unknown"
+        if self.bars_count:
+            self.swings_high = [(i, p) for i, p in self.swings_high
+                                if i < self.bars_count]
+            self.swings_low = [(i, p) for i, p in self.swings_low
+                               if i < self.bars_count]
+            for _attr in ("trendline_high", "trendline_low"):
+                _tl = getattr(self, _attr)
+                if _tl is not None and _tl[1][0] >= self.bars_count:
+                    setattr(self, _attr, None)
+            self.zones = [z for z in self.zones
+                          if z["index"] < self.bars_count]
+        elif self.swings_high or self.swings_low or self.zones:
+            self.swings_high = []
+            self.swings_low = []
+            self.trendline_high = None
+            self.trendline_low = None
+            self.zones = []
+        if self.fib_range is not None:
+            _hi, _lo = self.fib_range
+            _tol = max(0.01, 0.001 * (_hi - _lo))
+            self.fib_levels = [
+                (f, p) for f, p in self.fib_levels
+                if abs(p - (_hi - f * (_hi - _lo))) <= _tol
+                or abs(p - (_lo + f * (_hi - _lo))) <= _tol]
+            if self.ote_band is not None and not all(
+                    _lo - _tol <= v <= _hi + _tol
+                    for v in self.ote_band):
+                self.ote_band = None
+        if self.poc is not None and self.vah is not None \
+                and self.val is not None and not (
+                    self.val <= self.poc <= self.vah):
+            self.poc = None
+        if self.displacement == "absent":
+            self.displacement_direction = 0
+            self.displacement_atr = None
+        if self.acceptance == "absent":
+            self.acceptance_direction = 0
+            self.acceptance_closes = 0
+        if self.follow_through == "absent":
+            self.follow_through_direction = 0
 
     def to_dict(self) -> dict:
         """Plain data for the journal — re-validated first, so
@@ -559,7 +615,8 @@ def read_chart(frame, *, tf: str, direction: int = 0,
         hi, lo = _price(rng[0]), _price(rng[1])
         fib_levels = [(float(f), float(p)) for f, p in
                       fib_levels_from_range(hi, lo)
-                      if _price(p) is not None]
+                      if _price(p) is not None] \
+            if hi > lo else []
         if fib_levels and _price(hi) and _price(lo) and hi > lo:
             fib_range = (hi, lo)
             by_frac = dict(fib_levels)
@@ -631,7 +688,9 @@ def read_chart(frame, *, tf: str, direction: int = 0,
 def atr_of(frame) -> float | None:
     """ATR14 at the frame's last bar (the buffer scale), or None."""
     try:
-        if frame is None or len(frame) < 2 or not _frame_ok(frame):
+        # ATR14 needs 14 true ranges: a 2-bar "ATR" is a
+        # partial-period fabrication, never a buffer scale.
+        if frame is None or len(frame) < 15 or not _frame_ok(frame):
             return None
         value = float(atr14(frame))
         return value if math.isfinite(value) \

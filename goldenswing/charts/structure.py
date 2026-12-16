@@ -24,7 +24,11 @@ a missing overlay is stated, never faked.
 """
 from __future__ import annotations
 
+import math
+import unicodedata
 from dataclasses import asdict, dataclass
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
@@ -61,15 +65,17 @@ class SwingPoint:
 
 
 def _fin(x):
-    """Finite non-bool, non-string float, else None."""
-    if isinstance(x, bool) or type(x).__name__ == "bool_" \
-            or x is None or isinstance(x, (str, bytes)):
+    """Finite exact-numeric float, else None: an arbitrary
+    ``__float__`` or a lying float subclass is not a price."""
+    if type(x) not in (int, float, Decimal, Fraction) and not (
+            isinstance(x, (np.integer, np.floating))
+            and not isinstance(x, np.bool_)):
         return None
     try:
         v = float(x)
     except (TypeError, ValueError, OverflowError):
         return None
-    return v if np.isfinite(v) and abs(v) < 1e15 else None
+    return v if math.isfinite(v) and abs(v) < 1e15 else None
 
 
 def _numeric_dtype(series) -> bool:
@@ -86,13 +92,35 @@ def _numeric_dtype(series) -> bool:
 
 
 def _text(x, cap=64):
-    """Bounded single-line text: controls/surrogates stripped,
-    so a label can never inject lines or break strict UTF-8."""
-    if not isinstance(x, str):
+    """Bounded single-line canonical text: exact str only,
+    sliced before cleaning, NFKC-normalized (fullwidth
+    respellings are the same label), format/bidi/zero-width
+    characters stripped."""
+    if type(x) is not str:
         return ""
-    clean = "".join(c if 32 <= ord(c) != 127 else " " for c in x)
+    clean = unicodedata.normalize("NFKC", x[:cap])
+    clean = "".join(
+        c if unicodedata.category(c) not in
+        ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(c) != 127 else " "
+        for c in clean)
     clean = clean.encode("utf-8", "replace").decode("utf-8")
     return clean[:cap]
+
+
+def _exact_int(x):
+    if type(x) is int or (isinstance(x, np.integer)
+                          and not isinstance(x, np.bool_)):
+        v = int(x)
+        return v if abs(v) < 10 ** 15 else None
+    return None
+
+
+def _seq(x, cap):
+    return list(x[:cap]) if type(x) in (list, tuple) else []
+
+
+def _dict(x):
+    return x if type(x) is dict else {}
 
 
 _FRAME_CAP = 50000  # bars; bounds every scan, keeps real M5 history whole
@@ -100,16 +128,11 @@ _FRAME_CAP = 50000  # bars; bounds every scan, keeps real M5 history whole
 
 def _count(x, default, *, lo=0, hi=100000):
     """Exact bounded int config, else the default."""
-    if isinstance(x, (bool, str, bytes)) \
-            or type(x).__name__ == "bool_":
+    v = _fin(x)
+    if v is None or v != int(v):
         return default
-    try:
-        v = int(x)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    if v != x or v < lo or v > hi:
-        return default
-    return v
+    v = int(v)
+    return v if lo <= v <= hi else default
 
 
 def _frame(frame) -> pd.DataFrame:
@@ -124,7 +147,8 @@ def _frame(frame) -> pd.DataFrame:
     through byte-identical apart from the sort.
     """
     if frame is None or not isinstance(frame, pd.DataFrame) \
-            or len(frame) == 0:
+            or len(frame) == 0 or len(frame) > 500000 \
+            or len(frame.columns) > 64:
         raise ValueError("workspace structure needs a non-empty frame")
     for col in ("open", "high", "low", "close"):
         if col not in frame or list(frame.columns).count(col) != 1:
@@ -132,8 +156,14 @@ def _frame(frame) -> pd.DataFrame:
     if not isinstance(frame.index, pd.DatetimeIndex):
         raise ValueError("frame index is not a clock")
     out = frame.sort_index()
-    out = out[~out.index.isna()]
-    out = out[~out.index.duplicated(keep="last")]
+    # Original bar positions ride along: a dropped corrupt bar
+    # must not make its neighbours "consecutive" — a fractal /
+    # FVG spanning a bar that never traded is fabricated.
+    positions = np.arange(len(out))
+    keep = ~out.index.isna()
+    out, positions = out[keep], positions[keep]
+    keep = ~out.index.duplicated(keep="last")
+    out, positions = out[keep], positions[keep]
     cols = {}
     for col in ("open", "high", "low", "close"):
         series = out[col]
@@ -154,14 +184,24 @@ def _frame(frame) -> pd.DataFrame:
     sound &= cols["high"] >= np.maximum(cols["open"], cols["close"])
     sound &= cols["low"] <= np.minimum(cols["open"], cols["close"])
     if not sound.all():
-        out = out[sound]
+        out, positions = out[sound], positions[sound]
     if len(out) == 0:
         raise ValueError("workspace structure needs a non-empty frame")
     if len(out) > _FRAME_CAP:
         # Bounded work: every measurement here is recent-structure
         # reading; an unbounded frame made liquidity quadratic.
         out = out.iloc[-_FRAME_CAP:]
+        positions = positions[-_FRAME_CAP:]
+    out = out.copy()
+    out.attrs["gs_positions"] = positions
     return out
+
+
+def _positions(df):
+    pos = df.attrs.get("gs_positions") if hasattr(df, "attrs") else None
+    if isinstance(pos, np.ndarray) and len(pos) == len(df):
+        return pos
+    return np.arange(len(df))
 
 
 def _clean_swings(swings, df):
@@ -170,42 +210,49 @@ def _clean_swings(swings, df):
     high/low, and the timestamp IS that bar's stamp. A swing
     priced where price never printed minted breaks/sweeps from
     a level that never existed; a negative index wrapped to the
-    last bars and minted breaks from before the swing existed."""
+    last bars and minted breaks from before the swing existed.
+    Survivors are snapshotted into plain SwingPoints so a
+    subclass cannot change its story between checks."""
     n = len(df)
     high = df["high"].to_numpy(dtype=float)
     low = df["low"].to_numpy(dtype=float)
     out = []
     seen = set()
-    raw = swings if isinstance(swings, (list, tuple)) else ()
-    for s in raw[:20000]:
+    for s in _seq(swings, 20000):
         if not isinstance(s, SwingPoint):
             continue
-        if s.kind not in ("high", "low"):
+        kind = s.kind if type(s.kind) is str else ""
+        index = _exact_int(s.index)
+        if kind not in ("high", "low") or index is None:
             continue
-        if isinstance(s.index, bool) or not isinstance(s.index, int):
-            continue
-        if not 0 <= s.index < n or (s.index, s.kind) in seen:
+        if not 0 <= index < n or (index, kind) in seen:
             continue
         price = _fin(s.price)
         if price is None or price <= 0:
             continue
-        printed = high[s.index] if s.kind == "high" else low[s.index]
+        printed = high[index] if kind == "high" else low[index]
         if abs(price - printed) > max(1e-9, abs(printed) * 1e-12):
             continue
         try:
-            if pd.Timestamp(s.ts) != df.index[s.index]:
-                continue
+            ts = pd.Timestamp(s.ts)
         except (TypeError, ValueError, OverflowError):
             continue
-        seen.add((s.index, s.kind))
-        out.append(s)
+        if pd.isna(ts) or ts != df.index[index]:
+            continue
+        seen.add((index, kind))
+        out.append(SwingPoint(index, df.index[index],
+                              float(printed), kind))
     return out[-2000:]
 
 
 def _iso(ts) -> str:
-    if not isinstance(ts, pd.Timestamp) or pd.isna(ts):
+    if not isinstance(ts, pd.Timestamp):
         return ""
-    return ts.isoformat()
+    try:
+        ts = pd.Timestamp(ts)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    return "" if pd.isna(ts) else ts.isoformat()
 
 
 # ------------------------------------------------------------------ swings
@@ -227,7 +274,10 @@ def swing_points(frame, *, left: int = 2, right: int = 2
     low = df["low"].to_numpy(dtype=float)
     n = len(df)
     raw: list[SwingPoint] = []
+    pos = _positions(df)
     for i in range(left, n - right):
+        if pos[i + right] - pos[i - left] != left + right:
+            continue  # window spans a dropped corrupt bar
         window_h = high[i - left:i + right + 1]
         window_l = low[i - left:i + right + 1]
         if high[i] == window_h.max() and high[i] > high[i - 1]:
@@ -256,22 +306,29 @@ def label_swings(points) -> list[dict]:
     equal-highs pool is the liquidity fact, not a downtrend)."""
     out = []
     prev: dict[str, float] = {}
-    raw = points if isinstance(points, (list, tuple)) else ()
     clean = []
     _seen = set()
-    for p in raw[:20000]:
-        if not (isinstance(p, SwingPoint)
-                and p.kind in ("high", "low")
-                and isinstance(p.index, int)
-                and not isinstance(p.index, bool) and p.index >= 0
-                and _fin(p.price) is not None and p.price > 0):
+    for p in _seq(points, 20000):
+        if not isinstance(p, SwingPoint):
             continue
-        if (p.index, p.kind) in _seen:
+        kind = p.kind if type(p.kind) is str else ""
+        index = _exact_int(p.index)
+        price = _fin(p.price)
+        if kind not in ("high", "low") or index is None \
+                or index < 0 or price is None or price <= 0:
+            continue
+        if (index, kind) in _seen:
             continue  # contradictory duplicate: first read stands
-        if not isinstance(p.ts, pd.Timestamp) or pd.isna(p.ts):
+        if not isinstance(p.ts, pd.Timestamp):
             continue  # a junk ts is an injection vector, not a time
-        _seen.add((p.index, p.kind))
-        clean.append(p)
+        try:
+            ts = pd.Timestamp(p.ts)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if pd.isna(ts):
+            continue
+        _seen.add((index, kind))
+        clean.append(SwingPoint(index, ts, price, kind))
     for p in sorted(clean, key=lambda q: q.index):
         kind = p.kind
         if kind not in prev:
@@ -418,7 +475,10 @@ def detect_fvgs(frame) -> list[dict]:
     low = df["low"].to_numpy(dtype=float)
     n = len(df)
     gaps: list[dict] = []
+    pos = _positions(df)
     for i in range(2, n):
+        if pos[i] - pos[i - 2] != 2:
+            continue  # not three consecutive traded bars
         if len(gaps) > 60:
             gaps = gaps[-30:]  # only recent gaps are ever read
         if low[i] > high[i - 2]:
@@ -578,6 +638,10 @@ def volatility_regime(frame, *, period: int = 14, window: int = 50,
     prev = np.empty_like(close)
     prev[0] = close[0]
     prev[1:] = close[:-1]
+    pos = _positions(df)
+    if len(pos) > 1:
+        gap = np.diff(pos) != 1
+        prev[1:][gap] = close[1:][gap]  # no prev close across a hole
     tr = np.maximum.reduce([high - low, np.abs(high - prev),
                             np.abs(low - prev)])
     atr = pd.Series(tr).ewm(alpha=1.0 / period, adjust=False,
@@ -630,24 +694,22 @@ def expected_path(frame, levels, *, target: str = "prior_low",
     forecast: it says where the target sits, never that price
     will go there.  Returns None when no session level exists.
     """
-    if target not in ("prior_high", "prior_low"):
+    if type(target) is not str \
+            or target not in ("prior_high", "prior_low"):
         return None
-    if isinstance(levels, (list, tuple)) and len(levels) > 1000:
-        levels = levels[-1000:]
-    if not isinstance(levels, (list, tuple)) or not levels:
+    levels = _seq(levels, 100000)[-1000:]
+    if not levels:
         return None
     swing_cap = _count(swing_cap, 3, hi=20)
     df = _frame(frame)
     prior = levels[-1]
-    if not isinstance(prior, dict):
+    if type(prior) is not dict:
         return None
     key = "high" if target == "prior_high" else "low"
     target_price = _fin(prior.get(key))
-    end_bar = prior.get("end_bar")
+    end_bar = _exact_int(prior.get("end_bar"))
     if target_price is None or target_price <= 0 \
-            or isinstance(end_bar, bool) \
-            or not isinstance(end_bar, int) \
-            or not 0 <= end_bar < len(df):
+            or end_bar is None or not 0 <= end_bar < len(df):
         return None
     # The named level must be a session this frame actually
     # completed, at the price that session actually printed —
@@ -681,6 +743,14 @@ def expected_path(frame, levels, *, target: str = "prior_low",
                        "projected": False})
     points.sort(key=lambda p: (p["bar"] if p["bar"] is not None
                                else 1 << 30))
+    deduped = []
+    seen_bars = set()
+    for pt in points:
+        if pt["bar"] in seen_bars:
+            continue
+        seen_bars.add(pt["bar"])
+        deduped.append(pt)
+    points = deduped
     idx = df.index
     if len(idx) > 1:
         deltas = np.diff(idx.asi8) / 1e9

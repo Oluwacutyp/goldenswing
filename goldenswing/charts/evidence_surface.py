@@ -100,15 +100,18 @@ def _state_of(row: dict) -> str:
         return "plain"
     notes = row.get("notes")
     notes = notes if isinstance(notes, str) else ""
-    if "DOES NOT REPRODUCE" in notes:
+    # Case/space-respelled notes are the same verdict: lowercase
+    # "does not reproduce" read as a mere note (over-read).
+    norm = " ".join(notes.upper().split())
+    if "DOES NOT REPRODUCE" in norm:
         return "does_not_reproduce"
-    if notes.upper().startswith(("MEASURED", "REGISTERED")):
+    if norm.startswith(("MEASURED", "REGISTERED")):
         return "measured"
-    if notes.startswith("UNVALIDATED"):
+    if norm.startswith("UNVALIDATED"):
         return "unvalidated"
-    if "UNCERTAIN" in notes:
+    if "UNCERTAIN" in norm:
         return "uncertain"
-    if notes:
+    if norm:
         return "noted"
     return "plain"
 
@@ -138,8 +141,10 @@ def evidence_surface_model() -> dict:
         + [{"family": f, "words": _FAMILY_WORDS.get(f, f),
             "state": "recorded_only",
             "line": "recorded only, by measurement — "
-                    + RECORDED_ONLY_REASONS[f]}
-           for f in m["census_evidence_only"]])
+                    + RECORDED_ONLY_REASONS.get(
+                        f, "no recorded reason")}
+           for f in m["census_evidence_only"]
+           if f not in m["census_decision"]])
     total = sum(g["count"] for g in groups)
     counts = {g["code"]: g["count"] for g in groups}
     verdict_line = (
@@ -200,15 +205,20 @@ def render_evidence_section(model) -> str:
             f"<tr><td>{_text(c.get('words'))}</td>"
             f'<td><span class="pillstate {cls}">{badge}</span></td>'
             f"<td>{_text(c.get('line'))}</td></tr>")
-    out.append(
-        '<div class="mut" style="margin-top:12px">Census '
-        "families — recorded on every evaluation; only the "
-        "measured ones vote. Recorded only is a deliberate "
-        "measured state, not a gap.</div>"
-        '<div class="tblwrap"><table class="reader ev-census">'
-        "<thead><tr><th>Family</th><th>State</th>"
-        "<th>Why — the measurement</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table></div>")
+    if rows:
+        out.append(
+            '<div class="mut" style="margin-top:12px">Census '
+            "families — recorded on every evaluation; only the "
+            "measured ones vote. Recorded only is a deliberate "
+            "measured state, not a gap.</div>"
+            '<div class="tblwrap"><table class="reader ev-census">'
+            "<thead><tr><th>Family</th><th>State</th>"
+            "<th>Why — the measurement</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>")
+    else:
+        out.append(
+            '<div class="mut" style="margin-top:12px">'
+            "No census families on this page.</div>")
     # Playbooks grouped by evidence state, expandable detail
     # (the Audit Log shape: summary row, detail on open).
     for g in _rows(model.get("groups")):
@@ -227,6 +237,8 @@ def render_evidence_section(model) -> str:
                 f'<p><b>Who may order:</b> '
                 f'{_text(p.get("authority"))}</p>{note}'
                 f"</div></details>")
+        if not items:
+            continue  # an empty group is omitted, never a header
         count = len(items)  # the rows shown are the count
         out.append(
             f'<div class="mut" style="margin-top:14px">'

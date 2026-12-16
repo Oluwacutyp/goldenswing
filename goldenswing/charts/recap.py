@@ -42,7 +42,7 @@ _FIGSIZE = (12, 7)           # at 100 dpi -> 1200x700 px
 _DPI = 100
 
 
-def _render_daily_recap_mpl(stats: dict) -> bytes:
+def _render_daily_recap_mpl(stats: dict, _model=None) -> bytes:
     """Render the bento daily-recap image from a stats dict.
 
     The dict is built by
@@ -64,8 +64,9 @@ def _render_daily_recap_mpl(stats: dict) -> bytes:
     """
     if not isinstance(stats, dict):
         stats = {}
-    from .study_page import build_bento_model
-    _model = build_bento_model(stats, kind="recap")
+    if _model is None:
+        from .study_page import build_bento_model
+        _model = build_bento_model(stats, kind="recap")
     day = _model["day"]
     pnl = _model["pnl"] or 0.0
     win_rate = _model["win_rate_text"]
@@ -75,10 +76,11 @@ def _render_daily_recap_mpl(stats: dict) -> bytes:
     drawdown = _model["drawdown"]
     limit = _model["drawdown_limit"]
     halted = _model["halted"]
-    halt_reason = " ".join(
-        "".join(ch if ch.isprintable() else " "
-                for ch in stats.get("halt_reason")).split())[:256] \
-        if isinstance(stats.get("halt_reason"), str) else ""
+    # Same sanitized badge the model carries — the raw stats
+    # reason printed paths/tokens onto the public card.
+    _badge = _model.get("halt_badge") or ""
+    halt_reason = _badge.removeprefix("RISK HALT ACTIVE — ") \
+        if _badge.startswith("RISK HALT ACTIVE — ") else ""
     has_target = _model["target"] is not None
     month_pct = (_model["target"] or {}).get("pct")
     month_pnl = None if (_model["target"] or {}).get(
@@ -218,9 +220,11 @@ def _render_daily_recap_mpl(stats: dict) -> bytes:
                 ha="center", va="center")
 
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=_DPI, facecolor=_BG,
-                metadata={"Software": "GoldenSwing charts"})
-    _mpl().close(fig)
+    try:
+        fig.savefig(buf, format="png", dpi=_DPI, facecolor=_BG,
+                    metadata={"Software": "GoldenSwing charts"})
+    finally:
+        _mpl().close(fig)  # a failed save must not leak figures
     return buf.getvalue()
 
 
@@ -243,4 +247,5 @@ def render_daily_recap(stats: dict) -> bytes:
         png, rung = shot
         return study_page.stamp(png, rung)
     except Exception:  # noqa: BLE001 — fallback rung is the contract
-        return study_page.stamp(_render_daily_recap_mpl(stats), None)
+        return study_page.stamp(
+            _render_daily_recap_mpl(stats, model), None)

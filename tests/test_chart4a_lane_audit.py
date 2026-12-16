@@ -306,7 +306,7 @@ def _clean_record():
          "source_kind": "signal", "edge_label": True},
         {"kind": "trade-level", "role": "stop", "panel": "trade",
          "tf": "H1", "ts": "2026-01-06T00:00:00+00:00",
-         "price": 1990.0, "label": " STOP ",
+         "price": 1990.0, "label": " STOP 1,990.0 ",
          "source_obs_id": "signal:a:2026-01-06T00:00:00+00:00",
          "source_kind": "signal", "edge_label": True}]
     return A.build_artifact_record(

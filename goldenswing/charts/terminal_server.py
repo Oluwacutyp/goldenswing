@@ -179,6 +179,20 @@ def _clean_studies(raw):
     return out
 
 
+_SENSITIVE_KEY_PARTS = {
+    "token", "path", "secret", "password", "passwd", "credential",
+    "credentials", "authorization", "cookie", "apikey", "privatekey"}
+
+
+def _sensitive_key(key: str) -> bool:
+    if key == "expected_path":  # the measured overlay, not a path
+        return False
+    parts = [p for p in re.split(r"[^a-z0-9]+", key.lower()) if p]
+    joined = "".join(parts)
+    return joined in _SENSITIVE_KEY_PARTS or any(
+        p in _SENSITIVE_KEY_PARTS for p in parts)
+
+
 def _bounded_payload(value, _depth: int = 0, _budget=None):
     """Deep-copy a measured payload into bounded JSON shape.
 
@@ -211,6 +225,11 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
             items = islice(value.items(), 64)
             for k, v in items:
                 key = _clean_text(k, 64)
+                # Secret/path-shaped keys never ride, at any depth:
+                # a nested {"token": ...} inside a structure group
+                # disclosed exactly what the whitelist exists to stop.
+                if key is not None and _sensitive_key(key):
+                    continue
                 # First wins on a truncated-key collision.
                 if key is not None and key not in out:
                     out[key] = _bounded_payload(
@@ -429,8 +448,11 @@ def compute_status(*, server_time: str, market_open: bool,
         now = datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    # Exactly True is open: bool("false") read a closed market open.
-    market_open = market_open is True
+    # Tri-state: exactly True open, exactly False closed, anything
+    # else UNKNOWN (None) — bool("false")/junk collapsed to False
+    # fabricated a CLOSED market the calendar never reported.
+    market_open = True if market_open is True else \
+        False if market_open is False else None
     if not isinstance(last_bars, dict):
         last_bars = {}
     tfs = {}
@@ -448,8 +470,9 @@ def compute_status(*, server_time: str, market_open: bool,
         # Unknown age while open IS stale: it rendered LIVE 0s
         # (Math.round(null)) — a feed with no readable last bar
         # must never read live. Closed stays not-stale.
-        stale = bool(market_open and (age is None
-                                      or age > 2 * TF_INTERVALS[tf]))
+        stale = bool(market_open is not False and (
+            market_open is None or age is None
+            or age > 2 * TF_INTERVALS[tf]))
         tfs[tf] = {"last_bar": last, "age_s": age, "stale": stale}
     # A junk server_time (int, NaN, a megabyte string, lone
     # surrogates) rode straight into the payload; only a real
@@ -457,7 +480,7 @@ def compute_status(*, server_time: str, market_open: bool,
     parsed_time = _parse_iso(server_time) \
         if isinstance(server_time, str) else None
     clean_time = server_time if parsed_time is not None \
-        and (parsed_time - now).total_seconds() <= 3600 else ""
+        and abs((parsed_time - now).total_seconds()) <= 3600 else ""
     return {"server_time": clean_time, "market_open": market_open,
             "tfs": tfs}
 
@@ -877,6 +900,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     bounded = _tail_view(frame, 50000)
                     if bounded is None:
                         states[tf] = {"tf": tf, "available": False,
+                                      "stale": True,
                                       "reason": "measure failed"}
                         continue
                     try:
@@ -913,12 +937,24 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                             else None,
                             "range_position": _finite_num(
                                 raw_state.get("range_position"))}
+                        # Staleness proof rides the trend: a state
+                        # measured on old/future/undated bars must
+                        # not render as the current read.
+                        _last_dt = _parse_iso(states[tf]["last_ts"])
+                        _age = (datetime.now(timezone.utc) - _last_dt
+                                ).total_seconds() \
+                            if _last_dt is not None else None
+                        states[tf]["stale"] = bool(
+                            _age is None or _age < 0
+                            or _age > 2 * TF_INTERVALS[tf])
                         if not states[tf]["available"]:
                             states[tf] = {
                                 "tf": tf, "available": False,
+                                "stale": True,
                                 "reason": "measure failed"}
                     except Exception:  # noqa: BLE001
                         states[tf] = {"tf": tf, "available": False,
+                                      "stale": True,
                                       "reason": "measure failed"}
                 self._send_json(200, {"tfs": states})
                 return
@@ -935,7 +971,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 payload = compute_status(
                     server_time=raw.get("server_time")
                     if isinstance(raw.get("server_time"), str) else "",
-                    market_open=raw.get("market_open") is True,
+                    market_open=raw.get("market_open"),
                     last_bars={tf: tfs_raw.get(tf)
                                for tf in TF_ORDER}
                     if isinstance(tfs_raw, dict) else {})
@@ -992,6 +1028,10 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # Duplicate Authorization: the headers dict handed
             # to the hook keeps the LAST copy, so two tokens
             # made auth depend on header order. Refuse.
+            if len(self.headers.get_all("Content-Type") or []) > 1:
+                self._send_json(400, {"status": "error",
+                                      "error": "duplicate header"})
+                return
             if len(self.headers.get_all("Authorization") or []) > 1:
                 self._send_json(400, {"status": "error",
                                       "error": "duplicate header"})
@@ -1139,7 +1179,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                       "error": "internal error"})
                 return
             if isinstance(code, bool) or not isinstance(code, int) \
-                    or not 100 <= code <= 599 \
+                    or not 200 <= code <= 599 \
+                    or code in (204, 205, 304) \
                     or not isinstance(payload, dict):
                 self._send_json(500, {"status": "error",
                                       "error": "internal error"})

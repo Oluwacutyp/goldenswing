@@ -21,6 +21,7 @@ import json
 import math
 import numbers
 import re
+import unicodedata
 from datetime import datetime, timezone
 from itertools import islice
 
@@ -37,6 +38,68 @@ _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 #: exact poison this seam exists to keep out. Absurd ints (and
 #: the 4300-digit int->str crash) are absent data, like NaN.
 _MAX_SAFE_INT = 2 ** 53
+
+#: Secret-bearing key vocabulary (chart5b): a token/password/
+#: api-key field smuggled into a model must never ride the page
+#: JSON, however respelled — fullwidth, Cyrillic/Greek
+#: homoglyphs, zero-width joiners, snake/kebab/camel case all
+#: fold to one spelling before the check. A count/usage/limit
+#: OF tokens is a measurement, not a secret, and stays.
+_SECRET_WORDS = frozenset({
+    "token", "secret", "password", "passwd", "pwd", "apikey",
+    "privatekey", "authorization", "cookie", "credential",
+    "credentials", "sessionid", "accesstoken", "refreshtoken",
+    "clientsecret", "auth", "bearer", "otp", "totp"})
+_SECRET_SUFFIXES = ("token", "secret", "password", "passwd",
+                    "apikey", "privatekey", "credential")
+_MEASURE_SUFFIXES = ("count", "total", "usage", "limit",
+                     "used", "remaining", "budget")
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u200b": "", "\u200c": "",
+    "\u200d": "", "\ufeff": "", "\u00ad": ""})
+
+
+def is_secret_key(key) -> bool:
+    """True when a mapping key names a secret, any spelling."""
+    if not isinstance(key, str):
+        return False
+    folded = unicodedata.normalize(
+        "NFKC", str.__str__(key)).casefold().translate(
+            _HOMOGLYPHS)
+    folded = "".join(ch for ch in folded if ch.isalnum())
+    if not folded or folded.endswith(_MEASURE_SUFFIXES):
+        return False
+    if folded in _SECRET_WORDS or folded.endswith(
+            _SECRET_SUFFIXES):
+        return True
+    if any(word in folded for word in (
+            "secret", "password", "passwd", "apikey",
+            "privatekey", "authorization", "cookie",
+            "credential")):
+        return True
+    return folded.startswith("token") and folded[5:] in (
+        "value", "str", "string", "key", "id", "hash", "s")
+
+
+def _plain_items(obj, cap):
+    """Underlying (key, value) pairs of a dict, bounded: a
+    lying dict subclass's items() must not invent entries."""
+    return islice(dict.items(obj), cap)
+
+
+def _plain_seq(obj, cap):
+    """Underlying items of a list/tuple, bounded."""
+    if isinstance(obj, list):
+        return list.__getitem__(obj, slice(cap))
+    return tuple.__getitem__(obj, slice(cap))
 
 
 def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
@@ -78,9 +141,11 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
         seen = seen | {id(obj)}
         out = {}
         try:
-            items = islice(obj.items(), 100_000)
+            items = _plain_items(obj, 100_000)
             for k, v in items:
                 if isinstance(k, str):
+                    if is_secret_key(k):
+                        continue
                     key = sanitize(str.__str__(k))[:512]
                 elif isinstance(k, bool):
                     key = "true" if k else "false"
@@ -110,7 +175,10 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
         seen = seen | {id(obj)}
         if isinstance(obj, (set, frozenset)):
             try:
-                items = sorted(islice(obj, 100_000), key=repr)
+                raw = (set.__iter__(obj)
+                       if isinstance(obj, set)
+                       else frozenset.__iter__(obj))
+                items = sorted(islice(raw, 100_000), key=repr)
             except Exception:  # noqa: BLE001 — evil __repr__
                 return None
             try:
@@ -120,7 +188,7 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
                 return None
         try:
             return [_clean_json(v, depth + 1, seen, budget)
-                    for v in islice(obj, 1_000_000)]
+                    for v in _plain_seq(obj, 1_000_000)]
         except Exception:  # noqa: BLE001 — lying sequence
             return None
     # Dates, numpy scalars, Decimal: sanitize's leaf handling,
@@ -135,10 +203,27 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
 
 
 def dumps_strict(obj, **kw) -> str:
-    """JSON a browser's ``JSON.parse`` accepts, always."""
-    kw.pop("allow_nan", None)   # never caller-overridable
-    kw.pop("default", None)     # cleaned data needs no default
-    return json.dumps(_clean_json(obj), allow_nan=False, **kw)
+    """JSON a browser's ``JSON.parse`` accepts, always.
+
+    Caller kwargs are whitelisted (chart5b): allow_nan/default
+    never ride, and a flood indent string/int cannot blow up
+    the page build."""
+    clean_kw = {}
+    if isinstance(kw.get("separators"), tuple) \
+            and len(kw["separators"]) == 2 and all(
+                isinstance(x, str) and len(x) <= 4
+                for x in kw["separators"]):
+        clean_kw["separators"] = kw["separators"]
+    if isinstance(kw.get("sort_keys"), bool):
+        clean_kw["sort_keys"] = kw["sort_keys"]
+    if isinstance(kw.get("ensure_ascii"), bool):
+        clean_kw["ensure_ascii"] = kw["ensure_ascii"]
+    indent = kw.get("indent")
+    if isinstance(indent, int) and not isinstance(indent, bool) \
+            and 0 <= indent <= 8:
+        clean_kw["indent"] = indent
+    return json.dumps(_clean_json(obj), allow_nan=False,
+                      **clean_kw)
 
 
 def dumps_for_html(obj, **kw) -> str:
@@ -196,9 +281,15 @@ def _instant(t) -> float | None:
     if isinstance(t, bool):
         return None
     if isinstance(t, numbers.Integral):
-        v = int(t)
+        if isinstance(t, int):
+            v = int.__int__(t)
+        elif type(t).__module__ == "numpy":
+            v = int(t)
+        else:
+            return None  # custom Integral: lying __int__ refused
         return float(v) if _EPOCH_MIN <= v <= _EPOCH_MAX else None
     if isinstance(t, str) and t:
+        t = str.__str__(t)
         try:
             parsed = datetime.fromisoformat(
                 t.replace("Z", "+00:00"))
@@ -219,17 +310,25 @@ def _epoch_time(t):
     if isinstance(t, bool):
         return None
     if isinstance(t, numbers.Integral):
-        t = int(t)
+        if isinstance(t, int):
+            t = int.__int__(t)
+        elif type(t).__module__ == "numpy":
+            t = int(t)
+        else:
+            return None
         return t if _EPOCH_MIN <= t <= _EPOCH_MAX else None
-    if isinstance(t, str) and _DAY_RE.match(t) \
+    if isinstance(t, str) and _DAY_RE.match(str.__str__(t)) \
             and _instant(t) is not None:
-        return t
+        return str.__str__(t)
     return None
 
 
 def _row_time(t):
     """Row-bar time: ISO date/datetime string or int epoch."""
-    return t if _instant(t) is not None else None
+    if _instant(t) is None:
+        return None
+    return str.__str__(t) if isinstance(t, str) else int.__int__(t) \
+        if isinstance(t, int) else int(t)
 
 
 def clean_bar_dicts(bars) -> list:
@@ -245,19 +344,19 @@ def clean_bar_dicts(bars) -> list:
     by_time = {}
     if not isinstance(bars, (list, tuple)):
         return []
-    for bar in islice(bars, 100_000):
+    for bar in _plain_seq(bars, 100_000):
         if not isinstance(bar, dict):
             continue
-        t = _epoch_time(bar.get("time"))
+        t = _epoch_time(dict.get(bar, "time"))
         if t is None:
             continue
-        ohlc = _ohlc(bar.get)
+        ohlc = _ohlc(lambda k, _b=bar: dict.get(_b, k))
         if ohlc is None:
             continue
         clean = {"time": t}
         clean.update(zip(("open", "high", "low", "close"), ohlc))
-        if "volume" in bar:
-            vol = _finite(bar.get("volume"))
+        if dict.__contains__(bar, "volume"):
+            vol = _finite(dict.get(bar, "volume"))
             clean["volume"] = vol if vol is not None and 0 < vol <= 1e12 else 0.0
         by_time[_instant(t)] = clean
     return [by_time[t] for t in sorted(by_time)]
@@ -269,8 +368,11 @@ def clean_bar_rows(rows) -> list:
     by_time = {}
     if not isinstance(rows, (list, tuple)):
         return []
-    for row in islice(rows, 100_000):
-        if not isinstance(row, (list, tuple)) or len(row) < 5:
+    for row in _plain_seq(rows, 100_000):
+        if not isinstance(row, (list, tuple)):
+            continue
+        row = _plain_seq(row, 6)
+        if len(row) < 5:
             continue
         t = _row_time(row[0])
         if t is None:

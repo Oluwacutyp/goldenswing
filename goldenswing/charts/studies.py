@@ -56,18 +56,24 @@ def _clean_series(frame, col):
 
 
 def _sound_mask(frame):
-    """Bars that could have traded, when OHLC is present.
+    """Bars that could have traded, from the OHLC present.
 
     An impossible bar (high below the close, low above it) is
-    absent from EVERY study component, not just the column it
-    corrupts. None when the frame carries no OHLC to judge."""
-    if any(list(frame.columns).count(c) != 1
-           for c in ("open", "high", "low", "close")):
+    absent from EVERY study component. A missing open column
+    used to disable the mask entirely, so high<close bars
+    computed ATR/VWAP as sound; high/low/close alone judge it.
+    None only when high/low/close themselves are absent."""
+    cols = list(frame.columns)
+    if any(cols.count(c) != 1 for c in ("high", "low", "close")):
         return None
-    o, h, l, c = (_clean_series(frame, k)
-                  for k in ("open", "high", "low", "close"))
-    return (o.notna() & h.notna() & l.notna() & c.notna()
-            & (h >= np.maximum(o, c)) & (l <= np.minimum(o, c)))
+    h, l, c = (_clean_series(frame, k)
+               for k in ("high", "low", "close"))
+    mask = (h.notna() & l.notna() & c.notna()
+            & (h >= l) & (h >= c) & (l <= c))
+    if cols.count("open") == 1:
+        o = _clean_series(frame, "open")
+        mask = mask & o.notna() & (h >= o) & (l <= o)
+    return mask
 
 
 def asof_align(src_index, values, panel_index) -> np.ndarray:
@@ -283,6 +289,13 @@ def study_levels(frame, kind: str) -> dict | None:
             value = _fin(state.get(key))
             if value is not None and value > 0:
                 out[name] = value
+        # Value area must contain its POC: an inverted / outside
+        # profile is corrupt, never drawn as measured levels.
+        if "VAH" in out and "VAL" in out and out["VAH"] < out["VAL"]:
+            return None
+        if {"POC", "VAH", "VAL"} <= set(out) and not (
+                out["VAL"] <= out["POC"] <= out["VAH"]):
+            return None
         return out or None
     return None
 
@@ -292,6 +305,16 @@ def study_series(frame, kind: str, params: dict | None = None
     """study_series with impossible bars absent from the OUTPUT:
     an EMA that carries its last value across a corrupt bar still
     draws a point on that bar, so components are masked there."""
+    # A descending/duplicated clock computes future bars into
+    # the past (lookahead dressed as a study): absent.
+    try:
+        idx = frame.index
+        if len(idx) > 1 and (not idx.is_monotonic_increasing
+                             or idx.has_duplicates
+                             or bool(idx.isna().any())):
+            return None
+    except Exception:  # noqa: BLE001
+        return None
     out = _study_series_impl(frame, kind, params)
     if not out or not isinstance(frame, pd.DataFrame):
         return out

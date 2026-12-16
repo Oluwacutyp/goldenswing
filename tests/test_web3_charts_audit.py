@@ -318,8 +318,10 @@ def _obj(**over):
 
 SIGNAL = {"entry": 3700.0, "stop": 3690.0, "targets": [3720.0],
           "direction": 1}
-CLEAN = [_obj(), _obj(role="stop", price=3690.0, label=" STOP "),
-         _obj(role="target-1", price=3720.0, label=" T1 ")]
+CLEAN = [_obj(), _obj(role="stop", price=3690.0,
+                      label=" STOP 3690.0 "),
+         _obj(role="target-1", price=3720.0,
+              label=" T1 3720.0 ")]
 
 
 def test_artifact_review_clean_passes():
@@ -374,10 +376,12 @@ def test_artifact_review_extra_fabricated_dup_source_price_fill():
 
 def test_artifact_review_ladder_cap():
     targets = [3710.0 + 10 * i for i in range(24)]
-    objs = [_obj(), _obj(role="stop", price=3690.0, label=" STOP ")]
+    objs = [_obj(), _obj(role="stop", price=3690.0,
+                         label=" STOP 3690.0 ")]
     for rank in (1, 2, 3, 24):
         objs.append(_obj(role=f"target-{rank}",
-                         price=targets[rank - 1], label=f" T{rank} "))
+                         price=targets[rank - 1],
+                         label=f" T{rank} {targets[rank - 1]} "))
     sig = {"entry": 3700.0, "stop": 3690.0, "targets": targets,
            "direction": 1}
     wide = [{"role": "trade", "tf": "H1", "ylim": [3600.0, 4000.0],

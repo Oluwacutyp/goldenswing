@@ -343,13 +343,24 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         if stop_side:
             return price < entry if direction > 0 else price > entry
         return price > entry if direction > 0 else price < entry
+    # No direction (or no entry): stop/target sides are
+    # unknowable — drawing them labels a guess as geometry.
+    if direction == 0 or entry is None:
+        stop, targets = None, []
     if stop is not None and _side_ok(stop, stop_side=True):
         levels.append({"price": stop, "label": "stop",
                        "color": _LEVEL_COLORS["stop"]})
     if isinstance(targets, (list, tuple)):
+        _prev = entry
         for i, target in enumerate(targets[:_MAX_TARGETS]):
             price = _price(target)
-            if price is not None and _side_ok(price, stop_side=False):
+            # Ladder legs must march away from entry: a closer /
+            # duplicate later leg contradicts the ladder.
+            if price is not None and _side_ok(price, stop_side=False) \
+                    and _prev is not None and (
+                        price > _prev if direction > 0
+                        else price < _prev):
+                _prev = price
                 levels.append({"price": price,
                                "label": f"target {i + 1}",
                                "color": _LEVEL_COLORS["target"]})
@@ -437,40 +448,85 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     # a caller attached never ride the page file.
     from .safe_json import clean_bar_dicts as _clean_bars
     _bars = _clean_bars(model.get("bars"))[:500]
+    # Deep whitelist: shallow dict filtering let extra keys
+    # (token/path) inside level/fib/marker dicts ride the page.
+    import re as _re
+    def _color(v):
+        return v if isinstance(v, str) and _re.fullmatch(
+            r"#[0-9a-fA-F]{3,8}", v) else "#5a6472"
+    def _epoch(v):
+        return int.__int__(v) if isinstance(v, int) \
+            and not isinstance(v, bool) \
+            and 0 <= int.__int__(v) <= 4102444800 else None
+    def _pt(v):
+        if not isinstance(v, dict):
+            return None
+        t, price = _epoch(v.get("time")), _price(v.get("price"))
+        return {"time": t, "price": price} \
+            if t is not None and price is not None else None
+    def _rows(key):
+        v = model.get(key)
+        return v if isinstance(v, (list, tuple)) else []
+    _fib = []
+    for f in _rows("fib")[:20]:
+        if isinstance(f, dict) and _price(f.get("price")) is not None:
+            frac = f.get("frac")
+            frac = float.__float__(frac) if isinstance(frac, float) \
+                else float(int.__int__(frac)) \
+                if isinstance(frac, int) \
+                and not isinstance(frac, bool) else None
+            if frac is not None and math.isfinite(frac) \
+                    and 0.0 <= frac <= 2.0:
+                _fib.append({"frac": frac,
+                             "price": _price(f.get("price"))})
+    _trend = []
+    for t in _rows("trendlines")[:20]:
+        if isinstance(t, dict):
+            p1, p2 = _pt(t.get("p1")), _pt(t.get("p2"))
+            if p1 and p2 and p2["time"] > p1["time"]:
+                _trend.append({"p1": p1, "p2": p2,
+                               "color": _color(t.get("color")),
+                               "label": _text(t.get("label"), 64)})
+    _levels = [{"price": _price(lv.get("price")),
+                "label": _text(lv.get("label"), 64),
+                "color": _color(lv.get("color"))}
+               for lv in _rows("levels")[:50]
+               if isinstance(lv, dict)
+               and _price(lv.get("price")) is not None]
+    _rsi = []
+    for r in _rows("rsi")[:500]:
+        if isinstance(r, dict) and _epoch(r.get("time")) is not None:
+            v = r.get("value")
+            v = float.__float__(v) if isinstance(v, float) else None
+            if v is not None and math.isfinite(v) and 0 <= v <= 100:
+                _rsi.append({"time": _epoch(r.get("time")),
+                             "value": v})
+    _markers = []
+    for mk in _rows("markers")[:50]:
+        if isinstance(mk, dict) \
+                and _epoch(mk.get("time")) is not None:
+            _markers.append({
+                "time": _epoch(mk.get("time")),
+                "position": mk.get("position") if mk.get(
+                    "position") in ("aboveBar", "belowBar",
+                                    "inBar") else "aboveBar",
+                "shape": mk.get("shape") if mk.get("shape") in (
+                    "circle", "square", "arrowUp", "arrowDown")
+                else "circle",
+                "color": _color(mk.get("color")),
+                "text": _text(mk.get("text"), 64)})
     model = {
         "symbol": _text(model.get("symbol"), 32),
         "tf": _text(model.get("tf"), 16),
         "title": _text(model.get("title"), 512),
         "note": _text(model.get("note"), 1024),
         "bars": _bars,
-        "fib": [f for f in (model.get("fib")
-                            if isinstance(model.get("fib"),
-                                          (list, tuple))
-                            else [])[:20]
-                if isinstance(f, dict)
-                and _price(f.get("price")) is not None],
+        "fib": _fib,
         "reader": _clean_reader(model.get("reader")),
-        "trendlines": [t for t in
-                       (model.get("trendlines")
-                        if isinstance(model.get("trendlines"),
-                                      (list, tuple)) else [])[:20]
-                       if isinstance(t, dict)],
-        "levels": [lv for lv in (model.get("levels")
-                                 if isinstance(model.get("levels"),
-                                               (list, tuple))
-                                 else [])[:50]
-                   if isinstance(lv, dict)
-                   and _price(lv.get("price")) is not None],
-        "rsi": [r for r in (model.get("rsi")
-                            if isinstance(model.get("rsi"),
-                                          (list, tuple))
-                            else [])[:500]
-                if isinstance(r, dict)],
-        "markers": [mk for mk in (model.get("markers")
-                                  if isinstance(model.get("markers"),
-                                                (list, tuple))
-                                  else [])[:50]
-                    if isinstance(mk, dict)],
+        "trendlines": _trend,
+        "levels": _levels,
+        "rsi": _rsi,
+        "markers": _markers,
     }
     try:
         lwc_js = _LWC_BUNDLE.read_text(encoding="utf-8")
@@ -534,8 +590,21 @@ buildReaderChart(document.getElementById('chart'), window.__READER_MODEL);
                 return None
         except OSError:
             return None
+        # FIFO/device/socket at the page path: opening it
+        # write-only blocks forever (or writes to a device).
+        import stat as _stat
+        try:
+            if out.exists() and not _stat.S_ISREG(
+                    out.lstat().st_mode):
+                return None
+        except OSError:
+            return None
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), 0o644)
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(page)
         return out

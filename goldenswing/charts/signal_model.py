@@ -22,23 +22,32 @@ from __future__ import annotations
 
 import math
 import re as _re
+import time as _time
 from dataclasses import dataclass, field
 
 _NATIVE_PLAYBOOKS = ("qm_m5", "qm_d1")
 
 
 def _fin(x):
-    """Finite non-bool, non-string float, else None.
+    """Exact finite float or None (chart5b).
 
-    A string price ("3700") is corrupt data, not a price; a huge
-    int (10**400) overflows float() and is likewise absent.
-    Absurd magnitude (1e308) is corrupt too: drawn, it destroys
-    every axis it touches."""
-    if isinstance(x, bool) or x is None \
-            or isinstance(x, (str, bytes)):
+    Only an honest number measures: exact int/float (underlying
+    value, so a lying subclass __float__/__int__ cannot forge
+    the reading), a numpy scalar, or an exact Fraction. Bool,
+    str/bytes, Decimal, a custom __float__/__eq__ object and a
+    huge int (10**400) are absent data. Absurd magnitude
+    (1e308) is corrupt too: drawn, it destroys every axis."""
+    if x is None or isinstance(x, (bool, str, bytes)):
         return None
     try:
-        v = float(x)
+        if isinstance(x, int):
+            v = float(int.__int__(x))
+        elif isinstance(x, float):
+            v = float.__float__(x)
+        elif type(x).__module__ in ("numpy", "fractions"):
+            v = float(x)
+        else:
+            return None
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and abs(v) < 1e15 else None
@@ -48,8 +57,13 @@ _EPOCH_CAP = 4102444800.0  # 2100-01-01 UTC; beyond is corrupt
 
 
 def _epoch(x):
+    """A real past/present epoch or None: a future stamp
+    (year-2100 profit lock, first touch) is lookahead /
+    stale-as-live fabrication, never a lifecycle fact."""
     v = _fin(x)
-    return v if v is not None and 0 <= v <= _EPOCH_CAP else None
+    if v is None or not 0 <= v <= _EPOCH_CAP:
+        return None
+    return v if v <= _time.time() + 3600 else None
 
 
 def _price(x):
@@ -58,45 +72,83 @@ def _price(x):
 
 
 def _direction(x):
-    """Exactly +/-1, else 0 (unknown — never a fabricated side)."""
+    """Exactly +/-1, else 0 (unknown — never a fabricated side).
+
+    Exact int/float or numpy integral only: a lying __eq__/
+    __int__ object, Decimal(1) and "1" are not a side."""
     if isinstance(x, (bool, str, bytes)):
         return 0
-    try:
-        v = int(x)
-    except (TypeError, ValueError, OverflowError):
+    if isinstance(x, int):
+        v = int.__int__(x)
+    elif isinstance(x, float):
+        f = float.__float__(x)
+        if f not in (1.0, -1.0):
+            return 0
+        v = int(f)
+    elif type(x).__module__ == "numpy":
+        try:
+            v = int(x)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if float(x) != v:
+            return 0
+    else:
         return 0
-    return v if v == x and v in (1, -1) else 0
+    return v if v in (1, -1) else 0
 
 
 def _bias(x):
-    if isinstance(x, (bool, str, bytes)):
-        return 0
-    try:
-        v = int(x)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return v if v == x and v in (1, -1) else 0
+    return _direction(x)
 
 
 def _text(x):
-    return x.strip() if isinstance(x, str) else ""
+    """Canonical plain text: a str subclass's lying strip()/
+    __eq__ must not rename the value, and control / bidi-
+    override characters never render as a label."""
+    if not isinstance(x, str):
+        return ""
+    plain = str.__str__(x)
+    return "".join(
+        ch if ch.isprintable() else " " for ch in plain).strip()
+
+
+def _plain_seq(values, cap=10000):
+    """Underlying items of a real list/tuple, bounded; any
+    other container (lying iterator, dict, string) is absent."""
+    if isinstance(values, list):
+        return list.__getitem__(values, slice(cap))
+    if isinstance(values, tuple):
+        return tuple.__getitem__(values, slice(cap))
+    return []
+
+
+def _exact_int(x, lo, hi):
+    """Plain int in [lo, hi] or None (ticket/bar/strength)."""
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, int):
+        v = int.__int__(x)
+    elif type(x).__module__ == "numpy":
+        try:
+            v = int(x)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if float(x) != v:
+            return None
+    else:
+        return None
+    return v if lo <= v <= hi else None
 
 
 def _price_list(values):
-    """Finite positive prices from a real sequence; a string is
-    never iterated into per-character targets."""
-    if isinstance(values, (str, bytes, dict)) or values is None:
-        return []
+    """Finite positive prices from a real list/tuple; a string
+    is never iterated into per-character targets and a lying
+    iterator never invents a ladder."""
     out = []
-    try:
-        for i, t in enumerate(values):
-            if i >= 10000:  # bounded scan; a ladder is not 10k legs
-                break
-            v = _price(t)
-            if v is not None:
-                out.append(v)
-    except TypeError:
-        return []
+    for t in _plain_seq(values):
+        v = _price(t)
+        if v is not None:
+            out.append(v)
     return out
 
 
@@ -207,9 +259,10 @@ class ChartClocks:
                 self, name, _tf(getattr(self, name)) or default)
         # Provenance is a closed vocabulary: a forged source
         # ("LIVE") stamps the standing fallback, never itself.
+        source = _text(self.source)
         object.__setattr__(
             self, "source",
-            self.source if self.source in (
+            source if source in (
                 "scenario_clocks", "route_default",
                 "registry_native", "standing_default",
                 "legacy_entry_clock") else "standing_default")
@@ -247,11 +300,20 @@ def chart_clocks_for(*, playbook: str = "", route: str = "",
     native_tf = _tf(native_tf) or None
     declared: dict = {}
     if isinstance(clocks, dict):
-        declared = {k: _tf(v) for k, v in clocks.items()
+        declared = {_text(k): _tf(v)
+                    for k, v in list(dict.items(clocks))[:64]
                     if isinstance(k, str) and _tf(v)}
-    if available is not None and not isinstance(
-            available, (list, tuple, set, frozenset)):
-        available = ()  # junk availability proves nothing is up
+    if available is not None:
+        if isinstance(available, (list, tuple)):
+            available = {_text(v)
+                         for v in _plain_seq(available, 64)}
+        elif isinstance(available, (set, frozenset)):
+            raw = (set.__iter__(available)
+                   if isinstance(available, set)
+                   else frozenset.__iter__(available))
+            available = {_text(v) for v in list(raw)[:64]}
+        else:
+            available = ()  # junk availability proves nothing
 
     hold = False
     if pb == "hot_scalp" or rt == "hot_scalp":
@@ -331,8 +393,7 @@ def effective_r(*, entry: float, broker_stop: float | None,
     legs = _price_list(targets)
     if entry is None or broker_stop is None or not legs:
         return None
-    if direction is None or direction == 0 \
-            and not isinstance(direction, (bool, str, bytes)):
+    if direction is None or _fin(direction) == 0.0:
         d = 0
     else:
         d = _direction(direction)
@@ -380,15 +441,7 @@ def admit_level_bounds(lo: float, hi: float, values, *,
         mult = 1.6
     span = max(hi - lo, 1e-9)
     out_lo, out_hi = lo, hi
-    if isinstance(values, (str, bytes, dict)) or values is None:
-        values = ()
-    try:
-        iterator = iter(values)
-    except TypeError:
-        return out_lo, out_hi
-    for i, raw in enumerate(iterator):
-        if i >= 10000:
-            break
+    for raw in _plain_seq(values):
         v = _fin(raw)
         if v is None:
             continue
@@ -416,14 +469,8 @@ def chart_targets(targets, *, entry: float, direction: int,
     direction = _direction(direction)
     if entry is None or direction == 0:
         return [], 0
-    if isinstance(cap, (bool, str, bytes)):
-        cap = 3
-    try:
-        cap_i = int(cap)
-    except (TypeError, ValueError, OverflowError):
-        cap_i = 3
-    cap = cap_i if cap_i == cap else 3
-    cap = min(max(cap, 0), 100)
+    cap_i = _exact_int(cap, 0, 100)
+    cap = cap_i if cap_i is not None else 3
     legs = _price_list(targets)
     # Wrong-side legs are NOT planned targets for this trade:
     # the old fallback drew them anyway when no right-side leg
@@ -478,24 +525,43 @@ MAX_ROLE_OVERLAYS = 4
 # by a renderer.
 
 
-def _deep_copy(obj, depth=0, budget=None):
-    """Bounded deep copy of plain containers (aliasing guard)."""
+def _deep_copy(obj, depth=0, budget=None, seen=frozenset()):
+    """Bounded deep copy of plain containers (aliasing guard).
+
+    Secret-named keys never ride a spec's params, a cycle is
+    absent (not expanded to the depth cap), lying containers
+    read as their underlying data, and numbers are exact."""
+    from .safe_json import is_secret_key
     if budget is None:
         budget = [10000]
     if depth > 8 or budget[0] <= 0:
         return None
     budget[0] -= 1
     if isinstance(obj, dict):
-        return {k: _deep_copy(v, depth + 1, budget)
-                for k, v in list(obj.items())[:256]
-                if isinstance(k, str)}
+        if id(obj) in seen:
+            return None
+        seen = seen | {id(obj)}
+        return {_text(k): _deep_copy(v, depth + 1, budget, seen)
+                for k, v in list(dict.items(obj))[:256]
+                if isinstance(k, str) and not is_secret_key(k)}
     if isinstance(obj, (list, tuple)):
-        copied = [_deep_copy(v, depth + 1, budget)
-                  for v in obj[:1000]]
+        if id(obj) in seen:
+            return None
+        seen = seen | {id(obj)}
+        copied = [_deep_copy(v, depth + 1, budget, seen)
+                  for v in _plain_seq(obj, 1000)]
         return copied if isinstance(obj, list) else tuple(copied)
+    if isinstance(obj, bool) or obj is None:
+        return obj
+    if isinstance(obj, str):
+        return _text(obj)[:512]
+    if isinstance(obj, int):
+        v = int.__int__(obj)
+        return v if abs(v) <= 10 ** 15 else None
     if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    return obj
+        v = float.__float__(obj)
+        return v if math.isfinite(v) and abs(v) < 1e15 else None
+    return None
 
 
 @dataclass(frozen=True)
@@ -515,16 +581,19 @@ class StudySpec:
 
     def __post_init__(self):
         object.__setattr__(self, "kind", _text(self.kind)[:64])
+        pane = _text(self.pane)
         object.__setattr__(
-            self, "pane",
-            self.pane if self.pane in ("price", "sub") else "price")
+            self, "pane", pane if pane in ("price", "sub")
+            else "price")
         params = self.params if isinstance(self.params, dict) else {}
         # Deep copy: a shallow copy aliased nested levels lists,
         # so a caller mutating its dict after construction
         # rewrote the frozen spec's geometry.
+        from .safe_json import is_secret_key
         object.__setattr__(self, "params", {
-            k: _deep_copy(v) for k, v in list(params.items())[:64]
-            if isinstance(k, str)})
+            _text(k): _deep_copy(v)
+            for k, v in list(dict.items(params))[:64]
+            if isinstance(k, str) and not is_secret_key(k)})
         object.__setattr__(self, "label", _text(self.label)[:128])
         object.__setattr__(self, "clock_tf",
                            _text(self.clock_tf)[:32])
@@ -616,9 +685,7 @@ def resolve_study_specs(declared, clocks: ChartClocks) -> tuple:
     out = []
     if isinstance(declared, (str, bytes)):
         declared = (declared,)
-    if not isinstance(declared, (list, tuple)):
-        declared = ()
-    for item in declared[:64]:
+    for item in _plain_seq(declared, 64):
         spec = item if isinstance(item, StudySpec) \
             else study_spec(item)
         out.append(_replace(
@@ -705,16 +772,14 @@ class LifecycleStudy:
                 object.__setattr__(self, "structural_stop", None)
             object.__setattr__(self, "targets", tuple(
                 t for t in self.targets if (t - ref) * d > 0))
+        state0 = _text(self.state)
         object.__setattr__(
             self, "state",
-            self.state if self.state in ("planned", "open", "closed")
+            state0 if state0 in ("planned", "open", "closed")
             else "planned")
-        ticket = self.ticket
         object.__setattr__(
             self, "ticket",
-            ticket if isinstance(ticket, int)
-            and not isinstance(ticket, bool)
-            and 0 < ticket < 10 ** 15 else None)
+            _exact_int(self.ticket, 1, 10 ** 15 - 1))
         v = _fin(self.volume)
         object.__setattr__(
             self, "volume",
@@ -727,15 +792,26 @@ class LifecycleStudy:
         exit_ts = _epoch(self.exit_ts)
         if fill_ts is not None and exit_ts is not None \
                 and exit_ts < fill_ts:
-            exit_ts = None  # an exit before the fill is corrupt
+            exit_ts = None  # exit stamp before fill: corrupt
         object.__setattr__(self, "fill_ts", fill_ts)
         object.__setattr__(self, "exit_ts", exit_ts)
+
+        def _in_life(ts, partial=False):
+            # ts == 0 is the adopted-position leg book. A stop
+            # move may precede the fill stamp (placement SL on
+            # a pending order); a partial exit cannot. Nothing
+            # stamped after a valid exit happened to it.
+            if ts == 0:
+                return True
+            if partial and fill_ts is not None and ts < fill_ts:
+                return False
+            return exit_ts is None or ts <= exit_ts
+
         stops = []
-        raw_stops = self.stop_events \
-            if isinstance(self.stop_events, (list, tuple)) else ()
-        for e in raw_stops[:1000]:
+        for e in _plain_seq(self.stop_events, 1000):
             if isinstance(e, StopEvent) and _price(e.level) \
-                    and _epoch(e.ts) is not None:
+                    and _epoch(e.ts) is not None \
+                    and _in_life(_epoch(e.ts)):
                 stops.append(StopEvent(
                     ts=_epoch(e.ts), level=_price(e.level),
                     reason=_text(e.reason)[:128]))
@@ -745,12 +821,11 @@ class LifecycleStudy:
         stops.sort(key=lambda e: e.ts)
         object.__setattr__(self, "stop_events", tuple(stops))
         legs = []
-        raw_legs = self.partials \
-            if isinstance(self.partials, (list, tuple)) else ()
-        for leg in raw_legs[:1000]:
+        for leg in _plain_seq(self.partials, 1000):
             vol = _fin(getattr(leg, "volume", None))
             if isinstance(leg, PartialExit) and _price(leg.price) \
                     and _epoch(leg.ts) is not None \
+                    and _in_life(_epoch(leg.ts), partial=True) \
                     and vol is not None and 0 < vol < 1e9:
                 legs.append(PartialExit(
                     ts=_epoch(leg.ts), price=_price(leg.price),
@@ -823,91 +898,110 @@ class ContextStudy:
                                # on the context panel (SPEC §8.4)
 
     def __post_init__(self):
-        swings = []
-        raw = self.swings if isinstance(
-            self.swings, (list, tuple)) else ()
-        for item in raw[:2000]:
-            try:
-                bar, price, lab = item
-            except (TypeError, ValueError):
+        # Canonical vocabulary + one fact once (chart5b): a
+        # lying str label, a duplicated swing/zone/pool, or
+        # the same pool price claimed above AND below is not
+        # structure the decision read twice.
+        swings, seen_swings = [], set()
+        for item in _plain_seq(self.swings, 2000):
+            if not isinstance(item, (list, tuple)):
                 continue
-            if isinstance(bar, int) and not isinstance(bar, bool) \
-                    and 0 <= bar < 10 ** 9 and _price(price) \
-                    and lab in ("H", "L", "HH", "LH", "HL", "LL", "EH", "EL"):
-                swings.append((bar, _price(price), lab))
+            parts = _plain_seq(item, 3)
+            if len(parts) != 3:
+                continue
+            bar = _exact_int(parts[0], 0, 10 ** 9 - 1)
+            price, lab = _price(parts[1]), _text(parts[2])
+            if bar is None or price is None or lab not in (
+                    "H", "L", "HH", "LH", "HL", "LL", "EH", "EL"):
+                continue
+            if (bar, lab) in seen_swings:
+                continue
+            seen_swings.add((bar, lab))
+            swings.append((bar, price, lab))
         swings.sort(key=lambda x: x[0])
         object.__setattr__(self, "swings", tuple(swings[-500:]))
         ev = self.structure_event
-        if isinstance(ev, dict) and _price(ev.get("level")) \
-                and _direction(ev.get("direction")) \
-                and isinstance(ev.get("bar"), int) \
-                and not isinstance(ev.get("bar"), bool) \
-                and ev["bar"] >= 0:
-            age = ev.get("age_bars")
+        ev_bar = _exact_int(dict.get(ev, "bar"), 0, 10 ** 9 - 1) \
+            if isinstance(ev, dict) else None
+        if isinstance(ev, dict) and _price(dict.get(ev, "level")) \
+                and _direction(dict.get(ev, "direction")) \
+                and ev_bar is not None:
+            age = _exact_int(dict.get(ev, "age_bars"),
+                             0, 10 ** 9 - 1)
             object.__setattr__(self, "structure_event", {
-                "kind": _text(ev.get("kind"))[:64],
-                "direction": _direction(ev.get("direction")),
-                "level": _price(ev["level"]), "bar": ev["bar"],
-                "age_bars": age if isinstance(age, int)
-                and not isinstance(age, bool)
-                and 0 <= age < 10 ** 9 else 0})
+                "kind": _text(dict.get(ev, "kind"))[:64],
+                "direction": _direction(dict.get(ev, "direction")),
+                "level": _price(dict.get(ev, "level")),
+                "bar": ev_bar,
+                "age_bars": age if age is not None else 0})
         else:
             object.__setattr__(self, "structure_event", None)
-        zones = []
-        raw_z = self.zones if isinstance(
-            self.zones, (list, tuple)) else ()
-        for z in raw_z[:500]:
-            if isinstance(z, ZoneBand) and z.kind in ("FVG", "OB") \
-                    and _price(z.top) and _price(z.bottom) \
-                    and _price(z.top) > _price(z.bottom) \
-                    and _direction(z.direction) \
-                    and isinstance(z.created_bar, int) \
-                    and not isinstance(z.created_bar, bool) \
-                    and 0 <= z.created_bar < 10 ** 9 \
-                    and isinstance(z.age_bars, int) \
-                    and not isinstance(z.age_bars, bool) \
-                    and 0 <= z.age_bars < 10 ** 9:
-                zones.append(ZoneBand(
-                    z.kind, _price(z.top), _price(z.bottom),
-                    _direction(z.direction), z.created_bar,
-                    z.age_bars))
+        zones, seen_zones = [], set()
+        for z in _plain_seq(self.zones, 500):
+            if not isinstance(z, ZoneBand):
+                continue
+            kind = _text(z.kind)
+            top, bottom = _price(z.top), _price(z.bottom)
+            created = _exact_int(z.created_bar, 0, 10 ** 9 - 1)
+            age = _exact_int(z.age_bars, 0, 10 ** 9 - 1)
+            if kind not in ("FVG", "OB") or top is None \
+                    or bottom is None or top <= bottom \
+                    or not _direction(z.direction) \
+                    or created is None or age is None:
+                continue
+            band = ZoneBand(kind, top, bottom,
+                            _direction(z.direction), created, age)
+            if band in seen_zones:
+                continue
+            seen_zones.add(band)
+            zones.append(band)
         object.__setattr__(self, "zones", tuple(zones[:64]))
-        pools = []
-        raw_p = self.pools if isinstance(
-            self.pools, (list, tuple)) else ()
-        for item in raw_p[:500]:
-            try:
-                price, side, strength = item
-            except (TypeError, ValueError):
+        pool_rows = []
+        for item in _plain_seq(self.pools, 500):
+            if not isinstance(item, (list, tuple)):
                 continue
-            if _price(price) and side in ("above", "below") \
-                    and isinstance(strength, int) \
-                    and not isinstance(strength, bool) \
-                    and 0 <= strength < 10 ** 6:
-                pools.append((_price(price), side, strength))
+            parts = _plain_seq(item, 3)
+            if len(parts) != 3:
+                continue
+            price, side = _price(parts[0]), _text(parts[1])
+            strength = _exact_int(parts[2], 0, 10 ** 6 - 1)
+            if price is not None and side in ("above", "below") \
+                    and strength is not None:
+                pool_rows.append((price, side, strength))
+        sides_by_price = {}
+        for price, side, _st in pool_rows:
+            sides_by_price.setdefault(price, set()).add(side)
+        pools, seen_pools = [], set()
+        for row in pool_rows:
+            if len(sides_by_price[row[0]]) > 1 \
+                    or (row[0], row[1]) in seen_pools:
+                continue
+            seen_pools.add((row[0], row[1]))
+            pools.append(row)
         object.__setattr__(self, "pools", tuple(pools[:64]))
-        levels = []
-        raw_l = self.htf_levels if isinstance(
-            self.htf_levels, (list, tuple)) else ()
-        for item in raw_l[:500]:
-            try:
-                price, tf, tier = item
-            except (TypeError, ValueError):
+        levels, seen_levels = [], set()
+        for item in _plain_seq(self.htf_levels, 500):
+            if not isinstance(item, (list, tuple)):
                 continue
-            if _price(price):
-                levels.append((_price(price), _text(tf)[:32],
-                               _text(tier)[:32]))
+            parts = _plain_seq(item, 3)
+            if len(parts) != 3:
+                continue
+            price, tf = _price(parts[0]), _tf(parts[1])
+            if price is None or not tf:
+                continue
+            if (price, tf) in seen_levels:
+                continue
+            seen_levels.add((price, tf))
+            levels.append((price, tf, _text(parts[2])[:32]))
         object.__setattr__(self, "htf_levels", tuple(levels[:64]))
         object.__setattr__(self, "trigger",
                            _text(self.trigger)[:256])
         object.__setattr__(self, "bias_d1", _bias(self.bias_d1))
         object.__setattr__(self, "bias_h4", _bias(self.bias_h4))
-        raw_s = self.studies if isinstance(
-            self.studies, (list, tuple)) else ()
         object.__setattr__(self, "studies", tuple(
-            x for x in raw_s[:64]
+            x for x in _plain_seq(self.studies, 64)
             if isinstance(x, StudySpec)
-            and x.kind in STUDY_KINDS))
+            and _text(x.kind) in STUDY_KINDS))
 
     def overlay_families(self) -> tuple:
         fams = []
@@ -953,21 +1047,17 @@ class EntryStudy:
         studies = self.studies
         if isinstance(studies, StudySpec):
             studies = (studies,)
-        if not isinstance(studies, (list, tuple)):
-            studies = ()
-        studies = tuple(s for s in studies[:64]
+        studies = tuple(s for s in _plain_seq(studies, 64)
                         if isinstance(s, StudySpec)
-                        and s.kind in STUDY_KINDS)
+                        and _text(s.kind) in STUDY_KINDS)
         overlays = self.overlays
         if isinstance(overlays, str):
             overlays = (overlays,)
-        if not isinstance(overlays, (list, tuple)):
-            overlays = ()
-        # An undeclared overlay name is junk evidence, absent —
-        # never a crash out of the study constructor.
+        # An undeclared / respelled overlay name is junk
+        # evidence, absent — never a crash, never a study.
         overlays = tuple(dict.fromkeys(
-            o for o in overlays[:64]
-            if isinstance(o, str) and o in _LEGACY_OVERLAY_KINDS))
+            _text(o) for o in _plain_seq(overlays, 64)
+            if _text(o) in _LEGACY_OVERLAY_KINDS))
         if studies and not overlays:
             overlays = tuple(
                 s.kind for s in studies
@@ -996,12 +1086,22 @@ class EntryStudy:
         qm = self.qm_pattern
         if isinstance(qm, dict):
             clean_qm = {}
-            for k in ("head", "neckline", "level"):
-                v = _price(qm.get(k))
+            for k in ("head", "neckline"):
+                v = _price(dict.get(qm, k))
                 if v is not None:
                     clean_qm[k] = v
-            touch = _epoch(qm.get("touch_ts"))
-            if touch is not None:
+            level = _price(dict.get(qm, "level"))
+            anchors = [clean_qm[k] for k in ("head", "neckline")
+                       if k in clean_qm]
+            # A QM level orders of magnitude from its own
+            # head/neckline is corrupt, not a level (axis).
+            if level is not None and anchors and all(
+                    a / 2 <= level <= a * 2 for a in anchors):
+                clean_qm["level"] = level
+            touch = _epoch(dict.get(qm, "touch_ts"))
+            if touch is not None and not (
+                    self.formation_ts is not None
+                    and touch < self.formation_ts):
                 clean_qm["touch_ts"] = touch
             qm = clean_qm or None
         else:
@@ -1010,10 +1110,9 @@ class EntryStudy:
         lines = self.reason_lines
         if isinstance(lines, str):
             lines = (lines,)
-        if not isinstance(lines, (list, tuple)):
-            lines = ()
         object.__setattr__(self, "reason_lines", tuple(
-            x[:512] for x in lines[:50] if isinstance(x, str)))
+            _text(x)[:512] for x in _plain_seq(lines, 50)
+            if isinstance(x, str) and _text(x)))
 
     def overlay_families(self) -> tuple:
         fams = ["entry_zone"] if self.entry_zone else []
@@ -1045,32 +1144,32 @@ def lifecycle_from_events(*, direction: int, entry_ref: float,
     """
     stops = []
     fill_t = _epoch(fill_ts)
-    raw_ev = events if isinstance(events, (list, tuple)) else ()
-    for ev in raw_ev[:2000]:
+    for ev in _plain_seq(events, 2000):
         if not isinstance(ev, dict):
             continue
-        if ev.get("kind") == "sl":
-            level, ts = _price(ev.get("level")), _epoch(ev.get("ts"))
+        kind = _text(dict.get(ev, "kind"))
+        if kind == "sl":
+            level = _price(dict.get(ev, "level"))
+            ts = _epoch(dict.get(ev, "ts"))
             if level is not None and ts is not None:
                 stops.append(StopEvent(
                     ts=ts, level=level,
-                    reason=_text(ev.get("reason"))[:128]))
-        elif ev.get("kind") == "open" and fill_t is None:
-            fill_t = _epoch(ev.get("ts"))
+                    reason=_text(dict.get(ev, "reason"))[:128]))
+        elif kind == "open" and fill_t is None:
+            fill_t = _epoch(dict.get(ev, "ts"))
     legs = []
-    raw_p = partials if isinstance(partials, (list, tuple)) else ()
-    for p in raw_p[:2000]:
+    for p in _plain_seq(partials, 2000):
         if isinstance(p, PartialExit):
             legs.append(p)
         elif isinstance(p, dict):
-            price = _price(p.get("price"))
-            vol = _fin(p.get("volume"))
-            ts = _epoch(p.get("ts"))
+            price = _price(dict.get(p, "price"))
+            vol = _fin(dict.get(p, "volume"))
+            ts = _epoch(dict.get(p, "ts"))
             if price is not None and vol is not None \
                     and 0 < vol < 1e9 and ts is not None:
                 legs.append(PartialExit(
                     ts=ts, price=price, volume=vol,
-                    reason=_text(p.get("reason"))[:128]))
+                    reason=_text(dict.get(p, "reason"))[:128]))
     return LifecycleStudy(
         direction=_direction(direction),
         entry_ref=_price(entry_ref),
@@ -1105,27 +1204,33 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
     def _labs(points, kind):
         out = []
         prev = None
-        raw = points if isinstance(points, (list, tuple)) else ()
-        clean = [p for p in raw[:2000]
-            if isinstance(getattr(p, "index", None), int)
-            and not isinstance(p.index, bool)
-            and 0 <= p.index < 10 ** 9
-            and _price(getattr(p, "price", None))]
-        for p in sorted(clean, key=lambda q: q.index)[-500:]:
+        clean, seen_idx = [], set()
+        for p in _plain_seq(points, 2000):
+            idx = _exact_int(getattr(p, "index", None),
+                             0, 10 ** 9 - 1)
+            if idx is None or idx in seen_idx \
+                    or _price(getattr(p, "price", None)) is None:
+                continue
+            seen_idx.add(idx)
+            clean.append(p)
+        for p in sorted(
+                clean,
+                key=lambda q: _exact_int(q.index, 0, 10 ** 9 - 1)
+                )[-500:]:
             if prev is None:
                 lab = "H" if kind == "high" else "L"
             elif kind == "high":
                 lab = "HH" if _price(p.price) > prev else "EH" if _price(p.price) == prev else "LH"
             else:
                 lab = "HL" if _price(p.price) > prev else "EL" if _price(p.price) == prev else "LL"
-            out.append((int(p.index), _price(p.price), lab))
+            out.append((_exact_int(p.index, 0, 10 ** 9 - 1),
+                        _price(p.price), lab))
             prev = _price(p.price)
         return out
 
-    _raw_index = getattr(state, "index", None)
-    _index_known = isinstance(_raw_index, int) \
-        and not isinstance(_raw_index, bool) \
-        and 0 <= _raw_index < 10 ** 9
+    _raw_index = _exact_int(getattr(state, "index", None),
+                            0, 10 ** 9 - 1)
+    _index_known = _raw_index is not None
     swings += _labs(getattr(state, "recent_swing_highs", []) or [],
                     "high")
     swings += _labs(getattr(state, "recent_swing_lows", []) or [],
@@ -1136,42 +1241,33 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
         swings = [sw for sw in swings if sw[0] <= _raw_index]
     ev = getattr(state, "last_structure_event", None)
     event = None
+    ev_index = _exact_int(getattr(ev, "index", None),
+                          0, 10 ** 9 - 1)
     if ev is not None and _price(getattr(ev, "level", None)) \
-            and not (_index_known
-                     and isinstance(getattr(ev, "index", None), int)
-                     and ev.index > _raw_index) \
+            and not (_index_known and ev_index is not None
+                     and ev_index > _raw_index) \
             and _direction(getattr(ev, "direction", None)) \
-            and isinstance(getattr(ev, "index", None), int) \
-            and not isinstance(ev.index, bool) \
-            and 0 <= ev.index < 10 ** 9:
-        age = getattr(state, "structure_event_age", 0)
+            and ev_index is not None:
+        age = _exact_int(
+            getattr(state, "structure_event_age", 0),
+            0, 10 ** 9 - 1)
         event = {"kind": _text(getattr(ev, "kind", ""))[:64],
                  "direction": _direction(ev.direction),
-                 "level": _price(ev.level), "bar": ev.index,
-                 "age_bars": age if isinstance(age, int)
-                 and not isinstance(age, bool)
-                 and 0 <= age < 10 ** 9 else 0}
-    state_index = getattr(state, "index", None)
-    if not isinstance(state_index, int) \
-            or isinstance(state_index, bool) \
-            or not 0 <= state_index < 10 ** 9:
-        state_index = 0
+                 "level": _price(ev.level), "bar": ev_index,
+                 "age_bars": age if age is not None else 0}
+    state_index = _raw_index if _index_known else 0
     zones: list[ZoneBand] = []
     for kind, attr in (("FVG", "active_fvgs"), ("OB", "active_obs")):
-        items = getattr(state, attr, []) or []
-        raw_items = items if isinstance(items, (list, tuple)) else ()
-        for g in raw_items[:2000]:
+        for g in _plain_seq(getattr(state, attr, []), 2000):
             top, bottom = _price(getattr(g, "top", None)), \
                 _price(getattr(g, "bottom", None))
-            created = getattr(g, "created_at", None)
+            created = _exact_int(getattr(g, "created_at", None),
+                                 0, 10 ** 9 - 1)
             if top is None or bottom is None or top <= bottom \
-                    or (_index_known and isinstance(created, int)
-                        and not isinstance(created, bool)
+                    or (_index_known and created is not None
                         and created > _raw_index) \
                     or not _direction(getattr(g, "direction", None)) \
-                    or not isinstance(created, int) \
-                    or isinstance(created, bool) \
-                    or not 0 <= created < 10 ** 9:
+                    or created is None:
                 continue
             zones.append(ZoneBand(
                 kind=kind, top=top, bottom=bottom,
@@ -1182,21 +1278,18 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
     if entry_v is not None:
         zones.sort(key=lambda z: abs(0.5 * (z.top + z.bottom)
                                      - entry_v))
-    if isinstance(max_zones, bool) or not isinstance(max_zones, int) \
-            or max_zones < 0:
+    max_zones = _exact_int(max_zones, 0, 64)
+    if max_zones is None:
         max_zones = 4
-    max_zones = min(max_zones, 64)
     zones = zones[:max_zones]
     pools: list[tuple[float, str, int]] = []
     for side, attr, pick in (("above", "pools_above", min),
                              ("below", "pools_below", max)):
-        items = getattr(state, attr, []) or []
-        raw_items = items if isinstance(items, (list, tuple)) else ()
-        clean = [q for q in raw_items[:2000]
+        clean = [q for q in _plain_seq(
+                getattr(state, attr, []), 2000)
             if _price(getattr(q, "price", None))
-            and isinstance(getattr(q, "strength", None), int)
-            and not isinstance(q.strength, bool)
-            and 0 <= q.strength < 10 ** 6
+            and _exact_int(getattr(q, "strength", None),
+                           0, 10 ** 6 - 1) is not None
             and (_price(entry) is None
                  or (side == "above"
                      and _price(q.price) > _price(entry))
@@ -1204,18 +1297,16 @@ def context_study_from_state(state, *, entry: float, trigger: str = "",
                      and _price(q.price) < _price(entry)))]
         if clean:
             p = pick(clean, key=lambda q: _price(q.price))
-            pools.append((_price(p.price), side, int(p.strength)))
+            pools.append((_price(p.price), side,
+                          _exact_int(p.strength, 0, 10 ** 6 - 1)))
     levels = []
-    raw_l = htf_levels if isinstance(
-        htf_levels, (list, tuple)) else ()
-    for item in raw_l[:500]:
-        try:
-            lvl, tf, tier = item
-        except (TypeError, ValueError):
+    for item in _plain_seq(htf_levels, 500):
+        if not isinstance(item, (list, tuple)):
             continue
-        if _price(lvl):
-            levels.append((_price(lvl), _text(tf)[:32],
-                           _text(tier)[:32]))
+        parts = _plain_seq(item, 3)
+        if len(parts) == 3 and _price(parts[0]):
+            levels.append((_price(parts[0]), _text(parts[1])[:32],
+                           _text(parts[2])[:32]))
     return ContextStudy(
         swings=tuple(swings), structure_event=event,
         zones=tuple(zones), pools=tuple(pools),
@@ -1241,10 +1332,16 @@ def label_spec(value: float, text: str, color: str, *, bold: bool = False,
     price = _price(value)
     # Color is a closed shape (hex or a plain named color): a
     # payload color rides into HTML/CSS sinks downstream.
-    if not isinstance(color, str) or not _COLOR_RE.match(color):
+    color = _text(color)
+    if not _COLOR_RE.match(color):
         color = "#888888"
+    # Canonical text, but keep the single leading space every
+    # label carries: artifact/engine classify specs by their
+    # " ENTRY"/" STOP"/" T" prefixes, and stripping it silently
+    # dropped entry/stop/target objects from the record.
+    canon = _text(text)
     return {"value": price,
-            "text": text[:256] if isinstance(text, str) else "",
+            "text": (" " + canon[:255]) if canon else "",
             "color": color,
             "bold": bold is True,
             "size": size_v if size_v is not None
@@ -1257,69 +1354,89 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt) -> list[dict]:
     Planned targets carry "(planned)" and the ladder-aware ranks
     from :func:`chart_targets`; the structural stop and the
     broker stops are separate labels with separate names, always.
+    Every field is re-read exactly (chart5b): a fake lifecycle
+    object with lying fields labels nothing it did not record.
+    A current stop on the profit side stays only with a fill
+    to profit-lock from.
     """
     specs: list[dict] = []
     d = _direction(getattr(lc, "direction", 0))
+    fill = _price(getattr(lc, "fill_price", None))
+    entry_ref = _price(getattr(lc, "entry_ref", None))
+    initial = _price(getattr(lc, "initial_broker_stop", None))
+    structural = _price(getattr(lc, "structural_stop", None))
+    exit_price = _price(getattr(lc, "exit_price", None))
+    targets = _price_list(getattr(lc, "targets", ()))
+    stop_events = [e for e in _plain_seq(
+        getattr(lc, "stop_events", ()), 1000)
+        if _price(getattr(e, "level", None)) is not None
+        and _epoch(getattr(e, "ts", None)) is not None]
+    stop_events.sort(key=lambda e: _epoch(e.ts))
 
     def fmt(v, _fmt=fmt):
         try:
             out = _fmt(v)
         except Exception:  # noqa: BLE001 — formatter is a sink
             out = None
-        if isinstance(out, str) and out:
-            return out[:64]
+        if isinstance(out, str) and _text(out):
+            return _text(out)[:64]
         pv = _price(v)
         return f"{pv:,.1f}" if pv is not None else "—"
-    if lc.fill_price is not None:
+
+    if fill is not None:
         specs.append(label_spec(
-            lc.fill_price, f" FILL {fmt(lc.fill_price)}", "#7e57c2",
-            bold=True))
-    elif lc.entry_ref is not None:
+            fill, f" FILL {fmt(fill)}", "#7e57c2", bold=True))
+    elif entry_ref is not None:
         specs.append(label_spec(
-            lc.entry_ref, f" ENTRY {fmt(lc.entry_ref)} (planned)",
+            entry_ref, f" ENTRY {fmt(entry_ref)} (planned)",
             "#b8860b", bold=True))
-    _anchor = lc.fill_price if lc.fill_price is not None \
-        else lc.entry_ref
-    if lc.initial_broker_stop is not None and not (
-            d and _anchor is not None
-            and (lc.initial_broker_stop - _anchor) * d >= 0):
+    anchor = fill if fill is not None else entry_ref
+    if initial is not None and not (
+            d and anchor is not None
+            and (initial - anchor) * d >= 0):
         specs.append(label_spec(
-            lc.initial_broker_stop,
-            f" BROKER SL {fmt(lc.initial_broker_stop)} (initial)",
+            initial, f" BROKER SL {fmt(initial)} (initial)",
             "#e65100", bold=True))
-    cur = lc.current_broker_stop
-    if cur is not None and lc.stop_events:
+    if stop_events:
+        cur = _price(stop_events[-1].level)
+        if cur is not None and not (
+                fill is None and d and anchor is not None
+                and (cur - anchor) * d >= 0):
+            specs.append(label_spec(
+                cur, f" BROKER SL {fmt(cur)} (now)", "#ff7043",
+                bold=True))
+    if structural is not None and not (
+            d and entry_ref is not None
+            and (structural - entry_ref) * d >= 0):
         specs.append(label_spec(
-            cur, f" BROKER SL {fmt(cur)} (now)", "#ff7043", bold=True))
-    if lc.structural_stop is not None and not (
-            d and lc.entry_ref is not None
-            and (lc.structural_stop - lc.entry_ref) * d >= 0):
-        specs.append(label_spec(
-            lc.structural_stop,
-            f" STOP {fmt(lc.structural_stop)} (structural)",
+            structural,
+            f" STOP {fmt(structural)} (structural)",
             "#d32f2f", bold=True))
     # Targets are filtered against the FILL when one exists: a
     # planned leg behind the actual fill is already passed, not
     # a planned exit.  Ranks stay the plan's true ranks (the
     # legs the fill jumped over still count in the numbering).
-    ref = lc.fill_price if lc.fill_price is not None else lc.entry_ref
-    shown, _total = chart_targets(lc.targets, entry=ref, direction=d)
+    ref = fill if fill is not None else entry_ref
+    shown, _total = chart_targets(targets, entry=ref, direction=d)
     offset = 0
-    if lc.fill_price is not None and lc.entry_ref is not None and d:
-        offset = len({t for t in lc.targets
-                      if (t - lc.entry_ref) * d > 0
-                      and (t - lc.fill_price) * d <= 0})
+    if fill is not None and entry_ref is not None and d:
+        offset = len({t for t in targets
+                      if (t - entry_ref) * d > 0
+                      and (t - fill) * d <= 0})
     for rank, t in shown:
         rank += offset
         specs.append(label_spec(
             t, f" T{rank} {fmt(t)} (planned)", "#2e7d32"))
-    for p in lc.partials:
+    for leg in _plain_seq(getattr(lc, "partials", ()), 1000):
+        price = _price(getattr(leg, "price", None))
+        vol = _fin(getattr(leg, "volume", None))
+        if price is None or vol is None or not 0 < vol < 1e9:
+            continue
         specs.append(label_spec(
-            p.price,
-            f" PARTIAL {p.volume:g} @ {fmt(p.price)}", "#7e57c2"))
-    if lc.exit_price is not None:
+            price, f" PARTIAL {vol:g} @ {fmt(price)}", "#7e57c2"))
+    if exit_price is not None:
         specs.append(label_spec(
-            lc.exit_price, f" EXIT {fmt(lc.exit_price)}", "#37474f",
+            exit_price, f" EXIT {fmt(exit_price)}", "#37474f",
             bold=True))
     return specs
 
@@ -1341,7 +1458,7 @@ def decollide_label_ys(values_px: list[float], *, min_gap: float,
     """
     if not isinstance(values_px, (list, tuple)):
         return []
-    values = [_fin(v) for v in values_px[:10000]]
+    values = [_fin(v) for v in _plain_seq(values_px, 10000)]
     n = len(values)
     if n == 0:
         return []

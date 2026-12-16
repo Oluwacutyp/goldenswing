@@ -446,9 +446,10 @@ def build_render_model(df, state, signal=None, *, style="classic",
                     if isinstance(created, bool) or not isinstance(
                             created, numbers.Integral) \
                             or not isinstance(created, int):
-                        created = start
-                    else:
-                        created = int.__int__(created)
+                        continue  # undated zone: no honest span
+                    created = int.__int__(created)
+                    if created > sig_i:
+                        continue  # future zone is lookahead
                     rows.append((top, bottom, created, direction))
             if _close is not None:
                 rows.sort(key=lambda r: abs(
@@ -1184,6 +1185,16 @@ def build_chart_page(cfg: dict) -> str:
         _v = chart_cfg.get(_k)
         chart_cfg[_k] = _v[:_cap] if isinstance(
             _v, (list, tuple)) else _v
+    # Deep whitelist: shallow caps let extra keys (token/path)
+    # inside line/marker/series dicts ride the embedded JSON.
+    _deep = tv_page._clean_cfg(chart_cfg)
+    for _k in ("bars", "volume", "lines", "lineSeries",
+               "subSeries", "bands", "timeBands", "markers",
+               "edgeTags", "priceRange", "candleColors",
+               "seriesType", "volumePane", "rightOffset",
+               "topMargin"):
+        if _k in _deep:
+            chart_cfg[_k] = _deep[_k]
     chart_cfg["width"] = width - 8
     chart_cfg["height"] = chart_h
     chart_cfg["ledger"] = ledger
@@ -1226,10 +1237,40 @@ def screenshot_page(page: str, *, width: int, height: int):
 
 
 def stamp(png: bytes, rung: str | None) -> bytes:
+    # Strip pre-existing Software/Renderer text chunks first: a
+    # forged tEXt already in the PNG left duplicate provenance
+    # chunks whose winner depended on the reader. A junk rung
+    # (newlines, forged labels) is the fallback stamp, never text.
+    import re as _re
+    import struct as _struct
+    clean_rung = rung if isinstance(rung, str) and _re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", rung) else None
+    if isinstance(png, (bytes, bytearray)) and \
+            bytes(png[:8]) == b"\x89PNG\r\n\x1a\n":
+        out = bytearray(png[:8])
+        pos = 8
+        ok = True
+        while pos + 12 <= len(png):
+            length = _struct.unpack(">I", png[pos:pos + 4])[0]
+            if length > len(png) - pos - 12:
+                ok = False
+                break
+            ctype = bytes(png[pos + 4:pos + 8])
+            data = bytes(png[pos + 8:pos + 8 + length])
+            keyword = data.split(b"\x00", 1)[0].lower() \
+                if ctype in (b"tEXt", b"zTXt", b"iTXt") else b""
+            if keyword not in (b"software", b"renderer"):
+                out += png[pos:pos + 12 + length]
+            pos += 12 + length
+            if ctype == b"IEND":
+                break
+        if ok:
+            png = bytes(out)
     return screenshot.stamp_png_text(png, {
         "Software": "GoldenSwing charts",
         "Renderer": (f"lightweight-charts-{tv_page.LWC_VERSION}"
-                     f"+{rung}" if rung else "matplotlib-fallback")})
+                     f"+{clean_rung}" if clean_rung
+                     else "matplotlib-fallback")})
 
 
 # ---------------------------------------------------------------- bento
@@ -1308,6 +1349,17 @@ def build_bento_model(stats: dict, *, kind: str,
         pnl_raw is None and _no_closes)) and not (
         _no_closes and ((pnl not in (None, 0.0))
                         or (r_net not in (None, 0.0))))
+    # Sign must agree with the decided book: all wins cannot
+    # lose money, all losses cannot make it.
+    _wins0 = _bento_count(stats.get("wins")) or 0
+    _losses0 = _bento_count(stats.get("losses")) or 0
+    if pnl is not None and pnl != 0.0 and (
+            (_wins0 and not _losses0 and pnl < 0)
+            or (_losses0 and not _wins0 and pnl > 0)):
+        pnl_known = False
+    if r_net is not None and pnl not in (None, 0.0) \
+            and r_net != 0.0 and (r_net > 0) != (pnl > 0):
+        r_net = None  # R and money cannot disagree in sign
     if pnl is None:
         pnl = 0.0
     trades_raw = _trades_raw
@@ -1348,7 +1400,7 @@ def build_bento_model(stats: dict, *, kind: str,
     if win_rate is not None and trades:
         lo = 100.0 * wins / trades
         hi = 100.0 * (wins + trades - wins - losses) / trades
-        if not lo - 1.0 <= win_rate <= hi + 1.0:
+        if not lo - 0.51 <= win_rate <= hi + 0.51:
             win_rate = None
     if book_unknown:
         win_rate = None
@@ -1357,7 +1409,10 @@ def build_bento_model(stats: dict, *, kind: str,
         open_positions = None
     equity = _bento_fin(stats.get("equity"))
     balance = _bento_fin(stats.get("balance"))
-    currency = _line(stats.get("currency"), 16)
+    _cur = _line(stats.get("currency"), 16)
+    # A forged "LIVE +999" currency printed as a hero sub-line.
+    currency = _cur.upper() if len(_cur) == 3 \
+        and _cur.isalpha() and _cur.isascii() else ""
     drawdown = _bento_fin(stats.get("drawdown_pct"))
     if drawdown is not None and not 0.0 <= drawdown <= 1.0:
         drawdown = None
@@ -1366,6 +1421,10 @@ def build_bento_model(stats: dict, *, kind: str,
         limit = 0.15
     halted = stats.get("halted") is True
     halt_reason = _line(stats.get("halt_reason"), 200)
+    if any(c in halt_reason for c in "/\\=") or any(
+            w in halt_reason.lower() for w in
+            ("token", "password", "secret", "credential")):
+        halt_reason = ""  # path/credential-shaped, not a reason
     target = _bento_fin(stats.get("monthly_target"))
     if target is not None and target <= 0:
         target = None
@@ -1435,7 +1494,7 @@ def build_bento_model(stats: dict, *, kind: str,
         # percent is unavailable, never drawn as progress.
         pct_ok = month_pnl is not None and month_pct is not None \
             and abs(month_pct) <= 1e6 \
-            and abs(month_pct - 100.0 * month_pnl / target) <= 1.0
+            and abs(month_pct - 100.0 * month_pnl / target) <= 0.51
         strip = {"label": lab,
                  "pct": month_pct if pct_ok else None,
                  "unavailable": not pct_ok}
@@ -1547,6 +1606,42 @@ def build_bento_page(model: dict) -> str:
     kind = model["kind"] if model["kind"] in ("desk", "recap") \
         else "desk"
     model["kind"] = kind
+    # Forged display texts are re-derived / shape-checked: a
+    # model carrying pnl=-5 beside "+999,999", day "LIVE NOW" or
+    # a halt badge with halted=False printed as fact.
+    import re as _re
+    _day = model.get("day")
+    try:
+        _parsed = _date.fromisoformat(_day) \
+            if isinstance(_day, str) else None
+    except ValueError:
+        _parsed = None
+    model["day"] = _day if _parsed is not None \
+        and _parsed.isoformat() == _day \
+        and _parsed <= _date.today() + _td(days=2) else ""
+    _pnl0 = _bento_fin(model.get("pnl"))
+    model["pnl_text"] = f"{_pnl0:+,.2f}" if _pnl0 is not None else "—"
+    _wr = model.get("win_rate_text")
+    if not (isinstance(_wr, str)
+            and _re.fullmatch(r"\d{1,3}%", _wr)
+            and int(_wr[:-1]) <= 100):
+        model["win_rate_text"] = None
+    if model.get("halted") is not True or not (
+            isinstance(model.get("halt_badge"), str)
+            and model["halt_badge"].startswith("RISK HALT ACTIVE")):
+        model["halt_badge"] = None
+    _ddt = model.get("drawdown_text")
+    if not (isinstance(_ddt, str)
+            and _re.fullmatch(r"\d+(\.\d+)?%", _ddt)):
+        model["drawdown_text"] = "—"
+        if not model.get("drawdown_unavailable"):
+            model["drawdown_unavailable"] = \
+                "drawdown unavailable — no day-start balance recorded"
+    _dds = model.get("drawdown_state")
+    if not (isinstance(_dds, str) and (
+            _dds in ("HALTED", "at / over the halt")
+            or _re.fullmatch(r"\d+(\.\d+)?% of room", _dds))):
+        model["drawdown_state"] = ""
     _trades = _bento_count(model.get("trades"))
     model["trades"] = _trades if _trades is not None else "—"
     _frac = _exact(model.get("drawdown_frac"))
@@ -1562,7 +1657,8 @@ def build_bento_page(model: dict) -> str:
             "pct": _pct,
             "unavailable": _tgt.get("unavailable") is not False
             or _pct is None,
-            "pct_text": _text(_tgt.get("pct_text"), 32),
+            "pct_text": (f"{_pct:+.0f}%" if _pct is not None
+                         else ""),
             "amount_text": _text(_tgt.get("amount_text"), 128)}
     else:
         model["target"] = None
