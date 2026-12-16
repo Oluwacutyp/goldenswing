@@ -78,7 +78,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 
 #: Minimum samples for a cell to stand on its own; below this the
 #: session marginal (then the playbook overall) is used.
@@ -118,7 +119,8 @@ def _cell_row(row):
     """Validated (n, win_rate, expectancy) or None: a forged
     calibration row (bool/huge n, NaN win) is absent, never
     returned as a measurement."""
-    if not isinstance(row, (list, tuple)) or len(row) != 3:
+    row = _stored_seq(row)
+    if row is None or len(row) != 3:
         return None
     n = _count(row[0])
     win = _bounded(row[1], 0.0, 1.0)
@@ -130,6 +132,62 @@ def _cell_row(row):
     if (win == 0.0 and exp > 0) or (win == 1.0 and exp < 0):
         return None
     return n, win, exp
+
+
+#: Homoglyph folding for cell identity (judge6a): a
+#: respelled playbook/session/regime is the same cell a
+#: reader sees, never a fallback to a different measurement.
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0454": "e",
+    "\u044f": "r", "\u043f": "n", "\u04bb": "h", "\u0299": "b",
+    "\u026a": "i", "\u0274": "n", "\ua731": "s", "\ua730": "f",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
+    "\u1d05": "d", "\u1d0f": "o", "\u1d0d": "m", "\u1d18": "p",
+})
+
+
+def _identity(v) -> str | None:
+    """One identity for a cell name's spellings: NFKD,
+    homoglyphs folded, invisible/combining marks stripped,
+    casefolded, separators unified to ``_``."""
+    if type(v) is not str or len(v) > 128:
+        return None
+    text = unicodedata.normalize("NFKD", v).translate(_CONFUSABLES)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text).casefold()
+    out = []
+    for ch in text:
+        if ch.isalnum():
+            out.append(ch)
+        elif ch in "_- " and out and out[-1] != "_":
+            out.append("_")
+    ident = "".join(out).strip("_")
+    return ident or None
+
+
+def _stored_get(mapping, key, default=None):
+    """Underlying-storage dict read (judge6a): a lying dict
+    subclass get() claimed a measured table / cell its
+    storage did not hold, minting conviction."""
+    if not isinstance(mapping, dict):
+        return default
+    return dict.get(mapping, key, default)
+
+
+def _stored_seq(value):
+    if isinstance(value, list):
+        return [list.__getitem__(value, i)
+                for i in range(list.__len__(value))]
+    if isinstance(value, tuple):
+        return [tuple.__getitem__(value, i)
+                for i in range(tuple.__len__(value))]
+    return None
 
 
 def _clean_text(v: str) -> str:
@@ -188,23 +246,17 @@ def conviction_for(playbook: str, session: str,
     # Exact types: str(session)/str(regime) coercion turned
     # 123/None/object() into cell keys and fell back to the
     # overall measurement as if a real cell had been asked.
-    if type(playbook) is not str or type(session) is not str \
-            or type(regime) is not str:
-        return None
-    if max(len(playbook), len(session), len(regime)) > 128:
-        # A huge cell name is no cell: it rode the returned
-        # record verbatim into journals (judge5a).
+    playbook = _identity(playbook)
+    session = _identity(session)
+    regime = _identity(regime)
+    if playbook is None or session is None or regime is None:
         return None
     if not _tables_intact():
         return None  # runtime-forged table: no measurement
-    session, regime = _clean_text(session), _clean_text(regime)
     if not isinstance(CALIBRATION, dict):
         return None
-    try:
-        entry = CALIBRATION.get(playbook)
-    except Exception:  # noqa: BLE001 - forged table: absent
-        return None
-    if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+    entry = _stored_seq(_stored_get(CALIBRATION, playbook))
+    if entry is None or len(entry) != 3:
         return None
     cells, session_marg, overall = entry
     if not isinstance(cells, dict) \
@@ -212,11 +264,8 @@ def conviction_for(playbook: str, session: str,
         return None
     cell = (session, regime)
     overall_row = _cell_row(overall)
-    try:
-        rows = (("measured", cells.get(cell)),
-                ("session", session_marg.get(session)))
-    except Exception:  # noqa: BLE001 - forged table: absent
-        return None
+    rows = (("measured", _stored_get(cells, cell)),
+            ("session", _stored_get(session_marg, session)))
     for source, row in rows:
         parsed = _cell_row(row)
         # Forged aggregate: a cell claiming more samples
@@ -451,14 +500,26 @@ MEASURED_TABLES: dict[str, dict] = {
 
 
 def _canon(v):
-    """Canonical form for the table anchor digest."""
+    """Canonical form for the table anchor digest, from
+    UNDERLYING storage (judge6a): a lying container's
+    items()/__getitem__/__repr__ claimed the shipped table
+    while get() served a forged one."""
     if isinstance(v, dict):
         return ("dict", tuple(sorted(
-            ((_canon(k), _canon(val)) for k, val in v.items()),
-            key=repr)))
-    if isinstance(v, (list, tuple)):
-        return ("seq", tuple(_canon(x) for x in v))
-    return (type(v).__name__, repr(v))
+            ((_canon(k), _canon(val))
+             for k, val in dict.items(v)), key=repr)))
+    rows = _stored_seq(v)
+    if rows is not None:
+        return ("seq", tuple(_canon(x) for x in rows))
+    if isinstance(v, bool):
+        return ("bool", repr(v))
+    if isinstance(v, int):
+        return ("int", int.__repr__(v))
+    if isinstance(v, float):
+        return ("float", float.__repr__(v))
+    if isinstance(v, str):
+        return ("str", str.__repr__(v))
+    return (type(v).__name__, None)
 
 
 def _tables_digest() -> str:
@@ -502,6 +563,13 @@ class ConvictionResult:
     bin_label: str
     n: int
     status: str
+    #: Mint binding (judge6a): the exact field tuple
+    #: ``calibrated_conviction`` issued, or None for a
+    #: directly-built result.  A directly-built (or
+    #: post-construction forged) result cannot journal
+    #: itself as a measured calibration.
+    _minted: tuple | None = field(
+        default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Validate at construction: a directly-built result
@@ -549,10 +617,24 @@ class ConvictionResult:
                 f.get("playbook"), f.get("score"),
                 f.get("conviction"), f.get("multiplier"),
                 f.get("bin_label"), f.get("n"), f.get("status"))
+            minted = f.get("_minted")
         except Exception:  # noqa: BLE001 — unreadable = neutral
             sound = ConvictionResult(
                 "unknown", 0.0, 0.0, 1.0, "unmeasured", 0,
                 "unmeasured")
+            minted = None
+        issued = (sound.playbook, sound.score, sound.conviction,
+                  sound.multiplier, sound.bin_label, sound.n,
+                  sound.status)
+        if minted != issued and sound.status.strip().lower() \
+                .startswith(("calibrated", "flat", "uncalibrated")):
+            # Claims a measured calibration it was never
+            # issued: journal the fixed passthrough instead.
+            sound = ConvictionResult(
+                sound.playbook, sound.score,
+                sound.score / 100.0, 1.0, "unmeasured", 0,
+                "fixed — directly constructed result is not "
+                "a measurement")
         return sanitize_finite({
             "playbook": sound.playbook,
             "score": round(sound.score, 3),
@@ -585,25 +667,25 @@ def _measured_row(table, score: float):
 
 
 def _measured_row_inner(table, score: float):
-    edges = table.get("edges")
-    if not isinstance(edges, (list, tuple)) or len(edges) != 3:
+    edges = _stored_seq(_stored_get(table, "edges"))
+    if edges is None or len(edges) != 3:
         return None
     edges = [_bounded(e, 0.0, 100.0) for e in edges]
     if any(e is None for e in edges) \
             or not edges[0] < edges[1] < edges[2]:
         return None
-    bins = table.get("bins")
+    bins = _stored_get(table, "bins")
     if not isinstance(bins, dict):
         return None
     label = _score_bin_label(score, edges)
-    row = bins.get(label)
+    row = _stored_get(bins, label)
     if not isinstance(row, dict):
         return None
-    n = _count(row.get("n"))
-    conv = _bounded(row.get("conv"), 0.0, 1.0)
-    mult = _bounded(row.get("mult"), 0.0, 10.0)
-    status = row.get("status")
-    overall_win = _bounded(table.get("overall_win"), 0.0, 1.0)
+    n = _count(_stored_get(row, "n"))
+    conv = _bounded(_stored_get(row, "conv"), 0.0, 1.0)
+    mult = _bounded(_stored_get(row, "mult"), 0.0, 10.0)
+    status = _stored_get(row, "status")
+    overall_win = _bounded(_stored_get(table, "overall_win"), 0.0, 1.0)
     if n is None or conv is None or mult is None \
             or overall_win is None \
             or type(status) is not str or not status.strip():
@@ -612,7 +694,7 @@ def _measured_row_inner(table, score: float):
     # conviction / overall win rate, and a bin cannot hold
     # more setups than the strategy measured.  A forged row
     # (conv 0.99, mult 10) is no measured table.
-    table_n = _count(table.get("n"))
+    table_n = _count(_stored_get(table, "n"))
     if table_n is None or n > table_n or overall_win <= 0 \
             or abs(mult - conv / overall_win) > 0.02:
         return None
@@ -621,7 +703,7 @@ def _measured_row_inner(table, score: float):
     # the [win, overall] interval (flat tables sit exactly
     # on overall).  A forged conv 0.99 over a 0.10 bin win
     # passed the mult check alone and calibrated live.
-    win = _bounded(row.get("win"), 0.0, 1.0)
+    win = _bounded(_stored_get(row, "win"), 0.0, 1.0)
     if win is None:
         return None
     lo, hi = min(win, overall_win), max(win, overall_win)
@@ -636,25 +718,25 @@ def _measured_row_inner(table, score: float):
     # shrinkage formula (calibrated) or the flat overall.
     # A table whose bins all claim win 0.99 over an overall
     # of 0.52 is no measurement.
-    overall_exp = _bounded(table.get("overall_exp"),
+    overall_exp = _bounded(_stored_get(table, "overall_exp"),
                            -1e6, 1e6)
-    table_mean = _bounded(table.get("mean_score"), 0.0, 100.0)
+    table_mean = _bounded(_stored_get(table, "mean_score"), 0.0, 100.0)
     if overall_exp is None or table_mean is None \
             or table_n <= 0:
         return None
     total_n = 0
     weighted_win = weighted_exp = weighted_mean = 0.0
     for i, q in enumerate(("Q1", "Q2", "Q3", "Q4")):
-        qrow = bins.get(q)
+        qrow = _stored_get(bins, q)
         if not isinstance(qrow, dict):
             return None
-        qn = _count(qrow.get("n"))
-        qwin = _bounded(qrow.get("win"), 0.0, 1.0)
-        qexp = _bounded(qrow.get("exp"), -1e6, 1e6)
-        qmean = _bounded(qrow.get("mean_score"), 0.0, 100.0)
-        qconv = _bounded(qrow.get("conv"), 0.0, 1.0)
-        qmult = _bounded(qrow.get("mult"), 0.0, 10.0)
-        qstatus = qrow.get("status")
+        qn = _count(_stored_get(qrow, "n"))
+        qwin = _bounded(_stored_get(qrow, "win"), 0.0, 1.0)
+        qexp = _bounded(_stored_get(qrow, "exp"), -1e6, 1e6)
+        qmean = _bounded(_stored_get(qrow, "mean_score"), 0.0, 100.0)
+        qconv = _bounded(_stored_get(qrow, "conv"), 0.0, 1.0)
+        qmult = _bounded(_stored_get(qrow, "mult"), 0.0, 10.0)
+        qstatus = _stored_get(qrow, "status")
         if None in (qn, qwin, qexp, qmean, qconv, qmult) \
                 or type(qstatus) is not str:
             return None
@@ -688,6 +770,16 @@ def _measured_row_inner(table, score: float):
     return label, n, conv, mult, status.strip(), overall_win
 
 
+def _issued(result: ConvictionResult) -> ConvictionResult:
+    """Bind a result to the exact fields this module issued
+    (see ConvictionResult._minted)."""
+    object.__setattr__(result, "_minted", (
+        result.playbook, result.score, result.conviction,
+        result.multiplier, result.bin_label, result.n,
+        result.status))
+    return result
+
+
 def calibrated_conviction(playbook: str, score: float | None, *,
                           mode: str = "fixed") -> ConvictionResult | None:
     """Score-bin calibrated conviction for one candidate.
@@ -708,7 +800,8 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     # Exact types: a non-str playbook was str()-coerced into
     # a fake identity ("123", "['x']") with a passthrough
     # conviction attached.
-    if type(playbook) is not str:
+    playbook = _identity(playbook)
+    if playbook is None:
         return None
     # A corrupt score is no score: NaN binned Q1 with NaN (fixed)
     # or measured (calibrated) conviction, inf binned Q4, and
@@ -720,38 +813,33 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     if score is None:
         return None
     calibrated = type(mode) is str and mode == "calibrated"
-    try:
-        table = MEASURED_TABLES.get(playbook) \
-            if isinstance(MEASURED_TABLES, dict) else None
-    except Exception:  # noqa: BLE001 - forged table: absent
-        table = None
+    table = _stored_get(MEASURED_TABLES, playbook)
     parsed = _measured_row(table, score) \
         if _tables_intact() else None
     if parsed is None:
-        return ConvictionResult(
+        return _issued(ConvictionResult(
             playbook=playbook, score=score,
             conviction=score / 100.0, multiplier=1.0,
             bin_label="unmeasured", n=0,
-            status="fixed — no measured table for this playbook")
+            status="fixed — no measured table for this playbook"))
     label, n, conv, mult, row_status, overall_win = parsed
     # The gate is exactly True AND its numbers actually win
     # (Brier and separation both, per the holdout rule) or
     # the measured table does not go live: a forged truthy
     # 1/"true" applied it, and gate_passed=True over losing
     # numbers applied it too.
-    gate = table.get("gate")
-    gate_passed = table.get("gate_passed") is True \
+    gate = _stored_get(table, "gate")
+    gate_passed = _stored_get(table, "gate_passed") is True \
         and isinstance(gate, dict) \
-        and _bounded(gate.get("brier_cal"), 0.0, 1.0) is not None \
-        and _bounded(gate.get("brier_raw"), 0.0, 1.0) is not None \
-        and _bounded(gate.get("sep_cal"), -1e6, 1e6) is not None \
-        and _bounded(gate.get("sep_raw"), -1e6, 1e6) is not None \
-        and gate["brier_cal"] < gate["brier_raw"] \
-        and gate["sep_cal"] > gate["sep_raw"]
+        and _bounded(_stored_get(gate, "brier_cal"), 0.0, 1.0) is not None \
+        and _bounded(_stored_get(gate, "brier_raw"), 0.0, 1.0) is not None \
+        and _bounded(_stored_get(gate, "sep_cal"), -1e6, 1e6) is not None \
+        and _bounded(_stored_get(gate, "sep_raw"), -1e6, 1e6) is not None \
+        and _stored_get(gate, "brier_cal") < _stored_get(gate, "brier_raw") \
+        and _stored_get(gate, "sep_cal") > _stored_get(gate, "sep_raw")
     if not calibrated or not gate_passed:
         if calibrated and not gate_passed:
-            gate = table.get("gate")
-            why = gate.get("verdict") \
+            why = _stored_get(gate, "verdict") \
                 if isinstance(gate, dict) else None
             if type(why) is not str or not why.strip():
                 why = "holdout gate FAIL"
@@ -759,20 +847,20 @@ def calibrated_conviction(playbook: str, score: float | None, *,
         else:
             status = ("fixed — uncalibrated passthrough "
                       "(conviction = score/100)")
-        return ConvictionResult(
+        return _issued(ConvictionResult(
             playbook=playbook, score=score,
             conviction=score / 100.0, multiplier=1.0,
-            bin_label=label, n=n, status=status)
+            bin_label=label, n=n, status=status))
     # Calibrated mode, gate passed: the measured bin value — with
     # the small-n rule still applied (n < 20 -> overall win rate).
     if n < CONVICTION_MIN_BIN_N:
-        return ConvictionResult(
+        return _issued(ConvictionResult(
             playbook=playbook, score=score,
             conviction=overall_win, multiplier=1.0,
             bin_label=label, n=n,
             status=f"uncalibrated — bin {label} n={n} < "
-                   f"{CONVICTION_MIN_BIN_N}")
-    return ConvictionResult(
+                   f"{CONVICTION_MIN_BIN_N}"))
+    return _issued(ConvictionResult(
         playbook=playbook, score=score,
         conviction=conv, multiplier=mult,
-        bin_label=label, n=n, status=row_status)
+        bin_label=label, n=n, status=row_status))

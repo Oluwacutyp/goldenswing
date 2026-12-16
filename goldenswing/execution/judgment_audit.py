@@ -201,7 +201,11 @@ def _slot_ok(slot) -> bool:
     # hit count agrees with the realized sum's sign (all
     # hits => positive sum; no hits => non-positive).
     if abs(sum_real) > n * _R_MAX \
-            or abs(sum_exp) > expected_n * _R_MAX:
+            or abs(sum_exp) > expected_n * _R_MAX \
+            or sum_exp < 0:
+        # Expected R is geometric and non-negative; a
+        # negative expected sum is a forged slot whose gap
+        # could match a losing realized sum (judge6b).
         return False
     # Wins/non-wins bound the realized sum separately: one
     # win (<= +1e6R) and one non-win (<= 0) cannot sum to
@@ -235,8 +239,9 @@ def calibration_add(buckets: dict, *, confidence: float,
             or abs(realized) > _R_MAX:
         return buckets
     expected = _exact_f(expected_r)
-    if expected is not None and abs(expected) > _R_MAX:
-        expected = None
+    if expected is not None and (expected < 0
+                                 or expected > _R_MAX):
+        expected = None  # geometric expected R is >= 0
     slot = dict.get(buckets, band)
     if slot is None:
         slot = {"n": 0, "hits": 0, "sum_expected_r": 0.0,

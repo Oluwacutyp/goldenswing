@@ -264,7 +264,12 @@ def _go_verdict(**kw):
     v = {"mode": "live", "rung": "code", "decision": "take",
          "direction": 1, "expected_r": 2.0, "confidence": 0.5,
          "confidence_basis": "x", "expected_r_basis": "y",
-         "market_state": {}, "structure": {},
+         "market_state": {},
+         "structure": {"reads": [
+             {"name": "displacement", "direction": 1,
+              "note": "x"},
+             {"name": "htf_bias", "direction": -1,
+              "note": "y"}]},
          "reason": "r", "reason_category": 4}
     v.update(kw)
     return v
@@ -293,7 +298,12 @@ def test_go_verdict_take_against_candidate_rejected():
                             candidate_direction=1)
     # An abstain naming the supported other side is legit.
     jg._validate_go_verdict(
-        _go_verdict(decision="abstain", direction=-1),
+        _go_verdict(decision="abstain", direction=-1,
+                    structure={"reads": [
+                        {"name": "displacement",
+                         "direction": -1, "note": "x"},
+                        {"name": "htf_bias", "direction": 1,
+                         "note": "y"}]}),
         candidate_direction=1)
 
 

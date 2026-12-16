@@ -547,7 +547,12 @@ def _go_verdict(**kw):
          "direction": 1, "expected_r": 2.0, "confidence": 0.75,
          "confidence_basis": "read-share 3/3, capped",
          "expected_r_basis": "geometric",
-         "market_state": {}, "structure": {},
+         "market_state": {},
+         "structure": {"reads": [
+             {"name": "displacement", "direction": 1,
+              "note": "x"},
+             {"name": "htf_bias", "direction": 1,
+              "note": "y"}]},
          "reason": "structure reads LONG",
          "reason_category": 4}
     v.update(kw)

@@ -601,7 +601,12 @@ class Counterfactual:
 
 
 def _bar_ts(bar: dict) -> datetime | None:
-    raw = bar.get("time")
+    raw = dict.get(bar, "time")
+    if isinstance(raw, bool) or not isinstance(
+            raw, (str, datetime)):
+        return None
+    if isinstance(raw, str) and len(raw) > 128:
+        return None
     if raw is None:
         return None
     try:
@@ -657,15 +662,21 @@ def evaluate_counterfactual(*, direction: int, entry: float,
     if targets is not None and not isinstance(targets, (list, tuple)):
         return Counterfactual(outcome=CF_UNRESOLVED,
                               note="targets not a list")
+    if targets is not None and len(targets) > 64:
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="targets oversized")
     for t in (targets or []):
         tf = _price(t)
-        if tf is None or (tf - entry_f) * d <= 0:
+        if tf is None or (tf - entry_f) * d <= entry_f * 1e-5:
             return Counterfactual(
                 outcome=CF_UNRESOLVED,
                 note="target wrong side / not a price")
         tgts.append(tf)
+    # Nearest-first ladder, deduped: [103, 102] made TP1 the
+    # far rung and TP2 the near one (judge6c).
+    tgts = sorted(set(tgts), key=lambda x: (x - entry_f) * d)
     _spread = _finite(spread_points)
-    if _spread is None or _spread < 0:
+    if _spread is None or not 0 <= _spread <= 1000.0:
         return Counterfactual(outcome=CF_UNRESOLVED,
                               note="spread not measurable")
     spread_points = _spread
@@ -678,8 +689,18 @@ def evaluate_counterfactual(*, direction: int, entry: float,
             return None
         return d * (float(price) - entry_f) / risk
 
+    if missed_at is not None:
+        if not isinstance(missed_at, datetime):
+            return Counterfactual(
+                outcome=CF_UNRESOLVED,
+                note="missed_at is not a datetime")
+        if missed_at.tzinfo is None:
+            missed_at = missed_at.replace(tzinfo=timezone.utc)
+    if not isinstance(bars, (list, tuple)):
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="bars not a list")
     usable = []
-    for bar in bars or []:
+    for bar in bars[:100000]:
         if not isinstance(bar, dict):
             continue
         ts = _bar_ts(bar)
@@ -691,15 +712,31 @@ def evaluate_counterfactual(*, direction: int, entry: float,
         # the miss are skipped.
         if missed_at is not None and ts < missed_at:
             continue
-        _h = _price(bar.get("high"))
-        _l = _price(bar.get("low"))
-        _c = _price(bar.get("close"))
-        if _h is None or _l is None or _c is None or _h < _l:
-            continue  # corrupt bar is absent, never a touch
+        _h = _price(dict.get(bar, "high"))
+        _l = _price(dict.get(bar, "low"))
+        _c = _price(dict.get(bar, "close"))
+        if _h is None or _l is None or _c is None or _h < _l \
+                or not _l <= _c <= _h:
+            # Close outside its own range is a corrupt bar:
+            # it marked the remainder at a price the bar
+            # never traded (judge6c).
+            continue
         usable.append({"ts": ts, "high": _h, "low": _l,
                        "close": _c})
+    # Chronological, one bar per instant (first wins): an
+    # out-of-order / duplicate-instant list walked future
+    # bars before past ones and let a respelled duplicate
+    # rewrite the fill bar.
+    usable.sort(key=lambda b: b["ts"])
+    deduped, seen_ts = [], set()
+    for bar in usable:
+        if bar["ts"] in seen_ts:
+            continue
+        seen_ts.add(bar["ts"])
+        deduped.append(bar)
+    usable = deduped
     _hor = horizon_bars if type(horizon_bars) is int \
-        and horizon_bars > 0 else MISS_HORIZON_BARS
+        and 0 < horizon_bars <= 100000 else MISS_HORIZON_BARS
     usable = usable[:_hor]
     if not usable:
         return Counterfactual(
@@ -923,20 +960,38 @@ def classify_avoidability(*, reason_code: str,
       + won: avoidable — a judgment, a recovery path, a read
       or a definition failed on an instance that then won.
     """
-    if counterfactual is None or counterfactual.outcome in (
-            CF_UNRESOLVED, CF_AMBIGUOUS):
+    outcome = getattr(counterfactual, "outcome", None)
+    if counterfactual is None or outcome not in (
+            CF_TP1_HIT, CF_TP2_HIT, CF_STOP_HIT, CF_NO_ENTRY,
+            CF_AMBIGUOUS, CF_UNRESOLVED):
+        # A forged outcome ("win_minted") fell through to
+        # the won branch and read avoidable (judge6c).
+        return (MISS_PENDING,
+                ("counterfactual outcome unreadable — "
+                 "nothing to judge yet"))
+    if outcome in (CF_UNRESOLVED, CF_AMBIGUOUS):
         return (MISS_PENDING,
                 ("not enough bars — or bars that cannot say — "
                 "to judge the miss yet"))
-    if counterfactual.outcome == CF_NO_ENTRY:
+    if outcome == CF_NO_ENTRY:
         return (MISS_UNAVOIDABLE,
                 ("price never came back to the entry inside the "
                 "window — nothing to take"))
-    if counterfactual.outcome == CF_STOP_HIT:
+    if outcome == CF_STOP_HIT:
         return (MISS_UNAVOIDABLE,
                 ("the stop would have been hit first — the "
                 "refusal saved a loss"))
     # The trade would have won (TP1 or TP2 hit).
+    # Respelled known codes ("market_closed ") evaded their
+    # verdict; legs are exact bounded numbers or absent
+    # (NaN legs rendered "nanx" in the reason).
+    reason_code = reason_code.strip().lower() \
+        if isinstance(reason_code, str) \
+        and len(reason_code) <= 128 else ""
+    inv_x = inv_x if _finite(inv_x) is not None \
+        and 0.0 <= _finite(inv_x) <= 100.0 else None
+    tgt_x = tgt_x if _finite(tgt_x) is not None \
+        and 0.0 <= _finite(tgt_x) <= 100.0 else None
     if reason_code == "market_closed":
         return (MISS_UNAVOIDABLE,
                 ("the market was closed — the trade could not "
@@ -1016,7 +1071,9 @@ class MissedOpportunity:
             "direction": self.direction,
             "entry": self.entry_ref,
             "invalidation": self.invalidation,
-            "targets": list(self.targets or []),
+            "targets": list(self.targets[:64])
+            if isinstance(self.targets, (list, tuple))
+            else [],
             "atr": self.atr, "trigger_tf": self.trigger_tf,
             "score": self.score,
             "desk_decision": self.desk_decision,
@@ -1024,7 +1081,8 @@ class MissedOpportunity:
             "reason_code": self.reason_code,
             "reason_detail": self.reason_detail,
             "missed_at": (self.missed_at.isoformat()
-                          if self.missed_at is not None else None),
+                          if isinstance(self.missed_at, datetime)
+                          else None),
             "inv_x": self.inv_x, "tgt_x": self.tgt_x,
             "levels_source": self.levels_source,
             "state": self.state,
@@ -1131,7 +1189,10 @@ class MissedTracker:
             atr=atr_f if atr_f is not None and atr_f >= 0 else 0.0,
             trigger_tf=_name(trigger_tf)
             if trigger_tf is not None else None,
-            score=_finite(score) if score is not None else None,
+            score=(_finite(score)
+                   if _finite(score) is not None
+                   and abs(_finite(score)) <= 1000.0
+                   else None) if score is not None else None,
             desk_decision=_name(desk_decision, allow_empty=True)
             if desk_decision is not None else None,
             desk_risk_class=_name(desk_risk_class, allow_empty=True)
@@ -1141,8 +1202,14 @@ class MissedTracker:
             if isinstance(reason_detail, str) else "",
             missed_at=missed_at
             if isinstance(missed_at, datetime) else None,
-            inv_x=_finite(inv_x) if inv_x is not None else None,
-            tgt_x=_finite(tgt_x) if tgt_x is not None else None,
+            inv_x=(_finite(inv_x)
+                   if _finite(inv_x) is not None
+                   and 0.0 <= _finite(inv_x) <= 100.0
+                   else None) if inv_x is not None else None,
+            tgt_x=(_finite(tgt_x)
+                   if _finite(tgt_x) is not None
+                   and 0.0 <= _finite(tgt_x) <= 100.0
+                   else None) if tgt_x is not None else None,
             levels_source=_name(levels_source, allow_empty=True)
             or "gs")
         if not valid:
@@ -1201,18 +1268,26 @@ class MissedTracker:
         """The status-hub view: counts by verdict, what the
         avoidable misses cost (net R), and the recent misses
         newest first (8 max — the hub shows 5)."""
-        items = sorted(
-            self._missed.values(),
-            key=lambda m: (m.missed_at is not None,
-                           m.missed_at or datetime.min.replace(
-                               tzinfo=timezone.utc)),
-            reverse=True)
+        def _sort_key(m):
+            ts = m.missed_at
+            if not isinstance(ts, datetime):
+                return (False, datetime.min.replace(
+                    tzinfo=timezone.utc))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return (True, ts)
+
+        items = sorted(self._missed.values(),
+                       key=_sort_key, reverse=True)
         cost_r = 0.0
         for m in items:
+            realized = getattr(m.counterfactual,
+                               "realized_r", None)
             if (m.avoidability == MISS_AVOIDABLE
-                    and m.counterfactual is not None
-                    and m.counterfactual.realized_r is not None):
-                cost_r += float(m.counterfactual.realized_r)
+                    and _finite(realized) is not None
+                    and abs(_finite(realized)) <= 1e4):
+                # A forged 1e308 R minted the avoidable cost.
+                cost_r += _finite(realized)
         return {
             "total": len(items),
             "avoidable": sum(1 for m in items

@@ -125,6 +125,13 @@ def _seq(v, cap):
     return None
 
 
+def _records_seq(v):
+    """Underlying list/tuple items (a lying list subclass
+    __iter__ must not invent or hide journal records)."""
+    rows = _seq(v, 1_000_000)
+    return rows if rows is not None else []
+
+
 #: Homoglyph gate words are the words a reader sees:
 #: "rej\u0435cted" is a hard refusal, never unclassified
 #: (intel6c homoglyph risk demotion).
@@ -302,11 +309,28 @@ def _category_of(shadow: dict) -> int | None:
     code = _exact_str(code)
     if code:
         text = _canon_label(code)
-        if text.isascii() and text.isdigit() \
-                and 1 <= int(text) <= 10:
-            return int(text)
-        return _CODE_TO_CATEGORY.get(code) \
-            or _CODE_TO_CATEGORY.get(text)
+        # Numeric respellings are the same category:
+        # "8.0" / "+8" / "8e0" waved a hard-risk refusal
+        # through as executed (judge6b).
+        try:
+            num = float(text)
+        except ValueError:
+            num = None
+        if num is not None and num == int(num) \
+                and 1 <= num <= 10 and text.replace(
+                    "+", "").replace("-", "").replace(
+                    ".", "").replace("e", "").isdigit():
+            return int(num)
+        # Code separator spellings are one code:
+        # "gate_friction" / "Gate/Friction" is gate.friction.
+        canon_code = ".".join(
+            part for part in text.replace("_", ".").replace(
+                "-", ".").replace("/", ".").replace(
+                " ", ".").split(".") if part)
+        for raw_code, category in _CODE_TO_CATEGORY.items():
+            if canon_code == raw_code:
+                return category
+        return _CODE_TO_CATEGORY.get(code)
     return None
 
 
@@ -315,7 +339,9 @@ def gate_class(shadow: dict) -> str:
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
     shadow = _dict(shadow)
-    order = _canon_label(shadow.get("gate_order_result"))
+    order = _canon_label(
+        shadow.get("gate_order_result")).replace(
+            "-", "_").replace(" ", "_").replace(".", "_")
     category = _category_of(shadow)
     # Contradictory record (filled + hard-risk code): hard
     # risk wins — never scored as an executed decision.
@@ -333,7 +359,8 @@ def gate_class(shadow: dict) -> str:
         return GATE_EXECUTED
     if category is not None:
         return GATE_REFUSED_WEIGHED
-    result = _canon_label(shadow.get("gate_result"))
+    result = _canon_label(shadow.get("gate_result")).replace(
+        "-", "_").replace(" ", "_")
     if result in ("accepted", "promoted", "executed", "filled"):
         return GATE_EXECUTED
     if result:
@@ -363,16 +390,18 @@ def build_pairs(records: list[dict],
     horizon_h = _horizon(horizon_h)
     if horizon_h is None:
         return []
-    records = [r for r in records
-               if isinstance(r, dict)] \
-        if isinstance(records, (list, tuple)) else []
+    records = [r for r in _records_seq(records)
+               if isinstance(r, dict)]
     outcomes: dict[tuple[str, str], dict] = {}
     outcome_idx: dict[tuple[str, str], int] = {}
     for idx, row in enumerate(records):
-        if row.get("type") != "judgment_reconciliation":
+        row = _dict(row)
+        if _exact_str(row.get("type")) \
+                != "judgment_reconciliation":
             continue
-        hz = row.get("horizon_h")
-        if isinstance(hz, bool) or hz != horizon_h:
+        # Exact horizon: a lying float whose __eq__ claims
+        # every horizon joins nothing (judge6b).
+        if _fin(row.get("horizon_h")) != float(horizon_h):
             continue
         key = _identity(row.get("judged_ts"),
                         row.get("playbook"))
@@ -392,16 +421,18 @@ def build_pairs(records: list[dict],
     loser_idx: set = set()
     duplicate_idx: set = set()
     for idx, row in enumerate(records):
-        if row.get("type") not in ("judgment",
-                                   "judgment_shadow"):
+        row = _dict(row)
+        if _exact_str(row.get("type")) not in (
+                "judgment", "judgment_shadow"):
             continue
         key = _identity(row.get("ts"), row.get("playbook"))
-        j = row.get("judgment")
-        j = j if isinstance(j, dict) else {}
-        sig = (j.get("decision"), _fin(j.get("expected_r")),
-               _fin(j.get("confidence")), row.get("gate_result"),
-               row.get("gate_order_result"),
-               row.get("gate_reason_code"))
+        j = _dict(row.get("judgment"))
+        sig = (_exact_str(j.get("decision")),
+               _fin(j.get("expected_r")),
+               _fin(j.get("confidence")),
+               _canon_label(row.get("gate_result")),
+               _canon_label(row.get("gate_order_result")),
+               _category_of(row))
         if key in seen_judged:
             if seen_judged[key] != sig:
                 loser_idx.add(idx)
@@ -416,13 +447,13 @@ def build_pairs(records: list[dict],
             seen_judged[key] = sig
     pairs: list[dict] = []
     for idx, row in enumerate(records):
-        if row.get("type") not in ("judgment", "judgment_shadow"):
+        row = _dict(row)
+        if _exact_str(row.get("type")) not in (
+                "judgment", "judgment_shadow"):
             continue
         if idx in duplicate_idx:
             continue
-        judgment = row.get("judgment")
-        if not isinstance(judgment, dict):
-            judgment = {}
+        judgment = _dict(row.get("judgment"))
         key = _identity(row.get("ts"), row.get("playbook"))
         outcome = outcomes.get(key) if key is not None else None
         if outcome is not None and outcome_idx[key] < idx:
@@ -485,10 +516,15 @@ def build_pairs(records: list[dict],
             "intended_tf": (_word(row.get("intended_tf"), 16)
                             or None),
             "judgment_decision": (
-                judgment.get("decision")
-                if judgment.get("decision")
+                _exact_str(judgment.get("decision"))
+                if _exact_str(judgment.get("decision"))
                 in ("take", "abstain") else None),
-            "expected_r": _bounded_r(judgment.get("expected_r")),
+            # Geometric expected R is non-negative; a
+            # negative stated expected is forged/absent.
+            "expected_r": (
+                _bounded_r(judgment.get("expected_r"))
+                if (_bounded_r(judgment.get("expected_r"))
+                    or 0) >= 0 else None),
             "confidence": _prob01(judgment.get("confidence")),
             "reason_category": (
                 _rc if isinstance(_rc, int)
@@ -530,8 +566,8 @@ def _mean(values: list[float]) -> float | None:
 
 
 def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
-    pairs = [p for p in pairs if isinstance(p, dict)] \
-        if isinstance(pairs, (list, tuple)) else []
+    pairs = [_dict(p) for p in _records_seq(pairs)
+             if isinstance(p, dict)]
     # One candidate identity counts once (journal4c):
     # duplicated pair rows manufactured bar-clearing n.
     seen_ids: set = set()
@@ -549,17 +585,17 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             and _fin(p.get("realized_r")) is not None
             and abs(float(p["realized_r"])) <= _R_MAX]
     excluded = [p for p in pairs if p.get("r_excluded")]
-    takes = [p for p in done if p.get("judgment_decision") == "take"]
+    takes = [p for p in done if _exact_str(p.get("judgment_decision")) == "take"]
     abstains = [p for p in done
-                if p.get("judgment_decision") == "abstain"]
-    executed = [p for p in done if p.get("gate") == GATE_EXECUTED]
+                if _exact_str(p.get("judgment_decision")) == "abstain"]
+    executed = [p for p in done if _exact_str(p.get("gate")) == GATE_EXECUTED]
     refused_w = [p for p in done
-                 if p.get("gate") == GATE_REFUSED_WEIGHED]
+                 if _exact_str(p.get("gate")) == GATE_REFUSED_WEIGHED]
 
     def cell(j_decision: str, gate: str) -> dict[str, Any]:
         rows = [p for p in done
-                if p.get("judgment_decision") == j_decision
-                and p.get("gate") == gate]
+                if _exact_str(p.get("judgment_decision")) == j_decision
+                and _exact_str(p.get("gate")) == gate]
         return {"n": len(rows),
                 "mean_r": _mean([float(p["realized_r"])
                                  for p in rows]),
@@ -583,7 +619,7 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             expected_r=(exp_r if exp_r is not None
                         and abs(exp_r) <= _R_MAX else None),
             realized_r=float(p["realized_r"]))
-    hard = [p for p in done if p.get("gate") == GATE_REFUSED_HARD]
+    hard = [p for p in done if _exact_str(p.get("gate")) == GATE_REFUSED_HARD]
     return {
         "pairs": len(pairs),
         "with_outcome": len(done),
@@ -623,13 +659,13 @@ def _segment_stats(pairs: list[dict]) -> dict[str, Any]:
             "n": len(hard),
             "judgment_take_n": sum(
                 1 for p in hard
-                if p.get("judgment_decision") == "take"),
+                if _exact_str(p.get("judgment_decision")) == "take"),
             "mean_r": _mean([float(p["realized_r"]) for p in hard]),
         },
         "execution_failed_n": sum(
-            1 for p in done if p.get("gate") == GATE_EXECUTION_FAILED),
+            1 for p in done if _exact_str(p.get("gate")) == GATE_EXECUTION_FAILED),
         "not_a_decision_n": sum(
-            1 for p in pairs if p.get("gate") == GATE_NOT_A_DECISION),
+            1 for p in pairs if _exact_str(p.get("gate")) == GATE_NOT_A_DECISION),
         "calibration": calibration_view(buckets),
     }
 
@@ -641,7 +677,7 @@ def _bar(ok: bool | None) -> str:
 def validate(records: list[dict], *, horizon_h: int = 4,
              malformed: int = 0) -> dict[str, Any]:
     """The full chronological comparison + acceptance verdict."""
-    records = records if isinstance(records, (list, tuple)) else []
+    records = _records_seq(records)
     horizon_h = _horizon(horizon_h) or 0
     malformed_f = _fin(malformed)
     malformed = int(malformed_f) if malformed_f is not None \
@@ -886,6 +922,32 @@ def render_markdown(result: dict[str, Any]) -> str:
                 is not None and ej["take_mean_r"] is not None \
                 and cells["abstain_executed"]["mean_r"] \
                 < ej["take_mean_r"]
+        # Counts must account for each other (judge6b: a
+        # ready verdict whose take+abstain covered a third
+        # of its with_outcome, cells floating free of the
+        # judgment/gate totals, rendered as a pass).
+        assert ej["take_n"] + ej["abstain_n"] <= _ev_n
+        assert hj["take_n"] + hj["abstain_n"] \
+            <= ho["with_outcome"]
+        assert cells["take_refused_weighed"]["n"] \
+            <= ej["take_n"]
+        assert cells["take_refused_weighed"]["n"] \
+            <= ev["gates"]["refused_weighed_n"]
+        assert cells["abstain_executed"]["n"] \
+            <= ej["abstain_n"]
+        assert cells["abstain_executed"]["n"] \
+            <= ev["gates"]["executed_n"]
+        assert ev["gates"]["executed_n"] \
+            + ev["gates"]["refused_weighed_n"] \
+            + ev["hard_refusals"]["n"] <= _ev_n
+        assert ev["hard_refusals"]["judgment_take_n"] \
+            <= ev["hard_refusals"]["n"]
+        _cal_all = ev.get("calibration")
+        if isinstance(_cal_all, dict):
+            assert sum(
+                int(_fin(b.get("n")) or 0)
+                for b in _cal_all.values()
+                if isinstance(b, dict)) <= _ev_n
         if _bars["calibration"] == "met":
             _cal = ev.get("calibration")
             assert isinstance(_cal, dict)

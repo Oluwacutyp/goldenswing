@@ -188,7 +188,9 @@ class ThesisStateStore:
     def save(self, state: dict) -> None:
         if not isinstance(state, dict):
             raise ThesisStateError("thesis state is not a record")
-        payload = dict(state)
+        payload = _plain_state(state)
+        if not isinstance(payload, dict):
+            raise ThesisStateError("thesis state is not a record")
         payload["saved_ts"] = time.time()
         try:
             # state_io seam: unique tmp, fsync file + directory,
@@ -347,6 +349,31 @@ _CONFUSABLES = str.maketrans({
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
     "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
     "\u1d05": "d",
+    # judge6a: lookalikes the first table missed — a regime
+    # respelled with them ("dow\u043f") bypassed the thesis's
+    # own invalidation, and negations respelled with them
+    # funded the text they negated.
+    "\u043f": "n", "\u044d": "e", "\u048f": "r", "\u0501": "d",
+    "\u051d": "w", "\u051b": "q", "\u0525": "p", "\u04bb": "h",
+    "\u0299": "b", "\u026a": "i", "\u0274": "n", "\ua731": "s",
+    "\ua730": "f", "\u0259": "e", "\u0254": "o", "\u028a": "u",
+    "\u0252": "a", "\u028c": "v", "\u0263": "y", "\u0266": "h",
+    "\u0271": "m", "\u0272": "n", "\u014b": "n", "\u027e": "r",
+    "\u0282": "s", "\u0290": "z", "\u0288": "t", "\u0256": "d",
+    "\u025f": "j", "\u03b2": "b", "\u03b3": "y", "\u03b4": "d",
+    "\u03b6": "z", "\u03b7": "n", "\u03bb": "l", "\u03c0": "n",
+    "\u03c3": "o", "\u03c2": "c", "\u03c6": "o", "\u03f2": "c",
+    "\u03f3": "j", "\u03f5": "e", "\u03f9": "c", "\u03fa": "m",
+    "\u03fd": "c", "\u0561": "a", "\u0565": "e", "\u056b": "i",
+    "\u056f": "k", "\u0570": "h", "\u0574": "m", "\u0575": "y",
+    "\u0576": "n", "\u057a": "p", "\u057c": "r", "\u057f": "t",
+    "\u0580": "r", "\u0581": "c", "\u0582": "u", "\u0583": "p",
+    "\u0586": "f", "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13b3": "w", "\u13bb": "h", "\u13cd": "s", "\u13d2": "r",
+    "\u1d00": "a", "\u1d04": "c", "\u1d0a": "j", "\u1d0b": "k",
+    "\u1d0d": "m", "\u1d0f": "o", "\u1d18": "p", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
+    "\u028f": "y", "\u029c": "h", "\u0262": "g", "\u029f": "l",
 })
 
 
@@ -357,9 +384,13 @@ def _word(v, limit: int = 128) -> str | None:
     # NFKC + invisible-format strip: "defensive\u200b" and
     # fullwidth spellings are the same word; a word made
     # only of invisibles is absent.
-    s = unicodedata.normalize("NFKC", v).translate(_CONFUSABLES)
+    s = unicodedata.normalize("NFKD", v).translate(_CONFUSABLES)
+    # Combining marks too: "ne\u0301ver" is the negation a
+    # reader sees, never funding text (judge6a).
     s = "".join(ch for ch in s
-                if unicodedata.category(ch) != "Cf")
+                if unicodedata.category(ch)
+                not in ("Cf", "Mn", "Me"))
+    s = unicodedata.normalize("NFKC", s)
     s = s.replace("\x00", "").strip()
     return s[:limit] if s else None
 
@@ -427,15 +458,65 @@ def _plain(v, _depth=0):
     return None
 
 
+_LEET = str.maketrans({
+    "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "2": "z"})
+
+
+def _vocab(v) -> str:
+    """One identity for a vocabulary word's spellings:
+    homoglyph / leet / combining / punctuation / separator
+    variants are the same word ("d0wn", "clean-trend",
+    "exhausted!", "smt-bearish" — judge6a)."""
+    word = _word(v, 256)
+    if not word:
+        return ""
+    word = word.lower().translate(_LEET)
+    return re.sub(r"[^a-z0-9]+", "_", word).strip("_")
+
+
+def _plain_state(v, _depth=0, _stack=None):
+    """Plain underlying-storage copy of JSON-shaped data,
+    types preserved (judge6a): a lying dict/list subclass
+    get()/__getitem__ claimed an assessment / candidate /
+    state its storage contradicted, and the keeper moved
+    on the claim.  Cycles and junk objects become None."""
+    if v is None or type(v) is bool:
+        return v
+    if isinstance(v, str):
+        return str.__str__(v)[:100000]
+    if isinstance(v, int):
+        return int.__int__(v)
+    if isinstance(v, float):
+        return float.__float__(v)
+    if _depth > 64:
+        return None
+    _stack = set() if _stack is None else _stack
+    if id(v) in _stack:
+        return None
+    if isinstance(v, dict):
+        if dict.__len__(v) > 200000:
+            return None
+        _stack = _stack | {id(v)}
+        return {str.__str__(k): _plain_state(val, _depth + 1,
+                                              _stack)
+                for k, val in dict.items(v)
+                if isinstance(k, str)}
+    rows = _seq(v, 200000)
+    if rows is not None:
+        _stack = _stack | {id(v)}
+        return [_plain_state(x, _depth + 1, _stack) for x in rows]
+    return None
+
+
 def _parse_regime_label(label) -> dict:
     out = {"direction": None, "structure": None,
            "volatility": None, "phase": None, "session": None}
     if not isinstance(label, str) or not label:
         return out
-    label = str.__str__(label).translate(_CONFUSABLES)
-    parts = label.replace("\x00", "")[:256].split("/")
+    parts = str.__str__(label)[:256].split("/")
     for key, part in zip(out, parts):
-        out[key] = part.strip().lower() or None
+        out[key] = _vocab(part) or None
     return out
 
 
@@ -468,10 +549,11 @@ def assess_market(*, context: dict | None,
     phase = regime.get("phase") or ""
     volatility = regime.get("volatility") or ""
     posture = (_word(context.get("posture")) or "").lower()
-    adr_state = (_word(context.get("adr_state")) or "").lower()
+    adr_state = _vocab(context.get("adr_state"))
     _adr = _fin(context.get("adr_pct"))
     adr_pct = _adr if _adr is not None and 0 <= _adr <= 1000 else None
     smt = (_word(context.get("smt")) or "").lower()
+    smt_vocab = _vocab(context.get("smt"))
 
     scores = {name: 0.0 for name in SCENARIOS}
     why: dict[str, list[str]] = {name: [] for name in SCENARIOS}
@@ -589,8 +671,11 @@ def assess_market(*, context: dict | None,
                     if tok != stem and tok.endswith(
                             ("free", "absent", "less")):
                         continue
-                    before = toks[max(0, i - 10):i]
-                    after = toks[i + 1:i + 7]
+                    # Whole-clause scope (judge6a): a negation
+                    # eleven tokens before / seven after the
+                    # needle still negates it.
+                    before = toks[:i]
+                    after = toks[i + 1:]
                     negated = (
                         any(t in _NEG_BEFORE for t in before)
                         or any(t in _NEG_AFTER for t in after)
@@ -623,7 +708,7 @@ def assess_market(*, context: dict | None,
 
     smt_stem = _funded(smt, ("diverg", "confirm")) if smt \
         else None
-    if smt in ("smt_bearish", "smt_bullish"):
+    if smt_vocab in ("smt_bearish", "smt_bullish"):
         # The runner's SMT vocabulary is the event kind
         # (live/smt.py SmtEvent.kind, passed verbatim as
         # context["smt"]): a measured divergence event, not
@@ -787,6 +872,8 @@ def _invalidation_for(winner: str, win_dir: int) -> list[dict]:
 def _triggers_fired(thesis: dict, assessment: dict) -> list[str]:
     """Which of the thesis's invalidation triggers the new
     assessment's inputs satisfy."""
+    thesis = _plain_state(thesis)
+    assessment = _plain_state(assessment)
     if not isinstance(thesis, dict) or not isinstance(assessment, dict):
         return []
     inputs = assessment.get("inputs")
@@ -857,6 +944,7 @@ def _candidate_geometry(cand) -> tuple | None:
     None: exact direction, positive bounded prices, stop on
     the loss side, every target ahead — a wrong-side or
     huge-int candidate never seeds a plan or a child."""
+    cand = _plain_state(cand)
     if not isinstance(cand, dict):
         return None
     direction = _direction(cand.get("direction"))
@@ -872,11 +960,12 @@ def _candidate_geometry(cand) -> tuple | None:
     raw = cand.get("targets")
     targets = []
     if raw is not None:
-        if not isinstance(raw, (list, tuple)) or len(raw) > 16:
+        if not isinstance(raw, list) or len(raw) > 16:
             return None
         for t in raw:
             tp = _price(t)
             if tp is None or (tp - entry) * direction <= 0 \
+                    or abs(tp - entry) < 1e-6 * entry \
                     or abs(tp - entry) > entry:
                 return None
             targets.append(tp)
@@ -891,8 +980,9 @@ def build_plan(*, assessment: dict, candidate: dict | None,
     method come from the freshest ALIGNED candidate when the desk
     has one; without one the plan is scenario-only and says so —
     levels are never invented."""
+    assessment = _plain_state(assessment)
     assessment = assessment if isinstance(assessment, dict) else {}
-    winner = assessment.get("winner")
+    winner = _vocab(assessment.get("winner")) or None
     direction = _direction(assessment.get("direction"))
     _expect = {"bullish": (1,), "bearish": (-1,),
                "range": (0,), "continuation": (1, -1, 0),
@@ -917,7 +1007,8 @@ def build_plan(*, assessment: dict, candidate: dict | None,
         "playbook": "",
         "basis": "scenario only — no aligned candidate this cycle",
     }
-    cand = candidate if isinstance(candidate, dict) else {}
+    cand = _plain_state(candidate)
+    cand = cand if isinstance(cand, dict) else {}
     geo = _candidate_geometry(cand)
     if geo is not None and _direction(cand.get("direction")) \
             == direction and direction != 0:
@@ -950,7 +1041,7 @@ def _scenario_probs(assessment: dict) -> dict:
     out = {}
     for raw_row in rows:
         row = _dict(raw_row)
-        name = _exact_str(row.get("name"))
+        name = _vocab(row.get("name"))
         if name in SCENARIOS:
             p = _prob(row.get("p"))
             if p is not None:
@@ -1389,6 +1480,8 @@ class ThesisKeeper:
                         (plan["target"] - plan["entry"])
                         * direction <= 0
                         or abs(plan["target"] - plan["entry"])
+                        < 1e-6 * plan["entry"]
+                        or abs(plan["target"] - plan["entry"])
                         > plan["entry"]):
                     gap(f"{where} plan target is behind entry")
             elif plan.get("invalidation_price") is not None \
@@ -1421,6 +1514,10 @@ class ThesisKeeper:
                     or _count(r.get("version")) is None
                     for r in revisions):
                 gap(f"{where} 'revisions' is not a list of records")
+            _rev_keys = [(r["version"], float(r["ts"]), r["kind"])
+                         for r in revisions]
+            if len(_rev_keys) != len(set(_rev_keys)):
+                gap(f"{where} duplicate revision")
             _rev_ts = [float(r["ts"]) for r in revisions]
             if any(ts < created or ts > _bound
                    for ts in _rev_ts) \
@@ -1550,6 +1647,31 @@ class ThesisKeeper:
         if _pending is not None \
                 and _pending not in _history_ids:
             gap("'pending_supersedes' names no closed thesis")
+        # judge6a: a pending supersedes beside a live thesis,
+        # history closing out of order, a successor created
+        # before its predecessor closed, or timestamps after
+        # the snapshot was saved are forged lineage/time.
+        if _pending is not None and active is not None:
+            gap("'pending_supersedes' beside a live thesis")
+        _closed_seq = [_epoch(t.get("closed_ts"))
+                       for t in history]
+        if _closed_seq != sorted(_closed_seq):
+            gap("history closes out of order")
+        if active is not None and _closed_seq and _epoch(
+                active.get("created_ts")) < max(_closed_seq):
+            gap("active thesis predates predecessor close")
+        _saved = state.get("saved_ts")
+        if _saved is not None:
+            if _epoch(_saved) is None:
+                gap("'saved_ts' is not an epoch timestamp")
+            _stamps = [_epoch(state.get("last_emit"))]
+            for _t in _all_theses:
+                _stamps += [_epoch(_t.get("created_ts")),
+                            _epoch(_t.get("updated_ts")),
+                            _epoch(_t.get("closed_ts"))]
+            if any(ts is not None and ts > _epoch(_saved) + 300.0
+                   for ts in _stamps):
+                gap("thesis timestamps after saved_ts")
         # seq must cover every issued id, else the next thesis
         # reuses an id (restore collision).
         if ids and int(seq) < max(int(i[7:]) for i in ids):
@@ -1621,6 +1743,7 @@ class ThesisKeeper:
         the active thesis — and the orphan set restores with
         it, so the order boundary keeps journaling its children
         as evidence inside the window."""
+        state = _plain_state(state)
         self._validate_state(state)
         self._seq = int(state["seq"])
         self.active = copy.deepcopy(state["active"])
@@ -1790,15 +1913,16 @@ class ThesisKeeper:
         breaks the premise; for a long, at/below.  No plan price
         (scenario-only thesis) -> no price term, exactly as
         before."""
-        if self.active is None or not isinstance(self.active, dict):
+        active = _plain_state(self.active)
+        if not isinstance(active, dict):
             return None
-        plan = self.active.get("plan")
+        plan = active.get("plan")
         plan = plan if isinstance(plan, dict) else {}
         # Finite positive bounded price AND level only: inf,
         # -1, 0, "4200", True and 10**400 all invalidated (or
         # crashed) a live thesis as a "price fact".
         px, lv = _price(price), _price(plan.get("invalidation_price"))
-        direction = _direction(self.active.get("direction"))
+        direction = _direction(active.get("direction"))
         if px is None or lv is None or direction == 0:
             return None
         if (direction < 0 and px >= lv) \
@@ -1815,6 +1939,9 @@ class ThesisKeeper:
         same setup refreshes its registration silently.  A
         counter-thesis or directionless candidate is never a
         child (weighed by the desk, not parented)."""
+        if isinstance(self.active, dict):
+            self.active = _plain_state(self.active)
+        candidate = _plain_state(candidate)
         if not _active_ok(self.active) \
                 or not isinstance(candidate, dict) \
                 or _epoch(ts) is None \
@@ -1888,22 +2015,23 @@ class ThesisKeeper:
         ``_register_child`` dedupes on (playbook, direction,
         entry, stop).  Returns {"thesis_id", "thesis_version"}
         or None.  Read-only: this never registers anything."""
-        if not _active_ok(self.active):
+        active = _plain_state(self.active)
+        if not _active_ok(active):
             return None
         name = _name(playbook)
         direction = _direction(direction)
         entry, stop = _price(entry), _price(stop)
         if not name or direction == 0 or entry is None or stop is None:
             return None
-        children = self.active.get("children")
+        children = active.get("children")
         for child in children if isinstance(children, list) else []:
             if isinstance(child, dict) \
                     and child.get("playbook") == name \
                     and _direction(child.get("direction")) == direction \
                     and _price(child.get("entry")) == entry \
                     and _price(child.get("stop")) == stop:
-                return {"thesis_id": self.active["id"],
-                        "thesis_version": self.active["version"]}
+                return {"thesis_id": active["id"],
+                        "thesis_version": active["version"]}
         return None
 
     def _adopt(self, events: list[dict],
@@ -1978,14 +2106,15 @@ class ThesisKeeper:
                 "reason)")
 
     def _revise_standing(self, assessment: dict, ts: float,
-                         events: list[dict]) -> None:
+                         events: list[dict],
+                         cfg: ThesisConfig | None = None) -> None:
         """Revision bookkeeping for a SURVIVING thesis: track
         its scenario's standing/peak probability; on material
         erosion with structure intact, journal the weakening as
         a new version with the exact evidence.  A recovery to
         within the band of the peak clears the weakened state
         (recorded on the thesis's own revision history)."""
-        cfg = self.config
+        cfg = cfg if cfg is not None else self.config
         thesis = self.active
         if thesis is None:
             return
@@ -2078,6 +2207,9 @@ class ThesisKeeper:
         playbook = _name(playbook)
         if not playbook:
             return None  # identity needs its playbook
+        children = _plain_state(children)
+        if not isinstance(children, list):
+            return None
         for child in children:
             if not isinstance(child, dict) \
                     or _direction(child.get("direction")) != direction:
@@ -2113,21 +2245,23 @@ class ThesisKeeper:
           lifecycle abstains; the desk's own path decides.
         """
         direction = _direction(direction)
-        if _active_ok(self.active) and direction:
+        active = _plain_state(self.active)
+        if _active_ok(active) and direction:
             child = self._match_child(
-                self.active.get("children") or [], playbook,
+                active.get("children") or [], playbook,
                 direction, entry, atr)
             if child is not None:
                 return {"verdict": "child",
-                        "thesis_id": self.active["id"],
-                        "version": self.active.get("version"),
-                        "state": self.active.get("state"),
+                        "thesis_id": active["id"],
+                        "version": active.get("version"),
+                        "state": active.get("state"),
                         "registered": True,
                         "child": copy.deepcopy(child)}
-        close = self._orphan_close \
-            if isinstance(self._orphan_close, dict) else {}
+        close = _plain_state(self._orphan_close)
+        close = close if isinstance(close, dict) else {}
         close_ts = _epoch(close.get("ts"))
-        if direction and close and self._last_orphans:
+        orphans = _plain_state(self._last_orphans)
+        if direction and close and orphans:
             # No ts = no window proof: orphan recognition
             # never bypasses its window (intel4c).
             if _epoch(ts) is not None \
@@ -2135,7 +2269,7 @@ class ThesisKeeper:
                     and 0 <= ts - close_ts \
                     <= ORPHAN_WINDOW_SECONDS:
                 child = self._match_child(
-                    self._last_orphans, playbook, direction,
+                    orphans, playbook, direction,
                     entry, atr)
                 if child is not None:
                     return {"verdict": "orphaned",
@@ -2143,13 +2277,13 @@ class ThesisKeeper:
                             "close_status": close.get("status"),
                             "close_reason": close.get("reason"),
                             "child": copy.deepcopy(child)}
-        if _active_ok(self.active) and direction \
+        if _active_ok(active) and direction \
                 and direction == _direction(
-                    self.active.get("direction")):
+                    active.get("direction")):
             return {"verdict": "child",
-                    "thesis_id": self.active["id"],
-                    "version": self.active.get("version"),
-                    "state": self.active.get("state"),
+                    "thesis_id": active["id"],
+                    "version": active["version"],
+                    "state": active.get("state"),
                     "registered": False,
                     "child": None}
         return {"verdict": "independent", "thesis_id": None}
@@ -2163,20 +2297,35 @@ class ThesisKeeper:
         store is attached — created, weakened, invalidated and
         maintained are all state changes, and a restart must
         find the latest of them, not the last graceful exit."""
+        # Stored storage only (judge6a): a lying assessment /
+        # candidate dict claimed a winner/geometry its
+        # storage contradicted.
+        assessment = _plain_state(assessment)
+        candidate = _plain_state(candidate)
         if not _valid_assessment(assessment):
             return []  # forged assessment: no mutation at all
         try:
-            ThesisConfig(
-                ttl_hours=self.config.ttl_hours,
-                min_margin=self.config.min_margin,
-                switch_margin=self.config.switch_margin,
-                range_challenge_limit=(
-                    self.config.range_challenge_limit),
-                heartbeat_seconds=self.config.heartbeat_seconds,
-                weaken_drop=self.config.weaken_drop,
-                recover_band=self.config.recover_band)
-        except (ValueError, AttributeError):
+            # Config from STORED fields, read once: a flipping
+            # property validated at 0.08 and created theses
+            # at -5 (judge6a TOCTOU).
+            _stored_cfg = vars(self.config)
+            if not isinstance(_stored_cfg, dict):
+                return []
+            _defaults = ThesisConfig()
+            cfg = ThesisConfig(**{
+                name: _stored_cfg.get(
+                    name, getattr(_defaults, name))
+                for name in _defaults.__dataclass_fields__})
+        except (ValueError, AttributeError, TypeError):
             return []  # forged config: keeper does not move
+        if self.active is not None:
+            self.active = _plain_state(self.active)
+        if isinstance(self.history, list):
+            self.history = _plain_state(self.history)
+        self._last_orphans = _plain_state(self._last_orphans) \
+            if isinstance(self._last_orphans, list) else []
+        self._orphan_close = _plain_state(self._orphan_close) \
+            if isinstance(self._orphan_close, dict) else {}
         ts_f = _epoch(ts)
         if ts_f is None:
             return []
@@ -2210,15 +2359,16 @@ class ThesisKeeper:
         playbook = _name(playbook)
         events = self._update_cycle(
             assessment, ts=ts, candidate=candidate,
-            playbook=playbook, price=price)
+            playbook=playbook, price=price, cfg=cfg)
         self._persist()
         return events
 
     def _update_cycle(self, assessment: dict, *, ts: float,
                       candidate: dict | None = None,
                       playbook: str = "",
-                      price: float | None = None) -> list[dict]:
-        cfg = self.config
+                      price: float | None = None,
+                      cfg: ThesisConfig | None = None) -> list[dict]:
+        cfg = cfg if cfg is not None else self.config
         events: list[dict] = []
         winner = assessment.get("winner")
         margin = float(assessment.get("margin") or 0.0)
@@ -2249,7 +2399,7 @@ class ThesisKeeper:
             # the fresh assessment EVERY cycle — erosion short
             # of a structural break is a weakening, journaled,
             # never silence (the Nov 3 failure mode).
-            self._revise_standing(assessment, ts, events)
+            self._revise_standing(assessment, ts, events, cfg)
             collapsed = self._rejudge_conviction(
                 assessment, winner, margin)
             if collapsed is not None:
@@ -2340,17 +2490,18 @@ class ThesisKeeper:
         return events
 
     def status(self) -> dict:
-        if not _active_ok(self.active):
+        active = _plain_state(self.active)
+        if not _active_ok(active):
             return {"active": False,
                     "closed_total": len(self.history)
                     if isinstance(self.history, list) else 0}
         return {"active": True, **{
-            k: self.active.get(k) for k in (
+            k: active.get(k) for k in (
                 "id", "scenario", "direction", "winner_p",
                 "created_ts", "updated_ts", "status",
                 "version", "state")},
-            "plan": copy.deepcopy(self.active.get("plan")),
-            "children_open": len(self.active.get("children")
+            "plan": copy.deepcopy(active.get("plan")),
+            "children_open": len(active.get("children")
                                  or []),
             "closed_total": len(self.history)
             if isinstance(self.history, list) else 0}

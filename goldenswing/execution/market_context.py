@@ -248,21 +248,30 @@ def role_map_for_playbook(name: str) -> dict:
     }
 
 
+#: Clocks a role map may name (the nine-ladder + W1/MN1).
+_ROLE_TFS = frozenset({
+    "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4", "D1",
+    "W1", "MN1"})
+
+
 def role_tfs(role_map: dict | None) -> set[str]:
     """The timeframes a role map names (invalidation may list
-    several, comma-separated — the roles docstring)."""
+    several, comma-separated — the roles docstring).  Exact
+    canonical clock strings only: str()-coercing junk minted
+    role TFs ("123", "['D1']", "X9") that widened the
+    confluence scope (judge6c)."""
     out: set[str] = set()
     if not isinstance(role_map, dict):
         return out
     for key in ("context_tf", "formation_tf", "refinement_tf",
                 "trigger_tf", "entry_tf", "management_tf",
                 "invalidation_tf"):
-        value = role_map.get(key)
-        if not value:
+        value = dict.get(role_map, key)
+        if not isinstance(value, str):
             continue
-        for tf in str(value).split(","):
+        for tf in value.split(","):
             tf = tf.strip()
-            if tf:
+            if tf in _ROLE_TFS:
                 out.add(tf)
     return out
 
@@ -312,39 +321,67 @@ def _bias_of(digest) -> int | None:
     return _dir(digest.get("bias")) or None
 
 
+def _word(value):
+    if isinstance(value, str) and 0 < len(value) <= 256 \
+            and not any(ord(c) < 32 for c in value):
+        return value
+    return None
+
+
+def _bounded(value, lo, hi):
+    """Finite exact number inside [lo, hi], else None.  A
+    stored NaN/inf/1e308 freshness or atr_ratio is a corrupt
+    read downstream code would trust as measured (judge6c)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and lo <= out <= hi \
+        else None
+
+
 def _tf_digest(state) -> dict | None:
     """One timeframe's state, reduced to the snapshot's fields.
     None when there is no state (an unbuilt TF stays absent,
     never invented)."""
     if not isinstance(state, dict):
         return None
-    vol = state.get("volatility") or {}
+    vol = dict.get(state, "volatility") or {}
     if not isinstance(vol, dict):
         vol = {}
-    mom = state.get("momentum") or {}
+    mom = dict.get(state, "momentum") or {}
     if not isinstance(mom, dict):
         mom = {}
-    phase = state.get("phase") or {}
+    phase = dict.get(state, "phase") or {}
     if not isinstance(phase, dict):
         phase = {}
+    bias = dict.get(state, "bias")
+    word = dict.get(state, "direction_word")
+    bars = dict.get(state, "bars")
     return {
-        "bar_timestamp": state.get("last_close"),
-        "freshness_s": state.get("freshness_s"),
-        "bias": (_dir(state.get("bias")) or
-                 (0 if state.get("bias") == 0
-                  and not isinstance(state.get("bias"), bool)
+        "bar_timestamp": dict.get(state, "last_close"),
+        "freshness_s": _bounded(
+            dict.get(state, "freshness_s"), 0.0, 1e9),
+        "bias": (_dir(bias) or
+                 (0 if type(bias) in (int, float) and bias == 0
                   else None)),
-        "direction_word": state.get("direction_word"),
-        "structure_phase": state.get("structure_phase"),
-        "regime_label": state.get("regime_label"),
-        "regime_confidence": _conf(state.get("regime_confidence")),
-        "volatility_state": vol.get("atr_state"),
-        "volatility_atr_ratio": vol.get("atr_ratio"),
-        "momentum_band": mom.get("band"),
-        "momentum_displacement": mom.get("displacement"),
-        "phase_label": phase.get("label"),
-        "readiness": state.get("readiness"),
-        "bars": state.get("bars"),
+        "direction_word": word if word in (
+            "up", "down", "flat") else None,
+        "structure_phase": _word(
+            dict.get(state, "structure_phase")),
+        "regime_label": _word(dict.get(state, "regime_label")),
+        "regime_confidence": _conf(
+            dict.get(state, "regime_confidence")),
+        "volatility_state": _word(dict.get(vol, "atr_state")),
+        "volatility_atr_ratio": _bounded(
+            dict.get(vol, "atr_ratio"), 0.0, 1e4),
+        "momentum_band": _word(dict.get(mom, "band")),
+        "momentum_displacement": _bounded(
+            dict.get(mom, "displacement"), -1e4, 1e4),
+        "phase_label": _word(dict.get(phase, "label")),
+        "readiness": _word(dict.get(state, "readiness")),
+        "bars": bars if type(bars) is int
+        and 0 <= bars <= 10 ** 9 else None,
     }
 
 
@@ -460,11 +497,17 @@ def _snapshot_confluence(relationships: list, *,
     contested: list[str] = []
     if not isinstance(relationships, (list, tuple)):
         relationships = []
-    for rel in relationships:
+    seen_pairs: set[frozenset] = set()
+    for rel in relationships[:256]:
         if not isinstance(rel, dict):
             continue
-        if tfs is not None and rel.get("htf") not in tfs \
-                and rel.get("ltf") not in tfs:
+        htf, ltf = dict.get(rel, "htf"), dict.get(rel, "ltf")
+        if htf not in _REL_TFS or ltf not in _REL_TFS \
+                or htf == ltf \
+                or frozenset((htf, ltf)) in seen_pairs:
+            continue
+        seen_pairs.add(frozenset((htf, ltf)))
+        if tfs is not None and htf not in tfs and ltf not in tfs:
             continue
         bearing = _relationship_bearing(rel, direction)
         if bearing is None:
@@ -507,6 +550,100 @@ def _snapshot_confluence(relationships: list, *,
             "direction": direction_out, "note": note}
 
 
+#: Clocks relationships may pair (the nine-ladder;
+#: live/relationships.py PAIRS include H2/M3/M1 pairs even
+#: though the snapshot's per_tf carries six clocks).
+_REL_TFS = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+            "M3", "M1")
+
+#: Relationship kinds the engine emits (live/relationships.py).
+_REL_KINDS = DIRECTIONAL_KINDS | frozenset({
+    "independent", "nested", "transitioning"})
+
+
+def _clean_relationships(raw, per_tf: dict,
+                         excluded=frozenset()) -> list[dict]:
+    """Relationships the snapshot may carry/vote with.
+
+    A forged relationship list minted confluence votes:
+    evidence contradicting the per-TF biases, fake clocks
+    (X9->Y9), the same pair under two kinds / reversed
+    (double-voting one pair), and pairs whose TFs were
+    excluded as future bars (judge6c).  One unordered pair of
+    distinct canonical clocks, both present in ``per_tf``,
+    evidence biases matching the digests, first wins; the
+    record is a sanitized copy, never aliased to the caller.
+    """
+    out: list[dict] = []
+    if not isinstance(raw, (list, tuple)):
+        return out
+    seen: set[frozenset] = set()
+    for rel in raw[:256]:
+        if not isinstance(rel, dict):
+            continue
+        htf, ltf = dict.get(rel, "htf"), dict.get(rel, "ltf")
+        kind = dict.get(rel, "kind")
+        if htf not in _REL_TFS or ltf not in _REL_TFS \
+                or htf == ltf:
+            continue
+        if kind is not None and kind not in _REL_KINDS:
+            continue
+        pair = frozenset((htf, ltf))
+        if pair in seen:
+            continue
+        if htf in excluded or ltf in excluded:
+            # A pair touching a future/excluded bar never
+            # votes.  A pair whose TF state is simply absent
+            # (partial stack) is the producer's own record
+            # and still carries (judgment2 contract).
+            continue
+        digest_h, digest_l = per_tf.get(htf), per_tf.get(ltf)
+        ev = dict.get(rel, "evidence")
+        if not isinstance(ev, dict):
+            ev = {}
+        bias_h = dict.get(ev, "bias_h")
+        bias_l = dict.get(ev, "bias_l")
+        # Evidence must agree with the states it claims to
+        # relate; a mismatch is a forged bearing.
+        def _ev_bias(v):
+            return _dir(v) or (0 if type(v) in (int, float)
+                               and v == 0 else None)
+
+        if digest_h is not None \
+                and digest_h.get("bias") is not None \
+                and _ev_bias(bias_h) != digest_h["bias"]:
+            continue
+        if digest_l is not None \
+                and digest_l.get("bias") is not None \
+                and _ev_bias(bias_l) != digest_l["bias"]:
+            continue
+        seen.add(pair)
+        clean_ev = {}
+        for key, value in list(dict.items(ev))[:32]:
+            if not isinstance(key, str) or len(key) > 64:
+                continue
+            if key in ("bias_h", "bias_l"):
+                clean_ev[key] = _dir(value) or (
+                    0 if type(value) in (int, float)
+                    and value == 0 else None)
+            elif isinstance(value, bool) or value is None:
+                clean_ev[key] = value
+            elif isinstance(value, (int, float)):
+                clean_ev[key] = _bounded(value, -1e7, 1e7)
+            elif isinstance(value, str):
+                clean_ev[key] = _word(value)
+        out.append({
+            "htf": htf, "ltf": ltf,
+            "source": _word(dict.get(rel, "source")) or "engine",
+            "version": dict.get(rel, "version")
+            if type(dict.get(rel, "version")) is int else None,
+            "kind": kind,
+            "reason": _word(dict.get(rel, "reason")) or "",
+            "evidence": clean_ev,
+        })
+    return out
+
+
 def _anchor_independent_for(playbook) -> bool:
     """Whether ``playbook`` trades independently of the D1+H4
     anchor (its registry ``anchor_independent`` flag).  False for
@@ -539,7 +676,7 @@ def build_market_context_snapshot(situation, *, as_of,
     clocks."""
     if not isinstance(situation, dict):
         return None
-    per_tf_in = situation.get("per_tf") or {}
+    per_tf_in = dict.get(situation, "per_tf") or {}
     if not isinstance(per_tf_in, dict):
         per_tf_in = {}
     as_of_dt = _parse_ts(as_of)
@@ -566,27 +703,37 @@ def build_market_context_snapshot(situation, *, as_of,
                 max_bar_dt = bar_dt
                 max_bar_ts = digest.get("bar_timestamp")
         per_tf[tf] = digest
-    _rels = situation.get("relationships")
-    relationships = []
-    if isinstance(_rels, (list, tuple)):
-        _seen_pairs = set()
-        for r in _rels:
-            if not isinstance(r, dict):
-                continue
-            # Correlated evidence counts once: the same pair
-            # printed twice is one relationship, not two
-            # confluence pieces.
-            _pair = (r.get("htf"), r.get("ltf"), r.get("kind"))
-            if _pair in _seen_pairs:
-                continue
-            _seen_pairs.add(_pair)
-            relationships.append(r)
+    # Relationship evidence is validated against the
+    # situation's own nine-clock states (timestamp-gated
+    # the same way), not only the snapshot's six digests:
+    # H4->H2 / M5->M3 pairs are legitimate desk pairs.
+    rel_digests: dict = {}
+    rel_excluded: set[str] = set()
+    for tf in _REL_TFS:
+        digest = _tf_digest(dict.get(per_tf_in, tf)) \
+            if isinstance(per_tf_in, dict) else None
+        if digest is None:
+            continue
+        bar_dt = _parse_ts(digest.get("bar_timestamp")) \
+            if as_of_dt is not None else None
+        if bar_dt is not None and bar_dt <= as_of_dt:
+            rel_digests[tf] = digest
+        else:
+            rel_excluded.add(tf)
+    relationships = _clean_relationships(
+        dict.get(situation, "relationships"), rel_digests,
+        excluded=rel_excluded)
     fields = {
         "version": MARKET_CONTEXT_VERSION,
-        "situation_id": situation.get("situation_id"),
-        "created_at": situation.get("created_at"),
-        "as_of": _iso_ts(as_of),
-        "max_bar_ts": max_bar_ts,
+        "situation_id": _word(dict.get(situation,
+                                       "situation_id")),
+        "created_at": _iso_ts(dict.get(situation, "created_at"))
+        if isinstance(dict.get(situation, "created_at"),
+                      (str, datetime)) else None,
+        "as_of": _iso_ts(as_of)
+        if isinstance(as_of, (str, datetime)) else None,
+        "max_bar_ts": _iso_ts(max_bar_ts)
+        if isinstance(max_bar_ts, (str, datetime)) else None,
         "per_tf": per_tf,
         "relationships": relationships,
         "bias_d1": _bias_of(per_tf.get("D1")),
@@ -594,8 +741,17 @@ def build_market_context_snapshot(situation, *, as_of,
         "tf_agreement": _snapshot_tf_agreement(per_tf, direction),
         "confluence": _snapshot_confluence(
             relationships, role_map=role_map, direction=direction),
-        "role_map": role_map,
-        "playbook": playbook,
+        # A sanitized copy: the caller's dict aliased into the
+        # snapshot could be mutated after the verdict read it.
+        "role_map": ({k: _word(dict.get(role_map, k))
+                      for k in ("context_tf", "formation_tf",
+                                "refinement_tf", "trigger_tf",
+                                "entry_tf", "management_tf",
+                                "invalidation_tf",
+                                "expected_horizon")
+                      if k in role_map}
+                     if isinstance(role_map, dict) else None),
+        "playbook": _word(playbook),
         "excluded_tfs": excluded,
         "anchor_independent": _anchor_independent_for(playbook),
     }
@@ -627,20 +783,48 @@ def classify_context_use(snapshot, *, role_map, direction,
     """
     if not isinstance(snapshot, dict):
         return []
-    rels = snapshot.get("relationships")
+    rels = dict.get(snapshot, "relationships")
     if not isinstance(rels, (list, tuple)):
         rels = []
     direction = _dir(direction)
     tfs = role_tfs(role_map) if role_map else set()
     out: list[dict] = []
-    for rel in rels:
+    seen_pairs: set[frozenset] = set()
+    for rel in rels[:256]:
         if not isinstance(rel, dict):
             continue
-        htf, ltf = rel.get("htf"), rel.get("ltf")
-        kind = rel.get("kind")
+        htf = dict.get(rel, "htf")
+        ltf = dict.get(rel, "ltf")
+        kind = dict.get(rel, "kind")
+        # Unhashable/junk identity is ignored, never a crash
+        # and never "used" (judge6c); one pair, one record.
+        if htf not in _REL_TFS or ltf not in _REL_TFS \
+                or htf == ltf or (kind is not None
+                                  and kind not in _REL_KINDS) \
+                or frozenset((htf, ltf)) in seen_pairs:
+            out.append({
+                "htf": htf if isinstance(htf, str) else None,
+                "ltf": ltf if isinstance(ltf, str) else None,
+                "source": "engine", "kind": kind
+                if isinstance(kind, str) else None,
+                "status": "ignored", "bearing": None,
+                "reason": "unreadable or duplicate relationship "
+                          "— not classified as used"})
+            continue
+        seen_pairs.add(frozenset((htf, ltf)))
         base = {"htf": htf, "ltf": ltf,
-                "source": rel.get("source", "engine"),
+                "source": _word(dict.get(rel, "source"))
+                or "engine",
                 "kind": kind}
+        if aggregates_source not in ("snapshot", "reader"):
+            # A junk/respelled source minted "used" records:
+            # only the two named sources classify (judge6c).
+            out.append({**base, "status": "ignored",
+                        "bearing": None,
+                        "reason": "aggregates source unreadable "
+                                  "— relationships not "
+                                  "classified as used"})
+            continue
         if aggregates_source == "reader":
             out.append({**base, "status": "ignored",
                         "bearing": None,
@@ -671,14 +855,14 @@ def classify_context_use(snapshot, *, role_map, direction,
             out.append({**base, "status": "ignored",
                         "bearing": None,
                         "reason": ("insufficient state — "
-                                   f"{rel.get('reason') or 'bias unmeasured'}")})
+                                   f"{(_word(dict.get(rel, 'reason')) or 'bias unmeasured')}")})
             continue
         if kind not in DIRECTIONAL_KINDS:
             out.append({**base, "status": "ignored",
                         "bearing": None,
                         "reason": (f"no directional bearing "
                                    f"({kind} — "
-                                   f"{rel.get('reason') or ''})")})
+                                   f"{(_word(dict.get(rel, 'reason')) or '') or ''})")})
             continue
         bearing = _relationship_bearing(rel, direction)
         if bearing is None:
@@ -689,7 +873,7 @@ def classify_context_use(snapshot, *, role_map, direction,
                                    "unmeasured)")})
             continue
         if kind in ("conflicting", "reversal_attempt"):
-            reason = (f"{kind}: {rel.get('reason') or ''} — "
+            reason = (f"{kind}: {(_word(dict.get(rel, 'reason')) or '') or ''} — "
                       "contested, named in the record, not a vote "
                       "(disagreement is evidence, never a veto)")
         else:
@@ -698,7 +882,7 @@ def classify_context_use(snapshot, *, role_map, direction,
                         else "against")
             else:
                 side = "no bearing on (no candidate direction)"
-            reason = (f"{kind}: {rel.get('reason') or ''} — "
+            reason = (f"{kind}: {(_word(dict.get(rel, 'reason')) or '') or ''} — "
                       f"bears {side} the candidate direction")
         out.append({**base, "status": "used", "bearing": bearing,
                     "reason": reason})

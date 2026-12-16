@@ -493,7 +493,12 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
     structure = _dict(verdict.get("structure"))
     if decision == "take" and conf <= 0:
         bad("take confidence")
-    if "reads" in structure:
+    # Every real Python/Go verdict carries its reads; a
+    # verdict without them self-certifies its confidence
+    # (judge6b: take, confidence 0.75, structure={} passed).
+    if "reads" not in structure:
+        bad("structure.reads absent")
+    if True:
         raw_reads = _seq(structure.get("reads"), 256)
         if raw_reads is None:
             bad("structure.reads")
@@ -506,7 +511,8 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
             note = _exact_str(read.get("note"))
             if name not in _KNOWN_READ_NAMES or name in seen \
                     or read_dir_f not in (1.0, -1.0) \
-                    or note is None or len(note) > 512:
+                    or note is None or not note.strip() \
+                    or len(note) > 512:
                 bad("structure.reads entry")
             seen.add(name)
             reads.append((name, int(read_dir_f)))
@@ -599,20 +605,27 @@ def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
             # A forged deep verdict is a mismatch, never a
             # RecursionError out of strict mode (judge5a).
             return False, f"{path}: nested too deep"
+        # Underlying storage/values only (judge6b): a lying
+        # str/float subclass whose __eq__ claims equality
+        # must not make strict mode pass a differing verdict.
         if isinstance(x, dict) and isinstance(y, dict):
-            if set(x) != set(y):
-                diff = sorted(repr(k) for k in set(x) ^ set(y))
+            xd, yd = _dict(x), _dict(y)
+            xkeys = {_exact_str(k) for k in xd}
+            ykeys = {_exact_str(k) for k in yd}
+            if None in xkeys or None in ykeys or xkeys != ykeys:
+                diff = sorted(repr(k) for k in xkeys ^ ykeys)
                 return False, f"{path}: keys differ {diff}"
-            for key in x:
-                ok, why = _walk(x[key], y[key],
+            for key in xd:
+                ok, why = _walk(xd[key], yd[key],
                                 f"{path}.{key}", _depth + 1)
                 if not ok:
                     return False, why
             return True, ""
         if isinstance(x, list) and isinstance(y, list):
-            if len(x) != len(y):
-                return False, f"{path}: len {len(x)} != {len(y)}"
-            for i, (xi, yi) in enumerate(zip(x, y)):
+            xl, yl = _seq(x, 100000), _seq(y, 100000)
+            if xl is None or yl is None or len(xl) != len(yl):
+                return False, f"{path}: list shape differs"
+            for i, (xi, yi) in enumerate(zip(xl, yl)):
                 ok, why = _walk(xi, yi, f"{path}[{i}]",
                                 _depth + 1)
                 if not ok:
@@ -623,15 +636,19 @@ def _verdicts_equal(a: dict, b: dict) -> tuple[bool, str]:
                     if x is not y else "")
         if isinstance(x, (int, float)) \
                 and isinstance(y, (int, float)):
-            if x == y:
+            xf, yf = _fin(x), _fin(y)
+            if xf is not None and xf == yf:
                 return True, ""
-            # NaN never equals (both NaN is still a match
-            # failure in Python — but a NaN verdict field is
-            # a port bug either way; report it plainly).
             return False, f"{path}: {x!r} != {y!r}"
-        if x == y:
-            return True, ""
-        return False, f"{path}: {x!r} != {y!r}"
+        if isinstance(x, str) and isinstance(y, str):
+            xs, ys = _exact_str(x), _exact_str(y)
+            return (xs == ys, f"{path}: {xs!r} != {ys!r}"
+                    if xs != ys else "")
+        if x is None or y is None:
+            return (x is y, f"{path}: {x!r} != {y!r}"
+                    if x is not y else "")
+        return False, (f"{path}: {type(x).__name__} != "
+                       f"{type(y).__name__}")
     return _walk(a, b, "verdict")
 
 

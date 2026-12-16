@@ -242,6 +242,10 @@ def _signal_bonuses(signal_index: int, direction: int, signal,
                     total += bonus_aoc
                     notes.append(
                         f"+{bonus_aoc:g} AOC backing: {factor}")
+                # One backing, one bonus: repeated positive
+                # items each re-added +bonus_aoc (judge6c
+                # score minting).
+                break
         dv = getattr(fs, "divergence", None)
         _divs = getattr(dv, "divergences", None)
         sound = [x for x in _divs
@@ -447,10 +451,14 @@ def forecast_agreement(signal_index: int, direction: int, table,
     if top_pct is None or not 0 < top_pct <= 100:
         return 0, []
     n = 0
+    seen_horizons: set[int] = set()
     for h in _FORECAST_HORIZONS:
         hs = scores.get(h)
-        if hs is None:
+        if hs is None or id(hs) in seen_horizons:
+            # The same horizon object aliased under both
+            # 24 and 72 counted as 1d+3d agreement (judge6c).
             continue
+        seen_horizons.add(id(hs))
         try:
             rank = hs.rank(_dir(direction), int(signal_index))
         except Exception:  # noqa: BLE001,S112 - unmeasured horizon
@@ -570,8 +578,11 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
     if not math.isfinite(cost_px):
         return False, "corrupt-cost: cost term is not finite"
     risk = abs(entry - inv)
-    if risk <= 0:
-        return False, "risk<=0: entry sits exactly on the invalidation"
+    if risk <= entry * 1e-5:
+        # Epsilon risk passed with an epsilon spread: a
+        # stop inside quote noise is no stop (judge6c).
+        return False, ("risk<=0: entry sits on / epsilon-close "
+                       "to the invalidation")
     if (entry - inv) * d < 0:
         return False, ("invalidation-wrong-side: stop is not on "
                        "the loss side of entry")
@@ -593,7 +604,8 @@ def cost_gate_ok(signal, entry_price: float, cfg: ConfluenceConfig,
         # gate on a farther one (judge5a).
         return False, "corrupt-targets: oversized target list"
     ahead = [v for v in (_finite(t) for t in targets)
-             if v is not None and v > 0 and (v - entry) * d > 0]
+             if v is not None and v > 0
+             and (v - entry) * d > entry * 1e-5]
     if ahead:
         tp1 = min(ahead, key=lambda t: abs(t - entry))
         tp1_r = (tp1 - entry) * d / risk
@@ -640,7 +652,11 @@ def _sound_outcome(o) -> bool:
     sig = getattr(o, "signal", None)
     if sig is None or not _dir(getattr(sig, "direction", None)):
         return False
-    if _finite(getattr(sig, "score", None)) is None:
+    score = _finite(getattr(sig, "score", None))
+    # Scores are a ~0-100 dial and R a small multiple: a
+    # finite 1e308 score/R booked and poisoned ranking and
+    # balance arithmetic (judge6c).
+    if score is None or abs(score) > 1000.0:
         return False
     idx = getattr(sig, "index", None)
     entry = getattr(o, "entry_index", None)
@@ -651,16 +667,20 @@ def _sound_outcome(o) -> bool:
                for v in (idx, entry, exit_, hold)):
         return False
     if not (0 <= int(idx) <= int(entry) <= int(exit_)
-            and int(hold) >= 0):
+            <= 10 ** 7 and 0 <= int(hold) <= 10 ** 7):
         return False
-    return (_finite(getattr(o, "r_net", None)) is not None
-            and isinstance(getattr(o, "exit_reason", None), str))
+    r_net = _finite(getattr(o, "r_net", None))
+    reason = getattr(o, "exit_reason", None)
+    return (r_net is not None and abs(r_net) <= 1000.0
+            and isinstance(reason, str) and len(reason) <= 256)
 
 
 def _sound_candidate(cand) -> bool:
+    base = _finite(getattr(cand, "base_score", None))
     return (isinstance(getattr(cand, "playbook", None), str)
-            and bool(cand.playbook)
-            and _finite(getattr(cand, "base_score", None)) is not None
+            and bool(cand.playbook.strip())
+            and len(cand.playbook) <= 128
+            and base is not None and abs(base) <= 1000.0
             and _sound_outcome(getattr(cand, "outcome", None)))
 
 
@@ -720,7 +740,8 @@ class ConfluenceEngine:
             _get(sig, "direction"),
             _get(ctx, "forecast_table"), self.cfg)
         base = _finite(_get(cand, "base_score"))
-        base = base if base is not None else 0.0
+        base = base if base is not None \
+            and abs(base) <= 1000.0 else 0.0
         total = base + bonus + mb + tb + fb
         return ScoredCandidate(
             candidate=cand,
@@ -978,12 +999,18 @@ class ConfluenceEngine:
                 except Exception:  # noqa: BLE001,S112 - absent bonus
                     continue
                 value = _finite(value)
+                # Both producers are bounded nudges (|v| <=
+                # 0.5); the old 100 cap let a forged return
+                # mint +200 across the two (judge6c).
                 if value is not None and value != 0.0 \
-                        and abs(value) <= 100.0:
+                        and abs(value) <= 5.0:
                     bonus += value
+                    note = note[:200] if isinstance(note, str) \
+                        else ""
                     notes.append(f"{value:+g} {label} ({note})")
         base = _finite(getattr(signal, "score", None))
-        total = (base if base is not None else 0.0) \
+        total = (base if base is not None
+                 and abs(base) <= 1000.0 else 0.0) \
             + bonus + mb + tb + fb
         return (total if math.isfinite(total) else 0.0,
                 notes + mnotes + tnotes + fnotes)

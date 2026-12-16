@@ -244,6 +244,26 @@ _CONFUSABLES = str.maketrans({
     "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
     "\u028f": "y", "\u029c": "h", "\u0262": "g", "\u0493": "f",
     "\u0452": "h", "\u0453": "r", "\u04bb": "h", "\u0451": "e",
+    # judge6a: small caps / IPA / Cyrillic-ext / Greek / Armenian
+    # lookalikes the first table missed ("o\u0299" was not "ob",
+    # a dissent respelled with them dropped out of the vote).
+    "\u0299": "b", "\u026a": "i", "\u0274": "n", "\ua731": "s",
+    "\ua730": "f", "\u0259": "e", "\u0254": "o", "\u028a": "u",
+    "\u0252": "a", "\u028c": "v", "\u0263": "y", "\u0266": "h",
+    "\u0271": "m", "\u0272": "n", "\u014b": "n", "\u027e": "r",
+    "\u0282": "s", "\u0290": "z", "\u0288": "t", "\u0256": "d",
+    "\u025f": "j", "\u043f": "n", "\u044d": "e", "\u048f": "r",
+    "\u0501": "d", "\u051d": "w", "\u051b": "q", "\u0525": "p",
+    "\u03b2": "b", "\u03b3": "y", "\u03b4": "d", "\u03b6": "z",
+    "\u03b7": "n", "\u03bb": "l", "\u03c0": "n", "\u03c3": "o",
+    "\u03c2": "c", "\u03c6": "o", "\u03f2": "c", "\u03f3": "j",
+    "\u03f5": "e", "\u03f9": "c", "\u03fa": "m", "\u03fd": "c",
+    "\u0561": "a", "\u0565": "e", "\u056b": "i", "\u056f": "k",
+    "\u0570": "h", "\u0574": "m", "\u0575": "y", "\u0576": "n",
+    "\u057a": "p", "\u057c": "r", "\u057f": "t", "\u0580": "r",
+    "\u0581": "c", "\u0582": "u", "\u0583": "p", "\u0586": "f",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a", "\u13b3": "w",
+    "\u13bb": "h", "\u13cd": "s", "\u13d2": "r",
 })
 
 #: Leet digit spellings of letters, for WORD identities only
@@ -290,8 +310,12 @@ def _canon_label(value) -> str:
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     text = unicodedata.normalize("NFKC", text).casefold()
-    return "".join(ch for ch in text
-                   if ch.isalnum() or ch == "_")
+    # Underscore is a separator spelling, not identity:
+    # "follow-through" / "follow through" / "followthrough"
+    # are the follow_through read, and "o_b" is the "ob"
+    # piece (judge6a: respelled dissent dropped, one piece
+    # counted twice).
+    return "".join(ch for ch in text if ch.isalnum())
 
 
 #: The only read names the measurement can produce (census
@@ -303,6 +327,9 @@ _KNOWN_READ_NAMES = frozenset((
     "displacement", "acceptance", "follow_through",
     "htf_bias", "tf_agreement", "confluence",
     *CENSUS_READ_NAMES))
+#: canonical spelling -> the read's one true name.
+_KNOWN_READ_BY_CANON = {_canon_label(n): n
+                        for n in _KNOWN_READ_NAMES}
 
 
 def _bounded_f(value, lo: float, hi: float):
@@ -341,8 +368,8 @@ def _clean_reads(reads) -> list:
         name, d, note = parts
         if not isinstance(name, str):
             continue
-        name = _canon_label(name)
-        if name not in _KNOWN_READ_NAMES or name in seen:
+        name = _KNOWN_READ_BY_CANON.get(_canon_label(name))
+        if name is None or name in seen:
             continue
         d = _direction(d)
         if not d:
@@ -476,7 +503,7 @@ def _structure_class(regime: dict, inferred: dict) -> str:
     structure = _dict(regime).get("structure") \
         or _dict(inferred).get("regime") or ""
     structure = _canon_label(structure)
-    if structure in ("clean_trend", "breakout", "trend"):
+    if structure in ("cleantrend", "breakout", "trend"):
         return "trend"
     if structure in ("range", "compression", "choppy",
                      "reversal"):
@@ -660,12 +687,23 @@ def _chart_bars(frame) -> list[dict]:
             # (a RangeIndex, a plain int) reads as its position.
             stamp = (idx.isoformat() if hasattr(idx, "isoformat")
                      else pos)
+            if not isinstance(stamp, (str, int)) \
+                    or isinstance(stamp, bool):
+                stamp = pos
+            # A poison candle (inf / 1e308 / NaN / negative)
+            # is no chart evidence: dropped, never journaled
+            # (judge6a).
+            prices = [_price_f(row[k]) for k in
+                      ("open", "high", "low", "close")]
+            if any(v is None for v in prices):
+                continue
             out.append({
-                "t": stamp,
-                "o": round(float(row["open"]), 2),
-                "h": round(float(row["high"]), 2),
-                "l": round(float(row["low"]), 2),
-                "c": round(float(row["close"]), 2),
+                "t": stamp[:64] if isinstance(stamp, str)
+                else stamp,
+                "o": round(prices[0], 2),
+                "h": round(prices[1], 2),
+                "l": round(prices[2], 2),
+                "c": round(prices[3], 2),
             })
         return out
     except Exception:  # noqa: BLE001 - a frame that cannot be
@@ -673,6 +711,29 @@ def _chart_bars(frame) -> list[dict]:
         # reaction reads are absent with it, and the chart
         # is absent with them.
         return []
+
+
+def _stored_fields(structure) -> dict:
+    """The structure's STORED fields, bypassing subclass
+    property overrides: a lying/flipping property claimed
+    reads the verdict took on while the journal recorded
+    the dissent (judge6a TOCTOU)."""
+    try:
+        fields = vars(structure)
+    except TypeError:
+        return {}
+    return dict(fields) if isinstance(fields, dict) else {}
+
+
+def _snapshot_structure(structure) -> DecisionStructure:
+    """A plain DecisionStructure carrying only stored field
+    values (defaults for anything never stored)."""
+    stored = _stored_fields(structure)
+    plain = DecisionStructure()
+    for name in plain.__dataclass_fields__:
+        if name in stored:
+            object.__setattr__(plain, name, stored[name])
+    return plain
 
 
 @dataclass
@@ -761,17 +822,25 @@ class DecisionStructure:
     reads: list = field(default_factory=list)
 
     def reads_for(self, direction: int) -> list:
-        return [r for r in _clean_reads(self.reads)
-                if r[1] == direction]
+        return [r for r in _clean_reads(
+            _stored_fields(self).get("reads"))
+            if r[1] == direction]
 
     def reads_against(self, direction: int) -> list:
-        return [r for r in _clean_reads(self.reads)
-                if r[1] == -direction]
+        return [r for r in _clean_reads(
+            _stored_fields(self).get("reads"))
+            if r[1] == -direction]
 
     def to_dict(self) -> dict:
         """The chart read, plain data — the record's
         evidence, verbatim (the same evidence the verdict
         reads)."""
+        if type(self) is not DecisionStructure:
+            # Stored fields only, read once: a flipping
+            # property crashed / rewrote the record.
+            return DecisionStructure.to_dict(
+                _snapshot_structure(self))
+        _closes = _exact_f(self.acceptance_closes)
         out = {
             "displacement": _enum(self.displacement, _DISP,
                                   "absent"),
@@ -782,11 +851,10 @@ class DecisionStructure:
             "acceptance_direction": _direction(
                 self.acceptance_direction),
             "acceptance_closes": (
-                int(_exact_f(self.acceptance_closes))
-                if _exact_f(self.acceptance_closes) is not None
-                and _exact_f(self.acceptance_closes)
-                == int(_exact_f(self.acceptance_closes))
-                and 0 <= _exact_f(self.acceptance_closes) <= 1000
+                int(_closes)
+                if _closes is not None
+                and _closes == int(_closes)
+                and 0 <= _closes <= 1000
                 else 0),
             "follow_through": _enum(self.follow_through, _FT,
                                     "absent"),
@@ -877,9 +945,7 @@ def measure_decision_structure(*, candidate: dict,
 
     regime = _parse_regime_label(context.get("regime"))
     phase = _structure_class(regime, inferred)
-    situation = evidence.get("situation") or {}
-    if not isinstance(situation, dict):
-        situation = {}
+    situation = _dict(evidence.get("situation"))
     sit_phase = _dict(situation.get("intended")).get(
         "structure_phase")
     if phase == "unknown" and isinstance(sit_phase, str) \
@@ -899,7 +965,8 @@ def measure_decision_structure(*, candidate: dict,
         # First target AHEAD of entry: a behind-entry level is
         # not the payoff, and must not mask a real target.
         if t is not None and stop_dist and entry \
-                and direction and (t - entry) * direction > 0 \
+                and direction \
+                and (t - entry) * direction > entry * 1e-9 \
                 and abs(t - entry) <= entry:
             target_level = t
             break
@@ -923,9 +990,11 @@ def measure_decision_structure(*, candidate: dict,
     # situation keeper, riding evidence["market_context"].  None
     # when the runner built none — the judgment then reads
     # exactly as before.
-    market_context = evidence.get("market_context")
-    if not isinstance(market_context, dict):
-        market_context = None
+    # Stored storage only: a lying dict's get() claimed
+    # biases/aggregates its storage contradicted (judge6a).
+    market_context = _dict(evidence.get("market_context")) \
+        if isinstance(evidence.get("market_context"), dict) \
+        else None
     # HTF bias: the snapshot's D1/H4 states first when measured
     # (the audit's repair — the funnel's observed biases are
     # absent for the native routes, so they read null even when
@@ -997,7 +1066,7 @@ def measure_decision_structure(*, candidate: dict,
         tf = _exact_str(entry_tf) \
             or _exact_str(candidate.get("intended_tf"))
         if tf:
-            entry_frame = dict.get(frames, tf)
+            entry_frame = _dict(frames).get(tf)
             if entry_frame is not None:
                 chart_tf = tf
     # The chart the record carries: the recent entry-clock
@@ -1192,8 +1261,8 @@ def measure_decision_structure(*, candidate: dict,
         structure.market_context = {
             **_deep(market_context),
             "use": classify_context_use(
-                market_context,
-                role_map=market_context.get("role_map"),
+                _deep(market_context),
+                role_map=_deep(market_context.get("role_map")),
                 direction=direction,
                 aggregates_source=aggregates_source),
             "tf_agreement_source": tf_agreement_source,
@@ -1295,6 +1364,12 @@ def verdict_from_structure(structure: DecisionStructure,
         # A forged structure object is no measurement at all:
         # abstain on an empty structure, never crash/take.
         structure = DecisionStructure()
+    else:
+        # Stored fields, read once (judge6a): subclass
+        # properties / to_dict overrides never claim evidence
+        # the storage does not hold, and the journaled
+        # structure is the evidence the verdict read.
+        structure = _snapshot_structure(structure)
     direction = _direction(candidate.get("direction"))
     # A reversal candidate (PlaybookSpec.reversal, carried on the
     # candidate by the runner): the trade is entered BECAUSE price
@@ -1380,12 +1455,11 @@ def verdict_from_structure(structure: DecisionStructure,
     # no anchor — derive it here from the structure's own biases +
     # the snapshot it carries, so the block is always present and
     # always the same reading the structure records.
-    anchor = _dict(structure.anchor) \
-        if isinstance(structure.anchor, dict) else None
-    if not _anchor_ok(anchor, direction):
-        anchor = None
-    else:
-        anchor["side"] = int(_exact_f(anchor.get("side")))
+    # The anchor is DERIVED from the structure's own biases
+    # (judge6a): a stated anchor contradicting them (side /
+    # strength / action forged) is not believed over the
+    # measurement it claims to summarise.
+    anchor = None
     if anchor is None:
         from .market_context import compute_anchor as _compute_anchor
         mc = _dict(structure.market_context)
@@ -1401,6 +1475,7 @@ def verdict_from_structure(structure: DecisionStructure,
             direction=direction,
             anchor_independent=mc.get(
                 "anchor_independent") is True)
+    structure.anchor = _deep(anchor)
     market_state["anchor"] = _deep(anchor)
 
     # 1. Trade-existence: no direction, no entry, no stop,

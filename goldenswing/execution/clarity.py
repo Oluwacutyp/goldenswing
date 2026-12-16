@@ -259,30 +259,51 @@ LEG_PLAIN: dict[str, str] = {
 }
 
 
+def _clean_text(value, cap: int = 200) -> str:
+    """Bounded single-line text with markup breakers removed.
+
+    A code/cell carrying a backtick or newline broke out of
+    the one-line ``<code>`` span the markup layer builds
+    (judge6c injection), and an unbounded code rendered
+    unbounded."""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        import math
+        value = repr(value) if math.isfinite(value) else ""
+    if not isinstance(value, str):
+        return ""
+    text = "".join(c if 32 <= ord(c) != 96 else " "
+                   for c in value[:cap])
+    return " ".join(text.split())
+
+
 def plain_reason(code: str | None) -> str:
     """One plain sentence for a reason code.
 
     Unknown codes (and a missing code) never get a guessed
     meaning — they render as the code itself, so the gap is
     visible instead of hidden behind invented words."""
-    if not code:
+    if not isinstance(code, str) or not code.strip():
         return REASON_PLAIN["no_code_recorded"]
-    text = REASON_PLAIN.get(str(code))
+    text = REASON_PLAIN.get(code.strip())
     if text is not None:
         return text
-    return f"{code} (no plain explanation recorded for this code)"
+    return (f"{_clean_text(code)} "
+            "(no plain explanation recorded for this code)")
 
 
 def explain_code(code: str | None) -> str:
     """One line: ``code — plain sentence``."""
-    return f"{code or 'no_code_recorded'} — {plain_reason(code)}"
+    label = _clean_text(code) or "no_code_recorded"
+    return f"{label} — {plain_reason(code)}"
 
 
 def leg_plain(leg: str | None) -> str:
     """Plain words for a blocked-leg name."""
-    if not leg:
+    if not isinstance(leg, str) or not leg.strip():
         return LEG_PLAIN["other"]
-    return LEG_PLAIN.get(str(leg), str(leg))
+    return LEG_PLAIN.get(leg.strip(), _clean_text(leg))
 
 
 # ------------------------------------------------------------------
@@ -293,9 +314,12 @@ def leg_plain(leg: str | None) -> str:
 # column instead of overflowing or being cut.
 
 def _wrap_cell(text: str, width: int) -> list[str]:
-    """Split one cell's text into chunks that fit ``width`` chars,
-    at spaces where possible (a monster word hard-splits)."""
-    text = str(text)
+    """Split one cell's text into chunks that fit ``width``
+    chars, at spaces where possible (a monster word
+    hard-splits).  Width is clamped to >= 1: a zero/negative
+    width looped forever (judge6c hang)."""
+    text = _clean_text(text, cap=4000)
+    width = width if type(width) is int and width >= 1 else 1
     if len(text) <= width:
         return [text]
     out: list[str] = []
@@ -311,17 +335,22 @@ def _wrap_cell(text: str, width: int) -> list[str]:
             rest = rest[cut + 1:]
     if rest:
         out.append(rest)
-    return out
+    return out or [""]
 
 
 def _fit_widths(widths: list[int], max_width: int) -> list[int]:
-    """Shrink column widths (widest first, never below 6) until
-    the joined row fits ``max_width``."""
-    widths = list(widths)
-    sep = len(widths) - 1  # one space between columns
+    """Shrink column widths (widest first, never below 1)
+    until the joined row fits ``max_width``."""
+    widths = [w if type(w) is int and w >= 1 else 1
+              for w in widths]
+    if not widths:
+        return widths
+    max_width = max_width if type(max_width) is int \
+        and max_width >= 1 else PHONE_WIDTH
+    sep = len(widths) - 1
     while sum(widths) + sep > max_width:
         idx = max(range(len(widths)), key=lambda i: widths[i])
-        if widths[idx] <= 6:
+        if widths[idx] <= 1:
             break
         widths[idx] -= 1
     return widths
@@ -336,24 +365,44 @@ def mono_table(headers: list[str], rows: list[list[str]],
     ``headers`` names the columns; ``rows`` is one list of cells
     per row.  Columns are left-aligned unless ``align`` says
     ``"r"`` (numbers).  Long cells wrap onto continuation lines
-    under their own column.  Returns the header, a dash separator
-    and one backticked line per (wrapped) row."""
-    headers = [str(h) for h in headers]
-    rows = [[str(c) for c in row] for row in rows]
-    ncol = len(headers)
-    if widths is None:
-        widths = [len(h) for h in headers]
-        for row in rows:
+    under their own column.  Returns the header, a dash
+    separator and one backticked line per (wrapped) row.
+    Junk shapes (no headers, ragged rows, junk widths/align)
+    render bounded instead of crashing/hanging (judge6c)."""
+    if not isinstance(headers, (list, tuple)) or not headers:
+        return []
+    headers = [_clean_text(h, cap=200) for h in headers[:16]]
+    clean_rows: list[list[str]] = []
+    if isinstance(rows, (list, tuple)):
+        for row in rows[:512]:
+            if isinstance(row, (list, tuple)):
+                clean_rows.append(
+                    [_clean_text(c, cap=1000) for c in row[:16]])
+    ncol = max([len(headers)]
+               + [len(r) for r in clean_rows])
+    headers += [""] * (ncol - len(headers))
+    clean_rows = [r + [""] * (ncol - len(r))
+                  for r in clean_rows]
+    if widths is None or not isinstance(widths, (list, tuple)):
+        widths = [max(1, len(h)) for h in headers]
+        for row in clean_rows:
             for i, cell in enumerate(row):
                 widths[i] = max(widths[i], len(cell))
+    else:
+        widths = list(widths[:ncol]) + [6] * max(
+            0, ncol - len(widths))
     widths = _fit_widths(widths, max_width)
-    aligns = align or ["l"] * ncol
+    aligns = [a if a in ("l", "r") else "l"
+              for a in (align[:ncol]
+                        if isinstance(align, (list, tuple))
+                        else [])]
+    aligns += ["l"] * (ncol - len(aligns))
 
     def _fmt(cells: list[str]) -> list[str]:
         """One logical row -> physical lines (wrapped cells)."""
         wrapped = [_wrap_cell(c, widths[i])
                    for i, c in enumerate(cells)]
-        height = max(len(w) for w in wrapped)
+        height = max((len(w) for w in wrapped), default=1)
         lines: list[str] = []
         for k in range(height):
             parts = []
@@ -368,7 +417,7 @@ def mono_table(headers: list[str], rows: list[list[str]],
 
     out = _fmt(headers)
     out.append("`" + " ".join("-" * w for w in widths) + "`")
-    for row in rows:
+    for row in clean_rows:
         out.extend(_fmt(row))
     return out
 
@@ -379,16 +428,31 @@ def kv_lines(pairs: list[tuple[str, str]],
 
     Labels pad to the longest label so the values line up.
     A value that does not fit wraps onto a continuation line
-    under the value column."""
-    pairs = [(str(k), str(v)) for k, v in pairs]
-    if not pairs:
+    under the value column.  A label too wide for the line
+    wraps onto its own lines first — the old arithmetic gave
+    the value a negative width and hung forever (judge6c)."""
+    if not isinstance(pairs, (list, tuple)):
         return []
-    label_w = max(len(k) for k, _ in pairs)
+    clean = []
+    for pair in pairs[:512]:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            clean.append((_clean_text(pair[0], cap=500),
+                          _clean_text(pair[1], cap=4000)))
+    if not clean:
+        return []
+    max_width = max_width if type(max_width) is int \
+        and max_width >= 8 else PHONE_WIDTH
+    label_w = min(max(len(k) for k, _ in clean),
+                  max_width - 10)
+    label_w = max(label_w, 1)
     out: list[str] = []
-    for label, value in pairs:
-        value_w = max_width - label_w - 2
+    for label, value in clean:
+        value_w = max(1, max_width - label_w - 2)
+        label_chunks = _wrap_cell(label, label_w)
         chunks = _wrap_cell(value, value_w)
-        out.append(f"`{label:<{label_w}}  {chunks[0]}`")
+        out.append(f"`{label_chunks[0]:<{label_w}}  {chunks[0]}`")
+        for chunk in label_chunks[1:]:
+            out.append(f"`{chunk:<{label_w}}`")
         for chunk in chunks[1:]:
             out.append(f"`{' ' * label_w}  {chunk}`")
     return out

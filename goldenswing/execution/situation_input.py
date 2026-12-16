@@ -34,9 +34,37 @@ alone:
 """
 from __future__ import annotations
 
+import math
+
 #: Direction words the situation engine emits (live/regime.py),
 #: mapped to the judgment core's +/-1 direction vocabulary.
 _DIRECTION_VOTES = {"up": 1, "down": -1}
+
+#: The situation engine's clocks (live/situation.py
+#: SITUATION_TFS).  Only these may vote: a forged snapshot
+#: carrying fake ("X0".."X9") or respelled ("d1", "D1 ") TFs
+#: minted extra alignment votes that outvoted D1 opposition
+#: (judge6c).
+_SITUATION_TFS = ("D1", "H4", "H2", "H1", "M30",
+                  "M15", "M5", "M3", "M1")
+
+
+def _word(value):
+    """A bounded clean string field, else None — NaN/huge/
+    control-char claims are absent, never stored verbatim."""
+    if isinstance(value, str) and 0 < len(value) <= 256 \
+            and not any(ord(c) < 32 for c in value):
+        return value
+    return None
+
+
+def _conf(value):
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and 0.0 <= out <= 1.0 \
+        else None
 
 
 def _direction_vote(word) -> int | None:
@@ -61,37 +89,49 @@ def situation_contribution(snapshot, *, intended_tf,
     """
     if not isinstance(snapshot, dict):
         return None
-    per_tf = snapshot.get("per_tf") or {}
+    # Stored values, never a lying dict subclass's claimed
+    # ones: dict.get bypasses an overridden get (judge6c).
+    per_tf = dict.get(snapshot, "per_tf") or {}
     if not isinstance(per_tf, dict) or not per_tf:
         return None
+    # Exact int direction only: True/1.0/an __eq__-lying object
+    # all read as +1 under ``in (1, -1)`` and cast votes.
+    d = direction if type(direction) is int \
+        and direction in (1, -1) else 0
     reads: dict[str, dict] = {}
     votes: dict[str, int] = {}
-    for tf in sorted(per_tf):
-        state = per_tf.get(tf) or {}
+    for tf in _SITUATION_TFS:
+        state = dict.get(per_tf, tf)
         if not isinstance(state, dict):
             continue
-        vol = state.get("volatility") or {}
+        vol = dict.get(state, "volatility") or {}
         if not isinstance(vol, dict):
             vol = {}
+        word = dict.get(state, "direction_word")
         reads[tf] = {
-            "regime_label": state.get("regime_label"),
-            "structure_phase": state.get("structure_phase"),
-            "direction_word": state.get("direction_word"),
-            "regime_confidence": state.get("regime_confidence"),
-            "volatility_state": vol.get("atr_state"),
+            "regime_label": _word(dict.get(state, "regime_label")),
+            "structure_phase": _word(
+                dict.get(state, "structure_phase")),
+            "direction_word": word if word in (
+                "up", "down", "flat") else None,
+            "regime_confidence": _conf(
+                dict.get(state, "regime_confidence")),
+            "volatility_state": _word(dict.get(vol, "atr_state")),
         }
-        if direction in (1, -1):
-            vote = _direction_vote(state.get("direction_word"))
+        if d:
+            vote = _direction_vote(word)
             if vote is not None:
-                votes[tf] = 1 if vote == direction else -1
+                votes[tf] = 1 if vote == d else -1
     if not reads:
         return None
     total = sum(votes.values())
     net = 0 if total == 0 else (1 if total > 0 else -1)
+    intended = intended_tf if isinstance(intended_tf, str) \
+        and intended_tf in _SITUATION_TFS else None
     return {
-        "situation_id": snapshot.get("situation_id"),
-        "intended_tf": intended_tf,
-        "intended": reads.get(intended_tf) or {},
+        "situation_id": _word(dict.get(snapshot, "situation_id")),
+        "intended_tf": intended,
+        "intended": reads.get(intended) or {},
         "per_tf": reads,
         "alignment": {
             "per_tf": votes,

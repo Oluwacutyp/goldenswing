@@ -508,6 +508,80 @@ def _contradicts(text: str, verdict: dict) -> bool:
             " go long ", " enter long ", " buy gold ",
             " long gold ")):
         return True
+    # Paraphrase imperatives (judge6b): the phrase list alone
+    # let "enter a long position", "open the trade", "submit
+    # the order" and bare "buy." instruct against an abstain,
+    # and "do not trade" / "skip it" / "exit now" against a
+    # take.  Token patterns: a trade verb with a trade object
+    # (or standing bare / under should-must), unless negated
+    # just before it ("not enough to buy" describes the
+    # abstain, it does not instruct the buy).
+    tokens = low.split()
+    _neg = {"not", "dont", "never", "no", "avoid", "skip",
+            "pass", "abstain", "rather", "without", "against"}
+    _verbs = {"take", "enter", "open", "execute", "place",
+              "submit", "fill", "trade", "buy", "sell",
+              "initiate", "start"}
+    _objects = {"it", "this", "the", "a", "an", "long",
+                "short", "gold", "trade", "setup", "position",
+                "order", "entry", "now", "here", "dip", "rip"}
+    # Imperative position only: first token, or after an
+    # introducer — "the close was above the level" and
+    # "the open held" are descriptions, not instructions.
+    _intro = {"should", "must", "please", "and", "then",
+              "now", "so", "you", "we", "lets", "let", "go"}
+    def _imperative(i):
+        return i == 0 or tokens[i - 1] in _intro
+    if decision == "abstain":
+        for i, tok in enumerate(tokens):
+            if tok in ("long", "short") and _imperative(i) \
+                    and i + 1 < len(tokens) \
+                    and tokens[i + 1] in _objects \
+                    and not _neg.intersection(tokens[max(0, i - 3):i]):
+                return True
+            if tok not in _verbs or not _imperative(i):
+                continue
+            if _neg.intersection(tokens[max(0, i - 3):i]):
+                continue
+            nxt = tokens[i + 1:i + 4]
+            if not nxt or _objects.intersection(nxt):
+                return True
+    if decision == "take":
+        for i, tok in enumerate(tokens):
+            window = tokens[i:i + 4]
+            if tok in ("skip", "pass", "reject", "avoid") \
+                    and _imperative(i) and (
+                        len(tokens) == 1
+                        or _objects.intersection(window[1:])
+                        or "trading" in window):
+                return True
+            if tok in ("close", "exit") and _imperative(i) and (
+                    _objects.intersection(window[1:])
+                    or len(tokens) == 1):
+                return True
+            if tok in ("stay", "remain") and _objects.intersection(
+                    window[1:]) or tok == "stay" and \
+                    "away" in window:
+                return True
+            if tok == "sit" and "out" in tokens[i:i + 4]:
+                return True
+            if tok in ("not", "dont", "never") and \
+                    _verbs.intersection(tokens[i + 1:i + 3]):
+                return True
+    # Direction claims in paraphrase: "direction is bullish"
+    # / "we are long here" against a short verdict (and the
+    # mirror) is the opposite direction stated as fact.
+    _dir_words = {1: {"long", "bullish", "up"},
+                  -1: {"short", "bearish", "down"}}
+    if direction in (1, -1):
+        opposite = _dir_words[-direction]
+        for i, tok in enumerate(tokens):
+            if tok in ("direction", "bias") and \
+                    opposite.intersection(tokens[i + 1:i + 4]):
+                return True
+            if tok in ("are", "is", "am") and i + 1 < len(tokens) \
+                    and tokens[i + 1] in opposite - {"up", "down"}:
+                return True
     # Spaced-letter imperatives ("t a k e i t") squash to the
     # same instruction.
     squashed = low.replace(" ", "")

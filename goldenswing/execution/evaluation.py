@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import statistics
+from datetime import datetime, timezone
 from typing import Any
 
 from .judgment_validation import build_pairs
@@ -130,32 +131,52 @@ def _ts(value) -> Any:
     unreadable clock is a missing fact, never a guessed one)."""
     if value is None:
         return None
+    if isinstance(value, bool) or not isinstance(
+            value, (str, datetime)):
+        return None
     try:
         import pandas as pd
 
         ts = pd.Timestamp(value)
         return None if pd.isna(ts) else ts
-    except (ValueError, TypeError):
+    except Exception:  # noqa: BLE001 - unreadable clock
         # Unparseable clock: a missing fact, never a guessed one.
         return None
 
 
 def _key(ts: str, playbook: str) -> str:
-    return f"{ts}|{playbook}"
+    """One candidate identity: the judged INSTANT plus the
+    playbook.  Respelled timestamps ("...Z" vs "...+00:00",
+    offsets) are one candidate — the literal-string key
+    counted them as two evaluated candidates (judge6c)."""
+    stamp = ts if isinstance(ts, str) else ""
+    if stamp and len(stamp) <= 128 and ":" in stamp:
+        text = stamp.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            stamp = parsed.astimezone(timezone.utc).isoformat()
+    return f"{stamp}|{playbook}"
 
 
 # ------------------------------------------------------------ verdict
 
 def _count(value) -> int:
-    if isinstance(value, bool):
+    # Exact numbers only: "100" string-coerced into a count
+    # that cleared floors (judge6c).
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
         return 0
-    try:
-        n = int(value)
-    except (TypeError, ValueError, OverflowError):
+    if isinstance(value, float) and (
+            not math.isfinite(value) or not value.is_integer()):
         return 0
-    if isinstance(value, float) and not value.is_integer():
-        return 0
-    return max(0, n)
+    return min(10 ** 9, max(0, int(value)))
 
 
 def _finite_rs(r_values) -> list[float]:
@@ -163,14 +184,14 @@ def _finite_rs(r_values) -> list[float]:
     absent, never a NaN median that reads ready."""
     out = []
     if isinstance(r_values, (list, tuple)):
-        for v in r_values:
-            if isinstance(v, bool):
+        for v in r_values[:100000]:
+            # Exact bounded R: "5" coerced and 1e308 made a
+            # median of +inf that read ready (judge6c).
+            if isinstance(v, bool) \
+                    or not isinstance(v, (int, float)):
                 continue
-            try:
-                f = float(v)
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(f):
+            f = float(v)
+            if math.isfinite(f) and abs(f) <= 1e4:
                 out.append(f)
     return out
 
@@ -178,7 +199,11 @@ def _finite_rs(r_values) -> list[float]:
 def _arm(r_values: list, hits: int) -> dict:
     values = _finite_rs(r_values)
     n = len(values)
-    hits = min(n, _count(hits))
+    # Hit is R > 0 by construction (build_pairs): derive it
+    # from the retained values.  A stored claim (forged, or
+    # stale after the R cap trimmed values without trimming
+    # hits) minted hit rates the outcomes never had.
+    hits = sum(1 for v in values if v > 0)
     return {
         "paired": n,
         "hits": hits,
@@ -218,6 +243,10 @@ def verdict_for(slot: dict, *, family: str = "§G"
                 slot.get("take_hits") or 0)
     abstain = _arm(slot.get("abstain_r") or [],
                    slot.get("abstain_hits") or 0)
+    if evaluated < take["paired"] + abstain["paired"]:
+        return VERDICT_INSUFFICIENT, (
+            "accumulated arms exceed the evaluated count — "
+            "the standing state is inconsistent, never ready")
     floor = MIN_PAIRED_PER_ARM
     if take["paired"] < floor or abstain["paired"] < floor:
         return VERDICT_INSUFFICIENT, (
@@ -307,14 +336,19 @@ def snapshot(state: dict, *, routes_map: dict | None = None,
         state = {}
     routes: dict[str, Any] = {}
     pending_counts: dict[str, int] = {}
-    for entry in state.get("pending") or []:
+    pending = state.get("pending")
+    for entry in pending if isinstance(pending, (list, tuple)) \
+            else []:
         if not isinstance(entry, dict):
             continue
         pb = entry.get("playbook")
         if isinstance(pb, str) and pb:
             pending_counts[pb] = pending_counts.get(pb, 0) + 1
     for playbook in playbooks:
-        slot = (state.get("routes") or {}).get(playbook) or {}
+        routes_state = state.get("routes")
+        slot = routes_state.get(playbook) \
+            if isinstance(routes_state, dict) else None
+        slot = slot or {}
         if not isinstance(slot, dict):
             slot = {}
         verdict, reason = verdict_for(slot, family=family)
@@ -341,7 +375,9 @@ def snapshot(state: dict, *, routes_map: dict | None = None,
     return {
         "horizon_h": HORIZON_H,
         "floors": {"min_paired_per_arm": MIN_PAIRED_PER_ARM},
-        "window_start": state.get("window_start"),
+        "window_start": state.get("window_start")
+        if isinstance(state.get("window_start"), str)
+        and len(state.get("window_start")) <= 128 else None,
         "window_basis": basis or _WINDOW_BASIS,
         "routes": routes,
     }
@@ -416,27 +452,54 @@ def accumulate(state: dict, records: list[dict], *,
     re-reading a window (or a duplicated journal row) can
     never grade twice.
     """
+    if not isinstance(state, dict):
+        state = new_state()
     for key, value in new_state().items():
         state.setdefault(key, value)
     now_ts = _ts(now) if now is not None else None
+    clean_map = _clean_routes_map(routes_map)
 
     if not isinstance(state.get("routes"), dict):
         state["routes"] = {}
-    pending = [e for e in (state.get("pending") or [])
-               if isinstance(e, dict)]
+    raw_pending = state.get("pending")
+    pending = []
+    for e in raw_pending if isinstance(
+            raw_pending, (list, tuple)) else []:
+        # Carried pending is trusted state: a forged entry
+        # for an unregistered playbook graded into a slot
+        # the map never named (judge6c).
+        if not isinstance(e, dict) \
+                or e.get("playbook") not in clean_map:
+            continue
+        judged = _ts(e.get("ts"))
+        if judged is None or (now_ts is not None
+                              and judged > now_ts):
+            continue
+        pending.append(e)
     pending_keys = {_key(str(e.get("ts") or ""),
                          str(e.get("playbook") or ""))
                     for e in pending}
-    folded = set(state.get("folded_keys") or [])
+    raw_folded = state.get("folded_keys")
+    folded = set()
+    for entry in raw_folded if isinstance(
+            raw_folded, (list, tuple)) else []:
+        if isinstance(entry, str) and "|" in entry:
+            stamp, _, pb = entry.rpartition("|")
+            folded.add(_key(stamp, pb))
     fresh: list[dict] = []
     seen_exact: set[tuple] = set()
     for e in pending:
+        judgment_e = e.get("judgment")
+        if not isinstance(judgment_e, dict):
+            judgment_e = {}
         seen_exact.add((
-            str(e.get("ts") or ""), str(e.get("playbook") or ""),
-            str((e.get("judgment") or {}).get("decision")),
-            str((e.get("judgment") or {}).get("expected_r"))))
-    records = [r for r in (records or [])
-               if isinstance(r, dict)]
+            _key(str(e.get("ts") or ""),
+                 str(e.get("playbook") or "")),
+            str(judgment_e.get("decision")),
+            str(judgment_e.get("expected_r"))))
+    records = [r for r in records
+               if isinstance(r, dict)] \
+        if isinstance(records, (list, tuple)) else []
     for row in records:
         playbook = _stamped_judgment(row, routes_map)
         if playbook is None:
@@ -444,7 +507,13 @@ def accumulate(state: dict, records: list[dict], *,
         judgment = row.get("judgment")
         if not isinstance(judgment, dict):
             judgment = {}
-        exact = (str(row.get("ts") or ""), playbook,
+        judged = _ts(row.get("ts"))
+        if judged is None or (now_ts is not None
+                              and judged > now_ts):
+            # Unparseable/future judgment: never carried,
+            # never window_start (judge6c year-2999 pending).
+            continue
+        exact = (_key(str(row.get("ts") or ""), playbook),
                  str(judgment.get("decision")),
                  str(judgment.get("expected_r")))
         if exact in seen_exact:
@@ -459,8 +528,7 @@ def accumulate(state: dict, records: list[dict], *,
             # machinery itself cannot split (h4_generation and
             # h1_refinement can stamp the same tick): counted,
             # never double-graded.
-            slot["duplicate_key_records"] = int(
-                slot.get("duplicate_key_records") or 0) + 1
+            slot["duplicate_key_records"] = _count(slot.get("duplicate_key_records")) + 1
             continue
         fresh.append(_judgment_row(row))
         pending_keys.add(key)
@@ -523,16 +591,14 @@ def accumulate(state: dict, records: list[dict], *,
             if judged is not None and now_ts is not None and (
                     now_ts - judged).total_seconds() \
                     > JUDGMENT_MAX_AGE_H * 3600:
-                slot["unmeasurable_expired"] = int(
-                    slot.get("unmeasurable_expired") or 0) + 1
+                slot["unmeasurable_expired"] = _count(slot.get("unmeasurable_expired")) + 1
                 folded.add(key)
             else:
                 still_pending.append(entry)
             continue
         folded.add(key)
         if pair.get("r_excluded"):
-            slot["excluded_degenerate_r"] = int(
-                slot.get("excluded_degenerate_r") or 0) + 1
+            slot["excluded_degenerate_r"] = _count(slot.get("excluded_degenerate_r")) + 1
             continue
         decision = pair.get("judgment_decision")
         if isinstance(pair.get("realized_r"), bool):
@@ -545,7 +611,7 @@ def accumulate(state: dict, records: list[dict], *,
             slot["excluded_degenerate_r"] = _count(
                 slot.get("excluded_degenerate_r")) + 1
             continue
-        if not math.isfinite(realized):
+        if not math.isfinite(realized) or abs(realized) > 1e4:
             slot["excluded_degenerate_r"] = _count(
                 slot.get("excluded_degenerate_r")) + 1
             continue
@@ -554,22 +620,19 @@ def accumulate(state: dict, records: list[dict], *,
             values.append(realized)
             del values[:-_R_CAP]
             if pair.get("hit") is True:
-                slot["take_hits"] = int(
-                    slot.get("take_hits") or 0) + 1
+                slot["take_hits"] = _count(slot.get("take_hits")) + 1
         elif decision == "abstain":
             values = slot["abstain_r"]
             values.append(realized)
             del values[:-_R_CAP]
             if pair.get("hit") is True:
-                slot["abstain_hits"] = int(
-                    slot.get("abstain_hits") or 0) + 1
+                slot["abstain_hits"] = _count(slot.get("abstain_hits")) + 1
     overflow = len(still_pending) - _PENDING_CAP
     if overflow > 0:
         for entry in still_pending[:overflow]:
             slot = _route_slot(
                 state, str(entry.get("playbook") or ""))
-            slot["dropped_pending"] = int(
-                slot.get("dropped_pending") or 0) + 1
+            slot["dropped_pending"] = _count(slot.get("dropped_pending")) + 1
             folded.add(_key(str(entry.get("ts") or ""),
                             str(entry.get("playbook") or "")))
         del still_pending[:overflow]
@@ -590,11 +653,12 @@ def evaluate_records(records: list[dict], *, now=None,
     exported journal): the same accumulate + snapshot the live
     cycle runs, over a fresh state."""
     state = new_state()
-    records = [r for r in (records or [])
-               if isinstance(r, dict)]
+    records = [r for r in records if isinstance(r, dict)] \
+        if isinstance(records, (list, tuple)) else []
     if now is None:
-        stamps = [str(r.get("ts") or "") for r in records
-                  if r.get("type") in JUDGMENT_RECORD_TYPES]
+        stamps = [ts for r in records
+                  if r.get("type") in JUDGMENT_RECORD_TYPES
+                  and (ts := _ts(r.get("ts"))) is not None]
         now = max(stamps) if stamps else None
     return accumulate(state, records, now=now,
                       routes_map=routes_map,

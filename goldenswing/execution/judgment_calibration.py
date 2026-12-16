@@ -413,6 +413,17 @@ def episode_key(pair: dict) -> str:
             canon = str(int(canon)) if len(canon) <= 18 \
                 else canon
             return f"sit:{sign}{canon}"
+        # Numeric respellings "1.0" / "1e0" are situation 1,
+        # never a second episode (judge6b).
+        try:
+            _num = float(canon)
+        except ValueError:
+            _num = None
+        if _num is not None and math.isfinite(_num) \
+                and _num == int(_num) and abs(_num) <= 10 ** 18 \
+                and canon.replace(".", "").replace(
+                    "e", "").isdigit():
+            return f"sit:{sign}{int(_num)}"
         if canon:
             return f"sit:{_escape_key_part(sign + canon)}"
     inst = _instant(pair.get("ts"))
@@ -427,7 +438,7 @@ def episode_key(pair: dict) -> str:
 
 def _bounded_expected_r(judgment: dict):
     f = _fin(_dict(judgment).get("expected_r"))
-    return f if f is not None and abs(f) <= _R_MAX else None
+    return f if f is not None and 0 <= f <= _R_MAX else None
 
 
 def _scenarios_of(judgment: dict) -> dict:
@@ -440,7 +451,7 @@ def _scenarios_of(judgment: dict) -> dict:
     for raw_scen in raw:
         scen = _dict(raw_scen)
         name = _exact_str(scen.get("name"))
-        if name in OUTCOMES:
+        if name is not None and name in OUTCOMES:
             if name in seen:
                 return {}
             seen.add(name)
@@ -464,8 +475,8 @@ def build_calibration_pairs(records: list[dict],
     candidate direction onto each pair by the same
     (ts, playbook) key, and derives the cell + outcome class.
     """
-    records = [r for r in records if isinstance(r, dict)] \
-        if isinstance(records, (list, tuple)) else []
+    records = [_dict(r) for r in _seq(records, 1_000_000) or []
+               if isinstance(r, dict)]
     base = build_pairs(records, horizon_h=horizon_h)
     shadows: dict = {}
     directions: dict = {}
@@ -485,15 +496,17 @@ def build_calibration_pairs(records: list[dict],
         # for long playbooks; register that spelling too.
         alias = _identity(stamp,
                           _display_name(row.get("playbook")))
-        if row.get("type") in ("judgment", "judgment_shadow"):
+        if _exact_str(row.get("type")) in (
+                "judgment", "judgment_shadow"):
             shadows.setdefault(key, row)
             if alias is not None:
                 shadows.setdefault(alias, row)
             seen_shadow.add(key)
-        elif row.get("type") == "judgment_reconciliation" \
+        elif _exact_str(row.get("type")) \
+                == "judgment_reconciliation" \
                 and key in seen_shadow \
-                and row.get("horizon_h") == horizon_h \
-                and not isinstance(row.get("horizon_h"), bool):
+                and _fin(row.get("horizon_h")) == _fin(horizon_h) \
+                and _fin(horizon_h) is not None:
             # A reconciliation before its judgment is lookahead
             # (journal4c): it sets no direction/cell either.
             # First reconciliation wins, as in build_pairs:
@@ -506,12 +519,8 @@ def build_calibration_pairs(records: list[dict],
     for pair in base:
         key = _identity(pair["ts"], pair["playbook"])
         shadow = (shadows.get(key) if key else None) or {}
-        judgment = shadow.get("judgment")
-        if not isinstance(judgment, dict):
-            judgment = {}
-        market = judgment.get("market_state")
-        if not isinstance(market, dict):
-            market = {}
+        judgment = _dict(shadow.get("judgment"))
+        market = _dict(judgment.get("market_state"))
         _dir = _fin(directions.get(key) if key else None)
         direction = int(_dir) if _dir in (1.0, -1.0) else None
         structure = _word(market.get("structure"), 128) or "unknown"
@@ -534,8 +543,9 @@ def build_calibration_pairs(records: list[dict],
             "authority": (_word(judgment.get("authority"), 64)
                           or None),
             "shadow_only": (
-                judgment.get("mode") == "shadow"
-                or judgment.get("authority") == "shadow_declared"),
+                _exact_str(judgment.get("mode")) == "shadow"
+                or _exact_str(judgment.get("authority"))
+                == "shadow_declared"),
             "situation_id": (shadow.get("situation_id")
                              if isinstance(shadow.get("situation_id"),
                                            (str, int))
@@ -596,8 +606,8 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     """The calibration body over a pair set (the caller adds
     type/bar/run_id).  Pure: same pairs in, same body out."""
     pairs = _dedupe_pairs(
-        [p for p in pairs if isinstance(p, dict)]
-        if isinstance(pairs, (list, tuple)) else [])
+        [_dict(p) for p in _seq(pairs, 1_000_000) or []
+         if isinstance(p, dict)])
     # Outcome is derived from realized_r, never believed:
     # a forged outcome with no realized R classifies nothing.
     # The cell is derived from structure/rel_dir, never
@@ -606,9 +616,9 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     classed = [{**p, "cell": cell_key(p.get("structure"),
                                        p.get("rel_dir"))}
                for p in pairs
-               if p.get("outcome") in OUTCOMES
+               if _exact_str(p.get("outcome")) in OUTCOMES
                and classify_outcome(p.get("realized_r"))
-               == p.get("outcome")
+               == _exact_str(p.get("outcome"))
                # A pair with no judged instant cannot be
                # placed in the measurement window: junk-ts
                # pairs manufactured measured cells (judge5c).
@@ -649,12 +659,14 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
         "n_unclassed": len(pairs) - len(classed),
         "verdict_take": sum(
             1 for p in pairs
-            if p.get("judgment_decision") == "take"),
+            if _exact_str(p.get("judgment_decision")) == "take"),
         "verdict_abstain": sum(
             1 for p in pairs
-            if p.get("judgment_decision") == "abstain"),
+            if _exact_str(p.get("judgment_decision"))
+            == "abstain"),
         "gate_executed": sum(
-            1 for p in pairs if p.get("gate") == "executed"),
+            1 for p in pairs
+            if _exact_str(p.get("gate")) == "executed"),
         "shadow_only": sum(
             1 for p in pairs if p.get("shadow_only") is True),
         "excluded_degenerate_r": sum(
@@ -739,16 +751,15 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
     # instant place in neither segment.
     classed = sorted(
         (p for p in _dedupe_pairs(
-            [q for q in pairs if isinstance(q, dict)]
-            if isinstance(pairs, (list, tuple)) else [])
+            [_dict(q) for q in _seq(pairs, 1_000_000) or []
+             if isinstance(q, dict)])
          if isinstance(p, dict)
-         and p.get("outcome") in OUTCOMES
+         and _exact_str(p.get("outcome")) in OUTCOMES
          and classify_outcome(p.get("realized_r"))
-         == p.get("outcome")
+         == _exact_str(p.get("outcome"))
          and _priors(p.get("scenarios")) is not None
          and _instant(p.get("ts")) is not None),
-        key=lambda p: _instant(p.get("ts"))) \
-        if isinstance(pairs, (list, tuple)) else []
+        key=lambda p: _instant(p.get("ts")))
     split = int(len(classed) * (1.0 - 0.30))
     if split:
         boundary = _instant(classed[split - 1].get("ts"))
@@ -790,7 +801,7 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
         measured_probs = _rebase(scen, resolved)
         if measured_probs is None:
             continue
-        outcome = pair["outcome"]
+        outcome = _exact_str(pair.get("outcome"))
         stated_rows.append((stated_probs, outcome))
         measured_rows.append((measured_probs, outcome))
     stated = _scores(stated_rows)
@@ -943,6 +954,18 @@ class PriorsProvider:
                 losses.append(loss)
             if not losses[1] < losses[0]:
                 return False
+            # A holdout larger than the calibration universe
+            # cannot have been scored from it (judge6b).
+            _universe = _dict(
+                _dict(self._calibration).get("universe"))
+            _n_classed = _fin(_universe.get("n_classed"))
+            if _n_classed is not None and holdout_n > _n_classed:
+                return False
+            _eval_pairs = _fin(verdict.get("eval_pairs"))
+            if _n_classed is not None \
+                    and _eval_pairs is not None \
+                    and _eval_pairs + holdout_n > _n_classed:
+                return False
         cal = _dict(self._calibration)
         stated = cal.get("stated_priors")
         if stated is not None:
@@ -1093,12 +1116,9 @@ def new_state() -> dict:
 def _compact_pair(shadow: dict, recon: dict) -> dict | None:
     if not isinstance(shadow, dict) or not isinstance(recon, dict):
         return None
-    judgment = shadow.get("judgment")
-    if not isinstance(judgment, dict):
-        judgment = {}
-    market = judgment.get("market_state")
-    if not isinstance(market, dict):
-        market = {}
+    shadow, recon = _dict(shadow), _dict(recon)
+    judgment = _dict(shadow.get("judgment"))
+    market = _dict(judgment.get("market_state"))
     # Same degenerate-R guard as build_pairs: junk/absurd R
     # and an unverifiable move/entry exclude the pair here
     # too — the fold path never bypasses the guard.
@@ -1150,8 +1170,8 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
         "rel_dir": rel,
         "cell": cell_key(structure, rel),
         "judgment_decision": (
-            judgment.get("decision")
-            if judgment.get("decision")
+            _exact_str(judgment.get("decision"))
+            if _exact_str(judgment.get("decision"))
             in ("take", "abstain") else None),
         "expected_r": _bounded_expected_r(judgment),
         "confidence": _prob(judgment.get("confidence")),
@@ -1165,8 +1185,8 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
         "authority": (_word(judgment.get("authority"), 64)
                       or None),
         "shadow_only": (
-            judgment.get("mode") == "shadow"
-            or judgment.get("authority")
+            _exact_str(judgment.get("mode")) == "shadow"
+            or _exact_str(judgment.get("authority"))
             == "shadow_declared"),
         "situation_id": (shadow.get("situation_id")
                          if isinstance(shadow.get("situation_id"),
@@ -1209,18 +1229,19 @@ def _valid_compact_pair(pair) -> bool:
         return False
     if _canon_label(pair.get("structure")) not in _STRUCTURES:
         return False
-    if pair.get("rel_dir") not in _REL_DIRS:
+    if _exact_str(pair.get("rel_dir")) not in _REL_DIRS:
         return False
-    if pair.get("cell") != cell_key(pair.get("structure"),
-                                    pair.get("rel_dir")):
+    if _exact_str(pair.get("cell")) != cell_key(
+            pair.get("structure"), pair.get("rel_dir")):
         return False
-    if pair.get("rel_dir") != rel_direction(
+    if _exact_str(pair.get("rel_dir")) != rel_direction(
             pair.get("regime_direction"), direction):
         return False
-    if pair.get("judgment_decision") not in (
-            "take", "abstain", None):
+    if pair.get("judgment_decision") is not None and \
+            _exact_str(pair.get("judgment_decision")) not in (
+                "take", "abstain"):
         return False
-    if pair.get("gate") not in _GATE_CLASSES:
+    if _exact_str(pair.get("gate")) not in _GATE_CLASSES:
         return False
     if not isinstance(pair.get("shadow_only"), bool):
         return False
@@ -1229,7 +1250,7 @@ def _valid_compact_pair(pair) -> bool:
         return False
     if pair.get("expected_r") is not None and (
             _fin(pair.get("expected_r")) is None
-            or abs(float(pair["expected_r"])) > _R_MAX):
+            or not 0 <= float(pair["expected_r"]) <= _R_MAX):
         return False
     realized = pair.get("realized_r")
     if realized is not None and (
@@ -1240,7 +1261,12 @@ def _valid_compact_pair(pair) -> bool:
             not isinstance(pair.get("r_excluded"), str)
             or realized is not None):
         return False
-    if pair.get("outcome") != classify_outcome(realized):
+    if pair.get("outcome") is not None and \
+            _exact_str(pair.get("outcome")) \
+            != classify_outcome(realized):
+        return False
+    if pair.get("outcome") is None and \
+            classify_outcome(realized) is not None:
         return False
     hit = pair.get("hit")
     if realized is None:
@@ -1275,8 +1301,9 @@ def _valid_compact_pair(pair) -> bool:
     # _compact_pair; a stored pair contradicting its own
     # derivation was not written by the fold (judge5c).
     return pair["shadow_only"] is (
-        pair.get("mode") == "shadow"
-        or pair.get("authority") == "shadow_declared")
+        _exact_str(pair.get("mode")) == "shadow"
+        or _exact_str(pair.get("authority"))
+        == "shadow_declared")
 
 
 def _fold_key(ts, playbook) -> str:
@@ -1292,8 +1319,8 @@ def _fold_key(ts, playbook) -> str:
 
 
 def _fold(state: dict, records: list[dict]) -> None:
-    records = [r for r in records if isinstance(r, dict)] \
-        if isinstance(records, (list, tuple)) else []
+    records = [_dict(r) for r in _seq(records, 1_000_000) or []
+               if isinstance(r, dict)]
     if not isinstance(state.get("shadows"), dict):
         state["shadows"] = {}
     if not isinstance(state.get("pairs"), list):
@@ -1308,7 +1335,8 @@ def _fold(state: dict, records: list[dict]) -> None:
     state["shadows"] = shadows = {
         key: row for key, row in shadows.items()
         if isinstance(row, dict)
-        and row.get("type") in ("judgment", "judgment_shadow")
+        and _exact_str(_dict(row).get("type")) in (
+            "judgment", "judgment_shadow")
         and key in (
             _fold_key(row.get("ts"), row.get("playbook")),
             # Legacy raw-spelling key from a pre-judge5c
@@ -1326,7 +1354,8 @@ def _fold(state: dict, records: list[dict]) -> None:
     known = {_fold_key(p.get("ts"), p.get("playbook"))
              for p in state["pairs"]}
     for row in records:
-        if row.get("type") in ("judgment", "judgment_shadow"):
+        if _exact_str(row.get("type")) in (
+                "judgment", "judgment_shadow"):
             if not _word(row.get("ts"), 64) \
                     or not _word(row.get("playbook")):
                 continue  # empty identity joins nothing
@@ -1337,10 +1366,10 @@ def _fold(state: dict, records: list[dict]) -> None:
                 except Exception:  # noqa: BLE001, S112
                     continue
             continue
-        if row.get("type") != "judgment_reconciliation":
+        if _exact_str(row.get("type")) \
+                != "judgment_reconciliation":
             continue
-        if row.get("horizon_h") != HORIZON_H or isinstance(
-                row.get("horizon_h"), bool):
+        if _fin(row.get("horizon_h")) != float(HORIZON_H):
             continue
         if not _word(row.get("judged_ts"), 64) \
                 or not _word(row.get("playbook")):
@@ -1369,22 +1398,28 @@ def _fold(state: dict, records: list[dict]) -> None:
 
 
 def _prune(state: dict, now) -> None:
+    # Instant arithmetic, never string order (judge6b): an
+    # offset stamp ("2026-01-02T00:00+14:00" is Jan 01 UTC)
+    # sorted fresh while stale, and a future-dated pair
+    # (judged after the cycle that reconciled it) persisted
+    # forever.  Junk stamps place nowhere and prune.
+    from datetime import timezone
     try:
-        cutoff = str(now - timedelta(days=TRAILING_DAYS))[:10]
-    except TypeError:
+        now_inst = now if now.tzinfo is not None else \
+            now.replace(tzinfo=timezone.utc)
+        cutoff = now_inst - timedelta(days=TRAILING_DAYS)
+        stale = now_inst - timedelta(hours=_SHADOW_STALE_HOURS)
+    except (TypeError, AttributeError, OverflowError):
         return
     state["pairs"] = [
         p for p in state["pairs"]
-        if _word(p.get("ts"), 64)[:10] >= cutoff]
-    try:
-        stale = str(now - timedelta(
-            hours=_SHADOW_STALE_HOURS))[:13]
-    except TypeError:
-        return
+        if (inst := _instant(_dict(p).get("ts"))) is not None
+        and cutoff <= inst <= now_inst]
     state["shadows"] = {
         key: row for key, row in state["shadows"].items()
         if isinstance(row, dict)
-        and _word(row.get("ts"), 64)[:13] >= stale}
+        and (inst := _instant(_dict(row).get("ts"))) is not None
+        and stale <= inst <= now_inst}
 
 
 def cycle(state: dict, records: list[dict], *, now=None,
@@ -1560,6 +1595,23 @@ def _strict_state_body(calibration, verdict) -> bool:
             or holdout_f < BAR_MIN_HOLDOUT:
         return False
     holdout_n = int(holdout_f)
+    # The holdout is a subset of the calibration universe,
+    # disjoint from the eval segment (judge6b: a 20-pair
+    # holdout beside a 1-pair universe self-certified).
+    if holdout_n > counts["n_classed"]:
+        return False
+    eval_f = _fin(ver.get("eval_pairs"))
+    if eval_f is not None and (
+            eval_f != int(eval_f) or eval_f < 0
+            or eval_f + holdout_n > counts["n_classed"]):
+        return False
+    # A verdict citing another calibration version is a
+    # stale pairing, never this calibration's win.
+    cal_version = _fin(cal.get("version"))
+    ver_version = _fin(ver.get("calibration_version"))
+    if cal_version is not None and ver_version is not None \
+            and cal_version != ver_version:
+        return False
     losses = []
     for side in ("stated", "measured"):
         body = _dict(ver.get(side))

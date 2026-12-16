@@ -79,8 +79,19 @@ def deduplicate_evidence(pieces: list[str]) -> list[EvidenceGroup]:
     # bounded names counts.
     if not isinstance(pieces, (list, tuple)):
         return []
-    pieces = [p for p in pieces[:256]
+    # One identity per piece (judge6c): respellings
+    # ("Trendline", " trendline", zero-width, "fib-flip",
+    # "fresh zone") each minted their own "other" group
+    # beside the directional group — the same evidence
+    # voting again under a new spelling.
+    def _canon(p: str) -> str:
+        text = "".join(c for c in p.strip().lower()
+                       if c not in "\u200b\u200c\u200d\ufeff")
+        return "_".join(text.replace("-", " ").split())
+
+    pieces = [_canon(p) for p in pieces[:256]
               if isinstance(p, str) and 0 < len(p) <= 128]
+    pieces = [p for p in pieces if p]
     groups: list[EvidenceGroup] = []
     directional = sorted(set(pieces) & set(DIRECTIONAL_GROUP))
     if directional:
@@ -212,8 +223,11 @@ def assess_opportunity(*, playbook: str, direction: int,
         problems.append("broker_stop wrong side of / epsilon-close "
                         "to entry")
     if d and entry_f and inv_f \
-            and (entry_f - inv_f) * d <= 0:
-        problems.append("invalidation wrong side of entry")
+            and (entry_f - inv_f) * d <= entry_f * 1e-5:
+        # Epsilon-close invalidation is no invalidation
+        # (judge6c: 1e-9 away assessed "ready").
+        problems.append("invalidation wrong side of / "
+                        "epsilon-close to entry")
     targets_f: list[float] = []
     if targets is not None:
         if not isinstance(targets, (list, tuple)) \
@@ -233,6 +247,12 @@ def assess_opportunity(*, playbook: str, direction: int,
                         "to entry")
                     break
                 targets_f.append(tf)
+    # A ladder, nearest first, no duplicates: an unsorted
+    # [110, 101] made the far target "TP1" for risk
+    # classification and duplicates double-counted rungs.
+    if d and targets_f:
+        targets_f = sorted(set(targets_f),
+                           key=lambda t: (t - entry_f) * d)
     for flag_name, flag in (
             ("first_touch_declared", first_touch_declared),
             ("lower_tf_confirmed", lower_tf_confirmed),
@@ -248,6 +268,8 @@ def assess_opportunity(*, playbook: str, direction: int,
         conv = None
     if not isinstance(conv, dict):
         conv = None
+    else:
+        conv = dict(conv)
     evidence = deduplicate_evidence(confluence_pieces)
     factors = [f for f in v2_factors[:256]
                if isinstance(f, Factor)] \
@@ -279,14 +301,18 @@ def assess_opportunity(*, playbook: str, direction: int,
                      if isinstance(r, str)][:64]
     except Exception:  # noqa: BLE001 - unreadable risk is HIGH
         class_f, reasons_f = "HIGH", ["degenerate_geometry"]
-    if risk_reasons is not None or risk_class != "MEDIUM":
+    if risk_reasons is not None \
+            or not isinstance(risk_class, str) \
+            or risk_class != "MEDIUM":
         supplied_reasons = None
         if isinstance(risk_reasons, (list, tuple)) \
                 and len(risk_reasons) <= 64 and all(
                     isinstance(r, str) and 0 < len(r) <= 500
                     for r in risk_reasons):
             supplied_reasons = list(risk_reasons)
-        if risk_class not in _severity or supplied_reasons is None:
+        if not isinstance(risk_class, str) \
+                or risk_class not in _severity \
+                or supplied_reasons is None:
             class_f = "HIGH"
             reasons_f = reasons_f + ["unreadable_risk_record"]
         else:
@@ -303,18 +329,31 @@ def assess_opportunity(*, playbook: str, direction: int,
     # the lower TFs were actually measured.  Unmeasured lower TFs
     # (absent frames) mean there is nothing to wait for.  Junk
     # geometry/flags invalidate outright (above).
+    def _first_touch_ok() -> bool:
+        if not first_touch_declared:
+            return False
+        try:
+            return first_touch_validated(
+                pb, session_s, regime_s) is True
+        except Exception:  # noqa: BLE001 - unvalidated = wait
+            return False
+
     if problems:
         entry_decision = "invalidated"
     elif (not lower_tf_measured or lower_tf_confirmed
-            or first_touch_declared
-            and first_touch_validated(pb, session_s, regime_s)):
+            or _first_touch_ok()):
         entry_decision = "ready"
     else:
         entry_decision = "wait_for_confirmation"
     conv_score = conv.get("score") if conv else None
     if isinstance(conv_score, bool) \
             or not isinstance(conv_score, (int, float)) \
-            or not math.isfinite(conv_score):
+            or not math.isfinite(conv_score) \
+            or not 0.0 <= conv_score <= 100.0:
+        # Conviction is a 0-100 calibrated score; 1e308/-5
+        # minted conviction the calibration never gave.
+        if conv_score is not None:
+            conv = None
         conv_score = None
     return OpportunityAssessment(
         playbook=pb, direction=d,

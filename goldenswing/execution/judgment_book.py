@@ -188,6 +188,19 @@ def _identity_key(value):
     return text or None
 
 
+def _canon_word(value):
+    """One vocabulary word, respellings folded: case, padding,
+    invisible formats and separator spellings are the same
+    word ("Competing" / " competing " / "competing-pair")."""
+    key = _identity_key(value)
+    return key or ""
+
+
+def _canon_tf(value):
+    word = _canon_word(value).upper()
+    return word if word in _TF_ORDER else None
+
+
 def _validated_fields(min_expected_r, min_confidence,
                       pair_epsilon, coverage_window) -> dict:
     er = _exact_f(min_expected_r)
@@ -546,7 +559,10 @@ def judge_pair(a: dict, b: dict, *, ts, situation_id,
         reasons.append(
             f"confidence: {a_id} {va['confidence']} vs "
             f"{b_id} {vb['confidence']}")
-        if abs(ea - eb) <= cfg.pair_epsilon:
+        if abs(ea - eb) <= cfg.pair_epsilon + 1e-9:
+            # +1e-9: 0.52-0.50 is 0.020000000000000018 in
+            # binary; an exact-epsilon tie must not take on
+            # float dust (judge6b).
             verdict = "abstain"
             verdicts = {a_id: "abstain", b_id: "abstain"}
             closest_id = a_id if ea >= eb else b_id
@@ -714,10 +730,17 @@ def configurations_of(situation: dict) -> list[dict]:
     out: list[dict] = []
     situation = _dict(situation)
     per_tf = _dict(situation.get("per_tf"))
+    # Respelled TF keys ("h1") are the same clock; the first
+    # spelling of a clock wins (judge6b).
+    per_tf_canon = {}
+    for raw_tf, raw_state in per_tf.items():
+        canon_tf = _canon_tf(raw_tf)
+        if canon_tf is not None:
+            per_tf_canon.setdefault(canon_tf, raw_state)
     for tf in _TF_ORDER:
-        state = _dict(per_tf.get(tf))
+        state = _dict(per_tf_canon.get(tf))
         if not state \
-                or _exact_str(state.get("readiness")) != "ready":
+                or _canon_word(state.get("readiness")) != "ready":
             continue
         bias_f = _exact_f(state.get("bias"))
         if bias_f not in (-1.0, 0.0, 1.0):
@@ -727,7 +750,8 @@ def configurations_of(situation: dict) -> list[dict]:
         if phase is None or not phase.strip() \
                 or len(phase) > 64:
             continue
-        phase = " ".join(_visible(phase).split())
+        phase = "_".join(
+            _visible(phase).lower().split())
         if not phase or len(phase) > 64:
             continue
         out.append({
@@ -744,20 +768,19 @@ def configurations_of(situation: dict) -> list[dict]:
             continue
         source = rel.get("source")
         if source is not None \
-                and _exact_str(source) != "engine":
+                and _canon_word(source) != "engine":
             continue
-        kind = _exact_str(rel.get("kind"))
-        if kind is None or not kind.strip() \
-                or len(kind.strip()) > 64:
-            continue
-        kind = " ".join(_visible(kind).split())
+        # Kind is vocabulary: "Independent" is the absence of
+        # a relationship, never a coverage configuration,
+        # and "Competing" is the competing kind (judge6b).
+        kind = _canon_word(rel.get("kind"))
         if not kind or len(kind) > 64:
             continue
         if kind == "independent":
             continue
-        pair = (_exact_str(rel.get("htf")),
-                _exact_str(rel.get("ltf")))
-        if pair[0] not in _TF_ORDER or pair[1] not in _TF_ORDER \
+        pair = (_canon_tf(rel.get("htf")),
+                _canon_tf(rel.get("ltf")))
+        if pair[0] is None or pair[1] is None \
                 or pair[0] == pair[1]:
             continue
         if pair in seen_pairs:
@@ -782,7 +805,7 @@ def configuration_covered(config: dict, live: list[dict]
     whose clocks trade across the pair (formed on the slower
     TF, entered/triggered on the faster)."""
     config = _dict(config)
-    kind = _exact_str(config.get("kind"))
+    kind = _canon_word(config.get("kind"))
     if kind not in ("tf", "relationship"):
         return False
     bias = _exact_f(config.get("bias"))
@@ -792,26 +815,29 @@ def configuration_covered(config: dict, live: list[dict]
         scenario = _dict(raw_scenario)
         if not scenario:
             continue
-        if "state" in scenario and _exact_str(
+        if "state" in scenario and _canon_word(
                 scenario.get("state")) not in _LIVE_STATES:
             continue  # a dead scenario proposes into nothing
         clocks = _dict(scenario.get("clocks"))
         if kind == "tf":
-            if _exact_str(config.get("tf")) not in (
-                    _exact_str(clocks.get("formation_tf")),
-                    _exact_str(clocks.get("trigger_tf"))):
+            if _canon_tf(config.get("tf")) is None or \
+                    _canon_tf(config.get("tf")) not in (
+                        _canon_tf(clocks.get("formation_tf")),
+                        _canon_tf(clocks.get("trigger_tf"))):
                 continue
             d = _exact_f(scenario.get("direction"))
             if bias == 0 or (d in (1.0, -1.0)
                              and int(d) == int(bias)):
                 return True
         else:
-            if _exact_str(clocks.get("formation_tf")) \
-                    != _exact_str(config.get("htf")):
+            if _canon_tf(clocks.get("formation_tf")) is None \
+                    or _canon_tf(clocks.get("formation_tf")) \
+                    != _canon_tf(config.get("htf")):
                 continue
-            if _exact_str(config.get("ltf")) in (
-                    _exact_str(clocks.get("entry_tf")),
-                    _exact_str(clocks.get("trigger_tf"))):
+            if _canon_tf(config.get("ltf")) is not None and \
+                    _canon_tf(config.get("ltf")) in (
+                        _canon_tf(clocks.get("entry_tf")),
+                        _canon_tf(clocks.get("trigger_tf"))):
                 return True
     return False
 
@@ -827,6 +853,48 @@ def _strength(config: dict, cycles: int) -> tuple:
                 config["key"])
     return (1, -cycles, -_TF_WEIGHT.get(config["tf"], 0),
             config["key"])
+
+
+def _cycle_identity(value):
+    """One cycle identity across respellings (judge6b):
+    1 / "1" / 1.0 / "sit-1" are one situation, and ISO
+    stamps naming one instant under different offsets are
+    one cycle — re-feeding it must not advance persistence.
+    A bool is no identity at all."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = _exact_f(value)
+        return ("num", num) if num is not None else None
+    text = _exact_str(value)
+    if text is None or not text.strip() or len(text) > 128:
+        return None
+    text = _visible(text).strip()
+    # ISO instant respellings.
+    stamp = text[:-1] + "+00:00" if text.endswith(
+        ("Z", "z")) else text
+    try:
+        from datetime import datetime, timezone
+        parsed = datetime.fromisoformat(stamp)
+    except ValueError:
+        parsed = None
+    if parsed is not None and ":" in text:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return ("instant",
+                parsed.astimezone(timezone.utc).isoformat())
+    canon = _identity_key(text)
+    if canon is None:
+        return None
+    for prefix in ("situation", "sit"):
+        if canon.startswith(prefix + "_"):
+            canon = canon[len(prefix) + 1:]
+            break
+    try:
+        num = float(canon)
+    except ValueError:
+        return ("word", canon)
+    return ("num", num) if math.isfinite(num) else ("word", canon)
 
 
 class CoverageTracker:
@@ -918,8 +986,8 @@ class CoverageTracker:
         # Re-feeding the same cycle (same ts + situation id)
         # is one observation, not persistence: it must not
         # advance the window toward a fabricated gap.
-        cycle_key = (_stamp_or_none(ts),
-                     _stamp_or_none(situation_id))
+        cycle_key = (_cycle_identity(ts),
+                     _cycle_identity(situation_id))
         if cycle_key == (None, None):
             # No readable cycle identity: persistence cannot
             # be proven, so the window never advances on
@@ -1060,7 +1128,10 @@ def evaluate_book(book, *, ts, situation_id=None,
     rels = _dict(rels)
     for key in sorted(rels, key=lambda k: _exact_str(k) or ""):
         rel = _dict(dict.get(rels, key))
-        if not rel or _exact_str(rel.get("kind")) != "competing":
+        if not rel or _canon_word(rel.get("kind")) != "competing":
+            # A respelled competing kind is still competing:
+            # it must never fall through to two lone takes
+            # (judge6b).
             continue
         a = by_id.get(_identity_key(rel.get("a")))
         b = by_id.get(_identity_key(rel.get("b")))
@@ -1091,8 +1162,11 @@ def evaluate_book(book, *, ts, situation_id=None,
                else "pairs_abstained"] += 1
     seen_lone: set = set()
     for scenario in live:
-        if _exact_str(scenario.get("state")) != "triggered":
+        if _canon_word(scenario.get("state")) != "triggered":
             continue
+        # A respelled triggered state is recorded (judged
+        # abstain on the exact state), never silently
+        # dropped from the book's account.
         sid = _sid_key(scenario)
         if sid is None or sid in paired_ids or sid in dup_ids \
                 or sid in seen_lone:

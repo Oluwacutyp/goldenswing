@@ -302,7 +302,12 @@ def test_go_verdict_sound_shapes_pass():
              "confidence": 0.75, "expected_r": 2.0,
              "confidence_basis": "read-share capped",
              "expected_r_basis": "geometric",
-             "market_state": {}, "structure": {},
+             "market_state": {},
+             "structure": {"reads": [
+                 {"name": "displacement", "direction": -1,
+                  "note": "x"},
+                 {"name": "htf_bias", "direction": -1,
+                  "note": "y"}]},
              "reason": "structure supports",
              "reason_category": 4}
         v.update(kw)
@@ -310,8 +315,9 @@ def test_go_verdict_sound_shapes_pass():
 
     jg._validate_go_verdict(verdict())
     jg._validate_go_verdict(verdict(
-        decision="abstain", direction=1, confidence=0.4,
+        decision="abstain", direction=-1, confidence=0.75,
         reason="not enough"))
     jg._validate_go_verdict(verdict(
         decision="abstain", direction=0, confidence=0.0,
-        expected_r=None, reason="invalid geometry"))
+        expected_r=None, reason="invalid geometry",
+        structure={"reads": []}))

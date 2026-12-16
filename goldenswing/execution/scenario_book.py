@@ -223,6 +223,22 @@ class ScenarioBookConfig:
     weaken_drop: float = DEFAULT_WEAKEN_DROP
     recover_band: float = DEFAULT_RECOVER_BAND
 
+    def __post_init__(self):
+        # Degenerate discipline knobs fall back to the
+        # measured defaults: weaken_drop=-1 weakened on any
+        # score, NaN recover_band never recovered (judge6c).
+        for name, default in (
+                ("weaken_drop", DEFAULT_WEAKEN_DROP),
+                ("recover_band", DEFAULT_RECOVER_BAND)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)) \
+                    or not math.isfinite(float(value)) \
+                    or not 0.0 <= float(value) <= 1.0:
+                object.__setattr__(self, name, float(default))
+            else:
+                object.__setattr__(self, name, float(value))
+
 
 def targets_as_prices(targets) -> list[float]:
     """Targets in any shape the producers emit, as a price list.
@@ -239,29 +255,54 @@ def targets_as_prices(targets) -> list[float]:
     there is corrupt data and raises, as before); a single
     number becomes one target; None/empty becomes [].
     """
+    def _one(raw):
+        # Exact numbers only: "102" string-coerced into a
+        # price, and a hostile __float__ could raise past
+        # TypeError/ValueError (judge6c).
+        if isinstance(raw, bool) \
+                or not isinstance(raw, (int, float)):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return value if math.isfinite(value) \
+            and 0 < value <= 1e7 else None
+
     if targets is None:
         return []
     if isinstance(targets, dict):
         prices = []
-        for raw in targets.values():
-            if isinstance(raw, bool) or raw is None:
-                continue
-            try:
-                prices.append(float(raw))
-            except (TypeError, ValueError):
-                continue
+        for raw in list(dict.values(targets))[:64]:
+            if isinstance(raw, bool) or raw is None \
+                    or isinstance(raw, (str, bytes)):
+                continue  # staged-table markers
+            value = _one(raw)
+            if value is None:
+                # A numeric corrupt rung (NaN/inf/huge) is
+                # not a marker: the gate must see it fail,
+                # never silently drop to the next rung.
+                raise ValueError("a target is not a price")
+            prices.append(value)
         return prices
     if isinstance(targets, (list, tuple)):
-        # Bool is not a price (True == 1.0); non-finite values
-        # ride through so the geometry gate sees the corrupt
-        # rung instead of reading "no target".
-        if any(isinstance(x, bool) for x in targets):
-            raise TypeError("a target is not a price")
-        return [float(x) for x in targets]
-    if isinstance(targets, bool) or isinstance(
-            targets, (str, bytes)):
+        if len(targets) > 64:
+            raise ValueError("a target is not a price")
+        out = []
+        for raw in targets:
+            if isinstance(raw, bool):
+                raise TypeError("a target is not a price")
+            value = _one(raw)
+            if value is None:
+                raise ValueError("a target is not a price")
+            out.append(value)
+        return out
+    if isinstance(targets, bool):
         raise TypeError("a target is not a price")
-    return [float(targets)]
+    value = _one(targets)
+    if value is None:
+        raise ValueError("a target is not a price")
+    return [value]
 
 
 def scenario_geometry_reason(*, entry, stop, targets,
@@ -280,13 +321,15 @@ def scenario_geometry_reason(*, entry, stop, targets,
     import math
 
     def _price(v):
-        if isinstance(v, (bool, str, bytes)):
+        if isinstance(v, bool) \
+                or not isinstance(v, (int, float)):
             return None
         try:
             out_v = float(v)
         except (TypeError, ValueError, OverflowError):
             return None
-        return out_v if math.isfinite(out_v) and out_v > 0 else None
+        return out_v if math.isfinite(out_v) \
+            and 0 < out_v <= 1e7 else None
 
     entry_f = _price(entry)
     stop_f = _price(stop)
@@ -297,8 +340,10 @@ def scenario_geometry_reason(*, entry, stop, targets,
             or direction not in (1, -1):
         return "direction is not +1/-1"
     d = int(direction)
-    if entry_f == stop_f:
-        return "stop equals entry (no risk distance)"
+    if abs(entry_f - stop_f) <= entry_f * 1e-5:
+        # Epsilon stop/target geometry is no geometry
+        # (judge6c: 1e-12 away read sane).
+        return "stop equals / epsilon-close to entry"
     if d > 0 and not stop_f < entry_f:
         return "stop is not below entry for a long"
     if d < 0 and not stop_f > entry_f:
@@ -312,10 +357,8 @@ def scenario_geometry_reason(*, entry, stop, targets,
     for target in prices:
         if not math.isfinite(target) or target <= 0:
             return "a target is not a finite positive price"
-        if d > 0 and not target > entry_f:
-            return "a target is not ahead of entry for a long"
-        if d < 0 and not target < entry_f:
-            return "a target is not ahead of entry for a short"
+        if (target - entry_f) * d <= entry_f * 1e-5:
+            return "a target is not ahead of entry"
     return None
 
 
@@ -327,22 +370,20 @@ def _span(scenario: dict) -> tuple[float, float] | None:
     or non-positive points are corrupt, never span endpoints:
     a NaN span compares False to everything and would mark
     every pair independent."""
-    geo = scenario.get("geometry")
+    geo = dict.get(scenario, "geometry")
     if not isinstance(geo, dict):
         return None
-    points = [geo.get("entry"), geo.get("stop")]
-    targets = geo.get("targets")
+    points = [dict.get(geo, "entry"), dict.get(geo, "stop")]
+    targets = dict.get(geo, "targets")
     if isinstance(targets, (list, tuple)):
-        points += list(targets)
+        points += list(targets[:64])
     vals = []
     for raw in points:
-        if raw is None or isinstance(raw, (bool, str, bytes)):
+        if isinstance(raw, bool) \
+                or not isinstance(raw, (int, float)):
             continue
-        try:
-            value = float(raw)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if math.isfinite(value) and value > 0:
+        value = float(raw)
+        if math.isfinite(value) and 0 < value <= 1e7:
             vals.append(value)
     if len(vals) < 2:
         return None
@@ -365,63 +406,82 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
     span_a, span_b = _span(a), _span(b)
     overlap = bool(span_a and span_b
                    and _spans_overlap(span_a, span_b))
-    geo_a = a.get("geometry") if isinstance(
-        a.get("geometry"), dict) else {}
-    geo_b = b.get("geometry") if isinstance(
-        b.get("geometry"), dict) else {}
-    zone_a, zone_b = geo_a.get("zone_id"), geo_b.get("zone_id")
-    shared_zone = bool(zone_a) and zone_a == zone_b
+    geo_a = dict.get(a, "geometry") if isinstance(
+        dict.get(a, "geometry"), dict) else {}
+    geo_b = dict.get(b, "geometry") if isinstance(
+        dict.get(b, "geometry"), dict) else {}
+    zone_a = dict.get(geo_a, "zone_id")
+    zone_b = dict.get(geo_b, "zone_id")
+    # Zone identity is an exact bounded string: 1 == True
+    # shared a zone neither scenario declared (judge6c).
+    shared_zone = isinstance(zone_a, str) and bool(zone_a.strip()) \
+        and zone_a == zone_b
     region = overlap or shared_zone
 
     def _dir(sc):
-        value = sc.get("direction")
-        if isinstance(value, bool):
-            return 0
-        return value if value in (1, -1) else 0
+        value = dict.get(sc, "direction")
+        if type(value) is int and value in (1, -1):
+            return value
+        return 0
+
+    def _id(sc, key):
+        value = dict.get(sc, key)
+        return value if isinstance(value, str) \
+            and value.strip() else None
 
     dir_a, dir_b = _dir(a), _dir(b)
+    horizon_a = dict.get(a, "horizon")
+    horizon_b = dict.get(b, "horizon")
+    horizon_a = horizon_a if isinstance(horizon_a, str) \
+        and horizon_a.strip() and len(horizon_a) <= 64 \
+        else None
+    horizon_b = horizon_b if isinstance(horizon_b, str) \
+        and horizon_b.strip() and len(horizon_b) <= 64 \
+        else None
     evidence = {
         "span_a": list(span_a) if span_a else None,
         "span_b": list(span_b) if span_b else None,
         "overlap": overlap,
         "shared_zone": shared_zone,
         "directions": [dir_a, dir_b],
-        "horizons": [a.get("horizon"), b.get("horizon")],
+        "horizons": [horizon_a, horizon_b],
     }
-    if a.get("scenario_id") != b.get("scenario_id") and (
-            a.get("parent_scenario_id") == b.get("scenario_id")
-            or b.get("parent_scenario_id")
-            == a.get("scenario_id")):
+    id_a, id_b = _id(a, "scenario_id"), _id(b, "scenario_id")
+    if id_a is not None and id_b is not None and id_a != id_b and (
+            _id(a, "parent_scenario_id") == id_b
+            or _id(b, "parent_scenario_id") == id_a):
         return "parent_child", evidence
     if dir_a and dir_b and dir_a == -dir_b:
         if not region:
             return "independent", evidence
-        if a.get("horizon") == b.get("horizon"):
+        if horizon_a is not None and horizon_a == horizon_b:
             return "competing", evidence
         return "conflicting", evidence
     if dir_a and dir_a == dir_b:
         if not region:
             return "independent", evidence
-        entry_b = geo_b.get("entry")
-        entry_a = geo_a.get("entry")
-        clocks_a = a.get("clocks") if isinstance(
-            a.get("clocks"), dict) else {}
-        clocks_b = b.get("clocks") if isinstance(
-            b.get("clocks"), dict) else {}
-        clock_a = clocks_a.get("formation_tf")
-        clock_b = clocks_b.get("formation_tf")
-        nested = False
-        try:
-            if span_a and entry_b is not None \
-                    and span_a[0] <= float(entry_b) <= span_a[1] \
-                    and clock_a != clock_b:
-                nested = True
-            if span_b and entry_a is not None \
-                    and span_b[0] <= float(entry_a) <= span_b[1] \
-                    and clock_a != clock_b:
-                nested = True
-        except (TypeError, ValueError):
-            nested = False
+        def _entry(geo):
+            value = dict.get(geo, "entry")
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return None
+            out = float(value)
+            return out if math.isfinite(out) and out > 0 else None
+
+        entry_b, entry_a = _entry(geo_b), _entry(geo_a)
+        clocks_a = dict.get(a, "clocks") if isinstance(
+            dict.get(a, "clocks"), dict) else {}
+        clocks_b = dict.get(b, "clocks") if isinstance(
+            dict.get(b, "clocks"), dict) else {}
+        clock_a = dict.get(clocks_a, "formation_tf")
+        clock_b = dict.get(clocks_b, "formation_tf")
+        nested = bool(
+            clock_a in _KNOWN_CLOCKS and clock_b in _KNOWN_CLOCKS
+            and clock_a != clock_b and (
+                (span_a and entry_b is not None
+                 and span_a[0] <= entry_b <= span_a[1])
+                or (span_b and entry_a is not None
+                    and span_b[0] <= entry_a <= span_b[1])))
         return ("nested" if nested else "aligned"), evidence
     return "independent", evidence
 
@@ -566,6 +626,37 @@ class ScenarioBook:
             if ticket is not None \
                     and _clean_ticket(ticket) is None:
                 gap(f"scenario {sid!r} ticket is corrupt")
+            # Forged standing/position/horizon restored as
+            # fact (judge6c: entered with no ticket, p=5,
+            # peak_p=99).
+            standing = sc.get("standing") or {}
+            for key in ("p", "peak_p"):
+                if standing.get(key) is not None \
+                        and _prob_or_none(standing.get(key)) \
+                        is None:
+                    gap(f"scenario {sid!r} standing {key} "
+                        "is corrupt")
+            if sc.get("state") in POSITION_STATES \
+                    and _clean_ticket(ticket) is None:
+                gap(f"scenario {sid!r} is a position with "
+                    "no broker ticket")
+            if sc.get("horizon") is not None and (
+                    not isinstance(sc.get("horizon"), str)
+                    or not sc["horizon"].strip()
+                    or len(sc["horizon"]) > 64):
+                gap(f"scenario {sid!r} horizon is corrupt")
+            if any(not (v in _KNOWN_CLOCKS or v is None)
+                   for v in (sc.get("clocks") or {}).values()):
+                gap(f"scenario {sid!r} clocks are corrupt")
+            score = sc.get("score")
+            if score is not None and (
+                    isinstance(score, bool)
+                    or not isinstance(score, (int, float))
+                    or not math.isfinite(float(score))
+                    or abs(float(score)) > 1000.0):
+                gap(f"scenario {sid!r} score is corrupt")
+            if type(sc.get("direction")) is not int:
+                gap(f"scenario {sid!r} direction is corrupt")
         tickets = [_clean_ticket(sc.get("ticket"))
                    for sc in scenarios.values()
                    if sc.get("ticket") is not None]
@@ -585,10 +676,20 @@ class ScenarioBook:
         if set(closed_ids) & set(scenarios):
             gap("a scenario is both live and closed")
         relationships = state.get("relationships")
-        if not isinstance(relationships, dict) or any(
-                not isinstance(v, dict) for v in
-                relationships.values()):
+        if not isinstance(relationships, dict) \
+                or len(relationships) > 100000 or any(
+                    not isinstance(v, dict)
+                    or v.get("a") not in scenarios
+                    or v.get("b") not in scenarios
+                    or v.get("a") == v.get("b")
+                    or v.get("kind") not in (
+                        "parent_child", "competing",
+                        "conflicting", "nested", "aligned",
+                        "independent")
+                    for v in relationships.values()):
             gap("'relationships' is not a mapping of records")
+        if len(scenarios) > 10000:
+            gap("'scenarios' is oversized")
     def restore(self, state: dict) -> dict:
         """Rebuild the book from a validated snapshot.  A
         closed scenario restores as HISTORY — it never comes
@@ -1035,9 +1136,69 @@ class ScenarioBook:
                 f"{initial_state!r}")
         if not isinstance(geometry, dict):
             raise TypeError("geometry is not a mapping")
+        # Identity vocabulary is exact (judge6c): direction
+        # True stored as long, family=123 / horizon=["x"] /
+        # clocks ZZZ / terms="close beyond" (iterated into
+        # per-character terms) all reached the book.
+        if type(direction) is not int \
+                or direction not in (1, -1):
+            raise ValueError("direction is not exactly +/-1")
+        if not isinstance(family, str) \
+                or not family.strip() or len(family) > 128:
+            raise ValueError("family is not a bounded name")
+        if route is not None and (not isinstance(route, str)
+                                  or len(route) > 128):
+            raise ValueError("route is not a bounded name")
+        if not isinstance(horizon, str) \
+                or not horizon.strip() or len(horizon) > 64:
+            raise ValueError("horizon is not a bounded name")
+        if not isinstance(authority, str) \
+                or not authority.strip() \
+                or len(authority) > 64:
+            raise ValueError("authority is not a bounded name")
+        if not isinstance(clocks, dict) or any(
+                k not in ("context_tf", "formation_tf",
+                          "refinement_tf", "trigger_tf",
+                          "entry_tf", "management_tf",
+                          "invalidation_tf")
+                or not (v in _KNOWN_CLOCKS
+                        or (k == "refinement_tf" and v is None))
+                for k, v in dict.items(clocks)):
+            raise ValueError("clocks are not known clock roles")
+        if not isinstance(invalidation_terms, (list, tuple)) \
+                or len(invalidation_terms) > 32 or any(
+                    not isinstance(term, str)
+                    or len(term) > 500
+                    for term in invalidation_terms):
+            raise TypeError(
+                "invalidation_terms is not a list of terms")
+        if initial_state in POSITION_STATES:
+            # A position is minted by a broker ticket / fill,
+            # never by proposal.
+            raise ValueError(
+                "initial_state cannot be a position state")
+        zone_id = dict.get(geometry, "zone_id")
+        if zone_id is not None and (
+                not isinstance(zone_id, str)
+                or len(zone_id) > 256):
+            raise ValueError("zone_id is not a bounded name")
+        if extras is not None and not isinstance(extras, dict):
+            raise TypeError("extras is not a mapping")
+
+        def _extra_key(k) -> bool:
+            if not isinstance(k, str) or not k.strip() \
+                    or len(k) > 128:
+                return False
+            # Respelled reserved keys ("state ", "State",
+            # zero-width) rode beside the real field.
+            canon = "".join(
+                c for c in k.strip().lower()
+                if c not in "\u200b\u200c\u200d\ufeff")
+            return canon not in _RESERVED_SCENARIO_KEYS
+
         clean_extras = {
-            k: v for k, v in (extras or {}).items()
-            if k not in _RESERVED_SCENARIO_KEYS}
+            k: v for k, v in dict.items(extras or {})
+            if _extra_key(k)}
         existing = self.scenarios.get(scenario_id)
         if existing is not None:
             changed = False
@@ -1176,13 +1337,31 @@ class ScenarioBook:
                 and to_state is not None \
                 and to_state not in POSITION_STATES:
             return []
+        # Forward only, and a position state is minted by a
+        # broker ticket / lifecycle fill — never by a sync
+        # claiming "managing" with no ticket (judge6c:
+        # proposed -> managing, triggered -> armed both
+        # landed).
+        _order = {name: i for i, name in enumerate(
+            SCENARIO_STATES)}
+        if to_state is not None:
+            if to_state in POSITION_STATES \
+                    and scenario["state"] not in POSITION_STATES:
+                return []
+            if _order.get(to_state, -1) \
+                    < _order.get(scenario["state"], 99):
+                return []
         records: list[dict] = []
         if geometry_patch:
             if not isinstance(geometry_patch, dict):
                 return []
-            patch = {k: v for k, v in geometry_patch.items()
+            patch = {k: v for k, v in dict.items(geometry_patch)
                      if k in ("entry", "stop", "targets",
                               "zone_id")}
+            if "zone_id" in patch and patch["zone_id"] is not None \
+                    and (not isinstance(patch["zone_id"], str)
+                         or len(patch["zone_id"]) > 256):
+                return []
             if scenario["state"] in POSITION_STATES:
                 current = scenario.get("geometry") or {}
                 if any(k in patch and patch[k] != current.get(k)
@@ -1312,20 +1491,51 @@ class ScenarioBook:
         scenario = self.scenarios.get(scenario_id)
         if scenario is None:
             return []
+        # Validate everything before mutating anything: a
+        # junk groups_against returned [] AFTER s1/groups_for
+        # had already landed (judge6c partial mutation).
+        def _groups(raw):
+            if raw is None:
+                return None
+            if not isinstance(raw, (list, tuple)) \
+                    or len(raw) > 256:
+                return False
+            out, seen = [], set()
+            for g in raw:
+                if not isinstance(g, str) or not g.strip() \
+                        or len(g) > 256:
+                    continue
+                # One identity per correlation group:
+                # respellings are one vote, first spelling
+                # displayed (the summary's rule, at intake).
+                key = "_".join(
+                    "".join(c for c in g.strip().lower()
+                            if c not in
+                            "\u200b\u200c\u200d\ufeff")
+                    .replace("-", " ").split())
+                if key and key not in seen:
+                    seen.add(key)
+                    out.append(g.strip())
+            return out
+
+        clean_for = _groups(groups_for)
+        clean_against = _groups(groups_against)
+        if clean_for is False or clean_against is False:
+            return []
+        # A group cannot fund both sides of one scenario.
+        if clean_for is not None and clean_against is not None:
+            for_keys = {"_".join(g.lower().replace("-", " ")
+                                 .split()) for g in clean_for}
+            clean_against = [
+                g for g in clean_against
+                if "_".join(g.lower().replace("-", " ")
+                            .split()) not in for_keys]
         if s1 is not None:
             scenario["s1"] = copy.deepcopy(s1)
-        if groups_for is not None:
-            if not isinstance(groups_for, (list, tuple)):
-                return []
-            scenario["evidence_groups"] = [
-                g for g in groups_for
-                if isinstance(g, str) and g.strip()]
-        if groups_against is not None:
-            if not isinstance(groups_against, (list, tuple)):
-                return []
-            scenario["counter_evidence_groups"] = [
-                g for g in groups_against
-                if isinstance(g, str) and g.strip()]
+        if clean_for is not None:
+            scenario["evidence_groups"] = clean_for
+        if clean_against is not None:
+            scenario["counter_evidence_groups"] = clean_against
         self._bump(scenario, ts, "judgment_noted",
                    "S1 verdict + evidence groups attached from "
                    "the funnel tap")
