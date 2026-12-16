@@ -1578,9 +1578,34 @@ class TickManager:
                                  volume=layer.volume, sl=layer.sl,
                                  alert_id=layer.alert_id,
                                  playbook=layer.playbook))
-            else:
-                out.append(layer)
+            # Order5c: a non-Layer entry is a corrupt book, not a
+            # leg — returning it shared let callers mutate/trim
+            # volume nobody booked.  It reads absent; the volume
+            # sum checks downstream name the disagreement.
         return out
+
+    @staticmethod
+    def _layer_book_sum(st: _TickState) -> float | None:
+        """Sum of layer volumes, or None when the book is corrupt
+        (order5c): non-Layer legs, junk entry/stop/volume, or a
+        zero-volume added leg.  The base leg may sit at zero
+        after banking; added legs may not."""
+        if not isinstance(st.layers, list) or not st.layers:
+            return None
+        total = 0.0
+        for i, layer in enumerate(st.layers):
+            if not isinstance(layer, Layer) \
+                    or _price(layer.entry) is None \
+                    or _price(layer.sl) is None \
+                    or not isinstance(layer.alert_id, str) \
+                    or not isinstance(layer.playbook, str):
+                return None
+            vol = _fin(layer.volume)
+            if vol is None or vol < 0 or vol > _VOLUME_MAX \
+                    or (i > 0 and vol <= 0):
+                return None
+            total += vol
+        return total if math.isfinite(total) else None
 
     @staticmethod
     def _reduce_layers(st: _TickState, volume: float) -> None:
@@ -1591,7 +1616,16 @@ class TickManager:
         anchor) shrinks last.  Sum of layers tracks pos.volume."""
         if not isinstance(st.layers, list):
             return
-        left = volume
+        # Order5c: junk cut volume never wipes the book — NaN
+        # made min(vol, NaN) return vol for every leg, True cut
+        # a full lot, a string raised.  The cut is also capped
+        # at the book itself.
+        left = _pos_fin(volume)
+        if left is None:
+            return
+        book = TickManager._layer_book_sum(st)
+        if book is not None:
+            left = min(left, book)
         for layer in reversed(st.layers):
             if left <= 0:
                 break
@@ -1620,9 +1654,12 @@ class TickManager:
         d = _direction(st.pos.direction) if st is not None else None
         current = _pos_fin(st.pos.volume) if st is not None else None
         orig = _pos_fin(st.pos.orig_volume) if st is not None else None
+        book = self._layer_book_sum(st) if st is not None else None
         if st is None or _is_true(st.pos.closed) or None in (ent, vol, stop) \
                 or d is None or current is None or orig is None \
-                or not isinstance(st.layers, list) \
+                or book is None \
+                or abs(book - current) > 1e-6 \
+                or current > orig + 1e-6 \
                 or d * (ent - stop) <= ent * _EPS_REL \
                 or d * (ent - stop) > ent * _STOP_DIST_MAX_REL \
                 or current + vol > _VOLUME_MAX \
@@ -1632,16 +1669,22 @@ class TickManager:
             # Degenerate layer (negative/NaN volume poisoned the
             # tracked volume; wrong-side SL layer-stopped on the
             # next tick; overflow to inf volume made on_tick
-            # return [] through the stop) never joins.
+            # return [] through the stop) never joins.  Order5c:
+            # neither does a layer onto a corrupt book — a NaN
+            # base volume or a book sum disagreeing with the
+            # tracked volume buried the disagreement under new
+            # risk.
             return None
-        alert = alert_id if isinstance(alert_id, str) else ""
+        alert = alert_id.strip() if isinstance(alert_id, str) else ""
         if alert:
             # Dedupe by alert id (order4c): re-booking the same
             # layer fill doubled volume.  Added layers only —
             # a layer may legitimately share the base alert id.
+            # Whitespace variants are the same identity (order5c).
             for existing in st.layers[1:]:
                 if isinstance(existing, Layer) \
-                        and existing.alert_id == alert:
+                        and isinstance(existing.alert_id, str) \
+                        and existing.alert_id.strip() == alert:
                     return existing
         layer = Layer(entry=ent, volume=vol, sl=stop,
                       alert_id=alert,
@@ -1663,9 +1706,21 @@ class TickManager:
                 or len(st.layers) <= 1:
             return None
         top = st.layers[-1]
-        vol = _pos_fin(getattr(top, "volume", None))
-        lvl = _pos_fin(getattr(top, "sl", None))
-        if vol is None or lvl is None:
+        vol = _volume(getattr(top, "volume", None)) \
+            if isinstance(top, Layer) else None
+        lvl = _price(getattr(top, "sl", None))
+        current = _pos_fin(st.pos.volume)
+        orig = _pos_fin(st.pos.orig_volume)
+        book = self._layer_book_sum(st)
+        if vol is None or lvl is None or current is None \
+                or orig is None or book is None \
+                or abs(book - current) > 1e-6 \
+                or vol >= current or vol > orig:
+            # Order5c: a mutated top volume (50 lots on a
+            # 1.5-lot position, or exactly the whole position)
+            # trimmed the base away with the layer.  Trim is
+            # the top leg only, strictly inside the position,
+            # on a book that sums to the tracked volume.
             return None
         return TickAction("trim", level=lvl, volume=vol,
                           reason="trim")
@@ -2317,26 +2372,33 @@ class TickManager:
             # Drop the layer whose SL was crossed (match on volume —
             # a layer is uniquely identified by (volume, sl) within
             # a position; the base layer is never emitted here).
-            act_vol = _pos_fin(getattr(action, "volume", None))
+            act_vol = _volume(getattr(action, "volume", None))
             act_level = getattr(action, "level", None)
             current = _pos_fin(pos.volume)
+            book = self._layer_book_sum(st)
             if act_vol is None or current is None \
+                    or book is None \
+                    or abs(book - current) > 1e-6 \
+                    or act_vol >= current \
                     or (act_level is not None
-                        and _pos_fin(act_level) is None) \
+                        and _price(act_level) is None) \
                     or not isinstance(st.layers, list):
                 return
             matched_index = None
             matched_vol = None
             for i, layer in enumerate(st.layers[1:], start=1):
-                layer_vol = _pos_fin(getattr(layer, "volume", None))
-                layer_sl = _pos_fin(getattr(layer, "sl", None))
+                layer_vol = _volume(getattr(layer, "volume", None)) \
+                    if isinstance(layer, Layer) else None
+                layer_sl = _price(getattr(layer, "sl", None))
                 if layer_vol == act_vol and (
                         act_level is None or layer_sl == act_level):
                     matched_index, matched_vol = i, layer_vol
                     break
-            if matched_index is None:
+            if matched_index is None or matched_vol >= current:
                 # No such layer: booking the volume anyway shrank
-                # the position on a forged/stale action.
+                # the position on a forged/stale action.  A leg
+                # at/above the whole position never pops either
+                # (order5c: the base rides).
                 return
             st.layers.pop(matched_index)
             pos.volume = max(0.0, current - matched_vol)
@@ -2347,17 +2409,25 @@ class TickManager:
             # and book ITS volume, never the action's claim.
             if not isinstance(st.layers, list) or len(st.layers) <= 1:
                 return
-            top_vol = _pos_fin(getattr(st.layers[-1], "volume", None))
-            top_sl = _pos_fin(getattr(st.layers[-1], "sl", None))
+            top_vol = _volume(getattr(st.layers[-1], "volume", None)) \
+                if isinstance(st.layers[-1], Layer) else None
+            top_sl = _price(getattr(st.layers[-1], "sl", None))
             current = _pos_fin(pos.volume)
-            act_vol = _pos_fin(getattr(action, "volume", None))
+            act_vol = _volume(getattr(action, "volume", None))
             act_level = getattr(action, "level", None)
-            if top_vol is None or current is None \
-                    or (act_vol is not None and act_vol != top_vol) \
+            book = self._layer_book_sum(st)
+            if top_vol is None or top_sl is None \
+                    or current is None or act_vol is None \
+                    or book is None \
+                    or abs(book - current) > 1e-6 \
+                    or top_vol >= current \
+                    or act_vol != top_vol \
                     or (act_level is not None
-                        and _pos_fin(act_level) != top_sl):
+                        and _price(act_level) != top_sl):
                 # Stale/re-applied trim for a layer already
                 # popped: never pop the next layer instead.
+                # Order5c: a top leg at/above the whole position
+                # never pops — trim cannot close the base.
                 return
             st.layers.pop()
             pos.volume = max(0.0, current - top_vol)

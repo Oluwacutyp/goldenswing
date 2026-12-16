@@ -677,6 +677,42 @@ class RiskPool:
         self._layers[key] = layer
         return True
 
+    def book_filled(self, layer_id: str, lots, entry, stop,
+                    direction, spec) -> bool:
+        """Book an already-FILLED layer regardless of ceiling
+        (order5c).  Same validation as ``authorize``; the budget
+        does NOT widen — consumption may exceed it (headroom 0)
+        until stops roll, so a breakeven refund cannot re-spend
+        a permanently raised envelope.  Duplicate keys refuse:
+        the caller books duplicates under a unique key."""
+        try:
+            key = str(layer_id)
+            if key in self._layers:
+                return False
+        except Exception:  # noqa: BLE001 - unreadable id/container
+            return False
+        if isinstance(direction, bool) \
+                or type(direction).__name__ == "bool_" \
+                or direction not in (1, -1):
+            return False
+        try:
+            lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
+            tick_size, tick_value = D(spec.tick_size), \
+                D(spec.tick_value)
+        except Exception:  # noqa: BLE001 - unreadable layer
+            return False
+        if lots_d <= 0 or entry_d <= 0 or stop_d <= 0 \
+                or tick_size <= 0 or tick_value <= 0:
+            return False
+        layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
+                           direction=int(direction),
+                           tick_size=tick_size,
+                           tick_value=tick_value,
+                           accounted=Decimal(0))
+        layer.accounted = layer.raw_risk()
+        self._layers[key] = layer
+        return True
+
     def move_stop(self, layer_id: str, new_stop) -> Decimal:
         """Roll a layer's stop; returns the consumption refunded
         (net of the friction reserve).  Tightening only — a stop
@@ -727,6 +763,41 @@ class RiskPool:
         layer.accounted = max(
             new_risk, new_risk + friction * (old - new_risk))
         return old - layer.accounted
+
+    def book_external_stop(self, layer_id: str, new_stop) -> Decimal:
+        """Book a broker stop the ENGINE did not move (order5c).
+
+        ``move_stop`` is tightening-only for engine moves, but an
+        owner/broker-side widening is reality: ignoring it kept
+        the old tight consumption and minted layer headroom
+        against a wider real stop.  This books the widened raw
+        risk (budget unchanged, headroom falls); a tightening
+        external move delegates to ``move_stop`` so the friction
+        reserve still applies.  Geometry is enveloped: a stop
+        more than 50% of entry away on either side is corrupt,
+        never a full refund (short stop=1 / long stop=1e308
+        released the whole pool)."""
+        layer = self._layers[str(layer_id)]
+        new_stop_d = D(new_stop)
+        entry = D(layer.entry)
+        if new_stop_d <= 0 or entry <= 0 \
+                or abs(entry - new_stop_d) > entry / 2:
+            raise ValueError(
+                f"implausible external stop for layer {layer_id}: "
+                f"{new_stop}")
+        old_raw = layer.raw_risk()
+        old_stop = layer.stop
+        layer.stop = new_stop_d
+        try:
+            new_risk = layer.raw_risk()
+        except ValueError:
+            layer.stop = old_stop
+            raise
+        if new_risk <= old_raw:
+            layer.stop = old_stop
+            return self.move_stop(layer_id, new_stop)
+        layer.accounted = new_risk
+        return old_raw - new_risk
 
     def remove(self, layer_id: str) -> Decimal:
         """Close out a layer; returns the consumption released."""

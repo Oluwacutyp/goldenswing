@@ -51,8 +51,12 @@ def test_pool_present_layer_unchanged(tmp_path):
     assert runner.tick_manager.layers(101)[1].volume == \
         pytest.approx(0.08)
     assert "healed missing pool" not in _notes(runner)
-    # Base $1250 + layer $100 booked in the one ledger.
-    assert float(pool.consumption()) == pytest.approx(1350.0)
+    # PREMISE CORRECTION (order5c): base $1250 + layer $100
+    # booked in the one ledger, then the breakeven roll refunds
+    # the base leg net of friction ($1250 -> $62.5) — the pool
+    # sync previously missed the base key (pos alert_id "" vs
+    # pool key "MT5-base-1") and silently never refunded.
+    assert float(pool.consumption()) == pytest.approx(162.5)
 
 
 def test_pool_absent_heals_from_tracked_layers(tmp_path):

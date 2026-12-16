@@ -20,7 +20,46 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 import math
+import operator
 from typing import Any
+
+
+def _strict_int(value) -> int | None:
+    """Exact integer or None: bool/str/float counts are corrupt
+    shapes, never coerced (True was one layer, 1.5 layers passed
+    the ceiling, NaN crashed the decision)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return operator.index(value)
+    except TypeError:
+        return None
+
+
+def _strict_num(value) -> float | None:
+    """Finite float or None: bool/str/NaN/inf are absent, never
+    coerced (parent_r=True read as +1R, a string budget parsed)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _strict_id(value) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def _strict_mode(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    mode = value.strip().lower()
+    return mode if mode in {"pyramid", "same_setup"} else None
 
 
 @dataclass(frozen=True)
@@ -30,22 +69,35 @@ class StackingConfig:
     same_setup_min_parent_r: float = 0.0
 
     def __post_init__(self) -> None:
-        if not 1 <= int(self.max_layers) <= 3:
+        # Degenerate thresholds fail at construction (order5c):
+        # NaN < 0 is False, so a NaN pyramid threshold passed and
+        # then parent_r < NaN was False for a LOSING parent.
+        max_layers = _strict_int(self.max_layers)
+        if max_layers is None or not 1 <= max_layers <= 3:
             raise ValueError("max_layers must be between 1 and 3")
-        if self.pyramid_min_favourable_r < 0:
-            raise ValueError("pyramid threshold must be non-negative")
-        if self.same_setup_min_parent_r < 0:
-            raise ValueError("same-setup threshold must not permit adding into a loss")
+        pyramid = _strict_num(self.pyramid_min_favourable_r)
+        if pyramid is None or not 0 <= pyramid <= 100:
+            raise ValueError(
+                "pyramid threshold must be finite and non-negative")
+        same = _strict_num(self.same_setup_min_parent_r)
+        if same is None or not 0 <= same <= 100:
+            raise ValueError(
+                "same-setup threshold must be finite and must not "
+                "permit adding into a loss")
 
 
 def child_entry_id(parent_setup_id: str, mode: str,
                    trigger_id: str) -> str:
     """Stable child identity; never depends on scan time or process ID."""
-    if not str(parent_setup_id).strip() or not str(trigger_id).strip():
+    parent = _strict_id(parent_setup_id)
+    trigger = _strict_id(trigger_id)
+    clean_mode = _strict_mode(mode)
+    if parent is None or trigger is None:
         raise ValueError("parent_setup_id and trigger_id are required")
-    if mode not in {"pyramid", "same_setup"}:
+    if clean_mode is None:
         raise ValueError("mode must be 'pyramid' or 'same_setup'")
-    digest = sha256(f"{parent_setup_id}|{mode}|{trigger_id}".encode()).hexdigest()[:28]
+    digest = sha256(
+        f"{parent}|{clean_mode}|{trigger}".encode()).hexdigest()[:28]
     return f"hl-{digest}"
 
 
@@ -66,24 +118,72 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
     `existing_worst_case_risk_money` and `proposed_worst_case_risk_money`
     must use broker-normalized stop prices and correct contract/volume specs.
     `risk_budget_money` is the parent setup's shared total risk budget.
+
+    Degenerate inputs refuse with a reason code, never raise and
+    never coerce (order5c): a junk mode crashed the gate, "false"
+    flags read truthy, None ids stringified into identities, and
+    string/bool money parsed as real risk.
     """
-    cfg = config or StackingConfig(max_layers=max_layers)
-    mode = str(mode).strip().lower()
-    stable_child_id = child_entry_id(parent_setup_id, mode, trigger_id)
+    parent_id = _strict_id(parent_setup_id)
+    trigger = _strict_id(trigger_id)
+    clean_mode = _strict_mode(mode)
+    stable_child_id = None
+    if parent_id is not None and trigger is not None \
+            and clean_mode is not None:
+        stable_child_id = child_entry_id(
+            parent_id, clean_mode, trigger)
 
     def no(code: str, reason: str) -> dict[str, Any]:
         return {"eligible": False, "reason_code": code, "reason": reason,
-                "parent_setup_id": parent_setup_id,
-                "child_entry_id": stable_child_id, "mode": mode,
+                "parent_setup_id": parent_id,
+                "child_entry_id": stable_child_id,
+                "mode": clean_mode,
                 "execution_authority": "research_policy_only"}
 
-    if mode not in {"pyramid", "same_setup"}:
-        return no("stack.mode_unknown", "unsupported stacking mode")
+    if parent_id is None or trigger is None or clean_mode is None:
+        return no("stack.input_invalid",
+                  "parent/trigger identity or stacking mode is invalid")
+    # Config re-validated at use: a frozen dataclass mutated
+    # after construction (or a duck-typed stand-in) must not
+    # smuggle a NaN threshold or a fourth layer past the gate.
+    if config is None:
+        cfg_max = _strict_int(max_layers)
+        if cfg_max is None:
+            return no("stack.input_invalid",
+                      "max_layers is not an integer layer ceiling")
+        cfg = StackingConfig(max_layers=min(max(cfg_max, 1), 3))
+    else:
+        cfg = config
+        cfg_max = _strict_int(getattr(cfg, "max_layers", None))
+        cfg_pyramid = _strict_num(
+            getattr(cfg, "pyramid_min_favourable_r", None))
+        cfg_same = _strict_num(
+            getattr(cfg, "same_setup_min_parent_r", None))
+        if cfg_max is None or not 1 <= cfg_max <= 3 \
+                or cfg_pyramid is None \
+                or not 0 <= cfg_pyramid <= 100 \
+                or cfg_same is None \
+                or not 0 <= cfg_same <= 100:
+            return no("stack.input_invalid",
+                      "stacking config is degenerate")
+    active = _strict_int(active_layers)
+    ceiling_arg = _strict_int(max_layers)
+    if active is None or ceiling_arg is None:
+        return no("stack.input_invalid",
+                  "layer counts are not integers")
+    flags = (parent_open, parent_thesis_valid, trigger_fresh,
+             trigger_independent, trigger_already_used,
+             broker_stop_verified)
+    if any(not isinstance(flag, bool) for flag in flags):
+        return no("stack.input_invalid",
+                  "stacking flags are not booleans")
     if not parent_open:
         return no("stack.parent_not_open", "additional layers require an open parent position")
     if not parent_thesis_valid:
         return no("stack.parent_invalid", "parent setup is invalid or expired")
-    if parent_direction not in (-1, 1) or trigger_direction != parent_direction:
+    parent_dir = _strict_int(parent_direction)
+    trigger_dir = _strict_int(trigger_direction)
+    if parent_dir not in (-1, 1) or trigger_dir != parent_dir:
         return no("stack.direction_mismatch", "layer direction does not match parent thesis")
     if not trigger_fresh:
         return no("stack.trigger_stale", "layer trigger is not fresh")
@@ -91,42 +191,48 @@ def evaluate_layer_add(*, parent_setup_id: str, mode: str,
         return no("stack.correlated_trigger", "trigger duplicates evidence already used by the parent")
     if trigger_already_used:
         return no("stack.trigger_duplicate", "this child trigger has already been consumed")
-    if active_layers >= min(int(max_layers), cfg.max_layers):
+    effective_max = min(ceiling_arg, cfg_max)
+    if effective_max < 1 or active >= effective_max:
         return no("stack.layer_limit", "configured maximum layer count reached")
-    if active_layers < 1:
+    if active < 1:
         return no("stack.layer_state_invalid", "parent layer count is inconsistent")
     if not broker_stop_verified:
         return no("stack.stop_unverified", "broker-normalized protective stop is not verified")
-    if parent_unrealized_r is None or not math.isfinite(float(parent_unrealized_r)):
+    unreal_r = _strict_num(parent_unrealized_r)
+    if unreal_r is None:
         return no("stack.parent_pnl_unknown", "parent mark-to-market in R is unavailable")
-    threshold = (cfg.pyramid_min_favourable_r if mode == "pyramid"
+    threshold = (cfg.pyramid_min_favourable_r
+                 if clean_mode == "pyramid"
                  else cfg.same_setup_min_parent_r)
-    if float(parent_unrealized_r) < threshold:
-        code = "stack.not_favourable_enough" if mode == "pyramid" else "stack.averaging_down_refused"
+    threshold = _strict_num(threshold)
+    if threshold is None or unreal_r < threshold:
+        code = "stack.not_favourable_enough" if clean_mode == "pyramid" else "stack.averaging_down_refused"
         reason = (f"pyramid requires parent >= {threshold:.2f}R favourable progress"
-                  if mode == "pyramid" else
+                  if clean_mode == "pyramid" and threshold is not None else
                   "same-setup adds are refused while the parent position is losing")
         return no(code, reason)
 
     risk_values = (risk_budget_money, existing_worst_case_risk_money,
                    proposed_worst_case_risk_money)
-    if any(v is None or not math.isfinite(float(v)) for v in risk_values):
+    parsed = tuple(_strict_num(v) for v in risk_values)
+    if any(v is None for v in parsed):
         return no("stack.risk_unknown", "shared budget or normalized stop-risk is unknown")
-    budget, existing, proposed = (float(v) for v in risk_values)
+    budget, existing, proposed = parsed
     if budget <= 0 or existing < 0 or proposed <= 0:
         return no("stack.risk_invalid", "risk budget must be positive and layer risks valid")
     combined = existing + proposed
-    if combined > budget + max(1e-8, budget * 1e-9):
+    if not math.isfinite(combined) \
+            or combined > budget + max(1e-8, budget * 1e-9):
         return no("stack.parent_budget_exceeded",
                   f"combined worst-case risk {combined:.2f} exceeds shared budget {budget:.2f}")
 
     return {
         "eligible": True, "reason_code": "stack.layer_eligible",
         "reason": "fresh independent same-direction trigger fits parent risk budget",
-        "parent_setup_id": parent_setup_id, "child_entry_id": stable_child_id,
-        "mode": mode, "active_layers_before": int(active_layers),
-        "active_layers_after": int(active_layers) + 1,
-        "max_layers": min(int(max_layers), cfg.max_layers),
+        "parent_setup_id": parent_id, "child_entry_id": stable_child_id,
+        "mode": clean_mode, "active_layers_before": active,
+        "active_layers_after": active + 1,
+        "max_layers": effective_max,
         "existing_worst_case_risk_money": round(existing, 2),
         "proposed_worst_case_risk_money": round(proposed, 2),
         "combined_worst_case_risk_money": round(combined, 2),
