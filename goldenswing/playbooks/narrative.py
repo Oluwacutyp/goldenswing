@@ -62,6 +62,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.narrative import ENTRY, NarrativeState, advance, chain_check
 from .base import Candidate, EngineContext, Playbook
+from .signal_sanity import signal_sane
 
 MIN_CHAIN_SCORE = 60.0
 
@@ -559,6 +560,16 @@ class NarrativePlaybook(Playbook):
     session_scope = "any"
     hunting_ground = HuntingGround()
 
+
+    def check_live_signal(self, signal, ctx: EngineContext,
+                          context: dict | None = None
+                          ) -> tuple[bool, str]:
+        # No fact gate of its own: the signal must still be a
+        # tradable shape (exact direction/bar, invalidation on
+        # the loss side, targets ahead) — a scanner regression
+        # minting wrong-side geometry dies here, not at the desk.
+        return signal_sane(signal, ctx)
+
     def __init__(self) -> None:
         # Multi-TF stack threaded by the runner (set_stack_frames);
         # None = nothing threaded, degraded refusal stands.
@@ -625,9 +636,20 @@ class NarrativePlaybook(Playbook):
         return episodes
 
     def live_signal(self, states: list, t: int, df=None) -> list:
+        # Closed bar t only: the chain reads frames truncated to
+        # df.index[t] — never the full frame's future bars, and
+        # never a last-bar signal stamped for an earlier t.
         if not isinstance(df, pd.DataFrame) or len(df) == 0:
             return []
-        frames = _frames_from(df, threaded=self._threaded())
+        if isinstance(t, bool) or not isinstance(t, int) \
+                or t < 0 or t >= len(df):
+            return []
+        ts = df.index[t]
+        if not isinstance(ts, pd.Timestamp) or pd.isna(ts):
+            return []
+        frames = _causal_frames(
+            _frames_from(df.iloc[:t + 1],
+                         threaded=self._threaded()), ts)
         if _is_degraded(frames=frames):
             return []
         state = self._chain_state(frames)
@@ -638,7 +660,7 @@ class NarrativePlaybook(Playbook):
         entry_frame = _entry_frame(frames)
         if entry_frame is None:
             return []
-        sig = _signal_from_state(state, entry_frame)
+        sig = _signal_from_state(state, entry_frame, index=t)
         if sig is None:
             return []
         return [sig]

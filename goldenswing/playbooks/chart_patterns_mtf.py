@@ -37,10 +37,13 @@ diamond, rounding bottom, bump-and-run, harmonics
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
 from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.base import sound_ohlc_frame
 from goldenswing.playbooks.market_maker import DUR
 from goldenswing.playbooks.owner_method import direction_series, swings
 from goldenswing.playbooks.strategy_breadth import _pattern_arrays
@@ -54,19 +57,61 @@ BIAS_TF = {"M5": "M15", "M15": "H1", "H1": "H4", "H4": "D1",
 PATTERN_TFS = ("M5", "M15", "H1", "H4", "D1")
 
 
+def _exact_dir(value) -> int:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
+def _finite_pos(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and out > 0 else None
+
+
+def _frame_ok(df, tf: str) -> bool:
+    """Sound OHLC + time + median spacing actually ``tf``:
+    a D1 frame threaded as the H1 bias frame reads forming
+    daily bars as closed (lookahead, play5b audit)."""
+    if tf not in DUR or not sound_ohlc_frame(df) or len(df) < 3 \
+            or "time" not in df:
+        return False
+    times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)) \
+        if not pd.api.types.is_datetime64_any_dtype(df["time"]) \
+        else pd.DatetimeIndex(df["time"])
+    if times.hasnans or not times.is_monotonic_increasing \
+            or times.has_duplicates:
+        return False
+    diffs = np.diff(times.asi8) / 60e9
+    want = float(DUR[tf])
+    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
+                and diffs.min() >= 0.5 * want)
+
+
 def _line(j0, p0, j1, p1, x):
     return p0 + (p1 - p0) * (x - j0) / max(j1 - j0, 1)
 
 
 def bias_series(df, tf, bias_df):
-    """direction_series of bias_df asof each df bar close."""
+    """direction_series of bias_df asof each df bar close.
+    Mislabelled spacing or a stale (dead-feed) bias bar reads
+    NaN — no bias vote, never an ancient one."""
+    if tf not in BIAS_TF or not _frame_ok(df, tf) \
+            or not _frame_ok(bias_df, BIAS_TF[tf]):
+        return np.full(len(df) if hasattr(df, "__len__") else 0,
+                       np.nan)
     values = direction_series(bias_df).astype(float)
     end = (bias_df["time"]
            + pd.Timedelta(minutes=DUR[BIAS_TF[tf]])).to_numpy()
     q = (df["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
     out = np.full(len(df), np.nan)
-    ok = idx >= 0
+    age = (pd.DatetimeIndex(q).asi8
+           - pd.DatetimeIndex(end).asi8[np.maximum(idx, 0)]) / 60e9
+    ok = (idx >= 0) & (age <= DUR[BIAS_TF[tf]] + 96 * 60)
     out[ok] = values[idx[ok]]
     return out
 
@@ -75,6 +120,8 @@ def _rounding_arrays(c, h, w=48):
     """Per decision bar i: (coef0, ss, bottom_j, rim, depth) for
     the quadratic U over c[i-w:i]; NaN where undefined."""
     n = len(c)
+    if isinstance(w, bool) or not isinstance(w, int) or w < 3:
+        w = 48
     coef0 = np.full(n, np.nan); ss = np.full(n, np.nan)
     bottom = np.full(n, -1); rim = np.full(n, np.nan)
     depth = np.full(n, np.nan)
@@ -105,6 +152,8 @@ def _rounding_arrays(c, h, w=48):
 def _rectangle_arrays(h, lo, w=32):
     """Per decision bar i: (top, bot) percentiles of h/lo[i-w:i]."""
     n = len(h)
+    if isinstance(w, bool) or not isinstance(w, int) or w < 3:
+        w = 32
     top = np.full(n, np.nan); bot = np.full(n, np.nan)
     if n <= w:
         return top, bot
@@ -120,6 +169,9 @@ def pattern_trades_mtf(df, tf, bias_df):
 
     Trades are (bar, dir, stop, tag) on df bars; ``_bias``
     variants are the bias-agreeing subsets (pre-declared)."""
+    if tf not in PATTERN_TFS or not _frame_ok(df, tf) \
+            or not _frame_ok(bias_df, BIAS_TF[tf]):
+        return {}
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     o = df["open"].to_numpy(float); c = df["close"].to_numpy(float)
     n = len(df)
@@ -140,14 +192,21 @@ def pattern_trades_mtf(df, tf, bias_df):
     out = {}
     fired = set()
 
+    _seen_add = set()
+
     def add(name, i, d, stop):
-        if i < WARMUP or np.isnan(atr[i]):
+        if i < WARMUP or _exact_dir(d) == 0 \
+                or not np.isfinite(atr[i]) or atr[i] <= 0 \
+                or _finite_pos(stop) is None \
+                or _finite_pos(c[i]) is None:
             return
-        risk = abs(c[i] - stop)
+        risk = (c[i] - stop) * d
         if risk < 0.3 * atr[i] or risk > MAX_RISK_ATR * atr[i]:
             return
-        if d > 0 and stop >= c[i] or d < 0 and stop <= c[i]:
+        key = (name, i, d, float(stop))
+        if key in _seen_add:
             return
+        _seen_add.add(key)
         out.setdefault(name, []).append((i, d, float(stop), name))
         if bias[i] == d:
             out.setdefault(name + "_bias", []).append(
@@ -476,13 +535,24 @@ def earner_triggers_mtf(name, tf, df, bias_df):
     target geometry as measured.  Registration is one Playbook
     subclass + registry line per (pattern x TF) shape."""
     from goldenswing.playbooks.owner_method import Trigger
-    variant = EARNERS_MTF[(name, tf)]
+    variant = EARNERS_MTF.get((name, tf))
+    if variant is None:
+        return []  # unknown earner vocabulary: named refusal
+    if not _frame_ok(df, tf) or not _frame_ok(bias_df,
+                                              BIAS_TF[tf]):
+        return []
     trades = pattern_trades_mtf(df, tf, bias_df).get(variant, [])
     close = df["close"].to_numpy(float)
     pairs = []
     for i, d, stop, _tag in trades:
+        if _exact_dir(d) == 0 or isinstance(i, bool) \
+                or not isinstance(i, int) \
+                or not 0 <= i < len(close) \
+                or _finite_pos(stop) is None \
+                or _finite_pos(close[i]) is None:
+            continue
         entry = float(close[i])
-        risk = abs(entry - stop)
+        risk = (entry - stop) * d
         if risk <= 0:
             continue
         pairs.append((Trigger(f"{name}_{tf.lower()}", int(i), int(d),

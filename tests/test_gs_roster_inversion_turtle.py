@@ -98,8 +98,10 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
 RECORDED = {
     "inversion": {"trades": 1070, "total_r": 224.3, "pf": 1.40,
                   "h1": 72.6, "h2": 151.8},
-    "turtle_soup": {"trades": 78, "total_r": 4.3, "pf": 1.16,
-                    "h1": 1.1, "h2": 3.2},
+    # turtle re-measured 2026-12-15 (play5c): 8 of the 78
+    # recorded trades were same-bar/same-entry duplicates.
+    "turtle_soup": {"trades": 70, "total_r": 7.3, "pf": 1.33,
+                    "h1": 2.1, "h2": 5.2},
 }
 
 

@@ -100,6 +100,7 @@ from ..live.shared_mechanisms import (
 )
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
+from .signal_sanity import signal_sane
 
 FAMILY = "session_range"
 
@@ -171,6 +172,16 @@ class _SessionRangeBase(Playbook):
     #: entry set is identical in both arms — the ladder may
     #: only refuse/drop, never invent.
     default_exit_mode = "control"
+
+
+    def check_live_signal(self, signal, ctx: EngineContext,
+                          context: dict | None = None
+                          ) -> tuple[bool, str]:
+        # No fact gate of its own: the signal must still be a
+        # tradable shape (exact direction/bar, invalidation on
+        # the loss side, targets ahead) — a scanner regression
+        # minting wrong-side geometry dies here, not at the desk.
+        return signal_sane(signal, ctx)
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -456,6 +467,8 @@ class _SessionRangeBase(Playbook):
         if df is None or isinstance(t, bool) \
                 or not isinstance(t, int) or t < 0 or t >= len(df):
             return []
+        if t <= self._processed:
+            return []  # replayed bar: never rewind (fvg_limit rule)
         out = [sig for _m, sig in
                self._scan(df, self._processed + 1, t)]
         self._processed = t

@@ -68,6 +68,15 @@ from ..golden.detector import GoldenSignal
 from ..live.atr import FrameAtr
 from .base import Candidate, EngineContext, Playbook
 from .common import TARGET_R, avg_body, confirmed_swings, simulate_exit
+from .signal_sanity import (
+    append_unique_setup,
+    bar_index,
+    context_of,
+    facts_match_signal,
+    geometry_facts_ok,
+    instrument_ok,
+    signal_sane,
+)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -125,7 +134,7 @@ class _Engine:
             if float(l[t]) <= ob["top"] and float(h[t]) >= ob["bottom"]:
                 self.pending.remove(ob)
                 if collect:
-                    out.append(self._setup(ob, a, t))
+                    append_unique_setup(out, self._setup(ob, a, t))
         # 2) New displacement on bar t -> register its OB.
         ob = self._detect_displacement(o, h, l, c, t, a)
         if ob is not None:
@@ -318,19 +327,33 @@ class OrderBlockPlaybook(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("ob_idx", "formed_idx", "retest_idx", "direction")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        if c["retest_idx"] <= c["formed_idx"]:
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        ob = bar_index(c["ob_idx"])
+        formed = bar_index(c["formed_idx"])
+        retest = bar_index(c["retest_idx"])
+        if None in (ob, formed, retest):
+            return False, "degenerate setup facts"
+        if retest <= formed:
             return False, "retest must come strictly after displacement"
-        if c["formed_idx"] - c["ob_idx"] > OB_LOOKBACK:
+        if formed - ob < 0 or formed - ob > OB_LOOKBACK:
             return False, "OB candle outside the lookback window"
-        return True, ""
+        if retest != signal.index:
+            return False, "retest bar != signal bar"
+        return geometry_facts_ok(c, signal.direction)
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:

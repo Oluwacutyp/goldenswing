@@ -64,6 +64,7 @@ from ..features.config import FeatureConfig
 from ..features.trendlines import _Builder
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
+from .signal_sanity import fin_pos, instrument_ok, signal_sane
 
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve was validated without scoring.  OOS promotion must calibrate
@@ -456,9 +457,13 @@ class TrendlineRetestPlaybook(Playbook):
         # the soft-regime gate.  The predicates are identical to
         # _passes_gates / soft_regime_gate, so no legitimate candidate
         # can fail — a failure is a scanner regression.
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
         t = getattr(signal, "index", None)
         if isinstance(t, bool) or not isinstance(t, int) \
                 or t < 0 or t >= len(ctx.states):
@@ -474,10 +479,8 @@ class TrendlineRetestPlaybook(Playbook):
         blocked, why = soft_regime_gate(s)
         if blocked:
             return False, f"soft regime gate: {why}"
-        atr = signal.atr
-        if not (isinstance(atr, (int, float))
-                and math.isfinite(float(atr))
-                and float(atr) > 0):
+        atr = fin_pos(signal.atr)
+        if atr is None:
             return False, "signal ATR unmeasured"
         if True:
             stop_atr = abs(signal.entry_ref - signal.invalidation) / atr

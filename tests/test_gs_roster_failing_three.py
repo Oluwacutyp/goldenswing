@@ -61,8 +61,11 @@ EXPERIMENT = Path("/home/hatch/workspace/gs-roster-verify/prove/"
 # — the midpoint shape registered live the same day.
 RECORDED = {
     "v_reversal": (151, -23.3, 0.77, -10.6, -12.7),
-    "retracement_trap": (430, -19.2, 0.93, -4.2, -15.0),
-    "order_block": (349, 91.7, 1.52, 36.2, 55.5),
+    # Re-measured 2026-12-15 (play5c dedupe): 34 retracement
+    # and 33 order_block recorded trades were same-bar/
+    # same-entry duplicates; verdicts unchanged.
+    "retracement_trap": (396, -12.5, 0.95, -2.6, -9.9),
+    "order_block": (316, 87.9, 1.56, 32.5, 55.4),
 }
 
 

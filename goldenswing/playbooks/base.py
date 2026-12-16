@@ -13,6 +13,7 @@ import copy
 import functools
 import inspect
 import math
+import re
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -37,7 +38,11 @@ def canonical_instrument(symbol: str) -> str:
     if not isinstance(symbol, str):
         return ""
     s = symbol.strip().upper()
-    if s.startswith("XAUUSD"):
+    # Only a real broker suffix canonicalizes (single letter:
+    # XAUUSDm; separated tag: XAUUSD.r / .pro / _i).  A forged
+    # XAUUSDXYZ / XAUUSD_evil is a different instrument and must
+    # trip the tripwire, not ride gold's validation.
+    if re.fullmatch(r"XAUUSD([A-Z]|[._-][A-Z0-9]{1,3})?", s):
         return "XAUUSD"
     return s
 
@@ -75,7 +80,9 @@ def sound_spread(value, default: float = 0.24) -> float:
     (passed every friction comparison), inf, text and True."""
     out = _finite_number(value)
     if out is None or out < 0 or out > 100:
-        return default
+        fallback = _finite_number(default)
+        return fallback if fallback is not None \
+            and 0 <= fallback <= 100 else 0.24
     return out
 
 
@@ -101,6 +108,19 @@ def sound_ohlc_frame(df) -> bool:
         if pd.api.types.is_bool_dtype(dtype) \
                 or pd.api.types.is_complex_dtype(dtype) \
                 or not pd.api.types.is_numeric_dtype(dtype):
+            return False
+    # Time must not run backwards: an unsorted frame is
+    # lookahead by construction (asof/searchsorted reads pick
+    # future bars).  Duplicates stay readable here (naive local
+    # DST repeats); producers needing strictness check it.
+    if isinstance(df.index, pd.DatetimeIndex) and (
+            df.index.hasnans
+            or not df.index.is_monotonic_increasing):
+        return False
+    if list(df.columns).count("time") == 1 and \
+            pd.api.types.is_datetime64_any_dtype(df["time"]):
+        times = df["time"]
+        if times.isna().any() or not times.is_monotonic_increasing:
             return False
     if len(df) == 0:
         return True
@@ -200,36 +220,140 @@ class Candidate:
         # downstream (NaN sorts nowhere); corrupt reads as 0.
         score = _finite_number(self.base_score)
         self.base_score = score if score is not None else 0.0
+        if not isinstance(self.playbook, str):
+            self.playbook = ""
         if not isinstance(self.thesis, str):
             self.thesis = ""
         if not isinstance(self.context, dict):
             self.context = {}
 
+    # Properties are total: a junk outcome reads as absent
+    # (-1 / 0), never an AttributeError into the ranking path.
     @property
     def signal_index(self) -> int:
-        return self.outcome.signal.index
+        idx = getattr(getattr(self.outcome, "signal", None),
+                      "index", None)
+        return idx if _exact_bar_index(idx) is not None else -1
 
     @property
     def direction(self) -> int:
-        return self.outcome.signal.direction
+        return _exact_direction(
+            getattr(getattr(self.outcome, "signal", None),
+                    "direction", None))
 
     @property
     def entry_index(self) -> int:
-        return self.outcome.entry_index
+        idx = getattr(self.outcome, "entry_index", None)
+        return idx if _exact_bar_index(idx) is not None else -1
 
     @property
     def exit_index(self) -> int:
-        return self.outcome.exit_index
+        idx = getattr(self.outcome, "exit_index", None)
+        return idx if _exact_bar_index(idx) is not None else -1
 
     @property
     def r_net(self) -> float:
-        return self.outcome.r_net
+        r = _finite_number(getattr(self.outcome, "r_net", None))
+        return r if r is not None else 0.0
 
 
 def _exact_bar_index(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value if 0 <= value <= 10 ** 7 else None
+
+
+def _sound_signal(sig, max_index: int) -> bool:
+    """A signal a playbook may emit: exact side, causal index
+    (never future), readable kind/score, and geometry that does
+    not contradict itself (wrong-side stop / target behind /
+    NaN prices are corrupt, never a trade).  Unset geometry
+    (entry_ref/invalidation 0.0, no targets) stays readable —
+    older producers predate those fields."""
+    if sig is None or isinstance(sig, (str, bytes, dict, list)):
+        return False
+    direction = _exact_direction(getattr(sig, "direction", None))
+    idx = _exact_bar_index(getattr(sig, "index", None))
+    if direction == 0 or idx is None or idx > max_index:
+        return False
+    kind = getattr(sig, "kind", None)
+    if kind is not None and not (isinstance(kind, str) and kind):
+        return False
+    score = getattr(sig, "score", None)
+    if score is not None and _finite_number(score) is None:
+        return False
+    entry = getattr(sig, "entry_ref", None)
+    stop = getattr(sig, "invalidation", None)
+    for value in (entry, stop):
+        if value is not None and value != 0 \
+                and _positive_price(value) is None:
+            return False
+    entry_f = _positive_price(entry)
+    stop_f = _positive_price(stop)
+    if entry_f is not None and stop_f is not None \
+            and (entry_f - stop_f) * direction <= 0:
+        return False
+    targets = getattr(sig, "targets", None)
+    if targets is not None:
+        if not isinstance(targets, (list, tuple)):
+            return False
+        prices = [_positive_price(t) for t in targets]
+        if any(t is None for t in prices):
+            return False
+        if prices and entry_f is not None \
+                and (prices[0] - entry_f) * direction <= 0:
+            return False
+    return True
+
+
+def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
+    """A candidate the engine may rank: this playbook's own
+    (a forged/alias name routes orders and kill-switches to
+    another playbook), causal signal, ordered indices, finite
+    R, sound signal geometry."""
+    if not isinstance(cand, Candidate):
+        return False
+    if not isinstance(playbook_name, str) \
+            or cand.playbook != playbook_name:
+        return False
+    outcome = cand.outcome
+    if outcome is None:
+        return False
+    if not _sound_signal(getattr(outcome, "signal", None),
+                         max(n_bars - 1, -1)):
+        return False
+    entry_i = _exact_bar_index(getattr(outcome, "entry_index", None))
+    exit_i = _exact_bar_index(getattr(outcome, "exit_index", None))
+    if entry_i is None or exit_i is None \
+            or entry_i < cand.signal_index or exit_i < entry_i:
+        return False
+    return _finite_number(
+        getattr(outcome, "r_net", None)) is not None
+
+
+def _filter_emitted(self, out, keep, key):
+    """Drop junk/forged/future/duplicate emissions, journalled
+    via last_error — never silently, never into the book."""
+    kept, seen, dropped = [], set(), 0
+    for item in out:
+        try:
+            if not keep(item):
+                dropped += 1
+                continue
+            k = key(item)
+        except Exception:  # noqa: BLE001 - evil attrs are junk
+            dropped += 1
+            continue
+        if k in seen:
+            dropped += 1
+            continue
+        seen.add(k)
+        kept.append(item)
+    if dropped:
+        self.last_error = (
+            f"dropped {dropped} junk/forged/future/duplicate "
+            f"emission(s)")
+    return kept
 
 
 def _wrap_candidates(fn):
@@ -255,7 +379,19 @@ def _wrap_candidates(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
-        return out if isinstance(out, list) else []
+        if not isinstance(out, list):
+            return []
+        ctx = bound.arguments.get("ctx")
+        n_bars = len(ctx.df)
+        return _filter_emitted(
+            self, out,
+            lambda c: _sound_candidate(c, self.name, n_bars),
+            lambda c: (c.signal_index, c.direction,
+                       getattr(c.outcome.signal, "entry_ref", None),
+                       getattr(c.outcome.signal, "invalidation",
+                               None),
+                       tuple(getattr(c.outcome.signal, "targets",
+                                     None) or ())))
     return wrapper
 
 
@@ -283,7 +419,15 @@ def _wrap_live_signal(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
-        return out if isinstance(out, list) else []
+        if not isinstance(out, list):
+            return []
+        t = bound.arguments.get("t")
+        return _filter_emitted(
+            self, out,
+            lambda sig: _sound_signal(sig, t),
+            lambda sig: (sig.index, sig.direction,
+                         getattr(sig, "entry_ref", None),
+                         getattr(sig, "invalidation", None)))
     return wrapper
 
 
@@ -344,6 +488,36 @@ def _wrap_frame_setter(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return None
+    return wrapper
+
+
+def _wrap_check(fn):
+    """check_context/check_live_signal are total: a junk or
+    alias candidate/signal is refused with a reason, never a
+    crash into the gate and never a pass."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            out = fn(self, *args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return False, f"context check error: {exc}"
+        if isinstance(out, tuple) and len(out) == 2 \
+                and isinstance(out[0], bool) \
+                and isinstance(out[1], str):
+            return out
+        return False, "context check returned no verdict"
+    return wrapper
+
+
+def _wrap_export_state(fn):
+    @functools.wraps(fn)
+    def wrapper(self):
+        try:
+            out = fn(self)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return {}
+        return out if isinstance(out, dict) else {}
     return wrapper
 
 
@@ -436,6 +610,13 @@ class Playbook(abc.ABC):
         if "import_state" in cls.__dict__:
             cls.import_state = _wrap_import_state(cls.__dict__[
                 "import_state"])
+        for check_name in ("check_context", "check_live_signal"):
+            if check_name in cls.__dict__:
+                setattr(cls, check_name,
+                        _wrap_check(cls.__dict__[check_name]))
+        if "export_state" in cls.__dict__:
+            cls.export_state = _wrap_export_state(
+                cls.__dict__["export_state"])
         for name, fn in list(cls.__dict__.items()):
             if name.startswith("set_") and callable(fn):
                 setattr(cls, name, _wrap_frame_setter(fn))
@@ -448,7 +629,8 @@ class Playbook(abc.ABC):
 
     def describe_context(self) -> str:
         """Human-readable required context, from the experiment report."""
-        return self.context_description
+        return self.context_description \
+            if isinstance(self.context_description, str) else ""
 
     def check_context(self, candidate: Candidate,
                       ctx: EngineContext) -> tuple[bool, str]:
@@ -465,6 +647,15 @@ class Playbook(abc.ABC):
         The live loop calls :meth:`check_live_signal` directly, which
         shares the same gates without needing a pre-simulated outcome.
         """
+        if not isinstance(candidate, Candidate) \
+                or candidate.playbook != self.name \
+                or candidate.outcome is None \
+                or _exact_direction(getattr(
+                    getattr(candidate.outcome, "signal", None),
+                    "direction", None)) == 0:
+            return False, "candidate is not this playbook's own"
+        if not isinstance(ctx, EngineContext):
+            return False, "no engine context"
         return self.check_live_signal(candidate.outcome.signal, ctx,
                                       candidate.context)
 
@@ -612,8 +803,8 @@ class Playbook(abc.ABC):
             entry_f = float(entry)
             # Invalidation/stop sit on the loss side, target ahead:
             # a wrong-side level is corrupt geometry, not a trade.
-            if (entry_f - invalidation) * direction < 0 \
-                    if invalidation is not None else False:
+            if invalidation is not None \
+                    and (entry_f - invalidation) * direction <= 0:
                 geometry_ok = False
             if stop is not None \
                     and (entry_f - float(stop)) * direction <= 0:
@@ -735,14 +926,28 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
     except TypeError:
         return []
     verdicts: list[PlaybookVerdict] = []
+    seen_ids: set = set()
     for pb in roster:
+        # The same instance listed twice fires once: double
+        # evaluation double-counts one playbook's vote.
+        # Distinct instances are the caller's roster as built.
+        name = getattr(pb, "name", None)
+        name = name if isinstance(name, str) and name else None
+        if id(pb) in seen_ids:
+            continue
+        seen_ids.add(id(pb))
         try:
-            verdicts.append(pb.evaluate(bars, ctx))
+            verdict = pb.evaluate(bars, ctx)
+            if not isinstance(verdict, PlaybookVerdict) \
+                    or verdict.status not in (
+                        "pattern_absent", "valid", "invalid") \
+                    or (name and verdict.playbook != name):
+                raise ValueError(
+                    f"evaluate returned no verdict: {verdict!r}")
+            verdicts.append(verdict)
         except Exception as exc:  # noqa: BLE001 - one bad playbook
-            name = getattr(pb, "name", None)
             verdicts.append(PlaybookVerdict(
-                playbook=name if isinstance(name, str) and name
-                else type(pb).__name__,
+                playbook=name or type(pb).__name__,
                 status="invalid", direction=_exact_direction(
                     snapshot_trigger_context(ctx).get("direction")),
                 score=0.0,

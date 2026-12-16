@@ -29,19 +29,43 @@ Definitions (causal, fractal swings w=2 confirmed +2 bars):
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
+import pandas as pd
 
 from ..live.atr import atr_series
-from .hierarchy import _HierarchyBase
+from .base import sound_ohlc_frame
+from .hierarchy import TF_MIN, _HierarchyBase
 from .owner_method import swings
 
 
 def _sound(f) -> bool:
-    return bool(len(f.c) > 60
-                and np.isfinite(f.h).all()
-                and np.isfinite(f.lo).all()
-                and np.isfinite(f.c).all()
-                and (f.c > 0).all())
+    """A Paul collector frame: sound OHLC (open included —
+    inverted/NaN-open bars used to pass), strictly increasing
+    times, and median spacing actually the labelled TF (a
+    mislabelled HTF level frame is lookahead)."""
+    try:
+        if len(f.c) <= 60 or not sound_ohlc_frame(f.df):
+            return False
+        times = pd.DatetimeIndex(f.df["time"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    if times.hasnans or not times.is_monotonic_increasing \
+            or times.has_duplicates or f.tf not in TF_MIN:
+        return False
+    diffs = np.diff(times.asi8) / 60e9
+    want = float(TF_MIN[f.tf])
+    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
+                and diffs.min() >= 0.5 * want)
+
+
+def _setup_ok(end, d, stop, price) -> bool:
+    return bool(d in (1, -1) and not isinstance(d, bool)
+                and all(isinstance(v, (int, float, np.floating))
+                        and math.isfinite(float(v)) and v > 0
+                        for v in (stop, price))
+                and (price - stop) * d > 0)
 
 
 def rbs_setups(m15):
@@ -73,11 +97,12 @@ def rbs_setups(m15):
                 else h[k] >= level - 0.25 * atr[k]
             if touched and (c[k] - level) * d > 0:
                 key = (round(float(level), 2), d)
-                if key not in used:
+                stop = float(level - d * 0.5 * atr[k])
+                if key not in used and np.isfinite(atr[k]) \
+                        and atr[k] > 0 \
+                        and _setup_ok(m15.end[k], d, stop, c[k]):
                     used.add(key)
-                    out.append((m15.end[k], d,
-                                float(level - d * 0.5 * atr[k]),
-                                float(c[k])))
+                    out.append((m15.end[k], d, stop, float(c[k])))
                 break
     return sorted(out)
 
@@ -86,7 +111,10 @@ def _poc_series(m15):
     c = m15.c
     vol = None
     for col in ("tick_volume", "volume"):
-        if col in m15.df:
+        if col in m15.df and not pd.api.types.is_bool_dtype(
+                m15.df[col].dtype) \
+                and pd.api.types.is_numeric_dtype(
+                    m15.df[col].dtype):
             vol = m15.df[col].to_numpy(float)
             break
     if vol is None:
@@ -133,6 +161,11 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
                                     side="right"))
             if a >= len(m15.c):
                 continue
+            # Freshness is only knowable if M15 coverage starts
+            # at/before the level confirmed: a frame starting
+            # later cannot prove the level was never touched.
+            if m15.end[0] - pd.Timedelta(minutes=15) > confirm_end:
+                continue
             seg_h, seg_lo = m15.h[a:], m15.lo[a:]
             if d < 0:
                 hit = np.argmax(seg_h >= level - 0.1 * atr[a:])
@@ -174,12 +207,12 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
                                       > 0.5 * atr[k]):
                 continue
             key = (tf, round(float(level), 2), d)
-            if key in used:
+            stop = float(level - d * 0.5 * atr[k])
+            if key in used or not _setup_ok(m15.end[k], d, stop,
+                                            m15.c[k]):
                 continue
             used.add(key)
-            out.append((m15.end[k], d,
-                        float(level - d * 0.5 * atr[k]),
-                        float(m15.c[k])))
+            out.append((m15.end[k], d, stop, float(m15.c[k])))
     return sorted(out)
 
 
@@ -218,11 +251,14 @@ def left_shoulder_setups(m15, retest: bool = False):
             continue
         k = touches[want - 1]
         key = (round(float(ls), 2), d, want)
-        if key in used or not np.isfinite(atr[k]):
+        stop = float(ls - d * 0.5 * atr[k]) \
+            if np.isfinite(atr[k]) else float("nan")
+        if key in used or not np.isfinite(atr[k]) \
+                or atr[k] <= 0 \
+                or not _setup_ok(m15.end[k], d, stop, c[k]):
             continue
         used.add(key)
-        out.append((m15.end[k], d,
-                    float(ls - d * 0.5 * atr[k]), float(c[k])))
+        out.append((m15.end[k], d, stop, float(c[k])))
     return sorted(out)
 
 
@@ -232,6 +268,8 @@ class _PaulBase(_HierarchyBase):
     paul_shape = ""
 
     def _setups(self, fr):
+        if fr.get("M15") is None:
+            return []
         if self.paul_shape == "rbs":
             return rbs_setups(fr["M15"])
         if self.paul_shape == "fresh":

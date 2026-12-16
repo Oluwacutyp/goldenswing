@@ -119,6 +119,7 @@ from .qm_m5 import (
     _simulate,
     _to_signal,
 )
+from .signal_sanity import context_of, fin, fin_pos
 
 #: H4 fractal swing_n (same fractal definition as the QM engine).
 SWING_N_H4 = 3
@@ -173,7 +174,7 @@ class H4LevelContext:
 def h4_swing_lows(h4_df) -> list[tuple[int, float]]:
     """Fractal swing lows (swing_n=3) on the H4 frame.
 
-    Returns [(bar_index, low_price)] in bar order.  A low at bar i
+    Returns [(low_price)] in bar order.  A low at bar i
     is a pivot only when strictly lower than every other low in
     [i-3, i+3] — ties are never pivots.  The pivot is only USABLE
     once bar i+3 has closed; that causality is enforced by the
@@ -402,13 +403,18 @@ class LevelsQMPlaybook(QMPlaybookBase):
         ok, reason = super().check_live_signal(signal, ctx, context)
         if not ok:
             return ok, reason
-        c = context or getattr(signal, "live_context", None) or {}
+        c = context_of(signal, context)
         for k in ("h4_level", "h4_level_dist_atr"):
             if k not in c:
                 return False, f"missing H4 level fact: {k}"
-        if c["h4_level_dist_atr"] > LEVEL_TOL_ATR:
+        if fin_pos(c["h4_level"]) is None:
+            return False, "H4 level fact degenerate"
+        dist = fin(c["h4_level_dist_atr"])
+        if dist is None or dist < 0:
+            return False, "H4 level distance degenerate"
+        if dist > LEVEL_TOL_ATR:
             return False, (
-                f"H4 level {c['h4_level_dist_atr']:.2f} ATR away, "
+                f"H4 level {dist:.2f} ATR away, "
                 f"outside the {LEVEL_TOL_ATR} ATR tolerance")
         return True, ""
 

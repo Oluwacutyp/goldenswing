@@ -117,11 +117,10 @@ class QMM15DailyPlaybook(QMM15Playbook):
 
         Non-finite / non-numeric bias is no bias (0), never an
         exception and never a guessed direction."""
-        try:
-            value = int(bias)
-        except (TypeError, ValueError, OverflowError):
-            value = 0
-        self.d1_bias = value if value in (-1, 0, 1) else 0
+        # Exact only: int(1.9)/int("1")/int(True) fabricate a
+        # bias the runner never declared.
+        self.d1_bias = bias if type(bias) is int \
+            and bias in (-1, 0, 1) else 0
 
     def candidates(self, ctx):
         if self.d1_bias == 0:

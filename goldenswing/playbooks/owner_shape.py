@@ -60,6 +60,8 @@ can never silently drift from the floor that judges it.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -95,6 +97,45 @@ _DUR_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
 _TIMEOUT_BARS = 96
 
 
+def _exact_dir(value) -> int:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
+def _finite_pos(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and out > 0 else None
+
+
+def _frame_ok(df, tf: str) -> bool:
+    """Sound OHLC + strictly increasing times + median spacing
+    actually ``tf``.  A mislabelled HTF frame reads forming
+    bars as closed (lookahead); a same-frame-for-every-TF
+    threading aliases one clock into four votes (play5b)."""
+    if not sound_ohlc_frame(df) or len(df) < 3:
+        return False
+    try:
+        times = _times(df)
+    except Exception:  # noqa: BLE001 — junk frame is absent
+        return False
+    if times.hasnans or not times.is_monotonic_increasing \
+            or times.has_duplicates:
+        return False
+    diffs = np.diff(times.asi8) / 60e9
+    want = float(_DUR_MIN[tf])
+    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
+                and diffs.min() >= 0.5 * want)
+
+
+#: Direction reads older than TF + long weekend are dead feed.
+_STALE_EXTRA_MIN = 96 * 60
+
+
 def _times(df: pd.DataFrame) -> pd.DatetimeIndex:
     """Bar-open timestamps from a DatetimeIndex or a time column."""
     if isinstance(df.index, pd.DatetimeIndex):
@@ -114,7 +155,9 @@ def _asof_direction(htf: pd.DataFrame, tf: str,
     q = (m15_times + pd.Timedelta(minutes=15)).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
     out = np.zeros(len(m15_times), dtype=int)
-    ok = idx >= 0
+    age = (pd.DatetimeIndex(q).asi8
+           - pd.DatetimeIndex(end).asi8[np.maximum(idx, 0)]) / 60e9
+    ok = (idx >= 0) & (age <= _DUR_MIN[tf] + _STALE_EXTRA_MIN)
     out[ok] = dirs[idx[ok]]
     return out
 
@@ -136,7 +179,9 @@ def _ema200_side_asof(df: pd.DataFrame, tf: str,
     q = (m15_times + pd.Timedelta(minutes=15)).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
     out = np.zeros(len(m15_times), dtype=int)
-    ok = idx >= 0
+    age = (pd.DatetimeIndex(q).asi8
+           - pd.DatetimeIndex(end).asi8[np.maximum(idx, 0)]) / 60e9
+    ok = (idx >= 0) & (age <= _DUR_MIN[tf] + _STALE_EXTRA_MIN)
     out[ok] = side[idx[ok]]
     return out
 
@@ -166,6 +211,14 @@ def _direction_facts(prep: dict, tf: str,
     if k < 0 or k >= len(prep["close"]):
         return {"tf": tf, "direction": 0, "bar_index": None,
                 "close": None, "sma50": None, "sma200": None}
+    if tf != "M15":
+        age = (m15_times[i] + pd.Timedelta(minutes=15)
+               - (prep["times"][k]
+                  + pd.Timedelta(minutes=_DUR_MIN[tf]))
+               ).total_seconds() / 60
+        if age > _DUR_MIN[tf] + _STALE_EXTRA_MIN:
+            return {"tf": tf, "direction": 0, "bar_index": int(k),
+                    "close": None, "sma50": None, "sma200": None}
     s50, s200 = prep["sma50"][k], prep["sma200"][k]
     return {
         "tf": tf, "direction": int(prep["dirs"][k]),
@@ -234,7 +287,14 @@ def _confirmation(o, h, lo, c, i: int, direction: int):
     identical engulfing/pin/inside-break definitions over bars
     [i-2, i], pinned equal by test (the df form reconverts whole
     columns per call, untenable inside a scan)."""
+    if _exact_dir(direction) == 0 or isinstance(i, bool) \
+            or not isinstance(i, int) or i < 1 or i >= len(c):
+        return None
     for j in range(max(1, i - 2), i + 1):
+        if not np.isfinite([o[j], h[j], lo[j], c[j],
+                            o[j - 1], c[j - 1]]).all() \
+                or h[j] < lo[j]:
+            continue
         body = abs(c[j] - o[j])
         rng = max(h[j] - lo[j], 1e-12)
         if direction > 0:
@@ -269,6 +329,8 @@ def gen_shape_triggers(m15: pd.DataFrame) -> list[Trigger]:
     the producer scans to the frame end with bounded inner
     windows so a fresh live breaker is never invisible for its
     first 45 bars.  Every trigger is causal at its bar close."""
+    if not sound_ohlc_frame(m15):
+        return []
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float)
@@ -277,7 +339,13 @@ def gen_shape_triggers(m15: pd.DataFrame) -> list[Trigger]:
     trig: list[Trigger] = []
 
     def add(kind, i, d, stop, target, zone=(0.0, 0.0)):
-        if i < 210 or not np.isfinite(atr[i]) or atr[i] <= 0:
+        if i < 210 or i >= len(c) or _exact_dir(d) == 0 \
+                or not np.isfinite(atr[i]) or atr[i] <= 0 \
+                or _finite_pos(c[i]) is None \
+                or _finite_pos(stop) is None \
+                or _finite_pos(target) is None \
+                or (c[i] - stop) * d <= 0 \
+                or (target - c[i]) * d <= 0:
             return
         if abs(c[i] - stop) < 0.2 * atr[i]:
             return
@@ -360,7 +428,8 @@ def _bos_by_m15(m5: pd.DataFrame,
     out: dict[int, list[dict]] = {}
     for (bi, bd) in _bos_events_fast(m5):
         k = int(np.searchsorted(m15_end, m5_end[bi], side="left"))
-        if k < len(m15_times):
+        if k < len(m15_times) and m5_end[bi] > m15_end[k] \
+                - pd.Timedelta(minutes=15):
             out.setdefault(k, []).append(
                 {"m5_index": int(bi), "direction": int(bd),
                  "m15_index": k})
@@ -372,12 +441,20 @@ def _structure_shift(bos_by_m15: dict[int, list[dict]], i: int,
     """Latest M5 BOS in ``direction`` within M15 bars [i-3, i]
     with no opposite BOS after it — the lane's structure rule.
     Returns the shift facts or None."""
+    if _exact_dir(direction) == 0:
+        return None
     for k in range(i, max(-1, i - 4), -1):
         evs = bos_by_m15.get(k, [])
-        dirs = [e["direction"] for e in evs]
+        dirs = [_exact_dir(e.get("direction")) for e in evs]
         if direction in dirs:
-            ev = [e for e in evs
-                  if e["direction"] == direction][-1]
+            # An opposite BOS AFTER the direction BOS in the
+            # same bucket flipped structure before entry: the
+            # old read ignored it and entered against the
+            # latest structure (play5b audit).
+            last_dir = len(dirs) - 1 - dirs[::-1].index(direction)
+            if -direction in dirs[last_dir + 1:]:
+                return None
+            ev = evs[last_dir]
             return {**ev, "bars_ago_m15": i - k}
         if -direction in dirs:
             return None
@@ -402,7 +479,13 @@ def floor_legs(entry: float, stop: float, target: float,
                direction: int, atr: float) -> dict:
     """Geometry-floor legs for one candidate: invalidation and
     target distance in ATR units against the desk floors."""
-    if not np.isfinite(atr) or atr <= 0:
+    if _exact_dir(direction) == 0 \
+            or _finite_pos(entry) is None \
+            or _finite_pos(stop) is None \
+            or _finite_pos(target) is None \
+            or not isinstance(atr, (int, float, np.floating)) \
+            or isinstance(atr, bool) \
+            or not np.isfinite(atr) or atr <= 0:
         return {"floor_inv_x": None, "floor_tgt_x": None,
                 "floor_passed": False,
                 "floors": {"invalidation_atr":
@@ -428,30 +511,38 @@ def render_assessment(context: dict) -> str:
     evidence the candidate actually carries — alignment per
     clock, trigger, confirmation, structure shift, geometry —
     never invented prose for a missing read."""
+    if not isinstance(context, dict):
+        context = {}
     ev = context.get("owner_shape") or {}
-    d = int(context.get("direction", 0))
+    if not isinstance(ev, dict):
+        ev = {}
+    d = _exact_dir(context.get("direction", 0))
     side = "LONG" if d > 0 else "SHORT" if d < 0 else "FLAT"
-    passed = bool(context.get("floor_passed"))
+    passed = context.get("floor_passed") is True
+    def _px(key):
+        v = _finite_pos(context.get(key))
+        return v if v is not None else float("nan")
     verdict = "signal" if passed else "rejected"
     head = (f"{'🟢' if passed else '⛔'} {verdict.upper()} — "
             f"owner_shape {side} {ev.get('trigger', '?')} "
-            f"entry {context.get('entry', float('nan')):.2f}, "
-            f"stop {context.get('stop', float('nan')):.2f}, "
-            f"target {context.get('target', float('nan')):.2f} "
+            f"entry {_px('entry'):.2f}, "
+            f"stop {_px('stop'):.2f}, "
+            f"target {_px('target'):.2f} "
             f"(1.5R)")
     if not passed:
         head += (" — geometry floor: stop/target fits inside "
                  "normal bar noise, no order (risk.geometry)")
     lines = [head]
     align = ev.get("direction_alignment") or {}
-    if align:
+    if isinstance(align, dict) and align:
         bits = []
         for tf in ("H4", "H1", "M15"):
             if tf not in align:
                 continue
             f = align.get(tf) or {}
             word = {1: "up", -1: "down", 0: "flat"}.get(
-                int(f.get("direction", 0)), "flat")
+                _exact_dir(f.get("direction", 0))
+                if isinstance(f, dict) else 0, "flat")
             bits.append(f"{tf} {word}")
         mode = ev.get("direction_mode", "sma_all_align")
         label = ("EMA200 H1+M15" if mode == "ema200_h1_m15"
@@ -459,7 +550,7 @@ def render_assessment(context: dict) -> str:
         lines.append(f"Direction ({label}): "
                      + ", ".join(bits))
     conf = ev.get("confirmation") or {}
-    if conf:
+    if isinstance(conf, dict) and conf:
         lines.append(
             f"Confirmation: {conf.get('pattern')} on "
             f"{conf.get('tf')} (bar {conf.get('bar_index')})")
@@ -467,9 +558,10 @@ def render_assessment(context: dict) -> str:
     lines.append(
         "M5 confirmation read: "
         + (f"{m5c['pattern']} (M5 bar {m5c['bar_index']})"
-           if m5c else "none in window"))
+           if isinstance(m5c, dict) and m5c.get("pattern")
+           else "none in window"))
     shift = ev.get("structure_shift") or {}
-    if shift:
+    if isinstance(shift, dict) and shift:
         lines.append(
             f"Structure: M5 BOS {'up' if d > 0 else 'down'} "
             f"{shift.get('bars_ago_m15')} M15 bar(s) ago "
@@ -542,9 +634,9 @@ class OwnerShapePlaybook(Playbook):
         context description, never a guessed direction."""
         # Degenerate threaded frames are absent (fail closed
         # via frames_threaded), never a crash in the scan.
-        self._m5_df = m5_df if sound_ohlc_frame(m5_df) else None
-        self._h1_df = h1_df if sound_ohlc_frame(h1_df) else None
-        self._h4_df = h4_df if sound_ohlc_frame(h4_df) else None
+        self._m5_df = m5_df if _frame_ok(m5_df, "M5") else None
+        self._h1_df = h1_df if _frame_ok(h1_df, "H1") else None
+        self._h4_df = h4_df if _frame_ok(h4_df, "H4") else None
 
     @property
     def frames_threaded(self) -> bool:
@@ -562,10 +654,7 @@ class OwnerShapePlaybook(Playbook):
         if not self.frames_threaded:
             return []
         m15 = ctx.df
-        if len(m15) < 211:
-            return []
-        if not isinstance(m15.index, pd.DatetimeIndex) \
-                and "time" not in m15.columns:
+        if len(m15) < 211 or not _frame_ok(m15, "M15"):
             return []
         m15_times = _times(m15)
         atr = atr_series(m15["high"].to_numpy(float),
@@ -589,6 +678,11 @@ class OwnerShapePlaybook(Playbook):
         m15_end = (m15_times
                    + pd.Timedelta(minutes=15)).to_numpy()
         m5_bucket = np.searchsorted(m15_end, m5_end, side="left")
+        in_window = (m5_bucket < len(m15_end)) & (
+            m5_end > m15_end[np.minimum(m5_bucket,
+                                        len(m15_end) - 1)]
+            - pd.Timedelta(minutes=15))
+        m5_bucket = np.where(in_window, m5_bucket, -1)
         prep = {"H4": _prep_tf(self._h4_df),
                 "H1": _prep_tf(self._h1_df),
                 "M15": _prep_tf(m15)}
@@ -635,6 +729,8 @@ class OwnerShapePlaybook(Playbook):
                 risk = abs(t.entry - t.stop)
                 sim = {"r": -self.spread / risk if risk > 0 else 0.0,
                        "exit": i, "why": "open"}
+            if not math.isfinite(float(sim["r"])):
+                continue
             exit_idx = int(sim["exit"])
             exit_reason = str(sim["why"])
             if (exit_reason == "timeout"
@@ -720,16 +816,21 @@ class OwnerShapePlaybook(Playbook):
         downstream.  A fact that disagrees with the shape is a
         scanner regression — a system bug, never a trade."""
         c = context or getattr(signal, "live_context", None) or {}
+        if not isinstance(c, dict):
+            return False, "setup facts are not a mapping"
         need = ("entry", "stop", "target", "direction",
                 "owner_shape")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        d = int(c["direction"])
-        if d not in (1, -1):
-            return False, f"direction must be +/-1, got {d}"
-        entry, stop, target = (float(c["entry"]), float(c["stop"]),
-                               float(c["target"]))
+        d = _exact_dir(c["direction"])
+        if d == 0:
+            return False, "direction must be exactly +/-1"
+        entry = _finite_pos(c["entry"])
+        stop = _finite_pos(c["stop"])
+        target = _finite_pos(c["target"])
+        if entry is None or stop is None or target is None:
+            return False, "entry/stop/target must be finite prices"
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
@@ -738,7 +839,9 @@ class OwnerShapePlaybook(Playbook):
                 f"target distance {(target - entry) * d:.4f} != "
                 f"1.5R ({1.5 * risk:.4f}) — the measured shape "
                 f"has a single 1.5R target")
-        ev = c["owner_shape"] or {}
+        ev = c["owner_shape"]
+        if not isinstance(ev, dict):
+            return False, "owner_shape evidence is not a mapping"
         if ev.get("trigger") not in TRIGGER_KINDS:
             return False, (
                 f"trigger {ev.get('trigger')!r} not in "
@@ -747,17 +850,24 @@ class OwnerShapePlaybook(Playbook):
         clocks = (("H1", "M15")
                   if ev.get("direction_mode") == "ema200_h1_m15"
                   else ("H4", "H1", "M15"))
+        if not isinstance(align, dict):
+            return False, "direction alignment is not a mapping"
         for tf in clocks:
             if tf not in align:
-                continue
-            got = (align.get(tf) or {}).get("direction")
+                return False, (
+                    f"{tf} direction missing — alignment on "
+                    f"every clock is the gate, scanner regression")
+            got = (align.get(tf) or {}).get("direction") \
+                if isinstance(align.get(tf), dict) else None
             if got != d:
                 return False, (
                     f"{tf} direction {got} != trade direction "
                     f"{d} — direction alignment is the gate, "
                     f"scanner regression")
         conf = ev.get("confirmation") or {}
-        if not conf.get("pattern"):
+        if not isinstance(conf, dict) \
+                or conf.get("pattern") not in (
+                    "engulfing", "pin", "inside_break"):
             return False, "no confirmation candle on the candidate"
         if (ev.get("confirmation_mode", "M15") == "M15"
                 and conf.get("tf") != "M15"):
@@ -765,7 +875,8 @@ class OwnerShapePlaybook(Playbook):
                 "confirmation_mode M15 but confirmation tf is "
                 f"{conf.get('tf')!r}")
         shift = ev.get("structure_shift") or {}
-        if shift.get("direction") != d:
+        if not isinstance(shift, dict) \
+                or _exact_dir(shift.get("direction")) != d:
             return False, (
                 "no M5 structure shift in the trade direction — "
                 "entry is always after market structure")
@@ -776,7 +887,8 @@ class OwnerShapePlaybook(Playbook):
         """Signal fired at closed M15 bar ``t`` (stateless recompute
         on the truncated frame — parity with the batch producer by
         construction, confirmed-close only, non-repaint)."""
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, int) or t < 0 or t >= len(df):
             return []
         if not self.frames_threaded:
             return []

@@ -94,6 +94,9 @@ from .common import (FLOOR_MIN_INVALIDATION_ATR, STOP_BUFFER_ATR,
                      TARGET_R, floor_aware_invalidation,
                      simulate_exit)
 from ..live.atr import FrameAtr
+from .signal_sanity import (
+    append_unique_setup, bar_index, context_of, facts_match_signal,
+    geometry_facts_ok, instrument_ok, signal_sane)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -172,7 +175,7 @@ class _Engine:
                         if collect:
                             setup = self._setup(rec, a, t, -1, h, l)
                             if setup is not None:
-                                out.append(setup)
+                                append_unique_setup(out, setup)
                 else:
                     if c[t] < rec["bottom"]:
                         self.consumed.add(key)
@@ -181,7 +184,7 @@ class _Engine:
                         if collect:
                             setup = self._setup(rec, a, t, 1, h, l)
                             if setup is not None:
-                                out.append(setup)
+                                append_unique_setup(out, setup)
         return out
 
     @staticmethod
@@ -465,18 +468,32 @@ class InversionPlaybook(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("zone_formed_idx", "inversion_idx", "retest_idx",
                 "direction")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        if c["retest_idx"] <= c["inversion_idx"]:
-            return False, "retest must come strictly after inversion"
-        return True, ""
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        formed = bar_index(c["zone_formed_idx"])
+        inversion = bar_index(c["inversion_idx"])
+        retest = bar_index(c["retest_idx"])
+        if None in (formed, inversion, retest):
+            return False, "degenerate setup facts"
+        if not formed <= inversion < retest:
+            return False, "zone < inversion < retest ordering"
+        if retest != signal.index:
+            return False, "retest bar != signal bar"
+        return geometry_facts_ok(c, signal.direction)
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:

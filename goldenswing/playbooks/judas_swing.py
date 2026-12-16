@@ -119,6 +119,17 @@ from .killzone_open import (
     simulate_ladder_exit,
     structural_levels_ahead,
 )
+from .signal_sanity import (
+    append_unique_setup,
+    bar_index,
+    context_of,
+    direction_of,
+    facts_match_signal,
+    fin_pos,
+    geometry_facts_ok,
+    instrument_ok,
+    signal_sane,
+)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -180,13 +191,17 @@ class SweepRecord:
             raise TypeError("sweep record is not a dict")
         rec = cls(**{k: v for k, v in d.items()
                      if k in cls.__dataclass_fields__})
-        if rec.direction not in (1, -1) \
+        if direction_of(rec.direction) == 0 \
                 or rec.phase not in ("swept", "triggered", "armed") \
                 or rec.sweep_session != "london" \
-                or isinstance(rec.sweep_idx, bool) \
-                or not isinstance(rec.sweep_idx, int) \
-                or rec.sweep_idx < 0:
+                or bar_index(rec.sweep_idx) is None \
+                or bar_index(rec.expiry_bar) is None:
             raise ValueError("degenerate sweep record")
+        rec.direction = direction_of(rec.direction)
+        for f in ("trigger_idx", "confirm_idx"):
+            v = getattr(rec, f)
+            if v is not None and bar_index(v) is None:
+                raise ValueError("degenerate sweep record")
         for f in ("sweep_level", "sweep_high", "sweep_low",
                   "sweep_close", "sweep_open", "sweep_extreme",
                   "opp_extreme", "trigger_level"):
@@ -201,11 +216,22 @@ class SweepRecord:
                 if v is None or v <= 0:
                     raise ValueError("degenerate sweep record")
                 setattr(rec, f, v)
-        if rec.phase == "armed" and (
-                rec.entry is None or rec.stop is None
-                or rec.invalidation is None or rec.target is None
-                or rec.atr is None or rec.confirm_idx is None):
-            raise ValueError("armed record without frozen levels")
+        if rec.phase in ("triggered", "armed") \
+                and rec.trigger_idx is None:
+            raise ValueError("triggered record without trigger bar")
+        if rec.phase == "armed":
+            if (rec.entry is None or rec.stop is None
+                    or rec.invalidation is None or rec.target is None
+                    or rec.atr is None or rec.confirm_idx is None):
+                raise ValueError("armed record without frozen levels")
+            d = rec.direction
+            if not rec.sweep_idx < rec.trigger_idx < rec.confirm_idx \
+                    or rec.entry != rec.sweep_level \
+                    or (rec.entry - rec.stop) * d <= 0 \
+                    or (rec.entry - rec.invalidation) * d <= 0 \
+                    or (rec.target - rec.entry) * d <= 0 \
+                    or (rec.entry - rec.sweep_extreme) * d <= 0:
+                raise ValueError("armed record geometry degenerate")
         return rec
 
 
@@ -312,7 +338,8 @@ class _Engine:
                     continue
                 del self.pending[key]
                 if collect:
-                    out.append(self._setup(rec, t, o, h, l, c, v))
+                    append_unique_setup(
+                        out, self._setup(rec, t, o, h, l, c, v))
         # --- new sweep on bar t: London session only, of the frozen
         # Asia edge (evaluated from the NEXT bar on).
         if sess == "london" and self.frozen_asia is not None:
@@ -581,10 +608,14 @@ class JudasSwingPlaybook(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("sweep_idx", "trigger_idx", "confirm_idx", "retest_idx",
                 "direction", "sweep_session", "sweep_level",
                 "sweep_extreme", "entry", "stop", "invalidation")
@@ -595,26 +626,36 @@ class JudasSwingPlaybook(Playbook):
             return False, (
                 f"judas_swing sweeps in the London session only, got "
                 f"{c['sweep_session']!r}")
-        if c["direction"] not in (1, -1) or any(
-                isinstance(c[k], bool) or not isinstance(c[k], int)
-                for k in ("sweep_idx", "trigger_idx", "confirm_idx",
-                          "retest_idx")) or any(
-                _fin(c[k]) is None or c[k] <= 0
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        idx = {k: bar_index(c[k]) for k in
+               ("sweep_idx", "trigger_idx", "confirm_idx",
+                "retest_idx")}
+        if any(v is None for v in idx.values()) or any(
+                fin_pos(c[k]) is None
                 for k in ("sweep_level", "sweep_extreme", "entry",
                           "stop", "invalidation")):
             return False, "degenerate setup facts"
-        if not (c["sweep_idx"] < c["trigger_idx"] < c["confirm_idx"]
-                < c["retest_idx"]):
+        if not (idx["sweep_idx"] < idx["trigger_idx"]
+                < idx["confirm_idx"] < idx["retest_idx"]):
             return False, "sweep < trigger < confirm < retest ordering"
-        if c["trigger_idx"] - c["sweep_idx"] > TRIGGER_BARS:
+        if idx["trigger_idx"] - idx["sweep_idx"] > TRIGGER_BARS:
             return False, "trigger outside the 5-bar window"
-        if c["confirm_idx"] - c["sweep_idx"] > CONFIRM_BARS:
+        if idx["confirm_idx"] - idx["sweep_idx"] > CONFIRM_BARS:
             return False, "confirmation outside the 10-bar window"
-        if c["retest_idx"] - c["confirm_idx"] > ARMED_BARS:
+        if idx["retest_idx"] - idx["confirm_idx"] > ARMED_BARS:
             return False, "retest outside the 12-bar armed window"
-        if c["entry"] != c["sweep_level"]:
+        if idx["retest_idx"] != signal.index:
+            return False, "retest bar != signal bar"
+        if fin_pos(c["entry"]) != fin_pos(c["sweep_level"]):
             return False, "entry must be the swept Asia level"
-        return True, ""
+        # The sweep extreme sits beyond the swept level on the
+        # adverse side; a same-side extreme is not a sweep.
+        if (fin_pos(c["entry"]) - fin_pos(c["sweep_extreme"])) \
+                * signal.direction <= 0:
+            return False, "sweep extreme on the wrong side"
+        return geometry_facts_ok(c, signal.direction)
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:

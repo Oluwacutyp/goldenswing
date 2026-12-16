@@ -174,4 +174,10 @@ def checklist_evidence(touch, o, h, l, c, *, timestamp=None,
 def conviction_score_delta(conviction: float) -> float:
     """Bounded base-score modulation from conviction: +-6 points,
     2 points per conviction unit.  Evidence, never a gate."""
+    # Junk conviction is no evidence (0), never a NaN score:
+    # np.clip(NaN) is NaN and poisoned the QM signal score.
+    if isinstance(conviction, bool) or not isinstance(
+            conviction, (int, float)) \
+            or not np.isfinite(conviction):
+        return 0.0
     return float(np.clip(2.0 * conviction, -6.0, 6.0))

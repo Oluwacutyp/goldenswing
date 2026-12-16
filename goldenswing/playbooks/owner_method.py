@@ -37,14 +37,47 @@ Pre-declared definitions (fixed before measuring):
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
 from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.base import sound_ohlc_frame
 
 SPREAD_GOLD = 0.24
+
+
+def _exact_dir(value) -> int:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
+def _finite_pos(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and out > 0 else None
+
+
+def _spacing_ok(tf: str, times) -> bool:
+    """Median bar spacing is the labelled TF; a mislabelled
+    HTF frame reads forming bars as closed (lookahead)."""
+    if tf not in DUR or len(times) < 3:
+        return False
+    diffs = np.diff(pd.DatetimeIndex(times).asi8) / 60e9
+    want = float(DUR[tf])
+    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
+                and diffs.min() >= 0.5 * want)
+
+
+#: Bias/key-level reads older than TF + long weekend are a
+#: dead feed, not a read (play5b audit).
+_STALE_EXTRA_MIN = 96 * 60
 
 
 @dataclass
@@ -59,7 +92,10 @@ class Trigger:
 
 
 def sma(x: np.ndarray, n: int) -> np.ndarray:
+    x = np.asarray(x, dtype=float)
     out = np.full(len(x), np.nan)
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        return out
     if len(x) >= n:
         c = np.cumsum(np.insert(x, 0, 0.0))
         out[n - 1:] = (c[n:] - c[:-n]) / n
@@ -72,7 +108,8 @@ def direction_series(df: pd.DataFrame) -> np.ndarray:
     d = np.zeros(len(df), dtype=int)
     d[(close > s200) & (s50 > s200)] = 1
     d[(close < s200) & (s50 < s200)] = -1
-    d[np.isnan(s200)] = 0
+    d[~np.isfinite(s200) | ~np.isfinite(s50)
+      | ~np.isfinite(close) | (close <= 0)] = 0
     return d
 
 
@@ -89,7 +126,8 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
     high = np.asarray(high, dtype=float)
     low = np.asarray(low, dtype=float)
     n = len(high)
-    if n != len(low) or n <= 2 * w or w < 1:
+    if n != len(low) or isinstance(w, bool) \
+            or not isinstance(w, int) or n <= 2 * w or w < 1:
         return []
     core_h = high[w:n - w]
     core_l = low[w:n - w]
@@ -124,6 +162,11 @@ def swings(high: np.ndarray, low: np.ndarray, w: int = 2):
 
 
 def confirmation_candle(df: pd.DataFrame, i: int, direction: int) -> str | None:
+    direction = _exact_dir(direction)
+    if direction == 0 or isinstance(i, bool) \
+            or not isinstance(i, int) or not sound_ohlc_frame(df) \
+            or i < 1 or i >= len(df):
+        return None
     o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
     for j in range(max(1, i - 2), i + 1):
@@ -182,6 +225,11 @@ def fvg_zones(df: pd.DataFrame):
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     out = []
     for i in range(2, len(df)):
+        if not np.isfinite([h[i], lo[i], h[i - 2],
+                            lo[i - 2]]).all() \
+                or min(h[i], lo[i], h[i - 2], lo[i - 2]) <= 0 \
+                or h[i] < lo[i] or h[i - 2] < lo[i - 2]:
+            continue
         if lo[i] > h[i - 2]:
             out.append((i, 1, float(h[i - 2]), float(lo[i])))
         if h[i] < lo[i - 2]:
@@ -191,13 +239,33 @@ def fvg_zones(df: pd.DataFrame):
 
 def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
              timeout: int = 96) -> dict | None:
-    """Entry at trigger-bar close; exits from next bar, stop-first."""
+    """Entry at trigger-bar close; exits from next bar, stop-first.
+    Junk geometry (NaN/wrong-side stop, direction 2/True,
+    negative index wrapping to the frame tail, negative spread
+    fabricating R) returns None, never an outcome (play5b)."""
+    if not sound_ohlc_frame(df) or t is None:
+        return None
+    d = _exact_dir(getattr(t, "direction", None))
+    entry = _finite_pos(getattr(t, "entry", None))
+    stop = _finite_pos(getattr(t, "stop", None))
+    target = _finite_pos(getattr(t, "target", None))
+    if d == 0 or entry is None or stop is None or target is None \
+            or isinstance(t.index, bool) \
+            or not isinstance(t.index, int) \
+            or isinstance(timeout, bool) \
+            or not isinstance(timeout, int) or timeout < 1 \
+            or isinstance(spread, bool) \
+            or not isinstance(spread, (int, float)) \
+            or not math.isfinite(float(spread)) or spread < 0:
+        return None
+    t = Trigger(t.kind, t.index, d, entry, stop, target,
+                getattr(t, "zone", (0.0, 0.0)))
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float); o = df["open"].to_numpy(float)
-    risk = abs(t.entry - t.stop)
-    if risk <= 0 or t.index + 1 >= len(df):
+    risk = (t.entry - t.stop) * d
+    if risk <= 0 or t.index < 0 or t.index + 1 >= len(df):
         return None
-    if (t.target - t.entry) * t.direction <= 0:
+    if (t.target - t.entry) * d <= 0:
         return None
     cost_r = spread / risk
     end = min(len(df), t.index + 1 + timeout)
@@ -227,13 +295,23 @@ DUR = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
 
 def asof_dir(htf: pd.DataFrame, dirs: np.ndarray, tf: str,
              times: pd.Series) -> np.ndarray:
-    """Direction of last HTF bar CLOSED by each M15 bar end."""
+    """Direction of last HTF bar CLOSED by each M15 bar end.
+    Stale (dead-feed) or mislabelled-spacing HTF reads 0."""
+    out = np.zeros(len(times), dtype=int)
+    if tf not in DUR or htf is None or "time" not in htf \
+            or len(dirs) != len(htf) \
+            or not _spacing_ok(tf, htf["time"]):
+        return out
     end = (htf["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
     q = (times + pd.Timedelta(minutes=15)).to_numpy()
     idx = np.searchsorted(end, q, side="right") - 1
-    out = np.zeros(len(times), dtype=int)
-    ok = idx >= 0
-    out[ok] = dirs[idx[ok]]
+    age_min = (pd.DatetimeIndex(q).asi8
+               - pd.DatetimeIndex(end).asi8[
+                   np.maximum(idx, 0)]) / 60e9
+    ok = (idx >= 0) & (age_min <= DUR[tf] + _STALE_EXTRA_MIN)
+    vals = np.array([_exact_dir(v) for v in np.asarray(dirs)],
+                    dtype=int)
+    out[ok] = vals[idx[ok]]
     return out
 
 
@@ -248,9 +326,16 @@ def key_level(h4: pd.DataFrame, times: pd.Series,
     end = (h4["time"] + pd.Timedelta(minutes=240)).to_numpy()
     q = (times + pd.Timedelta(minutes=15)).to_numpy()
     out = np.zeros(len(times), dtype=bool)
+    if not _spacing_ok("H4", h4["time"]) \
+            or len(price) != len(times):
+        return out
     for n in range(len(times)):
         k = np.searchsorted(end, q[n], side="right") - 1
-        if k < 0 or not np.isfinite(atr[k]) or atr[k] <= 0:
+        if k < 0 or not np.isfinite(atr[k]) or atr[k] <= 0 \
+                or not np.isfinite(price[n]) or price[n] <= 0 \
+                or (pd.Timestamp(q[n]) - pd.Timestamp(end[k])
+                    ).total_seconds() / 60 \
+                > DUR["H4"] + _STALE_EXTRA_MIN:
             continue
         tol = 0.25 * atr[k]
         levels = [p for (i, p, _) in sw if k - 60 <= i and i + 2 <= k]
@@ -270,13 +355,24 @@ def key_level(h4: pd.DataFrame, times: pd.Series,
 
 
 def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
+    if not sound_ohlc_frame(m15) or not sound_ohlc_frame(m5) \
+            or "time" not in m15 or "time" not in m5 \
+            or not _spacing_ok("M15", m15["time"]) \
+            or not _spacing_ok("M5", m5["time"]):
+        return [], {}
     h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
     c = m15["close"].to_numpy(float); o = m15["open"].to_numpy(float)
     atr = atr_series(h, lo, c)
     trig: list[Trigger] = []
 
     def add(kind, i, d, stop, target, zone=(0.0, 0.0)):
-        if i < 210 or not np.isfinite(atr[i]) or atr[i] <= 0:
+        if i < 210 or i >= len(c) or _exact_dir(d) == 0 \
+                or not np.isfinite(atr[i]) or atr[i] <= 0 \
+                or _finite_pos(c[i]) is None \
+                or _finite_pos(stop) is None \
+                or _finite_pos(target) is None \
+                or (c[i] - stop) * d <= 0 \
+                or (target - c[i]) * d <= 0:
             return
         if abs(c[i] - stop) < 0.2 * atr[i]:
             return
@@ -375,7 +471,11 @@ def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
     m15_end = (m15["time"] + pd.Timedelta(minutes=15)).to_numpy()
     for (bi, bd) in m5_bos:
         k = int(np.searchsorted(m15_end, m5_end[bi], side="left"))
-        if k < len(c):
+        # Only a BOS ending inside that M15 bar's window
+        # buckets there; an ancient/gap BOS used to land on
+        # bar 0 (or the first bar after a gap).
+        if k < len(c) and m5_end[bi] > m15_end[k] \
+                - pd.Timedelta(minutes=15):
             bos_by_m15.setdefault(k, []).append(bd)
     sw_sorted = sorted(sw)
     for a in range(len(sw_sorted)):
@@ -416,9 +516,14 @@ def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
 
 
 def stats(rows: list[dict]) -> dict:
+    rows = [x for x in (rows or [])
+            if isinstance(x, dict)
+            and isinstance(x.get("r"), (int, float))
+            and not isinstance(x.get("r"), bool)
+            and math.isfinite(float(x["r"]))]
     if not rows:
         return {"n": 0}
-    r = np.array([x["r"] for x in rows])
+    r = np.array([x["r"] for x in rows], dtype=float)
     wins, losses = r[r > 0], r[r < 0]
     half = len(rows) // 2
     return {
@@ -434,6 +539,9 @@ def stats(rows: list[dict]) -> dict:
 
 
 def session(hour: int) -> str:
+    if isinstance(hour, bool) or not isinstance(hour, int) \
+            or not 0 <= hour <= 23:
+        return "off"
     return ("asia" if hour < 7 else "london" if hour < 12 else
             "overlap" if hour < 16 else "newyork" if hour < 21 else "off")
 

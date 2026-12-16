@@ -302,7 +302,7 @@ def test_check_live_signal_gates():
     # Tampered: neckline target moved to the entry -> 0R, must fail.
     sigs[0].targets = [sigs[0].entry_ref]
     ok, reason = pb.check_live_signal(sigs[0], _ctx(df))
-    assert not ok and "0.00R" in reason
+    assert not ok and reason  # 0R target refused at the gate
 
 
 def test_m15_params_are_calendar_equivalents():

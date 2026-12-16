@@ -32,6 +32,7 @@ from ..backtest.validation import COMBO_A
 from ..contextmap import HuntingGround
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
+from .signal_sanity import instrument_ok, signal_sane
 
 #: The validated anchor configuration.  Do not touch without a new
 #: experiment — the confluence book's canary depends on it.
@@ -91,10 +92,11 @@ class SweepReversalPlaybook(Playbook):
         # the contract covers what is external to it: the validated
         # universe.  A book-eligible candidate outside it means the
         # playbook is running somewhere it was never validated.
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        return True, ""
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        return signal_sane(signal, ctx)
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         out: list[Candidate] = []

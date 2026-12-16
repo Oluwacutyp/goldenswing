@@ -43,6 +43,19 @@ MIN_PF = 1.10
 MIN_TRADES = 30
 
 
+def _float_array(values):
+    """A real numeric 1-D price array, else None.  String /
+    bool / object / complex arrays never parse into prices:
+    ``np.asarray(["100"], dtype=float)`` fabricates a bar."""
+    try:
+        arr = np.asarray(values)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if arr.dtype.kind not in "fiu" or arr.ndim != 1:
+        return None
+    return arr.astype(float)
+
+
 def atr(high, low, close, i: int, n: int = ATR_N) -> float:
     """Wilder ATR(n) at closed bar ``i`` (0.0 when ``i < n - 1``).
 
@@ -67,12 +80,8 @@ def avg_body(close, open_, i: int, n: int = 20) -> float:
             or not np.isfinite(i) or not np.isfinite(n) \
             or int(i) != i or int(n) != n or i < 1 or n < 1:
         return 0.0
-    try:
-        c = np.asarray(close, dtype=float)
-        o = np.asarray(open_, dtype=float)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    if c.ndim != 1 or o.ndim != 1:
+    c, o = _float_array(close), _float_array(open_)
+    if c is None or o is None:
         return 0.0
     m = min(len(c), len(o), int(i))
     lo = max(0, m - int(n))
@@ -83,7 +92,8 @@ def avg_body(close, open_, i: int, n: int = 20) -> float:
         & (c[lo:m] > 0) & (o[lo:m] > 0)
     if not sound.any():
         return 0.0
-    return float(bodies[sound].mean())
+    out = float(bodies[sound].mean())
+    return out if np.isfinite(out) else 0.0
 
 #: Median live spread, XAUUSDm (measured; scripts' SPREAD).
 #: Bars are bid: entry pays ask, exit receives bid, so every
@@ -121,8 +131,10 @@ def simulate_exit(direction: int, entry: float, stop: float,
     if None in (entry, stop, invalidation, target, spread):
         return None
     if min(entry, stop, invalidation, target) <= 0 \
-            or spread < 0 or (target - entry) * direction <= 0 \
+            or spread < 0 or spread > 100 \
+            or (target - entry) * direction <= 0 \
             or (entry - invalidation) * direction <= 0:
+        # An absurd spread overflows cost R to -inf.
         return None
     if isinstance(start_idx, bool) or isinstance(max_hold, bool) \
             or not isinstance(start_idx, (int, float)) \
@@ -134,20 +146,21 @@ def simulate_exit(direction: int, entry: float, stop: float,
             or start_idx < 0 or max_hold <= 0:
         return None
     start_idx, max_hold = int(start_idx), int(max_hold)
-    try:
-        o = np.asarray(o, dtype=float)
-        h = np.asarray(h, dtype=float)
-        l = np.asarray(l, dtype=float)
-        c = np.asarray(c, dtype=float)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if any(a.ndim != 1 for a in (o, h, l, c)) \
+    o, h, l, c = (_float_array(o), _float_array(h),
+                  _float_array(l), _float_array(c))
+    if any(a is None for a in (o, h, l, c)) \
             or not (len(o) == len(h) == len(l) == len(c)):
         return None
     risk = (entry - stop) * direction
     if not np.isfinite(risk) or risk <= 0:
         return None
     cost_r = spread / risk
+    if not np.isfinite(cost_r):
+        return None
+
+    def _out(r_value, k, why):
+        return (float(r_value), k, why) \
+            if np.isfinite(r_value) else None
     n = len(c)
     for k in range(start_idx + 1, min(start_idx + max_hold + 1, n)):
         # A corrupt bar in the walk voids the outcome: an inf
@@ -166,23 +179,23 @@ def simulate_exit(direction: int, entry: float, stop: float,
         if direction == 1:
             if l[k] <= stop:
                 fill = min(float(o[k]), stop)
-                return (fill - entry) / risk - cost_r, k, "stop"
+                return _out((fill - entry) / risk - cost_r, k, "stop")
             if h[k] >= target:
                 fill = max(float(o[k]), target)
-                return (fill - entry) / risk - cost_r, k, "target"
+                return _out((fill - entry) / risk - cost_r, k, "target")
             if c[k] < invalidation:
-                return (c[k] - entry) / risk - cost_r, k, \
-                    "invalidation"
+                return _out((c[k] - entry) / risk - cost_r, k,
+                            "invalidation")
         else:
             if h[k] >= stop:
                 fill = max(float(o[k]), stop)
-                return (entry - fill) / risk - cost_r, k, "stop"
+                return _out((entry - fill) / risk - cost_r, k, "stop")
             if l[k] <= target:
                 fill = min(float(o[k]), target)
-                return (entry - fill) / risk - cost_r, k, "target"
+                return _out((entry - fill) / risk - cost_r, k, "target")
             if c[k] > invalidation:
-                return (entry - c[k]) / risk - cost_r, k, \
-                    "invalidation"
+                return _out((entry - c[k]) / risk - cost_r, k,
+                            "invalidation")
     return None
 
 
@@ -202,10 +215,12 @@ def summarize(r_multiples: list[float]) -> dict:
             items = list(r_multiples)
         except TypeError:
             items = []
+        # |R| beyond 1e6 is corrupt, not a trade: two such
+        # values overflow total/PF to inf/nan readings.
         rs = [float(r) for r in items
               if not isinstance(r, bool)
               and isinstance(r, (int, float))
-              and np.isfinite(r)]
+              and np.isfinite(r) and abs(r) <= 1e6]
     n = len(rs)
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r < 0]
@@ -255,19 +270,14 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     only ever need recent swings, and a full rescan from bar 0 on
     every call would be O(n^2) over a 2-year frame.
     """
-    if isinstance(n, bool) or isinstance(lookback, bool) \
-            or isinstance(up_to, bool):
+    # Exact ints only: int("3") / int(2.9) fabricate a swing
+    # definition the caller never declared.
+    if any(isinstance(v, bool) or not isinstance(v, int)
+           for v in (n, lookback, up_to)):
         return [], []
-    try:
-        n = int(n)
-        lookback = int(lookback)
-        up_to = int(up_to)
-        h = np.asarray(high, dtype=float)
-        l = np.asarray(low, dtype=float)
-    except (TypeError, ValueError, OverflowError):
-        return [], []
-    if h.ndim != 1 or l.ndim != 1 or len(h) != len(l) \
-            or n < 1 or lookback < 0:
+    h, l = _float_array(high), _float_array(low)
+    if h is None or l is None or len(h) != len(l) \
+            or n < 1 or lookback < 0 or up_to < 0:
         return [], []
     lo = max(n, up_to - lookback)
     hi = min(up_to, len(h) - n - 1)
@@ -374,7 +384,7 @@ def floor_aware_invalidation(high, low, entry: float,
     real levels; it never invents a price at the floor.
     """
     def _price(v):
-        if isinstance(v, (bool, str, bytes)):
+        if isinstance(v, (bool, np.bool_, str, bytes)):
             return None
         try:
             out_v = float(v)

@@ -88,8 +88,11 @@ DATA = Path(__file__).resolve().parents[1] / "data" \
 RECORDED = {
     "killzone_open": {"trades": 371, "total_r": 200.2, "pf": 2.40,
                       "h1": 98.7, "h2": 101.5},
-    "judas_swing": {"trades": 97, "total_r": 77.5, "pf": 3.30,
-                    "h1": 43.0, "h2": 34.4},
+    # judas re-measured 2026-12-15 (play5c): 11 of the 97
+    # recorded trades were same-bar/same-entry duplicates from
+    # multiple sweeps of one Asia level retesting together.
+    "judas_swing": {"trades": 86, "total_r": 74.5, "pf": 3.68,
+                    "h1": 40.6, "h2": 33.8},
 }
 
 

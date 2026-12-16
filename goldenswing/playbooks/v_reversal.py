@@ -51,6 +51,9 @@ from ..backtest.harness import Outcome
 from .base import Candidate, EngineContext, Playbook
 from .common import (MAX_HOLD_BARS, STOP_BUFFER_ATR, TARGET_R, simulate_exit)
 from ..live.atr import FrameAtr
+from .signal_sanity import (
+    bar_index, context_of, facts_match_signal, geometry_facts_ok,
+    instrument_ok, signal_sane)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -232,17 +235,32 @@ class VReversalPlaybook(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("spike_idx", "reclaim_idx", "direction")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        if c["reclaim_idx"] - c["spike_idx"] > RECLAIM_BARS:
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        spike = bar_index(c["spike_idx"])
+        reclaim = bar_index(c["reclaim_idx"])
+        if None in (spike, reclaim):
+            return False, "degenerate setup facts"
+        if reclaim <= spike:
+            return False, "reclaim must come strictly after the spike"
+        if reclaim - spike > RECLAIM_BARS:
             return False, "reclaim outside the 3-bar window"
-        return True, ""
+        if reclaim != signal.index:
+            return False, "reclaim bar != signal bar"
+        return geometry_facts_ok(c, signal.direction)
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:

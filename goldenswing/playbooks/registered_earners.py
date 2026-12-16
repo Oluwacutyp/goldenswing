@@ -55,6 +55,7 @@ refusal stays with the desk.
 """
 from __future__ import annotations
 
+import copy
 from typing import ClassVar
 
 import pandas as pd
@@ -69,6 +70,7 @@ from .base import (
     Playbook,
     _exact_direction,
     _finite_number,
+    sound_ohlc_frame,
     sound_spread,
 )
 from .chart_patterns import earner_triggers as pattern_triggers
@@ -96,23 +98,36 @@ def _norm(df):
     if any(cols.count(c) != 1
            for c in ("open", "high", "low", "close")):
         return None
+    if not sound_ohlc_frame(df):
+        return None
     try:
         if "time" in cols:
             if cols.count("time") != 1:
                 return None
             if pd.api.types.is_datetime64_any_dtype(df["time"]):
-                return df
-            out = df.copy()
-            out["time"] = pd.to_datetime(df["time"], utc=True,
-                                         errors="raise")
-            if out["time"].isna().any():
+                out = df
+            elif pd.api.types.is_numeric_dtype(df["time"]) \
+                    or pd.api.types.is_bool_dtype(df["time"]):
+                # Epoch ints parse as nanoseconds since 1970:
+                # a stale frame wearing a real frame's prices.
                 return None
-            return out
-        if not isinstance(df.index, pd.DatetimeIndex) \
-                or df.index.hasnans:
+            else:
+                out = df.copy()
+                out["time"] = pd.to_datetime(
+                    df["time"], utc=True, errors="raise")
+            times = pd.DatetimeIndex(out["time"])
+        elif isinstance(df.index, pd.DatetimeIndex):
+            out = df.copy()
+            out["time"] = pd.DatetimeIndex(df.index)
+            times = pd.DatetimeIndex(df.index)
+        else:
             return None
-        out = df.copy()
-        out["time"] = pd.DatetimeIndex(df.index)
+        # Strictly increasing or absent: unsorted/duplicate
+        # time makes every asof/searchsorted bias read a
+        # lookahead (or an ambiguous bar), never a signal.
+        if times.hasnans or not times.is_monotonic_increasing \
+                or times.has_duplicates:
+            return None
         return out
     except (TypeError, ValueError, OverflowError):
         return None
@@ -145,6 +160,28 @@ def _setup_facts(context, signal, name):
         ev = {}
     if not isinstance(ev, dict):
         return None, f"{name} evidence unreadable"
+    # The signal itself must agree with the setup facts when
+    # it carries them: a context for this earner stapled to a
+    # signal pointing the other way / another playbook's kind /
+    # a moved entry is an alias, not this setup.
+    sig_dir = getattr(signal, "direction", None)
+    if sig_dir is not None and _exact_direction(sig_dir) != d:
+        return None, "signal direction disagrees with setup"
+    sig_kind = getattr(signal, "kind", None)
+    if sig_kind is not None and sig_kind != name:
+        return None, f"signal kind {sig_kind!r} != {name!r}"
+    for attr, want in (("entry_ref", prices[0]),
+                       ("invalidation", prices[1])):
+        got = _finite_number(getattr(signal, attr, None))
+        if got is not None and got > 0 \
+                and abs(got - want) > 1e-6 * max(1.0, abs(want)):
+            return None, f"signal {attr} disagrees with setup"
+    sig_targets = getattr(signal, "targets", None)
+    if isinstance(sig_targets, (list, tuple)) and sig_targets:
+        got = _finite_number(sig_targets[0])
+        if got is None or abs(got - prices[2]) > \
+                1e-6 * max(1.0, abs(prices[2])):
+            return None, "signal target disagrees with setup"
     return (d, *prices, ev), ""
 
 
@@ -278,7 +315,10 @@ class _EarnerBase(Playbook):
                     and i + 1 + self.timeout > len(frame)):
                 why = "open"
             active_until = exit_idx
-            atr_i = float(atr[i])
+            atr_raw = _finite_number(float(atr[i])) \
+                if i < len(atr) else None
+            atr_i = atr_raw if atr_raw is not None \
+                and atr_raw > 0 else 0.0
             legs = floor_legs(full.entry, full.stop, full.target,
                               d, atr_i)
             ev = dict(evidence)
@@ -568,6 +608,8 @@ class SweepReclaimAPlaybook(_EarnerBase):
         # hold), not the unified 96 — r_net must stay the lane's.
         out = super().candidates(ctx)
         frame = _norm(ctx.df)
+        if frame is None:
+            return out
         for cand in out:
             ev = cand.context[self.name]
             from .sweep_reclaim import ReclaimSignal
@@ -581,8 +623,10 @@ class SweepReclaimAPlaybook(_EarnerBase):
                 score=ev.get("score", 80.0), grade="A+",
                 components=ev.get("components", {}))
             if cand.outcome.exit_reason != "open":
-                cand.outcome.r_net = float(sweep_simulate(
+                r_sweep = _finite_number(sweep_simulate(
                     frame, sig, spread=self.spread))
+                if r_sweep is not None:
+                    cand.outcome.r_net = r_sweep
         return out
 
     def _check_evidence(self, ev, d):
@@ -862,12 +906,21 @@ class _ObMidpointBase(_EarnerBase):
                 cand.signal_index - offset) or {})
             if not setup:
                 continue
-            setup["formed"] = int(setup["formed"]) + offset
-            setup["ob_bar"] = int(setup["ob_bar"]) + offset
-            res = simulate_setup(
-                frame, setup, entry_mode="midpoint",
-                target_mode="liquidity_max")
-            if res and res.get("r") is not None:
+            try:
+                setup["formed"] = int(setup["formed"]) + offset
+                setup["ob_bar"] = int(setup["ob_bar"]) + offset
+                res = simulate_setup(
+                    frame, setup, entry_mode="midpoint",
+                    target_mode="liquidity_max")
+            except Exception as exc:  # noqa: BLE001 - one junk
+                # setup never kills the earner's other candidates
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                continue
+            if res and _finite_number(res.get("r")) is not None \
+                    and isinstance(res.get("exit_bar"), int) \
+                    and not isinstance(res.get("exit_bar"), bool) \
+                    and cand.signal_index <= res["exit_bar"] \
+                    < len(frame):
                 cand.outcome.r_net = float(res["r"])
                 cand.outcome.exit_index = int(res["exit_bar"])
                 cand.outcome.hold_bars = (
@@ -984,12 +1037,15 @@ class _RosterHierBase(_EarnerBase):
     def _bias(self, frame_df, when, direction) -> bool:
         if frame_df is None or len(frame_df) == 0:
             return False
-        close = frame_df["close"].astype(float)
-        ema = close.ewm(span=200, adjust=False).mean()
-        sign = (close - ema).apply(
-            lambda v: 1 if v > 0 else (-1 if v < 0 else 0))
-        sign.index = _times(frame_df)
-        val = sign.asof(when)
+        try:
+            close = frame_df["close"].astype(float)
+            ema = close.ewm(span=200, adjust=False).mean()
+            sign = (close - ema).apply(
+                lambda v: 1 if v > 0 else (-1 if v < 0 else 0))
+            sign.index = _times(frame_df)
+            val = sign.asof(when)
+        except Exception:  # noqa: BLE001 - unreadable bias absent
+            return False
         return val == direction
 
     def _thread_inner(self, pb) -> None:
@@ -1058,10 +1114,16 @@ class _RosterHierBase(_EarnerBase):
                 "score": SLEEVE_BASE_SCORE,
                 "score_kind": "sleeve_placeholder",
             })
+            # Copy, never mutate the inner roster candidate:
+            # its signal/outcome may be ranked under the
+            # roster name in the same scan.
+            sig = copy.copy(sig)
             sig.kind = self.name
             sig.live_context = dict(context)
+            outcome = copy.copy(cand.outcome)
+            outcome.signal = sig
             out.append(Candidate(
-                playbook=self.name, outcome=cand.outcome,
+                playbook=self.name, outcome=outcome,
                 base_score=SLEEVE_BASE_SCORE,
                 thesis=(f"{self.name} {'LONG' if d > 0 else 'SHORT'}"
                         f" @ {entry:.2f} — {self.measured}"),
@@ -1222,7 +1284,10 @@ class QmM15DailyHierPlaybook(QmM15HierPlaybook):
             return []
         ema = _ema(closes, D1_EMA_LEN)
         times = _times(self._d1)
-        frame_times = _times(_norm(ctx.df))
+        frame = _norm(ctx.df)
+        if frame is None:
+            return []
+        frame_times = _times(frame)
         kept: list[Candidate] = []
         for cand in out:
             when = frame_times[cand.signal_index]

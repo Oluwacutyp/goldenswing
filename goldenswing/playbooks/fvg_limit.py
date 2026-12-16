@@ -75,6 +75,14 @@ from ..live.shared_mechanisms import (
 from ..v2_confluence.fvg import FVGTracker, FVGZone
 from .base import Candidate, EngineContext, Playbook
 from .common import SPREAD, confirmed_swings
+from .signal_sanity import (
+    bar_index,
+    context_of,
+    facts_match_signal,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+)
 
 #: Validated instruments (XAUUSD H1).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -687,14 +695,38 @@ class FVGLimitPlaybook(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("touch_index", "edge", "stop", "direction")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        touch = bar_index(c["touch_index"])
+        edge, stop = fin_pos(c["edge"]), fin_pos(c["stop"])
+        if touch is None or edge is None or stop is None:
+            return False, "degenerate setup facts"
+        if touch != signal.index:
+            return False, "touch bar != signal bar"
+        if (edge - stop) * signal.direction <= 0:
+            return False, "stop on the wrong side of the edge"
+        if "zone_top" in c or "zone_bottom" in c:
+            top = fin_pos(c.get("zone_top"))
+            bottom = fin_pos(c.get("zone_bottom"))
+            if top is None or bottom is None or top < bottom:
+                return False, "zone bounds degenerate"
+        if "zone_formed_idx" in c:
+            formed = bar_index(c["zone_formed_idx"])
+            if formed is None or formed >= touch:
+                return False, "zone formed at/after the touch"
         return True, ""
 
     # ------------------------------------------------------- live path

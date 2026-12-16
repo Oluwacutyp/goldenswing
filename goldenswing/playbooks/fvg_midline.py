@@ -50,6 +50,14 @@ from ..live.shared_mechanisms import R_FLOOR, assess_r_floor, ladder_progress
 from .base import Candidate, EngineContext, Playbook
 from .common import confirmed_swings
 from .fvg_limit import declare_floor_ladder
+from .signal_sanity import (
+    bar_index,
+    context_of,
+    fin,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+)
 
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve was validated without scoring.  OOS promotion must calibrate
@@ -386,22 +394,40 @@ class FVGMidlinePlaybook(Playbook):
         # scanner regressed — a system bug, never a trade.  The live
         # loop passes no Candidate context, so live_signal attaches the
         # setup facts to the signal itself (signal.live_context).
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         if "choch_index" in c:
-            choch_age = signal.index - c["choch_index"]
-            if choch_age > MAX_CHOCH_AGE_AT_FILL:
+            choch = bar_index(c["choch_index"])
+            if choch is None:
+                return False, "CHoCH bar degenerate"
+            choch_age = signal.index - choch
+            if choch_age < 0 or choch_age > MAX_CHOCH_AGE_AT_FILL:
                 return False, (
                     f"CHoCH {choch_age} bars old at fill — outside the "
                     f"validated freshness envelope (≤{MAX_CHOCH_AGE_AT_FILL})")
         if "risk_atr" in c:
-            risk_atr = c["risk_atr"]
-            if not (MIN_RISK_ATR <= risk_atr <= MAX_RISK_ATR):
+            risk_atr = fin(c["risk_atr"])
+            if risk_atr is None or not (
+                    MIN_RISK_ATR <= risk_atr <= MAX_RISK_ATR):
                 return False, (
-                    f"stop {risk_atr:.2f} ATR outside the validated "
+                    f"stop {c['risk_atr']!r} ATR outside the validated "
                     f"{MIN_RISK_ATR}–{MAX_RISK_ATR} band")
+        for key in ("setup_index", "fill_index"):
+            if key in c and bar_index(c[key]) is None:
+                return False, f"{key} degenerate"
+        if "mid" in c and fin_pos(c["mid"]) is None:
+            return False, "midline price degenerate"
+        if "stop" in c:
+            stop = fin_pos(c["stop"])
+            if stop is None or (signal.entry_ref - stop) \
+                    * signal.direction <= 0:
+                return False, "stop on the wrong side of entry"
         return True, ""
 
     # ------------------------------------------------------- live signal

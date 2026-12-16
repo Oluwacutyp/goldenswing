@@ -111,6 +111,9 @@ from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
                      STOP_BUFFER_ATR, TARGET_R, confirmed_swings,
                      SPREAD, floor_aware_invalidation, simulate_exit)
 from ..live.atr import FrameAtr
+from .signal_sanity import (
+    bar_index, context_of, facts_match_signal, fin_pos, geometry_facts_ok,
+    instrument_ok, signal_sane)
 
 import math
 
@@ -809,10 +812,14 @@ class KillzoneOpenPlaybook(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD H1, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("session", "breakout_idx", "retest_idx", "direction",
                 "pre_low", "pre_high")
         missing = [k for k in need if k not in c]
@@ -822,18 +829,20 @@ class KillzoneOpenPlaybook(Playbook):
             return False, (
                 f"killzone_open fires on london/overlap opens only, "
                 f"got {c['session']!r}")
-        if c["direction"] not in (1, -1) \
-                or not isinstance(c["breakout_idx"], int) \
-                or isinstance(c["breakout_idx"], bool) \
-                or not isinstance(c["retest_idx"], int) \
-                or isinstance(c["retest_idx"], bool) \
-                or _fin(c["pre_low"]) is None \
-                or _fin(c["pre_high"]) is None \
-                or not c["pre_high"] > c["pre_low"] > 0:
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        breakout = bar_index(c["breakout_idx"])
+        retest = bar_index(c["retest_idx"])
+        pre_low, pre_high = fin_pos(c["pre_low"]), fin_pos(c["pre_high"])
+        if None in (breakout, retest, pre_low, pre_high) \
+                or not pre_high > pre_low:
             return False, "degenerate setup facts"
-        if c["retest_idx"] <= c["breakout_idx"]:
+        if retest <= breakout:
             return False, "retest must come strictly after breakout"
-        return True, ""
+        if retest != signal.index:
+            return False, "retest bar != signal bar"
+        return geometry_facts_ok(c, signal.direction)
 
     # ------------------------------------------------------- live path
     def live_signal(self, states: list, t: int, df=None) -> list:

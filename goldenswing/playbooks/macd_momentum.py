@@ -93,6 +93,15 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
+from .signal_sanity import (
+    context_of,
+    direction_of,
+    facts_match_signal,
+    fin,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+)
 
 #: Validated instrument (XAUUSD; the fixed-pips model is gold-only
 #: by construction — the Pine itself warns on non-XAUUSD symbols).
@@ -1403,36 +1412,45 @@ class MacdMomentumPlaybook(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD")
+        if not ok:
             return False, (
-                f"validated universe is XAUUSD, got "
-                f"{ctx.instrument!r} — the fixed-pips ladder is "
-                f"gold-only by construction")
-        c = context or getattr(signal, "live_context", None) or {}
+                reason + " — the fixed-pips ladder is "
+                "gold-only by construction")
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("entry", "stop", "targets", "direction", "score",
                 "grade", "setup_type")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        if isinstance(c["direction"], bool):
-            return False, "setup facts degenerate"
-        try:
-            d = int(c["direction"])
-            entry, stop = float(c["entry"]), float(c["stop"])
-            targets = [float(x) for x in c["targets"]]
-            score = float(c["score"])
-        except (TypeError, ValueError, OverflowError):
-            return False, "setup facts unmeasured"
-        if d not in (1, -1) or not all(
-                math.isfinite(v) and v > 0
-                for v in [entry, stop, *targets]) \
-                or not math.isfinite(score):
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        d = direction_of(c["direction"])
+        entry, stop = fin_pos(c["entry"]), fin_pos(c["stop"])
+        raw_targets = c["targets"]
+        targets = [fin_pos(x) for x in raw_targets] \
+            if isinstance(raw_targets, (list, tuple)) else [None]
+        score = fin(c["score"])
+        if entry is None or stop is None or score is None \
+                or any(t is None for t in targets) \
+                or not isinstance(c["grade"], str) or not c["grade"] \
+                or not isinstance(c["setup_type"], str) \
+                or not c["setup_type"]:
             return False, "setup facts degenerate"
         if len(targets) != 3:
             return False, f"ladder must carry 3 targets, got {targets}"
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.2f})"
+        if any((t - entry) * d <= 0 for t in targets) or any(
+                (targets[i + 1] - targets[i]) * d <= 0
+                for i in range(len(targets) - 1)):
+            return False, "ladder targets not ordered ahead of entry"
         if self.params.risk_model == "XAUUSD Fixed Pips":
             want_stop = (self.params.fixed_stop_pips
                          * self.params.xau_pip_size)
@@ -1447,10 +1465,7 @@ class MacdMomentumPlaybook(Playbook):
                     return False, (
                         f"TP{k + 1} distance {got:.2f} != "
                         f"${want:.2f} (fixed ladder)")
-        try:
-            bias_v = int(c.get("bias", 0))
-        except (TypeError, ValueError, OverflowError):
-            bias_v = 0
+        bias_v = direction_of(c.get("bias", 0))
         if c.get("bias_gated") and bias_v != d:
             return False, (
                 "bias gate on but signal direction disagrees with "

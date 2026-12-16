@@ -85,6 +85,15 @@ from ..live.atr import atr_at as _atr_canonical
 from ..live.shared_mechanisms import declare_ladder
 from .base import Candidate, EngineContext, Playbook
 from .qm_checklist import checklist_evidence, conviction_score_delta
+from .signal_sanity import (
+    bar_index,
+    context_of,
+    facts_match_signal,
+    fin,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+)
 
 #: M5 trigger swing_n (SCALP config: M5 trigger, swing_n=3).
 SWING_N = 3
@@ -869,37 +878,56 @@ class QMPlaybookBase(Playbook):
 
     def check_live_signal(self, signal, ctx: EngineContext,
                           context: dict | None = None) -> tuple[bool, str]:
-        # Independent re-verification of the QM facts.  The scanner
-        # guarantees all of these; a failure here is a scanner
-        # regression — a system bug, never a trade.
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD, got {ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("touch_index", "qm_level", "head", "neckline",
                 "break_index", "direction")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        if c["break_index"] >= c["touch_index"]:
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        touch = bar_index(c["touch_index"])
+        brk = bar_index(c["break_index"])
+        if touch is None or brk is None or any(
+                fin_pos(c[k]) is None
+                for k in ("qm_level", "head", "neckline")):
+            return False, "degenerate setup facts"
+        if brk >= touch:
             return False, "touch must come strictly after the break"
-        atr = signal.atr
+        if touch != signal.index:
+            return False, "touch bar != signal bar"
+        d = signal.direction
+        if (fin_pos(c["qm_level"]) - fin_pos(c["head"])) * d <= 0:
+            return False, "head on the wrong side of the QM level"
+        if (fin_pos(c["neckline"]) - fin_pos(c["qm_level"])) * d <= 0:
+            return False, "neckline not ahead of the QM level"
+        atr = fin_pos(signal.atr)
         p = self.params
-        if atr and atr > 0:
-            stop_atr = abs(signal.entry_ref - signal.invalidation) / atr
-            if not (p.min_stop_atr <= stop_atr <= p.max_stop_atr):
-                return False, (
-                    f"stop {stop_atr:.2f} ATR outside the validated "
-                    f"{p.min_stop_atr}–{p.max_stop_atr} band")
-            risk = (signal.entry_ref - signal.invalidation) \
-                * signal.direction
-            if risk > 0 and signal.targets:
-                target_r = (signal.targets[0] - signal.entry_ref) \
-                    * signal.direction / risk
-                if target_r < p.min_target_r:
-                    return False, (
-                        f"neckline target {target_r:.2f}R below the "
-                        f"{p.min_target_r}R qualification floor")
+        band = [fin(getattr(p, k, None)) for k in
+                ("min_stop_atr", "max_stop_atr", "min_target_r")]
+        if atr is None or any(v is None for v in band):
+            return False, "signal ATR / params unmeasured"
+        stop_atr = abs(signal.entry_ref - signal.invalidation) / atr
+        if not (band[0] <= stop_atr <= band[1]):
+            return False, (
+                f"stop {stop_atr:.2f} ATR outside the validated "
+                f"{band[0]}-{band[1]} band")
+        risk = (signal.entry_ref - signal.invalidation) * d
+        if not signal.targets:
+            return False, "neckline target missing"
+        target_r = (signal.targets[0] - signal.entry_ref) * d / risk
+        if target_r < band[2]:
+            return False, (
+                f"neckline target {target_r:.2f}R below the "
+                f"{band[2]}R qualification floor")
         return True, ""
 
     # ------------------------------------------------------- live path

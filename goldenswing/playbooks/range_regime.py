@@ -77,6 +77,7 @@ from ..live.range import (RangeDef, RangeDetector,
                           _float_columns, detect_range)
 from ..live.shared_mechanisms import R_FLOOR
 from .base import Candidate, EngineContext, Playbook
+from .signal_sanity import signal_sane
 
 STOP_BUFFER_ATR = 0.25
 MIN_SWEEP_ATR = 0.15    # sweep must clear the edge by this much (noise)
@@ -541,6 +542,16 @@ class _RangeBase(Playbook):
     range_exit_live = False
     enforce_attainable_r = False
 
+
+    def check_live_signal(self, signal, ctx: EngineContext,
+                          context: dict | None = None
+                          ) -> tuple[bool, str]:
+        # No fact gate of its own: the signal must still be a
+        # tradable shape (exact direction/bar, invalidation on
+        # the loss side, targets ahead) — a scanner regression
+        # minting wrong-side geometry dies here, not at the desk.
+        return signal_sane(signal, ctx)
+
     def __init__(self) -> None:
         self._processed = -1  # last bar run through live_signal
         # Native H4 frame, threaded in by the runner
@@ -692,6 +703,8 @@ class _RangeBase(Playbook):
                 or not isinstance(t, int) \
                 or t < 0 or t >= len(df):
             return []
+        if t <= self._processed:
+            return []  # replayed bar: never rewind (fvg_limit rule)
         out = [sig for _j, sig, _r in
                self._scan(df, self._processed + 1, t)]
         self._processed = t

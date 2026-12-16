@@ -29,10 +29,12 @@ Invariant (CI-pinned in tests/test_funnel_m5.py): roster routes
 from __future__ import annotations
 
 import copy
+import math
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from ..contextmap import HuntingGround
 from ..playbooks import (
     AbcdLooseBiasPlaybook,
     AbcdStrictM15Playbook,
@@ -465,6 +467,41 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: playbook_class declares "
                 f"name={cls_name!r} live={cls_live!r}")
+        # The class attrs the gates read are declarations too:
+        # a bogus regime/session scope never fires (dead-live),
+        # a NaN live_threshold never admits, a text "false"
+        # flag reads truthy and gates the playbook forever.
+        try:
+            regime = cls.regime_scope
+            session = cls.session_scope
+            threshold = cls.live_threshold
+            sweep_flag = cls.requires_sweep_confirmation
+            narrative_flag = cls.requires_narrative_chain
+            description = cls.description
+            context_description = cls.context_description
+            hunting = cls.hunting_ground
+        except Exception:  # noqa: BLE001 - junk attrs refuse
+            raise ValueError(
+                f"{self.name}: playbook_class gate attrs "
+                f"unreadable") from None
+        if regime not in ("trend", "range", "both") \
+                or session not in ("any", "asia", "london",
+                                   "overlap", "newyork", "off") \
+                or isinstance(threshold, bool) \
+                or not isinstance(threshold, (int, float)) \
+                or not math.isfinite(threshold) or threshold < 0 \
+                or not isinstance(sweep_flag, bool) \
+                or not isinstance(narrative_flag, bool) \
+                or not isinstance(description, str) \
+                or not description.strip() \
+                or not isinstance(context_description, str) \
+                or not context_description.strip() \
+                or not isinstance(hunting, HuntingGround):
+            raise ValueError(
+                f"{self.name}: playbook_class declares junk "
+                f"gate attrs regime={regime!r} "
+                f"session={session!r} "
+                f"live_threshold={threshold!r}")
         if self.route not in ROUTES:
             raise ValueError(
                 f"{self.name}: undeclared route {self.route!r}")
@@ -1463,7 +1500,11 @@ def management_policy_for_horizon(horizon: str) -> tuple[str, int]:
     if horizon == "swing":
         return ("standard_swing_v1",
                 MANAGEMENT_POLICIES["standard_swing_v1"])
-    return "standard_v1", MANAGEMENT_POLICIES["standard_v1"]
+    if horizon == "intraday":
+        return "standard_v1", MANAGEMENT_POLICIES["standard_v1"]
+    # A junk declared horizon is a declaration error, never a
+    # silent intraday management of a scalp/swing thesis.
+    raise ValueError(f"unknown management horizon {horizon!r}")
 
 
 def management_policy_for(name: str) -> tuple[str, int]:

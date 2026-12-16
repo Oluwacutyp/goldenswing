@@ -88,6 +88,14 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import atr_series
 from .base import Candidate, EngineContext, Playbook
+from .signal_sanity import (
+    context_of,
+    direction_of,
+    facts_match_signal,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+)
 
 #: Validated instruments (XAUUSD M15, MT5 XAUUSDm feed).
 VALIDATED_INSTRUMENTS = ("XAUUSD", "GC=F")
@@ -547,6 +555,8 @@ class FVGEdgeM15Playbook(Playbook):
                 "placed_idx": p_idx, "fill_idx": f_idx,
                 "entry": tr["entry"], "stop": tr["sl"],
                 "target": tr["tp"], "direction": d,
+                "zone_top": tr["zone_top"],
+                "zone_bottom": tr["zone_bottom"],
                 "be_exit": tr["exit"] == "breakeven",
                 "floor_inv_x": round(inv_x, 3),
                 "floor_tgt_x": round(tgt_x, 3),
@@ -563,19 +573,31 @@ class FVGEdgeM15Playbook(Playbook):
         # fixed $4.50 risk, 1.5R target, entry at the gap edge.
         # The scanner guarantees all of these; if one fails here,
         # the scanner regressed — a system bug, never a trade.
-        if ctx.instrument not in VALIDATED_INSTRUMENTS:
-            return False, (
-                f"validated universe is XAUUSD M15, got "
-                f"{ctx.instrument!r}")
-        c = context or getattr(signal, "live_context", None) or {}
+        ok, reason = instrument_ok(
+            ctx, VALIDATED_INSTRUMENTS, "XAUUSD M15")
+        if not ok:
+            return False, reason
+        ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        c = context_of(signal, context)
         need = ("entry", "stop", "target", "direction",
                 "zone_top", "zone_bottom")
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        d = int(c["direction"])
-        entry, stop, target = (float(c["entry"]), float(c["stop"]),
-                               float(c["target"]))
+        ok, reason = facts_match_signal(signal, c)
+        if not ok:
+            return False, reason
+        d = direction_of(c["direction"])
+        entry, stop, target = (fin_pos(c["entry"]),
+                               fin_pos(c["stop"]),
+                               fin_pos(c["target"]))
+        zone_top, zone_bottom = (fin_pos(c["zone_top"]),
+                                 fin_pos(c["zone_bottom"]))
+        if None in (entry, stop, target, zone_top, zone_bottom) \
+                or zone_top < zone_bottom:
+            return False, "degenerate setup facts"
         risk = (entry - stop) * d
         if abs(risk - RISK_DIST) > 0.01:
             return False, (
@@ -585,9 +607,9 @@ class FVGEdgeM15Playbook(Playbook):
             return False, (
                 f"target distance {(target - entry) * d:.2f} != "
                 f"${TP_DIST:.2f} (1.5R)")
-        edge = (float(c["zone_bottom"]) + FVG_BUFFER * 0.5
+        edge = (zone_bottom + FVG_BUFFER * 0.5
                 if d == 1 else
-                float(c["zone_top"]) - FVG_BUFFER * 0.5)
+                zone_top - FVG_BUFFER * 0.5)
         if abs(entry - edge) > 0.01:
             return False, (
                 f"entry {entry:.1f} != gap edge {edge:.1f} — the "

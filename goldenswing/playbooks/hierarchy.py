@@ -59,6 +59,7 @@ returns [] — hierarchy cannot be measured, never guessed.
 """
 from __future__ import annotations
 
+import math
 from typing import ClassVar
 
 import numpy as np
@@ -70,7 +71,7 @@ from ..frame_identity import frame_content_key
 from ..golden.detector import GoldenSignal
 from ..heikin_ashi import heikin_ashi_arrays
 from ..live.atr import atr_series
-from .base import Candidate, EngineContext, Playbook, sound_spread
+from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame, sound_spread
 from .inversion import InversionPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .market_maker import gen_triggers
@@ -89,23 +90,84 @@ def heikin_ashi(df):
     """Shared seam (goldenswing/heikin_ashi.py): a corrupt bar
     reads absent and the recursion reseeds — it used to poison
     every later HA bar in the frame."""
+    if not sound_ohlc_frame(df):
+        n = len(df) if hasattr(df, "__len__") else 0
+        return tuple(np.full(n, np.nan) for _ in range(4))
     return heikin_ashi_arrays(
         df["open"].to_numpy(float), df["high"].to_numpy(float),
         df["low"].to_numpy(float), df["close"].to_numpy(float))
 
 
-def _norm(df):
-    if df is None or len(df) == 0:
+def _exact_dir(value) -> int:
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float, np.integer,
+                                      np.floating)):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
+def _finite_pos(value) -> float | None:
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float, np.integer,
+                                      np.floating)):
         return None
-    if "time" in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df["time"]):
-            return df.reset_index(drop=True)
-        out = df.copy()
-        out["time"] = pd.to_datetime(df["time"], utc=True)
-        return out.reset_index(drop=True)
-    out = df.copy()
-    out["time"] = pd.DatetimeIndex(df.index)
-    return out.reset_index(drop=True)
+    out = float(value)
+    return out if math.isfinite(out) and out > 0 else None
+
+
+def _norm(df):
+    """A scannable frame or None: sound OHLC (finite, positive,
+    possible bars, never bool/text) and strictly increasing
+    bar-open times.  Junk threaded frames are absent, never a
+    crash and never a fabricated candidate (play5b audit)."""
+    if df is None or not sound_ohlc_frame(df) or len(df) == 0:
+        return None
+    try:
+        if "time" in df.columns:
+            if list(df.columns).count("time") != 1:
+                return None
+            times = pd.DatetimeIndex(
+                pd.to_datetime(df["time"], utc=True)) \
+                if not pd.api.types.is_datetime64_any_dtype(
+                    df["time"]) else pd.DatetimeIndex(df["time"])
+            out = df.copy()
+            out["time"] = times
+            out = out.reset_index(drop=True)
+        else:
+            if not isinstance(df.index, pd.DatetimeIndex):
+                return None
+            out = df.copy()
+            out["time"] = pd.DatetimeIndex(df.index)
+            out = out.reset_index(drop=True)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    times = pd.DatetimeIndex(out["time"])
+    if times.hasnans or not times.is_monotonic_increasing \
+            or times.has_duplicates:
+        return None
+    return out
+
+
+def _spacing_ok(tf: str, df) -> bool:
+    """The frame's bar spacing must actually BE ``tf``: a D1
+    frame threaded as H4 is read as closed 20h before it closes
+    (lookahead), an M5 frame as H4 makes EMA200 a 1000-minute
+    read.  Median spacing is the TF (weekend/holiday gaps are
+    the minority); no bar may start inside the previous bar's
+    span.  Unverifiable (too short) is refused."""
+    if tf not in TF_MIN or df is None or len(df) < 3:
+        return False
+    times = pd.DatetimeIndex(df["time"])
+    diffs = np.diff(times.asi8) / 60e9  # minutes
+    want = float(TF_MIN[tf])
+    return bool(np.median(diffs) >= 0.98 * want
+                and np.median(diffs) <= 1.02 * want
+                and diffs.min() >= 0.5 * want)
+
+
+#: A bias bar older than its TF + a long weekend/holiday is a
+#: dead feed, not a bias: refuse rather than trade on it.
+_STALE_EXTRA = np.timedelta64(96, "h")
 
 
 class _F:
@@ -177,7 +239,23 @@ def _prep_bos(f: _F):
                    lambda: bos_events(f.df))
 
 
+def _frame_sound(f) -> bool:
+    """Collector input guard: finite positive possible bars."""
+    try:
+        o, h, lo, c = f.o, f.h, f.lo, f.c
+    except AttributeError:
+        return False
+    return bool(len(c) and np.isfinite(o).all()
+                and np.isfinite(h).all() and np.isfinite(lo).all()
+                and np.isfinite(c).all() and (c > 0).all()
+                and (h >= lo).all()
+                and (o >= lo).all() and (o <= h).all()
+                and (c >= lo).all() and (c <= h).all())
+
+
 def fib_setups(m15: _F):
+    if not _frame_sound(m15):
+        return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
     sw = swings(h, lo)
@@ -210,6 +288,8 @@ def bpr_setups(m15: _F):
     bullish FVG overlapped within 40 FVGs by a bearish FVG (or
     reverse); setup in the second FVG direction, stop beyond
     the first zone far edge + 0.25 ATR."""
+    if not _frame_sound(m15):
+        return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
     fvgs = []
@@ -236,6 +316,8 @@ def eqraid_setups(m15: _F):
     """M15 equal highs/lows liquidity raid (SMC-depth lane):
     two fractal swings within 0.1 ATR, level swept with close
     back inside; setup against the raid."""
+    if not _frame_sound(m15):
+        return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
     hs, ls = [], []
@@ -270,6 +352,8 @@ def eqraid_setups(m15: _F):
 
 def ifvg_setups(m15: _F):
     """M15 inversion FVG (deadcensus predeclared definition)."""
+    if not _frame_sound(m15):
+        return []
     h, lo, c = m15.h, m15.lo, m15.c
     out = []
     for i in range(2, len(c)):
@@ -306,6 +390,8 @@ def _rsi14(c):
 
 def divergence_setups(m15: _F):
     """M15 RSI divergence at fractal swings (deadcensus)."""
+    if not _frame_sound(m15):
+        return []
     h, lo, c = m15.h, m15.lo, m15.c
     r = _rsi14(c)
     atr = atr_series(h, lo, c)
@@ -332,6 +418,8 @@ def divergence_setups(m15: _F):
 
 def stochrsi_setups(m15: _F):
     """M15 StochRSI cross down 80 / up 20 (deadcensus)."""
+    if not _frame_sound(m15):
+        return []
     h, lo, c = m15.h, m15.lo, m15.c
     r = pd.Series(_rsi14(c))
     mn = r.rolling(14).min()
@@ -394,14 +482,20 @@ def sweep_reversal_setups(h1: _F):
 def indicator_setups(m15: _F, shape: str):
     """M15 indicator setups (indicators lane, exact measured
     definitions of scripts/indicator_variants.py)."""
+    if not _frame_sound(m15):
+        return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
     r = _rsi14(c)
     out = []
     def add(i, d, stop=None):
+        stop = c[i] - d * atr[i] if stop is None else stop
+        if not (np.isfinite(stop) and np.isfinite(c[i])
+                and stop > 0 and c[i] > 0
+                and (c[i] - stop) * d > 0):
+            return
         out.append((m15.end[i], d,
-                    float(stop if stop is not None
-                          else c[i] - d * atr[i]), float(c[i])))
+                    float(stop), float(c[i])))
     hh = pd.Series(h).rolling(14).max()
     ll = pd.Series(lo).rolling(14).min()
     stoch = ((pd.Series(c) - ll)
@@ -658,6 +752,8 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
     3-bar pattern extreme -/+ 0.1 ATR.  ``ha_candles`` runs the
     same taxonomy on Heikin Ashi OHLC of the setup frame; stop
     still from real bars (the level that invalidates)."""
+    if not _frame_sound(f):
+        return []
     from ..live.candle_taxonomy import patterns_at
     atr = atr_series(f.h, f.lo, f.c)
     if ha_candles:
@@ -798,7 +894,13 @@ class _HierarchyBase(Playbook):
         out = []
         for cand in pb.candidates(ctx):
             sig = cand.outcome.signal
-            if cand.base_score < pb.live_threshold:
+            if _exact_dir(sig.direction) == 0 \
+                    or _finite_pos(sig.invalidation) is None \
+                    or not isinstance(cand.entry_index, int) \
+                    or isinstance(cand.entry_index, bool) \
+                    or not 0 <= cand.entry_index < len(f.c) \
+                    or not np.isfinite(cand.base_score) \
+                    or cand.base_score < pb.live_threshold:
                 continue
             if self.base_route == "h1_roster":
                 try:
@@ -809,7 +911,11 @@ class _HierarchyBase(Playbook):
                     continue
             entry = sig.entry_ref or (
                 sum(sig.entry_zone) / 2 if sig.entry_zone else 0)
-            stop = float(sig.broker_stop or sig.invalidation)
+            stop = _finite_pos(sig.broker_stop) \
+                or _finite_pos(sig.invalidation)
+            if _finite_pos(entry) is None or stop is None \
+                    or (entry - stop) * sig.direction <= 0:
+                continue
             geo = assess_geometry(
                 entry=entry, invalidation=sig.invalidation,
                 targets=sig.targets, direction=sig.direction,
@@ -819,29 +925,54 @@ class _HierarchyBase(Playbook):
             if geo.refused or getattr(fric, "refused", False):
                 continue
             i = cand.entry_index
-            if 0 <= i < len(f.c):
-                out.append((f.end[i], int(sig.direction), stop,
-                            float(f.c[i])))
+            out.append((f.end[i], int(sig.direction), stop,
+                        float(f.c[i])))
         return out
 
     def _bias_ok(self, fr, t, d):
+        """HTF bias from the last CLOSED bar, fresh and finite.
+        A NaN close/EMA used to pass the EMA read (NaN <= 0 is
+        False) and an ancient bar from a dead feed voted
+        forever; both refuse now (play5b audit)."""
+        d = _exact_dir(d)
+        if d == 0 or t is None or pd.isna(t):
+            return False
+        if self.bias_kind not in ("ema", "ha", "ema_counter",
+                                  "h4_ema"):
+            return False
+
+        def fresh(tf, f, i):
+            return i >= 200 and \
+                np.timedelta64(0, "ns") <= (t - f.end[i]) \
+                <= np.timedelta64(TF_MIN[tf], "m") + _STALE_EXTRA
+
         if self.bias_kind == "ha":
-            f = fr["H4"]
+            f = fr.get("H4")
+            if f is None:
+                return False
             i = f.closed_idx(t)
-            if i < 200:
+            if not fresh("H4", f, i):
                 return False
             ha_o, _h, _l, ha_c = f.ha
-            return (ha_c[i] - ha_o[i]) * d > 0 and \
-                (ha_c[i] - f.ema200[i]) * d > 0
+            return bool(np.isfinite(ha_c[i])
+                        and np.isfinite(ha_o[i])
+                        and np.isfinite(f.ema200[i])
+                        and (ha_c[i] - ha_o[i]) * d > 0
+                        and (ha_c[i] - f.ema200[i]) * d > 0)
         want = -d if self.bias_kind == "ema_counter" else d
         # h4_ema: H4-only EMA200 bias (Paul setups lane: the
         # "+H4" context shapes declare H4, not D1+H4)
         tfs = ("H4",) if self.bias_kind == "h4_ema" \
             else ("D1", "H4")
         for tf in tfs:
-            f = fr[tf]
+            f = fr.get(tf)
+            if f is None:
+                return False
             i = f.closed_idx(t)
-            if i < 200 or (f.c[i] - f.ema200[i]) * want <= 0:
+            if not fresh(tf, f, i) \
+                    or not np.isfinite(f.c[i]) \
+                    or not np.isfinite(f.ema200[i]) \
+                    or (f.c[i] - f.ema200[i]) * want <= 0:
                 return False
         return True
 
@@ -865,9 +996,19 @@ class _HierarchyBase(Playbook):
             return []
         if self.shape == "macd" and need["M1"] is None:
             return []
+        if self.shape == "cloud" and need["H1"] is None:
+            return []
         if self.trigger_kind == "m1_bos" and need["M1"] is None:
             return []
         if need["H4"] is None or need["D1"] is None:
+            return []
+        # Mixed naive/aware clocks cannot be ordered against
+        # each other honestly: refuse, never guess an offset.
+        aware = {getattr(pd.DatetimeIndex(df["time"]), "tz",
+                         None) is not None
+                 for df in need.values() if df is not None}
+        if len(aware) > 1:
+            self.last_error = "mixed naive/aware frame clocks"
             return []
         # live scan windows (tail), warmup preserved by size
         tail = {"M1": 30000, "M15": 4000, "H1": 4000}
@@ -904,6 +1045,9 @@ class _HierarchyBase(Playbook):
                         return None
                     if (m5.c[k] - stop) * d <= 0:
                         return None
+                    if not np.isfinite([ha_o[k], ha_h[k],
+                                        ha_l[k], ha_c[k]]).all():
+                        continue
                     rng = max(ha_h[k] - ha_l[k], 1e-12)
                     if (ha_c[k] - ha_o[k]) * d <= 0:
                         continue
@@ -926,38 +1070,97 @@ class _HierarchyBase(Playbook):
             if trig is None:
                 return None
             a = int(np.searchsorted(m5.end, t, side="right"))
-            b = int(np.searchsorted(m5.end, ev_fr.end[trig],
-                                    side="right"))
-            seg = m5.c[a:b]
-            if len(seg) and ((seg - stop) * d <= 0).any():
+            # Entry is the first M5 close AT/AFTER the BOS bar
+            # ends.  The old closed_idx mapping entered at the
+            # M5 bar that closed BEFORE an intra-bar M1 BOS —
+            # a stale fill known before the trigger existed,
+            # and a future setup/BOS mapped back onto the last
+            # M5 bar as a live candidate (play5b audit).
+            idx = int(np.searchsorted(m5.end, ev_fr.end[trig],
+                                      side="left"))
+            if idx >= len(m5.c) or idx < a:
                 return None
-            idx = m5.closed_idx(ev_fr.end[trig])
-            if idx < 0:
+            seg = m5.c[a:idx]
+            if len(seg) and ((seg - stop) * d <= 0).any():
                 return None
             return idx, float(m5.c[idx])
 
         try:
-            setups = sorted(self._setups(fr), key=lambda r: r[0])
+            raw_setups = self._setups(fr)
         except Exception as exc:  # noqa: BLE001 — fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
+        # Every threaded frame must actually be its labelled
+        # TF (checked after setup collection so a collector
+        # defect still surfaces as itself): a mislabelled HTF
+        # frame is lookahead/stale bias, never a candidate.
+        relevant = {"M5"}
+        relevant |= {"H4"} if self.bias_kind in ("ha", "h4_ema") \
+            else {"D1", "H4"}
+        if self.shape in ("cisd", "cloud", "fib", "ifvg", "bpr",
+                          "eqraid", "divergence", "stochrsi") \
+                or self.shape.startswith("ind:") \
+                or getattr(self, "paul_shape", ""):
+            relevant.add("M15")
+        if self.shape == "cloud":
+            relevant.add("H1")
+        if self.shape == "macd" or self.trigger_kind == "m1_bos":
+            relevant.add("M1")
+        if self.base_tf:
+            relevant.add(self.base_tf)
+        if self.shape.startswith(("candle:", "candleha:")):
+            relevant.add(self.shape.split(":")[1])
+        if getattr(self, "paul_shape", "") == "fresh":
+            relevant |= {"H4", "D1"}
+        bad_tf = [tf for tf in relevant
+                  if tf in fr and not _spacing_ok(tf, fr[tf].df)]
+        if bad_tf:
+            self.last_error = (f"mislabelled frame spacing: "
+                               f"{bad_tf}")
+            return []
+        setups, seen_setups = [], set()
+        for setup in raw_setups or []:
+            try:
+                t, d_raw, stop_raw = setup[0], setup[1], setup[2]
+                price = setup[3] if len(setup) > 3 else None
+                tgt = setup[4] if len(setup) > 4 else None
+            except (TypeError, IndexError, KeyError):
+                continue
+            d = _exact_dir(d_raw)
+            stop = _finite_pos(stop_raw)
+            if d == 0 or stop is None or t is None \
+                    or pd.isna(t) or t > m5.end[-1] \
+                    or (price is not None
+                        and _finite_pos(price) is None) \
+                    or (tgt is not None
+                        and _finite_pos(tgt) is None):
+                continue  # junk/future setup mints nothing
+            key = (str(t), d, stop,
+                   None if tgt is None else float(tgt))
+            if key in seen_setups:
+                continue  # duplicate vote, one candidate
+            seen_setups.add(key)
+            setups.append((t, d, stop, price, tgt))
+        setups.sort(key=lambda r: r[0])
         atr = atr_series(m5.h, m5.lo, m5.c)
         times = pd.DatetimeIndex(m5df["time"])
         out: list[Candidate] = []
         active_until = -1
         for setup in setups:
             t, d, stop = setup[0], setup[1], setup[2]
-            setup_target = setup[4] if len(setup) > 4 else None
+            setup_target = setup[4]
             if not self._bias_ok(fr, t, d):
                 continue
             got = trigger(t, d, stop)
             if got is None:
                 continue
             i, entry = got
-            if i <= active_until or i >= len(m5df):
+            if i <= active_until or i >= len(m5df) \
+                    or _finite_pos(entry) is None:
                 continue
             risk = (entry - stop) * d
-            if risk <= 0 or self.spread / risk > 0.10:
+            if not math.isfinite(risk) or risk <= 0 \
+                    or self.spread / risk > 0.10:
                 continue
             if setup_target is not None:
                 target = float(setup_target)
@@ -965,6 +1168,9 @@ class _HierarchyBase(Playbook):
                     continue
             else:
                 target = entry + d * self.target_r * risk
+            if _finite_pos(target) is None \
+                    or (target - entry) * d <= 0:
+                continue
             trig = Trigger(self.shape, i, d, float(entry),
                            float(stop), float(target))
             sim = simulate(m5df, trig, spread=self.spread,
@@ -974,12 +1180,16 @@ class _HierarchyBase(Playbook):
                     continue
                 sim = {"r": -self.spread / risk, "exit": i,
                        "why": "open"}
+            if not math.isfinite(float(sim["r"])):
+                continue
             exit_idx, why = int(sim["exit"]), str(sim["why"])
             if why == "timeout" and exit_idx == len(m5df) - 1 \
                     and i + 1 + _TIMEOUT > len(m5df):
                 why = "open"
-            active_until = exit_idx
             atr_i = float(atr[i])
+            if not math.isfinite(atr_i) or atr_i <= 0:
+                continue
+            active_until = exit_idx
             legs = floor_legs(entry, stop, target, d, atr_i)
             ev = {"trigger": self.shape, "bias": self.bias_kind,
                   "ltf_trigger": self.trigger_kind,
@@ -1023,13 +1233,22 @@ class _HierarchyBase(Playbook):
                           context: dict | None = None
                           ) -> tuple[bool, str]:
         c = context or getattr(signal, "live_context", None) or {}
+        if not isinstance(c, dict):
+            return False, "setup facts are not a mapping"
         need = ("entry", "stop", "target", "direction", self.name)
         missing = [k for k in need if k not in c]
         if missing:
             return False, f"missing setup facts: {missing}"
-        d = int(c["direction"])
-        entry, stop, target = (float(c["entry"]), float(c["stop"]),
-                               float(c["target"]))
+        if not isinstance(c[self.name], dict):
+            return False, "setup evidence is not a mapping"
+        d = _exact_dir(c["direction"])
+        if d == 0:
+            return False, "direction must be exactly +/-1"
+        entry = _finite_pos(c["entry"])
+        stop = _finite_pos(c["stop"])
+        target = _finite_pos(c["target"])
+        if entry is None or stop is None or target is None:
+            return False, "entry/stop/target must be finite prices"
         risk = (entry - stop) * d
         if risk <= 0:
             return False, f"stop on the wrong side (risk {risk:.4f})"
@@ -1043,7 +1262,9 @@ class _HierarchyBase(Playbook):
         return True, ""
 
     def live_signal(self, states: list, t: int, df=None) -> list:
-        if df is None or t < 0 or t >= len(df):
+        if df is None or isinstance(t, bool) \
+                or not isinstance(t, int) \
+                or t < 0 or t >= len(df):
             return []
         sub = df.iloc[:t + 1]
         ctx = EngineContext(df=sub, states=[], years=0.0)

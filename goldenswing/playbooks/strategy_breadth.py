@@ -40,17 +40,69 @@ evidence (close beyond stop, move already paid 1R), never bar count.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
 from goldenswing.live.atr import atr_series
+from goldenswing.playbooks.base import sound_ohlc_frame
 from goldenswing.playbooks.market_maker import asof_series, stats
 from goldenswing.playbooks.owner_method import bos_events, direction_series, swings
 
 SPREAD = 0.24
 
+def _exact_dir(value) -> int:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return 0
+    return int(value) if value in (1, -1) else 0
+
+
+def _finite_pos(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float, np.integer, np.floating)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and out > 0 else None
+
+
+_TF_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
+
+
+def _frame_ok(df, tf: str) -> bool:
+    """Sound OHLC + time column + median spacing is ``tf``."""
+    if not sound_ohlc_frame(df) or len(df) < 3 \
+            or "time" not in df or tf not in _TF_MIN:
+        return False
+    times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)) \
+        if not pd.api.types.is_datetime64_any_dtype(df["time"]) \
+        else pd.DatetimeIndex(df["time"])
+    if times.hasnans or not times.is_monotonic_increasing \
+            or times.has_duplicates:
+        return False
+    diffs = np.diff(times.asi8) / 60e9
+    want = float(_TF_MIN[tf])
+    return bool(0.98 * want <= np.median(diffs) <= 1.02 * want
+                and diffs.min() >= 0.5 * want)
+
+
+def _asof_age_ok(htf, tf: str, times) -> np.ndarray:
+    """Per query bar: last closed HTF bar is fresh (TF + long
+    weekend), not an ancient dead-feed bar voting forever."""
+    end = (htf["time"] + pd.Timedelta(minutes=_TF_MIN[tf])
+           ).to_numpy()
+    q = (times + pd.Timedelta(minutes=15)).to_numpy()
+    idx = np.searchsorted(end, q, side="right") - 1
+    age = (pd.DatetimeIndex(q).asi8
+           - pd.DatetimeIndex(end).asi8[np.maximum(idx, 0)]) / 60e9
+    return (idx >= 0) & (age <= _TF_MIN[tf] + 96 * 60)
+
+
 
 def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
+    if tf not in _TF_MIN:
+        raise ValueError(f"unknown timeframe {tf!r}")
     import os
     p = os.path.expanduser(f"{root}/mt5-{tf}-20251201-20261211.csv")
     df = pd.read_csv(p, parse_dates=["time"])
@@ -58,11 +110,26 @@ def load(tf: str, root="~/workspace/gs-mt5-export-20261211"):
 
 
 def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
-    """Entry close[i]; exits from i+1, stop-first. Returns R or None."""
+    """Entry close[i]; exits from i+1, stop-first. Returns R or
+    None.  Junk geometry (NaN/wrong-side stop, direction
+    0/2/True, negative index wrapping, negative rr/spread)
+    returns None, never a fabricated R (play5b audit)."""
+    d = _exact_dir(d)
+    stop = _finite_pos(stop)
+    if d == 0 or stop is None or not sound_ohlc_frame(df) \
+            or isinstance(i, bool) or not isinstance(i, int) \
+            or isinstance(timeout, bool) \
+            or not isinstance(timeout, int) or timeout < 1 \
+            or _finite_pos(rr) is None \
+            or isinstance(spread, bool) \
+            or not isinstance(spread, (int, float)) \
+            or not math.isfinite(float(spread)) or spread < 0 \
+            or i < 0 or i + 1 >= len(df):
+        return None
     c = df["close"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); o = df["open"].to_numpy(float)
-    entry = c[i]; risk = abs(entry - stop)
-    if risk <= 0 or i + 1 >= len(df):
+    entry = c[i]; risk = (entry - stop) * d
+    if risk <= 0:
         return None
     target = entry + d * rr * risk
     cost = spread / risk
@@ -83,7 +150,22 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
 
 def run_trades(df, trades, timeout=96):
     """trades: list of (bar, dir, stop, tag). Non-overlap, stats+halves."""
-    trades = sorted(trades)
+    clean, seen_t = [], set()
+    for tr in trades or []:
+        try:
+            i, d, stop, tag = tr
+        except (TypeError, ValueError):
+            continue
+        if isinstance(i, bool) or not isinstance(i, int) \
+                or _exact_dir(d) == 0 \
+                or _finite_pos(stop) is None:
+            continue
+        key = (i, _exact_dir(d), float(stop), str(tag))
+        if key in seen_t:
+            continue
+        seen_t.add(key)
+        clean.append((i, _exact_dir(d), float(stop), tag))
+    trades = sorted(clean)
     rs, times, busy_until = [], [], -1
     half = len(df) // 2
     h1, h2 = [], []
@@ -91,7 +173,7 @@ def run_trades(df, trades, timeout=96):
         if i <= busy_until:
             continue
         r = simulate(df, i, d, stop, timeout=timeout)
-        if r is None:
+        if r is None or not math.isfinite(r):
             continue
         rs.append(r); times.append(i)
         (h1 if i < half else h2).append(r)
@@ -104,6 +186,11 @@ def run_trades(df, trades, timeout=96):
 
 # ---------------------------------------------------------------- ichimoku
 def ichimoku(df, tenkan=9, kijun=26, senkou_b=52, disp=26):
+    for _p in (tenkan, kijun, senkou_b):
+        if isinstance(_p, bool) or not isinstance(_p, int) or _p < 1:
+            raise ValueError("ichimoku periods must be positive ints")
+    if isinstance(disp, bool) or not isinstance(disp, int) or disp < 0:
+        raise ValueError("ichimoku displacement must be >= 0")
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float); n = len(df)
 
@@ -140,6 +227,15 @@ def ichimoku(df, tenkan=9, kijun=26, senkou_b=52, disp=26):
 
 def ichimoku_trades(m15, h1, h4):
     """Returns dict variant -> trades on m15."""
+    _empty = {k: [] for k in (
+        "kijun_bounce", "kijun_bounce_nobias",
+        "kijun_bounce_smagate", "cloud_break",
+        "cloud_break_nobias", "tk_cross", "tk_cross_nobias")}
+    if not _frame_ok(m15, "M15") or not _frame_ok(h1, "H1"):
+        return _empty
+    # A corrupt H4 frame kills only the SMA-gate variant,
+    # never the measured cloud/kijun shapes themselves.
+    h4_ok = _frame_ok(h4, "H4")
     ich = ichimoku(h1)
     atr15 = atr_series(m15["high"].to_numpy(float),
                        m15["low"].to_numpy(float),
@@ -150,7 +246,12 @@ def ichimoku_trades(m15, h1, h4):
     kijun = asof_series(h1, ich["kijun"], "H1", m15["time"])
     ctop = asof_series(h1, ich["cloud_top"], "H1", m15["time"])
     cbot = asof_series(h1, ich["cloud_bot"], "H1", m15["time"])
-    sma_bias = _htf_sma_bias(m15, h1, h4)
+    sma_bias = _htf_sma_bias(m15, h1, h4) if h4_ok \
+        else np.zeros(len(m15), dtype=int)
+    # Stale H1 reads (dead feed) vote for nothing.
+    _fresh = _asof_age_ok(h1, "H1", m15["time"])
+    for _arr in (score, kijun, ctop, cbot):
+        _arr[~_fresh] = np.nan
     out = {k: [] for k in (
         "kijun_bounce", "kijun_bounce_nobias", "kijun_bounce_smagate",
         "cloud_break", "cloud_break_nobias", "tk_cross",
@@ -167,10 +268,14 @@ def ichimoku_trades(m15, h1, h4):
             touched = (lo[i] <= kijun[i] <= h[i])
             reclaim = (c[i] > kijun[i]) if d > 0 else (c[i] < kijun[i])
             approach = (c[i - 1] > kijun[i]) if d > 0 else (c[i - 1] < kijun[i])
-            if touched and reclaim and approach:
+            if touched and reclaim and approach \
+                    and np.isfinite(atr15[i]) and atr15[i] > 0:
                 pat = candle_pattern(m15, i, d)
                 if pat:
                     stop = kijun[i] - d * 0.5 * atr15[i]
+                    if _finite_pos(stop) is None \
+                            or (c[i] - stop) * d <= 0:
+                        continue
                     t = (i, d, stop, pat)
                     out["kijun_bounce_nobias"].append(t)
                     if bias_ok:
@@ -182,8 +287,11 @@ def ichimoku_trades(m15, h1, h4):
             prev_edge = ctop[i - 1] if d > 0 else cbot[i - 1]
             crossed = (c[i - 1] <= prev_edge < c[i]) if d > 0 else \
                 (c[i - 1] >= prev_edge > c[i])
-            if crossed and not np.isnan(edge):
+            if crossed and np.isfinite(edge) \
+                    and np.isfinite(atr15[i]) and atr15[i] > 0:
                 stop = c[i] - d * 1.0 * atr15[i]
+                if _finite_pos(stop) is None:
+                    continue
                 t = (i, d, stop, "cloud_break")
                 out["cloud_break_nobias"].append(t)
                 if score[i] * d >= 1:
@@ -201,9 +309,18 @@ def ichimoku_trades(m15, h1, h4):
             if not cross:
                 continue
             i = int(np.searchsorted(m15_end, h1_end[j], side="left"))
-            if i >= n - 1:
+            # Entry bar must exist and the cross must be fresh
+            # against it: an ancient H1 cross used to map onto
+            # M15 bar 0 / the first bar after a long gap.
+            if i >= n - 1 or not np.isfinite(atr15[i]) \
+                    or atr15[i] <= 0 \
+                    or (pd.Timestamp(m15_end[i])
+                        - pd.Timestamp(h1_end[j])
+                        ).total_seconds() / 60 > 60 + 96 * 60:
                 continue
             stop = c[i] - d * 1.0 * atr15[i]
+            if _finite_pos(stop) is None:
+                continue
             out["tk_cross_nobias"].append((i, d, stop, "tk"))
             if ich["score"][j] * d >= 2:
                 out["tk_cross"].append((i, d, stop, "tk"))
@@ -218,6 +335,8 @@ def _htf_sma_bias(m15, h1, h4):
     bias = np.zeros(len(m15), dtype=int)
     bias[(d1 == 1) & (d4 == 1)] = 1
     bias[(d1 == -1) & (d4 == -1)] = -1
+    bias[~_asof_age_ok(h1, "H1", m15["time"])] = 0
+    bias[~_asof_age_ok(h4, "H4", m15["time"])] = 0
     return bias
 
 
@@ -226,13 +345,21 @@ def candle_pattern(df, k, d):
     """Pattern completing at bar k in direction d, or None.
     Families: engulfing, pin, star, doji_reject, three, harami,
     tweezer, inside_break."""
+    if not sound_ohlc_frame(df):
+        return None
     o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
     return _pattern_arrays(o, h, lo, c, k, d)
 
 
 def _pattern_arrays(o, h, lo, c, k, d):
-    if k < 3:
+    if _exact_dir(d) == 0 or isinstance(k, bool) \
+            or not isinstance(k, int) or k < 3 or k >= len(c) \
+            or not np.isfinite(
+                [o[k], h[k], lo[k], c[k], o[k - 1], h[k - 1],
+                 lo[k - 1], c[k - 1], o[k - 2], h[k - 2],
+                 lo[k - 2], c[k - 2]]).all() \
+            or h[k] < lo[k] or h[k - 1] < lo[k - 1]:
         return None
     body = abs(c[k] - o[k]); rng = max(h[k] - lo[k], 1e-12)
     up_wick = h[k] - max(o[k], c[k]); dn_wick = min(o[k], c[k]) - lo[k]
@@ -296,14 +423,27 @@ def candle_marginal(m15, triggers):
     lo = m15["low"].to_numpy(float); c = m15["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
     by_family, any_conf, trig_only_same, trig_only_all = {}, [], [], []
-    for t in triggers:
-        i, d, stop = t.index, t.direction, t.stop
-        if i >= len(m15) - 2 or np.isnan(atr[i]):
+    if not sound_ohlc_frame(m15):
+        return by_family, any_conf, trig_only_same, trig_only_all
+    _seen_trig = set()
+    for t in triggers or []:
+        i, d, stop = (getattr(t, "index", None),
+                      _exact_dir(getattr(t, "direction", None)),
+                      _finite_pos(getattr(t, "stop", None)))
+        if d == 0 or stop is None or isinstance(i, bool) \
+                or not isinstance(i, int) or i < 0 \
+                or i >= len(m15) - 2 or not np.isfinite(atr[i]) \
+                or atr[i] <= 0 or _finite_pos(c[i]) is None \
+                or (c[i] - stop) * d <= 0:
             continue
+        _key = (i, d, stop, str(getattr(t, "kind", "")))
+        if _key in _seen_trig:
+            continue
+        _seen_trig.add(_key)
         trig_only_all.append((i, d, stop, t.kind))
         # sequence: pattern completes while setup valid — dies on
         # close beyond stop or move already paid 1R from trigger close
-        risk = abs(c[i] - stop)
+        risk = (c[i] - stop) * d
         if risk <= 0:
             continue
         found = None
@@ -329,19 +469,30 @@ def candle_marginal(m15, triggers):
 # ------------------------------------------------------------ chart patterns
 def chart_pattern_trades(h1, h4):
     """Breakout entries on H1. Returns dict variant -> trades (h1 bars)."""
+    if not _frame_ok(h1, "H1"):
+        return {}
+    h4_ok = _frame_ok(h4, "H4")
     h = h1["high"].to_numpy(float); lo = h1["low"].to_numpy(float)
     c = h1["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
     sw = swings(h, lo, w=3)
     highs = [(i, p) for i, p, k in sw if k > 0]
     lows = [(i, p) for i, p, k in sw if k < 0]
-    bias4 = asof_series(h4, direction_series(h4).astype(float), "H4",
-                        h1["time"])
+    bias4 = asof_series(h4, direction_series(h4).astype(float),
+                        "H4", h1["time"]) if h4_ok \
+        else np.full(len(h1), np.nan)
+    if h4_ok:
+        bias4[~_asof_age_ok(h4, "H4", h1["time"])] = np.nan
     out = {}
     fired = set()  # (pattern, swing idx) once
 
     def add(name, i, d, stop):
-        if i < 60 or np.isnan(atr[i]) or abs(c[i] - stop) < 0.3 * atr[i]:
+        if i < 60 or _exact_dir(d) == 0 \
+                or not np.isfinite(atr[i]) or atr[i] <= 0 \
+                or _finite_pos(stop) is None \
+                or _finite_pos(c[i]) is None \
+                or (c[i] - stop) * d <= 0 \
+                or abs(c[i] - stop) < 0.3 * atr[i]:
             return
         out.setdefault(name, []).append((i, d, stop, name))
         if bias4[i] == d:
@@ -468,10 +619,23 @@ def structure_states(m15, m5, h1, h4):
         return np.nan_to_num(
             asof_series(df, dirs.astype(float), tf, m15["time"])).astype(int)
 
-    ext = last_bos_dir(h4, 240)
+    if not _frame_ok(m15, "M15"):
+        z = np.zeros(len(m15), dtype=int)
+        return z, z.copy(), z.copy()
+    ext = last_bos_dir(h4, 240) if _frame_ok(h4, "H4") \
+        else np.zeros(len(m15), dtype=int)
     internal = last_bos_dir(m15, 15)
-    d5 = last_bos_dir(m5, 5)
-    d1 = last_bos_dir(h1, 60)
+    d5 = last_bos_dir(m5, 5) if _frame_ok(m5, "M5") \
+        else np.zeros(len(m15), dtype=int)
+    d1 = last_bos_dir(h1, 60) if _frame_ok(h1, "H1") \
+        else np.zeros(len(m15), dtype=int)
+    # A last-BOS direction from a dead feed is not alignment.
+    if _frame_ok(h4, "H4"):
+        ext[~_asof_age_ok(h4, "H4", m15["time"])] = 0
+    if _frame_ok(h1, "H1"):
+        d1[~_asof_age_ok(h1, "H1", m15["time"])] = 0
+    if _frame_ok(m5, "M5"):
+        d5[~_asof_age_ok(m5, "M5", m15["time"])] = 0
     align = (np.sign(d5) + np.sign(internal) + np.sign(d1)
              + np.sign(ext))  # -4..+4
     return ext, internal, align

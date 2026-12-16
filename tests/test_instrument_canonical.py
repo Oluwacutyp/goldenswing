@@ -13,6 +13,7 @@ The tripwire validates the ASSET, not the broker's spelling.
 """
 import pandas as pd
 
+from goldenswing.golden.detector import GoldenSignal
 from goldenswing.playbooks.base import EngineContext, canonical_instrument
 from goldenswing.playbooks.retracement_trap import RetracementTrapPlaybook
 
@@ -41,7 +42,11 @@ def test_retracement_trap_tripwire_accepts_exness_symbol():
     pb = RetracementTrapPlaybook()
     facts = {"swing_idx": 10, "break_idx": 12, "reclaim_idx": 14,
              "direction": 1, "level": 4100.0}
-    ok, reason = pb.check_live_signal(object(), _ctx("XAUUSDm"),
+    sig = GoldenSignal(index=14, timestamp=None, direction=1,
+                       score=60.0, kind="retracement_trap",
+                       entry_ref=4105.0, invalidation=4095.0,
+                       targets=[4120.0], atr=5.0)
+    ok, reason = pb.check_live_signal(sig, _ctx("XAUUSDm"),
                                       context=facts)
     assert ok, reason
 
@@ -50,7 +55,11 @@ def test_tripwire_still_rejects_wrong_instrument():
     pb = RetracementTrapPlaybook()
     facts = {"swing_idx": 10, "break_idx": 12, "reclaim_idx": 14,
              "direction": 1, "level": 4100.0}
-    ok, reason = pb.check_live_signal(object(), _ctx("EURUSD"),
+    sig = GoldenSignal(index=14, timestamp=None, direction=1,
+                       score=60.0, kind="retracement_trap",
+                       entry_ref=4105.0, invalidation=4095.0,
+                       targets=[4120.0], atr=5.0)
+    ok, reason = pb.check_live_signal(sig, _ctx("EURUSD"),
                                       context=facts)
     assert not ok
     assert "validated universe" in reason
