@@ -71,9 +71,11 @@ from __future__ import annotations
 import json
 import math
 import numbers
+import re
 import socket
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 from threading import BoundedSemaphore, Thread
 from urllib.parse import parse_qs, urlparse
 
@@ -107,6 +109,16 @@ def _finite_num(value):
     return v if math.isfinite(v) and abs(v) < 1e15 else None
 
 
+def _clean_text(value, cap):
+    """Bounded printable text or None (controls/surrogates out)."""
+    if not isinstance(value, str):
+        return None
+    clean = "".join(c if c.isprintable()
+                    and not 0xD800 <= ord(c) <= 0xDFFF else " "
+                    for c in value[:cap]).strip()
+    return clean or None
+
+
 def _clean_studies(raw):
     """Provider studies -> drawable shape or None.
 
@@ -116,10 +128,13 @@ def _clean_studies(raw):
     """
     if not isinstance(raw, dict):
         return None
-    out = {"signal": raw.get("signal")[:128]
-           if isinstance(raw.get("signal"), str) else None,
-           "signal_time": raw.get("signal_time")[:64]
-           if isinstance(raw.get("signal_time"), str) else None,
+    signal_time = raw.get("signal_time")
+    out = {"signal": _clean_text(raw.get("signal"), 128),
+           # A junk signal_time displayed as provenance and
+           # defeated the historical-view future check's naming.
+           "signal_time": signal_time[:64]
+           if isinstance(signal_time, str)
+           and _parse_iso(signal_time) is not None else None,
            "zone": None, "nearby": [], "fib": None}
     zone = raw.get("zone")
     if isinstance(zone, dict):
@@ -137,10 +152,10 @@ def _clean_studies(raw):
                 continue
             out["nearby"].append({
                 "level": level,
-                "side": z.get("side")[:32]
-                if isinstance(z.get("side"), str) else "",
-                "tier": z.get("tier")[:32]
-                if isinstance(z.get("tier"), str) else ""})
+                "side": z.get("side") if z.get("side") in (
+                    "support", "resistance") else "",
+                "tier": z.get("tier") if z.get("tier") in (
+                    "MAJOR", "MINOR") else ""})
     fib = raw.get("fib")
     if isinstance(fib, dict):
         levels = []
@@ -164,7 +179,7 @@ def _clean_studies(raw):
     return out
 
 
-def _bounded_payload(value, _depth: int = 0):
+def _bounded_payload(value, _depth: int = 0, _budget=None):
     """Deep-copy a measured payload into bounded JSON shape.
 
     Structure groups are dicts the page iterates; a junk group
@@ -174,20 +189,41 @@ def _bounded_payload(value, _depth: int = 0):
     attached) passed through untouched. Strings cap at 256,
     lists at 1000, depth at 6, numbers must be finite and
     plausible, anything else is absent (None)."""
+    # A node budget, not just depth: a cyclic dict with 16
+    # self-references branched 16**6 nodes and pinned the
+    # handler thread; a huge-int key crashed str(k) outright.
+    if _budget is None:
+        _budget = [20000]
+    if _budget[0] <= 0:
+        return None
+    _budget[0] -= 1
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
-        return value[:256]
+        return _clean_text(value, 256) or ""
     if isinstance(value, numbers.Real):
         return _finite_num(value)
     if _depth > 6:
         return None
     if isinstance(value, dict):
-        return {str(k)[:64]: _bounded_payload(v, _depth + 1)
-                for k, v in list(value.items())[:64]}
+        out = {}
+        try:
+            items = islice(value.items(), 64)
+            for k, v in items:
+                key = _clean_text(k, 64)
+                # First wins on a truncated-key collision.
+                if key is not None and key not in out:
+                    out[key] = _bounded_payload(
+                        v, _depth + 1, _budget)
+        except Exception:  # noqa: BLE001 — lying mapping
+            return out
+        return out
     if isinstance(value, (list, tuple)):
-        return [_bounded_payload(v, _depth + 1)
-                for v in value[:1000]]
+        try:
+            return [_bounded_payload(v, _depth + 1, _budget)
+                    for v in islice(value, 1000)]
+        except Exception:  # noqa: BLE001 — lying sequence
+            return []
     return None
 
 
@@ -210,7 +246,7 @@ def filter_structure(structure, overlays) -> dict:
     # (a path, a token) straight to the browser.
     as_of = src.get("as_of")
     bars = src.get("bars")
-    out = {"as_of": as_of[:64] if isinstance(as_of, str) else None,
+    out = {"as_of": _clean_text(as_of, 64),
            "bars": bars if isinstance(bars, int)
            and not isinstance(bars, bool) and 0 <= bars <= 10 ** 7
            else 0}
@@ -418,8 +454,10 @@ def compute_status(*, server_time: str, market_open: bool,
     # A junk server_time (int, NaN, a megabyte string, lone
     # surrogates) rode straight into the payload; only a real
     # ISO stamp is a server time, anything else is absent.
-    clean_time = server_time if isinstance(server_time, str) \
-        and _parse_iso(server_time) is not None else ""
+    parsed_time = _parse_iso(server_time) \
+        if isinstance(server_time, str) else None
+    clean_time = server_time if parsed_time is not None \
+        and (parsed_time - now).total_seconds() <= 3600 else ""
     return {"server_time": clean_time, "market_open": market_open,
             "tfs": tfs}
 
@@ -507,19 +545,25 @@ def _clean_divergences(rows):
             return None
         trade_id = row.get("trade_id")
         seq = row.get("divergence_seq")
+        # Identity fields exact: a padded/control-carrying
+        # trade_id or a seq past JS safe-integer range resolves
+        # a different (or no) divergence than the one shown.
         if not isinstance(trade_id, str) or not trade_id \
+                or trade_id != trade_id.strip() \
+                or _clean_text(trade_id, 128) != trade_id \
                 or isinstance(seq, bool) \
-                or not isinstance(seq, int) or seq < 0:
+                or not isinstance(seq, int) \
+                or not 0 <= seq <= 2 ** 53 - 1:
             return None
+        detected = row.get("detected_at")
         out.append({
-            "trade_id": trade_id[:128],
+            "trade_id": trade_id,
             "divergence_seq": seq,
-            "event": row.get("event")[:64]
-            if isinstance(row.get("event"), str) else None,
-            "note": row.get("note")[:512]
-            if isinstance(row.get("note"), str) else "",
-            "detected_at": row.get("detected_at")[:64]
-            if isinstance(row.get("detected_at"), str) else None})
+            "event": _clean_text(row.get("event"), 64),
+            "note": _clean_text(row.get("note"), 512) or "",
+            "detected_at": detected[:64]
+            if isinstance(detected, str)
+            and _parse_iso(detected) is not None else None})
     return {"divergences": out, "total": len(rows),
             "truncated": len(rows) > _DIVERGENCE_CAP}
 
@@ -576,6 +620,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             for name, value in _SECURITY_HEADERS:
                 self.send_header(name, value)
             for name, value in extra:
@@ -603,10 +649,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # has no Content-Length to notice — same close.
                 if self.headers.get("Transfer-Encoding") is not None:
                     self.close_connection = True
-                try:
-                    if int(self.headers.get("Content-Length") or 0) > 0:
-                        self.close_connection = True
-                except ValueError:
+                # Any stated body (incl. negative/junk lengths
+                # int() parses or rejects) closes: unread bytes
+                # are the next request on a keep-alive socket.
+                cl = self.headers.get("Content-Length")
+                if cl is not None and cl.strip() != "0":
                     self.close_connection = True
                 self._do_get()
             except (BrokenPipeError, ConnectionResetError):
@@ -719,6 +766,23 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 if before is not None:
                     try:
                         frame = frame.loc[frame.index <= before]
+                    except TypeError:
+                        # The page sends naive datetime-local
+                        # (read as UTC); a tz-aware provider
+                        # frame compared against it raised and
+                        # historical nav 400'd on every real
+                        # frame. Convert to the frame's clock.
+                        try:
+                            tz = getattr(frame.index, "tz", None)
+                            bound = before.astimezone(tz) \
+                                if tz is not None else \
+                                before.replace(tzinfo=None)
+                            frame = frame.loc[frame.index <= bound]
+                        except Exception:  # noqa: BLE001
+                            self._send_json(
+                                400, {"error": "before does not "
+                                               "slice this frame"})
+                            return
                     except Exception:  # noqa: BLE001
                         self._send_json(
                             400, {"error": "before does not slice "
@@ -816,8 +880,43 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                       "reason": "measure failed"}
                         continue
                     try:
-                        states[tf] = _bounded_payload(
-                            mtf_state(bounded, tf=tf))
+                        raw_state = mtf_state(bounded, tf=tf)
+                        if not isinstance(raw_state, dict):
+                            raise TypeError("junk state")
+                        # Whitelist: extra keys a measure bug
+                        # attached rode whole to the browser,
+                        # and a forged tf/trend rendered as
+                        # measured state.
+                        states[tf] = {
+                            "tf": tf,
+                            "available":
+                                raw_state.get("available") is True,
+                            "trend": raw_state.get("trend")
+                            if raw_state.get("trend") in (
+                                "up", "down", "mixed", "flat",
+                                "unknown") else "unknown",
+                            "regime": raw_state.get("regime")
+                            if raw_state.get("regime") in (
+                                "expansion", "contraction",
+                                "normal", "unknown") else "unknown",
+                            "bars": raw_state.get("bars")
+                            if isinstance(raw_state.get("bars"), int)
+                            and not isinstance(
+                                raw_state.get("bars"), bool)
+                            and 0 <= raw_state["bars"] <= 10 ** 7
+                            else None,
+                            "last_ts": raw_state.get("last_ts")[:64]
+                            if isinstance(
+                                raw_state.get("last_ts"), str)
+                            and _parse_iso(
+                                raw_state["last_ts"]) is not None
+                            else None,
+                            "range_position": _finite_num(
+                                raw_state.get("range_position"))}
+                        if not states[tf]["available"]:
+                            states[tf] = {
+                                "tf": tf, "available": False,
+                                "reason": "measure failed"}
                     except Exception:  # noqa: BLE001
                         states[tf] = {"tf": tf, "available": False,
                                       "reason": "measure failed"}
@@ -914,10 +1013,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self._send_json(400, {"status": "error",
                                       "error": "bad body length"})
                 return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
+            cl_raw = (self.headers.get("Content-Length")
+                      or "").strip()
+            # Canonical digits only: int() also parses "+5",
+            # " 5 ", unicode digits — parser differentials are
+            # the smuggling shape.
+            length = int(cl_raw) if re.fullmatch(
+                r"[0-9]{1,10}", cl_raw) else 0
             if length <= 0 or length > 65536:
                 self._send_json(400, {"status": "error",
                                       "error": "bad body length"})
@@ -1002,7 +1104,9 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     "idempotency_key"} \
                     or ("trade_id" in body and (
                         not isinstance(body["trade_id"], str)
-                        or not body["trade_id"].strip()
+                        or body["trade_id"] != body["trade_id"].strip()
+                        or _clean_text(body["trade_id"], 256)
+                        != body["trade_id"]
                         or len(body["trade_id"]) > 256)) \
                     or ("divergence_seq" in body and (
                         isinstance(body["divergence_seq"], bool)
@@ -1012,10 +1116,17 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     or ("reason" in body and (
                         not isinstance(body["reason"], str)
                         or not body["reason"].strip()
-                        or len(body["reason"]) > 2000)) \
+                        or len(body["reason"]) > 2000
+                        or any((ord(c) < 32 or 127 <= ord(c) <= 159
+                                or 0xD800 <= ord(c) <= 0xDFFF)
+                               and c not in "\n\t"
+                               for c in body["reason"]))) \
                     or ("idempotency_key" in body and (
                         not isinstance(body["idempotency_key"], str)
-                        or not body["idempotency_key"].strip()
+                        or body["idempotency_key"]
+                        != body["idempotency_key"].strip()
+                        or _clean_text(body["idempotency_key"], 256)
+                        != body["idempotency_key"]
                         or len(body["idempotency_key"]) > 256)):
                 self._send_json(400, {"status": "error",
                                       "error": "bad clearance body"})

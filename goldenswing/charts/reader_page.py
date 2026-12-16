@@ -30,6 +30,7 @@ import html
 import math
 import numbers
 import os
+import time
 from pathlib import Path
 
 from ..features.divergence import rsi_wilder
@@ -63,7 +64,8 @@ def _text(value, cap=256):
     objects) are absent, never str()-rendered as fact."""
     if not isinstance(value, str):
         return ""
-    clean = "".join(c if c.isprintable() else " " for c in value)
+    clean = "".join(c if c.isprintable() else " "
+                    for c in str.__str__(value))
     return " ".join(clean.split())[:cap]
 
 
@@ -72,7 +74,14 @@ def _price(value) -> float | None:
             or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        if isinstance(value, int):
+            v = float(int.__int__(value))
+        elif isinstance(value, float):
+            v = float.__float__(value)
+        elif type(value).__module__ in ("numpy", "fractions"):
+            v = float(value)
+        else:
+            return None  # custom Real: lying __float__ refused
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and 0 < v <= _PRICE_CAP else None
@@ -81,9 +90,12 @@ def _price(value) -> float | None:
 def _field(read, name, default=None):
     if read is None:
         return default
-    if isinstance(read, dict):
-        return read.get(name, default)
-    return getattr(read, name, default)
+    try:
+        if isinstance(read, dict):
+            return read.get(name, default)
+        return getattr(read, name, default)
+    except Exception:  # noqa: BLE001 — lying property, absent
+        return default
 
 
 def _ts_of(index_value):
@@ -96,8 +108,70 @@ def _ts_of(index_value):
     except Exception:  # noqa: BLE001 — maybe already epoch seconds
         if not isinstance(index_value, numbers.Integral):
             return None
-        ts = int(index_value)
-    return ts if 0 <= ts <= 4_102_444_800 else None
+        if isinstance(index_value, int):
+            ts = int.__int__(index_value)
+        elif type(index_value).__module__ == "numpy":
+            ts = int(index_value)
+        else:
+            return None
+    # A bar far in the future is not a live bar (2d tolerance
+    # for broker clock offset, web5b).
+    return ts if 0 <= ts <= min(
+        4_102_444_800, int(time.time()) + 2 * 86400) else None
+
+
+def _clean_reader(reader):
+    """Whitelisted reader surface model or None (web5b).
+
+    The raw reader_model rode the page JSON whole — extra keys
+    (tokens, paths, megabyte blobs) crossed into a file the
+    alert names.  Only the surface's own fields, bounded,
+    survive; rows keep only their measured fields."""
+    if not isinstance(reader, dict):
+        return None
+    reader = {k: reader.get(k) for k in (
+        "available", "verdict_line", "confluence_line",
+        "entry_line", "validity_line", "as_of", "rows")}
+    rows = []
+    raw_rows = reader.get("rows")
+    for r in (raw_rows[:50] if isinstance(raw_rows, (list, tuple))
+              else []):
+        if not isinstance(r, dict):
+            continue
+        r = {k: r.get(k) for k in (
+            "tf", "state", "bias_word", "phase", "poc",
+            "ote_band", "reaction", "bars_count")}
+        ote = r.get("ote_band")
+        ote_band = None
+        if isinstance(ote, (list, tuple)) and len(ote) == 2:
+            lo, hi = _price(ote[0]), _price(ote[1])
+            if lo is not None and hi is not None and hi > lo:
+                ote_band = [lo, hi]
+        bars_count = r.get("bars_count")
+        rows.append({
+            "tf": _text(r.get("tf"), 32),
+            "state": r.get("state") if r.get("state") in (
+                "agree", "conflict", "neutral", "missing") else "",
+            "bias_word": _text(r.get("bias_word"), 64),
+            "phase": _text(r.get("phase"), 64),
+            "poc": _price(r.get("poc")),
+            "ote_band": ote_band,
+            "reaction": _text(r.get("reaction"), 128),
+            "bars_count": (int.__int__(bars_count)
+                           if isinstance(bars_count, int)
+                           and not isinstance(bars_count, bool)
+                           and 0 <= int.__int__(bars_count) <= 10 ** 7
+                           else 0),
+        })
+    return {
+        "available": reader.get("available") is True,
+        "verdict_line": _text(reader.get("verdict_line"), 512),
+        "confluence_line": _text(reader.get("confluence_line"), 512),
+        "entry_line": _text(reader.get("entry_line"), 512),
+        "validity_line": _text(reader.get("validity_line"), 512),
+        "as_of": _text(reader.get("as_of"), 64),
+        "rows": rows,
+    }
 
 
 def build_reader_chart_model(*, frames, reads, entry_clock,
@@ -142,14 +216,23 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                 vals = [_price(row[k]) for k in
                         ("open", "high", "low", "close")]
                 vol = row.get("volume", 0.0)
-                vol = float(vol) if isinstance(vol, numbers.Real) \
-                    and not isinstance(vol, bool) else 0.0
+                if isinstance(vol, bool):
+                    vol = 0.0
+                elif isinstance(vol, int):
+                    vol = float(int.__int__(vol))
+                elif isinstance(vol, float):
+                    vol = float.__float__(vol)
+                elif isinstance(vol, numbers.Real) and \
+                        type(vol).__module__ in ("numpy", "fractions"):
+                    vol = float(vol)
+                else:
+                    vol = 0.0
                 if t is None or any(v is None for v in vals):
                     continue
                 bar = {"time": t, "open": vals[0], "high": vals[1],
                        "low": vals[2], "close": vals[3],
                        "volume": vol if math.isfinite(vol)
-                       and vol > 0 else 0.0}
+                       and 0 < vol <= 1e12 else 0.0}
             except Exception:  # noqa: BLE001, S112 — a corrupt bar is
                 # dropped by clean_bar_dicts / skipped, never drawn
                 continue
@@ -182,15 +265,18 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
         for item in raw_fib[:20]:
             try:
                 raw_frac = item[0]
-                frac = float(raw_frac) if isinstance(
-                    raw_frac, numbers.Real) and not isinstance(
-                    raw_frac, bool) else None
+                frac = (float(int.__int__(raw_frac))
+                        if isinstance(raw_frac, int)
+                        and not isinstance(raw_frac, bool)
+                        else float.__float__(raw_frac)
+                        if isinstance(raw_frac, float) else None)
                 price = _price(item[1])
             except (TypeError, ValueError, IndexError, KeyError,
                     OverflowError):
                 continue
             if price is not None and frac is not None \
-                    and math.isfinite(frac) and abs(frac) <= 10:
+                    and math.isfinite(frac) and 0.0 <= frac <= 2.0 \
+                    and all(f["frac"] != frac for f in fib):
                 fib.append({"frac": frac, "price": price})
     # Trendlines from the H4/H1 reads: (bar index, price) -> time
     # via that TF's own frame index.
@@ -225,7 +311,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
                     continue
                 t1 = _ts_of(tf_frame.index[i1])
                 t2 = _ts_of(tf_frame.index[i2])
-                if t1 is None or t2 is None:
+                if t1 is None or t2 is None or t2 <= t1:
                     continue
                 p1 = {"time": t1, "price": price1}
                 p2 = {"time": t2, "price": price2}
@@ -240,7 +326,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     levels = []
     if isinstance(zone, dict):
         top, bottom = _price(zone.get("top")), _price(zone.get("bottom"))
-        if top is not None and bottom is not None and top >= bottom:
+        if top is not None and bottom is not None and top > bottom:
             levels.append({"price": top, "label": "zone top",
                            "color": _LEVEL_COLORS["zone_top"]})
             levels.append({"price": bottom, "label": "zone bottom",
@@ -248,13 +334,22 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     if entry is not None:
         levels.append({"price": entry, "label": "entry",
                        "color": _LEVEL_COLORS["entry"]})
-    if stop is not None:
+    # Geometry must agree with direction (web5b): a long stop
+    # above entry / target below it is corrupt geometry, never
+    # drawn as the trade's levels.
+    def _side_ok(price, *, stop_side):
+        if direction == 0 or entry is None:
+            return True
+        if stop_side:
+            return price < entry if direction > 0 else price > entry
+        return price > entry if direction > 0 else price < entry
+    if stop is not None and _side_ok(stop, stop_side=True):
         levels.append({"price": stop, "label": "stop",
                        "color": _LEVEL_COLORS["stop"]})
     if isinstance(targets, (list, tuple)):
         for i, target in enumerate(targets[:_MAX_TARGETS]):
             price = _price(target)
-            if price is not None:
+            if price is not None and _side_ok(price, stop_side=False):
                 levels.append({"price": price,
                                "label": f"target {i + 1}",
                                "color": _LEVEL_COLORS["target"]})
@@ -280,7 +375,7 @@ def build_reader_chart_model(*, frames, reads, entry_clock,
     return {
         "symbol": symbol, "tf": entry_clock, "title": title,
         "note": note, "bars": bars, "fib": fib,
-        "reader": reader_model,
+        "reader": _clean_reader(reader_model),
         "trendlines": trendlines, "levels": levels,
         "rsi": rsi, "markers": markers,
     }
@@ -338,6 +433,45 @@ def build_reader_chart_page(model: dict, *, path) -> Path | None:
     """
     if not isinstance(model, dict):
         return None
+    # Whitelist the embedded model (web5b): extra keys / blobs
+    # a caller attached never ride the page file.
+    from .safe_json import clean_bar_dicts as _clean_bars
+    _bars = _clean_bars(model.get("bars"))[:500]
+    model = {
+        "symbol": _text(model.get("symbol"), 32),
+        "tf": _text(model.get("tf"), 16),
+        "title": _text(model.get("title"), 512),
+        "note": _text(model.get("note"), 1024),
+        "bars": _bars,
+        "fib": [f for f in (model.get("fib")
+                            if isinstance(model.get("fib"),
+                                          (list, tuple))
+                            else [])[:20]
+                if isinstance(f, dict)
+                and _price(f.get("price")) is not None],
+        "reader": _clean_reader(model.get("reader")),
+        "trendlines": [t for t in
+                       (model.get("trendlines")
+                        if isinstance(model.get("trendlines"),
+                                      (list, tuple)) else [])[:20]
+                       if isinstance(t, dict)],
+        "levels": [lv for lv in (model.get("levels")
+                                 if isinstance(model.get("levels"),
+                                               (list, tuple))
+                                 else [])[:50]
+                   if isinstance(lv, dict)
+                   and _price(lv.get("price")) is not None],
+        "rsi": [r for r in (model.get("rsi")
+                            if isinstance(model.get("rsi"),
+                                          (list, tuple))
+                            else [])[:500]
+                if isinstance(r, dict)],
+        "markers": [mk for mk in (model.get("markers")
+                                  if isinstance(model.get("markers"),
+                                                (list, tuple))
+                                  else [])[:50]
+                    if isinstance(mk, dict)],
+    }
     try:
         lwc_js = _LWC_BUNDLE.read_text(encoding="utf-8")
         reader_js = _READER_JS.read_text(encoding="utf-8")
@@ -392,6 +526,13 @@ buildReaderChart(document.getElementById('chart'), window.__READER_MODEL);
             probe = probe.parent
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.is_symlink() or out.parent.is_symlink():
+            return None
+        # Hardlink write-through: truncating a multiply-linked
+        # page path rewrites the other name's file (web5b).
+        try:
+            if out.exists() and out.stat().st_nlink > 1:
+                return None
+        except OSError:
             return None
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
                      | getattr(os, "O_NOFOLLOW", 0), 0o644)

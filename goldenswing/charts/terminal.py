@@ -154,10 +154,15 @@ async function fetchT(url,opts){const ctl=new AbortController();
   const timer=setTimeout(()=>ctl.abort(),10000);
   try{return await fetch(url,Object.assign({},opts,{signal:ctl.signal}));}
   finally{clearTimeout(timer);}}
-function cleanBars(rows){return arr(rows).filter(b=>Array.isArray(b)&&b.length>=5
-  &&typeof b[0]==='string'&&fin(b[1])&&fin(b[2])&&fin(b[3])&&fin(b[4])
-  &&b[1]>0&&b[2]>=Math.max(b[1],b[4])&&b[3]<=Math.min(b[1],b[4])&&b[3]>0)
-  .slice(-500);}
+function cleanBars(rows){const byT=new Map();
+  arr(rows).forEach(b=>{if(!Array.isArray(b)||b.length<5
+    ||typeof b[0]!=='string'||!fin(b[1])||!fin(b[2])||!fin(b[3])||!fin(b[4])
+    ||!(b[1]>0)||b[2]<Math.max(b[1],b[4])||b[3]>Math.min(b[1],b[4])||!(b[3]>0))return;
+    const t=Date.parse(b[0]);if(!isFinite(t))return;
+    const row=b.slice(0,5);
+    if(fin(b[5])&&b[5]>0)row.push(b[5]);
+    byT.set(t,row);});
+  return [...byT.entries()].sort((a,b)=>a[0]-b[0]).map(e=>e[1]).slice(-500);}
 function ov(id){return document.getElementById(id).checked}
 function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,
   c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -312,8 +317,9 @@ function showFresh(){const el=document.getElementById('fresh');
   let hist='';
   if(before){hist=' · viewing up to '+esc(before.replace('T',' '))+' (historical)';}
   const TF_SEC={M1:60,M5:300,M15:900,M30:1800,H1:3600,H4:14400,D1:86400};
-  if(status.market_open===false){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
-  else if(status.market_open!==true||!s||s.age_s==null||!isFinite(s.age_s)||s.age_s<0||!s.last_bar){
+  if(before){el.innerHTML='<span class="stale">HISTORICAL · '+esc(tf)+' viewing up to '+esc(before.replace('T',' '))+'</span>';}
+  else if(status.market_open===false){el.innerHTML='MARKET CLOSED · last '+esc(tf)+' bar '+esc(s&&s.last_bar?s.last_bar:'unknown')+hist;el.className='';}
+  else if(status.market_open!==true||!s||typeof s.age_s!=='number'||!isFinite(s.age_s)||s.age_s<0||typeof s.last_bar!=='string'||!s.last_bar){
     el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar unknown (age unknown)</span>'+hist;}
   else if(s.stale!==false||!(tf in TF_SEC)||s.age_s>2*TF_SEC[tf]){el.innerHTML='<span class="stale">STALE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
   else{el.innerHTML='<span class="live">LIVE · '+esc(tf)+' last bar '+esc(s.last_bar)+' ('+Math.round(s.age_s)+'s ago)</span>'+hist;}
@@ -332,8 +338,10 @@ function showMtf(){const el=document.getElementById('mtf');
   Object.keys((mtf.tfs&&typeof mtf.tfs==='object')?mtf.tfs:{}).forEach(t=>{
     const s=mtf.tfs[t];const chip=document.createElement('span');
     chip.className='chip'+(t===tf?' on':'');
-    if(!s.available){chip.innerHTML='<span class="t">'+esc(t)+'</span> · unavailable';}
-    else{chip.innerHTML='<span class="t">'+esc(t)+'</span> · '+esc(s.trend)+' · '+esc(s.regime);}
+    if(!s||s.available!==true){chip.innerHTML='<span class="t">'+esc(t)+'</span> · unavailable';}
+    else{const trend=['up','down','mixed','flat','unknown'].includes(s.trend)?s.trend:'unknown';
+      const regime=['expansion','contraction','normal','unknown'].includes(s.regime)?s.regime:'unknown';
+      chip.innerHTML='<span class="t">'+esc(t)+'</span> · '+esc(trend)+' · '+esc(regime);}
     chip.addEventListener('click',()=>loadTF(t,false));
     el.appendChild(chip);});}
 async function loadTF(t,keepWin){tf=t;const seq=++loadSeq;
@@ -348,6 +356,9 @@ async function loadTF(t,keepWin){tf=t;const seq=++loadSeq;
     if(!r.ok){bars=[];sessions=[];studies=null;structure=null;draw();
       document.getElementById('fresh').textContent='Engine returned '+r.status+' for '+t+'.';return;}
     const d=await r.json();if(seq!==loadSeq)return;
+    if(!d||typeof d!=='object'||Array.isArray(d)||d.tf!==t){
+      bars=[];sessions=[];studies=null;structure=null;draw();
+      document.getElementById('fresh').textContent='Engine returned a mismatched frame for '+t+'.';return;}
     bars=cleanBars(d.bars);
     sessions=arr(d.sessions).filter(s=>Array.isArray(s)&&fin(s[0])&&fin(s[1]));
     studies=(d.studies&&typeof d.studies==='object')?d.studies:null;structure=(d.structure&&typeof d.structure==='object')?d.structure:null;

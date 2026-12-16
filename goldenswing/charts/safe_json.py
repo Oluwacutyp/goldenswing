@@ -22,6 +22,7 @@ import math
 import numbers
 import re
 from datetime import datetime, timezone
+from itertools import islice
 
 from ..finite import sanitize_finite as sanitize
 
@@ -56,47 +57,72 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None):
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
-        return obj if abs(obj) <= _MAX_SAFE_INT else None
+        # Exact underlying value: a lying __int__/__float__ must
+        # not forge the embedded number (web5b).
+        plain = int.__int__(obj)
+        return plain if abs(plain) <= _MAX_SAFE_INT else None
     if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
+        plain = float.__float__(obj)
+        return plain if math.isfinite(plain) \
+            and abs(plain) < 1e15 else None
     if isinstance(obj, str):
-        return sanitize(obj)
+        # Strings charge the budget by length and cap at 4096:
+        # a 1MB string rode the page whole before (web5b).
+        budget[0] -= min(len(obj), 4096)
+        if budget[0] < 0:
+            return None
+        return sanitize(str.__str__(obj))[:4096]
     if isinstance(obj, dict):
         if id(obj) in seen:
             return None
         seen = seen | {id(obj)}
         out = {}
         try:
-            items = list(obj.items())[:100_000]
+            items = islice(obj.items(), 100_000)
+            for k, v in items:
+                if isinstance(k, str):
+                    key = sanitize(str.__str__(k))[:512]
+                elif isinstance(k, bool):
+                    key = "true" if k else "false"
+                elif k is None:
+                    key = "null"
+                elif isinstance(k, int) \
+                        and abs(int.__int__(k)) <= _MAX_SAFE_INT:
+                    key = str(int.__int__(k))
+                elif isinstance(k, float) \
+                        and math.isfinite(float.__float__(k)) \
+                        and abs(float.__float__(k)) < 1e15:
+                    key = repr(float.__float__(k))
+                else:
+                    continue
+                # Duplicate keys after truncation / type spelling
+                # (1 vs "1"): first wins, never a silent overwrite
+                # by a later forged twin.
+                if key not in out:
+                    out[key] = _clean_json(
+                        v, depth + 1, seen, budget)
         except Exception:  # noqa: BLE001 — degenerate mapping
             return None
-        for k, v in items:
-            if isinstance(k, str):
-                key = sanitize(k)[:512]
-            elif isinstance(k, bool):
-                key = "true" if k else "false"
-            elif k is None:
-                key = "null"
-            elif isinstance(k, int) and abs(k) <= _MAX_SAFE_INT:
-                key = str(k)
-            elif isinstance(k, float) and math.isfinite(k):
-                key = repr(k)
-            else:
-                continue
-            out[key] = _clean_json(v, depth + 1, seen, budget)
         return out
     if isinstance(obj, (list, tuple, set, frozenset)):
         if id(obj) in seen:
             return None
         seen = seen | {id(obj)}
-        items = obj
         if isinstance(obj, (set, frozenset)):
             try:
-                items = sorted(obj, key=repr)
+                items = sorted(islice(obj, 100_000), key=repr)
             except Exception:  # noqa: BLE001 — evil __repr__
                 return None
-        return [_clean_json(v, depth + 1, seen, budget)
-                for v in list(items)[:1_000_000]]
+            try:
+                return [_clean_json(v, depth + 1, seen, budget)
+                        for v in items]
+            except Exception:  # noqa: BLE001 — lying sequence
+                return None
+        try:
+            return [_clean_json(v, depth + 1, seen, budget)
+                    for v in islice(obj, 1_000_000)]
+        except Exception:  # noqa: BLE001 — lying sequence
+            return None
     # Dates, numpy scalars, Decimal: sanitize's leaf handling,
     # then re-clean its result (a huge-int item() is absent).
     try:
@@ -130,7 +156,15 @@ def _finite(value) -> float | None:
             or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        if isinstance(value, int):
+            v = float(int.__int__(value))
+        elif isinstance(value, float):
+            v = float.__float__(value)
+        elif type(value).__module__ == "numpy" \
+                or type(value).__module__ == "fractions":
+            v = float(value)
+        else:
+            return None  # custom Real: lying __float__ refused
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and abs(v) < 1e15 else None
@@ -211,7 +245,7 @@ def clean_bar_dicts(bars) -> list:
     by_time = {}
     if not isinstance(bars, (list, tuple)):
         return []
-    for bar in bars:
+    for bar in islice(bars, 100_000):
         if not isinstance(bar, dict):
             continue
         t = _epoch_time(bar.get("time"))
@@ -224,7 +258,7 @@ def clean_bar_dicts(bars) -> list:
         clean.update(zip(("open", "high", "low", "close"), ohlc))
         if "volume" in bar:
             vol = _finite(bar.get("volume"))
-            clean["volume"] = vol if vol is not None and vol > 0 else 0.0
+            clean["volume"] = vol if vol is not None and 0 < vol <= 1e12 else 0.0
         by_time[_instant(t)] = clean
     return [by_time[t] for t in sorted(by_time)]
 
@@ -235,7 +269,7 @@ def clean_bar_rows(rows) -> list:
     by_time = {}
     if not isinstance(rows, (list, tuple)):
         return []
-    for row in rows:
+    for row in islice(rows, 100_000):
         if not isinstance(row, (list, tuple)) or len(row) < 5:
             continue
         t = _row_time(row[0])
@@ -248,6 +282,6 @@ def clean_bar_rows(rows) -> list:
         clean = [t, *ohlc]
         if len(row) > 5:
             vol = _finite(row[5])
-            clean.append(vol if vol is not None and vol > 0 else None)
+            clean.append(vol if vol is not None and 0 < vol <= 1e12 else None)
         by_time[_instant(t)] = clean
     return [by_time[t] for t in sorted(by_time)]

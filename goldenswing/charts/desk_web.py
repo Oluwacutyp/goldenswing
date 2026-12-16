@@ -87,7 +87,8 @@ def _num(value, default=0.0):
             value, (int, float)):
         return default
     try:
-        v = float(value)
+        v = float(int.__int__(value)) if isinstance(value, int) \
+            else float.__float__(value)
     except OverflowError:
         return default
     return v if math.isfinite(v) and abs(v) <= 1e15 else default
@@ -124,11 +125,16 @@ def _expectancy(value):
 
 def _label(value):
     """A split name or None: junk labels (None/True/huge int —
-    str(10**5000) crashed) are unnamed rows, never rendered."""
+    str(10**5000) crashed) are unnamed rows, never rendered.
+    Path/credential-shaped labels ("/home/owner/journal",
+    "token=...") are disclosure, not playbook names (web5b)."""
     if not isinstance(value, str):
         return None
-    label = value.strip()[:128]
-    return label or None
+    label = " ".join(str.__str__(value).split())[:128]
+    if not label or any(c in label for c in "/\\=:") \
+            or not all(c.isprintable() for c in label):
+        return None
+    return label
 
 
 def _cls(v: float) -> str:
@@ -142,7 +148,13 @@ def _split_table(title: str, split) -> str:
     rows = [(_label(k), v) for k, v in islice(split.items(), 5000)
             if isinstance(v, dict)
             and _count_or_none(v.get("closed"))]
-    rows = sorted((r for r in rows if r[0] is not None),
+    rows = [r for r in rows if r[0] is not None]
+    _seen: dict = {}
+    for _lab, _v in rows:
+        _seen[_lab] = _seen.get(_lab, 0) + 1
+    # Two distinct splits truncating to one label are ambiguous:
+    # neither renders under the shared name (web5b).
+    rows = sorted((r for r in rows if _seen[r[0]] == 1),
                   key=lambda kv: kv[0])[:500]
     if not rows:
         return ""
@@ -203,6 +215,27 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     """One self-contained HTML page from the desk ledger stats."""
     if not isinstance(stats, dict):
         stats = {}
+    # Snapshot known keys (and split rows) once: a lying dict
+    # cannot pass the contradiction check with one set of
+    # numbers and render KPIs/payload from another (web5b).
+    _snap = {k: stats.get(k) for k in (
+        "evaluated", "proposed", "rejected", "absorbed", "held",
+        "participation_rate", "expectancy", "win_rate", "closed",
+        "missed", "justified")}
+    for _sk in ("by_risk_class", "by_playbook"):
+        _split = stats.get(_sk)
+        _rows = {}
+        if isinstance(_split, dict):
+            try:
+                for _k, _v in islice(_split.items(), 5000):
+                    if isinstance(_k, str) and _k not in _rows \
+                            and isinstance(_v, dict):
+                        _rows[_k] = {f: _v.get(f) for f in (
+                            "closed", "expectancy", "win_rate")}
+            except Exception:  # noqa: BLE001 — degenerate split
+                _rows = {}
+        _snap[_sk] = _rows
+    stats = _snap
     closed = _count_or_none(stats.get("closed"))
     exp = _expectancy(stats.get("expectancy"))
     # Contradiction check: readable numbers that cannot all be
@@ -339,20 +372,41 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                      stats.get("by_risk_class") or {})
         + _split_table("Expectancy by playbook",
                        stats.get("by_playbook") or {}))
-    # Whitelist the embedded payload: extra keys a stats bug
-    # attached (paths, tokens) never ride into the page.
-    _keys = ("evaluated", "proposed", "rejected", "absorbed",
-             "held", "participation_rate", "expectancy",
-             "win_rate", "closed", "missed", "justified")
-    _clean = {k: stats[k] for k in _keys if k in stats}
+    # Whitelist AND validate the embedded payload (web5b):
+    # extra keys a stats bug attached (paths, tokens) never
+    # ride into the page, and neither do corrupt numbers the
+    # visible page already refused (expectancy 1e9, win_rate
+    # 5, evaluated 2.9 rode the hidden JSON as fact).
+    _clean = {
+        "evaluated": evaluated, "proposed": proposed,
+        "rejected": _count_or_none(stats.get("rejected")),
+        "absorbed": _count_or_none(stats.get("absorbed")),
+        "held": _count_or_none(stats.get("held")),
+        "participation_rate": part if part_ok else None,
+        "expectancy": exp, "win_rate": win_rate,
+        "closed": closed, "missed": missed,
+        "justified": justified}
     for _sk in ("by_risk_class", "by_playbook"):
-        _split = stats.get(_sk)
-        if isinstance(_split, dict):
-            _clean[_sk] = {
-                k: {f: v[f] for f in
-                    ("closed", "expectancy", "win_rate") if f in v}
-                for k, v in islice(_split.items(), 500)
-                if isinstance(v, dict)}
+        _split = stats.get(_sk) or {}
+        _labels: dict = {}
+        for _k in _split:
+            _lab = _label(_k)
+            if _lab is not None:
+                _labels[_lab] = _labels.get(_lab, 0) + 1
+        _clean[_sk] = {}
+        for _k, _v in islice(_split.items(), 500):
+            _lab = _label(_k)
+            if _lab is None or _labels.get(_lab) != 1:
+                continue
+            _e = _expectancy(_v.get("expectancy"))
+            _w = _rate(_v.get("win_rate"))
+            if _e is not None and _w is not None and (
+                    (_w == 0.0 and _e > 0)
+                    or (_w == 1.0 and _e < 0)):
+                _e = _w = None
+            _clean[_sk][_lab] = {
+                "closed": _count_or_none(_v.get("closed")),
+                "expectancy": _e, "win_rate": _w}
     payload = html.escape(dumps_strict(
         _payload(_clean), sort_keys=True))
     # Only a real past/present calendar day rides the brand:

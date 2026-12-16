@@ -20,6 +20,7 @@ split-send shape, never silence.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from ..alerts.markup import _clean_text, _is_header, render_messages
@@ -27,6 +28,27 @@ from ..alerts.markup import _clean_text, _is_header, render_messages
 _CALLBACK_PREFIX = "mt5:page:"
 _CALLBACK_LIMIT = 64           # Telegram callback_data hard limit
 _BUTTON_LABEL_LIMIT = 30       # section buttons stay tappable
+#: A command result past this is not a page view — the caller
+#: falls back to the split send (web5c: a 400k headerless text
+#: built 100 cached pages and rendered for seconds).
+_MAX_TEXT_CHARS = 262144
+_MAX_PAGES = 128
+_TITLE_LIMIT = 128
+#: The command rides every button's callback_data and a tap
+#: re-renders it: only a plain command + simple args may ride
+#: (a colon breaks the ``mt5:page:<command>:<n>`` parse, an
+#: ``=`` embeds a secret assignment in the payload).
+_COMMAND_RE = re.compile(
+    r"^/[A-Za-z][A-Za-z0-9_]{0,31}"
+    r"(?: [A-Za-z0-9][A-Za-z0-9._+\-]{0,31}){0,2}$")
+
+
+def _exact_str(value) -> str | None:
+    """The underlying text of a str (subclass overrides of
+    split/strip/__str__ never get to lie or raise — web5c)."""
+    if not isinstance(value, str):
+        return None
+    return str.__str__(value)
 
 #: Hub picks per command (base name -> section-title substrings, in
 #: order): the key lines the owner reads first on the hub.  Commands
@@ -63,7 +85,8 @@ def split_sections(text: str) -> list[_Section]:
     empty title.  Mirrors :func:`render_messages` grouping: a header
     line starts a new section only when the current one is non-empty.
     """
-    if not isinstance(text, str):
+    text = _exact_str(text)
+    if text is None or len(text) > _MAX_TEXT_CHARS:
         return []
     groups: list[list[str]] = []
     current: list[str] = []
@@ -190,6 +213,65 @@ def _pages_valid(pages) -> bool:
     return bool(pages)
 
 
+def _bounded_title(value: str) -> str:
+    title = " ".join(_clean_text(value).split())
+    return title[:_TITLE_LIMIT]
+
+
+def _exact_base_rows(base_markup) -> list:
+    """Base keyboard rows as exact dicts/lists/strings.
+
+    A lying dict/list/str subclass in the base markup crashed
+    the build or smuggled values past _markup_json; a base
+    button carrying our own ``mt5:page:`` route is a forged
+    navigation button and never rides (web5c)."""
+    from ..alerts.telegram import _markup_json
+    if not isinstance(base_markup, dict) or not base_markup:
+        return []
+    try:
+        exact = {}
+        for key in dict.keys(base_markup):
+            if not isinstance(key, str):
+                return []
+            exact[str.__str__(key)] = dict.__getitem__(
+                base_markup, key)
+        if set(exact) - {"inline_keyboard"}:
+            return []  # unknown top-level keys drop, as before
+        raw_rows = exact.get("inline_keyboard")
+        if not isinstance(raw_rows, list):
+            return []
+        rows = []
+        for i in range(list.__len__(raw_rows)):
+            raw_row = list.__getitem__(raw_rows, i)
+            if not isinstance(raw_row, list):
+                return []
+            row = []
+            for j in range(list.__len__(raw_row)):
+                btn = list.__getitem__(raw_row, j)
+                if not isinstance(btn, dict):
+                    return []
+                exact_btn = {}
+                for k in dict.keys(btn):
+                    if not isinstance(k, str):
+                        return []
+                    v = dict.__getitem__(btn, k)
+                    exact_btn[str.__str__(k)] = (
+                        str.__str__(v) if isinstance(v, str) else v)
+                callback = exact_btn.get("callback_data")
+                if isinstance(callback, str) and callback.startswith(
+                        _CALLBACK_PREFIX):
+                    continue  # forged page route: never rides
+                row.append(exact_btn)
+            if row:
+                rows.append(row)
+    except Exception:  # noqa: BLE001 — junk markup drops
+        return []
+    if not rows or _markup_json(
+            {"inline_keyboard": rows}) is None:
+        return []
+    return rows
+
+
 def build_live_pages(text: str, *, command: str,
                      base_markup: dict | None = None,
                      ) -> list[LivePage] | None:
@@ -201,34 +283,33 @@ def build_live_pages(text: str, *, command: str,
     Returns ``None`` when no page view can be built (see the module
     docstring) — the caller falls back to the split send.
     """
-    if not isinstance(text, str) or not isinstance(command, str):
+    text = _exact_str(text)
+    command = _exact_str(command)
+    if text is None or command is None \
+            or len(text) > _MAX_TEXT_CHARS:
         return None
     command = command.strip()
-    if not command or not text.strip() \
-            or _clean_text(command) != command \
-            or " ".join(command.split()) != command:
+    if not _COMMAND_RE.fullmatch(command) or not text.strip() \
+            or _clean_text(command) != command:
         return None
     # Base markup is validated + deep-copied (tg5c): junk rows
     # crashed the build, invalid buttons propagated to every
     # page (refusing every edit), and shared button dicts let a
     # mutation of one page rewrite the result/cached pages.
     # Invalid base markup drops — the pages still land.
-    from ..alerts.telegram import _markup_json
-    base_rows: list = []
-    if isinstance(base_markup, dict) and base_markup \
-            and _markup_json(base_markup) is not None:
-        raw_rows = base_markup.get("inline_keyboard")
-        if isinstance(raw_rows, list):
-            base_rows = [[dict(b) for b in row] for row in raw_rows]
+    base_rows = _exact_base_rows(base_markup)
     sections = split_sections(text)
     if not sections:
         return None
-    title = sections[0].title or _first_line(sections[0].body)
+    title = _bounded_title(
+        sections[0].title or _first_line(sections[0].body))
 
     if len(sections) < 2:
         # Headerless text: no hub, no section buttons — paginate the
         # raw rendered parts with Prev/Next only.
         parts = render_messages(text)
+        if len(parts) > _MAX_PAGES:
+            return None
         pages: list[LivePage] = []
         for i, part in enumerate(parts):
             rows = [[dict(b) for b in r] for r in base_rows]
@@ -265,7 +346,9 @@ def build_live_pages(text: str, *, command: str,
         if sec.body.strip():
             sec_text += "\n" + sec.body
         for part in render_messages(sec_text):
-            html_pages.append((part, sec.title))
+            html_pages.append((part, _bounded_title(sec.title)))
+            if len(html_pages) >= _MAX_PAGES:
+                return None
     last = len(html_pages)
 
     picks = HUB_PICKS.get(command.split()[0].lower())
@@ -290,7 +373,7 @@ def build_live_pages(text: str, *, command: str,
                   (_first_line(sec.body) for sec in sections[1:])
                   if ln]
     hub_text = _fit_one_part(
-        [title, ""] + picked + [
+        [title, ""] + [ln[:1024] for ln in picked] + [
             "",
             (f"📑 {len(sections) - 1} sections — tap one to read it "
              "in place."),

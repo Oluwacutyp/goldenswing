@@ -61,6 +61,9 @@ MAX_CAPTION_CHARS = 8192
 #: decompression bomb: cap each dimension and the pixel count.
 MAX_PNG_DIMENSION = 8192
 MAX_PNG_PIXELS = 40_000_000
+#: Decoded scanline cap: 40M RGBA16 pixels promised ~320MB of
+#: raw rows from a small file (web5b decompression bound).
+MAX_PNG_RAW_BYTES = 64 * 1024 * 1024
 
 
 _PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
@@ -82,6 +85,8 @@ def _valid_png(png: bytes) -> bool:
     seen_idat = False
     idat_done = False
     seen_plte = False
+    seen_kinds: set = set()
+    seen_text: dict = {}
     idat = bytearray()
     width = height = bit_depth = color_type = interlace = 0
     while pos + 12 <= len(png):
@@ -112,10 +117,66 @@ def _valid_png(png: bytes) -> bool:
             first = False
         elif kind == b"IHDR":
             return False            # exactly one IHDR, first
+        # Chunk whitelist (web5b): ancillary text/exif/profile
+        # chunks are a smuggling channel into Devon's draft
+        # queue — only the renderer's own provenance tEXt
+        # (Software/Renderer) and fixed-shape colour chunks
+        # ride; unknown/duplicate chunks refuse.
+        _fixed = {b"gAMA": 4, b"cHRM": 32, b"sRGB": 1,
+                  b"pHYs": 9}
+        if kind not in (b"IHDR", b"PLTE", b"tRNS", b"IDAT",
+                        b"IEND", b"tEXt", b"sBIT", b"bKGD",
+                        b"hIST", b"iCCP", *_fixed):
+            return False
+        if kind not in (b"IDAT", b"tEXt"):
+            if kind in seen_kinds:
+                return False
+            seen_kinds.add(kind)
+        if kind in _fixed and length != _fixed[kind]:
+            return False
+        if kind == b"sBIT" and length != _PNG_CHANNELS[color_type]:
+            return False
+        if kind == b"bKGD" and length != (
+                1 if color_type == 3 else
+                2 if color_type in (0, 4) else 6):
+            return False
+        if kind == b"tEXt":
+            if seen_idat or length > 512 or b"\x00" not in data:
+                return False
+            _key, _val = data.split(b"\x00", 1)
+            if _key not in (b"Software", b"Renderer") \
+                    or not _val or len(_val) > 128 \
+                    or any(c < 32 or c > 126 for c in _val) \
+                    or b"/" in _val or b"=" in _val:
+                return False
+            # Duplicate identical provenance (mpl + stamp both
+            # write Software) is fine; a conflicting second
+            # value for the key is a forgery.
+            if _key in seen_text and seen_text[_key] != _val:
+                return False
+            seen_text[_key] = _val
+        if kind == b"iCCP":
+            # Browser-screenshot colour profile: bounded, clean
+            # profile name, compression byte 0.
+            if seen_idat or length > 262144 or b"\x00" not in data:
+                return False
+            _name, _rest = data.split(b"\x00", 1)
+            if not _name or len(_name) > 79 or not _rest \
+                    or _rest[0] != 0 or any(
+                        c < 32 or c > 126 for c in _name) \
+                    or b"/" in _name or b"=" in _name:
+                return False
         if kind == b"PLTE":
-            if seen_idat or color_type in (0, 4) or length % 3:
+            if seen_idat or color_type in (0, 4) or length % 3 \
+                    or length == 0 or length > 768 \
+                    or length // 3 > 2 ** bit_depth:
                 return False
             seen_plte = True
+        if kind == b"hIST" and (not seen_plte or length % 2):
+            return False
+        if kind == b"tRNS" and (seen_idat
+                                or color_type in (4, 6)):
+            return False
         if kind == b"IDAT":
             if length == 0 or idat_done:
                 return False
@@ -155,6 +216,8 @@ def _valid_idat(idat: bytes, width: int, height: int,
         if pw and ph:
             rows.extend([1 + (pw * bits_per_pixel + 7) // 8] * ph)
     expected = sum(rows)
+    if expected > MAX_PNG_RAW_BYTES:
+        return False
     try:
         decomp = zlib.decompressobj()
         raw = decomp.decompress(idat, expected + 1)
@@ -198,7 +261,8 @@ def _stat_num(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        f = float(v)
+        f = float(int.__int__(v)) if isinstance(v, int) \
+            else float.__float__(v)
     except OverflowError:
         return None
     return f if math.isfinite(f) and abs(f) <= 1e15 else None
@@ -261,10 +325,23 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # Caption is DATA crossing to Devon's draft queue: span
     # markers are neutralised so it cannot inject bold/code
     # into whatever renders it there.
-    caption = clean_multiline_text(caption).replace(
+    caption = clean_multiline_text(
+        str.__str__(caption)).replace(
         "`", "'").replace("**", "* *")
     if not caption.strip():
         raise ValueError("desk bundle caption is empty")
+    if len(caption) > MAX_CAPTION_CHARS:
+        raise ValueError(
+            f"desk bundle caption exceeds {MAX_CAPTION_CHARS} chars")
+    # The caption crosses to a public draft queue: a filesystem
+    # path or credential-shaped fragment in it is disclosure,
+    # never desk copy (web5b).
+    if re.search(r"(?:^|\s)(?:/home/|/Users/|/root/|/tmp/|"
+                 r"[A-Za-z]:\\|~/)", caption) or re.search(
+            r"(?i)\b(?:token|secret|password|api[_-]?key)\s*=",
+            caption):
+        raise ValueError(
+            "desk bundle caption carries a path/credential")
     if stats is not None and not isinstance(stats, dict):
         raise TypeError("desk bundle stats is not a dict")
     if not isinstance(out_dir, (str, Path)) or not str(out_dir).strip():
@@ -293,8 +370,12 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         raise ValueError(
             f"desk bundle target {zip_path.name} is not a "
             "regular file")
-    stats = dict(stats or {})
-    if "day" in stats and stats.get("day") != day:
+    # Snapshot known keys once (lying dict, web5b).
+    _raw_stats = stats or {}
+    stats = {k: _raw_stats.get(k) for k in (
+        "day", "win_rate", "pnl", "equity", "trades", "wins",
+        "losses", "currency", "halted")}
+    if stats.get("day") is not None and stats.get("day") != day:
         raise ValueError(
             f"desk bundle stats day {stats.get('day')!r} != "
             f"bundle day {day!r}")
@@ -306,11 +387,34 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     if equity is not None and equity < 0:
         equity = None
     trades = _stat_count(stats.get("trades"))
-    if trades == 0:
-        # No closed trades cannot carry a PnL or a win rate.
+    if not trades:
+        # No (or unreadable) closed trades cannot carry a PnL
+        # or a win rate as fact (web5b: absent trades sailed).
         if pnl not in (None, 0.0):
             pnl = None
         win_rate = None
+    wins = _stat_count(stats.get("wins"))
+    losses = _stat_count(stats.get("losses"))
+    if trades and wins is not None and losses is not None:
+        if wins + losses > trades:
+            pnl = win_rate = None
+        elif wins and not losses and (
+                (pnl is not None and pnl < 0)
+                or (win_rate is not None and win_rate < 99.0)):
+            # All wins cannot average negative / sub-100% when
+            # every close is decided; partially decided books
+            # keep the reachable-range check below.
+            if wins == trades:
+                pnl = win_rate = None
+        elif losses and not wins and wins + losses == trades and (
+                (pnl is not None and pnl > 0)
+                or (win_rate is not None and win_rate > 1.0)):
+            pnl = win_rate = None
+        if win_rate is not None and trades:
+            lo = 100.0 * wins / trades
+            hi = 100.0 * (wins + trades - wins - losses) / trades
+            if not lo - 1.0 <= win_rate <= hi + 1.0:
+                win_rate = None
     currency = stats.get("currency")
     family = {
         "bundle": "goldenswing desk card",
@@ -359,7 +463,7 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             raise ValueError(
                 f"desk bundle target {zip_path.name} is a symlink; "
                 "refusing to follow it")
-        os.chmod(tmp_name, 0o644)
+        os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, zip_path)
     except BaseException:
         try:

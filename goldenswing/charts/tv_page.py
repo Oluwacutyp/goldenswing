@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import re
 from datetime import timezone
 from pathlib import Path
 
@@ -350,7 +351,8 @@ function build(el, cfg, opts){
                              && !cfg.volumePane)
                       ? 0.21 : 0.05}});
   const addLine = function(L){
-    if (!isFinite(L.price)) return null;
+    if (typeof L.price !== 'number' || !isFinite(L.price)
+        || L.price <= 0) return null;
     const pl = candle.createPriceLine({
       price: L.price, color: L.color, lineWidth: L.width || 2,
       lineStyle: L.style || 0, lineVisible: true,
@@ -416,7 +418,8 @@ function build(el, cfg, opts){
     if (out.markersApi){ out.markersApi.detach(); out.markersApi = null; }
     if (markers && markers.length){
       const sorted = markers.filter(function(m){
-        return isFinite(m.time); }).slice().sort(function(a, b){
+        return m && typeof m.time === 'number'
+          && isFinite(m.time); }).slice().sort(function(a, b){
         return a.time - b.time; });
       out.markersApi = LWC.createSeriesMarkers(candle, sorted);
     }
@@ -463,6 +466,8 @@ def _bars_json(view) -> list:
                 for k in ("open", "high", "low", "close")]
         if t is None or any(v is None for v in vals):
             continue
+        if vals[1] > 2.0 * vals[2]:
+            continue  # corrupt span: axis-destroying bar
         bars.append({"time": t, "open": vals[0], "high": vals[1],
                      "low": vals[2], "close": vals[3]})
     return clean_bar_dicts(bars)
@@ -488,7 +493,11 @@ def _volume_json(view):
             "time": t, "value": v,
             "color": (_UP_RGBA if close >= open_
                       else _DOWN_RGBA).format(0.55)}
-    return [by_time[t] for t in sorted(by_time)] or None
+    # Volume only where a cleaned candle exists: activity on an
+    # impossible/dropped bar is fabricated activity.
+    drawn = {b["time"] for b in _bars_json(view)}
+    return [by_time[t] for t in sorted(by_time)
+            if t in drawn] or None
 
 
 def _view_times(view) -> list:
@@ -505,16 +514,14 @@ def _price_range(view, candidates, *, mult: float = 1.6):
     admit_level_bounds against the ORIGINAL candle bounds — the
     anti-ratchet rule). Levels outside the result are the
     caller's edge tags, never an axis stretch."""
-    try:
-        lows = view["low"].to_numpy(dtype=float)
-        highs = view["high"].to_numpy(dtype=float)
-    except Exception:  # noqa: BLE001
+    # Crop from the DRAWN bars: one corrupt bar (high 1e9, low
+    # 1.0) stretched the axis until the real candles vanished,
+    # while _bars_json rightly dropped that bar.
+    bars = _bars_json(view)
+    if not bars:
         return None
-    lows = lows[np.isfinite(lows)]
-    highs = highs[np.isfinite(highs)]
-    if not len(lows) or not len(highs):
-        return None
-    lo, hi = float(lows.min()), float(highs.max())
+    lo = min(b["low"] for b in bars)
+    hi = max(b["high"] for b in bars)
     cand = [v for v in (_exact(c) for c in candidates)
             if v is not None] \
         if isinstance(candidates, (list, tuple)) else []
@@ -604,15 +611,20 @@ def _trade_cfg(frame, lc, *, tf_label: str) -> dict:
     lines: list = []
     bands: list = []
     if lc.entry_zone:
-        zlo, zhi = lc.entry_zone
-        bands.append({"top": float(zhi), "bottom": float(zlo),
-                      "from": None, "to": None,
-                      "fill": "rgba(247,185,36,0.20)", "stroke": None})
-        lines.append(_line(zhi, "#b8860b",
-                           f"ENTRY ZONE {_fmt(zlo)}–{_fmt(zhi)}",
-                           width=1, style=_DASHED))
-        lines.append(_line(zlo, "#b8860b", "", width=1,
-                           style=_DASHED))
+        zlo, zhi = (_exact(lc.entry_zone[0]),
+                    _exact(lc.entry_zone[1])) \
+            if isinstance(lc.entry_zone, (list, tuple)) \
+            and len(lc.entry_zone) >= 2 else (None, None)
+        if zlo is not None and zhi is not None and zhi >= zlo > 0:
+            bands.append({"top": zhi, "bottom": zlo,
+                          "from": None, "to": None,
+                          "fill": "rgba(247,185,36,0.20)",
+                          "stroke": None})
+            lines.append(_line(zhi, "#b8860b",
+                               f"ENTRY ZONE {_fmt(zlo)}–{_fmt(zhi)}",
+                               width=1, style=_DASHED))
+            lines.append(_line(zlo, "#b8860b", "", width=1,
+                               style=_DASHED))
     lines.append(_line(lc.entry_ref, "#b8860b",
                        f"ENTRY {_fmt(lc.entry_ref)} (planned)",
                        width=1, style=_DOTTED))
@@ -641,8 +653,14 @@ def _trade_cfg(frame, lc, *, tf_label: str) -> dict:
         fx = anchor - offset
         markers.append({
             "time": times[fx],
-            "position": "belowBar" if _dir(lc.direction) == 1 else "aboveBar",
-            "shape": "arrowUp" if _dir(lc.direction) == 1 else "arrowDown",
+            # Direction 0/junk is FLAT: the old else-branch drew
+            # a SHORT arrow for a trade with no direction.
+            "position": ("belowBar" if _dir(lc.direction) == 1
+                         else "aboveBar" if _dir(lc.direction) == -1
+                         else "inBar"),
+            "shape": ("arrowUp" if _dir(lc.direction) == 1
+                      else "arrowDown" if _dir(lc.direction) == -1
+                      else "circle"),
             "color": "#7e57c2", "text": "FILL", "size": 1.6})
     if lc.initial_broker_stop is not None and lc.stop_events:
         pts = [{"time": times[anchor - offset],
@@ -887,79 +905,145 @@ def _context_cfg(h1, ctx, lc, *, window: int = 120,
             workspace = measure_workspace(h1)
         except Exception:  # noqa: BLE001
             workspace = None
+    if not isinstance(workspace, dict):
+        workspace = None
     if workspace is not None:
-        for lvl in workspace.get("session_levels") or []:
-            lines.append(_line(lvl["high"], "#1a5fd7",
-                               f"{lvl['label_high']} "
-                               f"{_fmt(lvl['high'])}", width=1,
-                               style=_DASHED))
-            lines.append(_line(lvl["low"], "#555555",
-                               f"{lvl['label_low']} "
-                               f"{_fmt(lvl['low'])}", width=1,
-                               style=_DASHED))
-        band = (workspace.get("session_range") or {}).get("prior")
-        if band is not None:
-            frm = (times[band["start_bar"] - offset]
-                   if 0 <= band["start_bar"] - offset < len(times)
-                   else None)
-            to = (times[band["end_bar"] - offset]
-                  if 0 <= band["end_bar"] - offset < len(times)
-                  else None)
-            bands.append({"top": float(band["top"]),
-                          "bottom": float(band["bottom"]),
-                          "from": frm, "to": to,
-                          "fill": "rgba(37,99,235,0.18)",
-                          "stroke": None})
-            lines.append(_line(0.5 * (band["top"] + band["bottom"]),
-                               "#1a5fd7",
-                               f"{band['label']} "
-                               f"{_fmt(band['bottom'])}–"
-                               f"{_fmt(band['top'])}", width=1,
-                               style=_DOTTED))
+        # Per-item validation: one junk level/band/path used to
+        # crash the whole context panel into "unavailable".
+        levels = workspace.get("session_levels")
+        for lvl in levels[:20] if isinstance(
+                levels, (list, tuple)) else []:
+            if not isinstance(lvl, dict):
+                continue
+            high, low = _exact(lvl.get("high")), _exact(lvl.get("low"))
+            if high is None or low is None or high < low or low <= 0:
+                continue
+            lines.append(_line(
+                high, "#1a5fd7",
+                f"{_text_cap(lvl.get('label_high'), 64) or 'level'} "
+                f"{_fmt(high)}", width=1, style=_DASHED))
+            lines.append(_line(
+                low, "#555555",
+                f"{_text_cap(lvl.get('label_low'), 64) or 'level'} "
+                f"{_fmt(low)}", width=1, style=_DASHED))
+        rng_obj = workspace.get("session_range")
+        band = rng_obj.get("prior") if isinstance(
+            rng_obj, dict) else None
+        if isinstance(band, dict):
+            top, bottom = _exact(band.get("top")), \
+                _exact(band.get("bottom"))
+            if top is not None and bottom is not None \
+                    and top >= bottom > 0:
+                def _at(bar):
+                    return times[bar - offset] if isinstance(
+                        bar, int) and not isinstance(bar, bool) \
+                        and 0 <= bar - offset < len(times) else None
+                bands.append({"top": top, "bottom": bottom,
+                              "from": _at(band.get("start_bar")),
+                              "to": _at(band.get("end_bar")),
+                              "fill": "rgba(37,99,235,0.18)",
+                              "stroke": None})
+                lines.append(_line(
+                    0.5 * (top + bottom), "#1a5fd7",
+                    f"{_text_cap(band.get('label'), 64) or 'range'} "
+                    f"{_fmt(bottom)}–{_fmt(top)}",
+                    width=1, style=_DOTTED))
         path = workspace.get("expected_path")
-        if path is not None:
-            pts = [{"time": p["ts"], "value": float(p["price"])}
-                   for p in path["points"]]
-            aux.append({"points": pts, "color": "#111111",
-                        "width": 2, "stepped": False,
-                        "lastChip": True})
-            study_ledger.append(
-                f"Path to {path['target_label']} "
-                f"{_fmt(path['target_price'])} — annotation, "
-                f"not a forecast")
+        if isinstance(path, dict):
+            pts = []
+            raw_pts = path.get("points")
+            for pt in raw_pts[:20] if isinstance(
+                    raw_pts, (list, tuple)) else []:
+                if not isinstance(pt, dict):
+                    continue
+                price = _exact(pt.get("price"))
+                # Point times are ISO strings; LWC series times
+                # are epoch seconds — the raw string never drew.
+                try:
+                    t = int(pd.Timestamp(pt.get("ts")).timestamp())
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if price is not None and price > 0 \
+                        and 0 <= t <= 4_102_444_800:
+                    pts.append({"time": t, "value": price})
+            pts.sort(key=lambda q: q["time"])
+            target_price = _exact(path.get("target_price"))
+            if pts and target_price is not None:
+                aux.append({"points": pts, "color": "#111111",
+                            "width": 2, "stepped": False,
+                            "lastChip": True})
+                study_ledger.append(
+                    f"Path to {_text_cap(path.get('target_label'), 64)} "
+                    f"{_fmt(target_price)} — annotation, "
+                    f"not a forecast")
 
     if ctx is not None:
-        for z in ctx.zones:
-            col = _UP_HEX if z.direction >= 0 else _DOWN_HEX
-            alpha = 0.15 if z.kind == "FVG" else 0.11
-            fill = (_UP_RGBA if z.direction >= 0 else _DOWN_RGBA)
-            frm = (times[z.created_bar - offset]
-                   if 0 <= z.created_bar - offset < len(times)
+        for z in list(getattr(ctx, "zones", ()) or ())[:100]:
+            top = _exact(getattr(z, "top", None))
+            bottom = _exact(getattr(z, "bottom", None))
+            if top is None or bottom is None or top < bottom \
+                    or bottom <= 0:
+                continue
+            direction = _dir(getattr(z, "direction", 0))
+            # Direction 0 is neutral, never drawn as bullish.
+            col = _UP_HEX if direction == 1 else \
+                _DOWN_HEX if direction == -1 else "#5a6472"
+            kind = z.kind if isinstance(
+                getattr(z, "kind", None), str) else "zone"
+            alpha = 0.15 if kind == "FVG" else 0.11
+            fill = (_UP_RGBA if direction == 1 else
+                    _DOWN_RGBA if direction == -1
+                    else "rgba(90,100,114,{})")
+            created = getattr(z, "created_bar", None)
+            frm = (times[created - offset]
+                   if isinstance(created, int)
+                   and not isinstance(created, bool)
+                   and 0 <= created - offset < len(times)
                    else None)
-            bands.append({"top": float(z.top),
-                          "bottom": float(z.bottom), "from": frm,
-                          "to": None, "fill": fill.format(alpha),
+            bands.append({"top": top, "bottom": bottom,
+                          "from": frm, "to": None,
+                          "fill": fill.format(alpha),
                           "stroke": None})
-            lines.append(_line(0.5 * (z.top + z.bottom), col,
-                               f"{z.kind} · {tf_label} · "
-                               f"{z.age_bars}b",
-                               width=1, style=_DOTTED))
-        for price, side, strength in ctx.pools:
+            age = getattr(z, "age_bars", None)
+            lines.append(_line(
+                0.5 * (top + bottom), col,
+                f"{_text_cap(kind, 32)} · {tf_label} · "
+                f"{age if isinstance(age, int) and age >= 0 else '?'}b",
+                width=1, style=_DOTTED))
+        for item in list(getattr(ctx, "pools", ()) or ())[:100]:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            price, side, strength = item[0], item[1], item[2]
+            if _exact(price) is None or side not in (
+                    "above", "below"):
+                continue
             col = "#e08a00" if side == "above" else "#00838f"
             lines.append(_line(
                 price, col,
                 f"{'BSL' if side == 'above' else 'SSL'} "
-                f"{_fmt(price)} x{strength}", width=1,
-                style=_DASHED))
-        for price, tf, tier in ctx.htf_levels:
-            lines.append(_line(price, "#7e57c2",
-                               f"{tf} {tier} {_fmt(price)}",
-                               width=2 if tier == "MAJOR" else 1,
-                               style=_SOLID if tier == "MAJOR"
-                               else _DASHED))
-        for bar, price, lab in ctx.swings:
+                f"{_fmt(price)} x{strength if isinstance(strength, int) and strength >= 0 else '?'}",
+                width=1, style=_DASHED))
+        for item in list(getattr(ctx, "htf_levels", ()) or ())[:100]:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            price, tf, tier = item[0], item[1], item[2]
+            if _exact(price) is None:
+                continue
+            lines.append(_line(
+                price, "#7e57c2",
+                f"{_text_cap(tf, 16)} {_text_cap(tier, 16)} "
+                f"{_fmt(price)}",
+                width=2 if tier == "MAJOR" else 1,
+                style=_SOLID if tier == "MAJOR" else _DASHED))
+        for item in list(getattr(ctx, "swings", ()) or ())[:200]:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            bar, price, lab = item[0], item[1], item[2]
+            if not isinstance(bar, int) or isinstance(bar, bool):
+                continue
             x = bar - offset
-            if not (0 <= x < len(view)):
+            if not (0 <= x < len(view)) or lab not in (
+                    "H", "HH", "LH", "L", "HL", "LL"):
                 continue
             above = lab in ("H", "HH", "LH")
             markers.append({
@@ -967,29 +1051,37 @@ def _context_cfg(h1, ctx, lc, *, window: int = 120,
                 "position": "aboveBar" if above else "belowBar",
                 "shape": "circle", "color": "#131722",
                 "text": lab, "size": 0.8})
-        ev = ctx.structure_event
-        if ev is not None:
+        ev = getattr(ctx, "structure_event", None)
+        if isinstance(ev, dict) and isinstance(
+                ev.get("bar"), int) \
+                and _exact(ev.get("level")) is not None:
             x = ev["bar"] - offset
             if 0 <= x < len(view):
                 # No marker text: the event's price-line tag on
                 # the axis names it (BOS 4,124.7) — a second copy
                 # floated over the candles collided with it.
+                ev_dir = _dir(ev.get("direction"))
                 markers.append({
                     "time": times[x],
-                    "position": ("aboveBar" if ev["direction"] >= 0
-                                 else "belowBar"),
-                    "shape": ("arrowUp" if ev["direction"] >= 0
-                              else "arrowDown"),
+                    "position": ("aboveBar" if ev_dir == 1
+                                 else "belowBar" if ev_dir == -1
+                                 else "inBar"),
+                    "shape": ("arrowUp" if ev_dir == 1
+                              else "arrowDown" if ev_dir == -1
+                              else "circle"),
                     "color": "#37474f", "text": "",
                     "size": 1.2})
-            lines.append(_line(ev["level"], "#37474f",
-                               f"{ev['kind']} {_fmt(ev['level'])}",
-                               width=1, style=_DASHED))
-        if ctx.trigger:
+            lines.append(_line(
+                ev["level"], "#37474f",
+                f"{_text_cap(ev.get('kind'), 32)} "
+                f"{_fmt(ev['level'])}", width=1, style=_DASHED))
+        trigger = getattr(ctx, "trigger", "")
+        if isinstance(trigger, str) and trigger and times:
             markers.append({
                 "time": times[-1], "position": "aboveBar",
                 "shape": "arrowDown", "color": "#7e57c2",
-                "text": f"TRIGGER {ctx.trigger}", "size": 1.3})
+                "text": f"TRIGGER {_text_cap(trigger, 64)}",
+                "size": 1.3})
 
     lines.append(_line(lc.entry_ref, "#b8860b",
                        f"ENTRY {_fmt(lc.entry_ref)} (ref)", width=1))
@@ -1008,56 +1100,63 @@ def _context_cfg(h1, ctx, lc, *, window: int = 120,
         study_ledger += s_ledger
         study_extra += s_extra
 
-    cand = [lc.entry_ref, lc.structural_stop] + [t for _r, t in shown] \
-        + study_extra
-    if ctx is not None:
-        cand += [p for p, _s, _n in ctx.pools]
-        cand += [p for p, _tf, _tier in ctx.htf_levels]
-        for z in ctx.zones:
-            cand += [z.top, z.bottom]
-    if workspace is not None:
-        for lvl in workspace.get("session_levels") or []:
-            cand += [lvl["high"], lvl["low"]]
-        band = (workspace.get("session_range") or {}).get("prior")
-        if band is not None:
-            cand += [band["top"], band["bottom"]]
-        path = workspace.get("expected_path")
-        if path is not None:
-            cand.append(path["target_price"])
+    cand = [lc.entry_ref, lc.structural_stop] \
+        + [t for _r, t in shown] + study_extra
+    # Candidate prices come from the validated lines/bands
+    # themselves — re-reading raw ctx/workspace junk here
+    # crashed the panel the loops above had just survived.
+    cand += [ln["price"] for ln in lines
+             if _exact(ln.get("price")) is not None]
+    cand += [b["top"] for b in bands] + [b["bottom"] for b in bands]
     rng = _price_range(view, cand)
     inside, tags = _split_lines(lines, rng)
 
     title = f"B · {tf_label} — context"
     if ctx is not None:
-        title += (f" · D1 {ctx.bias_d1:+d} / H4 {ctx.bias_h4:+d}"
-                  + (f" / {ctx.trigger}" if ctx.trigger else ""))
+        def _bias(value):
+            return f"{value:+d}" if isinstance(value, int) \
+                and not isinstance(value, bool) \
+                and value in (-1, 0, 1) else "?"
+        trigger = getattr(ctx, "trigger", "")
+        title += (f" · D1 {_bias(getattr(ctx, 'bias_d1', None))} / "
+                  f"H4 {_bias(getattr(ctx, 'bias_h4', None))}"
+                  + (f" / {_text_cap(trigger, 64)}"
+                     if isinstance(trigger, str) and trigger
+                     else ""))
     else:
         title += " · structure read unavailable"
     ledger = []
     if ctx is not None:
         bits = []
-        if ctx.zones:
-            bits.append(f"{len(ctx.zones)} zone"
-                        f"{'s' if len(ctx.zones) != 1 else ''}")
-        if ctx.pools:
-            bits.append(f"{len(ctx.pools)} pool"
-                        f"{'s' if len(ctx.pools) != 1 else ''}")
-        if ctx.structure_event:
-            bits.append(f"{ctx.structure_event['kind']} "
-                        f"{ctx.structure_event['age_bars']}b ago")
+        zones = getattr(ctx, "zones", ()) or ()
+        pools = getattr(ctx, "pools", ()) or ()
+        if isinstance(zones, (list, tuple)) and zones:
+            bits.append(f"{len(zones)} zone"
+                        f"{'s' if len(zones) != 1 else ''}")
+        if isinstance(pools, (list, tuple)) and pools:
+            bits.append(f"{len(pools)} pool"
+                        f"{'s' if len(pools) != 1 else ''}")
+        ev = getattr(ctx, "structure_event", None)
+        if isinstance(ev, dict) and ev.get("kind"):
+            age = ev.get("age_bars")
+            bits.append(
+                f"{_text_cap(ev.get('kind'), 32)} "
+                f"{age if isinstance(age, int) and age >= 0 else '?'}"
+                "b ago")
         if bits:
             ledger.append(" · ".join(bits)
                           + " — as recorded at the signal bar")
     if workspace is not None:
         wbits = []
-        if workspace.get("session_levels"):
+        levels = workspace.get("session_levels")
+        if isinstance(levels, (list, tuple)) and levels:
             wbits.append(
-                f"{len(workspace['session_levels'])} session"
-                f"{'s' if len(workspace['session_levels']) != 1 else ''}"
-                " leveled")
-        if workspace.get("expected_path") is not None:
+                f"{len(levels)} session"
+                f"{'s' if len(levels) != 1 else ''} leveled")
+        path = workspace.get("expected_path")
+        if isinstance(path, dict) and path.get("target_label"):
             wbits.append("expected path to "
-                         f"{workspace['expected_path']['target_label']}")
+                         f"{_text_cap(path.get('target_label'), 64)}")
         if wbits:
             ledger.append(" · ".join(wbits)
                           + " — measured on this frame")
@@ -1096,16 +1195,22 @@ def _entry_cfg(frame, es, lc, *, tf_label: str,
                                   direction=lc.direction)
 
     if es.entry_zone:
-        zlo, zhi = es.entry_zone
-        bands.append({"top": float(zhi), "bottom": float(zlo),
-                      "from": None, "to": None,
-                      "fill": "rgba(247,185,36,0.22)", "stroke": None})
-        kind = f"{es.zone_kind} " if es.zone_kind else ""
-        lines.append(_line(zhi, "#b8860b",
-                           f"{kind}ZONE {_fmt(zlo)}–{_fmt(zhi)}",
-                           width=1, style=_DASHED))
-        lines.append(_line(zlo, "#b8860b", "", width=1,
-                           style=_DASHED))
+        zlo, zhi = (_exact(es.entry_zone[0]),
+                    _exact(es.entry_zone[1])) \
+            if isinstance(es.entry_zone, (list, tuple)) \
+            and len(es.entry_zone) >= 2 else (None, None)
+        if zlo is not None and zhi is not None and zhi >= zlo > 0:
+            bands.append({"top": zhi, "bottom": zlo,
+                          "from": None, "to": None,
+                          "fill": "rgba(247,185,36,0.22)",
+                          "stroke": None})
+            kind = f"{es.zone_kind} " if isinstance(
+                es.zone_kind, str) and es.zone_kind else ""
+            lines.append(_line(zhi, "#b8860b",
+                               f"{kind}ZONE {_fmt(zlo)}–{_fmt(zhi)}",
+                               width=1, style=_DASHED))
+            lines.append(_line(zlo, "#b8860b", "", width=1,
+                               style=_DASHED))
     for ts_val, tag, col in (
             (es.formation_ts, "FORMED", "#b8860b"),
             (es.first_touch_ts, "FIRST TOUCH", "#00838f")):
@@ -1124,7 +1229,9 @@ def _entry_cfg(frame, es, lc, *, tf_label: str,
     trig_x = anchor - offset
     markers.append({
         "time": times[trig_x], "position": "inBar",
-        "shape": "arrowUp" if _dir(lc.direction) == 1 else "arrowDown",
+        "shape": ("arrowUp" if _dir(lc.direction) == 1
+                  else "arrowDown" if _dir(lc.direction) == -1
+                  else "circle"),
         "color": "#7e57c2",
         "text": (f"TRIGGER {es.trigger_label}"
                  if es.trigger_label else "TRIGGER"),
@@ -1248,23 +1355,235 @@ def _ledger_height(lines) -> int:
     return 14 + 30 * wrapped
 
 
+_COLOR_RE = re.compile(
+    r"^(#[0-9a-fA-F]{3,8}|rgba?\(\s*[0-9.]+\s*,\s*[0-9.]+\s*,"
+    r"\s*[0-9.]+\s*(,\s*[0-9.]+\s*)?\))$")
+
+
+def _color(value, default="#5a6472"):
+    return value if isinstance(value, str) \
+        and _COLOR_RE.match(value) else default
+
+
+def _text_cap(value, cap=200):
+    if not isinstance(value, str):
+        return ""
+    return "".join(c if c.isprintable()
+                   and not 0xD800 <= ord(c) <= 0xDFFF else " "
+                   for c in value[:cap])
+
+
+def _epoch_ok(value):
+    return value if isinstance(value, int) \
+        and not isinstance(value, bool) \
+        and 0 <= value <= 4_102_444_800 else None
+
+
+def _clean_points(points):
+    """Series points LWC can draw: epoch times, finite values,
+    ascending unique (last read wins)."""
+    by_time = {}
+    if isinstance(points, (list, tuple)):
+        for pt in points[:5000]:
+            if not isinstance(pt, dict):
+                continue
+            t = _epoch_ok(pt.get("time"))
+            if t is None and isinstance(pt.get("time"), str):
+                try:
+                    t = _epoch_ok(int(pd.Timestamp(
+                        pt["time"]).timestamp()))
+                except Exception:  # noqa: BLE001
+                    t = None
+            v = _exact(pt.get("value"))
+            if t is None or v is None:
+                continue
+            clean = {"time": t, "value": v}
+            if isinstance(pt.get("color"), str):
+                clean["color"] = _color(pt["color"])
+            by_time[t] = clean
+    return [by_time[t] for t in sorted(by_time)]
+
+
+def _clean_cfg(cfg: dict) -> dict:
+    """Whitelist a role cfg for embedding.
+
+    role_page passed the caller's dict whole into the page:
+    null-price lines (JS isFinite(null) is true — drawn at 0
+    or throwing), unsorted/null series points blanking LWC,
+    and any extra key (a path, a token) disclosed in the HTML.
+    Only the drawn shapes ride, each field validated."""
+    out = {"bars": clean_bar_dicts(cfg.get("bars"))}
+    volume = _clean_points(cfg.get("volume"))
+    out["volume"] = [pt for pt in volume if pt["value"] > 0] or None
+    lines = []
+    raw = cfg.get("lines")
+    if isinstance(raw, (list, tuple)):
+        for ln in raw[:200]:
+            if not isinstance(ln, dict):
+                continue
+            price = _exact(ln.get("price"))
+            if price is None or price <= 0:
+                continue
+            width = ln.get("width")
+            style = ln.get("style")
+            lines.append({
+                "price": price, "color": _color(ln.get("color")),
+                "width": width if isinstance(width, int)
+                and not isinstance(width, bool)
+                and 1 <= width <= 4 else 2,
+                "style": style if isinstance(style, int)
+                and not isinstance(style, bool)
+                and 0 <= style <= 3 else 0,
+                "title": _text_cap(ln.get("title"))})
+    out["lines"] = lines
+    for key in ("lineSeries", "subSeries"):
+        series = []
+        raw = cfg.get(key)
+        if isinstance(raw, (list, tuple)):
+            for item in raw[:50]:
+                if not isinstance(item, dict):
+                    continue
+                points = _clean_points(item.get("points"))
+                if not points:
+                    continue
+                width = item.get("width")
+                entry = {
+                    "points": points,
+                    "color": _color(item.get("color")),
+                    "width": width if isinstance(width, int)
+                    and not isinstance(width, bool)
+                    and 1 <= width <= 4 else 2,
+                    "stepped": item.get("stepped") is True,
+                    "lastChip": item.get("lastChip") is True}
+                if key == "subSeries":
+                    entry["kind"] = item.get("kind") \
+                        if item.get("kind") in (
+                            "histogram", "line") else "line"
+                series.append(entry)
+        out[key] = series
+    bands = []
+    raw = cfg.get("bands")
+    if isinstance(raw, (list, tuple)):
+        for band in raw[:200]:
+            if not isinstance(band, dict):
+                continue
+            top, bottom = _exact(band.get("top")), \
+                _exact(band.get("bottom"))
+            if top is None or bottom is None \
+                    or top < bottom or bottom <= 0:
+                continue
+            bands.append({
+                "top": top, "bottom": bottom,
+                "from": _epoch_ok(band.get("from")),
+                "to": _epoch_ok(band.get("to")),
+                "fill": _color(band.get("fill"),
+                               "rgba(247,185,36,0.20)"),
+                "stroke": _color(band["stroke"])
+                if isinstance(band.get("stroke"), str) else None})
+    out["bands"] = bands
+    time_bands = []
+    raw = cfg.get("timeBands")
+    if isinstance(raw, (list, tuple)):
+        for band in raw[:200]:
+            if not isinstance(band, dict):
+                continue
+            frm, to = _epoch_ok(band.get("from")), \
+                _epoch_ok(band.get("to"))
+            if frm is None or to is None or to < frm:
+                continue
+            time_bands.append({
+                "from": frm, "to": to,
+                "fill": _color(band.get("fill"),
+                               "rgba(247,185,36,0.10)")})
+    out["timeBands"] = time_bands
+    markers = []
+    raw = cfg.get("markers")
+    if isinstance(raw, (list, tuple)):
+        for marker in raw[:1000]:
+            if not isinstance(marker, dict):
+                continue
+            t = _epoch_ok(marker.get("time"))
+            if t is None:
+                continue
+            size = _exact(marker.get("size"))
+            clean = {
+                "time": t,
+                "position": marker.get("position")
+                if marker.get("position") in (
+                    "aboveBar", "belowBar", "inBar",
+                    "atPriceTop", "atPriceBottom",
+                    "atPriceMiddle") else "aboveBar",
+                "shape": marker.get("shape")
+                if marker.get("shape") in (
+                    "circle", "square", "arrowUp", "arrowDown")
+                else "circle",
+                "color": _color(marker.get("color")),
+                "text": _text_cap(marker.get("text"), 64),
+                "size": size if size is not None
+                and 0 < size <= 5 else 1.0}
+            price = _exact(marker.get("price"))
+            if price is not None and price > 0:
+                clean["price"] = price
+            markers.append(clean)
+    markers.sort(key=lambda m: m["time"])
+    out["markers"] = markers
+    tags = []
+    raw = cfg.get("edgeTags")
+    if isinstance(raw, (list, tuple)):
+        for tag in raw[:50]:
+            if not isinstance(tag, dict):
+                continue
+            price = _exact(tag.get("price"))
+            tags.append({
+                "price": price if price is not None
+                and price > 0 else None,
+                "edge": tag.get("edge") if tag.get("edge") in (
+                    "top", "bottom") else "top",
+                "color": _color(tag.get("color")),
+                "text": _text_cap(tag.get("text"))})
+    out["edgeTags"] = [t for t in tags if t["text"]]
+    rng = cfg.get("priceRange")
+    lo = hi = None
+    if isinstance(rng, (list, tuple)) and len(rng) >= 2:
+        lo, hi = _exact(rng[0]), _exact(rng[1])
+    out["priceRange"] = [lo, hi] if lo is not None \
+        and hi is not None and 0 < lo < hi else None
+    header = cfg.get("header") if isinstance(
+        cfg.get("header"), dict) else {}
+    out["header"] = {
+        "role": _text_cap(header.get("role")),
+        "arrow": header.get("arrow") if header.get("arrow") in (
+            "▲ LONG", "▼ SHORT", "FLAT", "") else "",
+        "fresh": _text_cap(header.get("fresh"))}
+    out["ledger"] = _clean_ledger(cfg.get("ledger"))
+    cc = cfg.get("candleColors")
+    if isinstance(cc, dict):
+        out["candleColors"] = {
+            k: _color(cc.get(k)) for k in ("up", "down")
+            if isinstance(cc.get(k), str)}
+    if cfg.get("seriesType") in ("area", "candlestick"):
+        out["seriesType"] = cfg["seriesType"]
+    out["volumePane"] = cfg.get("volumePane") is True
+    for key, lo, hi in (("rightOffset", 0, 50),
+                        ("topMargin", 0.0, 0.9)):
+        value = _exact(cfg.get(key))
+        if value is not None and lo <= value <= hi:
+            out[key] = value
+    return out
+
+
 def role_page(cfg, *, instrument: str, playbook: str,
               score_line: str, tf_label: str) -> str:
     """One static alert page (screenshot-ready, portrait)."""
     if not isinstance(cfg, dict):
         cfg = {}
-    ledger = _clean_ledger(cfg.get("ledger"))
+    cfg = _clean_cfg(cfg)
+    ledger = cfg["ledger"]
     chart_h = max(120, PAGE_H - _HEADER_H - _ledger_height(ledger)
                   - _FOOTER_H)
-    cfg = dict(cfg)
     cfg["width"] = PAGE_W - 8
     cfg["height"] = chart_h
-    cfg["ledger"] = ledger
-    # Same cleaning as construction: impossible/duplicate/
-    # out-of-order bars never reach LWC (it throws / draws a
-    # bar that never traded).
-    bars = clean_bar_dicts(cfg.get("bars"))
-    cfg["bars"] = bars
+    bars = cfg["bars"]
     last = bars[-1] if bars else None
     ohlc = ""
     if last:
@@ -1274,9 +1593,7 @@ def role_page(cfg, *, instrument: str, playbook: str,
                 f"H <b>{_fmt(last.get('high'))}</b> · "
                 f"L <b>{_fmt(last.get('low'))}</b> · "
                 f"C <b style='color:{col}'>{_fmt(last['close'])}</b>")
-    header = cfg.get("header") if isinstance(
-        cfg.get("header"), dict) else {}
-    cfg["header"] = header
+    header = cfg["header"]
     fresh = header.get("fresh")
     if isinstance(fresh, str) and fresh:
         ohlc = (ohlc + " · " if ohlc else "") + _html_escape(fresh)
@@ -1314,15 +1631,17 @@ def _html_escape(text) -> str:
         return ""
     clean = "".join(c if c.isprintable() else " " for c in text)
     return (clean[:512].replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace('"', "&quot;"))
+            .replace(">", "&gt;").replace('"', "&quot;")
+            .replace("'", "&#39;"))
 
 
 def unavailable_page(*, instrument: str, playbook: str,
                      score_line: str, role_title: str,
                      tf_label: str) -> str:
     """A role whose frame is missing: labeled, never invented."""
+    # Empty/junk instrument is unknown, never invented XAUUSD.
     instrument = instrument if isinstance(instrument, str) \
-        and instrument else "XAUUSD"
+        and instrument.strip() else "unknown"
     playbook = playbook if isinstance(playbook, str) else ""
     score_line = score_line if isinstance(score_line, str) else ""
     role_title = role_title if isinstance(role_title, str) else ""
@@ -1363,18 +1682,30 @@ def build_role_pages(*, frames: dict, lifecycle, context=None,
         frames = {}
     def _usable(f):
         try:
+            cols = list(f.columns)
             return hasattr(f, "iloc") and {"open", "high", "low",
-                                           "close"} <= set(f.columns)
+                                           "close"} <= set(cols) \
+                and all(cols.count(c) == 1 for c in
+                        ("open", "high", "low", "close"))
         except Exception:  # noqa: BLE001
             return False
-    frames = {tf: f for tf, f in frames.items()
+    def _ordered(f):
+        # One clock order: a descending frame's tail window is
+        # its oldest bars and searchsorted positions lie.
+        try:
+            out = f.sort_index()
+            out = out[~out.index.isna()]
+            return out[~out.index.duplicated(keep="last")]
+        except Exception:  # noqa: BLE001
+            return f
+    frames = {tf: _ordered(f) for tf, f in frames.items()
               if isinstance(tf, str) and _usable(f)}
     if context is not None and not hasattr(context, "zones"):
         context = None
     if not isinstance(freshness, dict):
         freshness = None
     instrument = instrument if isinstance(instrument, str) \
-        and instrument else "XAUUSD"
+        and instrument.strip() else "unknown"
     playbook = playbook if isinstance(playbook, str) else ""
     score_line = score_line if isinstance(score_line, str) else ""
     def _frame_empty(frame):

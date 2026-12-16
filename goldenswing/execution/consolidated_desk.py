@@ -51,6 +51,9 @@ import itertools
 import json
 import math
 import numbers
+import os
+import re
+import stat
 import threading
 import time
 import unicodedata
@@ -58,7 +61,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ..state_io import append_jsonl
+from ..state_io import append_jsonl, validate_state_path
 
 
 def _locked(fn):
@@ -106,10 +109,38 @@ def _fin(v) -> float | None:
     if isinstance(v, bool) or not isinstance(v, numbers.Real):
         return None
     try:
-        f = float(v)
-    except OverflowError:
+        # Underlying value for int/float subclasses: a
+        # __float__/__int__ override lies about the stored
+        # number (web5c).  Other Reals (numpy/Fraction) are
+        # read once into an exact float here.
+        if isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, int):
+            f = float(int.__int__(v))
+        else:
+            f = float(v)
+    except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _exact_str(v) -> str | None:
+    """Underlying text of a str, or None: subclass overrides
+    of strip/eq/__str__ never forge an identity (web5c)."""
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(bot_token|api_key|apikey|password|secret|token)"
+    r"(\s*[:=]\s*)\S+")
+_BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
+
+
+def _redact(v: str) -> str:
+    """Secret shapes never persist in labels/reasons (web5c:
+    a reason carrying ``token=...`` rode the journal verbatim)."""
+    v = _BOT_TOKEN_RE.sub("<redacted>", v)
+    return _SECRET_KV_RE.sub(r"\1\2<redacted>", v)
 
 
 def _pos(v) -> float | None:
@@ -190,8 +221,9 @@ def _canon_label(v) -> str:
     render as, casefolded, punctuation/spacing dropped
     ("R E D", "RED.", "RED\\u200b" are all RED; "QM_M5\\u200b"
     is qm_m5 — intel5c variant demotion/identity dodge)."""
-    if not isinstance(v, str):
-        return ""
+    v = _exact_str(v)
+    if v is None or len(v) > 1024:
+        return ""  # huge label: no identity, no normalize flood
     text = unicodedata.normalize("NFKD", v).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
@@ -204,9 +236,10 @@ def _canon_label(v) -> str:
 def _visible_text(v) -> str:
     """Text with invisible characters removed: a rule made
     only of zero-width/BOM characters states nothing."""
-    if not isinstance(v, str):
+    v = _exact_str(v)
+    if v is None:
         return ""
-    text = unicodedata.normalize("NFKC", v)
+    text = unicodedata.normalize("NFKC", v[:8192])
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) != "Cf")
@@ -222,7 +255,8 @@ def _identity(v) -> str | None:
     (judgment4 slice C: 123, "", None and ["x"] all proposed
     under a fabricated label; a 200-char pair overwrote each
     other's active slot and dodged conflict + cap)."""
-    if not isinstance(v, str):
+    v = _exact_str(v)
+    if v is None or len(v) > 4096:
         return None
     s = v.strip()
     if not s or len(s) > _IDENTITY_MAX or any(
@@ -249,11 +283,17 @@ def _label(v, default: str = "unknown") -> str:
     aggregates instead of merging under one prefix."""
     if isinstance(v, bool):
         return default
-    if isinstance(v, int) and abs(v) < 10 ** 18:
+    if type(v) is int and abs(v) < 10 ** 18:
         v = str(v)
-    if not isinstance(v, str):
+    v = _exact_str(v)
+    if v is None:
         return default
-    s = _visible_text(v).strip(" \t\r\n\x00")
+    if len(v) > 8192:
+        digest = hashlib.sha256(
+            v.encode("utf-8", "replace")).hexdigest()
+        return _redact(_visible_text(v[:256]))[:_LABEL_MAX - 17] \
+            + "~" + digest[:16]
+    s = _redact(_visible_text(v)).strip(" \t\r\n\x00")
     if not s:
         return default
     if len(s) <= _LABEL_MAX:
@@ -263,7 +303,8 @@ def _label(v, default: str = "unknown") -> str:
 
 
 def _session(v) -> str:
-    return v if isinstance(v, str) and v in _SESSIONS else "unknown"
+    v = _exact_str(v)
+    return v if v in _SESSIONS else "unknown"
 
 
 # ---------------------------------------------------------------- risk classes
@@ -495,7 +536,9 @@ class DeskProposal:
         if _identity(self.playbook) is None:
             return "playbook identity is not a bounded name"
         if _fin(self.direction) not in (1.0, -1.0):
-            return f"direction {self.direction!r} is not +/-1"
+            # Never repr the junk: a secret/huge direction rode
+            # the decision reason and journal verbatim (web5c).
+            return "direction is not +/-1"
         # Magnitude sanity: corrupt score/asymmetry/invalidation
         # level / confluence shape is unreadable evidence, never
         # a clean LOW (score is never a risk input, but a NaN /
@@ -517,6 +560,15 @@ class DeskProposal:
                     or "\x00" in x
                     for x in self.confluence_pieces):
             return "confluence_pieces is not a bounded name list"
+        # Bounded text fields: a megabyte invalidation/zone/
+        # regime/session normalized for seconds and proposed
+        # (web5c) — unreadable evidence, never a clean LOW.
+        for name, cap in (("invalidation", 4096),
+                          ("opposing_zone", 128),
+                          ("session", 128), ("regime", 128)):
+            v = getattr(self, name)
+            if not isinstance(v, str) or len(v) > cap:
+                return f"{name} is not bounded text"
         for name in ("entry", "stop", "tp1", "tp2", "tp3"):
             v = getattr(self, name)
             if v is not None and _geo_pos(v) is None:
@@ -591,15 +643,73 @@ class DeskProposal:
 
 
 def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
-    """An independent copy of a proposal.  The desk/ledger never
-    hold the caller's object: mutating it after PROPOSE moved
-    the active entry away, so a duplicate thesis stacked past
-    conflict + cap accounting, and a mutated ledger tp1 forged
-    the missed-review verdict (size4 slice B aliasing)."""
-    snap = replace(proposal)
-    if isinstance(snap.confluence_pieces, (list, tuple)):
-        snap.confluence_pieces = list(snap.confluence_pieces)
-    return snap
+    """An independent EXACT copy of a proposal.  The desk/ledger
+    never hold the caller's object: mutating it after PROPOSE
+    moved the active entry away, so a duplicate thesis stacked
+    past conflict + cap accounting, and a mutated ledger tp1
+    forged the missed-review verdict (size4 slice B aliasing).
+    Exact type + exact field values (web5c): a DeskProposal
+    subclass overriding degenerate_reason/tp1_r classified a
+    wrong-side stop LOW, a lying str forged the playbook
+    identity, and a lying float moved the entry — the snapshot
+    reads every field once into plain str/float/bool/list,
+    junk preserved as a small unreadable marker."""
+    def _num(v):
+        f = _fin(v)
+        return f if f is not None else float("nan")
+
+    def _text(v):
+        exact = _exact_str(v)
+        return exact if exact is not None else v
+
+    def _int(v):
+        f = _fin(v)
+        return int(f) if f is not None and f == int(f) \
+            and abs(f) <= 10 ** 9 else _num(v)
+
+    def _flag(v):
+        return v if type(v) is bool else "unreadable"
+
+    pieces = proposal.confluence_pieces
+    if isinstance(pieces, list):
+        raw = [list.__getitem__(pieces, i)
+               for i in range(min(list.__len__(pieces), 257))]
+        if list.__len__(pieces) > 256:
+            raw = raw[:257]
+    elif isinstance(pieces, tuple):
+        raw = [tuple.__getitem__(pieces, i)
+               for i in range(min(tuple.__len__(pieces), 257))]
+    else:
+        raw = pieces
+    if isinstance(raw, list):
+        raw = [_text(x) if isinstance(x, str) else x for x in raw]
+    return DeskProposal(
+        playbook=_text(proposal.playbook),
+        direction=_int(proposal.direction),
+        entry=_num(proposal.entry), stop=_num(proposal.stop),
+        tp1=None if proposal.tp1 is None else _num(proposal.tp1),
+        tp2=None if proposal.tp2 is None else _num(proposal.tp2),
+        tp3=None if proposal.tp3 is None else _num(proposal.tp3),
+        score=_num(proposal.score),
+        asym_score=(None if proposal.asym_score is None
+                    else _num(proposal.asym_score)),
+        htf_agrees=_flag(proposal.htf_agrees),
+        is_first_test=_flag(proposal.is_first_test),
+        opposing_zone=_text(proposal.opposing_zone),
+        attainable_r=(None if proposal.attainable_r is None
+                      else _num(proposal.attainable_r)),
+        in_killzone=_flag(proposal.in_killzone),
+        consecutive_losses=_int(proposal.consecutive_losses),
+        open_positions=_int(proposal.open_positions),
+        invalidation=_text(proposal.invalidation),
+        invalidation_level=_num(proposal.invalidation_level),
+        session=_text(proposal.session),
+        regime=_text(proposal.regime),
+        confluence_pieces=raw,
+        lower_tf_confirmed=_flag(proposal.lower_tf_confirmed),
+        lower_tf_measured=_flag(proposal.lower_tf_measured),
+        first_touch_declared=_flag(proposal.first_touch_declared),
+        spread=_num(proposal.spread))
 
 
 @dataclass
@@ -623,6 +733,7 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
         return RiskAssessment(
             RISK_HIGH, ["degenerate_geometry"],
             "HIGH risk: degenerate_geometry (unreadable proposal)")
+    proposal = _snapshot_proposal(proposal)
     high: list[str] = []
     medium: list[str] = []
     # HIGH factors (each grounded — see module docstring).
@@ -693,7 +804,7 @@ def size_for_trade(*, balance: float, risk_pct: float,
     Returns 0.0 for a degenerate stop.
     """
     vals = [_fin(v) for v in (balance, risk_pct)]
-    prices = [_pos(v) for v in (entry, stop)]
+    prices = [_geo_pos(v) for v in (entry, stop)]
     if any(v is None for v in vals + prices):
         return 0.0  # entry/stop are positive bounded prices
     balance, risk_pct = vals
@@ -779,6 +890,18 @@ class MissedReview:
     reason: str
 
 
+def _no_dup_keys(pairs):
+    """JSON object with duplicate keys is forged evidence:
+    last-wins parsing turned REJECT...PROPOSE into coverage
+    the desk never decided (web5c)."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
 class OpportunityLedger:
     """Every opportunity the desk evaluates, recorded — proposed,
     rejected, absorbed, held, conflict-lost, closed.  The ledger
@@ -811,31 +934,53 @@ class OpportunityLedger:
         #: folded back on construction — coverage survives restart
         #: (desk audit seam, 2026-12-12).  None = in-memory only
         #: (tests, replay).
-        if path is not None and not isinstance(path, (str, Path)) \
-                or isinstance(path, str) and not path.strip():
-            raise ValueError(
-                f"desk ledger path {path!r} is not a file path")
-        self._path = Path(path) if path else None
+        if path is not None and not isinstance(path, (str, Path)):
+            raise ValueError("desk ledger path is not a file path")
+        # State-path validation (web5c): CON / ~/x / ADS colon
+        # shapes were accepted, every append then failed in
+        # state_io — non-durable while looking durable.
+        self._path = (validate_state_path(
+            _exact_str(path) if isinstance(path, str) else path,
+            what="desk ledger path") if path else None)
         self.restore_bad_lines = 0
         self.write_failures = 0
         if self._path is not None:
-            if self._path.is_dir():
-                # A directory silently swallowed every append —
-                # non-durable while looking durable.
+            try:
+                st = self._path.lstat()
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
                 raise ValueError(
-                    f"desk ledger path {self._path} is a directory, "
-                    "not a journal file")
+                    "desk ledger path unusable") from exc
+            if st is not None and not stat.S_ISREG(st.st_mode):
+                # Directory/FIFO/device/symlink at the journal
+                # path: a FIFO blocked _restore forever, a
+                # symlink appended into its target, /dev/null
+                # swallowed every record (web5c).
+                raise ValueError(
+                    "desk ledger path is not a regular file")
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise ValueError(
-                    f"desk ledger directory {self._path.parent} "
-                    f"unusable: {exc}") from exc
+                    "desk ledger directory unusable") from exc
             self._restore()
 
     # -- durability -------------------------------------------------
     def _append(self, record: dict) -> None:
         if self._path is None:
+            return
+        try:
+            st = self._path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                # Swapped for a symlink/FIFO after construction:
+                # never write through it (web5c).
+                self.write_failures += 1
+                return
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self.write_failures += 1
             return
         try:
             # state_io seam: lock, torn-tail quarantine, strict
@@ -848,24 +993,59 @@ class OpportunityLedger:
     def _restore(self) -> None:
         """Fold the desk journal back into memory, streaming.
         Torn/corrupt lines are skipped and counted, never fatal."""
-        if not self._path.exists():
-            return
         by_id: dict[str, LedgerEntry] = {}
         try:
-            fh = self._path.open("rb")
+            fd = os.open(
+                str(self._path),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
+            return
         except OSError:
             self.restore_bad_lines += 1
             return
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            self.restore_bad_lines += 1
+            return
+        fh = os.fdopen(fd, "rb")
+        records = 0
         with fh:
-            for raw in fh:
+            while True:
+                # Bounded line read: one newline-free gigabyte
+                # line was read whole before the length check.
+                raw = fh.readline(1_000_002)
+                if not raw:
+                    break
+                if len(raw) > 1_000_000 and not raw.endswith(b"\n"):
+                    while raw and not raw.endswith(b"\n"):
+                        raw = fh.readline(1_000_002)
+                    self.restore_bad_lines += 1
+                    continue
+                records += 1
+                if records > 1_000_000:
+                    self.restore_bad_lines += 1
+                    break
+                if records % 20000 == 0:
+                    # Bound restore memory: retained entries
+                    # trim, the id index keeps only retained.
+                    self._trim()
+                    keep = {id(e) for e in self._entries}
+                    by_id = {k: v for k, v in by_id.items()
+                             if id(v) in keep}
+                    if len(self._seen_outcome_ids) > 20000:
+                        self._seen_outcome_ids.clear()
                 line = raw.strip()
                 if not line or len(line) > 1_000_000:
                     if line:
                         self.restore_bad_lines += 1
                     continue
                 try:
-                    rec = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
+                    rec = json.loads(
+                        line.decode("utf-8"),
+                        object_pairs_hook=_no_dup_keys)
+                except (UnicodeDecodeError, ValueError,
+                        RecursionError):
                     self.restore_bad_lines += 1
                     continue
                 if not isinstance(rec, dict):
@@ -1062,14 +1242,18 @@ class OpportunityLedger:
         # keys; a junk proposal records as degenerate, never a
         # crash and never a bricking journal line (10**400 entry
         # persisted verbatim and crashed every restore).
+        decision = _exact_str(decision)
         decision = decision if decision in _DECISIONS else "REJECT"
         reason = _label(reason, default="")
+        risk_class = _exact_str(risk_class)
         risk_class = risk_class if risk_class in RISK_CLASSES \
             else RISK_HIGH
         if not isinstance(proposal, DeskProposal):
             proposal = DeskProposal(
                 playbook="unknown", direction=0, entry=0.0,
                 stop=0.0, tp1=None)
+        else:
+            proposal = _snapshot_proposal(proposal)
         direction = _fin(proposal.direction)
         entry_px, stop_px = _pos(proposal.entry), _pos(proposal.stop)
         tp1_px = None if proposal.tp1 is None else _pos(proposal.tp1)
@@ -1091,7 +1275,7 @@ class OpportunityLedger:
         else:
             persisted["geometry_unreadable"] = True
         entry = LedgerEntry(
-            _snapshot_proposal(proposal), decision, reason,
+            proposal, decision, reason,
             risk_class, entry_id=uuid.uuid4().hex, ts=time.time())
         self._entries.append(entry)
         self._decision_counts[decision] = \
@@ -1109,6 +1293,7 @@ class OpportunityLedger:
                        r: float,
                        session: str = "unknown") -> TradeOutcome:
         playbook = _label(_identity(playbook))
+        risk_class = _exact_str(risk_class)
         risk_class = risk_class if risk_class in RISK_CLASSES \
             else RISK_HIGH
         # A corrupt/absurd R (junk, bool, NaN/inf, 10**400, 1e308
@@ -1231,7 +1416,7 @@ class OpportunityLedger:
                 if not e.reviewed and e.decision in (
                     "REJECT", "ABSORBED", "HOLD", "CONFLICT_LOST")
                 and _fin(e.ts) is not None
-                and isinstance(e.proposal, DeskProposal)
+                and type(e.proposal) is DeskProposal
                 and not e.proposal.degenerate_reason()
                 and e.proposal.tp1 is not None]
 
@@ -1261,14 +1446,28 @@ class OpportunityLedger:
         entries = self._reviewable()
         if not entries:
             return []
-        hs = highs if isinstance(highs, (list, tuple)) else ()
-        ls = lows if isinstance(lows, (list, tuple)) else ()
+        def _exact_seq(v):
+            # Underlying storage, capped before any work: a
+            # lying list __iter__ raised/forged bars, and a
+            # huge list was fully materialized before the cap
+            # slice (web5c).
+            if isinstance(v, list):
+                n = list.__len__(v)
+                return [list.__getitem__(v, i) for i in range(
+                    max(0, n - self.REVIEW_BAR_CAP), n)]
+            if isinstance(v, tuple):
+                n = tuple.__len__(v)
+                return [tuple.__getitem__(v, i) for i in range(
+                    max(0, n - self.REVIEW_BAR_CAP), n)]
+            return []
+        hs, ls = _exact_seq(highs), _exact_seq(lows)
         # Bars live in the executor price envelope: a 1e9 high
         # is corrupt evidence, not a TP1 touch (judge5b).
-        finite = [(float(hi), float(lo)) for hi, lo in zip(hs, ls)
+        finite = [(_geo_pos(hi), _geo_pos(lo))
+                  for hi, lo in zip(hs, ls)
                   if _geo_pos(hi) is not None
                   and _geo_pos(lo) is not None
-                  and hi >= lo][-self.REVIEW_BAR_CAP:]
+                  and _geo_pos(hi) >= _geo_pos(lo)]
         if not finite:
             return []  # corrupt bars earn no verdict
         # Prefix extrema are monotone, so first-touch is a binary
@@ -1336,15 +1535,32 @@ class OpportunityLedger:
                    if _fin(e.ts) is not None]
         if not entries:
             return []
+        if isinstance(bars, list):
+            _n = list.__len__(bars)
+            _bars = [list.__getitem__(bars, i) for i in range(
+                max(0, _n - self.REVIEW_BAR_CAP), _n)]
+        elif isinstance(bars, tuple):
+            _n = tuple.__len__(bars)
+            _bars = [tuple.__getitem__(bars, i) for i in range(
+                max(0, _n - self.REVIEW_BAR_CAP), _n)]
+        else:
+            _bars = []
         rows = []
-        for row in bars if isinstance(bars, (list, tuple)) else ():
-            if not isinstance(row, (list, tuple)) or len(row) != 3:
+        for row in _bars:
+            if isinstance(row, list) and list.__len__(row) == 3:
+                ts, hi, lo = (list.__getitem__(row, i)
+                              for i in range(3))
+            elif isinstance(row, tuple) \
+                    and tuple.__len__(row) == 3:
+                ts, hi, lo = (tuple.__getitem__(row, i)
+                              for i in range(3))
+            else:
                 continue
-            ts, hi, lo = row
             if _fin(ts) is None or _geo_pos(hi) is None \
-                    or _geo_pos(lo) is None or hi < lo:
+                    or _geo_pos(lo) is None \
+                    or _geo_pos(hi) < _geo_pos(lo):
                 continue
-            rows.append((float(ts), float(hi), float(lo)))
+            rows.append((_fin(ts), _geo_pos(hi), _geo_pos(lo)))
         # Duplicate timestamps are contradictory evidence for
         # one instant (judge4b: a forged twin bar manufactured
         # MISSED) — neither copy earns a verdict.
@@ -1698,8 +1914,22 @@ class ConsolidatedDesk:
         # of correlated downside earners stacked one thesis —
         # and a newcomer worse than a later active was never
         # checked against it).
+        if not isinstance(self._active, dict) or any(
+                type(a) is not DeskProposal
+                for a in dict.values(self._active)):
+            # Mutated/corrupt active set: conflict accounting
+            # is unprovable — hold, never crash or stack past
+            # a ghost (web5c).
+            decision = DeskDecision(
+                "HOLD",
+                "active set unreadable — held fail-closed",
+                risk, proposal, ledger=self.ledger,
+                conviction=conviction)
+            self.ledger.record(proposal, "HOLD", decision.reason,
+                               risk.risk_class)
+            return decision
         _supersede: list[str] = []
-        for name, active in list(self._active.items()):
+        for name, active in list(dict.items(self._active)):
             if name == _key:
                 continue
             if not self._overlaps(proposal, active):
@@ -1870,9 +2100,16 @@ class TradeLifecycle:
         self.proposal = _snapshot_proposal(proposal)
         self._proposed = getattr(decision, "decision", None) \
             == "PROPOSE"
-        rc = getattr(getattr(decision, "risk", None),
-                     "risk_class", None)
+        rc = _exact_str(getattr(getattr(decision, "risk", None),
+                                "risk_class", None))
         self.risk_class = rc if rc in RISK_CLASSES else RISK_HIGH
+        # Frozen at construction (web5c): mutating
+        # self.proposal.playbook / self.risk_class after the
+        # decision booked the outcome under another identity.
+        self._book_playbook = _label(self.proposal.playbook)
+        self._book_risk = self.risk_class
+        self._book_session = _session(self.proposal.session)
+        self._book_direction = self.proposal.direction
         cand = ledger if ledger is not None else getattr(
             decision, "ledger", None)
         self._ledger = cand if isinstance(
@@ -1891,8 +2128,9 @@ class TradeLifecycle:
         """Advance the lifecycle by one event.  Out-of-order events
         raise ValueError — the lifecycle never skips a step and
         never goes backwards."""
-        if not isinstance(event, str) or not event.strip():
-            raise ValueError(f"lifecycle: bad event {event!r}")
+        event = _exact_str(event)
+        if event is None or not event.strip():
+            raise ValueError("lifecycle: bad event")
         nxt = _canon_label(event).upper()
         # A junk R (NaN/inf/bool/string/absurd) is no outcome
         # measurement: it must not consume the one recording
@@ -1912,8 +2150,10 @@ class TradeLifecycle:
                     and self._ledger is not None:
                 self._outcome_recorded = True
                 self._ledger.record_outcome(
-                    self.proposal.playbook, self.risk_class, r,
-                    session=_session(self.proposal.session))
+                    self._book_playbook, self._book_risk, _r,
+                    session=self._book_session)
+            if type(self.notifications) is not list:
+                self.notifications = []
             for note in reversed(self.notifications):
                 if note.state == nxt:
                     return note
@@ -1927,21 +2167,20 @@ class TradeLifecycle:
                    "BREAKEVEN", "TP2"):
             self._outcome_eligible = True
         text = (
-            f"GOLD · {'BUY' if self.proposal.direction == 1 else 'SELL' if self.proposal.direction == -1 else 'UNKNOWN'} "
-            f"— {self.risk_class} RISK — "
-            f"{_label(self.proposal.playbook)} — "
+            f"GOLD · {'BUY' if self._book_direction == 1 else 'SELL' if self._book_direction == -1 else 'UNKNOWN'} "
+            f"— {self._book_risk} RISK — "
+            f"{self._book_playbook} — "
             f"{nxt}")
         note = LifecycleNotification(
-            nxt, text, _label(self.proposal.playbook),
-            self.risk_class)
+            nxt, text, self._book_playbook, self._book_risk)
         self.notifications.append(note)
         if nxt == "CLOSED" and self._ledger is not None \
                 and self._proposed and self._outcome_eligible \
                 and r_ok and not self._outcome_recorded:
             self._outcome_recorded = True
             self._ledger.record_outcome(
-                self.proposal.playbook, self.risk_class, r,
-                session=_session(self.proposal.session))
+                self._book_playbook, self._book_risk, _r,
+                session=self._book_session)
         return note
 
 
@@ -1968,26 +2207,32 @@ SETUP_STATES = ("READY", "WAIT_FOR_CONFIRMATION", "WAIT_FOR_RECLAIM",
                 "INVALIDATED", "RE_ENTRY_CANDIDATE", "EXPIRED")
 
 
-def _sound_bar(bar) -> bool:
-    """A bar the setup lifecycle may judge: dict with finite
-    positive low/high/close, high >= low, and the close (and
-    open, when carried) INSIDE [low, high].  Junk raised
-    KeyError/ValueError into on_bar; an inf high booked a
-    target; a close outside the bar's own range is an
-    impossible bar — no evidence, never an invalidation."""
+def _parsed_bar(bar) -> dict | None:
+    """A bar the setup lifecycle may judge, parsed ONCE into
+    exact floats: dict with finite positive low/high/close in
+    the executor envelope, high >= low, close (and open, when
+    carried) INSIDE [low, high].  Junk raised into on_bar; an
+    inf/1e12 high booked a target; a lying dict re-read
+    (get sound, __getitem__ forged) manufactured the outcome
+    (web5c) — helpers judge this parsed copy only."""
     if not isinstance(bar, dict):
-        return False
-    low, high, close = (_pos(bar.get("low")), _pos(bar.get("high")),
-                        _pos(bar.get("close")))
+        return None
+    low = _geo_pos(dict.get(bar, "low"))
+    high = _geo_pos(dict.get(bar, "high"))
+    close = _geo_pos(dict.get(bar, "close"))
     if low is None or high is None or close is None or high < low:
-        return False
+        return None
     if not low <= close <= high:
-        return False
-    if bar.get("open") is not None:
-        open_px = _pos(bar.get("open"))
+        return None
+    if dict.get(bar, "open") is not None:
+        open_px = _geo_pos(dict.get(bar, "open"))
         if open_px is None or not low <= open_px <= high:
-            return False
-    return True
+            return None
+    return {"low": low, "high": high, "close": close}
+
+
+def _sound_bar(bar) -> bool:
+    return _parsed_bar(bar) is not None
 
 
 class SetupLifecycle:
@@ -2016,15 +2261,20 @@ class SetupLifecycle:
                  initial_state: str = "READY",
                  max_age_bars: int | None = None) -> None:
         if _fin(direction) not in (1.0, -1.0):
-            raise ValueError(f"setup direction {direction!r} is not +/-1")
+            raise ValueError("setup direction is not +/-1")
         for _nm, _v in (("entry", entry), ("invalidation", invalidation),
                         ("broker_stop", broker_stop), ("target", target),
                         ("ob_top", ob_top), ("ob_bottom", ob_bottom)):
-            if _pos(_v) is None:
-                raise ValueError(f"setup {_nm} {_v!r} is not a finite "
-                                 "positive price")
+            if _geo_pos(_v) is None:
+                raise ValueError(
+                    f"setup {_nm} is not a finite positive price")
+        initial_state = _exact_str(initial_state)
         if initial_state not in SETUP_STATES:
-            raise ValueError(f"setup state {initial_state!r} unknown")
+            raise ValueError("setup state unknown")
+        entry, invalidation, broker_stop, target = (
+            _geo_pos(entry), _geo_pos(invalidation),
+            _geo_pos(broker_stop), _geo_pos(target))
+        ob_top, ob_bottom = _geo_pos(ob_top), _geo_pos(ob_bottom)
         # Directional geometry: a wrong-side target/invalidation/
         # stop manufactured outcomes (target behind entry booked
         # as a win on the first bar).  Long: stop and invalidation
@@ -2146,7 +2396,10 @@ class SetupLifecycle:
         """
         if self.state == "EXPIRED":
             return "EXPIRED"  # terminal, like INVALIDATED
-        if not _sound_bar(bar):
+        if self.state not in SETUP_STATES:
+            return "EXPIRED"  # mutated state: terminal, no verdict
+        bar = _parsed_bar(bar)
+        if bar is None:
             return self.state  # corrupt bar is no evidence
         conviction = _fin(conviction)
         if conviction is not None \
@@ -2199,7 +2452,8 @@ class SetupLifecycle:
             return None
         if getattr(self, "_atr_corrupt", False):
             return None
-        if not _sound_bar(bar) or not self._reclaimed(bar):
+        bar = _parsed_bar(bar)
+        if bar is None or not self._reclaimed(bar):
             return None
         if self.direction == 1:
             entry = float(bar["close"])
@@ -2257,13 +2511,27 @@ class SetupLifecycle:
         Returns {"reason": "stop"|"invalidation"|"target"|"open",
         "r": float}.
         """
-        if self._booked is not None:
-            return dict(self._booked)
+        if isinstance(self._booked, dict) and set(
+                dict.keys(self._booked)) == {"reason", "r"} and \
+                dict.get(self._booked, "reason") in (
+                    "stop", "invalidation", "target") and \
+                _fin(dict.get(self._booked, "r")) is not None:
+            return {"reason": dict.get(self._booked, "reason"),
+                    "r": _fin(dict.get(self._booked, "r"))}
         risk = (self.entry - self.broker_stop) * self.direction
         if not math.isfinite(risk) or risk <= 0:
             return {"reason": "open", "r": 0.0}
-        for bar in bars if isinstance(bars, (list, tuple)) else ():
-            if not _sound_bar(bar):
+        if isinstance(bars, list):
+            _rows = [list.__getitem__(bars, i)
+                     for i in range(list.__len__(bars))]
+        elif isinstance(bars, tuple):
+            _rows = [tuple.__getitem__(bars, i)
+                     for i in range(tuple.__len__(bars))]
+        else:
+            _rows = []
+        for raw_bar in _rows:
+            bar = _parsed_bar(raw_bar)
+            if bar is None:
                 continue  # corrupt bar books nothing
             low = float(bar["low"])
             high = float(bar["high"])

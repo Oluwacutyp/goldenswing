@@ -135,7 +135,12 @@ def _exact_int(value) -> int | None:
     if isinstance(value, bool) \
             or not isinstance(value, numbers.Integral):
         return None
-    return int(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    try:
+        return int(value)
+    except (OverflowError, ValueError):
+        return None
 
 
 def _offset(value) -> int:
@@ -145,8 +150,8 @@ def _offset(value) -> int:
     v = _exact_int(value)
     if v is None or not -12 * 3600 <= v <= 14 * 3600 or v % 60:
         raise ValueError(
-            f"utc_offset_seconds must be an exact int in "
-            f"[-43200, 50400], got {value!r}")
+            "utc_offset_seconds must be an exact int in "
+            "[-43200, 50400]")
     return v
 
 
@@ -155,17 +160,44 @@ def _fin(value):
             or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        # Underlying value for int/float subclasses (web5c:
+        # a __float__ override read bid 4300 as 999999).
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int):
+            v = float(int.__int__(value))
+        else:
+            v = float(value)
     except (OverflowError, ValueError):
         return None  # 10**400 is absent, not a crash
     return v if math.isfinite(v) else None
+
+
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(bot_token|api_key|apikey|password|secret|token)"
+    r"(\s*[:=]\s*)\S+")
+_BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
+
+
+def _safe_detail(exc) -> str:
+    """Client exception detail for an error message: bounded,
+    one line, secret-redacted (web5c: a login failure carrying
+    ``password=...`` rode MT5Unavailable into logs/alerts)."""
+    try:
+        detail = str(exc)
+    except Exception:  # noqa: BLE001 — hostile __str__
+        detail = ""
+    detail = " ".join(detail.split())[:200]
+    detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
+    return _SECRET_KV_RE.sub(r"\1\2<redacted>", detail)
 
 
 _MISSING = object()
 
 
 def _valid_symbol(value) -> bool:
-    return isinstance(value, str) and bool(_SYMBOL_RE.fullmatch(value))
+    return isinstance(value, str) and bool(
+        _SYMBOL_RE.fullmatch(str.__str__(value)))
 
 
 def _wire_count(value, cap: float):
@@ -301,6 +333,16 @@ def _candle_list(value) -> list | None:
     if value is None or isinstance(
             value, (str, bytes, dict, pd.DataFrame)):
         return None
+    if isinstance(value, list):
+        if list.__len__(value) > _MAX_CANDLES:
+            return None
+        return [list.__getitem__(value, i)
+                for i in range(list.__len__(value))]
+    if isinstance(value, tuple):
+        if tuple.__len__(value) > _MAX_CANDLES:
+            return None
+        return [tuple.__getitem__(value, i)
+                for i in range(tuple.__len__(value))]
     try:
         items = list(islice(iter(value), _MAX_CANDLES + 1))
     except Exception:  # noqa: BLE001 — broken stream = absent
@@ -332,12 +374,15 @@ def candles_to_frame(candles: Sequence[CandleLike],
     offset = _offset(utc_offset_seconds)
     if timeframe is not None and (
             not isinstance(timeframe, str)
-            or timeframe not in VALID_TIMEFRAMES):
-        raise ValueError(f"invalid timeframe {timeframe!r}")
+            or str.__str__(timeframe) not in VALID_TIMEFRAMES):
+        raise ValueError("invalid timeframe")
+    if timeframe is not None:
+        timeframe = str.__str__(timeframe)
     if expected_symbol is not None \
             and not _valid_symbol(expected_symbol):
-        raise ValueError(
-            f"invalid expected_symbol {expected_symbol!r}")
+        raise ValueError("invalid expected_symbol")
+    if expected_symbol is not None:
+        expected_symbol = str.__str__(expected_symbol)
     records = _candle_list(candles)
     if not records:
         return empty
@@ -354,7 +399,8 @@ def candles_to_frame(candles: Sequence[CandleLike],
             if rec_symbol is not None and (
                     not _valid_symbol(rec_symbol)
                     or (expected_symbol is not None
-                        and rec_symbol != expected_symbol)):
+                        and str.__str__(rec_symbol)
+                        != expected_symbol)):
                 continue
             t = _exact_int(getattr(c, "time", None))
             o, h = _fin(getattr(c, "open", None)), _fin(
@@ -474,7 +520,8 @@ def candles_to_frame(candles: Sequence[CandleLike],
 
 
 def tick_to_dict(tick: TickLike,
-                 utc_offset_seconds: int = 0) -> dict:
+                 utc_offset_seconds: int = 0,
+                 expected_symbol: str | None = None) -> dict:
     """Tick record -> GS tick dict (``MT5Feed.tick`` contract).
 
     ``spread`` here is ask-bid in price units, matching
@@ -500,9 +547,21 @@ def tick_to_dict(tick: TickLike,
     # part of the wire record: a print without one is an
     # unattributable (possibly foreign) quote, never served
     # (web4c).
-    if symbol is _MISSING or not _valid_symbol(symbol):
+    if symbol is _MISSING or not _valid_symbol(symbol) or (
+            expected_symbol is not None
+            and str.__str__(symbol) != expected_symbol):
+        raise ValueError("corrupt web-terminal tick symbol")
+    # Identity must be stable across reads (web5c): a symbol
+    # property answering XAUUSD then EURUSD is a lying record,
+    # never this symbol's quote.
+    try:
+        symbol_again = getattr(tick, "symbol", _MISSING)
+    except Exception as exc:
         raise ValueError(
-            f"corrupt web-terminal tick symbol: {symbol!r}")
+            "corrupt web-terminal tick symbol") from exc
+    if not isinstance(symbol_again, str) or \
+            str.__str__(symbol_again) != str.__str__(symbol):
+        raise ValueError("corrupt web-terminal tick symbol")
     counts = {}
     for name, value, cap in (("spread", spread_pts,
                               MAX_SPREAD_POINTS),
@@ -558,18 +617,23 @@ class WebTerminalFeed:
     def __init__(self, client: WebTerminalClient, symbol: str,
                  utc_offset_seconds: int = 0):
         try:
-            usable = client is not None and callable(
-                getattr(client, "get_candles", None)) \
-                and callable(getattr(client, "on_tick", None))
+            # Captured once (web5c): a client property that
+            # swaps get_candles after construction never gets
+            # to replace the validated callable mid-stream.
+            get_candles = getattr(client, "get_candles", None)
+            on_tick = getattr(client, "on_tick", None)
+            usable = client is not None and callable(get_candles) \
+                and callable(on_tick)
         except Exception:  # noqa: BLE001 — raising property = junk
             usable = False
         if not usable:
             raise ValueError(
                 "web-terminal client must provide get_candles/on_tick")
         if not _valid_symbol(symbol):
-            raise ValueError(f"invalid symbol {symbol!r}")
+            raise ValueError("invalid symbol")
         self._client = client
-        self.symbol = symbol
+        self._get_candles = get_candles
+        self.symbol = str.__str__(symbol)
         self._utc_offset_seconds = _offset(utc_offset_seconds)
         self._last_tick: dict | None = None
         self._last_tick_ts: datetime | None = None
@@ -584,19 +648,23 @@ class WebTerminalFeed:
         # print could overwrite a newer one (web4c).
         self._tick_lock = threading.Lock()
         try:
-            client.on_tick(self._on_tick)
+            on_tick(self._on_tick)
         except Exception as exc:
             raise MT5Unavailable(
-                f"web-terminal on_tick raised: {exc}") from exc
+                "web-terminal on_tick raised: "
+                f"{_safe_detail(exc)}") from exc
 
     def _on_tick(self, tick: TickLike) -> None:
         # Total: a junk pushed record raised into the client's
         # callback; an out-of-order print overwrote the newer
         # tick and management read stale prices.
         try:
-            if getattr(tick, "symbol", None) != self.symbol:
-                return
-            parsed = tick_to_dict(tick, self._utc_offset_seconds)
+            # One symbol read, inside tick_to_dict (web5c: a
+            # symbol property answering XAUUSD then EURUSD
+            # cached a foreign quote as this symbol's).
+            parsed = tick_to_dict(
+                tick, self._utc_offset_seconds,
+                expected_symbol=self.symbol)
         except Exception:  # noqa: BLE001 - corrupt print absent
             return
         with self._tick_lock:
@@ -684,17 +752,20 @@ class WebTerminalFeed:
         still-forming bar; callers trade on closed bars only. A
         short or empty reply is never silently used as history.
         """
-        if not isinstance(tf, str) or tf not in VALID_TIMEFRAMES:
-            raise MT5Unavailable(f"invalid timeframe {tf!r}")
+        if not isinstance(tf, str) \
+                or str.__str__(tf) not in VALID_TIMEFRAMES:
+            raise MT5Unavailable("invalid timeframe")
+        tf = str.__str__(tf)
         count = _exact_int(count)
         if count is None or not 1 <= count <= 100000:
-            raise MT5Unavailable(f"invalid bar count {count!r}")
+            raise MT5Unavailable("invalid bar count")
         try:
-            reply = self._client.get_candles(self.symbol, tf,
+            reply = self._get_candles(self.symbol, tf,
                                              count=count)
         except Exception as exc:
             raise MT5Unavailable(
-                f"web-terminal get_candles raised: {exc}") from exc
+                "web-terminal get_candles raised: "
+                f"{_safe_detail(exc)}") from exc
         candles = _candle_list(reply)
         if not candles:
             raise MT5Unavailable(
@@ -728,8 +799,10 @@ class WebTerminalFeed:
         clock for the wire request and results shifted back, so the
         returned index is UTC exactly like ``MT5Feed.bars_range``.
         """
-        if not isinstance(tf, str) or tf not in VALID_TIMEFRAMES:
-            raise MT5Unavailable(f"invalid timeframe {tf!r}")
+        if not isinstance(tf, str) \
+                or str.__str__(tf) not in VALID_TIMEFRAMES:
+            raise MT5Unavailable("invalid timeframe")
+        tf = str.__str__(tf)
         # Naive is UTC (the feed convention); aware converts.
         # Comparing aware to naive raised TypeError, and NaT /
         # ancient windows minted garbage wire timestamps.
@@ -759,12 +832,13 @@ class WebTerminalFeed:
         from_ts = int(max(start_utc, floor).timestamp()) + offset
         to_ts = int(min(end_utc, ceil).timestamp()) + offset
         try:
-            reply = self._client.get_candles(self.symbol, tf,
+            reply = self._get_candles(self.symbol, tf,
                                              from_ts=from_ts,
                                              to_ts=to_ts)
         except Exception as exc:
             raise MT5Unavailable(
-                f"web-terminal get_candles raised: {exc}") from exc
+                "web-terminal get_candles raised: "
+                f"{_safe_detail(exc)}") from exc
         candles = _candle_list(reply)
         if candles is None:
             raise MT5Unavailable(
@@ -813,15 +887,15 @@ class WebTerminalFeed:
             # Revalidate the cached quote itself (data5b
             # audit): a mutated degenerate/future cache was
             # served verbatim as a live price.
-            bid = _fin(self._last_tick.get("bid"))
-            ask = _fin(self._last_tick.get("ask"))
-            mid = _fin(self._last_tick.get("mid"))
-            spread = _fin(self._last_tick.get("spread"))
-            _vols = [_fin(self._last_tick.get(k))
+            bid = _fin(dict.get(self._last_tick, "bid"))
+            ask = _fin(dict.get(self._last_tick, "ask"))
+            mid = _fin(dict.get(self._last_tick, "mid"))
+            spread = _fin(dict.get(self._last_tick, "spread"))
+            _vols = [_fin(dict.get(self._last_tick, k))
                      for k in ("tick_volume", "real_volume")]
-            _time_ok = self._last_tick.get("time") \
+            _time_ok = dict.get(self._last_tick, "time") \
                 == self._last_tick_ts
-            _sym = self._last_tick.get("symbol", self.symbol)
+            _sym = dict.get(self._last_tick, "symbol", self.symbol)
             sound = (
                 _time_ok and _sym == self.symbol
                 and all(v is not None and 0 <= v <= MAX_VOLUME
@@ -846,4 +920,5 @@ class WebTerminalFeed:
                 self._jump_anchor = None
                 self._jump_count = 0
                 return None
-            return dict(self._last_tick)
+            return {k: dict.__getitem__(self._last_tick, k)
+                    for k in dict.keys(self._last_tick)}

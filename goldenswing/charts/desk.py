@@ -86,14 +86,28 @@ _SESSION_WORDS = {
 def _fin(x):
     """Exact finite measurement or None: str/bytes/bool/NaN/inf
     and 10**400 are absent, never a rendered price; absurd
-    magnitudes (1e308) are corrupt, not a 309-digit ticker."""
+    magnitudes (1e308) are corrupt, not a 309-digit ticker.
+    Subclass __float__/__int__ lies read the exact value."""
     if isinstance(x, bool) or not isinstance(x, (int, float)):
         return None
     try:
-        v = float(x)
+        v = float(int.__int__(x)) if isinstance(x, int) \
+            else float.__float__(x)
     except OverflowError:
         return None
     return v if math.isfinite(v) and abs(v) <= 1e15 else None
+
+
+#: Plausible ticker price ceiling (reader_page's cap): a 1e14
+#: "live" gold price is corrupt, never dressed as a quote.
+_MAX_TICKER_PRICE = 1e7
+
+_DXY_STATUSES = {
+    "no DXY data yet", "no DXY tracker", "no DXY close read",
+    "disabled", "missing frame", "insufficient bars",
+    "insufficient aligned bars", "insufficient returns",
+    "non-finite correlation", "unavailable",
+}
 
 
 def _age_words(age) -> str:
@@ -125,15 +139,27 @@ def ticker_line(ticker: dict) -> str:
     """
     if not isinstance(ticker, dict):
         ticker = {}
+    # Snapshot known keys once: a lying dict cannot answer the
+    # freshness check one way and the price another (web5b).
+    ticker = {k: ticker.get(k) for k in (
+        "symbol", "price", "tick_state", "tick_age_s", "dxy",
+        "dxy_status", "session")}
     parts: list[str] = []
     _sym = ticker.get("symbol")
-    # Junk symbol is unnamed, never invented as XAUUSD.
-    symbol = (" ".join(
-        "".join(c if c.isprintable() else " " for c in _sym)
-        .split())[:24]
-        if isinstance(_sym, str) and _sym.strip() else "symbol")
+    # Symbol is one identifier token: "XAUUSD 9,999 LIVE" cannot
+    # forge a second price / live claim into the strip; junk is
+    # unnamed, never invented as XAUUSD.
+    symbol = "symbol"
+    if isinstance(_sym, str):
+        _tok = str.__str__(_sym).strip().split()
+        if _tok:
+            _cand = "".join(
+                c for c in _tok[0][:24]
+                if c.isascii() and (c.isalnum() or c in "._/-"))
+            if _cand and any(c.isalpha() for c in _cand):
+                symbol = _cand
     price = _fin(ticker.get("price"))
-    if price is not None and price <= 0:
+    if price is not None and not 0 < price <= _MAX_TICKER_PRICE:
         price = None
     state = ticker.get("tick_state") \
         if ticker.get("tick_state") in (
@@ -165,17 +191,24 @@ def ticker_line(ticker: dict) -> str:
                          f"{_age_words(age)})")
         parts.append(seg)
     dxy = _fin(ticker.get("dxy"))
-    if dxy is not None and dxy > 0:
+    if dxy is not None and 0 < dxy <= _MAX_TICKER_PRICE:
         parts.append(f"DXY {dxy:,.2f}")
     else:
+        # Status is the tracker's own vocabulary only: a forged
+        # status cannot print a fake DXY price or a path.
         _st = ticker.get("dxy_status")
-        status = (" ".join(
-            "".join(c if c.isprintable() else " " for c in _st)
-            .split())[:64]
-            if isinstance(_st, str) and _st.strip()
-            else "unavailable")
-        if status.startswith("fetch failed"):
-            status = "feed fetch failed"
+        status = "unavailable"
+        if isinstance(_st, str):
+            _clean = " ".join(str.__str__(_st).split())[:64]
+            if _clean in _DXY_STATUSES:
+                status = _clean
+            elif _clean.startswith(
+                    ("fetch failed", "correlation failed")):
+                status = "feed fetch failed"
+            elif _clean.startswith("measured (") \
+                    and _clean.endswith(" bars)") \
+                    and _clean[10:-6].isdigit():
+                status = _clean
         parts.append("DXY — " + status)
     _sess = ticker.get("session")
     label = _SESSION_WORDS.get(_sess) \
@@ -188,7 +221,7 @@ _FIGSIZE = (12, 6.27)        # at 100 dpi -> 1200x627 px (LinkedIn)
 _DPI = 100
 
 
-def _render_desk_card_mpl(stats: dict) -> bytes:
+def _render_desk_card_mpl(stats: dict, _model=None) -> bytes:
     """Render the desk card image from a stats dict.
 
     The dict is built by
@@ -228,10 +261,15 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
     # rungs read (study_page.build_bento_model) — and every
     # drawn NUMBER too: corrupt stats are unavailable in the
     # model, never re-read raw here.
-    from .study_page import build_bento_model
-    _model = build_bento_model(
-        stats, kind="desk",
-        ticker_text=ticker_line(ticker) if has_ticker else None)
+    if _model is None:
+        from .study_page import build_bento_model
+        _model = build_bento_model(
+            stats, kind="desk",
+            ticker_text=ticker_line(ticker) if has_ticker else None)
+    else:
+        # Caller built the model from the same stats: reuse it
+        # verbatim so a lying dict cannot split the two rungs.
+        has_ticker = _model.get("ticker_text") is not None
     day = _model["day"]
     pnl = _model["pnl"] or 0.0
     trades = _model["trades"]
@@ -241,8 +279,9 @@ def _render_desk_card_mpl(stats: dict) -> bytes:
     drawdown = _model["drawdown"]
     limit = _model["drawdown_limit"]
     halted = _model["halted"]
-    halt_reason = stats.get("halt_reason")[:256] \
-        if isinstance(stats.get("halt_reason"), str) else ""
+    _badge = _model.get("halt_badge") or ""
+    halt_reason = _badge.removeprefix("RISK HALT ACTIVE — ") \
+        if _badge.startswith("RISK HALT ACTIVE — ") else ""
     has_target = _model["target"] is not None
     month_pct = (_model["target"] or {}).get("pct")
     month_pnl = None if (_model["target"] or {}).get(
@@ -444,7 +483,8 @@ def render_desk_card(stats: dict) -> bytes:
         png, rung = shot
         return study_page.stamp(png, rung)
     except Exception:  # noqa: BLE001 — fallback rung is the contract
-        return study_page.stamp(_render_desk_card_mpl(stats), None)
+        return study_page.stamp(
+            _render_desk_card_mpl(stats, model), None)
 
 
 #: Single-entry render cache for :func:`render_desk_card_cached`:
@@ -467,7 +507,10 @@ def _fingerprint(stats) -> str | None:
     and two objects that merely stringify alike can never
     collide into one cache entry serving the wrong card.
     None when the input is too large or unrepresentable — the
-    caller then renders without caching."""
+    caller then renders without caching.  Exact builtin types
+    only (web5b): a lying dict/str/int subclass answers the
+    fingerprint one way and the render another, which served
+    the previous card as current; subclasses render fresh."""
     budget = [2_000_000]
 
     def enc(v, depth=0):
@@ -478,46 +521,41 @@ def _fingerprint(stats) -> str | None:
             raise ValueError("too large")
         if v is None:
             return ["none"]
-        if isinstance(v, bool):
+        if type(v) is bool:
             return ["bool", v]
-        if isinstance(v, int):
+        if type(v) is int:
+            if abs(v) > 10 ** 18:
+                raise ValueError("int too large")
             return ["int", str(v)]
-        if isinstance(v, float):
+        if type(v) is float:
             if math.isnan(v):
                 return ["float", "nan"]
             if math.isinf(v):
                 return ["float", "inf" if v > 0 else "-inf"]
             return ["float", repr(v)]
-        if isinstance(v, str):
+        if type(v) is str:
             budget[0] -= len(v)
             return ["str", v]
-        if isinstance(v, (bytes, bytearray)):
+        if type(v) is bytes:
             budget[0] -= len(v)
             return ["bytes", bytes(v).hex()]
-        if isinstance(v, dict):
+        if type(v) is dict:
             items = sorted(
                 ((enc(k, depth + 1), enc(val, depth + 1))
                  for k, val in v.items()),
                 key=lambda kv: json.dumps(kv[0], sort_keys=True))
             return ["dict", items]
-        if isinstance(v, (list, tuple)):
+        if type(v) in (list, tuple):
             return ["list" if isinstance(v, list) else "tuple",
                     [enc(x, depth + 1) for x in v]]
-        if isinstance(v, (set, frozenset)):
+        if type(v) in (set, frozenset):
             return ["set", sorted(
                 (enc(x, depth + 1) for x in v),
                 key=lambda x: json.dumps(x, sort_keys=True))]
-        # Any other object: full type identity + full repr +
-        # its __dict__ when it has one — never a truncated str()
-        # two different objects can share.
-        state = enc(vars(v), depth + 1) \
-            if hasattr(v, "__dict__") else None
-        text = repr(v)
-        budget[0] -= len(text)
-        if budget[0] < 0:
-            raise ValueError("too large")
-        return ["obj", type(v).__module__,
-                type(v).__qualname__, text, state]
+        # Any other object (subclasses included) is
+        # uncacheable: its answers can change between the
+        # fingerprint and the render.
+        raise ValueError("uncacheable type")
 
     try:
         raw = json.dumps(enc(stats), sort_keys=True,

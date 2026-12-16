@@ -101,7 +101,9 @@ from __future__ import annotations
 import html
 import math
 import numbers
+import os
 import re
+import stat as _stat
 import time as _time
 from datetime import datetime, timezone
 from itertools import islice, pairwise
@@ -226,7 +228,15 @@ def _stamp(value):
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    if parsed.timestamp() > _time.time() + 3600:
+    # Ancient/far-future stamps are corrupt timing, not a bar:
+    # year 0001 sorted first and rendered as a real trade time.
+    if not 1970 <= parsed.year <= 2100:
+        return None
+    try:
+        epoch = parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+    if epoch > _time.time() + 3600:
         return None
     return text
 
@@ -318,17 +328,27 @@ def _bounded_copy(obj, depth=0, _budget=None):
     if isinstance(obj, float):
         return obj if math.isfinite(obj) and abs(obj) <= 1e15 else None
     if isinstance(obj, str):
-        return obj[:512]
+        return "".join(ch if ch.isprintable() else " "
+                       for ch in obj[:512])
     if isinstance(obj, dict):
         out = {}
-        for k, v in islice(obj.items(), 500):
-            key = _text(k, 128) if isinstance(k, str) else None
-            if key is not None and key not in out:
-                out[key] = _bounded_copy(v, depth + 1, _budget)
+        try:
+            items = islice(obj.items(), 500)
+            for k, v in items:
+                key = _text(k, 128) if isinstance(k, str) else None
+                # First wins: a truncated/respelled key must not
+                # silently overwrite an earlier entry.
+                if key is not None and key not in out:
+                    out[key] = _bounded_copy(v, depth + 1, _budget)
+        except Exception:  # noqa: BLE001 — lying mapping
+            return out
         return out
     if isinstance(obj, (list, tuple)):
-        return [_bounded_copy(v, depth + 1, _budget)
-                for v in obj[:2000]]
+        try:
+            return [_bounded_copy(v, depth + 1, _budget)
+                    for v in islice(obj, 2000)]
+        except Exception:  # noqa: BLE001 — lying sequence
+            return []
     return None
 
 
@@ -405,6 +425,8 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
                 continue
             if any(_price(v) is None for v in vals):
                 continue
+            if vals[1] > 2.0 * vals[2]:
+                continue  # corrupt span, same rule as the page
             bars.append({
                 "time": t, "open": vals[0], "high": vals[1],
                 "low": vals[2], "close": vals[3],
@@ -437,10 +459,22 @@ def _frame_of(frames, tf):
             or not hasattr(frame, "columns"):
         return None
     try:
-        if not {"open", "high", "low", "close"} <= set(frame.columns):
+        cols = list(frame.columns)
+        if not {"open", "high", "low", "close"} <= set(cols):
+            return None
+        if any(cols.count(c) != 1
+               for c in ("open", "high", "low", "close")):
             return None
         if len(frame) > MAX_FRAME_ROWS:
             return None
+        # One clock order for every consumer: a descending frame's
+        # iloc[-1] is its OLDEST bar, which the hub presented as
+        # the last price beside the newest timestamp, and the
+        # chart tail drew the oldest window. Duplicates keep the
+        # last read; NaT rows are absent.
+        frame = frame.sort_index()
+        frame = frame[~frame.index.isna()]
+        frame = frame[~frame.index.duplicated(keep="last")]
     except Exception:  # noqa: BLE001
         return None
     return frame
@@ -507,9 +541,12 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             and c.get("reason") in OUTCOMES else None,
             "hold": _count_or_none(c.get("hold")),
         }
-        key = tuple(row[k] for k in (
-            "bar", "time", "entry", "stop", "target", "atr",
-            "r", "reason", "hold"))
+        # Identity is the instant + geometry + result: the same
+        # trade respelled ("Z" vs "+01:00" shifted, a different
+        # bar/hold claim) is one trade, never ten earning TAKE.
+        key = (_stamp_epoch(row["time"]),) + tuple(
+            row[k] for k in ("entry", "stop", "target", "atr",
+                             "r", "reason"))
         if key in seen_rows:
             duplicates += 1
             continue
@@ -603,11 +640,14 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             continue
         try:
             st = mtf_state(frame, tf=tf)
-            last_close = _price(frame["close"].iloc[-1])
+            # Last price/time from the CLEANED bars: the raw last
+            # row may be an impossible bar whose close never
+            # traded, presented beside a real timestamp.
+            chart = _chart_tf_model(frame, tf=tf)
+            last_close = chart["last_close"]
             atr = _price(_wilder_atr(frame))
             if not isinstance(st, dict) or last_close is None \
-                    or atr is None or atr >= last_close \
-                    or _ts_of(frame.index[-1]) is None:
+                    or atr is None or atr >= last_close:
                 raise ValueError("unmeasurable frame")
         except Exception:  # noqa: BLE001 — named absence
             hub.append({"tf": tf, "available": False,
@@ -623,7 +663,9 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             else "unknown",
             "last_close": last_close,
             "atr": atr,
-            "last_ts": _stamp(st.get("last_ts")),
+            "last_ts": datetime.fromtimestamp(
+                chart["last_time"], tz=timezone.utc).isoformat()
+            if chart["last_time"] is not None else None,
             "bars": len(frame),
         })
     # Standing reader state (Paul reader): per-TF bias/phase +
@@ -718,10 +760,8 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         "session_levels": _clean_levels(
             (workspace or {}).get("session_levels"))
         if workspace else [],
-        "expected_path": _bounded_copy(
-            workspace.get("expected_path"))
-        if workspace and isinstance(
-            workspace.get("expected_path"), dict) else None,
+        "expected_path": _clean_expected_path(
+            workspace.get("expected_path")) if workspace else None,
         "charts": charts,
         "candidate_count": len(rows),
         # The Paul reader's evidence (live/reader_surface.py model),
@@ -744,6 +784,41 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             or (c.get("reason") in _FINISHED
                 and c.get("r") is not None)]),
     }
+
+
+def _clean_expected_path(path):
+    """Expected-path annotation, whitelisted: bounded points at
+    real prices, a plain target label — a forged dict carrying
+    extra keys (paths, secrets) or a fabricated target price
+    never rides the model/page JSON."""
+    if not isinstance(path, dict):
+        return None
+    target = _price(path.get("target_price"))
+    raw_points = path.get("points")
+    if target is None or not isinstance(raw_points, (list, tuple)):
+        return None
+    points = []
+    for pt in raw_points[:20]:
+        if not isinstance(pt, dict):
+            continue
+        price = _price(pt.get("price"))
+        if price is None:
+            continue
+        bar = pt.get("bar")
+        points.append({
+            "bar": bar if isinstance(bar, int)
+            and not isinstance(bar, bool) and 0 <= bar <= 10 ** 7
+            else None,
+            "ts": _stamp(pt.get("ts")),
+            "price": price,
+            "kind": pt.get("kind") if pt.get("kind") in (
+                "close", "swing", "target") else "swing",
+            "projected": pt.get("projected") is True})
+    if not points:
+        return None
+    return {"points": points, "target_price": target,
+            "target_label": _text(path.get("target_label"), 128)
+            or "target"}
 
 
 def _route_coverage(rows) -> dict:
@@ -1127,7 +1202,7 @@ document.querySelectorAll('[data-filter]').forEach(b=>b.addEventListener('click'
 }));
 BODY.addEventListener('click',e=>{
   const tr=e.target.closest('tr[data-code]'); if(!tr) return;
-  const c=MODEL.groups.flatMap(g=>g.candidates).find(x=>String(x.time)===tr.dataset.time);
+  const c=MODEL.groups.flatMap(g=>g.candidates)[Number(tr.dataset.idx)];
   if(!c) return;
   const g=MODEL.groups.find(g=>g.code===c.reason);
   const esc=x=>String(x==null?'':x).replace(/[&<>"']/g,
@@ -1156,9 +1231,14 @@ def _evidence_model() -> dict:
 
 
 def _evidence_section(model: dict) -> str:
+    # Always the real map: a caller-supplied evidence dict
+    # rendered its own verdict/playbooks as measured, and its
+    # extra keys rode the embedded JSON whole.
     from .evidence_surface import render_evidence_section
-    return render_evidence_section(model.get("evidence")
-                                   or _evidence_model())
+    try:
+        return render_evidence_section(_evidence_model())
+    except Exception:  # noqa: BLE001 — named absence
+        return render_evidence_section({})
 
 
 def _num(value, default=0.0) -> float:
@@ -1225,7 +1305,7 @@ def _normalized_groups(model) -> list:
     meaning from OUTCOMES, never supplied), one group per code,
     exact counts, total R recomputed or bounded — a forged
     group/total/count never renders as measured."""
-    groups, seen = [], set()
+    groups, seen, seen_trades = [], set(), set()
     for g in _rows(model.get("groups") if isinstance(model, dict)
                    else None):
         code = g.get("code")
@@ -1233,12 +1313,25 @@ def _normalized_groups(model) -> list:
                 or code in seen:
             continue
         seen.add(code)
-        cands = [_clean_candidate(c, code)
-                 for c in _rows(g.get("candidates"))
-                 [:MAX_GROUP_ROWS]]
+        # One trade once, across groups too: ten copies of one
+        # winner (or the same row in target AND stop) earned
+        # TAKE on a forged page model.
+        cands, duplicates = [], 0
+        for c in _rows(g.get("candidates"))[:MAX_GROUP_ROWS]:
+            row = _clean_candidate(c, code)
+            key = (_stamp_epoch(row["time"]), code) + tuple(
+                row[k] for k in ("entry", "stop", "target",
+                                 "atr", "r"))
+            if key in seen_trades:
+                duplicates += 1
+                continue
+            seen_trades.add(key)
+            cands.append(row)
         count = _count_or_none(g.get("count"))
-        count = max(count, len(cands)) if count is not None \
-            else len(cands)
+        if count is not None:
+            count = max(len(cands), count - duplicates)
+        else:
+            count = len(cands)
         if count == len(cands) and all(
                 c["r"] is not None for c in cands):
             total_r = sum(c["r"] for c in cands)
@@ -1360,7 +1453,7 @@ def _cand_rows(model: dict) -> str:
             cls = ("up" if r > 0 else "dn" if r < 0 else "") \
                 if r is not None else ""
             out.append(
-                f"<tr data-code=\"{code}\" "
+                f"<tr data-code=\"{code}\" data-idx=\"{emitted - 1}\" "
                 f"data-time=\"{_esc(c['time'], 64)}\">"
                 f"<td>{_esc(c['time'], 64) or '—'}</td>"
                 f"<td>{_fmt_price(c['entry'])}</td>"
@@ -1718,6 +1811,9 @@ def _normalized_summary(model):
     pf = _exact(s.get("profit_factor"))
     if pf is not None and pf < 0:
         pf = None
+    if pf is not None and wins is not None and n is not None \
+            and wins == n and n:
+        pf = None  # no losing trade: PF is undefined, not a number
     ok = n is not None and wins is not None and wins <= n
     if ok and n == 0:
         ok = wins == 0 and exp in (None, 0.0) \
@@ -1856,21 +1952,32 @@ def build_signal_web_page(model) -> str:
     rsi_v = _exact(h1.get("rsi"))
     h1_rsi = rsi_v if rsi_v is not None and 0.0 <= rsi_v <= 100.0 \
         else None
-    group_total = sum(g["count"] for g in groups)
-    candidate_count = _count_or_none(model.get("candidate_count"))
-    candidate_count = max(candidate_count, group_total) \
-        if candidate_count is not None else group_total
+    # The count is the groups' own total: a supplied larger
+    # count rendered millions of trades that appear nowhere.
+    candidate_count = sum(g["count"] for g in groups)
     symbol = _text(model.get("symbol"), 32) or "unknown"
     playbook = _text(model.get("playbook"), 64) or "unknown"
     as_of = _stamp(model.get("as_of")) or "unknown"
     exp, total_r = summary["expectancy"], summary["total_r"]
     win_rate, pf = summary["win_rate"], summary["profit_factor"]
     n, wins = summary["n"], summary["wins"]
+    # Judged on derived numbers (total/n, wins/n), never the
+    # claimed expectancy/win-rate inside its consistency
+    # tolerance — 0.49R claimed as 0.50 earned TAKE. An absent
+    # PF means "no losing trade" ONLY when every trade won;
+    # a missing/negative/NaN PF beside losers is unknown, and
+    # unknown never earns.
+    derived_exp = total_r / n if summary_ok and n \
+        and total_r is not None else None
+    derived_wr = wins / n if summary_ok and n \
+        and wins is not None else None
     earns = bool(summary_ok and n and n >= 10
-                 and exp is not None and exp >= VERDICT_MIN_EXP
-                 and win_rate is not None
-                 and win_rate >= VERDICT_MIN_WIN_RATE
-                 and (pf is None or pf >= VERDICT_MIN_PF))
+                 and derived_exp is not None
+                 and derived_exp >= VERDICT_MIN_EXP
+                 and derived_wr is not None
+                 and derived_wr >= VERDICT_MIN_WIN_RATE
+                 and ((pf is None and wins == n)
+                      or (pf is not None and pf >= VERDICT_MIN_PF)))
     verdict = "TAKE" if model.get("verdict") == "TAKE" \
         and earns else "HOLD"
     if model.get("verdict") == "TAKE" and not earns:
@@ -1903,11 +2010,30 @@ def build_signal_web_page(model) -> str:
                 or all(a >= b for a, b in pairwise(_prices))):
             fib = []  # non-monotonic ladder is not a fib
     levels = _clean_levels(model.get("session_levels"))
+    if last_close is not None:
+        # A fib/level orders of magnitude from the traded price
+        # is corrupt, not analysis (axis-destroying lines).
+        fib = [f for f in fib
+               if last_close / 2 <= f["price"] <= last_close * 2]
+        levels = [lv for lv in levels
+                  if last_close / 2 <= lv["low"]
+                  and lv["high"] <= last_close * 2]
     r_seq_raw = model.get("r_sequence")
     r_sequence = [v for v in (_r_value(x) for x in
                               r_seq_raw[-5000:])
                   if v is not None] \
         if isinstance(r_seq_raw, (list, tuple)) else []
+    # The sparkline must be the summary's own trades: a forged
+    # sequence banked +100R fifty times beside a summary of
+    # zero finished trades.
+    if summary_ok and n is not None and n <= 5000 and (
+            len(r_sequence) != n or (
+                total_r is not None and abs(
+                    sum(r_sequence) - total_r)
+                > 0.01 * max(1, n)) or (
+                wins is not None and sum(
+                    1 for v in r_sequence if v > 0) != wins)):
+        r_sequence = []
     fib_note_text = _text(model.get("fib_note"), 256) \
         or "not measured"
     fib_note = ("Fib 0–1.2 " + html.escape(fib_note_text) if fib
@@ -1925,19 +2051,14 @@ def build_signal_web_page(model) -> str:
                "last_close": last_close},
         "fib": fib, "fib_note": fib_note_text,
         "session_levels": levels,
-        "expected_path": _bounded_copy(model.get("expected_path"))
-        if isinstance(model.get("expected_path"), dict) else None,
+        "expected_path": _clean_expected_path(
+            model.get("expected_path")),
         "charts": charts, "candidate_count": candidate_count,
         "reader": reader,
-        "evidence": _bounded_copy(model.get("evidence"))
-        if isinstance(model.get("evidence"), dict) else None,
+        "evidence": None,
         "coverage": coverage,
     }
     page_model = dict(embedded)
-    if isinstance(model.get("evidence"), dict):
-        page_model["evidence"] = embedded["evidence"]
-    else:
-        page_model.pop("evidence", None)
 
     def _ticker(value, digits=2):
         return "" if value is None else f"{value:.{digits}f}"
@@ -2003,6 +2124,76 @@ def build_signal_web_page(model) -> str:
                   _PAGE_TEMPLATE)
 
 
+_MAX_EXPORT_BYTES = 512 * 1024 * 1024
+
+
+def _export_csv(export_dir, tf):
+    """The newest regular export CSV for one timeframe, or None.
+
+    Glob order is filesystem order: the first match could be a
+    stale month presented as the current export. A symlinked or
+    FIFO match is refused outright — following it read whatever
+    it pointed at, and a FIFO blocked the build forever."""
+    try:
+        candidates = sorted(
+            Path(export_dir).glob(f"mt5-{tf}-*.csv"),
+            key=lambda q: q.name)
+    except Exception:  # noqa: BLE001 — junk export dir
+        return None
+    if not candidates:
+        return None
+    # The newest match or nothing: falling back to an older
+    # regular file when the newest is a link/FIFO would present
+    # a stale export as current.
+    path = candidates[-1]
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if _stat.S_ISREG(info.st_mode) \
+            and info.st_size <= _MAX_EXPORT_BYTES:
+        return path
+    return None
+
+
+def _read_export_csv(path):
+    return pd.read_csv(path, parse_dates=["time"],
+                       index_col="time", nrows=MAX_FRAME_ROWS)
+
+
+def _write_page(out_path, text: str):
+    """Write the page without following a planted link.
+
+    write_text follows symlinks (overwriting the target) and
+    blocks on a FIFO. An existing non-regular path is refused;
+    the write itself is temp-file + rename in the same
+    directory, so a crash never leaves a half page."""
+    out = Path(out_path)
+    try:
+        info = os.lstat(out)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise ValueError(f"bad output path: {exc}") from exc
+    if info is not None and not _stat.S_ISREG(info.st_mode):
+        raise ValueError("output path is not a regular file")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.parent / f".{out.name}.tmp-{os.getpid()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return out
+
+
 def load_export_frames(export_dir) -> dict:
     """TF -> closed bars from a gs-mt5-export directory.
 
@@ -2015,15 +2206,11 @@ def load_export_frames(export_dir) -> dict:
     and double-counts the boundary bar in scans."""
     frames = {}
     for tf in ("M5", "M15", "M30", "H1", "H4", "D1"):
-        path = Path(export_dir) / f"mt5-{tf}-20251201-20261211.csv"
-        if not path.exists():
-            path = next(Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
+        path = _export_csv(export_dir, tf)
         if path is None:
             continue
         try:
-            frame = pd.read_csv(path, parse_dates=["time"],
-                                index_col="time",
-                                nrows=MAX_FRAME_ROWS)
+            frame = _read_export_csv(path)
         except Exception:  # noqa: BLE001, S112 — corrupt export
             continue
         frames[tf] = frame[
@@ -2071,12 +2258,10 @@ def build_signal_web_from_export(export_dir, *, out_path,
     from ..live.reader_surface import measure_reader_on_frames, reader_surface_model
     reader_frames = dict(frames)
     for tf in ("H2", "M30", "M3", "M1"):
-        extra = next(Path(export_dir).glob(f"mt5-{tf}-*.csv"), None)
+        extra = _export_csv(export_dir, tf)
         if extra is not None and tf not in reader_frames:
             try:
-                reader_frames[tf] = pd.read_csv(
-                    extra, parse_dates=["time"], index_col="time",
-                    nrows=MAX_FRAME_ROWS)
+                reader_frames[tf] = _read_export_csv(extra)
             except Exception:  # noqa: BLE001, S110 — corrupt export
                 pass
     last = rows[-1] if rows else {}
@@ -2096,9 +2281,7 @@ def build_signal_web_from_export(export_dir, *, out_path,
     model = build_signal_web_model(frames=frames, candidates=rows,
                                    playbook=playbook,
                                    reader=reader_model)
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(build_signal_web_page(model), encoding="utf-8")
+    out = _write_page(out_path, build_signal_web_page(model))
     return out, model
 
 
