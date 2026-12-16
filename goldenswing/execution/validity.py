@@ -64,6 +64,8 @@ the setup is more likely dead than alive), not a fit.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from itertools import islice
 
@@ -98,9 +100,21 @@ WEIGHT_MAX = 4.0
 #: Online learning rate for outcome feedback.
 LEARN_LR = 0.03
 
-#: Force is log-odds for overwhelming facts (breach = -4);
-#: clamp so one corrupt reading cannot pin conviction forever.
+#: Force is log-odds for overwhelming facts (breach = -4),
+#: added directly — never scaled by the learned weight (a
+#: faded weight muted a breach to -0.2; a maxed weight
+#: quadrupled it).  Clamp so one corrupt reading cannot pin
+#: conviction forever.
 FORCE_MAX = 10.0
+
+#: Cap on one bar's total POSITIVE move (value accumulation
+#: + positive force).  Support stacking — fifty distinct
+#: names arguing +1 with force — arithmetically outvoted a
+#: breach force of -4 and kept an invalidated setup alive.
+#: At 1.5 a breach bar from the log-odds cap lands at
+#: 0.55*3 + 1.5 - 4 = -0.85: dead, same bar, always.
+#: Negative moves are uncapped: erosion is the safe side.
+POS_MOVE_MAX = 1.5
 
 #: Log-odds cap.  At the old +/-20 a forged/persisted state
 #: sat at conviction ~1.0 and a breach (force -4, value -1)
@@ -146,16 +160,44 @@ def _clean_text(v: str) -> str:
     return _clean_str(v)
 
 
+#: Cyrillic/Greek letters that imitate Latin producer names.
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "к": "k", "м": "m", "н": "h",
+    "т": "t", "в": "b", "α": "a", "ε": "e", "ι": "i",
+    "κ": "k", "μ": "u", "ν": "v", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "ω": "w", "β": "b",
+    "η": "n",
+})
+
+
 def _canonical_name(v) -> str:
     """One producer, one name: case/whitespace/separator
     variants are the same voice (" Age " argued with a
     learned weight; "Structure" + " structure " voted
-    twice).  Junk/overlong names are the single "unknown"
-    voice, never a fresh identity per forgery."""
+    twice).  Respellings are the same voice too: zero-width
+    and format characters are stripped, fullwidth folds via
+    NFKC, punctuation/underscore runs collapse ("age." and
+    "age\\u200b" argued with force as fresh producers), and
+    a non-ASCII name (homoglyph respelling of an ASCII
+    producer) is the single "unknown" voice.  Junk/overlong
+    names are "unknown", never a fresh identity per forgery.
+    Producer names are ASCII snake_case by contract."""
     if type(v) is not str:
         return "unknown"
-    name = "_".join(
-        _clean_text(v).strip().lower().replace("-", " ").split())
+    text = unicodedata.normalize("NFKC", _clean_text(v))
+    text = "".join(
+        c for c in text
+        if c.isspace()
+        or unicodedata.category(c) not in ("Cf", "Cc"))
+    # Homoglyph respellings fold to the Latin producer they
+    # imitate (Cyrillic/Greek lookalikes); any other
+    # non-ASCII name is the single "unknown" voice.
+    text = text.lower().translate(_CONFUSABLES)
+    if not text.isascii():
+        return "unknown"
+    name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
     if not name or len(name) > _MAX_NAME:
         return "unknown"
     return name
@@ -265,8 +307,10 @@ class Evidence:
 
     ``value`` in [-1, +1] (+ supports the setup).  ``force``
     is log-odds added directly for overwhelming facts; it is
-    still evidence — weighted, journaled, and learnable in
-    magnitude via the same weight — never a rule branch.
+    still evidence — journaled and learnable via the same
+    weight — never a rule branch.  Force itself is log-odds
+    added directly, unweighted: a learned weight must never
+    mute an overwhelming fact.
     """
 
     name: str
@@ -462,7 +506,13 @@ class EvidenceWeights:
             ev = _sound_evidence(item)
             if ev.name == "age":
                 continue  # time never learns a voice
-            by_name.setdefault(ev.name, []).append(ev.value)
+            # The signed argument is value+force: learning
+            # from value alone funded a voice whose force
+            # argued kill (value +1, force -10 gained weight
+            # on a valid outcome), and force-only facts
+            # (value 0, force -4) never learned at all.
+            by_name.setdefault(ev.name, []).append(
+                max(-1.0, min(1.0, ev.value + ev.force)))
         if not by_name or all(
                 v == 0.0 for values in by_name.values()
                 for v in values):
@@ -533,6 +583,35 @@ class EvidenceWeights:
         return cls(weights=w,
                    outcomes=_count(d.get("outcomes")) or 0)
 
+def _copy_evidence(ev) -> Evidence:
+    """A fresh Evidence with the sound fields: state/verdict
+    must not alias the caller's object, which can be forged
+    after the judgment (object.__setattr__ value/force)."""
+    sound = _sound_evidence(ev)
+    return Evidence(sound.name, sound.value, sound.detail,
+                    sound.force)
+
+
+def _copy_plain(v, depth: int = 0):
+    """Bounded deep copy of plain journal data: nested
+    history dicts were shallow-copied, so mutating the
+    caller's nested mover rewrote the state's history."""
+    if depth > 6:
+        return None
+    if isinstance(v, dict):
+        return {k: _copy_plain(val, depth + 1)
+                for k, val in islice(v.items(), 64)
+                if type(k) is str}
+    if isinstance(v, (list, tuple)):
+        return [_copy_plain(x, depth + 1)
+                for x in islice(v, 200)]
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if type(v) is float:
+        return v if math.isfinite(v) else None
+    return None
+
+
 @dataclass
 class ValidityState:
     """One setup's living conviction.
@@ -561,14 +640,14 @@ class ValidityState:
         # Copies, never aliases: mutating the caller's list
         # or mover/history dicts must not rewrite the state.
         self.last_evidence = (
-            [_sound_evidence(e)
+            [_copy_evidence(e)
              for e in self.last_evidence[:_MAX_EVIDENCE]
              if isinstance(e, Evidence)]
             if isinstance(self.last_evidence, (list, tuple))
             else [])
         self.last_movers = _sound_movers(self.last_movers)
         self.history = (
-            [dict(h) for h in self.history[-200:]
+            [_copy_plain(h) for h in self.history[-200:]
              if isinstance(h, dict)]
             if isinstance(self.history, (list, tuple)) else [])
 
@@ -603,6 +682,38 @@ class ValidityState:
         if s is None or not 0.0 < s <= 100.0:
             return cls()
         return cls(prior=min(0.9, max(0.4, s / 100.0)))
+
+    @classmethod
+    def from_dict(cls, d) -> ValidityState:
+        """Restore a persisted record, fail-closed.
+
+        The record's own conviction/alive are part of the
+        record: flipping only ``log_odds`` on a dead record
+        must not resurrect it.  The restored log-odds is
+        capped by every recorded reading (the lower reading
+        wins); junk restores to the plain prior, never an
+        extreme.  Legacy records carrying only
+        prior/log_odds/bars_judged restore as before."""
+        if not isinstance(d, dict):
+            return cls()
+        state = cls(
+            prior=_prior(d.get("prior")),
+            log_odds=_fin(d.get("log_odds")),
+            bars_judged=_count(d.get("bars_judged")) or 0,
+            last_movers=d.get("movers")
+            if isinstance(d.get("movers"), (list, tuple))
+            else d.get("last_movers"))
+        caps = []
+        if d.get("alive") is False:
+            caps.append(_logit(KILL_CONVICTION) - 0.01)
+        conv = _fin(d.get("conviction"))
+        if conv is not None and 0.0 <= conv <= 1.0:
+            # +0.001: to_dict rounds conviction to 4dp; the
+            # honest round-trip must not erode itself.
+            caps.append(_logit(min(0.95, conv + 0.001)))
+        if caps:
+            state.log_odds = min(state.log_odds, min(caps))
+        return state
 
     def to_dict(self) -> dict:
         # Stored fields via unbound reads: a subclass
@@ -665,7 +776,7 @@ class Verdict:
         self.alive = self.conviction >= KILL_CONVICTION
         self.movers = _sound_movers(self.movers)
         self.evidence = (
-            [_sound_evidence(e)
+            [_copy_evidence(e)
              for e in islice(self.evidence, _MAX_EVIDENCE)
              if isinstance(e, Evidence)]
             if isinstance(self.evidence, (list, tuple)) else [])
@@ -760,7 +871,8 @@ def rejudge(state: ValidityState, evidence: list,
         for name, evs in by_name.items()]
     total_w = 0.0
     weighted = 0.0
-    force = 0.0
+    force_pos = 0.0
+    force_neg = 0.0
     movers = []
     for ev in evidence:
         # Unbound: a subclass weight() returning 0 for kill
@@ -769,8 +881,14 @@ def rejudge(state: ValidityState, evidence: list,
         contrib = w * float(ev.value)
         total_w += w
         weighted += contrib
-        f = w * float(ev.force)
-        force += f
+        # Force is log-odds added directly, unweighted: a
+        # learned weight faded to 0.05 muted a breach to
+        # -0.2 and the setup survived its invalidation.
+        f = float(ev.force)
+        if f > 0:
+            force_pos += f
+        else:
+            force_neg += f
         movers.append({
             "name": ev.name, "value": round(float(ev.value), 3),
             "weight": round(w, 3),
@@ -781,8 +899,14 @@ def rejudge(state: ValidityState, evidence: list,
     fields = state.__dict__ if isinstance(
         state.__dict__, dict) else {}
     pre_lo = ValidityState._log_odds(state)
+    # One bar's positive move is capped (POS_MOVE_MAX):
+    # support stacking cannot outvote a breach force.
+    # Negative moves stay uncapped — erosion is fail-closed.
+    move = GAIN * accum
+    pos_move = min(POS_MOVE_MAX, max(move, 0.0) + force_pos)
+    neg_move = min(move, 0.0) + force_neg
     new_lo = max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, (
-        DECAY * pre_lo + GAIN * accum + force)))
+        DECAY * pre_lo + pos_move + neg_move)))
     if _sigmoid(pre_lo) < KILL_CONVICTION:
         # Dead is terminal for the state: neutral decay
         # toward 0.5 (or a supportive bar after the caller
@@ -795,7 +919,9 @@ def rejudge(state: ValidityState, evidence: list,
     object.__setattr__(
         state, "bars_judged",
         min(10 ** 9, (_count(fields.get("bars_judged")) or 0) + 1))
-    object.__setattr__(state, "last_evidence", list(evidence))
+    object.__setattr__(
+        state, "last_evidence",
+        [_copy_evidence(e) for e in evidence])
     movers.sort(key=lambda m: -abs(m["contribution"]))
     # Copies: mutating the verdict's movers must not rewrite
     # the state's journaled movers (and vice versa).
@@ -812,13 +938,13 @@ def rejudge(state: ValidityState, evidence: list,
         # A list subclass that raises on append (or junk)
         # cannot crash the judgment after conviction moved.
         try:
-            history = [dict(h) for h in islice(
+            history = [_copy_plain(h) for h in islice(
                 history, 200) if isinstance(h, dict)] \
                 if isinstance(history, (list, tuple)) else []
         except Exception:  # noqa: BLE001 — unreadable history
             history = []
     elif len(history) > 199:
-        history = [dict(h) if isinstance(h, dict) else h
+        history = [_copy_plain(h) if isinstance(h, dict) else h
                    for h in history[-199:]]
     object.__setattr__(state, "history", history)
     history.append({
@@ -860,23 +986,52 @@ def register_producer(fn):
     return fn
 
 
+def _copy_ctx_value(v, depth: int = 0):
+    """Copy one context value for a producer snapshot.
+
+    Containers, Evidence and array-likes are copied: a
+    vandal producer appended a force-kill to the shared
+    ``extra`` list (injected into the gather), rewrote the
+    caller's zone list, and mutated the caller's numpy
+    frame in place for later producers."""
+    if isinstance(v, Evidence):
+        return _copy_evidence(v)
+    if depth > 4:
+        return v
+    if isinstance(v, dict):
+        try:
+            return {k: _copy_ctx_value(val, depth + 1)
+                    for k, val in v.items()}
+        except Exception:  # noqa: BLE001 — unreadable dict
+            return {}
+    if isinstance(v, (list, tuple)):
+        if len(v) > _MAX_BARS:
+            # Never truncate: a frame list cut to its first
+            # bars is stale evidence read as current.  The
+            # container copy still breaks append/mutation of
+            # the list itself; _arr abstains past the cap.
+            return list(v) if isinstance(v, list) else tuple(v)
+        copied = [_copy_ctx_value(x, depth + 1) for x in v]
+        return copied if isinstance(v, list) else tuple(copied)
+    if isinstance(v, (set, frozenset)):
+        return type(v)(v)
+    # Array-like (numpy frame columns): copy so in-place
+    # writes cannot reach the caller or later producers.
+    if hasattr(v, "shape") and callable(
+            getattr(v, "copy", None)):
+        try:
+            return v.copy()
+        except Exception:  # noqa: BLE001 — read as-is
+            return v
+    return v
+
+
 def _ctx_snapshot(ctx: dict) -> dict:
-    """Per-producer context copy: nested frames are copied
-    too, so a producer cannot rewrite the bars/direction a
-    later producer reads."""
-    snap = dict(ctx)
-    frames = snap.get("frames")
-    if isinstance(frames, dict):
-        copied = {}
-        for tf, frame in islice(frames.items(), 32):
-            if isinstance(frame, dict):
-                copied[tf] = {
-                    k: (list(v) if isinstance(v, list) else v)
-                    for k, v in islice(frame.items(), 16)}
-            else:
-                copied[tf] = frame
-        snap["frames"] = copied
-    return snap
+    """Per-producer context copy: every container value is
+    copied, so a producer cannot rewrite the bars,
+    direction, zone or extra readings a later producer (or
+    the caller) reads."""
+    return {k: _copy_ctx_value(v) for k, v in ctx.items()}
 
 
 def producers() -> list:
@@ -1015,6 +1170,13 @@ def _entry_arrays(ctx: dict, *, fallback: bool):
     if not frame and fallback:
         frame = frames.get("H1")
     return _frame_arrays(frame)
+
+
+def _entry_last_close(ctx: dict):
+    """Entry clock's last closed bar close, or None."""
+    arrays = _entry_arrays(ctx, fallback=False)
+    closes = arrays.get("close") if arrays else None
+    return closes[-1] if closes else None
 
 
 def _kind(ctx: dict):
@@ -1177,7 +1339,16 @@ def _invalidation_breach(ctx: dict):
     level = _pos(ctx.get("level"))
     if level is not None and (level - inv) * d <= 0:
         return None  # invalidation not on the loss side
-    through = (inv - price) * d  # >0 = breached
+    # Worst close wins: the entry frame's last closed bar
+    # is a close fact too — an intact (stale/recovered)
+    # price read must not mask a close through invalidation
+    # already on the entry clock.
+    closes = [price]
+    frame_close = _entry_last_close(ctx)
+    if frame_close is not None:
+        closes.append(frame_close)
+    worst = min(closes) if d > 0 else max(closes)
+    through = (inv - worst) * d  # >0 = breached
     if through > 0:
         # A close through invalidation is a fact, not a
         # scale read: corrupt/absent ATR must not suppress
@@ -1185,7 +1356,7 @@ def _invalidation_breach(ctx: dict):
         # own invalidation whenever ATR was junk).
         return Evidence(
             "invalidation_breach", -1.0,
-            f"close {price:.2f} through invalidation "
+            f"close {worst:.2f} through invalidation "
             f"{inv:.2f}",
             force=-4.0)
     # Not breached: the wick/intact reads are ATR-graded,
@@ -1249,7 +1420,15 @@ def _level_integrity(ctx: dict):
     if atr is None:
         return None
     far = bottom if d > 0 else top
-    through = (far - price) * d
+    # Worst close wins, as in _invalidation_breach: a frame
+    # close through the far edge is not masked by price
+    # respecting the zone on a stale read.
+    closes = [price]
+    frame_close = _entry_last_close(ctx)
+    if frame_close is not None:
+        closes.append(frame_close)
+    worst = min(closes) if d > 0 else max(closes)
+    through = (far - worst) * d
     if through > 0:
         # Graded by depth: a close a hair beyond the far
         # edge is weak evidence, not a force kill — force
@@ -1258,7 +1437,7 @@ def _level_integrity(ctx: dict):
         val = -min(1.0, 0.1 + depth)
         return Evidence(
             "level_integrity", val,
-            f"close {price:.2f} through zone far edge "
+            f"close {worst:.2f} through zone far edge "
             f"{far:.2f} by {depth:.2f} ATR",
             force=-2.0 * min(1.0, depth))
     inside = bottom <= price <= top

@@ -149,22 +149,20 @@ def test_flat_table_never_applies_measured_values():
 # ------------------------------------------------------- calibrated branch
 
 def test_calibrated_branch_applies_measured_bin_when_gate_passes():
-    # Flip the gate flag in-test only (restored after) to pin the
-    # branch the shipped gate-failed tables never take.
+    # Risk5c: flipping the gate flag at runtime must NOT
+    # apply a gate-failed table — the shipped tables are
+    # anchored at import and a mutated table is no
+    # measurement (self-certifying forgery).  The live
+    # calibrated branch is pinned by the inversion test
+    # below, whose gate passed in the shipped table.
     table = MEASURED_TABLES["qm_m15"]
     old = table["gate_passed"]
     table["gate_passed"] = True
     try:
         r = calibrated_conviction("qm_m15", 32.65, mode="calibrated")
         assert r is not None
-        assert r.bin_label == "Q1"
-        assert r.conviction == pytest.approx(0.4679)
-        assert r.multiplier == pytest.approx(0.8126)
-        assert r.n == 25
-        r2 = calibrated_conviction("qm_m15", 49.46, mode="calibrated")
-        assert r2.bin_label == "Q4"
-        assert r2.conviction == pytest.approx(0.6079)
-        assert r2.multiplier == pytest.approx(1.0558)
+        assert r.multiplier == 1.0
+        assert r.conviction == pytest.approx(0.3265)
     finally:
         table["gate_passed"] = old
 
@@ -191,18 +189,17 @@ def test_inversion_gate_passed_table_is_live_in_calibrated_mode():
 
 
 def test_calibrated_branch_small_bin_is_uncalibrated():
-    # levels_qm Q1 has n=6 < 20: even with the gate flipped, the
-    # bin falls back to the strategy overall win rate.
+    # levels_qm Q1 has n=6 < 20 and its gate failed: flipping
+    # the flag at runtime applies nothing (risk5c anchor);
+    # the fixed passthrough stands.
     table = MEASURED_TABLES["levels_qm"]
     old = table["gate_passed"]
     table["gate_passed"] = True
     try:
         r = calibrated_conviction("levels_qm", 34.24, mode="calibrated")
         assert r is not None
-        assert r.bin_label == "Q1"
-        assert r.conviction == pytest.approx(0.6957)
+        assert r.conviction == pytest.approx(0.3424)
         assert r.multiplier == 1.0
-        assert "uncalibrated" in r.status
     finally:
         table["gate_passed"] = old
 

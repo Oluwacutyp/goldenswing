@@ -323,10 +323,10 @@ def test_conviction_aggregates_must_be_consistent(monkeypatch):
         )
     }
     monkeypatch.setattr(C, "CALIBRATION", forged)
-    result = C.conviction_for("order_block", "asian", "d1_up")
-    assert result is not None
-    assert result["source"] == "overall"
-    assert result["n"] == 173
+    # Risk5c: a runtime-forged table is no measurement at
+    # all (import anchor), not a fallback to its overall.
+    assert C.conviction_for(
+        "order_block", "asian", "d1_up") is None
 
 
 def test_calibrated_table_multiplier_must_match_conviction(

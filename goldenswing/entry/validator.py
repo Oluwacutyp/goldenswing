@@ -13,6 +13,7 @@ is noise. The two together are a trade.
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -33,24 +34,68 @@ class CandleValidation:
     strength: float       # 0.0-1.0, how clean the validation is
     detail: str = ""
 
+    def __post_init__(self):
+        # Forged result (risk5b): valid="false"/1 read truthy at
+        # consumers and strength 9/True/inf rested a limit in
+        # choose_entry_type.  A pass is exact-True with a named
+        # pattern and a strict strength in (0, 1]; anything else
+        # is no validation.
+        strength = _strict_num(self.strength)
+        if self.valid is not True or not isinstance(self.pattern, str) \
+                or not self.pattern or self.pattern == "none" \
+                or strength is None or not 0 < strength <= 1:
+            self.valid = False
+            self.pattern = "none"
+            self.strength = 0.0
+        else:
+            self.strength = strength
+        if not isinstance(self.detail, str):
+            self.detail = ""
+        self.detail = self.detail[:500]
+
+
+# Price envelope (risk5b, executor/geometry shape): ratio
+# arithmetic alone validated 1e308 and 1e-9 candles.
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+
+
+def _strict_num(value) -> float | None:
+    """Finite real number or None.  Bool is not a price, a numeric
+    string / Decimal is a corrupt shape, and a hostile __float__
+    is never invoked (geometry_floor shape)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
+        return None
+    try:
+        out = float(value)
+    except Exception:  # noqa: BLE001 - hostile __float__
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _price(value) -> float | None:
+    out = _strict_num(value)
+    return out if out is not None \
+        and _PRICE_MIN <= out <= _PRICE_MAX else None
+
 
 def _valid_bar(o, h, l, c) -> bool:
-    """Finite, positive, geometrically possible OHLC."""
-    try:
-        o, h, l, c = float(o), float(h), float(l), float(c)
-    except (TypeError, ValueError):
+    """Finite, in-envelope, geometrically possible OHLC."""
+    vals = [_price(v) for v in (o, h, l, c)]
+    if any(v is None for v in vals):
         return False
-    return (all(math.isfinite(v) and v > 0 for v in (o, h, l, c))
-            and h >= max(o, c) and l <= min(o, c))
+    o, h, l, c = vals
+    return h >= max(o, c) and l <= min(o, c)
 
 
 def _valid_level_atr(level, atr) -> bool:
-    try:
-        level, atr = float(level), float(atr)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(level) and level > 0 \
-        and math.isfinite(atr) and atr > 0
+    level_f, atr_f = _price(level), _strict_num(atr)
+    # Epsilon ATR (1e-12) made any wiggle 1e10 ATR at strength
+    # 1.0; ATR beyond the price itself is corrupt (chase-gate
+    # rule) and close_back's fixed strength validated on it.
+    return level_f is not None and atr_f is not None \
+        and level_f * 1e-5 < atr_f <= level_f
 
 
 def validate_bearish_rejection(open_: float, high: float, low: float,
@@ -68,6 +113,9 @@ def validate_bearish_rejection(open_: float, high: float, low: float,
         return CandleValidation(False, "none", 0.0, "no ATR")
     if not _valid_bar(open_, high, low, close):
         return CandleValidation(False, "none", 0.0, "corrupt bar")
+    open_, high, low, close, level, atr = (
+        float(open_), float(high), float(low), float(close),
+        float(level), float(atr))
 
     body = abs(close - open_)
     upper_wick = high - max(open_, close)
@@ -108,6 +156,9 @@ def validate_bullish_rejection(open_: float, high: float, low: float,
         return CandleValidation(False, "none", 0.0, "no ATR")
     if not _valid_bar(open_, high, low, close):
         return CandleValidation(False, "none", 0.0, "corrupt bar")
+    open_, high, low, close, level, atr = (
+        float(open_), float(high), float(low), float(close),
+        float(level), float(atr))
 
     body = abs(close - open_)
     lower_wick = min(open_, close) - low
@@ -147,15 +198,21 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
     patient_kinds = {"sr_flip", "ob_retest", "liquidity_retest"}
     aggressive_kinds = {"breakout", "turtle_soup", "v_reversal"}
 
-    if setup_kind in patient_kinds:
-        return EntryType.LIMIT_AT_ZONE
-    if setup_kind in aggressive_kinds:
-        return EntryType.MARKET_ON_CONFIRM
-    # default: strong validation -> limit, weak -> market
-    strength = validation.strength
-    if isinstance(strength, (int, float)) \
-            and math.isfinite(strength) and strength >= 0.7:
-        return EntryType.LIMIT_AT_ZONE
+    if isinstance(setup_kind, str):
+        if setup_kind in patient_kinds:
+            return EntryType.LIMIT_AT_ZONE
+        if setup_kind in aggressive_kinds:
+            return EntryType.MARKET_ON_CONFIRM
+    # default: strong validation -> limit, weak -> market.  Only a
+    # real, re-validated pass rests a limit: invalid/foreign/forged
+    # validation (bool/over-range strength, valid=False at 0.9)
+    # never does, and never raises (risk5b).
+    if isinstance(validation, CandleValidation):
+        checked = CandleValidation(validation.valid,
+                                   validation.pattern,
+                                   validation.strength)
+        if checked.valid is True and checked.strength >= 0.7:
+            return EntryType.LIMIT_AT_ZONE
     return EntryType.MARKET_ON_CONFIRM
 
 
@@ -279,6 +336,34 @@ class POIConfirmation:
     detail: str = ""
     shapes: list = field(default_factory=list)  # ALL confirmed shapes
     bar_indices: dict = field(default_factory=dict)  # shape -> bar label
+
+    def __post_init__(self):
+        # Forged result (risk5b): confirmed="false" read truthy at
+        # the trigger, junk shapes rode the record, and the
+        # caller's list/dict aliased into the verdict (later
+        # mutation rewrote it).  A pass is exact-True with a
+        # canonical shape; containers are copied and whitelisted.
+        if not isinstance(self.detail, str):
+            self.detail = ""
+        self.detail = self.detail[:500]
+        if self.confirmed is not True \
+                or self.shape not in SHAPE_PRIORITY:
+            self.confirmed = False
+            self.shape = "none"
+            self.bar_index = None
+            self.shapes = []
+            self.bar_indices = {}
+            return
+        seen: list = []
+        if isinstance(self.shapes, (list, tuple)):
+            for shape in self.shapes:
+                if shape in SHAPE_PRIORITY and shape not in seen:
+                    seen.append(shape)
+        self.shapes = seen
+        self.bar_indices = {
+            k: v for k, v in self.bar_indices.items()
+            if k in SHAPE_PRIORITY} \
+            if isinstance(self.bar_indices, dict) else {}
 
 
 def _atr14(high, low, close, i: int, n: int = ATR_N) -> float:
@@ -728,6 +813,12 @@ def _extract_arrays(df):
         if not all(col in cols
                    for col in ("open", "high", "low", "close")):
             return None
+        # Numeric-string / bool columns coerce silently through
+        # to_numpy(dtype=float) — a corrupt shape, not producer
+        # bars (risk5b).  Only real int/float dtypes are bars.
+        if any(getattr(df[col].dtype, "kind", "") not in "fiu"
+               for col in ("open", "high", "low", "close")):
+            return None
         o = df["open"].to_numpy(dtype=float)
         h = df["high"].to_numpy(dtype=float)
         l = df["low"].to_numpy(dtype=float)
@@ -754,28 +845,37 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     ``frame``.  Never raises on data (NaN / empty) — only on a bad
     contract (bad direction, inverted band).
     """
-    if isinstance(direction, bool) or direction not in (1, -1):
+    if isinstance(direction, bool) \
+            or not isinstance(direction, numbers.Real) \
+            or direction not in (1, -1):
         raise ValueError(f"direction must be +1/-1, got {direction!r}")
-    if not (isinstance(poi_bottom, (int, float))
-            and isinstance(poi_top, (int, float))
-            and math.isfinite(poi_bottom)
-            and math.isfinite(poi_top)
-            and poi_bottom > 0 and poi_top > 0):
+    direction = int(direction)
+    poi_bottom, poi_top = _price(poi_bottom), _price(poi_top)
+    if poi_bottom is None or poi_top is None:
         # A corrupt zone never confirms — and never crashes the
-        # live trigger that handed it over.
+        # live trigger that handed it over.  Bool/huge/epsilon
+        # bands are corrupt, not a zone (risk5b).
         return POIConfirmation(False, "none", None,
                                "degenerate POI band",
                                shapes=[], bar_indices={})
     if poi_bottom > poi_top:
         raise ValueError(
             f"inverted POI band: bottom {poi_bottom} > top {poi_top}")
-    if frame is None or len(frame) == 0:
+    try:
+        frame_len = len(frame) if frame is not None else 0
+    except Exception:  # noqa: BLE001 - hostile frame
+        frame_len = 0
+    if frame_len == 0:
         return POIConfirmation(False, "none", None, "no bars")
     f_arrays = _extract_arrays(frame)
     if f_arrays is None:
         return POIConfirmation(False, "none", None, "no OHLC columns")
     ctx_arrays = f_arrays
-    if context is not None and len(context):
+    try:
+        context_len = len(context) if context is not None else 0
+    except Exception:  # noqa: BLE001 - hostile context
+        context_len = 0
+    if context_len:
         extracted = _extract_arrays(context)
         if extracted is not None:
             ctx_arrays = extracted
@@ -788,8 +888,13 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
                        if lab in frame_labels]
     if not frame_positions and len(labels) and len(clabels):
         # Fall back to time-range overlap when labels do not align.
-        frame_positions = [p for p, lab in enumerate(clabels)
-                           if labels[0] <= lab <= labels[-1]]
+        # Incomparable label types are corrupt data, not a crash
+        # in the live trigger (risk5b).
+        try:
+            frame_positions = [p for p, lab in enumerate(clabels)
+                               if labels[0] <= lab <= labels[-1]]
+        except Exception:  # noqa: BLE001 - incomparable labels
+            frame_positions = []
     lookback = _lookback_hits(co, ch, cl, cc, cv, clabels,
                               frame_positions, direction,
                               poi_bottom, poi_top)

@@ -1731,10 +1731,14 @@ class ThesisKeeper:
         thesis = self.active
         if thesis is None:
             return None
-        state = ValidityState(
-            prior=thesis.get("conviction_prior"),
-            log_odds=thesis.get("conviction_log_odds"),
-            bars_judged=thesis.get("conviction_cycles"))
+        # from_dict: the recorded conviction caps the
+        # restored log-odds — a dead thesis record with a
+        # flipped log_odds must not resurrect.
+        state = ValidityState.from_dict({
+            "prior": thesis.get("conviction_prior"),
+            "log_odds": thesis.get("conviction_log_odds"),
+            "bars_judged": thesis.get("conviction_cycles"),
+            "conviction": thesis.get("conviction")})
         probs = _scenario_probs(assessment)
         scenario = thesis["scenario"]
         p_now = float(probs.get(scenario) or 0.0)

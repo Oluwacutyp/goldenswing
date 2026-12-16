@@ -72,6 +72,29 @@ def _locked(fn):
     return wrapper
 
 
+def _snapshotted(fn):
+    """One sanitized config governs a whole guard operation.
+
+    Every leg re-read ``cfg.sanitized()`` (risk5a): a config
+    mutated mid-check — or a forged sanitized() alternating
+    answers — combined the weakest of each leg in a single
+    verdict (a 99% drawdown limit for the latch leg, a 100
+    position cap for the cap leg).  The outermost snapshotted
+    call fixes the config; nested calls (check -> note_equity)
+    share it.  All snapshotted methods hold the instance lock,
+    so the shared snapshot cannot leak across threads."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        if self._active_cfg is not None:
+            return fn(self, *args, **kwargs)
+        self._active_cfg = self._cfg_fresh()
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._active_cfg = None
+    return wrapper
+
+
 def _finite_num(v) -> bool:
     try:
         return isinstance(v, (int, float)) \
@@ -82,14 +105,27 @@ def _finite_num(v) -> bool:
 
 def _count_value(v):
     """Exact non-negative count or None: bool/str/NaN/fractional
-    counts are unreadable book state, never truncated into one."""
+    counts are unreadable book state, never truncated into one.
+
+    The stored value is read ONCE, bypassing subclass
+    ``__int__``/``__float__`` overrides (risk5a): an int/float
+    subclass whose ``__int__`` answered 0 to the validation call
+    and -100 to the conversion call produced a negative count
+    that slipped under max_positions and the unstopped refusal.
+    Counts clamp at 1e9: a persisted 1e308 streak converted to a
+    309-digit int that bloated every halt reason, while the
+    clamp keeps every fail-closed comparison (streak latch,
+    position cap) exactly as binding."""
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
-        return int(v) if int(v) >= 0 else None
-    if isinstance(v, float) and math.isfinite(v) and v >= 0 \
-            and v == int(v):
-        return int(v)
+        plain = int.__int__(v)
+        return min(plain, 10 ** 9) if plain >= 0 else None
+    if isinstance(v, float):
+        plain = float.__float__(v)
+        if math.isfinite(plain) and plain >= 0 \
+                and plain == int(plain):
+            return min(int(plain), 10 ** 9)
     return None
 
 
@@ -436,6 +472,9 @@ class RiskGuards:
         self._today_fn = today_fn or trading_day
         self.clock_error: str | None = None
         self.load_error: str | None = None
+        self.save_error: str | None = None
+        self._save_failures = 0
+        self._active_cfg: RiskConfig | None = None
         self.legacy_halt_voided: str | None = None
         self._lock = threading.RLock()
         self._state = self._load()
@@ -462,20 +501,34 @@ class RiskGuards:
             if day is not None:
                 return day
         elif isinstance(today, date):
-            return today
+            # Plain date (risk5a): a date subclass with lying
+            # comparisons/isoformat must not steer the roll.
+            try:
+                return date(today.year, today.month, today.day)
+            except Exception as exc:  # noqa: BLE001 - lying attrs
+                self.clock_error = (f"today_fn date unreadable "
+                                    f"({exc}); wall clock used")
         if self.clock_error is None:
             self.clock_error = (f"today_fn returned "
                                 f"{type(today).__name__}; wall clock used")
         return trading_day() or datetime.now(timezone.utc).date()
 
-    def _cfg(self) -> RiskConfig:
+    def _cfg_fresh(self) -> RiskConfig:
         # cfg replaced with None/junk after construction (or a
         # field deleted) must never crash the order path: the
         # calibrated defaults bind (risk4).
         try:
-            return self.cfg.sanitized()
+            cfg = self.cfg.sanitized()
         except Exception:  # noqa: BLE001 - unreadable config
             return RiskConfig()
+        # A sanitized() returning junk (forged config object)
+        # binds the defaults, never a crash on attribute read.
+        return cfg if isinstance(cfg, RiskConfig) else RiskConfig()
+
+    def _cfg(self) -> RiskConfig:
+        if self._active_cfg is not None:
+            return self._active_cfg
+        return self._cfg_fresh()
 
     def _latch(self, reasons: list, causes: list) -> None:
         """Latch a halt, MERGING causes into an existing halt.
@@ -631,11 +684,14 @@ class RiskGuards:
             state["peak_drawdown_pct"] = 0.0
             invalid.append("peak_drawdown_pct")
         _num("last_equity", positive=True)
+        # Display strings cap at load (risk5a): a forged 2MB
+        # halt_reason bloated every status/halt_detail render.
         if isinstance(raw.get("halt_cleared_note"), str):
-            state["halt_cleared_note"] = raw["halt_cleared_note"]
+            state["halt_cleared_note"] = \
+                raw["halt_cleared_note"][:2000]
         if isinstance(raw.get("anchor_corrected_note"), str):
             state["anchor_corrected_note"] = \
-                raw["anchor_corrected_note"]
+                raw["anchor_corrected_note"][:2000]
         _num("day_realized")
         _num("week_realized")
         for key in ("day_pnl_unknown", "week_pnl_unknown",
@@ -656,7 +712,7 @@ class RiskGuards:
                     "halt flag unreadable at load — fail closed")
         if "halt_reason" in raw:
             if isinstance(raw["halt_reason"], str):
-                state["halt_reason"] = raw["halt_reason"]
+                state["halt_reason"] = raw["halt_reason"][:2000]
             else:
                 invalid.append("halt_reason")
         if "halt_causes" in raw:
@@ -701,8 +757,54 @@ class RiskGuards:
                 f"defaults): {', '.join(sorted(set(invalid)))}")
         return state
 
-    def _save(self) -> None:
-        atomic_write_json(self.state_path, self._state, indent=1)
+    def _save(self) -> bool:
+        """Persist state; a failed save never crashes the order
+        path (risk5a — a dead disk / directory at the state path
+        raised out of check_new_trade before the latch even
+        landed in memory).  In-memory state stays authoritative
+        for this process, the failure is named on save_error,
+        and check_new_trade refuses new risk while persistence
+        is broken: an unpersisted anchor/halt is not a guard."""
+        try:
+            atomic_write_json(self.state_path, self._state,
+                              indent=1)
+        except Exception as exc:  # noqa: BLE001 - dead disk
+            self._save_failures += 1
+            self.save_error = (f"risk state save failed ({exc}); "
+                               "halt/anchor not durable")
+            return False
+        self.save_error = None
+        return True
+
+    def _guard_anchorless_halt(self) -> None:
+        """A latched drawdown halt with no trustworthy day
+        anchor fails closed until a human resets it (risk5a).
+
+        The anchor missing/corrupt in the file (or wiped by an
+        invalid/future stored day) left day_start_balance None
+        beside a latched halt: the first balance/equity read
+        anchored the day at the depressed value, drawdown read
+        0%, and the recovery-clear fired — new risk allowed
+        inside a -20% day.  Adding the state_corrupt cause
+        keeps the latch through any recovery read (recovery
+        removes only the drawdown cause); reset_halt is the
+        human exit.  A genuine yesterday roll clears the
+        drawdown halt before this guard runs, so yesterday's
+        halt still never halts today."""
+        st = self._state
+        causes = list(st.get("halt_causes") or [])
+        anchor = st.get("day_start_balance")
+        if st["halted"] and "drawdown" in causes \
+                and "state_corrupt" not in causes \
+                and not (_finite_num(anchor)
+                         and float(anchor) > 0):
+            st["halt_causes"] = causes + ["state_corrupt"]
+            note = ("day anchor missing at load — recovery "
+                    "cannot clear this halt, human reset "
+                    "required")
+            st["halt_reason"] = (
+                f"{st['halt_reason']}; {note}"
+                if st.get("halt_reason") else note)[:2000]
 
     def _roll_periods(self) -> None:
         today = self._today()
@@ -712,12 +814,16 @@ class RiskGuards:
             stored_date = date.fromisoformat(stored_day)
         except (TypeError, ValueError):
             stored_date = None
-        # Roll FORWARD only: a future-dated state file (clock
-        # skew, restored backup) previously "rolled back" to
-        # today, clearing a latched drawdown halt and resetting
-        # the day anchor.  An unparseable stored day resets the
-        # day facts but never clears a halt on its own.
-        if stored_date is None or stored_date < today:
+        # A future-dated state file (clock skew, restored
+        # backup) must not govern today (risk5a): its anchor
+        # masked a real -20% day, and a tiny future anchor read
+        # as a recovery that cleared a latched halt.  Future /
+        # unparseable stored days reset the day facts to today
+        # but NEVER clear a halt — only a genuine past-day roll
+        # clears the day-bound drawdown halt (below), and the
+        # anchorless-halt guard then keeps a reset-anchor halt
+        # latched until a human resets it.
+        if stored_date is None or stored_date != today:
             self._state.update(day=_day_key(today), day_start_balance=None,
                                day_realized=0.0, day_pnl_unknown=0,
                                peak_drawdown_pct=0.0,
@@ -733,7 +839,8 @@ class RiskGuards:
             # "consecutive_losses" is NOT day-bound and keeps
             # latching until a human resets it.
             causes = self._state.get("halt_causes") or []
-            if stored_date is not None and self._state["halted"] \
+            if stored_date is not None and stored_date < today \
+                    and self._state["halted"] \
                     and causes and all(
                         c == "drawdown" for c in causes):
                 self._state.update(halted=False, halt_reason="",
@@ -741,11 +848,19 @@ class RiskGuards:
             changed = True
         stored_week = self._state["week"]
         week_ok = len(stored_week) == 8 and stored_week[4:6] == "-W" \
-            and stored_week[:4].isdigit() and stored_week[6:].isdigit()
-        if not week_ok or stored_week < _week_key(today):
+            and stored_week[:4].isdigit() \
+            and stored_week[6:].isdigit() \
+            and 1 <= int(stored_week[6:]) <= 53
+        if not week_ok or stored_week != _week_key(today):
             self._state.update(week=_week_key(today),
                                week_start_balance=None, week_realized=0.0,
                                week_pnl_unknown=0)
+            changed = True
+        # Same-day anchorless halt (anchor corrupt in the file,
+        # no roll needed) and roll-wiped anchors alike.
+        before = list(self._state.get("halt_causes") or [])
+        self._guard_anchorless_halt()
+        if list(self._state.get("halt_causes") or []) != before:
             changed = True
         if changed:
             self._save()
@@ -777,7 +892,16 @@ class RiskGuards:
     @property
     def state(self) -> dict:
         with self._lock:
-            return dict(self._state)
+            view = dict(self._state)
+            # Copy the one mutable value (risk5a): the shallow
+            # view aliased the live halt_causes list, so a
+            # reader clearing/appending it mutated the guard —
+            # persisted on the next save, and an emptied list
+            # read as a legacy peak-era halt at restart.
+            causes = view.get("halt_causes")
+            if isinstance(causes, list):
+                view["halt_causes"] = list(causes)
+            return view
 
     @property
     def halted(self) -> bool:
@@ -886,6 +1010,7 @@ class RiskGuards:
             self._save()
 
     @_locked
+    @_snapshotted
     def check_new_trade(self, *, balance: float, open_risk_money: float,
                         new_risk_money: float, open_count: int,
                         unstopped_positions: int = 0,
@@ -903,6 +1028,14 @@ class RiskGuards:
         if self.kill_switch_active():
             return GuardDecision(
                 False, f"kill switch active ({self.kill_switch_path})")
+        # Persistence retry (risk5a): a prior save failure is
+        # retried once here; while the state file cannot be
+        # written the anchor/halt are not durable and new risk
+        # is refused at the end of the check (below), never
+        # allowed on in-memory state alone.
+        if self.save_error is not None:
+            self._save()
+        save_failures_at_entry = self._save_failures
         # Non-finite money fails closed: every NaN comparison is
         # False, so a NaN balance/exposure/equity previously read
         # as "no breach, no cap hit" and ALLOWED new risk
@@ -1031,6 +1164,11 @@ class RiskGuards:
         # record_outcome) is the sole account-level hard halt, and
         # since the owner's 2026-11-09 correction that drawdown is
         # the DAILY one (from the day's starting balance).
+        if self.save_error is not None or \
+                self._save_failures != save_failures_at_entry:
+            return GuardDecision(
+                False, "risk state persistence failed — new risk "
+                       f"refused ({self.save_error})")
         return GuardDecision(True, "")
 
     # ---------------------------------------------------------- outcomes
@@ -1146,6 +1284,7 @@ class RiskGuards:
         return " — ".join(parts)
 
     @_locked
+    @_snapshotted
     def note_equity(self, equity: float,
                     balance: float | None = None) -> bool:
         """Feed live equity: observes peak drawdown and clears a
@@ -1189,6 +1328,18 @@ class RiskGuards:
             # Equity is the only read: a bogus anchor orders of
             # magnitude off it corrects to it, same guard.
             self._maybe_reanchor(float(equity), "equity")
+        # A breached live equity LATCHES here too (risk5a):
+        # startup preflight feeds equity through this seam and
+        # then reports halted — observing a -20% equity without
+        # latching reported an unhalted account until the first
+        # check.  Equity is the account value, same rule as
+        # check_new_trade.
+        self._observe(float(equity))
+        reason = self._drawdown_reason(float(equity))
+        if reason:
+            self._latch([reason], ["drawdown"])
+            self._save()
+            return False
         cleared = self._maybe_clear_recovery(float(equity))
         self._save()
         return cleared
@@ -1218,6 +1369,7 @@ class RiskGuards:
                 st[unknown_key] = int(st.get(unknown_key, 0)) + 1
 
     @_locked
+    @_snapshotted
     def record_partial(self, pnl_money: float | None,
                        balance: float,
                        equity: float | None = None) -> None:
@@ -1270,6 +1422,7 @@ class RiskGuards:
                 else balance), False
 
     @_locked
+    @_snapshotted
     def record_outcome(self, pnl_money: float | None,
                        balance: float,
                        equity: float | None = None) -> None:

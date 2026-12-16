@@ -76,6 +76,7 @@ gate-failed strategies.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 
@@ -124,7 +125,18 @@ def _cell_row(row):
     exp = _bounded(row[2], -1e6, 1e6)
     if n is None or win is None or exp is None:
         return None
+    # Arithmetic extremes: no wins cannot expectancy-pay,
+    # all wins cannot expectancy-lose.
+    if (win == 0.0 and exp > 0) or (win == 1.0 and exp < 0):
+        return None
     return n, win, exp
+
+
+def _clean_text(v: str) -> str:
+    if not any(0xD800 <= ord(c) <= 0xDFFF for c in v):
+        return v
+    from ..finite import _clean_str
+    return _clean_str(v)
 
 
 #: Measured order_block cells.  Each entry: (n, win_rate, expectancy).
@@ -183,6 +195,9 @@ def conviction_for(playbook: str, session: str,
         # A huge cell name is no cell: it rode the returned
         # record verbatim into journals (judge5a).
         return None
+    if not _tables_intact():
+        return None  # runtime-forged table: no measurement
+    session, regime = _clean_text(session), _clean_text(regime)
     if not isinstance(CALIBRATION, dict):
         return None
     try:
@@ -435,6 +450,39 @@ MEASURED_TABLES: dict[str, dict] = {
 }
 
 
+def _canon(v):
+    """Canonical form for the table anchor digest."""
+    if isinstance(v, dict):
+        return ("dict", tuple(sorted(
+            ((_canon(k), _canon(val)) for k, val in v.items()),
+            key=repr)))
+    if isinstance(v, (list, tuple)):
+        return ("seq", tuple(_canon(x) for x in v))
+    return (type(v).__name__, repr(v))
+
+
+def _tables_digest() -> str:
+    return hashlib.sha256(repr(_canon(
+        (CALIBRATION, MEASURED_TABLES))).encode()).hexdigest()
+
+
+#: Import-time anchor over the shipped measured tables.
+#: Consistency checks alone are self-certifying — a forged
+#: table built to satisfy every aggregate identity (win
+#: 0.99, n 250k per bin, gate numbers winning) calibrated
+#: live.  The tables are measurements recorded in code; a
+#: runtime-mutated table is not a measurement, whatever it
+#: claims.  Updating a table in code re-anchors at import.
+_TABLE_ANCHOR = _tables_digest()
+
+
+def _tables_intact() -> bool:
+    try:
+        return _tables_digest() == _TABLE_ANCHOR
+    except Exception:  # noqa: BLE001 — unreadable = forged
+        return False
+
+
 @dataclass(frozen=True)
 class ConvictionResult:
     """One candidate's score-bin calibrated conviction.
@@ -461,7 +509,7 @@ class ConvictionResult:
         # score into journals as if measured.  Corrupt fields
         # sanitize to neutral (never an extreme), finite
         # out-of-range fields clamp to the contract.
-        playbook = self.playbook.strip() \
+        playbook = _clean_text(self.playbook).strip() \
             if type(self.playbook) is str else ""
         object.__setattr__(
             self, "playbook",
@@ -485,7 +533,7 @@ class ConvictionResult:
             else "unmeasured")
         n = _count(self.n)
         object.__setattr__(self, "n", n if n is not None else 0)
-        status = self.status.strip() \
+        status = _clean_text(self.status).strip() \
             if type(self.status) is str else ""
         object.__setattr__(
             self, "status",
@@ -579,19 +627,63 @@ def _measured_row_inner(table, score: float):
     lo, hi = min(win, overall_win), max(win, overall_win)
     if not lo - 0.01 <= conv <= hi + 0.01:
         return None
-    # Every quartile bin present and counted, and the bins
-    # together cannot hold more setups than were measured.
+    # Every quartile bin present, counted, and consistent
+    # with the table it claims to partition: bins together
+    # ARE the measured population (total == table n, each
+    # quartile near a quarter), their n-weighted win/exp/
+    # mean_score aggregate to the table overall, each bin's
+    # mean_score sits inside its own edges, and conv is the
+    # shrinkage formula (calibrated) or the flat overall.
+    # A table whose bins all claim win 0.99 over an overall
+    # of 0.52 is no measurement.
+    overall_exp = _bounded(table.get("overall_exp"),
+                           -1e6, 1e6)
+    table_mean = _bounded(table.get("mean_score"), 0.0, 100.0)
+    if overall_exp is None or table_mean is None \
+            or table_n <= 0:
+        return None
     total_n = 0
-    for q in ("Q1", "Q2", "Q3", "Q4"):
+    weighted_win = weighted_exp = weighted_mean = 0.0
+    for i, q in enumerate(("Q1", "Q2", "Q3", "Q4")):
         qrow = bins.get(q)
         if not isinstance(qrow, dict):
             return None
         qn = _count(qrow.get("n"))
-        if qn is None or _bounded(qrow.get("win"), 0.0, 1.0) \
-                is None:
+        qwin = _bounded(qrow.get("win"), 0.0, 1.0)
+        qexp = _bounded(qrow.get("exp"), -1e6, 1e6)
+        qmean = _bounded(qrow.get("mean_score"), 0.0, 100.0)
+        qconv = _bounded(qrow.get("conv"), 0.0, 1.0)
+        qmult = _bounded(qrow.get("mult"), 0.0, 10.0)
+        qstatus = qrow.get("status")
+        if None in (qn, qwin, qexp, qmean, qconv, qmult) \
+                or type(qstatus) is not str:
+            return None
+        if not 0.15 <= qn / table_n <= 0.35:
+            return None  # quartile bins hold ~a quarter each
+        bin_lo = 0.0 if i == 0 else edges[i - 1]
+        bin_hi = 100.0 if i == 3 else edges[i]
+        if not bin_lo - 0.01 <= qmean <= bin_hi + 0.01:
+            return None
+        if qstatus.strip() == "calibrated":
+            shrink = (qn * qwin + CONVICTION_N0 * overall_win) \
+                / (qn + CONVICTION_N0)
+            if abs(qconv - shrink) > 0.002:
+                return None
+        elif qstatus.strip().startswith("flat"):
+            if abs(qconv - overall_win) > 0.001 \
+                    or abs(qmult - 1.0) > 0.001:
+                return None
+        else:
             return None
         total_n += qn
-    if total_n > table_n:
+        weighted_win += qn * qwin
+        weighted_exp += qn * qexp
+        weighted_mean += qn * qmean
+    if total_n != table_n:
+        return None
+    if abs(weighted_win / total_n - overall_win) > 0.01 \
+            or abs(weighted_exp / total_n - overall_exp) > 0.01 \
+            or abs(weighted_mean / total_n - table_mean) > 0.05:
         return None
     return label, n, conv, mult, status.strip(), overall_win
 
@@ -633,7 +725,8 @@ def calibrated_conviction(playbook: str, score: float | None, *,
             if isinstance(MEASURED_TABLES, dict) else None
     except Exception:  # noqa: BLE001 - forged table: absent
         table = None
-    parsed = _measured_row(table, score)
+    parsed = _measured_row(table, score) \
+        if _tables_intact() else None
     if parsed is None:
         return ConvictionResult(
             playbook=playbook, score=score,
@@ -641,9 +734,20 @@ def calibrated_conviction(playbook: str, score: float | None, *,
             bin_label="unmeasured", n=0,
             status="fixed — no measured table for this playbook")
     label, n, conv, mult, row_status, overall_win = parsed
-    # The gate is exactly True or the measured table does
-    # not go live: a forged truthy 1/"true" applied it.
-    gate_passed = table.get("gate_passed") is True
+    # The gate is exactly True AND its numbers actually win
+    # (Brier and separation both, per the holdout rule) or
+    # the measured table does not go live: a forged truthy
+    # 1/"true" applied it, and gate_passed=True over losing
+    # numbers applied it too.
+    gate = table.get("gate")
+    gate_passed = table.get("gate_passed") is True \
+        and isinstance(gate, dict) \
+        and _bounded(gate.get("brier_cal"), 0.0, 1.0) is not None \
+        and _bounded(gate.get("brier_raw"), 0.0, 1.0) is not None \
+        and _bounded(gate.get("sep_cal"), -1e6, 1e6) is not None \
+        and _bounded(gate.get("sep_raw"), -1e6, 1e6) is not None \
+        and gate["brier_cal"] < gate["brier_raw"] \
+        and gate["sep_cal"] > gate["sep_raw"]
     if not calibrated or not gate_passed:
         if calibrated and not gate_passed:
             gate = table.get("gate")

@@ -16701,8 +16701,17 @@ class MT5Runner:
         judged = _cnt(saved.get("bars_judged"))
         if prior is not None and lo is not None \
                 and judged is not None:
-            state.validity = _validity.ValidityState(
-                prior=prior, log_odds=lo, bars_judged=judged)
+            # from_dict: the saved verdict's conviction/alive
+            # cap the restored log-odds — a dead record with
+            # a flipped log_odds must not resurrect.
+            last = saved.get("last_verdict")
+            state.validity = _validity.ValidityState.from_dict({
+                "prior": prior, "log_odds": lo,
+                "bars_judged": judged,
+                "conviction": last.get("conviction")
+                if isinstance(last, dict) else None,
+                "alive": last.get("alive")
+                if isinstance(last, dict) else None})
         touches, biz = _cnt(saved.get("touches")), _cnt(
             saved.get("bars_in_zone"))
         if touches is not None:

@@ -152,7 +152,11 @@ def test_future_dated_state_keeps_halt(tmp_path):
            "halted": True, "halt_reason": "dd",
            "halt_causes": ["drawdown"], "consecutive_losses": 0}
     g = _g(tmp_path, today=D1, raw=raw)
-    assert g.halted and g.state["day"] == "2026-12-12"
+    # risk5a: the future day's facts no longer govern today
+    # (its anchor masked drawdown / read as a recovery), but
+    # the halt itself is never cleared by the reset.
+    assert g.halted and g.state["day"] == "2026-12-11"
+    assert "state_corrupt" in g.state["halt_causes"]
 
 
 def test_garbage_clock_falls_back_named(tmp_path):
