@@ -22,6 +22,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._guard import stored_list, stored_str
+
 
 def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     """Raise ValueError if any timestamp is after ``as_of``.
@@ -38,6 +40,7 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     against every future bar and waved the leak through), and
     a tz-naive stamp against a tz-aware cutoff (or the reverse)
     is refused, never guessed into a timezone."""
+    what = stored_str(what) or "input"
     if as_of is None:
         return
     if isinstance(as_of, (bool, int, float, np.integer,
@@ -46,8 +49,10 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             f"look-ahead guard: as_of {as_of!r} is not a "
             f"timestamp for {what} — an epoch number admits "
             "nothing")
+    plain_as_of = stored_str(as_of)
     try:
-        cutoff = pd.Timestamp(as_of)
+        cutoff = pd.Timestamp(
+            plain_as_of if plain_as_of is not None else as_of)
     except Exception as exc:
         raise ValueError(
             f"look-ahead guard: unparseable as_of {as_of!r} "
@@ -57,10 +62,23 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             f"look-ahead guard: as_of is NaT for {what} — "
             "a missing decision instant admits nothing")
     if timestamps is None or isinstance(
-            timestamps, (str, bytes)):
+            timestamps, (str, bytes, dict)):
+        # A mapping states keys, not timestamps: future
+        # values hid behind past keys and passed.
         raise ValueError(
             f"look-ahead guard: no timestamps stated for {what}")
-    for ts in timestamps:
+    # Read once into a snapshot: a flipping iterable that
+    # yields past stamps to the guard and future stamps to
+    # the caller is checked on exactly what it stated here.
+    snap = stored_list(timestamps)
+    if snap is None:
+        try:
+            snap = list(timestamps)
+        except TypeError as exc:
+            raise ValueError(
+                f"look-ahead guard: no timestamps stated "
+                f"for {what}") from exc
+    for ts in snap:
         # An int/float stamp is an epoch number (RangeIndex
         # read as 1970), not a bar time; NaT is a missing
         # decision input, not a pass. Both refuse.
@@ -69,8 +87,10 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             raise ValueError(  # noqa: TRY004 — guard channel
                 f"look-ahead guard: timestamp {ts!r} in {what} "
                 "is not a timestamp")
+        plain_ts = stored_str(ts)
         try:
-            stamp = pd.Timestamp(ts)
+            stamp = pd.Timestamp(
+                plain_ts if plain_ts is not None else ts)
         except Exception as exc:
             raise ValueError(
                 f"look-ahead guard: unparseable timestamp "
@@ -107,9 +127,19 @@ def frame_cutoff(frame: pd.DataFrame, as_of, *, what: str) -> None:
 
 def states_cutoff(states: Iterable[Any], as_of) -> None:
     """Refuse states dated after ``as_of`` (``MarketState.timestamp``)."""
-    if states is not None and not hasattr(states, "__iter__"):
-        raise ValueError(
-            "look-ahead guard: states is not iterable")
-    check_cutoff((getattr(s, "timestamp", None)
-                  for s in states or []), as_of,
-                 what="MarketState")
+    if isinstance(states, (str, bytes, dict)):
+        raise ValueError(  # noqa: TRY004 — guard channel
+            "look-ahead guard: states is not a state sequence")
+    snap = stored_list(states)
+    if snap is None:
+        if states is None:
+            snap = []
+        else:
+            try:
+                snap = list(states)
+            except TypeError as exc:
+                raise ValueError(
+                    "look-ahead guard: states is not "
+                    "iterable") from exc
+    check_cutoff([getattr(s, "timestamp", None) for s in snap],
+                 as_of, what="MarketState")

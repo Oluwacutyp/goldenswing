@@ -108,7 +108,7 @@ from typing import Any
 
 from ._guard import count as _count
 from ._guard import fin as _fin2
-from ._guard import label01, pos_int
+from ._guard import label01, pos_int, stored_dict, stored_list, stored_str
 from ._guard import unit as _unit
 from .labels import HORIZONS
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
@@ -193,17 +193,63 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     Mirrors the S4 reader exactly: a torn final line (the
     runner was mid-append at a crash) is counted, never fatal —
     the journal is evidence, and evidence with a torn edge
-    still testifies."""
+    still testifies.
+
+    Strict per line (round6): duplicate keys read last-wins
+    under plain json.loads — a forged second ``type``/
+    ``bar_time`` rewrote the record — and bare NaN/Infinity/
+    1e999 tokens entered as poison floats.  Those lines are
+    malformed.  A FIFO/device path refuses promptly instead
+    of blocking the reader (symlink to a regular file stays
+    legitimate, as in state_io)."""
+    import os
+    import stat as _stat
+
+    fd = os.open(str(path), os.O_RDONLY
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(
+                f"journal path is not a regular file: {path}")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    text = b"".join(chunks).decode("utf-8-sig", errors="replace")
+
+    def _no_dupes(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate key {key!r}")
+            out[key] = value
+        return out
+
+    def _finite_float(text_value):
+        value = float(text_value)
+        if not math.isfinite(value):
+            raise ValueError("non-finite number in journal")
+        return value
+
+    def _reject_constant(name):
+        raise ValueError(f"non-finite token {name} in journal")
+
     records: list[dict] = []
     malformed = 0
-    text = Path(path).read_text(encoding="utf-8-sig",
-                                errors="replace")
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            row = json.loads(line)
+            row = json.loads(
+                line, object_pairs_hook=_no_dupes,
+                parse_float=_finite_float,
+                parse_constant=_reject_constant)
         except ValueError:
             malformed += 1
             continue
@@ -259,7 +305,7 @@ def _method_of(ho: dict) -> str | None:
     grades F1's empirical estimation as one method, its two
     sample sources being F1's own internal fallback), or None
     for a horizon that never answered."""
-    method = str(ho.get("method") or "")
+    method = stored_str(ho.get("method")) or ""
     if method == TRAINED_METHOD:
         return METHOD_F2
     if method in _F1_METHODS:
@@ -295,9 +341,12 @@ def _canonical_horizon(key) -> int | None:
     24/"24", never "024"/24.0/999 — alias keys scored one
     forecast twice and inflated verdict n."""
     h = pos_int(key)
-    if h is None and isinstance(key, str) and key.isdigit() \
-            and str(int(key)) == key:
-        h = int(key)
+    if h is None:
+        plain = stored_str(key)
+        if plain is not None and plain.isascii() \
+                and plain.isdigit() \
+                and str(int(plain)) == plain:
+            h = int(plain)
     return h if h in HORIZONS else None
 
 
@@ -311,25 +360,29 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     shape honestly (forecasts seen, without outlook, bars never
     reconciled, horizons not yet resolved), in S4's
     pairs/pending spirit: pending is reported, never scored."""
-    if isinstance(records, (list, tuple)):
-        records = list(records)
-    elif records is None:
+    snap = stored_list(records)
+    if snap is not None:
+        records = snap
+    elif records is None or isinstance(records, (str, bytes, dict)):
         records = []
     else:
         try:
             records = list(records)
         except TypeError:
             records = []
+    # Stored snapshots throughout: dict/list/str hooks claim
+    # a forecast/calibrated/UP statement over stored evidence
+    # that says otherwise; the stored text is the record.
+    records = [stored_dict(r) for r in records]
     forecasts: dict = {}
     order: list = []
     n_forecast = 0
     n_with_outlook = 0
-    for row in records or []:
-        if not isinstance(row, dict) \
-                or row.get("type") != "forecast":
+    for row in records:
+        if row is None or stored_str(row.get("type")) != "forecast":
             continue
         n_forecast += 1
-        bar = str(row.get("bar_time") or "")
+        bar = stored_str(row.get("bar_time")) or ""
         key = _bar_key(bar)
         if not bar or key in forecasts:
             continue  # registration dedupe precedent: first wins
@@ -338,38 +391,37 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         if isinstance(row.get("outlook"), dict):
             n_with_outlook += 1
     reconciled: dict = {}
-    for row in records or []:
-        if not isinstance(row, dict) \
-                or row.get("type") != "forecast_reconciliation":
+    for row in records:
+        if row is None or stored_str(row.get("type")) \
+                != "forecast_reconciliation":
             continue
-        bar = str(row.get("bar_time") or "")
+        bar = stored_str(row.get("bar_time")) or ""
         if not bar:
             continue
         slot = reconciled.setdefault(_bar_key(bar), {})
-        horizons_in = row.get("horizons")
-        for key, outcome in (horizons_in if isinstance(
-                horizons_in, dict) else {}).items():
+        horizons_in = stored_dict(row.get("horizons")) or {}
+        for key, outcome in horizons_in.items():
             horizon = _canonical_horizon(key)
-            if isinstance(outcome, dict) and horizon is not None \
+            outcome = stored_dict(outcome)
+            if outcome is not None and horizon is not None \
                     and str(horizon) not in slot:
                 slot[str(horizon)] = outcome
     rows: list[dict] = []
     n_unresolved = 0
     for key in order:
         record = forecasts[key]
-        bar = str(record.get("bar_time") or "")
-        outlook = record.get("outlook")
-        if not isinstance(outlook, dict):
+        bar = stored_str(record.get("bar_time")) or ""
+        outlook = stored_dict(record.get("outlook"))
+        if outlook is None:
             continue
         outcomes = reconciled.get(key) or {}
         close = _f(record.get("close"))
-        ranks = record.get("horizons")
-        ranks = ranks if isinstance(ranks, dict) else {}
-        outlook_h = outlook.get("horizons")
+        ranks = stored_dict(record.get("horizons")) or {}
+        outlook_h = stored_dict(outlook.get("horizons")) or {}
         seen_horizons: set[int] = set()
-        for key, ho in (outlook_h if isinstance(outlook_h, dict)
-                        else {}).items():
-            if not isinstance(ho, dict):
+        for key, ho_in in outlook_h.items():
+            ho = stored_dict(ho_in)
+            if ho is None:
                 continue
             horizon = _canonical_horizon(key)
             if horizon is None or horizon in seen_horizons:
@@ -396,13 +448,11 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             # time, not a pass: the producer always stamps it,
             # so a record without one cannot prove it was not
             # backfilled after the outcome was knowable.
-            generated = record.get("generated_at")
+            generated = stored_str(record.get("generated_at"))
             if True:
                 try:
                     import pandas as _pd
-                    if isinstance(generated,
-                                  (bool, int, float)) \
-                            or not generated:
+                    if not generated:
                         raise ValueError("no statement stamp")
                     gen_ts = _pd.Timestamp(generated)
                     bar_ts = _pd.Timestamp(bar)
@@ -415,34 +465,37 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 if late:
                     n_unresolved += 1
                     continue
-            pair = ranks.get(str(horizon)) or ranks.get(horizon) \
-                or {}
-            pair = pair if isinstance(pair, dict) else {}
+            pair = stored_dict(ranks.get(str(horizon))) \
+                or stored_dict(ranks.get(horizon)) or {}
             up_r, dn_r = _f(pair.get("up")), _f(pair.get("dn"))
             dom = None
             if up_r is not None and dn_r is not None:
                 dom = "up" if up_r >= dn_r else "dn"
-            barriers = ho.get("barriers")
-            barriers = barriers if isinstance(barriers, dict) else {}
+            barriers = stored_dict(ho.get("barriers")) or {}
+            direction = stored_str(ho.get("direction"))
             eff = None
-            if ho.get("direction") in ("UP", "DOWN"):
-                eff = str(ho["direction"]).lower()
-            elif barriers.get("side") in ("up", "dn"):
-                eff = str(barriers["side"])
+            if direction in ("UP", "DOWN"):
+                eff = direction.lower()
+            elif stored_str(barriers.get("side")) in ("up", "dn"):
+                eff = stored_str(barriers.get("side"))
             elif dom is not None:
                 eff = dom
             run_up, run_dn = _f(outcome.get("run_up")), \
                 _f(outcome.get("run_dn"))
+            # Excursions are geometry: a negative run is
+            # impossible (run_dn=-5 graded excursion quality
+            # on a run that never happened).
+            if run_up is not None and run_dn is not None and (
+                    run_up < 0 or run_dn < 0):
+                run_up = run_dn = None
             fav = adv = None
             if run_up is not None and run_dn is not None \
                     and eff is not None:
                 fav = run_up if eff == "up" else run_dn
                 adv = run_dn if eff == "up" else run_up
-            interval = ho.get("interval")
-            interval = interval if isinstance(interval, dict) else {}
-            probs = ho.get("probabilities")
-            probs = probs if isinstance(probs, dict) else {}
-            shadow = ho.get("trained_shadow")
+            interval = stored_dict(ho.get("interval")) or {}
+            probs = stored_dict(ho.get("probabilities")) or {}
+            shadow = stored_dict(ho.get("trained_shadow"))
             pp = _f(ho.get("point_price"))
             point_price = pp if pp is not None and pp > 0 else None
             # The house interval is the 80% interval. A
@@ -454,10 +507,12 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             interval_ok = cov is not None and abs(
                 cov - INTERVAL_COVERAGE) <= 1e-9
             deadband = _f(ho.get("deadband_pct"))
-            if deadband is not None and deadband < 0:
-                # Corrupt deadband: direction_class abs()-repairs
-                # it into hits. NaN makes the realized class
-                # unmeasurable instead.
+            if deadband is not None and not 0.0 <= deadband <= 10.0:
+                # Corrupt deadband: negative is abs()-repaired
+                # into hits by direction_class, and a forged
+                # 50% deadband makes every realized class
+                # neutral (producer: 0.15 x return stdev, well
+                # under 10%).  NaN = unmeasurable instead.
                 deadband = float("nan")
             # Calibrated is a claim with evidence: a stated n
             # must clear the same trust floor the producer
@@ -465,11 +520,12 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             # on n=0/thin/bool evidence is unmeasured, never
             # self-certified. (Absent n is the legacy journal
             # shape and stays measured.)
-            probs_ok = probs.get("state") == "calibrated" and (
+            probs_ok = stored_str(probs.get("state")) \
+                == "calibrated" and (
                 "n" not in probs
                 or (_count(probs.get("n")) or 0) >= REPORT_MIN_N)
-            shadow_ok = isinstance(shadow, dict) \
-                and shadow.get("state") == "shadow" \
+            shadow_ok = shadow is not None \
+                and stored_str(shadow.get("state")) == "shadow" \
                 and shadow.get("up") is not None
             y_up, y_dn = outcome.get("y_up"), outcome.get("y_dn")
             if label01(y_up) == 1 and label01(y_dn) == 1:
@@ -478,13 +534,12 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 y_up = y_dn = None
             rows.append({
                 "bar_time": bar,
-                "generated_at": str(record.get("generated_at")
-                                    or ""),
+                "generated_at": generated or "",
                 "cadence": record.get("cadence"),
                 "horizon": horizon,
                 "method": method,
                 "close": close,
-                "direction": ho.get("direction"),
+                "direction": direction,
                 "point_price": point_price,
                 "interval_low": (_f(interval.get("low"))
                                  if interval_ok else None),
@@ -495,8 +550,8 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 "adv_est": _f(ho.get("adv_excursion_usd")),
                 "disagreement": _f(ho.get("disagreement")),
                 "deadband_pct": deadband,
-                "probs": dict(probs) if probs_ok else None,
-                "shadow": dict(shadow) if shadow_ok else None,
+                "probs": probs if probs_ok else None,
+                "shadow": shadow if shadow_ok else None,
                 "dom_side": dom,
                 "session": _session_of(bar),
                 "ret_pct": ret,
@@ -664,8 +719,9 @@ def _prob_metrics(stated: list[tuple[dict, str | None,
     cells: dict[tuple[str, int], dict[str, float]] = {}
     briers: list[float] = []
     n = 0
-    for probs, realized, _db in stated:
-        if not isinstance(probs, dict):
+    for probs_in, realized, _db in stated:
+        probs = stored_dict(probs_in)
+        if probs is None:
             continue
         vals = {cls: _unit(probs.get(cls))
                 for cls in ("up", "dn", "neutral")}
@@ -712,7 +768,7 @@ def _shadow_probs(rows: list[dict]) -> list:
         if r["shadow"] is None:
             continue
         db = _f((r["shadow"] or {}).get("deadband_pct"))
-        if db is not None and db < 0:
+        if db is not None and not 0.0 <= db <= 10.0:
             db = float("nan")  # corrupt, never abs()-repaired
         out.append((r["shadow"],
                     direction_class(r["ret_pct"], db), None))
@@ -1036,9 +1092,10 @@ def validate(records: list[dict], *,
     reporting the real journal size.  Defaults to ``len(records)``
     when the caller really did pass the whole journal.
     """
-    if isinstance(records, (list, tuple)):
-        records = list(records)
-    elif records is None:
+    snap = stored_list(records)
+    if snap is not None:
+        records = snap
+    elif records is None or isinstance(records, (str, bytes, dict)):
         records = []
     else:
         try:
@@ -1140,17 +1197,19 @@ def _verdict_slice(verdict) -> dict | None:
     counts, firm/segment/n agreeing, fails naming real checks
     (empty exactly when within_band). A forged within_band on
     n=0 with fails riding along wins nothing."""
-    if not isinstance(verdict, dict):
+    verdict = stored_dict(verdict)
+    if verdict is None:
         return None
-    state, firm = verdict.get("state"), verdict.get("firm")
-    segment, n, fails = (verdict.get("segment"),
-                         _count(verdict.get("n")),
-                         verdict.get("fails"))
+    state = stored_str(verdict.get("state"))
+    firm = verdict.get("firm")
+    segment = stored_str(verdict.get("segment"))
+    n = _count(verdict.get("n"))
+    fails = stored_list(verdict.get("fails"))
     if state not in ("within_band", "outside_band",
                      "insufficient_data") \
             or not isinstance(firm, bool) or n is None \
-            or not isinstance(fails, list) \
-            or not all(isinstance(f, str) and f in _VERDICT_FAILS
+            or fails is None \
+            or not all(type(f) is str and f in _VERDICT_FAILS
                        for f in fails) \
             or len(set(fails)) != len(fails):
         return None
@@ -1158,10 +1217,12 @@ def _verdict_slice(verdict) -> dict | None:
         return None
     if not firm and segment != "pooled":
         return None
-    unmeasured = verdict.get("unmeasured")
-    if unmeasured is not None and (
-            not isinstance(unmeasured, list)
-            or not all(isinstance(u, str) and u in _VERDICT_FAILS
+    unmeasured_in = verdict.get("unmeasured")
+    unmeasured = stored_list(unmeasured_in) \
+        if unmeasured_in is not None else None
+    if unmeasured_in is not None and (
+            unmeasured is None
+            or not all(type(u) is str and u in _VERDICT_FAILS
                        for u in unmeasured)
             or len(set(unmeasured)) != len(unmeasured)
             or set(unmeasured) & set(fails)):
@@ -1200,23 +1261,22 @@ def battery_summary(result: dict[str, Any], *,
     verdict for the trained method is the one battery outcome
     with a consumer — it holds that horizon in shadow until a
     later battery clears it."""
-    result = result if isinstance(result, dict) else {}
-    cells = result.get("cells")
-    cells = cells if isinstance(cells, dict) else {}
-    h2h = result.get("head_to_head")
-    h2h = h2h if isinstance(h2h, dict) else {}
+    result = stored_dict(result) or {}
+    cells = stored_dict(result.get("cells")) or {}
+    h2h = stored_dict(result.get("head_to_head")) or {}
     horizons: dict[str, Any] = {}
     cell_horizons = sorted({
-        c["horizon"] for c in cells.values()
-        if isinstance(c, dict)
+        pos_int(c.get("horizon")) for c in (
+            stored_dict(v) for v in cells.values())
+        if c is not None
         and pos_int(c.get("horizon")) in HORIZONS})
     for horizon in cell_horizons:
         entry: dict[str, Any] = {}
         within: list[str] = []
         for method, label in ((METHOD_F1, "f1"), (METHOD_F2, "f2")):
-            cell = cells.get(f"{horizon}|{method}")
-            if not isinstance(cell, dict) \
-                    or cell.get("horizon") != horizon:
+            cell = stored_dict(cells.get(f"{horizon}|{method}"))
+            if cell is None \
+                    or pos_int(cell.get("horizon")) != horizon:
                 entry[label] = None
                 continue
             verdict = _verdict_slice(cell.get("verdict"))
@@ -1224,9 +1284,8 @@ def battery_summary(result: dict[str, Any], *,
             if verdict is not None \
                     and verdict["state"] == "within_band":
                 within.append(method)
-        head = h2h.get(str(horizon))
-        head = head if isinstance(head, dict) else {}
-        leader = head.get("leader")
+        head = stored_dict(h2h.get(str(horizon))) or {}
+        leader = stored_str(head.get("leader"))
         leader = leader if leader in _METHOD_WINNER else None
         if len(within) == 1:
             winner = _METHOD_WINNER[within[0]]
@@ -1242,23 +1301,19 @@ def battery_summary(result: dict[str, Any], *,
             and leader is not None,
         })
         horizons[str(horizon)] = entry
-    coverage = result.get("coverage")
-    coverage = coverage if isinstance(coverage, dict) else {}
-    overall = result.get("overall")
+    coverage = stored_dict(result.get("coverage")) or {}
+    overall = stored_str(result.get("overall"))
     return {
-        "generated_at": (str(generated_at)
-                         if generated_at is not None else None),
-        "trigger": trigger if isinstance(trigger, str) else None,
+        "generated_at": stored_str(generated_at),
+        "trigger": stored_str(trigger),
         "overall": (overall if overall in (
             "report_ready", "insufficient_data") else None),
         "journal_records": _count(result.get("journal_records")),
         "malformed_lines": _count(result.get("malformed_lines")),
         "scored_rows": _count(coverage.get("scored_rows")),
         "forecast_bars": _count(coverage.get("forecast_bars")),
-        "holdout_boundary": (
-            result.get("holdout_boundary")
-            if isinstance(result.get("holdout_boundary"), str)
-            else None),
+        "holdout_boundary": stored_str(
+            result.get("holdout_boundary")),
         "horizons": horizons,
     }
 
@@ -1271,14 +1326,15 @@ def battery_block_for(summary: dict | None,
     (holdout-grade, verdict n, named fails), else None. A
     provisional (pooled, thin-n) failure never blocks, and an
     inconsistent forged block holds nothing."""
-    if not isinstance(summary, dict) \
-            or pos_int(horizon) not in HORIZONS:
+    summary = stored_dict(summary)
+    horizon = pos_int(horizon)
+    if summary is None or horizon not in HORIZONS:
         return None
-    horizons = summary.get("horizons")
-    if not isinstance(horizons, dict):
+    horizons = stored_dict(summary.get("horizons"))
+    if horizons is None:
         return None
-    entry = horizons.get(str(horizon))
-    if not isinstance(entry, dict):
+    entry = stored_dict(horizons.get(str(horizon)))
+    if entry is None:
         return None
     f2 = _verdict_slice(entry.get("f2"))
     if f2 is not None and f2["state"] == "outside_band" \

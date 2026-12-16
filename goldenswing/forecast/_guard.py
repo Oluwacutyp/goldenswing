@@ -14,27 +14,108 @@ import math
 import os
 import stat
 import tempfile
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 
+def stored_int(value: Any) -> int | None:
+    """The int a value STORES, never the one its hooks claim.
+
+    ``int(evil)`` calls a lying ``__int__``/``__index__``: an
+    int subclass storing 1 claimed n=168 and minted a gate
+    pass over evidence that journals as 1.  Stored reads go
+    through the base type; numpy scalars through their array
+    storage.  Anything else is not a count."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, np.integer):
+        return int(np.asarray(value).item())
+    return None
+
+
+def stored_str(value: Any) -> str | None:
+    """The text a str subclass STORES as a plain str, else
+    None.  Equality hooks claim "live"/"calibrated" over
+    stored "blocked"/"uncalibrated"; the stored text is the
+    statement of record."""
+    if isinstance(value, str):
+        return str.__str__(value)
+    return None
+
+
+def stored_dict(value: Any) -> dict | None:
+    """Plain-dict snapshot of a dict's STORED items, else None.
+
+    A dict subclass whose ``.get`` claims passing measurements
+    over failing stored ones minted live verdicts the journal
+    contradicts.  Keys normalize to plain stored text; a
+    collision after normalization is ambiguous evidence and
+    refuses (None) rather than picking a winner."""
+    if not isinstance(value, dict):
+        return None
+    out: dict = {}
+    for key, item in dict.items(value):
+        plain = stored_str(key)
+        norm = plain if plain is not None else key
+        if norm in out:
+            return None
+        out[norm] = item
+    return out
+
+
+def stored_list(value: Any) -> list | None:
+    """Plain-list snapshot of a list/tuple's STORED items.
+
+    ``len``/iteration hooks claimed the predeclared 3-chunk
+    partition over 5 stored chunks (and 2 iterated ones)."""
+    if isinstance(value, list):
+        return [list.__getitem__(value, i)
+                for i in range(list.__len__(value))]
+    if isinstance(value, tuple):
+        return [tuple.__getitem__(value, i)
+                for i in range(tuple.__len__(value))]
+    return None
+
+
 def fin(value: Any) -> float | None:
-    """Finite float or None. Bool/str/None/non-finite = absent."""
+    """Finite float or None. Bool/str/None/non-finite = absent.
+
+    Stored-value reads only (round6): ``float(evil)`` calls a
+    lying ``__float__`` — a float subclass storing AUC 0.10
+    claimed 0.99, an int subclass storing label 0 claimed 1,
+    and a bare claim object with only ``__float__`` stated a
+    measurement nothing stored.  Exact Decimal/Fraction are
+    real stored numerics; their subclasses are not read."""
     if isinstance(value, (bool, np.bool_)) or value is None \
-            or isinstance(value, (str, bytes, bytearray)) \
-            or (isinstance(value, np.ndarray) and value.ndim > 0):
+            or isinstance(value, (str, bytes, bytearray)):
         return None
-    if isinstance(value, np.ndarray) and value.dtype.kind not in "fiu":
-        # 0-d bool/string/complex array: float() coerced
-        # np.array(True)->1.0 and np.array("0.9")->0.9.
-        return None
-    if isinstance(value, complex):
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    if isinstance(value, np.ndarray):
+        if value.ndim > 0 or value.dtype.kind not in "fiu":
+            # 0-d bool/string/complex array: float() coerced
+            # np.array(True)->1.0 and np.array("0.9")->0.9.
+            return None
+        out = float(np.asarray(value).item())
+    elif isinstance(value, float):
+        out = float.__float__(value)
+    elif isinstance(value, int):
+        try:
+            out = float(int.__int__(value))
+        except OverflowError:
+            return None
+    elif isinstance(value, (np.floating, np.integer)):
+        out = float(np.asarray(value).item())
+    elif type(value) in (Decimal, Fraction):
+        try:
+            out = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
         return None
     return out if math.isfinite(out) else None
 
@@ -52,22 +133,22 @@ def rank100(value: Any) -> float | None:
 
 
 def pos_int(value: Any) -> int | None:
-    """Exact positive int (bool/float/str refused), else None."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-            value, (int, np.integer)):
+    """Exact positive int (bool/float/str refused), else None.
+    Stored value only: a lying ``__int__`` claims nothing."""
+    v = stored_int(value)
+    if v is None:
         return None
-    v = int(value)
     return v if 0 < v <= 10 ** 9 else None
 
 
 def count(value: Any) -> int | None:
     """Exact non-negative count. A float count (50.5 rows) or a
     bool is not a count; an integral float from JSON (50.0) is."""
+    v = stored_int(value)
+    if v is not None:
+        return v if 0 <= v <= 10 ** 9 else None
     if isinstance(value, (bool, np.bool_)):
         return None
-    if isinstance(value, (int, np.integer)):
-        v = int(value)
-        return v if 0 <= v <= 10 ** 9 else None
     v = fin(value)
     if v is None or v < 0 or v > 10 ** 9 or v != int(v):
         return None
@@ -91,8 +172,11 @@ def _numeric_array(values) -> np.ndarray:
     probabilities and labels the scalar guard refuses.
     Scalars/None/overflow are absent (empty), never a crash."""
     if values is None or isinstance(
-            values, (str, bytes, bytearray)):
+            values, (str, bytes, bytearray, dict)):
         return np.full(0, np.nan)
+    snap = stored_list(values)
+    if snap is not None:
+        values = snap
     try:
         direct = np.asarray(values)
         if direct.dtype.kind in "fiu" and direct.ndim > 0:
@@ -216,8 +300,10 @@ def stamps_sane(trained_through, trained_at) -> str | None:
         if isinstance(value, (bool, np.bool_, int, float,
                               np.integer, np.floating)):
             return f"{key} is not a timestamp"
+        plain = stored_str(value)
         try:
-            stamp = _pd.Timestamp(value)
+            stamp = _pd.Timestamp(
+                plain if plain is not None else value)
         except Exception:  # noqa: BLE001 — named by caller
             return f"{key} unparseable"
         if _pd.isna(stamp):
@@ -244,11 +330,14 @@ def proba_ok(proba, classes, expected_classes=(0, 1)) -> bool:
     finite entries in [0, 1], every row summing to ~1. A row
     [0.99, 0.99] or a lone class-[1] column at 0.99 stated a
     probability no distribution ever made."""
-    try:
-        cls = list(classes)
-    except TypeError:
-        return False
-    if any(isinstance(c, (bool, np.bool_)) for c in cls) \
+    snap = stored_list(classes)
+    if snap is None:
+        try:
+            snap = list(classes)
+        except TypeError:
+            return False
+    cls = [stored_int(c) for c in snap]
+    if any(c is None for c in cls) \
             or len(cls) != len(expected_classes) \
             or set(cls) != set(expected_classes):
         return False

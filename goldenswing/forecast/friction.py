@@ -28,8 +28,34 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ._guard import _numeric_array, fin, label_array, prob_array
-from ._guard import unit as _unit
+from ._guard import _numeric_array, label_array, prob_array
+from ._guard import fin as _fin_g
+from ._guard import unit as _unit_g
+
+
+def _exact(value) -> bool:
+    return type(value) in (int, float) or (
+        isinstance(value, (np.integer, np.floating))
+        and type(value).__module__ == "numpy")
+
+
+def fin(value):
+    return _fin_g(value) if _exact(value) else None
+
+
+def _unit(value):
+    return _unit_g(value) if _exact(value) else None
+
+
+def _unmasked(values):
+    """Masked array -> NaN at masked cells (np.asarray drops
+    the mask and reads hidden stored values, round6)."""
+    if isinstance(values, np.ma.MaskedArray):
+        return np.where(np.ma.getmaskarray(values), np.nan,
+                        np.asarray(values.data, dtype=float)) \
+            if values.dtype.kind in "fiu" else np.full(
+                values.shape, np.nan)
+    return values
 from .governance import GATES
 
 #: XAUUSDm quotes 3 decimals; MT5 bar spread is in points.
@@ -52,10 +78,17 @@ def load_bar_spreads(path: str | Path) -> pd.Series:
         # A FIFO/device blocks read_csv forever; a directory is
         # not a bar export. Absent, named.
         raise ValueError(f"no bar spread file at {path}")
-    bars = pd.read_csv(path, usecols=["time", "spread"],
-                       parse_dates=["time"])
+    bars = pd.read_csv(path, usecols=["time", "spread"])
+    # Parse every respelling to the same instant: a tz-aware
+    # and a naive spelling of one hour are ONE bar, and
+    # conflicting duplicates drop the hour (round6).
+    bars["time"] = pd.to_datetime(
+        bars["time"], errors="coerce", utc=True, format="mixed")
+    bars = bars[bars["time"].notna()]
     bars["spread"] = pd.to_numeric(bars["spread"], errors="coerce")
-    bars = bars[np.isfinite(bars["spread"]) & (bars["spread"] > 0)]
+    # Sub-point spread is a corrupt quote, not free execution.
+    bars = bars[np.isfinite(bars["spread"])
+                & (bars["spread"] >= 1.0)]
     # Exact duplicates collapse; CONFLICTING duplicates (same
     # hour, two spreads) are ambiguous — drop the hour rather
     # than keep whichever row came first.
@@ -90,7 +123,7 @@ def merge_spread_coverage(tick_spreads: pd.Series,
             # (True->1.0, "0.2"->0.2): not measurements.
             return pd.Series(dtype=float)
         vals = series.astype(float)
-        vals = vals[np.isfinite(vals) & (vals > 0)]
+        vals = vals[np.isfinite(vals) & (vals >= POINT)]
         vals = vals[~vals.index.isna()]
         # Conflicting duplicates are ambiguous, not last-wins.
         nunique = vals.groupby(level=0).nunique()
@@ -117,9 +150,13 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     accounting (``n_fired``, ``n_dropped_no_coverage``) so a
     coverage hole can never again masquerade as few signals.
     """
-    p_up, p_dn = prob_array(p_up), prob_array(p_dn)
-    y_up, y_dn = label_array(y_up), label_array(y_dn)
-    atr = _numeric_array(atr)
+    p_up = prob_array(_unmasked(p_up))
+    p_dn = prob_array(_unmasked(p_dn))
+    y_up = label_array(_unmasked(y_up))
+    y_dn = label_array(_unmasked(y_dn))
+    atr = _numeric_array(_unmasked(atr))
+    times = list(times) if isinstance(
+        times, (list, tuple, np.ndarray, pd.Index)) else times
     th = _unit(threshold)
     if not isinstance(spreads, pd.Series):
         spreads = pd.Series(dtype=float)
@@ -136,7 +173,21 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     direction_up = p_up > p_dn
     hit = np.where(direction_up, y_up == 1.0, y_dn == 1.0)
     n_signals = n_refused = n_dropped = hits = 0
+    seen_times: set = set()
     for i in np.flatnonzero(fired):
+        # One decision instant is one signal: duplicate rows
+        # double-counted the gate denominator (round6).
+        try:
+            tkey = pd.Timestamp(times[i])
+        except Exception:  # noqa: BLE001
+            tkey = None
+        if tkey is None or pd.isna(tkey) or tkey in seen_times:
+            n_dropped += 1
+            continue
+        seen_times.add(tkey)
+        if y_up[i] == 1.0 and y_dn[i] == 1.0:
+            n_dropped += 1  # both races won: impossible label
+            continue
         if p_up[i] == p_dn[i]:
             n_dropped += 1  # tie: no dominant direction stated
             continue
@@ -148,7 +199,7 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
         # Bool/string spread is absent coverage, and a zero
         # spread is a corrupt quote, not free execution.
         spread_f = fin(spread_v)
-        if spread_f is None or spread_f <= 0 \
+        if spread_f is None or spread_f < POINT \
                 or not np.isfinite(atr[i]) or atr[i] <= 0 \
                 or not np.isfinite(
                     y_up[i] if direction_up[i] else y_dn[i]):

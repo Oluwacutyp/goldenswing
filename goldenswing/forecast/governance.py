@@ -27,6 +27,7 @@ fail-closed: live use needs all four gates PASS.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 import numpy as np
@@ -34,6 +35,9 @@ import numpy as np
 from ._guard import count as _count_exact
 from ._guard import fin as _fin
 from ._guard import pos_int as _pos_int
+from ._guard import stored_dict as _stored_dict
+from ._guard import stored_int as _stored_int
+from ._guard import stored_list as _stored_list
 
 GATE_SET_VERSION = "p5-gates-v1"
 
@@ -53,6 +57,44 @@ class GateSet:
     stability_chunks: int = 3
     stability_min_auc: float = 0.55
     stability_min_chunk_n: int = 20
+
+    def __post_init__(self):
+        # Floors are the predeclared contract: tightening is a
+        # stricter gate, loosening below them (or restating the
+        # horizon/chunk partition) is a different, undeclared
+        # gate set wearing this one's version.  Stored values
+        # only — a lying __float__ cannot claim a floor it
+        # does not store.
+        def _rate(name, floor, ceiling):
+            v = _fin(getattr(self, name))
+            if v is None or not floor <= v <= ceiling:
+                raise ValueError(
+                    f"GateSet.{name} loosened outside "
+                    f"[{floor}, {ceiling}]")
+            object.__setattr__(self, name, v)
+
+        def _count(name, floor):
+            v = _pos_int(getattr(self, name))
+            if v is None or v < floor:
+                raise ValueError(
+                    f"GateSet.{name} loosened below {floor}")
+            object.__setattr__(self, name, v)
+
+        _rate("oos_min_auc", 0.55, 1.0)
+        _rate("cal_max_ece", 0.0, 0.10)
+        _rate("friction_max_ratio", 0.0, 0.10)
+        _rate("stability_min_auc", 0.55, 1.0)
+        _count("oos_min_holdout_n", 50)
+        _count("cal_min_n", 60)
+        _count("friction_min_n", 10)
+        _count("stability_min_chunk_n", 20)
+        if _pos_int(self.oos_horizon) != 24 \
+                or _pos_int(self.stability_chunks) != 3:
+            raise ValueError(
+                "GateSet horizon/chunk partition is predeclared "
+                "(24 bars, 3 chunks), not a tunable")
+        object.__setattr__(self, "oos_horizon", 24)
+        object.__setattr__(self, "stability_chunks", 3)
 
 
 GATES = GateSet()
@@ -83,20 +125,19 @@ def _shown(value) -> str:
     blocking it."""
     if isinstance(value, bool) or value is None:
         return repr(value)
-    if isinstance(value, (int, np.integer)):
-        v = int(value)
+    v = _stored_int(value)
+    if v is not None:
         return str(v) if abs(v) <= 10 ** 12 else "<huge int>"
     if isinstance(value, float):
-        return repr(float(value))
+        return repr(_fin(value))
     text = repr(value)
     return text if len(text) <= 48 else text[:45] + "..."
 
 
 def _split_n(n) -> int:
-    if isinstance(n, bool) or not isinstance(
-            n, (int, np.integer)) or int(n) <= 0:
+    n = _stored_int(n)
+    if n is None or n <= 0:
         raise ValueError("cannot split: no rows")
-    n = int(n)
     if n > _MAX_SPLIT_ROWS:
         # arange over a forged row count is an allocation
         # attack, not a split; real frames are thousands.
@@ -169,17 +210,12 @@ def anchored_split(n: int, holdout_start: int, horizon: int = 24
             f"cannot split: horizon {horizon!r} is not a "
             "positive bar count")
     horizon = h
-    if isinstance(holdout_start, bool) or not isinstance(
-            holdout_start, (int, np.integer)) \
-            or not 0 < int(holdout_start) < n:
+    start = _stored_int(holdout_start)
+    if start is None or not 0 < start < n:
         raise ValueError(
             f"cannot split {n} rows: holdout start "
             f"{_shown(holdout_start)} is not inside the frame")
-    holdout_start = int(holdout_start)
-    if not 0 < holdout_start < n:
-        raise ValueError(
-            f"cannot split {n} rows: holdout start {holdout_start} "
-            "is not inside the frame")
+    holdout_start = start
     if holdout_start <= horizon:
         raise ValueError(
             f"cannot split {n} rows: holdout start {holdout_start} "
@@ -194,28 +230,34 @@ def validate_split(train_idx, holdout_idx, horizon: int = 24
     """Raise ValueError unless the split is chronological and
     horizon-purged. A shuffled split fails here — it is not a
     chronological holdout, however good its score looks."""
-    if _pos_int(horizon) is None:
+    horizon = _pos_int(horizon)
+    if horizon is None:
         raise ValueError(
-            f"split horizon {horizon!r} is not a positive bar "
+            "split horizon is not a positive bar "
             "count — a negative horizon inverts the purge")
     def _exact_idx(values, name):
         # Bool/str/float indices coerced under dtype=float
         # ([False, True] and ["0", "1"] validated as a split).
-        try:
-            raw = np.asarray(values, dtype=object)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"split {name} indices are not numeric") from exc
-        if raw.ndim != 1:
+        # Stored items only: a list hook or lying __int__
+        # claimed distinct indices over stored duplicates.
+        snap = _stored_list(values)
+        if snap is not None:
+            raw = snap
+        elif isinstance(values, np.ndarray):
+            if values.ndim != 1:
+                raise ValueError(
+                    f"split {name} indices must be "
+                    "non-negative ints")
+            raw = list(np.asarray(values, dtype=object))
+        else:
             raise ValueError(
                 f"split {name} indices must be non-negative ints")
         out = []
         for v in raw:
             # Exact ints only: an integral float index is
             # still a coerced measurement of position.
-            c = _count_exact(v) if isinstance(
-                v, (int, np.integer)) \
-                and not isinstance(v, bool) else None
+            c = _count_exact(v) if _stored_int(v) is not None \
+                else None
             if c is None:
                 raise ValueError(
                     f"split {name} indices must be "
@@ -262,12 +304,34 @@ def _unit(value) -> bool:
 def _exact_count(value) -> int | None:
     # Exact int counts only: 50.5 rows is not a measurement,
     # and neither is 50.0 — a count that arrived as a float
-    # was not counted, it was typed.
-    if isinstance(value, bool) or not isinstance(
-            value, (int, np.integer)):
+    # was not counted, it was typed.  Stored value only.
+    v = _stored_int(value)
+    if v is None:
         return None
-    v = int(value)
     return v if 0 <= v <= 10 ** 9 else None
+
+
+def _respelled(measured_in: dict, known: set) -> str | None:
+    """A respelled sibling of a known metric, or None.
+
+    ``ece_dn`` with a zero-width joiner / hyphen / fullwidth
+    spelling sat beside a passing ``ece`` and was never read:
+    the down-direction measurement the producer stated was
+    omitted by respelling.  Unknown extras (full friction
+    accounting) stay legal; a key that normalizes to a known
+    metric without BEING it quarantines the gate."""
+    for key in measured_in:
+        if not isinstance(key, str) or key in known:
+            continue
+        norm = unicodedata.normalize("NFKC", key)
+        norm = "".join(
+            ch for ch in norm
+            if unicodedata.category(ch) != "Cf")
+        norm = norm.casefold().replace("-", "_") \
+            .replace(" ", "_")
+        if norm in known:
+            return key
+    return None
 
 
 def _count(value) -> bool:
@@ -280,8 +344,9 @@ def _gate(name: str, verdict: str, detail: str,
             "measured": measured or {}}
 
 
-def _oos_gate(oos) -> dict:
-    if oos is None or not isinstance(oos, dict):
+def _oos_gate(oos_in) -> dict:
+    oos = _stored_dict(oos_in)
+    if oos is None:
         return _gate("out_of_sample", UNMEASURED,
                      "no out-of-sample measurement")
     n = _exact_count(oos.get("n_holdout"))
@@ -290,6 +355,12 @@ def _oos_gate(oos) -> dict:
     horizon = _pos_int(oos.get("horizon"))
     measured = {"n_holdout": n, "auc_up": auc_up, "auc_dn": auc_dn,
                 "horizon": horizon}
+    bad_key = _respelled(
+        oos, {"n_holdout", "auc_up", "auc_dn", "horizon"})
+    if bad_key is not None:
+        return _gate("out_of_sample", FAIL,
+                     f"respelled metric key {bad_key!r} beside "
+                     "the stated measurement", measured)
     if horizon != GATES.oos_horizon:
         return _gate("out_of_sample", FAIL,
                      f"measured at horizon "
@@ -312,8 +383,9 @@ def _oos_gate(oos) -> dict:
                  f"on n={n}", measured)
 
 
-def _calibration_gate(calibration) -> dict:
-    if calibration is None or not isinstance(calibration, dict):
+def _calibration_gate(calibration_in) -> dict:
+    calibration = _stored_dict(calibration_in)
+    if calibration is None:
         return _gate("calibration", UNMEASURED,
                      "no calibration measurement")
     n = _exact_count(calibration.get("n"))
@@ -321,6 +393,11 @@ def _calibration_gate(calibration) -> dict:
     measured = {"n": n, "ece": ece}
     if "ece_dn" in calibration:
         measured["ece_dn"] = _unit_val(calibration.get("ece_dn"))
+    bad_key = _respelled(calibration, {"n", "ece", "ece_dn"})
+    if bad_key is not None:
+        return _gate("calibration", FAIL,
+                     f"respelled metric key {bad_key!r} beside "
+                     "the stated measurement", measured)
     if n is None or n < GATES.cal_min_n:
         return _gate("calibration", FAIL,
                      f"n {_shown(calibration.get('n'))} "
@@ -341,8 +418,9 @@ def _calibration_gate(calibration) -> dict:
                  f"ECE {ece:.3f} on n={n}", measured)
 
 
-def _friction_gate(friction) -> dict:
-    if friction is None or not isinstance(friction, dict):
+def _friction_gate(friction_in) -> dict:
+    friction = _stored_dict(friction_in)
+    if friction is None:
         return _gate("friction", UNMEASURED,
                      "no friction measurement")
     n_c = _exact_count(friction.get("n_signals"))
@@ -352,6 +430,13 @@ def _friction_gate(friction) -> dict:
         and refused_c <= n_c else None
     measured = {"n_signals": n_c, "n_refused": refused_c,
                 "refused_ratio": ratio, "hit_rate": hit_rate}
+    bad_key = _respelled(
+        friction, {"n_signals", "n_refused", "hit_rate",
+                   "refused_ratio"})
+    if bad_key is not None:
+        return _gate("friction", FAIL,
+                     f"respelled metric key {bad_key!r} beside "
+                     "the stated measurement", measured)
     if n_c is None or n_c < GATES.friction_min_n:
         return _gate("friction", FAIL,
                      f"n_signals "
@@ -379,11 +464,15 @@ def _friction_gate(friction) -> dict:
     # Tolerance follows the stated precision (0.8 is a 1dp
     # statement); finer statements are held tighter.
     surviving = n_c - refused_c
+    # Precision detection runs to 12dp and carries no slack
+    # beyond rounding: 0.5000001 over 100 survivors read as a
+    # 4dp statement with +0.001 slack and passed a hit rate
+    # no count produces (50/100 is not > 0.50).
     decimals = next(
-        (d for d in range(5)
+        (d for d in range(13)
          if abs(hit_rate * 10 ** d
-                - round(hit_rate * 10 ** d)) < 1e-9), 4)
-    tol = 0.5 * 10 ** -decimals + 0.001
+                - round(hit_rate * 10 ** d)) < 1e-9), 12)
+    tol = 0.5 * 10 ** -decimals + 1e-9
     if surviving < 1 or abs(
             hit_rate - round(hit_rate * surviving) / surviving) \
             > tol:
@@ -402,21 +491,22 @@ def _sanitize_chunk(chunk) -> dict:
     verdict, and a self-referential/huge extra made the
     verdict unjournalable.  Honest scalar extras (auc_up /
     auc_dn) survive; nested or oversized values do not."""
-    if not isinstance(chunk, dict):
+    snap = _stored_dict(chunk)
+    if snap is None:
         return {"n": None, "auc": None}
     out = {}
-    for key, value in chunk.items():
+    for key, value in snap.items():
         if type(key) is not str or len(key) > 32:
             continue
         if key == "n":
             out[key] = _exact_count(value)
-        elif key == "auc":
+        elif key in ("auc", "auc_up", "auc_dn"):
             out[key] = _unit_val(value)
         elif isinstance(value, bool) or value is None:
             out[key] = value
-        elif isinstance(value, (int, np.integer)) \
-                and abs(int(value)) <= 10 ** 9:
-            out[key] = int(value)
+        elif _stored_int(value) is not None \
+                and abs(_stored_int(value)) <= 10 ** 9:
+            out[key] = _stored_int(value)
         elif _fin(value) is not None:
             out[key] = _fin(value)
         elif type(value) is str and len(value) <= 64:
@@ -426,16 +516,30 @@ def _sanitize_chunk(chunk) -> dict:
     return out
 
 
-def _stability_gate(stability) -> dict:
-    if stability is None or not isinstance(stability, dict):
+def _stability_gate(stability_in) -> dict:
+    stability = _stored_dict(stability_in)
+    if stability is None:
         return _gate("stability", UNMEASURED,
                      "no stability measurement")
-    chunks = stability.get("chunks")
-    if not isinstance(chunks, (list, tuple)):
-        chunks = []
+    # Stored chunks only: len/iteration hooks claimed the
+    # predeclared partition over a different stored set.
+    chunks = _stored_list(stability.get("chunks")) or []
     clean = [_sanitize_chunk(c) for c in chunks]
     pooled = _unit_val(stability.get("pooled_auc"))
     measured = {"chunks": clean, "pooled_auc": pooled}
+    bad_key = _respelled(stability, {"chunks", "pooled_auc"})
+    if bad_key is None:
+        for c in chunks:
+            snap = _stored_dict(c)
+            if snap is not None:
+                bad_key = _respelled(
+                    snap, {"n", "auc", "auc_up", "auc_dn"})
+                if bad_key is not None:
+                    break
+    if bad_key is not None:
+        return _gate("stability", FAIL,
+                     f"respelled metric key {bad_key!r} beside "
+                     "the stated measurement", measured)
     if len(chunks) != GATES.stability_chunks:
         return _gate("stability", FAIL,
                      f"{len(chunks)} chunks != "
@@ -456,15 +560,28 @@ def _stability_gate(stability) -> dict:
                          measured)
         n, auc = chunk["n"], chunk["auc"]
         if n is None or n < GATES.stability_min_chunk_n:
+            snap = _stored_dict(chunks[i]) or {}
             return _gate("stability", FAIL,
                          f"chunk {i}: n "
-                         f"{_shown(chunks[i].get('n'))} < "
+                         f"{_shown(snap.get('n'))} < "
                          f"{GATES.stability_min_chunk_n}", measured)
         if auc is None or auc < GATES.stability_min_auc:
             shown = f"{auc:.3f}" if auc is not None else "invalid"
             return _gate("stability", FAIL,
                          f"chunk {i}: AUC {shown} < "
                          f"{GATES.stability_min_auc}", measured)
+        if "auc_up" in chunk or "auc_dn" in chunk:
+            # Producers govern the chunk by the weaker
+            # direction (auc = min(auc_up, auc_dn)); a chunk
+            # AUC floating above a failing direction is not
+            # that measurement.
+            up, dn = chunk.get("auc_up"), chunk.get("auc_dn")
+            if up is None or dn is None \
+                    or abs(auc - min(up, dn)) > 1e-6:
+                return _gate(
+                    "stability", FAIL,
+                    f"chunk {i}: AUC does not agree with its "
+                    "direction AUCs", measured)
     sizes = [c["n"] for c in clean]
     if max(sizes) - min(sizes) > 1:
         # Every producer partitions the holdout with
@@ -569,33 +686,37 @@ def live_use_decision(verdict: dict) -> str:
     read blocked."""
     # Exact label types: a str subclass with lying equality
     # read "blocked" as "live" and a blockers string as [].
-    if not isinstance(verdict, dict) \
+    # Stored snapshots: a dict subclass whose .get claims a
+    # live verdict over stored blocked evidence read live.
+    verdict = _stored_dict(verdict)
+    if verdict is None \
             or verdict.get("live_allowed") is not True \
             or type(verdict.get("status")) is not str \
             or verdict.get("status") != "live" \
             or type(verdict.get("blockers")) is not list \
-            or verdict.get("blockers") != [] \
+            or _stored_list(verdict.get("blockers")) != [] \
             or type(verdict.get("gate_set_version")) is not str \
             or verdict.get("gate_set_version") \
             != GATE_SET_VERSION:
         return "blocked"
     system = verdict.get("system")
-    gates = verdict.get("gates")
+    gates = _stored_dict(verdict.get("gates"))
     if not _system_ok(system) \
-            or not isinstance(gates, dict) \
+            or gates is None \
             or any(type(k) is not str for k in gates) \
             or set(gates) != {
                 "out_of_sample", "calibration", "friction",
                 "stability"}:
         return "blocked"
     measured = {}
-    for name, gate in gates.items():
-        if not isinstance(gate, dict) \
+    for name, gate_in in gates.items():
+        gate = _stored_dict(gate_in)
+        if gate is None \
                 or type(gate.get("verdict")) is not str \
                 or gate.get("verdict") != PASS \
-                or not isinstance(gate.get("measured"), dict):
+                or _stored_dict(gate.get("measured")) is None:
             return "blocked"
-        measured[name] = dict(gate["measured"])
+        measured[name] = _stored_dict(gate["measured"])
     rechecked = evaluate_gates(
         system=system,
         oos=measured["out_of_sample"],

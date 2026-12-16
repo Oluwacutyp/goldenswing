@@ -52,6 +52,8 @@ MIN_CLASS_BARS = 30
 
 
 def _fit_entry(df, Xv, atr, horizon: int) -> dict:
+    if type(horizon) is not int:
+        raise ValueError("horizon is not an exact bar count")
     spec = spec_for(horizon)
     labels = build_labels_for_horizon(df, atr, horizon)
     known = labels["y_up"].notna().to_numpy()
@@ -123,11 +125,26 @@ def _validate_features(Xv, atr, columns=None) -> None:
     if columns is not None:
         cols = list(columns)
         if len(cols) != len(set(cols)) \
-                or any(not isinstance(c, str) or not c
-                       for c in cols):
+                or any(type(c) is not str or not c for c in cols):
             raise ValueError("feature columns are duplicated/junk")
-    Xv = _numeric_array(Xv)
-    atr = _numeric_array(atr)
+    # Lying-float elements claim feature values they do not
+    # store (intel6c): object matrices are read element-exact.
+    def _exact_array(values):
+        if isinstance(values, np.ndarray) \
+                and values.dtype.kind in "fiu":
+            return values.astype(float)
+        raw = np.asarray(values, dtype=object)
+        if raw.ndim == 0:
+            return _numeric_array(values)
+        out = np.full(raw.shape, np.nan)
+        for i, v in enumerate(raw.ravel()):
+            if type(v) in (int, float) or (
+                    isinstance(v, (np.integer, np.floating))
+                    and type(v).__module__ == "numpy"):
+                out.ravel()[i] = float(v)
+        return out
+    Xv = _exact_array(Xv)
+    atr = _exact_array(atr)
     if Xv.ndim != 2 or Xv.shape[0] == 0 or Xv.shape[1] == 0:
         raise ValueError(f"feature frame shape {Xv.shape} "
                          "is not a training sample")
@@ -143,6 +160,10 @@ def _validate_features(Xv, atr, columns=None) -> None:
 
 
 def _save_bundle(bundle: dict, out: Path) -> None:
+    if type(bundle) is not dict or not (
+            type(out) is str or (isinstance(out, Path)
+            and type(out).__module__ == "pathlib")):
+        raise ValueError("bundle/out is not a plain bundle path")
     """Atomic bundle write: dump to a temp file in the same
     directory, then rename over the target.  A crash mid-dump
     used to leave a truncated model where the live bundle was."""
@@ -151,10 +172,31 @@ def _save_bundle(bundle: dict, out: Path) -> None:
                  refuse_parent_symlink=True)
 
 
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate value flags: argparse last-wins silently
+    overwrote the first stated destination (intel6c)."""
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     # argv used to be ignored: --help started training and
     # overwrote the live bundle.  argparse owns it now.
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if _duplicate_flag(argv, ('--out',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     ap.add_argument("--out", type=Path, default=None,
                     help="bundle path (default: "
                          "data/forecast_models.joblib)")

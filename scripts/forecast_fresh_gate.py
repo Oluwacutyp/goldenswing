@@ -54,12 +54,20 @@ TRAIN_END = pd.Timestamp("2026-09-21 11:00", tz="UTC")
 A_END = pd.Timestamp("2026-10-20", tz="UTC")
 
 
-
 def _check_frame(df, name):
     """Corrupt/shuffled/future OHLCV is not a forecast sample:
-    sorting hid shuffles, NaN/high<low flowed into features."""
+    sorting hid shuffles, NaN/high<low flowed into features.
+    Bool/string columns coerced under to_numeric (True->1.0,
+    "4000"->4000) and duplicate columns hid a second claim
+    on the same bar field (intel6c)."""
     import math as _math
     from datetime import datetime, timedelta, timezone
+    if type(df) is not pd.DataFrame \
+            or df.columns.duplicated().any() \
+            or any(type(c) is not str for c in df.columns) \
+            or not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.hasnans or df.index.has_duplicates:
+        raise ValueError(f"{name}: corrupt frame shape")
     if not df.index.is_monotonic_increasing:
         raise ValueError(f"{name}: timestamps not increasing")
     if len(df) and df.index[-1].to_pydatetime() > \
@@ -68,10 +76,15 @@ def _check_frame(df, name):
     for col in ("open", "high", "low", "close", "volume"):
         if col not in df.columns:
             raise ValueError(f"{name}: missing {col}")
-        vals = pd.to_numeric(df[col], errors="coerce")
+        if df[col].dtype.kind not in "fiu":
+            raise ValueError(f"{name}: corrupt {col}")
+        vals = df[col].astype(float)
         if vals.isna().any() or not vals.map(_math.isfinite).all():
             raise ValueError(f"{name}: corrupt {col}")
         df[col] = vals
+    if "spread" in df.columns \
+            and df["spread"].dtype.kind not in "fiu":
+        raise ValueError(f"{name}: corrupt spread")
     if (df[["open", "high", "low", "close"]] <= 0).any().any() \
             or (df["volume"] < 0).any() \
             or (df["high"] < df["low"]).any() \
@@ -87,12 +100,15 @@ def load_frames() -> dict:
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
         path = EXPORT / f"mt5-{tf}-20251201-20261211.csv"
         import stat as _stat
-        if path.is_symlink() or not _stat.S_ISREG(
-                path.lstat().st_mode):
+        if path.is_symlink() or any(
+                a.is_symlink() for a in path.absolute().parents) \
+                or not _stat.S_ISREG(path.lstat().st_mode) \
+                or path.lstat().st_nlink > 1:
             raise ValueError(f"{path.name}: not a regular file")
         df = pd.read_csv(path)
         if "time" not in df.columns \
-                or any(str(c).startswith("time.")
+                or df.columns.duplicated().any() \
+                or any(type(c) is not str or "." in c
                        for c in df.columns) \
                 or df["time"].dtype.kind in "fiu" \
                 or df["time"].astype(str).str.fullmatch(
@@ -127,8 +143,9 @@ def _strict_floats(values):
         return None
     out = np.empty(len(raw), dtype=float)
     for i, v in enumerate(raw):
-        if isinstance(v, (bool, np.bool_)) or not isinstance(
-                v, (int, float, np.integer, np.floating)):
+        if type(v) not in (int, float) and not (
+                isinstance(v, (np.integer, np.floating))
+                and type(v).__module__ == "numpy"):
             return None
         try:
             out[i] = float(v)
@@ -214,8 +231,9 @@ def _friction_refused(fired, spread, atr):
 
 def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             hold_mask, label):
-    if not isinstance(X, pd.DataFrame) or len(X.columns) == 0 \
+    if type(X) is not pd.DataFrame or len(X.columns) == 0 \
             or X.columns.duplicated().any() \
+            or any(type(c) is not str for c in X.columns) \
             or any(X[c].dtype.kind not in "fiu"
                    for c in X.columns):
         raise ValueError("measure: X is not a clean numeric frame")
@@ -244,7 +262,14 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
     atr_row = _strict_floats(atr_row)
     spread_row = _strict_floats(spread_row)
     for labels, name in ((y_up, "y_up"), (y_dn, "y_dn")):
-        vals = labels.to_numpy() if isinstance(labels, pd.Series) \
+        # A stamped label series grades by its stamps or not
+        # at all: reversed stamps read positionally graded
+        # outcomes against the wrong bars (intel6c).
+        if type(labels) is pd.Series and not labels.index.equals(
+                X.index):
+            raise ValueError(
+                f"measure: {name} stamps do not align with X")
+        vals = labels.to_numpy() if type(labels) is pd.Series \
             else labels
         if _strict_floats(vals) is None \
                 or len(_strict_floats(vals)) != len(X):
@@ -287,16 +312,28 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
     # ranking if read as the score — conflating the two was
     # this script's first-run bug, caught against the gate.
     def raw(dname):
-        return np.mean(
-            [np.asarray(m.predict_proba(Xv[hold_mask]),
-                        dtype=float)[:, 1]
-             for m in fitted["models"][dname].values()], axis=0)
+        parts = []
+        for m in fitted["models"][dname].values():
+            proba = np.asarray(m.predict_proba(Xv[hold_mask]))
+            classes = list(getattr(m, "classes_", [0, 1]))
+            if proba.dtype.kind in "fiu" and proba.ndim == 2 \
+                    and 1 in classes \
+                    and len(proba) == int(hold_mask.sum()):
+                col = proba[:, classes.index(1)].astype(float)
+                parts.append(np.where(
+                    np.isfinite(col) & (col >= 0) & (col <= 1),
+                    col, np.nan))
+            else:
+                parts.append(np.full(int(hold_mask.sum()), np.nan))
+        return np.nanmean(parts, axis=0) if parts else np.full(
+            int(hold_mask.sum()), np.nan)
     p_up, p_dn = raw("up"), raw("dn")
     p_up_cal = calibrated_probs(fitted, "up", Xv[hold_mask])
     yu = y_up.to_numpy(dtype=float)[hold_mask]
     yd = y_dn.to_numpy(dtype=float)[hold_mask]
-    fired = np.maximum(p_up, p_dn) >= THRESHOLD
-    direction_up = p_up >= p_dn
+    # Exact tie states no direction (intel6c).
+    fired = (np.maximum(p_up, p_dn) >= THRESHOLD) & (p_up != p_dn)
+    direction_up = p_up > p_dn
     hit = np.where(direction_up, yu, yd)
     hit_known = np.isfinite(hit) & np.isin(hit, (0.0, 1.0))
     atr_h = atr_row[hold_mask]
@@ -388,23 +425,42 @@ def _json_safe(obj, _seen=None, _depth=0):
     instead of a RecursionError at write time."""
     if _depth > 50:
         return None
-    if isinstance(obj, (bool, np.bool_)):
-        return bool(obj)
-    if isinstance(obj, (int, np.integer)):
+    if type(obj) is bool:
+        return obj
+    if type(obj) is int or (isinstance(obj, np.integer)
+                            and type(obj).__module__ == "numpy"):
         return int(obj) if abs(int(obj)) <= 10 ** 15 else None
-    if isinstance(obj, (float, np.floating)):
+    if type(obj) is float or (isinstance(obj, np.floating)
+                              and type(obj).__module__ == "numpy"):
         v = float(obj)
         return v if math.isfinite(v) else None
-    if isinstance(obj, dict):
+    if type(obj) is dict:
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
         _seen.add(id(obj))
-        out = {str(k)[:128]: _json_safe(v, _seen, _depth + 1)
-               for k, v in obj.items()}
+        # Known report keys only (intel6c): an arbitrary
+        # key string (a token) never reaches the file.
+        _KEYS = {
+            "fresh_start", "block_bars", "blocks_evaluated",
+            "fresh_rows_graded", "variants", "live_variant",
+            "live_allowed", "status", "expanding_all",
+            "trend_matched", "vol_matched", "trend_vol_matched",
+            "n_scored", "abstained", "fit_failures", "auc_up",
+            "auc_dn", "ece_up", "ece_dn", "fired", "hit_rate",
+            "base_up", "base_dn", "verdict", "blockers", "gates",
+            "gate_set_version", "system", "detail", "measured",
+            "out_of_sample", "calibration", "friction",
+            "stability", "n_holdout", "horizon", "n", "ece",
+            "n_signals", "n_refused", "refused_ratio", "chunks",
+            "pooled_auc", "auc", "label", "fired_up", "fired_dn",
+            "refused", "A_gate_window", "B_fresh", "B_expanding"}
+        out = {k: _json_safe(v, _seen, _depth + 1)
+               for k, v in obj.items()
+               if type(k) is str and k in _KEYS}
         _seen.discard(id(obj))
         return out
-    if isinstance(obj, (list, tuple)):
+    if type(obj) in (list, tuple):
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
@@ -413,12 +469,35 @@ def _json_safe(obj, _seen=None, _depth=0):
         _seen.discard(id(obj))
         return out
     if type(obj) is str:
-        return obj
+        # Single-line, bounded: report strings are verdict
+        # vocabulary, not a channel for injected records.
+        return obj[:512] if obj.isprintable() else None
     return None
 
 
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate value flags: argparse last-wins silently
+    overwrote the first stated destination (intel6c)."""
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if _duplicate_flag(argv, ('--out',)):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
     if _out_overwrites_input(args.out):
@@ -449,8 +528,15 @@ def main(argv: list[str] | None = None) -> int:
     y_dn = labels["y_dn"].reindex(X.index)
     known = (y_up.notna() & y_dn.notna()).to_numpy()
     atr_row = atr.reindex(X.index).to_numpy(dtype=float)
-    spread_row = (h1_close["spread"].reindex(X.index)
-                  .fillna(0).to_numpy(dtype=float) * 0.001)
+    # Unknown spread is refused friction, never fabricated
+    # zero friction via fillna(0) (intel6c).
+    spread_col = h1_close["spread"].reindex(X.index) \
+        if "spread" in h1_close \
+        and not h1_close.columns.duplicated().any() \
+        and h1_close["spread"].dtype.kind in "fiu" else None
+    spread_row = (spread_col.to_numpy(dtype=float) * 0.001) \
+        if spread_col is not None \
+        else np.full(len(X), np.nan)
     times = X.index
     pos = np.arange(len(X))
     train_end_pos = int(times.searchsorted(TRAIN_END))
@@ -477,8 +563,12 @@ def main(argv: list[str] | None = None) -> int:
         exp_train, b_mask, "B_expanding")
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(_json_safe(results), indent=2,
-                                       default=str, allow_nan=False))
+        from goldenswing.forecast._guard import atomic_write_text
+        atomic_write_text(
+            args.out,
+            json.dumps(_json_safe(results), indent=2,
+                       allow_nan=False),
+            refuse_parent_symlink=True)
         print(f"wrote {args.out}")
     return 0
 

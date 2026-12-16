@@ -29,18 +29,53 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ._guard import count as _count, fin as _fin, rank100
+from ._guard import count as _count
+from ._guard import fin as _fin
 from .calibration import magnitude_block
 from .labels import HORIZONS
 from .mtf import (
     BUNDLE_VERSION,
     MIN_USABLE_ROWS_TRAIN,
+    _validate_bundle,
     build_mtf_frame,
     needs_training,
     score_last_row,
     train_from_frames,
-    _validate_bundle,
 )
+
+
+def _exact_num(value):
+    """Exact stored scalar (intel6c): lying float/int
+    subclasses claim values they do not store."""
+    if type(value) not in (int, float) and not (
+            isinstance(value, (np.integer, np.floating))
+            and type(value).__module__ == "numpy"):
+        return None
+    return _fin(value)
+
+
+def _exact_rank(value):
+    v = _exact_num(value)
+    return v if v is not None and 0.0 <= v <= 100.0 else None
+
+
+def _clean_stamp(value):
+    """A bar stamp or nothing: arbitrary strings (tokens,
+    injections) never render/journal as a stamp."""
+    if type(value) is not str or not 0 < len(value) <= 64:
+        return None
+    try:
+        stamp = pd.Timestamp(value)
+    except Exception:  # noqa: BLE001 — not a stamp
+        return None
+    return value if not pd.isna(stamp) else None
+
+
+def _clean_meta(value):
+    if type(value) is not str or not 0 < len(value) <= 128 \
+            or not value.isprintable():
+        return None
+    return value
 
 # Alert gate (build default, tunable — not an owner ruling): a forecast
 # alerts when a 1d or 3d big-move rank reaches this percentile.
@@ -64,16 +99,18 @@ class ForecastRanks:
     model_probs: dict = field(default_factory=dict)
 
     def rank(self, horizon: int, direction: str) -> float:
-        if direction not in ("up", "dn") \
-                or isinstance(horizon, (bool, np.bool_)) \
+        if type(direction) is not str \
+                or direction not in ("up", "dn") \
+                or type(horizon) is not int \
                 or horizon not in HORIZONS \
-                or not isinstance(self.ranks, dict):
+                or type(self.ranks) is not dict:
             return float("nan")
-        pair = self.ranks.get(horizon) or self.ranks.get(
-            str(horizon))
-        if not isinstance(pair, dict):
+        pair = self.ranks.get(horizon)
+        if type(pair) is not dict:
+            pair = self.ranks.get(str(horizon))
+        if type(pair) is not dict:
             return float("nan")
-        v = rank100(pair.get(direction))
+        v = _exact_rank(pair.get(direction))
         return v if v is not None else float("nan")
 
 
@@ -86,7 +123,7 @@ def notable(
     alert; longer horizons are displayed by format_forecast_alert but
     never trigger one on their own.
     """
-    th = rank100(threshold)
+    th = _exact_rank(threshold)
     if th is None:
         return None
     threshold = th
@@ -113,13 +150,15 @@ def format_forecast_alert(ranks: ForecastRanks,
     ``headline`` is the crossing that fired the alert; when omitted
     it falls back to the strongest gating rank (display callers).
     """
-    def _clean(value):
-        first = str(value).splitlines()[0] if str(value) else ""
-        return "".join(c for c in first if c.isprintable())[:64]
     parts = []
-    for h in ranks.horizons:
-        if h not in HORIZONS:
+    seen_h = set()
+    horizons = ranks.horizons if type(ranks.horizons) in (
+        tuple, list) else ()
+    for h in horizons:
+        if type(h) is not int or h not in HORIZONS \
+                or h in seen_h:
             continue
+        seen_h.add(h)
         up, dn = ranks.rank(h, "up"), ranks.rank(h, "dn")
         up_s = f"{up:.0f}" if np.isfinite(up) else "—"
         dn_s = f"{dn:.0f}" if np.isfinite(dn) else "—"
@@ -129,19 +168,22 @@ def format_forecast_alert(ranks: ForecastRanks,
         # A forged headline tuple crashed formatting or printed
         # a direction/rank no crossing ever stated.
         try:
-            _dir, _h, _r = top[0], top[1], rank100(top[2])
-        except (TypeError, IndexError):
+            _dir, _h, _r = top[0], top[1], _exact_rank(top[2])
+        except (TypeError, IndexError, KeyError):
             _dir, _h, _r = None, None, None
-        top = (_dir, _h, _r) if _dir in ("up", "dn") \
+        top = (_dir, _h, _r) if type(_dir) is str \
+            and _dir in ("up", "dn") and type(_h) is int \
             and _h in HORIZONS and _r is not None else notable(ranks)
     headline_txt = (
         f"big-move rank {top[2]:.0f} {top[0].upper()} "
         f"@{_horizon_label(top[1])}" if top else "no gating rank above threshold"
     )
+    close_v = _exact_num(ranks.close)
+    stamp = _clean_stamp(ranks.bar_time) or "—"
     head = (
-        f"XAUUSD {ranks.close:,.1f} @ {_clean(ranks.bar_time)}"
-        if _fin(ranks.close) is not None and ranks.close > 0
-        else f"XAUUSD — @ {_clean(ranks.bar_time)}")
+        f"XAUUSD {close_v:,.1f} @ {stamp}"
+        if close_v is not None and close_v > 0
+        else f"XAUUSD — @ {stamp}")
     return (
         "🔮 FORECAST — not a trade signal, not an order\n"
         f"{head} — {headline_txt}\n"
@@ -195,10 +237,18 @@ class MT5Forecaster:
         default_factory=threading.RLock, repr=False, compare=False)
 
     def _load_bundle(self) -> tuple[dict | None, str]:
-        if isinstance(self.bundle_path,
-                      (bool, int, float, np.bool_)):
+        if type(self.bundle_path) is not str and not (
+                isinstance(self.bundle_path, Path)
+                and type(self.bundle_path).__module__ == "pathlib"):
             return None, "no forecaster bundle configured"
         path = Path(self.bundle_path)
+        try:
+            st = path.lstat()
+        except OSError:
+            st = None
+        if st is not None and (path.is_symlink()
+                               or st.st_nlink > 1):
+            return None, "forecaster bundle is a link — refused"
         if not path.is_file():
             return None, f"no forecaster bundle at {path}"
         try:
@@ -265,7 +315,7 @@ class MT5Forecaster:
         handed_off = False
         try:
             h1 = frames.get("H1") \
-                if isinstance(frames, dict) else None
+                if type(frames) is dict else None
             if h1 is None or len(h1) == 0:
                 return None, "no H1 frame — cannot train"
             try:
@@ -339,18 +389,21 @@ class MT5Forecaster:
         # Threshold is a percentile rank or it is nothing: a
         # str threshold crashed the comparison, NaN silenced
         # every alert, -5 alerted on everything, True meant 1.
-        threshold = rank100(self.threshold)
+        threshold = _exact_rank(self.threshold)
         if threshold is None:
             return None, (f"invalid alert threshold "
                           f"{self.threshold!r} — no alert")
         crossed: list[tuple[str, int, float]] = []
         for h in ALERT_HORIZONS:
-            if ranks.rank(h, "up") == ranks.rank(h, "dn"):
+            if _exact_rank(ranks.rank(h, "up")) is not None \
+                    and _exact_rank(ranks.rank(h, "up")) \
+                    == _exact_rank(ranks.rank(h, "dn")):
                 for direction in ("up", "dn"):
                     self._above[(direction, h)] = False
                 continue
             for direction in ("up", "dn"):
-                r = ranks.rank(h, direction)
+                r = _exact_rank(ranks.rank(h, direction))
+                r = r if r is not None else float("nan")
                 is_above = bool(np.isfinite(r) and r >= threshold)
                 was_above = self._above.get((direction, h), False)
                 self._above[(direction, h)] = is_above
@@ -431,22 +484,26 @@ class MT5Forecaster:
         # taking years in silence.
         note = f"{note} (scored in {_scored_s:.2f}s)"
         bundle, _bundle_note = self._load_bundle()
-        meta = bundle if isinstance(bundle, dict) else {}
+        meta = bundle if type(bundle) is dict else {}
+        horizons = ranks.horizons if type(ranks.horizons) in (
+            tuple, list) else ()
         horizon_ranks = {
             str(h): {"up": ranks.rank(h, "up"),
                      "dn": ranks.rank(h, "dn")}
-            for h in ranks.horizons}
+            for h in horizons
+            if type(h) is int and h in HORIZONS}
         record = {
-            "bar_time": str(bar_time),
-            "close": ranks.close,
+            "bar_time": _clean_stamp(bar_time),
+            "close": _exact_num(ranks.close),
             "horizons": horizon_ranks,
             # E2: the large-move read as its own journaled fact —
             # move pressure / lean / conviction per horizon,
             # derived from the same ranks (see calibration.py).
             "magnitude": magnitude_block(horizon_ranks),
-            "model_version": meta.get("version"),
-            "feature_set": meta.get("feature_set"),
-            "trained_through": meta.get("trained_through"),
+            "model_version": _clean_meta(meta.get("version")),
+            "feature_set": _clean_meta(meta.get("feature_set")),
+            "trained_through": _clean_stamp(
+                meta.get("trained_through")),
             "alert_fired": text is not None,
             "note": note,
         }
@@ -460,44 +517,51 @@ class MT5Forecaster:
         bundle reports ready False with the precise reason."""
         bundle, note = self._load_bundle()
         ready = bundle is not None
-        meta = bundle if isinstance(bundle, dict) else {}
+        meta = bundle if type(bundle) is dict else {}
         last_eval = None
         if self._last_evaluation is not None:
             bar_time, ranks = self._last_evaluation
+            horizons = ranks.horizons if type(
+                ranks.horizons) in (tuple, list) else ()
             last_eval = {
-                "bar_time": str(bar_time),
-                "ranks": {h: ranks.ranks[h] for h in ranks.horizons
-                          if h in HORIZONS
-                          and isinstance(ranks.ranks, dict)
-                          and h in ranks.ranks},
+                "bar_time": _clean_stamp(bar_time),
+                "ranks": {h: {"up": ranks.rank(h, "up"),
+                              "dn": ranks.rank(h, "dn")}
+                          for h in horizons
+                          if type(h) is int and h in HORIZONS},
             }
         horizons_meta = meta.get("horizons")
-        horizons_meta = horizons_meta if isinstance(
-            horizons_meta, dict) else {}
+        horizons_meta = horizons_meta if type(
+            horizons_meta) is dict else {}
         return {
             "ready": ready,
             "reason": note,
             "bundle_path": str(self.bundle_path),
             "model_loaded": ready,
-            "version": meta.get("version"),
-            "feature_set": meta.get("feature_set"),
-            "symbol": meta.get("symbol"),
-            "trained_at": meta.get("trained_at"),
-            "trained_through": meta.get("trained_through"),
-            "train_bars": meta.get("train_bars"),
+            "version": _clean_meta(meta.get("version")),
+            "feature_set": _clean_meta(meta.get("feature_set")),
+            "symbol": _clean_meta(meta.get("symbol")),
+            "trained_at": _clean_stamp(meta.get("trained_at")),
+            "trained_through": _clean_stamp(
+                meta.get("trained_through")),
+            "train_bars": _count(meta.get("train_bars"))
+            if type(meta.get("train_bars")) is int else None,
             "h1_bars": _count(h1_bars),
             "labelled_bars": {
                 h: (entry.get("labelled_bars")
-                    if isinstance(entry, dict) else None)
+                    if type(entry) is dict
+                    and type(entry.get("labelled_bars")) is int
+                    else None)
                 for h in (12, 24, 72, 168, 360)
                 for entry in [horizons_meta.get(h)
                               or horizons_meta.get(str(h), {})]}
             if ready else None,
-            "validation": meta.get("validation"),
+            "validation": meta.get("validation")
+            if type(meta.get("validation")) is dict else None,
             "last_evaluation": last_eval,
             "last_error": self._last_error,
             "training_running": self._training,
             "last_train_result": self._train_result,
             "alerts_enabled": ready,
-            "threshold": self.threshold,
+            "threshold": _exact_rank(self.threshold),
         }

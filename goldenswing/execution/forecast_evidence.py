@@ -72,13 +72,16 @@ DEFAULT_HORIZON = 24
 def horizon_for_tf(intended_tf: str | None) -> int:
     if type(intended_tf) is not str:
         return DEFAULT_HORIZON
-    return HORIZON_BY_TF.get(intended_tf.strip().upper(),
-                             DEFAULT_HORIZON)
+    # Exact vocabulary only (intel6c): a respelled timeframe
+    # ("m5", " M5 ", zero-width/fullwidth) is not the clock it
+    # imitates — it reads the default horizon, never dispatches.
+    return HORIZON_BY_TF.get(intended_tf, DEFAULT_HORIZON)
 
 
 def _f(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float)):
+    # Exact scalars only (intel6c): a float subclass whose
+    # __float__ claims 0.99 over a stored 0.1 is not a rank.
+    if type(value) not in (int, float):
         return None
     try:
         out = float(value)
@@ -91,7 +94,7 @@ def _count(value: Any) -> int | None:
     """Bounded exact count (huge int is absent, not a crash).
     A float count (100.0 resolutions) was typed, not counted —
     the book view prints ints and JSON preserves them."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) is not int:
         return None
     return value if 0 < value <= 10_000_000 else None
 
@@ -99,7 +102,7 @@ def _count(value: Any) -> int | None:
 def _bar_time_ok(value: Any) -> bool:
     """A sane bar stamp: parseable ISO in [2000, now + 1d].
     "banana" / year-2999 / 1999 stamps weighed as fresh."""
-    if not isinstance(value, str) or not 0 < len(value) <= 64:
+    if type(value) is not str or not 0 < len(value) <= 64:
         return False
     try:
         stamp = _dt.datetime.fromisoformat(
@@ -170,7 +173,7 @@ def trust_state(book_view: dict | None, horizon: int,
         "n_pool": 0, "pool_rate": None, "lift": None,
         "bands": [], "min_n": TRUST_MIN_N,
         "trust_lift": TRUST_LIFT, "anti_lift": ANTI_LIFT}
-    if not isinstance(book_view, dict) \
+    if type(book_view) is not dict \
             or type(direction_word) is not str \
             or direction_word not in ("up", "dn") \
             or type(horizon) is not int \
@@ -178,10 +181,10 @@ def trust_state(book_view: dict | None, horizon: int,
         return state
     horizons = book_view.get("horizons")
     entry = horizons.get(str(horizon)) \
-        if isinstance(horizons, dict) else None
+        if type(horizons) is dict else None
     side = entry.get(direction_word) \
-        if isinstance(entry, dict) else None
-    side = side if isinstance(side, dict) else {}
+        if type(entry) is dict else None
+    side = side if type(side) is dict else {}
     base_n = _count(side.get("n"))
     base_rate = _rounded4(side.get("base_rate")) \
         if base_n is not None else None
@@ -195,16 +198,16 @@ def trust_state(book_view: dict | None, horizon: int,
     hits_all = 0.0
     seen_bands: set[str] = set()
     bands_in = side.get("bands")
-    if bands_in is not None and not isinstance(bands_in, list):
+    if bands_in is not None and type(bands_in) is not list:
         return state
-    for band in bands_in if isinstance(bands_in, list) else []:
+    for band in bands_in if type(bands_in) is list else []:
         # A corrupt band anywhere in the view poisons it:
         # dropping an impossible sibling band let the
         # surviving band alone manufacture trust, and a
         # duplicated band is a corrupt view the same way.
         # The book view omits empty bands, so a stated band
         # always carries a real count and rate.
-        if not isinstance(band, dict) \
+        if type(band) is not dict \
                 or type(band.get("band")) is not str \
                 or band.get("band") not in _BAND_SPAN \
                 or band.get("band") in seen_bands:
@@ -294,11 +297,11 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
     A horizon whose bands are still 0–2 deep reads exactly that
     here, instead of the answer living inside individual shadow
     records.  Empty when the book has nothing at all."""
-    if not isinstance(book_view, dict) or not book_view:
+    if type(book_view) is not dict or not book_view:
         return []
     horizons = book_view.get("horizons") or {}
     lines: list[str] = []
-    if not isinstance(horizons, dict):
+    if type(horizons) is not dict:
         return []
     # Canonical horizon keys only: "0024" and fullwidth
     # digits rendered lines for a horizon the trust read
@@ -308,9 +311,9 @@ def render_trust_lines(book_view: dict | None) -> list[str]:
         for word in ("up", "dn"):
             st = trust_state(book_view, int(key), word)
             entry = horizons.get(key)
-            side = entry.get(word) if isinstance(entry, dict) \
+            side = entry.get(word) if type(entry) is dict \
                 else None
-            side = side if isinstance(side, dict) else {}
+            side = side if type(side) is dict else {}
             if not st["bands"] and not side.get("n"):
                 continue
             band_bits = " · ".join(
@@ -358,9 +361,11 @@ def forecast_block(*, ranks: Any, direction: int,
         # state is corrupt or forged, never a PASS.
         "fresh_gate": ("live" if _fresh_gate_live(fresh_gate)
                        else "blocked"),
+        # Only a live gate's predeclared variant is journaled:
+        # an arbitrary string in a blocked/forged payload
+        # (a token, an injection) never reaches the record.
         "fresh_gate_variant": fresh_gate.get("live_variant")
-        if isinstance(fresh_gate, dict)
-        and type(fresh_gate.get("live_variant")) is str
+        if _fresh_gate_live(fresh_gate)
         else None,
     }
     # Exact direction/horizon/ranks shape: True == 1 and 1.0
@@ -383,10 +388,8 @@ def forecast_block(*, ranks: Any, direction: int,
         opp_rank = _rank(ranks.rank(horizon, opp))
     except Exception:  # noqa: BLE001 — absent, stated in block
         return block
-    try:
-        _bt = str(getattr(ranks, "bar_time", "") or "")
-    except Exception:  # noqa: BLE001 - junk stamp is absent
-        _bt = ""
+    _bt_raw = getattr(ranks, "bar_time", None)
+    _bt = _bt_raw if type(_bt_raw) is str else ""
     # A stamp is a short ISO string; a 100k-char or exploding
     # __str__ bar_time crashed / flooded the journal (judge4b).
     block["bar_time"] = _bt if _bar_time_ok(_bt) else None
@@ -443,10 +446,10 @@ def merge_into_evidence(evidence: dict | None,
     would have written for those ranks."""
     try:
         evidence = copy.deepcopy(evidence) \
-            if isinstance(evidence, dict) else {}
+            if type(evidence) is dict else {}
     except Exception:  # noqa: BLE001 - uncopyable evidence
         evidence = {}
-    if not isinstance(block, dict) \
+    if type(block) is not dict \
             or type(block.get("group")) is not str \
             or block.get("group") != GROUP \
             or block.get("weighed") is not True \
@@ -501,7 +504,7 @@ def merge_into_evidence(evidence: dict | None,
         return evidence
     text = block["text"]
     groups_in = evidence.get("evidence_groups")
-    groups = dict(groups_in) if isinstance(groups_in, dict) else {}
+    groups = dict(groups_in) if type(groups_in) is dict else {}
     groups[GROUP] = [text]
     evidence["evidence_groups"] = groups
     side = "supporting" if block["stance"] == "supporting" \
@@ -509,12 +512,12 @@ def merge_into_evidence(evidence: dict | None,
     other = "contradictory" if side == "supporting" \
         else "supporting"
     other_in = evidence.get(other)
-    if isinstance(other_in, list) and text in other_in:
+    if type(other_in) is list and text in other_in:
         # One forecast text, one side: a stale copy on the
         # opposite side voted both ways (judge4b duplicate).
         evidence[other] = [x for x in other_in if x != text]
     items_in = evidence.get(side)
-    items = list(items_in) if isinstance(items_in, list) else []
+    items = list(items_in) if type(items_in) is list else []
     if text not in items:
         items.append(text)
     evidence[side] = items

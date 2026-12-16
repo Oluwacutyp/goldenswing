@@ -41,7 +41,32 @@ from ..features import FeatureEngine
 from ..golden.detector import GoldenSignal, GoldenSwingDetector
 from ..reader.reader import MarketReader
 from . import evaluate, trading
-from ._guard import count as _count, fin as _fin, pos_int, unit as _unit
+from ._guard import count as _count_g
+from ._guard import fin as _fin_g
+from ._guard import pos_int as _pos_int_g
+from ._guard import unit as _unit_g
+
+
+def _exact(value) -> bool:
+    return type(value) in (int, float) or (
+        isinstance(value, (np.integer, np.floating))
+        and type(value).__module__ == "numpy")
+
+
+def _count(value):
+    return _count_g(value) if _exact(value) else None
+
+
+def _fin(value):
+    return _fin_g(value) if _exact(value) else None
+
+
+def _unit(value):
+    return _unit_g(value) if _exact(value) else None
+
+
+def pos_int(value):
+    return _pos_int_g(value) if _exact(value) else None
 from .features import build_feature_frame, combo_a_config, detector_opinions
 from .labels import HORIZONS, HorizonSpec, build_labels_for_horizon, spec_for
 from .walkforward import run_walk_forward
@@ -139,6 +164,10 @@ def agreement_directions(
         return {}
     threshold = th
     frames = [probs_by_horizon[h] for h in horizons]
+    if len({id(f) for f in frames}) != len(frames):
+        # One clock object aliased under every horizon faked
+        # multi-horizon agreement (round6).
+        return {}
     if any(not isinstance(f, pd.DataFrame)
            or f.columns.duplicated().any()
            or not {"ens_up", "ens_dn"} <= set(f.columns)
@@ -194,13 +223,20 @@ class HorizonResult:
     control: dict
 
     def ens_auc(self, direction: str) -> float:
-        if self.auc is None or not {
+        if type(direction) is not str or direction not in (
+                "up", "dn") or not isinstance(
+                self.auc, pd.DataFrame) or not {
                 "direction", "model", "auc"} <= set(
-                    self.auc.columns):
+                    self.auc.columns) \
+                or self.auc.columns.duplicated().any():
             return float("nan")
         row = self.auc[(self.auc["direction"] == direction)
                        & (self.auc["model"] == "ensemble")]
-        v = _unit(row["auc"].iloc[0]) if len(row) else None
+        if len(row) != 1:
+            # Duplicate ensemble rows: first-wins quoted the
+            # flattering AUC (round6).
+            return float("nan")
+        v = _unit(row["auc"].iloc[0])
         return v if v is not None else float("nan")
 
 

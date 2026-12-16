@@ -58,6 +58,13 @@ def rank_series(values: np.ndarray) -> np.ndarray:
     # coerced True->1.0 and "0.9"->0.9 into fabricated ranks.
     # Lying float/int subclass elements are absent, never
     # their __float__ claim (intel6b).
+    if isinstance(values, np.ma.MaskedArray):
+        # Masked values are absent; np.asarray would read the
+        # hidden stored values as measurements (round6).
+        values = np.where(np.ma.getmaskarray(values), np.nan,
+                          np.asarray(values.data, dtype=float)) \
+            if values.dtype.kind in "fiu" else np.full(
+                values.shape, np.nan)
     raw = np.asarray(values, dtype=object) \
         if not (isinstance(values, np.ndarray)
                 and values.dtype.kind in "fiu") else None
@@ -89,6 +96,17 @@ class HorizonScores:
     rank_up: np.ndarray
     rank_dn: np.ndarray
 
+    def __post_init__(self):
+        # Copy arrays in: mutating the caller's arrays after
+        # construction must not rewrite the scored table.
+        for name in ("prob_up", "prob_dn", "rank_up", "rank_dn"):
+            v = getattr(self, name)
+            if isinstance(v, np.ma.MaskedArray):
+                v = np.where(np.ma.getmaskarray(v), np.nan,
+                             np.asarray(v.data, dtype=float))
+            setattr(self, name, np.array(v, dtype=float,
+                                         copy=True))
+
     def rank(self, direction: int, t: int) -> float:
         if not _exact_int(direction) \
                 or int(direction) not in (1, -1):
@@ -107,6 +125,16 @@ class HorizonScores:
 class ForecastTable:
     """All horizons' scores for a scored history, bar-aligned."""
     scores: dict[int, HorizonScores]
+
+    def __post_init__(self):
+        # Snapshot the mapping and each horizon's arrays.
+        self.scores = {
+            h: HorizonScores(
+                horizon=hs.horizon, tag=hs.tag,
+                prob_up=hs.prob_up, prob_dn=hs.prob_dn,
+                rank_up=hs.rank_up, rank_dn=hs.rank_dn)
+            if isinstance(hs, HorizonScores) else hs
+            for h, hs in dict(self.scores).items()}
 
     @property
     def horizons(self) -> tuple[int, ...]:
@@ -220,7 +248,11 @@ class MultiHorizonScorer:
                 if type(models) is dict:
                     for m in models.values():
                         try:
-                            raw = np.asarray(m.predict_proba(Xv))
+                            raw_obj = m.predict_proba(Xv)
+                            if isinstance(
+                                    raw_obj, np.ma.MaskedArray):
+                                continue  # masked: absent
+                            raw = np.asarray(raw_obj)
                         except Exception:  # noqa: BLE001,S112
                             continue  # crashing model: absent
                         if raw.dtype.kind not in "fiu":

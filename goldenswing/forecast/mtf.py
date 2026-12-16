@@ -72,6 +72,51 @@ TF_MINUTES = {"M1": 1.0, "M3": 3.0, "M5": 5.0, "M15": 15.0,
               "D1": 1440.0, "W1": 10080.0}
 
 
+def _exact_scalar(value) -> bool:
+    return type(value) in (int, float) or (
+        isinstance(value, (np.integer, np.floating))
+        and type(value).__module__ == "numpy")
+
+
+def _is(value, target: str) -> bool:
+    return type(value) is str and value == target
+
+
+def _canon_horizon(key) -> int | None:
+    """Exact int or exact ASCII digit string; fullwidth /
+    leading-zero / lying-subclass respellings mint nothing."""
+    if type(key) is int:
+        return key if 0 < key <= 10 ** 9 else None
+    if isinstance(key, np.integer) \
+            and type(key).__module__ == "numpy":
+        v = int(key)
+        return v if 0 < v <= 10 ** 9 else None
+    if type(key) is str and key.isascii() and key.isdigit() \
+            and str(int(key)) == key:
+        return int(key)
+    return None
+
+
+def _masked(obj) -> bool:
+    """Masked arrays: np.asarray silently drops the mask and
+    reads the hidden stored values as measurements."""
+    return isinstance(obj, np.ma.MaskedArray)
+
+
+def _respelled_tf(key) -> bool:
+    """A key that normalizes to a known timeframe but is not
+    spelled exactly ("h4", "H4 ", fullwidth) — present but
+    respelled must refuse, never silently drop the TF."""
+    if type(key) is not str:
+        return True
+    import unicodedata
+    norm = unicodedata.normalize("NFKC", key)
+    norm = "".join(c for c in norm
+                   if not unicodedata.category(c).startswith("C"))
+    norm = norm.strip().upper()
+    return norm in TF_MINUTES and key not in TF_MINUTES
+
+
 def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
     """Frames normalized to CLOSE stamps (stamp = bar close).
 
@@ -85,11 +130,14 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
     row stamped at its open would read the H4/D1 bar that merely
     CONTAINS that hour, whose close is hours in the row's future.
     """
-    if not isinstance(frames, dict):
-        raise ValueError("frames must be a dict")  # noqa: TRY004
-    if stamp == "close":
+    if type(frames) is not dict:
+        raise ValueError("frames must be a dict")
+    for tf in frames:
+        if _respelled_tf(tf):
+            raise ValueError(f"respelled timeframe key {tf!r}")
+    if _is(stamp, "close"):
         return dict(frames)
-    if stamp != "open":
+    if not _is(stamp, "open"):
         raise ValueError(
             f"stamp must be 'open' or 'close', got {stamp!r}")
     out = {}
@@ -226,8 +274,8 @@ def build_mtf_frame(frames: dict, *, as_of=None,
     """
     from .lookahead import frame_cutoff
 
-    if not isinstance(frames, dict):
-        raise ValueError("cannot build MTF frame: frames not a dict")  # noqa: TRY004
+    if type(frames) is not dict:
+        raise ValueError("cannot build MTF frame: frames not a dict")
     frames = close_stamped_frames(frames, stamp=stamp)
     h1 = frames.get("H1")
     if h1 is None or len(h1) == 0:
@@ -254,6 +302,14 @@ def build_mtf_frame(frames: dict, *, as_of=None,
     if as_of is not None:
         for tf, frame in frames.items():
             frame_cutoff(frame, as_of, what=f"{tf} frame")
+    if "close" in h1.columns \
+            and h1["close"].dtype.kind in "fiu" and len(h1):
+        med = float(np.nanmedian(
+            h1["close"].to_numpy(dtype=float)))
+        if not np.isfinite(med) or med < 100.0:
+            # Foreign-scale (EURUSD) frame as gold (round6).
+            raise ValueError(
+                "cannot build MTF frame: H1 not gold scale")
     base = pd.DataFrame(index=h1.sort_index().index)
     blocks = []
     for tf in MTF_TFS:
@@ -385,9 +441,10 @@ def _validate_chronological(X: pd.DataFrame, h1: pd.DataFrame, atr,
                         continue
                     ps = []
                     for m in val["models"][dname].values():
-                        proba = np.asarray(
-                            m.predict_proba(Xv[hold_mask]),
-                            dtype=float)
+                        raw_obj = m.predict_proba(Xv[hold_mask])
+                        if _masked(raw_obj):
+                            continue
+                        proba = np.asarray(raw_obj, dtype=float)
                         classes = list(getattr(
                             m, "classes_", [0, 1]))
                         if proba.shape[0] == int(hold_mask.sum()) \
@@ -547,7 +604,8 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         n = len(Xrows)
     except TypeError:
         return np.full(0, np.nan)
-    if dname not in ("up", "dn") or not isinstance(fitted, dict):
+    if not (_is(dname, "up") or _is(dname, "dn")) \
+            or type(fitted) is not dict or _masked(Xrows):
         return np.full(n, np.nan)
     ps = []
     models = (fitted.get("models") or {}).get(dname) \
@@ -556,7 +614,10 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         if not model_ok(m):
             continue
         try:
-            raw = np.asarray(m.predict_proba(Xrows))
+            raw_obj = m.predict_proba(Xrows)
+            if _masked(raw_obj):
+                continue  # mask hides the stated probability
+            raw = np.asarray(raw_obj)
         except Exception:  # noqa: BLE001,S112 — junk absent
             continue
         if raw.dtype.kind not in "fiu":
@@ -566,6 +627,12 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
             classes = list(getattr(m, "classes_", [0, 1]))
         except TypeError:
             continue
+        if not all(type(c) is int or (
+                isinstance(c, np.integer)
+                and type(c).__module__ == "numpy")
+                for c in classes):
+            continue
+        classes = [int(c) for c in classes]
         if proba.shape[0] == n and proba_ok(proba, classes):
             ps.append(prob_array(proba[:, classes.index(1)]))
     p = np.nanmean(ps, axis=0) if ps else np.full(n, np.nan)
@@ -593,19 +660,19 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     enough: every model, horizon, and schema entry must be present
     and well-formed, or the bundle is not READY. Old (v1) bundles
     fail here on version — and are retrained automatically."""
-    if not isinstance(bundle, dict):
+    if type(bundle) is not dict:
         return False, "bundle is not a dict"
-    if bundle.get("version") != BUNDLE_VERSION:
+    if not _is(bundle.get("version"), BUNDLE_VERSION):
         return False, (f"bundle version {bundle.get('version')!r} "
                        f"!= {BUNDLE_VERSION!r}")
-    if bundle.get("symbol") != "XAUUSD":
+    if not _is(bundle.get("symbol"), "XAUUSD"):
         return False, "bundle symbol is not XAUUSD"
     feats = bundle.get("features")
-    if not isinstance(feats, list) or not feats \
-            or not all(isinstance(f, str) and f for f in feats) \
+    if type(feats) is not list or not feats \
+            or not all(type(f) is str and f for f in feats) \
             or len(set(feats)) != len(feats):
         return False, "bundle has no clean feature list"
-    if bundle.get("feature_set") != FEATURE_SET:
+    if not _is(bundle.get("feature_set"), FEATURE_SET):
         return False, "bundle is not an MTF feature set"
     models = bundle.get("models")
     if not isinstance(models, dict) \
@@ -618,10 +685,7 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     def _norm_keys(mapping):
         seen = {}
         for key in mapping:
-            h = pos_int(key)
-            if h is None and isinstance(key, str) and key.isdigit() \
-                    and str(int(key)) == key:
-                h = int(key)
+            h = _canon_horizon(key)
             if h is None or h in seen:
                 return None
             seen[h] = key
@@ -641,12 +705,15 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
                 or not _models_ok(mh.get("dn")):
             return False, f"bundle horizon {h} lacks up/dn models"
         rates = entry.get("base_rates")
-        if rates is not None and (not isinstance(rates, dict)
-                or any(_unit(rates.get(d)) is None
+        if rates is not None and (type(rates) is not dict
+                or any(not _exact_scalar(rates.get(d))
+                       or _unit(rates.get(d)) is None
                        for d in ("up", "dn"))):
             return False, f"bundle horizon {h} base_rates junk"
         labelled = entry.get("labelled_bars")
-        if labelled is not None and not _count(labelled):
+        if labelled is not None and (
+                not _exact_scalar(labelled)
+                or not _count(labelled)):
             return False, f"bundle horizon {h} labelled_bars junk"
     stamp_reason = stamps_sane(bundle.get("trained_through"),
                                bundle.get("trained_at"))
@@ -664,7 +731,14 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         for dname in ("up", "dn"):
             # Bool/str quantiles coerce under dtype=float
             # (True->1.0): prob_array maps them absent instead.
-            q = prob_array(entry.get(dname))
+            # Masked/lying-subclass quantiles state nothing.
+            raw_q = entry.get(dname)
+            if _masked(raw_q) or (
+                    isinstance(raw_q, (list, tuple))
+                    and any(not _exact_scalar(v) for v in raw_q)):
+                return False, \
+                    f"bundle quantiles {h}/{dname} invalid"
+            q = prob_array(raw_q)
             # 101 percentiles is the format; a 2-point "quantile"
             # list mints ranks of 0/50/100 from nothing.
             if q.ndim != 1 or len(q) != 101 \
@@ -686,7 +760,10 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
         for dname in ("up", "dn"):
             ps = []
             for m in entry["models"][dname].values():
-                raw = np.asarray(m.predict_proba(Xv))
+                raw_obj = m.predict_proba(Xv)
+                if _masked(raw_obj):
+                    continue
+                raw = np.asarray(raw_obj)
                 if raw.dtype.kind not in "fiu":
                     continue
                 proba = raw.astype(float)
@@ -706,7 +783,11 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
 def _rank_from_quantiles(score: float, quantiles) -> float:
     """Percentile rank of one fresh score against 101 reference
     percentiles (0-100). NaN score -> NaN rank."""
-    if isinstance(score, np.bool_) or _unit(score) is None:
+    if not _exact_scalar(score) or _unit(score) is None:
+        return float("nan")
+    if _masked(quantiles) or (
+            isinstance(quantiles, (list, tuple))
+            and any(not _exact_scalar(v) for v in quantiles)):
         return float("nan")
     q = prob_array(quantiles)
     if q.ndim != 1 or len(q) < 2 or not np.isfinite(q).all() \
@@ -841,7 +922,10 @@ def _scalar(value, *, field: str) -> float:
     :func:`score_last_row` shipped on 1.x semantics and killed
     every live forecast cycle the morning the runner restarted
     on a NumPy 2 stack (journal, 2026-11-04)."""
-    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
+    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)) \
+            or _masked(value) or (
+                not isinstance(value, np.ndarray)
+                and not _exact_scalar(value)):
         raise ScalarConversionError(
             f"{field}: bool/string is not a measurement")
     raw = np.asarray(value)
@@ -921,8 +1005,18 @@ def last_mtf_row(frames: dict, *, as_of=None,
             and _LAST_ROW_CACHE["row"] is not None:
         return _LAST_ROW_CACHE["row"]
     X = build_mtf_frame(frames, as_of=as_of, stamp="close")
-    row = X.iloc[[-1]] if len(X) else X
+    row = X.iloc[[-1]].copy(deep=True) if len(X) else X
     if fp:
+        # Read-only cached row: identity is the cache contract,
+        # but a caller mutating it must not poison the next
+        # scoring of the same frames (round6).
+        try:
+            vals = row.to_numpy(dtype=float, copy=True)
+            vals.setflags(write=False)
+            row = pd.DataFrame(vals, index=row.index,
+                               columns=row.columns, copy=False)
+        except Exception:  # noqa: BLE001,S110 — cache stays usable
+            pass
         _LAST_ROW_CACHE.update(fingerprint=fp, row=row)
     return row
 
@@ -950,47 +1044,54 @@ def score_last_row(frames: dict, bundle: dict,
     # Structural guard only: full bundle validation is the
     # loader's job (_validate_bundle at load); scoring must
     # still answer (None, reason) on junk, never crash.
-    feats = bundle.get("features") if isinstance(bundle, dict) \
+    feats = bundle.get("features") if type(bundle) is dict \
         else None
-    if not isinstance(bundle, dict) \
-            or not isinstance(feats, list) or not feats \
-            or not all(isinstance(f, str) and f for f in feats) \
+    if type(bundle) is not dict \
+            or type(feats) is not list or not feats \
+            or not all(type(f) is str and f for f in feats) \
             or len(set(feats)) != len(feats) \
-            or not isinstance(bundle.get("horizons"), dict) \
+            or type(bundle.get("horizons")) is not dict \
             or not bundle["horizons"] \
-            or not isinstance(bundle.get("ref_quantiles"), dict):
+            or type(bundle.get("ref_quantiles")) is not dict:
         return None, "bundle invalid: missing features/horizons"
     # Horizon keys: exact positive ints (or digit strings), no
     # normalized duplicates, every entry carrying model dicts
     # and reference quantiles.
     horizon_keys: dict[int, Any] = {}
     for key in bundle["horizons"]:
-        h = pos_int(key)
-        if h is None and isinstance(key, str) and key.isdigit():
-            h = int(key)
+        h = _canon_horizon(key)
         if h is None or h in horizon_keys or h not in HORIZONS:
             # Unregistered horizon (999999) has no agreed label
             # geometry — it scored NaN ranks as success.
             return None, "bundle invalid: horizon keys"
         horizon_keys[h] = key
+    quantile_keys: dict[int, Any] = {}
+    for key in bundle["ref_quantiles"]:
+        h = _canon_horizon(key)
+        if h is None or h in quantile_keys:
+            return None, "bundle invalid: quantile keys"
+        quantile_keys[h] = key
     for h, key in horizon_keys.items():
         entry = bundle["horizons"][key]
-        models = entry.get("models") if isinstance(entry, dict) \
+        models = entry.get("models") if type(entry) is dict \
             else None
-        if not isinstance(models, dict) or not all(
-                isinstance(models.get(d), dict) and models[d]
+        if type(models) is not dict or not all(
+                type(models.get(d)) is dict and models[d]
                 for d in ("up", "dn")):
             return None, f"bundle invalid: horizon {h} models"
-        qentry = bundle["ref_quantiles"].get(h)
-        if qentry is None:
-            qentry = bundle["ref_quantiles"].get(str(h))
-        if not isinstance(qentry, dict) or not all(
+        qentry = bundle["ref_quantiles"].get(
+            quantile_keys.get(h))
+        if type(qentry) is not dict or not all(
                 d in qentry for d in ("up", "dn")) or any(
-                len(prob_array(qentry[d])) != 101
+                _masked(qentry[d]) or (
+                    isinstance(qentry[d], (list, tuple))
+                    and any(not _exact_scalar(v)
+                            for v in qentry[d]))
+                or len(prob_array(qentry[d])) != 101
                 for d in ("up", "dn")):
             return None, f"bundle invalid: horizon {h} quantiles"
     try:
-        if not isinstance(frames, dict):
+        if type(frames) is not dict:
             return None, "frames invalid: not a dict"
         frames = close_stamped_frames(frames, stamp=stamp)
         h1 = frames.get("H1")
@@ -1006,6 +1107,12 @@ def score_last_row(frames: dict, bundle: dict,
         close_v = float(h1["close"].iloc[-1])
         if not np.isfinite(close_v) or close_v <= 0:
             return None, "last H1 close is corrupt"
+        # Foreign-scale series as gold: an EURUSD-scale frame
+        # (~1.08) scored ranks under an XAUUSD bundle. Gold
+        # has not traded under $100 in the modern era; a
+        # sub-$100 close is another instrument (round6).
+        if close_v < 100.0:
+            return None, "last H1 close is not gold scale"
         if {"open", "high", "low"} <= set(h1.columns):
             _arr, _sound = frame_arrays(h1)
             if _arr is None or not _sound[-1]:
@@ -1063,9 +1170,7 @@ def score_last_row(frames: dict, bundle: dict,
     model_probs: dict[int, dict[str, list]] = {}
     for h in sorted(horizon_keys):
         entry = bundle["horizons"][horizon_keys[h]]
-        qentry = bundle["ref_quantiles"].get(h)
-        if qentry is None:
-            qentry = bundle["ref_quantiles"][str(h)]
+        qentry = bundle["ref_quantiles"][quantile_keys[h]]
         ranks[h] = {}
         model_probs[h] = {}
         for dname in ("up", "dn"):
@@ -1076,13 +1181,22 @@ def score_last_row(frames: dict, bundle: dict,
             ps = []
             for m in entry["models"][dname].values():
                 try:
-                    raw = np.asarray(m.predict_proba(Xv))
+                    raw_obj = m.predict_proba(Xv)
+                    if _masked(raw_obj):
+                        continue  # masked proba states nothing
+                    raw = np.asarray(raw_obj)
                 except Exception as exc:  # noqa: BLE001
                     return None, f"model failed at horizon {h}: {exc}"
                 if raw.dtype.kind not in "fiu":
                     continue  # bool/string proba is not a probability
                 proba = raw.astype(float)
                 classes = list(getattr(m, "classes_", [0, 1]))
+                if not all(type(c) is int or (
+                        isinstance(c, np.integer)
+                        and type(c).__module__ == "numpy")
+                        for c in classes):
+                    continue
+                classes = [int(c) for c in classes]
                 if proba.ndim == 2 and proba.shape[0] != 1 \
                         and classes.count(1) == 1 \
                         and proba.shape[1] == len(classes):

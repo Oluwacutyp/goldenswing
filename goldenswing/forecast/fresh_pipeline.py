@@ -248,11 +248,18 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
     run_start = 0
     for i in range(1, len(fresh) + 1):
         if i == len(fresh) or times[fresh[i]] \
-                - times[fresh[i - 1]] > pd.Timedelta(days=14):
+                - times[fresh[i - 1]] > pd.Timedelta(days=7):
             run = fresh[run_start:i]
+            # A block is one trading week of H1 rows: 168 rows
+            # spanning more than a fortnight (6-day-spaced rows
+            # counted as a week, intel6c) is a sparse tape, not
+            # fresh coverage — it grades nothing.
             blocks.extend(
-                run[j * block_bars:(j + 1) * block_bars]
-                for j in range(len(run) // block_bars))
+                blk for blk in (
+                    run[j * block_bars:(j + 1) * block_bars]
+                    for j in range(len(run) // block_bars))
+                if times[blk[-1]] - times[blk[0]]
+                <= pd.Timedelta(days=14))
             run_start = i
     return blocks
 
@@ -260,7 +267,9 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
 def due_blocks(state: dict | None, n_blocks: int) -> bool:
     """True when a new complete block has accumulated since
     the last evaluation — the automatic trigger."""
-    if not isinstance(state, dict):
+    if type(state) is not dict:
+        # A lying dict subclass (stored empty, get() claiming a
+        # trigger count) is not persisted state (intel6c).
         state = {}
     # The trigger count the last evaluation was started for:
     # the MTF frame can grade fewer blocks than the H1 trigger
@@ -293,6 +302,17 @@ def _exact_count(value) -> int | None:
     return v if 0 <= v <= 10 ** 9 else None
 
 
+def _exact_unit(value):
+    """_unit with lying-scalar refusal: a float subclass whose
+    __float__ claims 0.99 over a stored 0.1 is not a measured
+    metric (intel6c)."""
+    if type(value) not in (int, float) and not (
+            isinstance(value, (np.integer, np.floating))
+            and type(value).__module__ == "numpy"):
+        return None
+    return _unit(value)
+
+
 def _close(a, b, tol=1e-6) -> bool:
     return a is not None and b is not None and abs(a - b) <= tol
 
@@ -302,7 +322,7 @@ def _entry_possible(entry, graded: int) -> bool:
     blocked: counts an honest evaluation could have produced
     over ``graded`` rows. Blocked entries may carry failing
     metrics — that is honest — but never impossible counts."""
-    if not isinstance(entry, dict):
+    if type(entry) is not dict:
         return False
     counts = {k: _exact_count(entry.get(k)) for k in (
         "n_scored", "abstained", "fit_failures", "fired")}
@@ -316,7 +336,7 @@ def _entry_possible(entry, graded: int) -> bool:
     for key in ("auc_up", "auc_dn", "ece_up", "ece_dn",
                 "hit_rate", "base_up", "base_dn"):
         if key in entry and entry[key] is not None \
-                and _unit(entry[key]) is None:
+                and _exact_unit(entry[key]) is None:
             return False
     return True
 
@@ -341,7 +361,7 @@ def fresh_gate_live(state) -> bool:
     direction AUCs it pools, and the identity fields
     (fresh_start / block_bars / gate_set_version / system),
     when stated, must be the predeclared ones."""
-    if not isinstance(state, dict) \
+    if type(state) is not dict \
             or state.get("live_allowed") is not True \
             or type(state.get("status")) is not str \
             or state.get("status") != "live":
@@ -378,7 +398,7 @@ def fresh_gate_live(state) -> bool:
                 or trigger > max(blocks, max_trigger):
             return False
     variants = state.get("variants")
-    if not isinstance(variants, dict) \
+    if type(variants) is not dict \
             or any(type(k) is not str for k in variants) \
             or set(variants) != set(names):
         return False
@@ -391,7 +411,7 @@ def fresh_gate_live(state) -> bool:
     for name in names:
         entry = variants[name]
         verdict = entry.get("verdict")
-        if not isinstance(verdict, dict):
+        if type(verdict) is not dict:
             return False
         passed = verdict.get("live_allowed") is True \
             and type(verdict.get("status")) is str \
@@ -420,13 +440,13 @@ def fresh_gate_live(state) -> bool:
                 != f"forecast-fresh-{variant}"):
             return False
         gates = verdict.get("gates")
-        if not isinstance(gates, dict) \
+        if type(gates) is not dict \
                 or any(type(k) is not str for k in gates) \
                 or set(gates) != {
                     "out_of_sample", "calibration", "friction",
                     "stability"}:
             return False
-        if any(not isinstance(g, dict)
+        if any(type(g) is not dict
                or type(g.get("verdict")) is not str
                or g.get("verdict") != "PASS"
                for g in gates.values()):
@@ -441,10 +461,10 @@ def fresh_gate_live(state) -> bool:
         # payload with auc 0.10 / ece 0.99 / hit 0.0 read
         # live — the check was blind to the gate values
         # it exists to verify.
-        auc_up = _unit(entry.get("auc_up"))
-        auc_dn = _unit(entry.get("auc_dn"))
-        ece_up = _unit(entry.get("ece_up"))
-        hit = _unit(entry.get("hit_rate"))
+        auc_up = _exact_unit(entry.get("auc_up"))
+        auc_dn = _exact_unit(entry.get("auc_dn"))
+        ece_up = _exact_unit(entry.get("ece_up"))
+        hit = _exact_unit(entry.get("hit_rate"))
         if auc_up is None or auc_dn is None \
                 or ece_up is None or hit is None \
                 or auc_up < GATES.oos_min_auc \
@@ -453,13 +473,13 @@ def fresh_gate_live(state) -> bool:
                 or hit <= 0.50:
             return False
         if "ece_dn" in entry:
-            ece_dn = _unit(entry.get("ece_dn"))
+            ece_dn = _exact_unit(entry.get("ece_dn"))
             if ece_dn is None or ece_dn > GATES.cal_max_ece:
                 return False
         bases = {}
         for key in ("base_up", "base_dn"):
             if key in entry and entry[key] is not None:
-                base = _unit(entry[key])
+                base = _exact_unit(entry[key])
                 if base is None or not _close(
                         base * n_scored,
                         round(base * n_scored)):
@@ -474,7 +494,7 @@ def fresh_gate_live(state) -> bool:
             return False
         measured = {k: g.get("measured")
                     for k, g in gates.items()}
-        if any(not isinstance(m, dict)
+        if any(type(m) is not dict
                for m in measured.values()):
             return False
         oos_m = measured["out_of_sample"]
@@ -484,7 +504,7 @@ def fresh_gate_live(state) -> bool:
         chunks = stab_m.get("chunks")
         n_signals = _exact_count(fric_m.get("n_signals"))
         n_refused = _exact_count(fric_m.get("n_refused"))
-        ratio = _unit(fric_m.get("refused_ratio"))
+        ratio = _exact_unit(fric_m.get("refused_ratio"))
         # Every measured count is the same scored set the
         # entry summarizes; signals are the fired subset;
         # refused is a subset of signals at exactly the
@@ -506,20 +526,20 @@ def fresh_gate_live(state) -> bool:
             return False
         # Entry vs measured: the summary and the gate
         # measurements are one evaluation, stated twice.
-        if not _close(auc_up, _unit(oos_m.get("auc_up"))) \
+        if not _close(auc_up, _exact_unit(oos_m.get("auc_up"))) \
                 or not _close(auc_dn,
-                              _unit(oos_m.get("auc_dn"))) \
-                or not _close(ece_up, _unit(cal_m.get("ece"))) \
+                              _exact_unit(oos_m.get("auc_dn"))) \
+                or not _close(ece_up, _exact_unit(cal_m.get("ece"))) \
                 or not _close(hit,
-                              _unit(fric_m.get("hit_rate"))):
+                              _exact_unit(fric_m.get("hit_rate"))):
             return False
         # ece_dn stated twice (entry + calibration measured)
         # must be the same measurement; one side omitted while
         # the other states it is a summary that disagrees with
         # its gate. (Both absent is the pre-ece_dn shape.)
-        entry_ece_dn = _unit(entry.get("ece_dn")) \
+        entry_ece_dn = _exact_unit(entry.get("ece_dn")) \
             if entry.get("ece_dn") is not None else None
-        cal_ece_dn = _unit(cal_m.get("ece_dn")) \
+        cal_ece_dn = _exact_unit(cal_m.get("ece_dn")) \
             if cal_m.get("ece_dn") is not None else None
         if (entry_ece_dn is None) != (cal_ece_dn is None) \
                 or (cal_ece_dn is not None and (
@@ -538,15 +558,15 @@ def fresh_gate_live(state) -> bool:
         # bar, and a pooled AUC agreeing with the direction
         # AUCs it pools (min of the two in _verdict; a
         # rounded statement may sit within 0.011).
-        if not isinstance(chunks, (list, tuple)) \
+        if type(chunks) is not list \
                 or len(chunks) != GATES.stability_chunks:
             return False
         chunk_ns = []
         for chunk in chunks:
-            if not isinstance(chunk, dict):
+            if type(chunk) is not dict:
                 return False
             cn = _exact_count(chunk.get("n"))
-            cauc = _unit(chunk.get("auc"))
+            cauc = _exact_unit(chunk.get("auc"))
             if cn is None or cn < GATES.stability_min_chunk_n \
                     or cauc is None \
                     or cauc < GATES.stability_min_auc:
@@ -555,7 +575,7 @@ def fresh_gate_live(state) -> bool:
         if sum(chunk_ns) != n_scored \
                 or max(chunk_ns) - min(chunk_ns) > 1:
             return False
-        pooled = _unit(stab_m.get("pooled_auc"))
+        pooled = _exact_unit(stab_m.get("pooled_auc"))
         return pooled is not None \
             and pooled >= GATES.stability_min_auc \
             and abs(pooled - min(auc_up, auc_dn)) <= 0.011
@@ -568,14 +588,14 @@ def select_live(variants: dict) -> str | None:
     A verdict carrying blockers has not passed, whatever its
     live_allowed/status claim — blockers are part of the
     verdict, not decoration beside it."""
-    if not isinstance(variants, dict):
+    if type(variants) is not dict:
         return None
     for spec in VARIANTS:
         entry = variants.get(spec["name"])
-        if not isinstance(entry, dict):
+        if type(entry) is not dict:
             continue
         verdict = entry.get("verdict") or {}
-        if isinstance(verdict, dict) \
+        if type(verdict) is dict \
                 and verdict.get("live_allowed") is True \
                 and type(verdict.get("status")) is str \
                 and verdict.get("status") == "live" \
@@ -698,7 +718,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     """Prequential cumulative verdict over complete fresh
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
     returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
-    if not isinstance(X, pd.DataFrame) or len(X.columns) == 0 \
+    if type(X) is not pd.DataFrame or len(X.columns) == 0 \
             or any(type(c) is not str for c in X.columns) \
             or X.columns.duplicated().any() \
             or any(X[c].dtype.kind not in "fiu" for c in X.columns) \
@@ -834,7 +854,17 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
             spec["name"], scored, yu, yd, p_up, p_dn, p_cal,
             atr_arr, spread_arr, abstained + unrecorded,
             fit_failures)
-    live_variant = select_live(variants)
+    # Predeclared means predeclared (intel6c): a caller
+    # redefining "fresh" to an old window or a thin block
+    # gets a measurement, never a live promotion — the
+    # variant verdicts still report, live_allowed does not.
+    try:
+        predeclared = pd.Timestamp(fresh_start) == FRESH_START \
+            and type(block_bars) is int \
+            and block_bars == BLOCK_BARS
+    except Exception:  # noqa: BLE001 — junk start is not fresh
+        predeclared = False
+    live_variant = select_live(variants) if predeclared else None
     return {
         "fresh_start": str(fresh_start),
         "block_bars": block_bars,
@@ -868,7 +898,9 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
                 "fired": 0, "hit_rate": None, "verdict": verdict}
     up, dn, cal = p_up[scored], p_dn[scored], p_cal[scored]
     y_u, y_d = yu[scored], yd[scored]
-    fired = np.maximum(up, dn) >= THRESHOLD
+    # An exact tie states no direction: firing it as UP
+    # (hit read off y_up) fabricated a direction (intel6c).
+    fired = (np.maximum(up, dn) >= THRESHOLD) & (up != dn)
     hit = np.where(up >= dn, y_u, y_d)
     atr_s, spread_s = atr_row[scored], spread_row[scored]
     measurable = (np.isfinite(atr_s) & (atr_s > 0)
@@ -951,7 +983,7 @@ def evaluate_frames(frames: dict, now=None) -> dict:
     if type(frames) is not dict or any(
             type(tf) is not str
             or (frame is not None
-                and not isinstance(frame, pd.DataFrame))
+                and type(frame) is not pd.DataFrame)
             for tf, frame in frames.items()):
         raise ValueError(
             "evaluate_frames: frames is not a TF mapping")
@@ -1031,7 +1063,8 @@ def fresh_block_count(h1_index, now=None) -> int:
         now = pd.Timestamp.now(tz="UTC")
     if now is not None:
         if isinstance(now, (bool, int, float, np.bool_,
-                            np.integer, np.floating)):
+                            np.integer, np.floating)) \
+                or (isinstance(now, str) and type(now) is not str):
             return 0
         try:
             cap = pd.Timestamp(now)
@@ -1047,12 +1080,18 @@ def fresh_block_count(h1_index, now=None) -> int:
     # not H1 coverage; count labelled blocks per contiguous
     # run only (intel6b).
     total = 0
-    run = 1 if len(fresh_times) else 0
+    run_start = 0
     for i in range(1, len(fresh_times) + 1):
         if i == len(fresh_times) or fresh_times[i] \
-                - fresh_times[i - 1] > pd.Timedelta(days=14):
-            total += max(0, run - HORIZON) // BLOCK_BARS
-            run = 1
-        else:
-            run += 1
+                - fresh_times[i - 1] > pd.Timedelta(days=7):
+            run = fresh_times[run_start:i]
+            labelled = run[:max(0, len(run) - HORIZON)]
+            # Same span rule as plan_blocks: a sparse tape is
+            # not a week of H1 coverage (intel6c).
+            total += sum(
+                1 for j in range(len(labelled) // BLOCK_BARS)
+                if labelled[(j + 1) * BLOCK_BARS - 1]
+                - labelled[j * BLOCK_BARS]
+                <= pd.Timedelta(days=14))
+            run_start = i
     return total

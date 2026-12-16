@@ -96,11 +96,30 @@ def run(df: pd.DataFrame | None = None,
         gate=gate, standalone=standalone, control=control)
 
 
+def _num(value):
+    if type(value) not in (int, float):
+        return None
+    import math
+    return float(value) if math.isfinite(value) else None
+
+
 def _book_row(name: str, b: dict) -> str:
-    return (f"| {name} | {b['trades']} | {b['win_rate']:.1f} | "
-            f"{b['pf']:.2f} | {b['return_pct']:+.2f}% | "
-            f"{b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | "
-            f"{b['avg_r']:+.3f} |")
+    # Exact stored numbers only (intel6c): a lying dict/float
+    # or an injected name must not mint a book row.
+    if type(b) is not dict:
+        b = {}
+    vals = {k: _num(b.get(k)) for k in (
+        "trades", "win_rate", "pf", "return_pct", "max_dd_pct",
+        "sharpe", "avg_r")}
+    label = name if type(name) is str and name.isprintable() \
+        and len(name) <= 64 else "book"
+    if any(v is None for v in vals.values()):
+        return f"| {label} | — | — | — | — | — | — | — |"
+    return (f"| {label} | {int(vals['trades'])} | "
+            f"{vals['win_rate']:.1f} | {vals['pf']:.2f} | "
+            f"{vals['return_pct']:+.2f}% | "
+            f"{vals['max_dd_pct']:.2f}% | {vals['sharpe']:.2f} | "
+            f"{vals['avg_r']:+.3f} |")
 
 
 def build_report(r: ForecastRun) -> str:

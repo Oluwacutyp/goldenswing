@@ -105,8 +105,13 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
     out = pd.DataFrame({"y_up": y_up, "y_dn": y_dn}, index=index)
     h = pos_int(horizon)
     fav, adv = fin(fav_mult), fin(adv_mult)
+    # Geometry floors: registered specs run fav 1.5-4.0 /
+    # adv 0.75-1.5 at the house 2:1.  An epsilon favourable
+    # barrier against a huge adverse one minted a win on any
+    # tick — a loosened label definition, not a big move.
     if h is None or fav is None or adv is None \
-            or fav <= 0 or adv <= 0:
+            or not 0.25 <= adv <= 4.0 \
+            or not 0.5 <= fav <= 8.0 or fav <= adv:
         return out
     # Unsorted/duplicate timestamps label from the past: the
     # window t+1..t+h is only forward if time is. A non-time

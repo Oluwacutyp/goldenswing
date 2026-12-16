@@ -33,29 +33,33 @@ from ..backtest.harness import (
     slice_stats,
 )
 from ..golden.detector import GoldenSignal
-from ._guard import _numeric_array, frame_arrays
-from ._guard import count as _count
 from ._guard import fin as _fin
-from ._guard import unit as _unit
+from ._guard import frame_arrays
 from .labels import ADV_MULT, FAV_MULT
 
 GATE_THRESHOLDS = (0.5, 0.6)
 ALERT_COOLDOWN = 24      # bars between standalone alerts
 
 
+def _exact_num(value) -> float | None:
+    if type(value) not in (int, float) and not (
+            isinstance(value, (np.integer, np.floating))
+            and type(value).__module__ == "numpy"):
+        return None
+    return _fin(value)
+
+
 def _prob(value) -> float | None:
     """Probability or absent — np.bool_ is not a bool to
     isinstance, so the scalar guard alone waved True through
-    as probability 1."""
-    if isinstance(value, np.bool_):
-        return None
-    return _unit(value)
+    as probability 1; a lying float subclass claims a
+    probability it does not store (intel6c)."""
+    v = _exact_num(value)
+    return v if v is not None and 0.0 <= v <= 1.0 else None
 
 
 def _years(value) -> float:
-    if isinstance(value, np.bool_):
-        return 0.0
-    v = _fin(value)
+    v = _exact_num(value)
     return v if v is not None and v > 0 else 0.0
 
 
@@ -65,7 +69,7 @@ def _prob_map(probs) -> dict[int, tuple]:
     (a duplicated index made .loc return a frame and crash,
     or silently pick one of two claims)."""
     out: dict[int, tuple] = {}
-    if probs is None or not hasattr(probs, "columns") \
+    if type(probs) is not pd.DataFrame \
             or probs.columns.duplicated().any() \
             or not {"ens_up", "ens_dn"} <= set(probs.columns):
         return out
@@ -75,8 +79,8 @@ def _prob_map(probs) -> dict[int, tuple]:
     dup = set(probs.index[probs.index.duplicated()])
     for t, pu, pdn in zip(probs.index, probs["ens_up"],
                           probs["ens_dn"]):
-        if isinstance(t, (bool, np.bool_)) or not isinstance(
-                t, (int, np.integer)) or t in dup:
+        if not (type(t) is int or (isinstance(t, np.integer)
+                and type(t).__module__ == "numpy")) or t in dup:
             continue
         out[int(t)] = (_prob(pu), _prob(pdn))
     return out
@@ -100,9 +104,8 @@ def gate_test(df: pd.DataFrame, signals: list[GoldenSignal],
     full_book = book_metrics(build_book(outcomes, 60.0), full_years)
 
     oof = [o for o in outcomes
-           if isinstance(o.signal.index, (int, np.integer))
-           and not isinstance(o.signal.index, (bool, np.bool_))
-           and int(o.signal.index) in prob_map]
+           if type(o.signal.index) is int
+           and o.signal.index in prob_map]
     plain_oof_book = book_metrics(build_book(oof, 60.0), oof_years)
     plain_oof_shadow = slice_stats(oof)
 
@@ -111,9 +114,7 @@ def gate_test(df: pd.DataFrame, signals: list[GoldenSignal],
         kept, dropped = [], []
         for o in oof:
             d = o.signal.direction
-            if isinstance(d, (bool, np.bool_)) \
-                    or not isinstance(d, (int, np.integer)) \
-                    or int(d) not in (1, -1):
+            if type(d) is not int or d not in (1, -1):
                 dropped.append(o)
                 continue
             pv = prob_map[int(o.signal.index)][0 if d == 1 else 1]
@@ -142,13 +143,14 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
     ``adv_mult`` x ATR, target ``fav_mult`` x ATR); other horizons
     pass their own registered spec (see labels.HORIZON_SPECS)."""
     th = _prob(threshold)
-    cd = _count(cooldown)
-    fav, adv = _fin(fav_mult), _fin(adv_mult)
+    cd = cooldown if type(cooldown) is int \
+        and 0 <= cooldown <= 10 ** 9 else None
+    fav, adv = _exact_num(fav_mult), _exact_num(adv_mult)
     # Threshold 0 admits a 0/0 tie as an UP alert — a direction
     # fabricated from no lean at all. A threshold must bite.
     if th is None or th <= 0 or cd is None or fav is None \
-            or adv is None or fav <= 0 or adv <= 0 or df is None \
-            or not hasattr(df, "columns") \
+            or adv is None or fav <= 0 or adv <= 0 \
+            or type(df) is not pd.DataFrame \
             or df.columns.duplicated().any() \
             or "close" not in df.columns \
             or df["close"].dtype.kind not in "fiu" \
@@ -170,8 +172,22 @@ def standalone_alerts(df: pd.DataFrame, probs: pd.DataFrame,
             return []
     else:
         sound = np.ones(len(df), dtype=bool)
-    atr_arr = _numeric_array(atr) if atr is not None \
-        else np.array([])
+    # Lying-float elements claim an ATR they do not store:
+    # object arrays are read element-exact (intel6c).
+    if atr is None:
+        atr_arr = np.array([])
+    elif isinstance(atr, np.ndarray) and atr.dtype.kind in "fiu":
+        atr_arr = atr.astype(float)
+    else:
+        try:
+            raw_atr = np.asarray(atr, dtype=object)
+        except (TypeError, ValueError):
+            raw_atr = np.array([], dtype=object)
+        atr_arr = np.array(
+            [_exact_num(v) if _exact_num(v) is not None
+             else np.nan for v in raw_atr.ravel()],
+            dtype=float).reshape(raw_atr.shape) \
+            if raw_atr.ndim else np.array([])
     if atr_arr.shape != (len(df),):
         return []
     prob_map = _prob_map(probs)
@@ -262,7 +278,7 @@ def permutation_control(df: pd.DataFrame, probs: pd.DataFrame,
     geometry (2:1 at a ~35% base rate) plus the v2 exits are doing
     the work, not forecast skill."""
     if _prob(threshold) is None or _prob(threshold) <= 0 \
-            or probs is None or not hasattr(probs, "columns") \
+            or type(probs) is not pd.DataFrame \
             or probs.columns.duplicated().any() \
             or not {"ens_up", "ens_dn"} <= set(probs.columns):
         return {"threshold": threshold, "seeds": 0,
@@ -274,13 +290,12 @@ def permutation_control(df: pd.DataFrame, probs: pd.DataFrame,
     books, shadows = [], []
     seen_seeds: set[int] = set()
     for seed in seeds or ():
-        if isinstance(seed, (bool, np.bool_)) or not isinstance(
-                seed, (int, np.integer)) or seed < 0 \
-                or int(seed) in seen_seeds:
+        if type(seed) is not int or seed < 0 \
+                or seed in seen_seeds:
             continue
         # One permutation counted thrice is one control, not
         # three independent nulls.
-        seen_seeds.add(int(seed))
+        seen_seeds.add(seed)
         rng = np.random.default_rng(seed)
         shuffled = probs.copy()
         perm = rng.permutation(len(shuffled))

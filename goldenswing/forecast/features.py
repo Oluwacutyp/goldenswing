@@ -36,6 +36,15 @@ def _fin(value):
     return _guard_fin(value)
 
 
+def _has_attr(obj, name) -> bool:
+    """Attribute presence without invoking a flipping
+    property getter (the check itself must not consume /
+    flip the value the row then reads)."""
+    if name in getattr(obj, "__dict__", {}):
+        return True
+    return any(name in vars(cls) for cls in type(obj).__mro__)
+
+
 def _is(value, target) -> bool:
     """Exact vocabulary match: selective-equality str
     subclasses storing junk never read as the label."""
@@ -65,6 +74,7 @@ def detector_opinions(states: list[MarketState],
     if not isinstance(states, (list, tuple)):
         raise ValueError(  # noqa: TRY004 — guard channel
             "detector_opinions: states not a list")
+    states = list(states)  # snapshot: flipping list TOCTOU
     det = detector or GoldenSwingDetector(combo_a_config())
     n = len(states)
     score = np.zeros(n)
@@ -146,7 +156,8 @@ def _zone_dist(close, bottom, top) -> float:
 
 
 def _nearest_dist_atr(state: MarketState, direction: int, which: str,
-                      cap: float = 5.0) -> float:
+                      cap: float = 5.0, close_raw=None,
+                      atr_raw=None) -> float:
     """Distance in ATRs from close to the nearest FVG/OB of the given
     direction (0 when inside it); ``cap`` when none is active."""
     items = state.active_fvgs if which == "fvg" else state.active_obs
@@ -165,9 +176,10 @@ def _nearest_dist_atr(state: MarketState, direction: int, which: str,
                 and created > state_idx:
             continue  # zone from a future bar: look-ahead
         best = min(best, _zone_dist(
-            state.close, getattr(it, "bottom", None),
+            close_raw if close_raw is not None else state.close,
+            getattr(it, "bottom", None),
             getattr(it, "top", None)))
-    atr_v = _fin(state.atr)
+    atr_v = _fin(atr_raw if atr_raw is not None else state.atr)
     if not np.isfinite(best) or atr_v is None or atr_v <= 0:
         return cap
     return min(best / atr_v, cap)
@@ -199,9 +211,12 @@ def build_feature_frame(states: list[MarketState],
     look-ahead guard) — a feature row built from a later state
     must not score as if it were the decision instant.
     """
-    if not isinstance(states, (list, tuple)) or any(
-            s is None or not hasattr(s, "close")
-            or not hasattr(s, "features") for s in states):
+    if not isinstance(states, (list, tuple)):
+        raise ValueError(  # noqa: TRY004 — guard channel
+            "build_feature_frame: states carry a corrupt entry")
+    states = list(states)  # snapshot once (round6 TOCTOU)
+    if any(s is None or not _has_attr(s, "close")
+            or not _has_attr(s, "features") for s in states):
         raise ValueError(
             "build_feature_frame: states carry a corrupt entry")
     # Index alignment: shuffled / duplicated / gapped state
@@ -279,10 +294,16 @@ def build_feature_frame(states: list[MarketState],
             raise ValueError(
                 "detector opinions do not align with states")
         opinions = opinions.sort_index()
+    opinions = opinions.copy(deep=True)
     rows: list[dict] = []
     for t, s in enumerate(states):
         fs = s.features
-        atr_v = _fin(s.atr)
+        # Read close/atr ONCE per row: a flipping property
+        # stated gold for the pool check and EURUSD for the
+        # session position in the same row (round6).
+        close_raw = s.close
+        atr_raw = s.atr
+        atr_v = _fin(atr_raw)
         atr = atr_v if atr_v is not None and atr_v > 0 else np.nan
         r: dict[str, float] = {}
 
@@ -307,7 +328,7 @@ def build_feature_frame(states: list[MarketState],
         # ---- reader: liquidity / sweeps
         r["sweep_age"] = _age(s.sweep_age, 50.0)
         r["sweep_dir"] = _dir(getattr(s.last_sweep, "direction", None))
-        close_v = _fin(s.close)
+        close_v = _fin(close_raw)
         if close_v is not None and close_v <= 0:
             close_v = None  # a negative close is no price
 
@@ -327,10 +348,10 @@ def build_feature_frame(states: list[MarketState],
         r["bear_disp_age"] = _age(s.bear_disp_age, 50.0)
 
         # ---- reader: ICT level proximity
-        r["fvg_up_dist"] = _nearest_dist_atr(s, 1, "fvg")
-        r["fvg_dn_dist"] = _nearest_dist_atr(s, -1, "fvg")
-        r["ob_up_dist"] = _nearest_dist_atr(s, 1, "ob")
-        r["ob_dn_dist"] = _nearest_dist_atr(s, -1, "ob")
+        r["fvg_up_dist"] = _nearest_dist_atr(s, 1, "fvg", close_raw=close_raw, atr_raw=atr_raw)
+        r["fvg_dn_dist"] = _nearest_dist_atr(s, -1, "fvg", close_raw=close_raw, atr_raw=atr_raw)
+        r["ob_up_dist"] = _nearest_dist_atr(s, 1, "ob", close_raw=close_raw, atr_raw=atr_raw)
+        r["ob_dn_dist"] = _nearest_dist_atr(s, -1, "ob", close_raw=close_raw, atr_raw=atr_raw)
 
         # ---- reader: premium/discount + regime
         r["eq_position"] = _clip_fin(s.eq_position, -1.0, 2.0)

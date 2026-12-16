@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from ._guard import label_array, pos_int, prob_array
+from ._guard import count, label_array, pos_int, prob_array, stored_int, stored_list
 
 INITIAL_TRAIN = 5000   # bars before the first test block
 STEP = 500             # test block size / retrain cadence
@@ -39,11 +39,11 @@ MODEL_NAMES = ("gbm", "logreg", "extratrees")
 
 
 def _check_seed(seed) -> int:
-    if isinstance(seed, bool) or not isinstance(
-            seed, (int, np.integer)) or not 0 <= int(seed) < 2 ** 32:
+    v = stored_int(seed)
+    if v is None or not 0 <= v < 2 ** 32:
         raise ValueError(
-            f"seed must be an int in [0, 2**32), got {seed!r}")
-    return int(seed)
+            "seed must be an int in [0, 2**32)")
+    return v
 
 
 def make_models(seed: int = 0) -> dict:
@@ -95,25 +95,25 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
         raise ValueError(
             f"make_folds: horizon/step must be positive ints, "
             f"got horizon={horizon!r} step={step!r}")
-    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) \
-            or n < 0:
-        raise ValueError(f"make_folds: n must be a count, got {n!r}")
-    if isinstance(initial_train, bool) or not isinstance(
-            initial_train, (int, np.integer)) or initial_train < 0:
+    n = count(n)
+    if n is None:
+        raise ValueError("make_folds: n must be a count")
+    initial_train = count(initial_train)
+    if initial_train is None:
         raise ValueError(
-            f"make_folds: initial_train must be a count, "
-            f"got {initial_train!r}")
-    if int(initial_train) <= h:
+            "make_folds: initial_train must be a count")
+    if initial_train <= h:
         # The first test block would have no purged training
         # rows (train is t < start - horizon): it was silently
         # skipped and absorbed into later training, renumbering
         # folds as if OOS coverage started where asked (bt6b).
         raise ValueError(
-            f"make_folds: initial_train={initial_train!r} does "
-            f"not cover the purge horizon={horizon!r} — the "
+            f"make_folds: initial_train={initial_train} does "
+            f"not cover the purge horizon={h} — the "
             "first test block would have no training rows")
-    known = np.asarray(label_known)
-    if known.shape != (int(n),):
+    snap = stored_list(label_known)
+    known = np.asarray(snap if snap is not None else label_known)
+    if known.shape != (n,):
         raise ValueError(
             f"make_folds: label_known shape {known.shape} does "
             f"not align with n={n}")
@@ -136,7 +136,7 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
             f"make_folds: label_known dtype {known.dtype} is "
             "not a bool mask")
     folds: list[Fold] = []
-    start = int(initial_train)
+    start = initial_train
     k = 0
     while start < n:
         test = np.arange(start, min(start + st, n))

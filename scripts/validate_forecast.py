@@ -42,8 +42,29 @@ def _same_path(a: str, b: str) -> bool:
         return False
 
 
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate value flags: argparse last-wins silently
+    overwrote the first stated destination (intel6c)."""
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if _duplicate_flag(argv, ('--journal', '--out', '--json')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     parser.add_argument("--journal", required=True,
                         help="path to mt5_journal.jsonl")
     parser.add_argument("--out", default=None,
@@ -64,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is not None and (
             Path(args.out).is_symlink()
             or any(parent.is_symlink() for parent in
-                   Path(args.out).parents)):
+                   Path(args.out).absolute().parents)):
         # A symlinked --out (or any ancestor) silently
         # redirected the report write onto its target.
         print("--out is a symlink (or under a symlinked "
@@ -75,14 +96,24 @@ def main(argv: list[str] | None = None) -> int:
         print("--out exists and is not a regular file",
               file=sys.stderr)
         return 2
+    if args.out is not None and Path(args.out).exists() \
+            and Path(args.out).stat().st_nlink > 1:
+        # A hardlink alias truncates its other name (intel6c).
+        print("--out is a hardlink — refusing", file=sys.stderr)
+        return 2
     if args.out is not None and _same_path(args.out, args.journal):
         # --out == --journal overwrote the source journal with the
         # report, destroying the evidence being validated.
         print("--out must not be the journal itself", file=sys.stderr)
         return 2
+    if not args.journal.strip():
+        print("--journal must not be empty", file=sys.stderr)
+        return 2
     _journal = Path(args.journal)
-    if _journal.is_symlink() or (_journal.exists()
-                                  and not _journal.is_file()):
+    if _journal.is_symlink() or any(
+            parent.is_symlink()
+            for parent in _journal.absolute().parents) or (
+            _journal.exists() and not _journal.is_file()):
         print("--journal is not a regular file", file=sys.stderr)
         return 2
     try:
@@ -107,9 +138,10 @@ def main(argv: list[str] | None = None) -> int:
         print(report)
         if args.out:
             try:
-                Path(args.out).write_text(report + "\n",
-                                          encoding="utf-8")
-            except OSError as exc:
+                from goldenswing.forecast._guard import atomic_write_text
+                atomic_write_text(Path(args.out), report + "\n",
+                                  refuse_parent_symlink=True)
+            except (OSError, ValueError) as exc:
                 print(f"cannot write report: {exc}", file=sys.stderr)
                 return 2
     return 0

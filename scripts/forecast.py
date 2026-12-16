@@ -12,8 +12,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.forecast.run import build_report, run  # noqa: E402
 
 
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate value flags: argparse last-wins silently
+    overwrote the first stated destination (intel6c)."""
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="GoldenSwing forecaster")
+    ap = argparse.ArgumentParser(description="GoldenSwing forecaster", allow_abbrev=False)
+    if _duplicate_flag(argv, ('--out', '--refresh-data')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     ap.add_argument("--refresh-data", action="store_true")
     ap.add_argument("--out", type=Path, default=None,
                     help="report path (default: repo FORECAST.md)")

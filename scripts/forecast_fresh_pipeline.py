@@ -31,12 +31,20 @@ from goldenswing.forecast.fresh_pipeline import evaluate_frames
 EXPORT = Path("/home/hatch/workspace/gs-mt5-export-20261211")
 
 
-
 def _check_frame(df, name):
     """Corrupt/shuffled/future OHLCV is not a forecast sample:
-    sorting hid shuffles, NaN/high<low flowed into features."""
+    sorting hid shuffles, NaN/high<low flowed into features.
+    Bool/string columns coerced under to_numeric (True->1.0,
+    "4000"->4000) and duplicate columns hid a second claim
+    on the same bar field (intel6c)."""
     import math as _math
     from datetime import datetime, timedelta, timezone
+    if type(df) is not pd.DataFrame \
+            or df.columns.duplicated().any() \
+            or any(type(c) is not str for c in df.columns) \
+            or not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.hasnans or df.index.has_duplicates:
+        raise ValueError(f"{name}: corrupt frame shape")
     if not df.index.is_monotonic_increasing:
         raise ValueError(f"{name}: timestamps not increasing")
     if len(df) and df.index[-1].to_pydatetime() > \
@@ -45,10 +53,15 @@ def _check_frame(df, name):
     for col in ("open", "high", "low", "close", "volume"):
         if col not in df.columns:
             raise ValueError(f"{name}: missing {col}")
-        vals = pd.to_numeric(df[col], errors="coerce")
+        if df[col].dtype.kind not in "fiu":
+            raise ValueError(f"{name}: corrupt {col}")
+        vals = df[col].astype(float)
         if vals.isna().any() or not vals.map(_math.isfinite).all():
             raise ValueError(f"{name}: corrupt {col}")
         df[col] = vals
+    if "spread" in df.columns \
+            and df["spread"].dtype.kind not in "fiu":
+        raise ValueError(f"{name}: corrupt spread")
     if (df[["open", "high", "low", "close"]] <= 0).any().any() \
             or (df["volume"] < 0).any() \
             or (df["high"] < df["low"]).any() \
@@ -73,12 +86,16 @@ def load_frames(export: Path) -> dict:
                 f"ambiguous {tf} export in {export}: "
                 f"{[m.name for m in matches]}")
         import stat as _stat
-        if matches[0].is_symlink() or not _stat.S_ISREG(
-                matches[0].lstat().st_mode):
+        if matches[0].is_symlink() or any(
+                a.is_symlink()
+                for a in matches[0].absolute().parents) \
+                or not _stat.S_ISREG(matches[0].lstat().st_mode) \
+                or matches[0].lstat().st_nlink > 1:
             raise ValueError(f"{matches[0].name}: not a regular file")
         df = pd.read_csv(matches[0])
         if "time" not in df.columns \
-                or any(str(c).startswith("time.")
+                or df.columns.duplicated().any() \
+                or any(type(c) is not str or "." in c
                        for c in df.columns) \
                 or df["time"].dtype.kind in "fiu" \
                 or df["time"].astype(str).str.fullmatch(
@@ -106,23 +123,42 @@ def _json_safe(obj, _seen=None, _depth=0):
     instead of a RecursionError at write time."""
     if _depth > 50:
         return None
-    if isinstance(obj, (bool, np.bool_)):
-        return bool(obj)
-    if isinstance(obj, (int, np.integer)):
+    if type(obj) is bool:
+        return obj
+    if type(obj) is int or (isinstance(obj, np.integer)
+                            and type(obj).__module__ == "numpy"):
         return int(obj) if abs(int(obj)) <= 10 ** 15 else None
-    if isinstance(obj, (float, np.floating)):
+    if type(obj) is float or (isinstance(obj, np.floating)
+                              and type(obj).__module__ == "numpy"):
         v = float(obj)
         return v if math.isfinite(v) else None
-    if isinstance(obj, dict):
+    if type(obj) is dict:
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
         _seen.add(id(obj))
-        out = {str(k)[:128]: _json_safe(v, _seen, _depth + 1)
-               for k, v in obj.items()}
+        # Known report keys only (intel6c): an arbitrary
+        # key string (a token) never reaches the file.
+        _KEYS = {
+            "fresh_start", "block_bars", "blocks_evaluated",
+            "fresh_rows_graded", "variants", "live_variant",
+            "live_allowed", "status", "expanding_all",
+            "trend_matched", "vol_matched", "trend_vol_matched",
+            "n_scored", "abstained", "fit_failures", "auc_up",
+            "auc_dn", "ece_up", "ece_dn", "fired", "hit_rate",
+            "base_up", "base_dn", "verdict", "blockers", "gates",
+            "gate_set_version", "system", "detail", "measured",
+            "out_of_sample", "calibration", "friction",
+            "stability", "n_holdout", "horizon", "n", "ece",
+            "n_signals", "n_refused", "refused_ratio", "chunks",
+            "pooled_auc", "auc", "label", "fired_up", "fired_dn",
+            "refused", "A_gate_window", "B_fresh", "B_expanding"}
+        out = {k: _json_safe(v, _seen, _depth + 1)
+               for k, v in obj.items()
+               if type(k) is str and k in _KEYS}
         _seen.discard(id(obj))
         return out
-    if isinstance(obj, (list, tuple)):
+    if type(obj) in (list, tuple):
         _seen = set() if _seen is None else _seen
         if id(obj) in _seen:
             return None
@@ -131,7 +167,9 @@ def _json_safe(obj, _seen=None, _depth=0):
         _seen.discard(id(obj))
         return out
     if type(obj) is str:
-        return obj
+        # Single-line, bounded: report strings are verdict
+        # vocabulary, not a channel for injected records.
+        return obj[:512] if obj.isprintable() else None
     return None
 
 
@@ -155,12 +193,35 @@ def _out_refused(out: Path, export: Path) -> bool:
     return False
 
 
+def _duplicate_flag(argv, flags) -> bool:
+    """Duplicate value flags: argparse last-wins silently
+    overwrote the first stated destination (intel6c)."""
+    if not argv or any(t in ("-h", "--help") for t in argv):
+        return False
+    seen = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                return True
+            seen.add(name)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if _duplicate_flag(argv, ('--export', '--out')):
+        print('duplicate flag — refusing',
+              file=sys.stderr)
+        return 2
     ap.add_argument("--export", type=Path, default=EXPORT)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
-    if args.export.is_symlink() or not args.export.is_dir():
+    if args.export.is_symlink() or any(
+            a.is_symlink() for a in args.export.absolute().parents) \
+            or not args.export.is_dir():
         print(f"--export {args.export} is not a directory",
               file=sys.stderr)
         return 2
@@ -171,7 +232,11 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     try:
-        result = evaluate_frames(load_frames(args.export))
+        # Cap at bars closed by now: future-dated export bars
+        # must not mint fresh labels (intel6c).
+        result = evaluate_frames(
+            load_frames(args.export),
+            now=pd.Timestamp.now(tz="UTC"))
     except (OSError, ValueError, KeyError) as exc:
         print(f"cannot evaluate export: {exc}", file=sys.stderr)
         return 2
@@ -190,8 +255,12 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(_json_safe(result), indent=2,
-                                       default=str, allow_nan=False))
+        from goldenswing.forecast._guard import atomic_write_text
+        atomic_write_text(
+            args.out,
+            json.dumps(_json_safe(result), indent=2,
+                       allow_nan=False),
+            refuse_parent_symlink=True)
         print(f"wrote {args.out}")
     return 0
 

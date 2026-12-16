@@ -56,6 +56,7 @@ from ..state_io import (
     read_state_text,
 )
 from ._guard import (
+    _numeric_array,
     count,
     fin,
     frame_arrays,
@@ -64,6 +65,10 @@ from ._guard import (
     pos_int,
     prob_array,
     rank100,
+    stored_dict,
+    stored_int,
+    stored_list,
+    stored_str,
 )
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 
@@ -92,6 +97,21 @@ def band_for_rank(rank: float) -> str | None:
     return None
 
 
+def _canon_horizon(key) -> int | None:
+    """Registered horizon under its canonical key only, read
+    from stored text: "024"/fullwidth/Arabic digits and a
+    str subclass whose isdigit/__eq__ lie are aliases, never
+    the registered horizon (and never a crash)."""
+    h = pos_int(key)
+    if h is None:
+        plain = stored_str(key)
+        if plain is not None and plain.isascii() \
+                and plain.isdigit() \
+                and str(int(plain)) == plain:
+            h = int(plain)
+    return h if h in HORIZONS else None
+
+
 def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     """The large-move read, per horizon, from up/dn ranks.
 
@@ -102,19 +122,15 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not isinstance(horizons, dict):
         return out
-    for key, pair in horizons.items():
+    for key, pair in dict.items(horizons):
         # Registered horizons under canonical keys only, first
         # statement wins: alias keys ("024"/24.9/999) minted
         # extra magnitude reads beside the real one.
-        horizon = pos_int(key) or (
-            int(key) if isinstance(key, str) and key.isdigit()
-            and str(int(key)) == key else None)
-        if horizon is None or horizon not in HORIZONS \
-                or str(horizon) in out:
+        horizon = _canon_horizon(key)
+        if horizon is None or str(horizon) in out:
             continue
         key = horizon
-        if not isinstance(pair, dict):
-            pair = {}
+        pair = stored_dict(pair) or {}
         up_v, dn_v = rank100(pair.get("up")), rank100(pair.get("dn"))
         up_f = up_v if up_v is not None else float("nan")
         dn_f = dn_v if dn_v is not None else float("nan")
@@ -150,13 +166,18 @@ def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
     occurrence — the bar the forecast was made on; the last
     duplicate's window is a later bar's outcome. An unparseable
     or timezone-mismatched stamp is absent, never a crash."""
-    if not isinstance(record, dict) or h1 is None:
+    record = stored_dict(record)
+    if record is None or h1 is None:
         return None
     bar_time = record.get("bar_time")
-    if bar_time is None:
+    if bar_time is None or isinstance(
+            bar_time, (bool, int, float, np.integer,
+                       np.floating)):
         return None
+    plain = stored_str(bar_time)
     try:
-        ts = pd.Timestamp(bar_time)
+        ts = pd.Timestamp(
+            plain if plain is not None else bar_time)
     except Exception:  # noqa: BLE001 — absent stamp
         return None
     index = h1.index
@@ -198,62 +219,44 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     cycle; the calibration cycle resolves 400 pending entries an
     hour and was rebuilding every elapsed horizon of every entry
     on every pass."""
+    record = stored_dict(record) or {}
     pos = _bar_position(record, h1)
+    horizons = stored_dict(record.get("horizons")) or {}
     if pos is None:
         # Broken chronology with the bar present is void (the
         # outcome is unknowable), not "fell out of window".
-        if isinstance(record, dict) and isinstance(
+        if isinstance(
                 getattr(h1, "index", None), pd.DatetimeIndex) \
                 and not h1.index.is_monotonic_increasing:
-            horizons0 = record.get("horizons")
             void0 = sorted({
-                h for h in (
-                    pos_int(k) or (int(k) if isinstance(k, str)
-                                   and k.isdigit()
-                                   and str(int(k)) == k else None)
-                    for k in (horizons0 if isinstance(
-                        horizons0, dict) else {}))
-                if h in HORIZONS})
+                h for h in (_canon_horizon(k) for k in horizons)
+                if h is not None})
             return {"void": void0} if void0 else {}
         return None
 
-    def _canon(value):
-        h = pos_int(value) or (
-            int(value) if isinstance(value, str)
-            and value.isdigit() and str(int(value)) == value
-            else None)
-        return h if h in HORIZONS else None
-
+    skip_items = stored_list(skip)
+    if skip_items is None and isinstance(skip, (set, frozenset)):
+        skip_items = list(skip)
     skip_keys = {str(h) for h in (
-        _canon(s) for s in skip) if h is not None} \
-        if isinstance(skip, (list, tuple, set, frozenset)) else set()
-    try:
-        atr_arr = np.asarray(atr_values, dtype=float)
-    except (TypeError, ValueError):
-        return {"void": sorted(
-            {int(k) for k in (record.get("horizons") or {})
-             if str(k).isdigit()})} if isinstance(
-                 record.get("horizons"), dict) else {}
+        _canon_horizon(s) for s in (skip_items or []))
+        if h is not None}
+    # Bool/string ATR coerced under dtype=float (True->1.0,
+    # "1"->1.0) and minted label wins at a fabricated scale;
+    # the numeric seam maps them to absent (void).
+    atr_arr = _numeric_array(atr_values)
     if atr_arr.shape != (len(h1),):
         # Misaligned ATR labels the wrong bars: void, never guess.
-        horizons = record.get("horizons")
-        void_all = []
-        if isinstance(horizons, dict):
-            for k in horizons:
-                try:
-                    void_all.append(int(k))
-                except (TypeError, ValueError):
-                    continue
-        return {"void": sorted(set(void_all))} if void_all else {}
+        void_all = sorted({
+            h for h in (_canon_horizon(k) for k in horizons)
+            if h is not None})
+        return {"void": void_all} if void_all else {}
     out: dict[str, Any] = {}
     void: list[int] = []
-    horizons = record.get("horizons")
     seen_h: set[int] = set()
-    for key in horizons if isinstance(horizons, dict) else {}:
+    for key in horizons:
         # Exact horizon keys only: int(24.9)/int(True)/"024"
-        # fabricated a registered horizon (realized_outcomes
-        # already refused these; resolve did not).
-        horizon = _canon(key)
+        # fabricated a registered horizon.
+        horizon = _canon_horizon(key)
         if horizon is None or horizon in seen_h \
                 or str(horizon) in skip_keys:
             continue
@@ -353,7 +356,14 @@ def apply_platt_calibrator(calibrator, probs):
         raw = np.asarray(calibrator.predict_proba(logit))
     except Exception:  # noqa: BLE001 — absent, never a crash
         return out
-    classes = list(getattr(calibrator, "classes_", [0, 1]))
+    raw_classes = getattr(calibrator, "classes_", [0, 1])
+    snap = stored_list(raw_classes)
+    if snap is None:
+        try:
+            snap = list(raw_classes)
+        except TypeError:
+            return out
+    classes = [stored_int(c) for c in snap]
     # Bool/string proba coerced under dtype=float (True->1.0
     # clipped to a stated 0.99); extra columns / rows not
     # summing to 1 / duplicate or bool classes are a forged
@@ -362,8 +372,7 @@ def apply_platt_calibrator(calibrator, probs):
             or len(raw) != int(ok.sum()) \
             or raw.shape[1] != len(classes) \
             or sorted(classes, key=str) != [0, 1] \
-            or any(isinstance(c, (bool, np.bool_))
-                   for c in classes):
+            or any(c is None for c in classes):
         return out
     proba = raw.astype(float)
     if not np.all(np.isfinite(proba)) \
@@ -399,15 +408,17 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
     close, high, low = arrays["close"], arrays["high"], arrays["low"]
     ref = close[pos]
     out: dict[str, Any] = {}
-    horizons = record.get("horizons")
-    for key in horizons if isinstance(horizons, dict) else {}:
-        # Exact horizon keys only: int(inf) raised OverflowError
-        # out of the resolution cycle; int(True)/int(24.9)
-        # fabricated a registered horizon.
-        horizon = pos_int(key) or (int(key) if isinstance(
-            key, str) and key.isdigit() else None)
-        if horizon is None:
+    record = stored_dict(record) or {}
+    horizons = stored_dict(record.get("horizons")) or {}
+    seen_h: set[int] = set()
+    for key in horizons:
+        # Canonical horizon keys only: "024"/fullwidth digits
+        # respelled a registered horizon and duplicate aliases
+        # overwrote the first statement.
+        horizon = _canon_horizon(key)
+        if horizon is None or horizon in seen_h:
             continue
+        seen_h.add(horizon)
         try:
             spec_for(horizon)
         except KeyError:
@@ -465,15 +476,21 @@ class CalibrationBook:
         # fail-closed; it never prints into the trust feed.
         clean: dict[str, Any] = {
             "dir": {}, "mag": {}, "base_dir": {}, "base_mag": {}}
-        if not isinstance(data, dict):
+        data = stored_dict(data)
+        if data is None:
             self.data = clean
             return
         band_span = {name: (lo, min(hi, 100.0))
                      for lo, hi, name in RANK_BANDS}
 
         def _slot(store: str, key: Any, slot: Any):
-            """(clean_key, clean_slot) or None for one slot."""
-            if not isinstance(slot, dict) or not isinstance(key, str):
+            """(clean_key, clean_slot) or None for one slot.
+            Stored items/text only: a slot dict whose .get
+            claims n=100/hits=90 over stored 1/0, or a key
+            whose split/startswith lie, is forged evidence."""
+            slot = stored_dict(slot)
+            key = stored_str(key)
+            if slot is None or key is None:
                 return None
             parts = key.split("|")
             hit_key = "moves" if store in ("mag", "base_mag") \
@@ -522,8 +539,8 @@ class CalibrationBook:
             return key, out
 
         for store in list(clean):
-            slots = data.get(store)
-            if not isinstance(slots, dict):
+            slots = stored_dict(data.get(store))
+            if slots is None:
                 continue
             for key, slot in slots.items():
                 got = _slot(store, key, slot)
@@ -538,10 +555,25 @@ class CalibrationBook:
             bases = {d: clean["base_dir"].get(f"{h}|{d}")
                      for d in ("up", "dn")}
             base_m = clean["base_mag"].get(h)
-            if all(bases.values()) and base_m and (
-                    len({bases["up"]["n"], bases["dn"]["n"],
-                         base_m["n"]}) != 1
-                    or base_m["moves"] != bases["up"]["hits"]
+            # Mutual exclusion holds even when the magnitude
+            # base is absent/invalid: both direction bases
+            # count the same resolutions and y_up+y_dn <= 1,
+            # so hits cannot sum past n (990+990 over n=1000
+            # printed two 0.99 base rates for one race).
+            inconsistent = False
+            if all(bases.values()):
+                inconsistent = (
+                    bases["up"]["n"] != bases["dn"]["n"]
+                    or bases["up"]["hits"] + bases["dn"]["hits"]
+                    > bases["up"]["n"])
+            if base_m and any(bases.values()):
+                present = [b for b in bases.values() if b]
+                inconsistent = inconsistent or any(
+                    b["n"] != base_m["n"]
+                    or base_m["moves"] < b["hits"]
+                    for b in present)
+            if inconsistent or (all(bases.values()) and base_m
+                    and base_m["moves"] != bases["up"]["hits"]
                     + bases["dn"]["hits"]):
                 for store in clean.values():
                     for k in [k for k in store
@@ -579,34 +611,33 @@ class CalibrationBook:
         and magnitude pressure is derived from the journaled
         ranks, never trusted from the magnitude block."""
         folded = 0
-        if not isinstance(record, dict) \
-                or not isinstance(resolution, dict):
+        record = stored_dict(record)
+        resolution = stored_dict(resolution)
+        if record is None or resolution is None:
             return 0
         # Revalidate: data mutated post-construction is as
         # untrusted as persisted data.
         self.data = CalibrationBook(self.data).data
-        horizons = record.get("horizons")
-        horizons = horizons if isinstance(horizons, dict) else {}
+        horizons = stored_dict(record.get("horizons")) or {}
         seen: set[int] = set()
         for key, outcome in resolution.items():
-            if key == "void" or not isinstance(outcome, dict):
+            if stored_str(key) == "void":
                 continue
-            horizon = pos_int(key) or (
-                int(key) if isinstance(key, str)
-                and key.isdigit() and str(int(key)) == key
-                else None)
-            if horizon is None or horizon not in HORIZONS \
-                    or horizon in seen:
+            outcome = stored_dict(outcome)
+            if outcome is None:
+                continue
+            horizon = _canon_horizon(key)
+            if horizon is None or horizon in seen:
                 continue
             seen.add(horizon)
             y_up, y_dn = label01(outcome.get("y_up")), \
                 label01(outcome.get("y_dn"))
             if y_up is None or y_dn is None or (y_up and y_dn):
                 continue
-            pair = horizons.get(str(horizon))
-            if not isinstance(pair, dict):
-                pair = horizons.get(horizon)
-            pair = pair if isinstance(pair, dict) else {}
+            pair = stored_dict(horizons.get(str(horizon)))
+            if pair is None:
+                pair = stored_dict(horizons.get(horizon))
+            pair = pair or {}
             ranks = {}
             for direction, y in (("up", y_up), ("dn", y_dn)):
                 rank = rank100(pair.get(direction))
@@ -745,10 +776,71 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     except Exception:
         quarantine(path)
         return state, True
+    def _stamp_ok(value):
+        """Parsed stamp inside [2000, now+1d], else None.  A
+        pending/sample bar in year 2999 crashed the load on
+        nanosecond overflow, and a merely-future bar is a
+        forecast from bars that do not exist yet."""
+        import datetime as _dt
+
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            stamp = pd.Timestamp(value)
+        except Exception:  # noqa: BLE001 — absent stamp
+            return None
+        if pd.isna(stamp):
+            return None
+        aware = stamp if stamp.tzinfo is not None \
+            else stamp.tz_localize("UTC")
+        now = pd.Timestamp(_dt.datetime.now(_dt.timezone.utc))
+        if aware < pd.Timestamp("2000-01-01", tz="UTC") \
+                or aware > now + pd.Timedelta(days=1):
+            return None
+        return aware
+
     if isinstance(loaded.get("samples"), list):
-        state["samples"] = [e for e in loaded["samples"]
-                            if isinstance(e, dict)][
-                                -SAMPLE_RING_CAP:]
+        # Present fields must be possible: a forged sample
+        # (both labels won, ret +500%, future bar) entered the
+        # outlook conditioning pool verbatim.  Absent fields
+        # stay absent (legacy partial samples; the pool
+        # filters incomplete rows itself).
+        samples = []
+        for e in loaded["samples"]:
+            if not isinstance(e, dict):
+                continue
+            if "horizon" in e \
+                    and _canon_horizon(e.get("horizon")) is None:
+                continue
+            if "bar_time" in e and _stamp_ok(
+                    e.get("bar_time")) is None:
+                continue
+            bad = False
+            for rank_key in ("up", "dn"):
+                if e.get(rank_key) is not None and rank100(
+                        e.get(rank_key)) is None:
+                    bad = True
+            ret = fin(e.get("ret_pct")) \
+                if "ret_pct" in e else None
+            if "ret_pct" in e and (ret is None or ret <= -100.0
+                                   or ret > 1e6):
+                bad = True
+            for run_key in ("run_up", "run_dn"):
+                if run_key in e:
+                    run = fin(e.get(run_key))
+                    if run is None or run < 0:
+                        bad = True
+            y_up = label01(e.get("y_up")) if "y_up" in e else None
+            y_dn = label01(e.get("y_dn")) if "y_dn" in e else None
+            if ("y_up" in e and e.get("y_up") is not None
+                    and y_up is None) \
+                    or ("y_dn" in e and e.get("y_dn") is not None
+                        and y_dn is None) \
+                    or (y_up == 1 and y_dn == 1):
+                bad = True
+            if not bad:
+                samples.append(e)
+        state["samples"] = samples[-SAMPLE_RING_CAP:]
     if isinstance(loaded.get("pending"), list):
         # Pending entries the cycle dereferences whole: a
         # shapeless entry crashed it far from the load, and a
@@ -759,17 +851,12 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             if not isinstance(e, dict):
                 continue
             bar = e.get("bar_time")
-            if not isinstance(bar, str) or not bar.strip() \
-                    or not isinstance(e.get("horizons"), dict):
+            if not isinstance(e.get("horizons"), dict):
                 continue
-            try:
-                stamp = pd.Timestamp(bar)
-            except Exception:  # noqa: BLE001, S112 — absent stamp
+            stamp = _stamp_ok(bar)
+            if stamp is None:
                 continue
-            if pd.isna(stamp):
-                continue
-            key = (int(stamp.value) if stamp.tzinfo is None
-                   else int(stamp.tz_convert("UTC").value))
+            key = int(stamp.value)
             if key in seen_bars:
                 continue
             seen_bars.add(key)
@@ -777,12 +864,10 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             e = dict(e)
             e["resolved"] = sorted({
                 str(h) for h in (
-                    pos_int(r) or (int(r) if isinstance(r, str)
-                                   and r.isdigit()
-                                   and str(int(r)) == r else None)
+                    _canon_horizon(r)
                     for r in (resolved if isinstance(
                         resolved, (list, tuple)) else ()))
-                if h in HORIZONS}, key=int)
+                if h is not None}, key=int)
             pending.append(e)
         state["pending"] = pending[-400:]  # register cap
     for key in ("book", "prob_book", "fresh_gate"):
@@ -795,13 +880,29 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 and 0 <= v <= 10 ** 9:
             state[key] = v
     for key in ("last_summary_day", "last_cycle_bar"):
-        if isinstance(loaded.get(key), str):
-            state[key] = loaded[key]
-    # Unknown keys ride along only when JSON-shaped scalars/
-    # containers — forward compatibility without type poison
-    # in the known fields above.
+        value = loaded.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 64:
+            state[key] = value
+    # Unknown keys ride along for forward compatibility —
+    # except self-certifying gate vocabulary: a forged
+    # top-level live_allowed/status/verdict (or a respelled
+    # variant) is not state, it is a claim, and it does not
+    # ride into the next save as if the system stated it.
+    import unicodedata as _ud
+
+    def _self_certifying(key) -> bool:
+        if not isinstance(key, str):
+            return True
+        norm = _ud.normalize("NFKC", key)
+        norm = "".join(ch for ch in norm
+                       if _ud.category(ch) != "Cf")
+        norm = norm.casefold().replace("-", "_") \
+            .replace(" ", "_")
+        return norm in {"live_allowed", "status", "blockers",
+                        "gates", "verdict", "live"}
+
     for key, value in loaded.items():
-        if key not in state:
+        if key not in state and not _self_certifying(key):
             state[key] = value
     return state, False
 

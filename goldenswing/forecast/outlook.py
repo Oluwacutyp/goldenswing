@@ -60,15 +60,17 @@ no order path reads this block — forecasts stay research/shadow.
 """
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from ._guard import count as _count
+from ._guard import count as _count_g
 from ._guard import fin as _fin2
-from ._guard import frame_arrays, label01, pos_int, rank100
-from ._guard import unit as _unit
+from ._guard import frame_arrays, label01
+from ._guard import rank100 as _rank100_g
+from ._guard import unit as _unit_g
 from .calibration import band_for_rank
 from .labels import HORIZONS, spec_for
 
@@ -105,10 +107,73 @@ HORIZON_TAGS: dict[int, str] = {12: "12h", 24: "1d", 72: "3d",
                                 168: "7d", 360: "15d"}
 
 
+def _exact_scalar(value: Any) -> bool:
+    """Exact int/float (or genuine numpy scalar): a lying
+    subclass whose __float__ claims a tame value while the
+    stored value is foreign-scale is absent (round6)."""
+    return type(value) in (int, float) or (
+        isinstance(value, (np.integer, np.floating))
+        and type(value).__module__ == "numpy")
+
+
 def _f(value: Any) -> float | None:
-    if isinstance(value, np.bool_):
-        return None
-    return _fin2(value)
+    return _fin2(value) if _exact_scalar(value) else None
+
+
+def _unit(value: Any) -> float | None:
+    return _unit_g(value) if _exact_scalar(value) else None
+
+
+def _rank100(value: Any) -> float | None:
+    return _rank100_g(value) if _exact_scalar(value) else None
+
+
+def _count(value: Any) -> int | None:
+    return _count_g(value) if _exact_scalar(value) else None
+
+
+def _canon_horizon(key: Any) -> int | None:
+    """Canonical horizon key only: exact int, or the exact
+    ASCII digit string str(h). Fullwidth/zero-width/leading-
+    zero/lying-subclass respellings mint no horizon."""
+    if type(key) is int:
+        return key if 0 < key <= 10 ** 9 else None
+    if isinstance(key, np.integer) \
+            and type(key).__module__ == "numpy":
+        v = int(key)
+        return v if 0 < v <= 10 ** 9 else None
+    if type(key) is str and key.isascii() and key.isdigit() \
+            and str(int(key)) == key:
+        return int(key)
+    return None
+
+
+def _is(value: Any, target: str) -> bool:
+    """Exact vocabulary: selective-equality str subclasses
+    storing junk never read as the label."""
+    return type(value) is str and value == target
+
+
+def _canonical_map(mapping: Any) -> dict[int, Any]:
+    """{horizon: value} for registered horizons only.
+    Non-canonical keys are absent; a horizon stated twice
+    under alias keys (24 and "24") is ambiguous and dropped
+    whole — one clock must not fake a split/agreement."""
+    out: dict[int, Any] = {}
+    ambiguous: set[int] = set()
+    if not isinstance(mapping, dict):
+        return out
+    for key, value in list(mapping.items()):
+        h = _canon_horizon(key)
+        if h is None or h not in HORIZONS:
+            continue
+        if h in out:
+            ambiguous.add(h)
+        else:
+            out[h] = value
+    for h in ambiguous:
+        del out[h]
+    return out
 
 
 def _r(value: float | None, nd: int = 2) -> float | None:
@@ -116,14 +181,22 @@ def _r(value: float | None, nd: int = 2) -> float | None:
 
 
 def _clean_text(value, limit=80) -> str:
-    first = str(value).splitlines()[0] if str(value) else ""
+    # Exact str, or a genuine timestamp/number rendered by
+    # type; a lying str subclass / arbitrary __str__ object
+    # states nothing.
+    if type(value) is str:
+        text = value
+    elif isinstance(value, (pd.Timestamp,)) \
+            or type(value) in (int, float):
+        text = str(value)
+    else:
+        return ""
+    first = text.splitlines()[0] if text else ""
     return "".join(c for c in first if c.isprintable())[:limit]
 
 
 def tag_for(horizon: int) -> str:
-    h = pos_int(horizon)
-    if h is None and isinstance(horizon, str) and horizon.isdigit():
-        h = int(horizon)
+    h = _canon_horizon(horizon)
     return HORIZON_TAGS.get(h, f"{h}b") if h else "?b"
 
 
@@ -142,7 +215,7 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
     """
     empty = {"ret_pct": np.zeros(0), "run_up": np.zeros(0),
              "run_dn": np.zeros(0)}
-    h = pos_int(horizon)
+    h = _canon_horizon(horizon)
     if h1 is None or h is None or not hasattr(h1, "index") \
             or len(h1) <= h:
         return empty
@@ -183,7 +256,7 @@ def _dominant(up: float | None, dn: float | None
     """The ensemble's dominant side at one horizon: the higher
     rank and its direction.  (None, None) when either side is
     unscored — a one-sided read has no state to condition on."""
-    up_v, dn_v = rank100(up), rank100(dn)
+    up_v, dn_v = _rank100(up), _rank100(dn)
     if up_v is None or dn_v is None or up_v == dn_v:
         # An exact tie has no dominant side; >= conditioned on
         # an UP state the ranks never stated.
@@ -194,10 +267,7 @@ def _dominant(up: float | None, dn: float | None
 def _sample_horizon(s: dict, horizon: int) -> bool:
     """Exact horizon match: int(inf) crashed, int(True)==1 and
     int(24.9)==24 fabricated membership in the pool."""
-    h = pos_int(s.get("horizon"))
-    if h is None and isinstance(s.get("horizon"), str) \
-            and s["horizon"].isdigit():
-        h = int(s["horizon"])
+    h = _canon_horizon(s.get("horizon"))
     return h is not None and h == horizon
 
 
@@ -205,7 +275,8 @@ def _horizon_pool(samples: list, horizon: int) -> list[dict]:
     """Every resolved sample at this horizon, any band — the
     unconditional base rate the shrunk probabilities pull toward."""
     return [s for s in samples or []
-            if isinstance(s, dict) and _sample_horizon(s, horizon)]
+            if isinstance(s, dict)
+            and _sample_horizon(s, horizon)]
 
 
 def _band_pool(samples: list, horizon: int, dom_dir: str,
@@ -236,7 +307,8 @@ def _pool_arrays(pool: list[dict]) -> dict:
         ret, up, dn = (_f(s.get("ret_pct")), _f(s.get("run_up")),
                        _f(s.get("run_dn")))
         if ret is None or up is None or dn is None \
-                or ret <= -100.0 or up < 0 or dn < 0:
+                or ret <= -100.0 or abs(ret) > 1e6 \
+                or up < 0 or dn < 0 or up > 1e6 or dn > 1e6:
             continue
         rows.append((ret, up, dn))
     arr = np.array(rows, dtype=float).reshape(-1, 3)
@@ -249,15 +321,14 @@ def _disagreement(model_probs: Any, horizon: int) -> float | None:
     horizon: the stdev of per-model leans (p_up − p_dn).  None
     when per-model outputs were not carried (aggregate only) —
     reported absent, never synthesized."""
-    if not isinstance(model_probs, dict):
+    if type(model_probs) is not dict:
         return None
-    entry = model_probs.get(horizon) \
-        or model_probs.get(str(horizon))
-    if not isinstance(entry, dict):
+    entry = _canonical_map(model_probs).get(horizon)
+    if type(entry) is not dict:
         return None
     ups, dns = entry.get("up"), entry.get("dn")
-    if not isinstance(ups, (list, tuple)) \
-            or not isinstance(dns, (list, tuple)) \
+    if type(ups) not in (list, tuple) \
+            or type(dns) not in (list, tuple) \
             or len(ups) != len(dns) or len(ups) < 2:
         return None
     pairs = [(_unit(u), _unit(d)) for u, d in zip(ups, dns)]
@@ -281,24 +352,27 @@ _TRAINED_FIELD_KEYS = {
 def _probs_ok(probs: Any) -> bool:
     """A stated probability block: calibrated rates are real
     probabilities summing to 1; uncalibrated names its reason."""
-    if not isinstance(probs, dict):
+    if type(probs) is not dict:
         return False
-    if probs.get("state") == "uncalibrated":
-        return isinstance(probs.get("reason"), str) \
+    if _is(probs.get("state"), "uncalibrated"):
+        return type(probs.get("reason")) is str \
             and bool(probs["reason"])
-    if probs.get("state") != "calibrated":
+    if not _is(probs.get("state"), "calibrated"):
         return False
-    vals = [_unit(probs.get(k)) if not isinstance(
-        probs.get(k), np.bool_) else None
-        for k in ("up", "dn", "neutral")]
+    vals = [_unit(probs.get(k)) for k in ("up", "dn", "neutral")]
     if any(v is None for v in vals) \
             or abs(sum(vals) - 1.0) > 0.01:
         return False
+    # Half a large-move pair is a producer shape (one race
+    # thin); rendering guards the pair before printing.
     for k in ("large_up", "large_dn"):
         v = probs.get(k)
-        if v is not None and (_unit(v) is None
-                              or isinstance(v, np.bool_)):
+        if v is not None and _unit(v) is None:
             return False
+    lu, ld = probs.get("large_up"), probs.get("large_dn")
+    if lu is not None and ld is not None \
+            and _unit(lu) + _unit(ld) > 1.01:
+        return False  # mutually exclusive races, sum > 1
     # Calibrated on zero/thin evidence is a claim, not a
     # measurement: the trust floor applies to the stated n too.
     n = _count(probs.get("n"))
@@ -310,13 +384,13 @@ def _trained_fields_ok(fields: Any) -> bool:
     estimation field present, geometrically possible, and
     mutually consistent — a corrupt field never rides in beside
     sound ones, and no extra key overwrites the F1 block."""
-    if not isinstance(fields, dict) \
+    if type(fields) is not dict \
             or not set(fields) <= _TRAINED_FIELD_KEYS:
         return False
     required = _TRAINED_FIELD_KEYS - {"trained_at", "train_window"}
     if not required <= set(fields):
         return False
-    if fields.get("method") != TRAINED_METHOD \
+    if not _is(fields.get("method"), TRAINED_METHOD) \
             or fields.get("unavailable_reason") is not None:
         return False
     direction = fields.get("direction")
@@ -326,12 +400,15 @@ def _trained_fields_ok(fields: Any) -> bool:
     deadband = _f(fields.get("deadband_pct"))
     fav = _f(fields.get("fav_excursion_usd"))
     adv = _f(fields.get("adv_excursion_usd"))
-    if direction not in ("UP", "DOWN", "NEUTRAL") \
-            or point is None or point <= 0 \
+    if not any(_is(direction, d)
+               for d in ("UP", "DOWN", "NEUTRAL")) \
+            or point is None or point <= 0 or point > 1e7 \
             or move_pct is None or move_pct <= -100.0 \
-            or move_usd is None \
+            or abs(move_pct) > 1e6 \
+            or move_usd is None or abs(move_usd) > 1e7 \
             or deadband is None or deadband < 0 \
-            or fav is None or fav < 0 or adv is None or adv < 0 \
+            or fav is None or fav < 0 or fav > 1e7 \
+            or adv is None or adv < 0 or adv > 1e7 \
             or not _count(fields.get("n")):
         return False
     # Direction must agree with the stated move vs its deadband
@@ -347,51 +424,57 @@ def _trained_fields_ok(fields: Any) -> bool:
             or (move_pct < -0.01 and move_usd > 0):
         return False
     interval = fields.get("interval")
-    if not isinstance(interval, dict):
+    if type(interval) is not dict:
         return False
     lo, hi = _f(interval.get("low")), _f(interval.get("high"))
     cov = _f(interval.get("coverage"))
     # The house interval is the 80% interval; a relabelled
     # coverage (0.01) lowers the bar the verdict grades against.
-    if lo is None or hi is None or cov is None \
-            or not 0 < lo <= point <= hi \
+    if type(interval) is not dict or lo is None or hi is None \
+            or cov is None or hi > 1e7 \
+            or not 0 < lo <= point <= hi or hi - lo <= 0.1 \
             or abs(cov - INTERVAL_COVERAGE) > 1e-9:
         return False
     if not _probs_ok(fields.get("probabilities")):
         return False
     barriers = fields.get("barriers")
     if barriers is not None:
-        if not isinstance(barriers, dict):
+        if type(barriers) is not dict:
             return False
         bf, ba = _f(barriers.get("fav")), _f(barriers.get("adv"))
         side = barriers.get("side")
+        # Side must agree with the stated direction, and the
+        # barriers must be a real race: epsilon separation is
+        # an invalidation already touched (round6).
         if bf is None or ba is None or bf <= 0 or ba <= 0 \
-                or side not in ("up", "dn") \
-                or (side == "up" and bf <= ba) \
-                or (side == "dn" and bf >= ba):
+                or bf > 1e7 or ba > 1e7 \
+                or not (_is(side, "up") or _is(side, "dn")) \
+                or (_is(side, "up") and bf - ba <= 0.1) \
+                or (_is(side, "dn") and ba - bf <= 0.1) \
+                or (_is(direction, "UP") and not _is(side, "up")) \
+                or (_is(direction, "DOWN")
+                    and not _is(side, "dn")):
             return False
         inv = _f(fields.get("invalidation"))
-        if inv is None or abs(inv - ba) > 0.11:
+        if inv is None or abs(inv - ba) > 0.11 \
+                or abs(inv - point) <= 0.05:
             return False
     elif fields.get("invalidation") is not None:
         return False
     scenario = fields.get("scenario")
-    return scenario is None or isinstance(scenario, str)
+    return scenario is None or type(scenario) is str
 
 
 def _shadow_ok(shadow: Any) -> bool:
-    if not isinstance(shadow, dict):
+    if type(shadow) is not dict:
         return False
-    vals = [_unit(shadow.get(k)) if not isinstance(
-        shadow.get(k), np.bool_) else None
-        for k in ("up", "dn", "neutral")]
+    vals = [_unit(shadow.get(k)) for k in ("up", "dn", "neutral")]
     if any(v is None for v in vals) \
             or abs(sum(vals) - 1.0) > 0.01:
         return False
     for k in ("large_up", "large_dn"):
         v = shadow.get(k)
-        if v is not None and (_unit(v) is None
-                              or isinstance(v, np.bool_)):
+        if v is not None and _unit(v) is None:
             return False
     db = shadow.get("deadband_pct")
     return db is None or (_f(db) is not None and _f(db) >= 0)
@@ -444,16 +527,18 @@ def _apply_trained(out: dict, entry: dict | None) -> None:
 
     Corrupt fields/evidence never substitute: F1 stands, the
     record says graduated=False and names the rejection."""
-    if not isinstance(entry, dict):
+    if type(entry) is not dict:
         return
     meta = entry.get("meta")
-    meta = meta if isinstance(meta, dict) else {}
+    meta = meta if type(meta) is dict else {}
     fields = entry.get("fields")
     effective = _graduation_ok(entry) and _trained_fields_ok(fields)
+    def _meta_text(v):
+        return v if type(v) is str else None
     out["trained"] = {
-        "version": meta.get("version"),
-        "trained_at": meta.get("trained_at"),
-        "trained_through": meta.get("trained_through"),
+        "version": _meta_text(meta.get("version")),
+        "trained_at": _meta_text(meta.get("trained_at")),
+        "trained_through": _meta_text(meta.get("trained_through")),
         "graduated": effective,
         # Completion-04: the graduation EVIDENCE rides the record
         # — the live book's numbers behind the verdict (n / ECE /
@@ -462,19 +547,21 @@ def _apply_trained(out: dict, entry: dict | None) -> None:
         # standing (a firm outside_band block names itself here).
         # A record that says "graduated" (or not) without its
         # evidence is a claim; with it, it is a measurement.
-        "graduation": entry.get("graduation"),
-        "battery": entry.get("battery"),
+        "graduation": copy.deepcopy(entry.get("graduation")),
+        "battery": copy.deepcopy(entry.get("battery")),
     }
     if entry.get("graduated") is True and not effective:
         out["trained"]["rejected_reason"] = (
             "trained fields/graduation evidence failed validation")
     if effective:
         disagreement = out.get("disagreement")
-        for key, value in fields.items():
+        # Deep copy: mutating the entry after validation must
+        # not rewrite the validated outlook (aliasing, round6).
+        for key, value in copy.deepcopy(fields).items():
             out[key] = value
         out["disagreement"] = disagreement
     elif _shadow_ok(entry.get("shadow")):
-        out["trained_shadow"] = entry["shadow"]
+        out["trained_shadow"] = copy.deepcopy(entry["shadow"])
 
 
 def horizon_outlook(*, horizon: int, up_rank: float | None,
@@ -544,8 +631,21 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
     if len(cond_arrays["ret_pct"]) >= MIN_BAND_N:
         est, method = cond_arrays, "band_conditional"
     else:
+        # Foreign-scale frame (EURUSD ~1.08) against a gold
+        # close: its excursions are another instrument's
+        # dollars. Scale must agree with the scored close.
+        scale_ok = False
+        if h1 is not None and isinstance(
+                getattr(h1, "columns", None), pd.Index) \
+                and "close" in h1.columns \
+                and h1["close"].dtype.kind in "fiu":
+            med = float(np.nanmedian(
+                h1["close"].to_numpy(dtype=float))) \
+                if len(h1) else float("nan")
+            scale_ok = np.isfinite(med) and med > 0 \
+                and 0.5 <= med / close <= 2.0
         uncond = forward_outcomes(h1, horizon) \
-            if h1 is not None else {"ret_pct": np.zeros(0)}
+            if scale_ok else {"ret_pct": np.zeros(0)}
         if len(uncond["ret_pct"]) >= MIN_UNCOND_N:
             est, method = uncond, "unconditional_h1"
     if est is None or len(est["ret_pct"]) == 0 \
@@ -620,7 +720,13 @@ def _horizon_outlook_f1(*, horizon: int, up_rank: float | None,
             adv_price = close - d * spec.adv_mult * atr
             if not (np.isfinite(fav_price)
                     and np.isfinite(adv_price)
-                    and fav_price > 0 and adv_price > 0):
+                    and fav_price > 0 and adv_price > 0
+                    and _r(fav_price, 1) != _r(close, 1)
+                    and _r(adv_price, 1) != _r(close, 1)
+                    and _r(fav_price, 1) != _r(adv_price, 1)):
+                # Epsilon ATR: barriers/invalidation rounding
+                # onto the close itself is a ready-made
+                # invalidation, not a race (round6).
                 # ATR wider than the price (or overflow): the
                 # adverse barrier sits at/below zero — no such
                 # price, so no barriers, never a negative level.
@@ -692,10 +798,13 @@ def _probabilities(cond_pool: list[dict],
     up_c = int(np.sum(ret > db))
     dn_c = int(np.sum(ret < -db))
     neutral_c = n - up_c - dn_c
-    y_up = [v for v in (label01(s_.get("y_up"))
-                        for _v, s_ in valid) if v is not None]
-    y_dn = [v for v in (label01(s_.get("y_dn"))
-                        for _v, s_ in valid) if v is not None]
+    def _race_labels(rows):
+        ups = [v for v in (label01(s_.get("y_up"))
+                           for _v, s_ in rows) if v is not None]
+        dns = [v for v in (label01(s_.get("y_dn"))
+                           for _v, s_ in rows) if v is not None]
+        return ups, dns
+    y_up, y_dn = _race_labels(valid)
     lu_c = int(sum(y_up))
     ld_c = int(sum(y_dn))
 
@@ -711,12 +820,7 @@ def _probabilities(cond_pool: list[dict],
         base_fl = float(np.mean(np.abs(prior_rets) <= db))
     else:
         base_up = base_dn = base_fl = None
-    prior_y_up = [v for v in
-                  (label01(s_.get("y_up"))
-                   for _v, s_ in prior_valid) if v is not None]
-    prior_y_dn = [v for v in
-                  (label01(s_.get("y_dn"))
-                   for _v, s_ in prior_valid) if v is not None]
+    prior_y_up, prior_y_dn = _race_labels(prior_valid)
     base_lu = float(np.mean(prior_y_up)) if prior_y_up else None
     base_ld = float(np.mean(prior_y_dn)) if prior_y_dn else None
 
@@ -724,15 +828,23 @@ def _probabilities(cond_pool: list[dict],
         return _r((count + PROB_PRIOR_N * prior)
                   / (total + PROB_PRIOR_N), 4)
 
+    large_up = (_shrunk(lu_c, len(y_up), _prior(base_lu, 0.5))
+                if len(y_up) >= MIN_PROB_N else None)
+    large_dn = (_shrunk(ld_c, len(y_dn), _prior(base_ld, 0.5))
+                if len(y_dn) >= MIN_PROB_N else None)
+    if large_up is not None and large_dn is not None \
+            and large_up + large_dn > 1.0:
+        # Mutually exclusive races cannot both be near-
+        # certain: both-won labels stated an impossible
+        # joint distribution (round6).
+        large_up = large_dn = None
     return {
         "state": "calibrated", "n": n,
         "up": _shrunk(up_c, n, _prior(base_up, 1.0 / 3.0)),
         "dn": _shrunk(dn_c, n, _prior(base_dn, 1.0 / 3.0)),
         "neutral": _shrunk(neutral_c, n, _prior(base_fl, 1.0 / 3.0)),
-        "large_up": (_shrunk(lu_c, len(y_up), _prior(base_lu, 0.5))
-                     if len(y_up) >= MIN_PROB_N else None),
-        "large_dn": (_shrunk(ld_c, len(y_dn), _prior(base_ld, 0.5))
-                     if len(y_dn) >= MIN_PROB_N else None),
+        "large_up": large_up,
+        "large_dn": large_dn,
         "basis": (
             f"shrunk empirical frequencies of {n} resolved "
             f"forecasts in the current rank band "
@@ -763,6 +875,19 @@ def build_outlook(*, ranks: dict, close: float | None,
     block is exactly the F1 block."""
     horizons: dict[str, Any] = {}
     expiry: dict[str, Any] = {}
+    # Snapshot mutable inputs once: a flipping dict/list must
+    # not state one thing at validation and another at use.
+    ranks = dict(ranks) if isinstance(ranks, dict) else {}
+    samples = list(samples) if isinstance(
+        samples, (list, tuple)) else []
+    if type(model_version) is not str:
+        model_version = None
+    if type(feature_set) is not str:
+        feature_set = None
+    if type(created) is not str:
+        created = None
+    # A non-string cutoff stays for the invalid-cutoff path
+    # below (unavailable naming it), never silently absent.
     # data_cutoff is ENFORCED, not decorative: the estimation
     # reads only bars at/before it, only samples resolved by it,
     # and no trained artifact trained through after it. An
@@ -816,15 +941,12 @@ def build_outlook(*, ranks: dict, close: float | None,
                 # the prior bookkeeping semantics: the ring
                 # only ever holds resolved samples.)
                 bt = hh = None
-                if isinstance(s_, dict) and s_.get("bar_time"):
+                if isinstance(s_, dict) \
+                        and type(s_.get("bar_time")) is str \
+                        and s_["bar_time"]:
                     try:
                         bt = pd.Timestamp(s_["bar_time"])
-                        hh = pos_int(s_.get("horizon")) or (
-                            int(s_["horizon"]) if isinstance(
-                                s_.get("horizon"), str)
-                            and s_["horizon"].isdigit()
-                            and str(int(s_["horizon"]))
-                            == s_["horizon"] else None)
+                        hh = _canon_horizon(s_.get("horizon"))
                     except Exception:  # noqa: BLE001
                         bt, hh = None, None
                 if bt is None or pd.isna(bt) or hh is None:
@@ -841,12 +963,13 @@ def build_outlook(*, ranks: dict, close: float | None,
                     kept.append(s_)
             eff_samples = kept
     trained_horizons = (trained or {}).get("horizons") \
-        if isinstance(trained, dict) else {}
-    trained_horizons = trained_horizons \
-        if isinstance(trained_horizons, dict) else {}
+        if type(trained) is dict else {}
+    trained_horizons = _canonical_map(trained_horizons)
     if cutoff is not None and isinstance(trained, dict):
         try:
-            through = pd.Timestamp(trained.get("trained_through"))
+            through = pd.Timestamp(trained.get("trained_through")) \
+                if type(trained.get("trained_through")) is str \
+                else None
         except Exception:  # noqa: BLE001
             through = None
         if through is None or pd.isna(through):
@@ -858,21 +981,11 @@ def build_outlook(*, ranks: dict, close: float | None,
                     else a.tz_localize(None)
             if a > b:
                 trained_horizons = {}  # trained on future bars
-    rank_keys = [k for k in (ranks if isinstance(ranks, dict)
-                             else {})
-                 if (pos_int(k) is not None and k in HORIZONS)
-                 or (isinstance(k, str) and k.isdigit()
-                     and int(k) in HORIZONS)]
-    seen_h: set[int] = set()
-    for key in sorted(rank_keys, key=lambda k: int(k)):
-        h = int(key)
-        if h in seen_h:
-            continue
-        seen_h.add(h)
-        pair = ranks.get(key)
-        pair = pair if isinstance(pair, dict) else {}
-        entry = trained_horizons.get(str(h)) \
-            or trained_horizons.get(h)
+    rank_map = _canonical_map(ranks)
+    for h in sorted(rank_map):
+        pair = rank_map[h]
+        pair = pair if type(pair) is dict else {}
+        entry = trained_horizons.get(h)
         if cutoff_invalid:
             ho = horizon_outlook(
                 horizon=h, up_rank=None, dn_rank=None, close=close,
@@ -893,7 +1006,7 @@ def build_outlook(*, ranks: dict, close: float | None,
         expiry[str(h)] = (str(cutoff + pd.Timedelta(hours=h))
                           if cutoff is not None else None)
     graduated = [key for key, ho in horizons.items()
-                 if ho.get("method") == TRAINED_METHOD]
+                 if _is(ho.get("method"), TRAINED_METHOD)]
     block: dict[str, Any] = {
         "method": TRAINED_METHOD if graduated else OUTLOOK_METHOD,
         "created": created,
@@ -908,11 +1021,15 @@ def build_outlook(*, ranks: dict, close: float | None,
         "expiry": expiry,
         "horizons": horizons,
     }
-    if trained:
+    if type(trained) is dict and trained:
         block["trained"] = {
-            "version": trained.get("version"),
-            "trained_at": trained.get("trained_at"),
-            "trained_through": trained.get("trained_through"),
+            "version": trained.get("version")
+            if type(trained.get("version")) is str else None,
+            "trained_at": trained.get("trained_at")
+            if type(trained.get("trained_at")) is str else None,
+            "trained_through": trained.get("trained_through")
+            if type(trained.get("trained_through")) is str
+            else None,
             "graduated_horizons": graduated,
         }
     return block
@@ -930,14 +1047,15 @@ def horizon_line(tag: str, ho: dict,
     scenario + invalidation behind the call, and — when the
     spot is known — a flag when the whole interval sits on one
     side of spot (an extreme call, not an ordinary range)."""
-    if not isinstance(ho, dict) or ho.get("direction") not in (
-            "UP", "DOWN", "NEUTRAL"):
+    if type(ho) is not dict or not any(
+            _is(ho.get("direction"), d)
+            for d in ("UP", "DOWN", "NEUTRAL")):
         reason = ho.get("unavailable_reason") \
-            if isinstance(ho, dict) else None
+            if type(ho) is dict else None
         return (f"{_clean_text(tag, 16)} outlook unavailable — "
                 f"{_clean_text(reason) if reason else 'no data'}")
-    iv = ho.get("interval") if isinstance(
-        ho.get("interval"), dict) else {}
+    iv = ho.get("interval") if type(
+        ho.get("interval")) is dict else {}
     _nums = [_f(ho.get(k)) for k in (
         "point_price", "expected_move_usd", "expected_move_pct",
         "fav_excursion_usd", "adv_excursion_usd")]
@@ -965,19 +1083,20 @@ def horizon_line(tag: str, ho: dict,
         f"({ho['expected_move_pct']:+.2f}%) · "
         f"fav +{ho['fav_excursion_usd']:,.0f} / "
         f"adv −{ho['adv_excursion_usd']:,.0f}")
-    probs = ho.get("probabilities") if isinstance(
-        ho.get("probabilities"), dict) else {}
-    if probs.get("state") == "calibrated" and _probs_ok(probs):
+    probs = ho.get("probabilities") if type(
+        ho.get("probabilities")) is dict else {}
+    if _is(probs.get("state"), "calibrated") and _probs_ok(probs):
         line += (f" · P up {probs['up']:.0%} · dn {probs['dn']:.0%} "
                  f"· flat {probs['neutral']:.0%}")
-        if probs.get("large_up") is not None:
+        if probs.get("large_up") is not None \
+                and probs.get("large_dn") is not None:
             line += (f" · large-up {probs['large_up']:.0%} / "
                      f"large-dn {probs['large_dn']:.0%}")
         line += f" (n={probs['n']})"
     # D5: ensemble disagreement — the spread across the models,
     # or its honest absence when only aggregate ranks exist.
     dis = _f(ho.get("disagreement"))
-    if dis is not None:
+    if dis is not None and 0.0 <= dis <= 1.0:
         line += f" · disagreement {dis:.2f}"
     else:
         line += " · disagreement n/a — aggregate ranks only"
@@ -993,10 +1112,10 @@ def horizon_line(tag: str, ho: dict,
     # D5: scenario + invalidation — the label machinery's
     # barriers, the condition that would prove the call wrong.
     scenario = ho.get("scenario")
-    if isinstance(scenario, str) and scenario:
+    if type(scenario) is str and scenario:
         line += f" · {_clean_text(scenario, 200)}"
         inv = _f(ho.get("invalidation"))
-        if inv is not None:
+        if inv is not None and inv > 0:
             line += f" · invalidates at {inv:,.1f}"
     return line
 
@@ -1008,33 +1127,35 @@ def _headline_contradiction(horizons: dict,
     is a contradiction, not a lead — and so is a crossing every
     other clock opposes.  None when the headline agrees with its
     own horizon (or there is no headline to check)."""
-    if headline is None:
+    if headline is None or type(headline) not in (tuple, list) \
+            or len(headline) < 3:
         return None
-    try:
-        head_dir = str(headline[0]).lower()
-        h = int(headline[1])
-        rank = float(headline[2])
-    except (TypeError, ValueError, IndexError):
-        return None
-    if head_dir not in ("up", "dn"):
+    head_dir = headline[0]
+    h = _canon_horizon(headline[1])
+    rank = _rank100(headline[2])
+    if not (_is(head_dir, "up") or _is(head_dir, "dn")) \
+            or h is None or h not in HORIZONS or rank is None:
         return None
     head_out = "UP" if head_dir == "up" else "DOWN"
     opp_out = "DOWN" if head_dir == "up" else "UP"
     tag = tag_for(h)
-    own = (horizons or {}).get(str(h)) or (horizons or {}).get(h) or {}
-    own_dir = own.get("direction") if isinstance(own, dict) else None
+    cmap = _canonical_map(horizons)
+    own = cmap.get(h) or {}
+    own_dir = own.get("direction") \
+        if type(own) is dict and any(
+            _is(own.get("direction"), d)
+            for d in ("UP", "DOWN", "NEUTRAL")) else None
     opp_tags = []
     other_directional = 0
-    for key, ho in (horizons or {}).items():
-        try:
-            if int(key) == h:
-                continue
-        except (TypeError, ValueError):
+    for key, ho in cmap.items():
+        if key == h:
             continue
-        if isinstance(ho, dict) and ho.get("direction") in ("UP", "DOWN"):
+        if type(ho) is dict and any(
+                _is(ho.get("direction"), d)
+                for d in ("UP", "DOWN")):
             other_directional += 1
-            if ho.get("direction") == opp_out:
-                opp_tags.append(tag_for(int(key)))
+            if _is(ho.get("direction"), opp_out):
+                opp_tags.append(tag_for(key))
     head_txt = (f"big-move rank {rank:.0f} {head_out} @{tag}")
     if own_dir == opp_out:
         return (f"⚠ headline demoted: {head_txt} fired, but {tag} "
@@ -1062,19 +1183,16 @@ def _horizons_split_line(horizons: dict) -> str | None:
     beyond their deadbands — name the two most opposed clocks."""
     ups: list[tuple[str, float]] = []
     dns: list[tuple[str, float]] = []
-    for key, ho in (horizons or {}).items() \
-            if isinstance(horizons, dict) else []:
-        if not isinstance(ho, dict):
+    for h, ho in _canonical_map(horizons).items():
+        if type(ho) is not dict:
             continue
         move = _f(ho.get("expected_move_pct"))
-        h = pos_int(key) or (int(key) if isinstance(key, str)
-                             and key.isdigit() else None)
-        if move is None or h not in HORIZONS:
+        if move is None:
             continue
         tag = tag_for(h)
-        if ho.get("direction") == "UP":
+        if _is(ho.get("direction"), "UP"):
             ups.append((tag, move))
-        elif ho.get("direction") == "DOWN":
+        elif _is(ho.get("direction"), "DOWN"):
             dns.append((tag, move))
     if not ups or not dns:
         return None
@@ -1096,31 +1214,22 @@ def ranks_disagreement_line(horizons: dict,
     if not ranks:
         return None
     opposed: list[tuple[str, str, str]] = []
-    for key in sorted(
-            (k for k in (horizons or {})
-             if (pos_int(k) in HORIZONS)
-             or (isinstance(k, str) and k.isdigit()
-                 and int(k) in HORIZONS)),
-            key=lambda k: int(k)) if isinstance(
-                horizons, dict) else []:
-        ho = horizons.get(key)
-        if not isinstance(ho, dict) \
-                or ho.get("direction") not in ("UP", "DOWN"):
+    rank_map = _canonical_map(ranks)
+    for h in sorted(_canonical_map(horizons)):
+        ho = _canonical_map(horizons)[h]
+        if type(ho) is not dict or not any(
+                _is(ho.get("direction"), d)
+                for d in ("UP", "DOWN")):
             continue
-        pair = (ranks or {}).get(key)
-        if pair is None:
-            try:
-                pair = (ranks or {}).get(int(key))
-            except (TypeError, ValueError):
-                pair = None
-        if not isinstance(pair, dict):
+        pair = rank_map.get(h)
+        if type(pair) is not dict:
             continue
-        up, dn = _f(pair.get("up")), _f(pair.get("dn"))
+        up, dn = _rank100(pair.get("up")), _rank100(pair.get("dn"))
         if up is None or dn is None or up == dn:
             continue
         rank_dir = "UP" if up > dn else "DOWN"
         if rank_dir != ho["direction"]:
-            opposed.append((tag_for(int(key)), rank_dir,
+            opposed.append((tag_for(h), rank_dir,
                             str(ho["direction"])))
     if not opposed:
         return None
@@ -1183,15 +1292,13 @@ def contradiction_narration(horizons: dict) -> str | None:
     the horizons do not materially disagree (the same test as
     contradiction_line)."""
     rows: list[tuple[int, str, str, float, float | None]] = []
-    for key, ho in (horizons or {}).items() \
-            if isinstance(horizons, dict) else []:
-        if not isinstance(ho, dict) \
-                or ho.get("direction") not in ("UP", "DOWN"):
+    for h, ho in _canonical_map(horizons).items():
+        if type(ho) is not dict or not any(
+                _is(ho.get("direction"), d)
+                for d in ("UP", "DOWN")):
             continue
         move = _f(ho.get("expected_move_pct"))
-        h = pos_int(key) or (int(key) if isinstance(key, str)
-                             and key.isdigit() else None)
-        if move is None or h not in HORIZONS:
+        if move is None:
             continue
         rows.append((h, tag_for(h), str(ho["direction"]), move,
                      _f(ho.get("disagreement"))))
@@ -1234,19 +1341,14 @@ def contradiction_narration(horizons: dict) -> str | None:
 
 def _ranks_aux_line(ranks: dict) -> str:
     parts = []
-    keys = [k for k in (ranks or {})
-            if pos_int(k) in HORIZONS
-            or (isinstance(k, str) and k.isdigit()
-                and int(k) in HORIZONS)] \
-        if isinstance(ranks, dict) else []
-    for key in sorted(keys, key=lambda k: int(k)):
-        pair = ranks.get(key)
-        if not isinstance(pair, dict):
+    for h in sorted(_canonical_map(ranks)):
+        pair = _canonical_map(ranks)[h]
+        if type(pair) is not dict:
             continue
-        up, dn = rank100(pair.get("up")), rank100(pair.get("dn"))
+        up, dn = _rank100(pair.get("up")), _rank100(pair.get("dn"))
         if up is None or dn is None:
             continue
-        parts.append(f"{tag_for(int(key))} up {up:.0f} / dn {dn:.0f}")
+        parts.append(f"{tag_for(h)} up {up:.0f} / dn {dn:.0f}")
     return ("ranks (auxiliary): " + " · ".join(parts)
             + " — percentile ranks, not probabilities")
 
@@ -1265,12 +1367,11 @@ def _record_line(outlook: dict) -> str | None:
     expiry = outlook.get("expiry") if isinstance(
         outlook.get("expiry"), dict) else {}
     exp_parts = []
-    for key in sorted(
-            (k for k in expiry if isinstance(k, str) and k.isdigit()
-             and int(k) in HORIZONS), key=lambda k: int(k)):
-        if expiry.get(key):
+    for h in sorted(_canonical_map(expiry)):
+        value = _canonical_map(expiry)[h]
+        if value:
             exp_parts.append(
-                f"{tag_for(int(key))} {_clean_text(expiry[key])}")
+                f"{tag_for(h)} {_clean_text(value)}")
     if exp_parts:
         parts.append("expires " + " · ".join(exp_parts))
     ver = outlook.get("model_version")
@@ -1301,39 +1402,31 @@ def render_card(*, close: float | None, bar_time: Any,
         if close_v is not None and close_v > 0 \
         else f"XAUUSD @ {_clean_text(bar_time)}"
     horizons = (outlook or {}).get("horizons") \
-        if isinstance(outlook, dict) else {}
-    horizons = horizons if isinstance(horizons, dict) else {}
+        if type(outlook) is dict else {}
+    cmap = _canonical_map(horizons)
     head_ok = False
-    if headline is not None:
-        try:
-            head_dir = "UP" if str(headline[0]).lower() == "up" \
-                else "DOWN"
-            own = horizons.get(str(headline[1])) \
-                or horizons.get(headline[1]) or {}
-            head_ok = isinstance(own, dict) \
-                and own.get("direction") == head_dir
-        except (TypeError, ValueError, IndexError):
-            head_ok = False
-    if headline is not None and head_ok \
-            and rank100(headline[2]) is not None \
-            and str(headline[0]).lower() in ("up", "dn"):
+    head_h = head_rank = None
+    if type(headline) in (tuple, list) and len(headline) >= 3 \
+            and (_is(headline[0], "up") or _is(headline[0], "dn")):
+        head_h = _canon_horizon(headline[1])
+        head_rank = _rank100(headline[2])
+        own = cmap.get(head_h) or {}
+        head_ok = type(own) is dict and _is(
+            own.get("direction"),
+            "UP" if _is(headline[0], "up") else "DOWN")
+    if head_ok and head_rank is not None and head_h in HORIZONS:
         head += (f" — new crossing: big-move rank "
-                 f"{rank100(headline[2]):.0f} "
-                 f"{str(headline[0]).upper()} "
-                 f"@{tag_for(int(headline[1]))}")
+                 f"{head_rank:.0f} "
+                 f"{headline[0].upper()} "
+                 f"@{tag_for(head_h)}")
     lines.append(head)
     any_uncalibrated = False
-    for key in sorted(
-            (k for k in horizons
-             if pos_int(k) in HORIZONS
-             or (isinstance(k, str) and k.isdigit()
-                 and int(k) in HORIZONS)),
-            key=lambda k: int(k)):
-        ho = horizons[key] if isinstance(horizons[key], dict) else {}
-        lines.append(horizon_line(tag_for(int(key)), ho, close=close_v))
-        probs = ho.get("probabilities") if isinstance(
-            ho.get("probabilities"), dict) else {}
-        if probs.get("state") != "calibrated":
+    for h in sorted(cmap):
+        ho = cmap[h] if type(cmap[h]) is dict else {}
+        lines.append(horizon_line(tag_for(h), ho, close=close_v))
+        probs = ho.get("probabilities") if type(
+            ho.get("probabilities")) is dict else {}
+        if not _is(probs.get("state"), "calibrated"):
             any_uncalibrated = True
     for line in contradiction_lines(
             horizons, headline=headline, ranks=ranks):
@@ -1355,7 +1448,7 @@ def render_card(*, close: float | None, bar_time: Any,
             "the resolved history in that rank band is still thin")
     method = _clean_text((outlook or {}).get("method")
                          or OUTLOOK_METHOD) \
-        if isinstance(outlook, dict) else OUTLOOK_METHOD
+        if type(outlook) is dict else OUTLOOK_METHOD
     if method == OUTLOOK_METHOD:
         lines.append(
             f"outlook: {OUTLOOK_METHOD} — empirical distributions, "
@@ -1378,16 +1471,11 @@ def render_status_lines(outlook: dict) -> list[str]:
     if not outlook:
         return []
     lines = ["  outlook (F1 — numbers, not ranks):"]
-    horizons = outlook.get("horizons") if isinstance(
-        outlook.get("horizons"), dict) else {}
-    for key in sorted(
-            (k for k in horizons
-             if pos_int(k) in HORIZONS
-             or (isinstance(k, str) and k.isdigit()
-                 and int(k) in HORIZONS)),
-            key=lambda k: int(k)):
-        lines.append("    " + horizon_line(tag_for(int(key)),
-                                           horizons[key]))
+    horizons = outlook.get("horizons") if type(outlook) is dict \
+        else {}
+    cmap = _canonical_map(horizons)
+    for h in sorted(cmap):
+        lines.append("    " + horizon_line(tag_for(h), cmap[h]))
     split = contradiction_line(horizons)
     if split:
         lines.append("    " + split)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ._guard import label_array, pos_int, prob_array
+from ._guard import label_array, pos_int, prob_array, stored_list, stored_str
 from ._guard import unit as _unit
 
 #: scikit-learn is an optional dependency of this evaluation-only
@@ -81,15 +81,26 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     """Precision / recall / alert count at probability thresholds."""
     from sklearn.metrics import precision_score, recall_score
 
+    # Exact stored column names: a str subclass whose
+    # equality claims membership read a column that is not
+    # there (or a different one than stored).
+    column, ycol = stored_str(column), stored_str(ycol)
     try:
-        cols_ok = column in probs.columns \
+        cols_ok = column is not None and ycol is not None \
+            and column in probs.columns \
             and ycol in labels.columns
     except Exception:  # noqa: BLE001 — unhashable junk column
         cols_ok = False
+    snap = stored_list(thresholds)
+    if snap is None and not isinstance(thresholds, (str, bytes)):
+        try:
+            snap = list(thresholds)
+        except TypeError:
+            snap = None
     if not _frames_ok(probs, labels) or not cols_ok \
-            or isinstance(thresholds, (str, bytes)) \
-            or not hasattr(thresholds, "__iter__"):
+            or snap is None:
         return pd.DataFrame()
+    thresholds = snap
     idx = probs.index
     y = label_array(labels[ycol].reindex(idx))
     p = prob_array(probs[column])
@@ -120,8 +131,13 @@ def calibration(probs: pd.DataFrame, labels: pd.DataFrame,
                 column: str, ycol: str, bins: int = 10) -> pd.DataFrame:
     """Reliability by predicted-probability decile: mean predicted vs
     empirical event rate per bin."""
+    # Exact stored column names: a str subclass whose
+    # equality claims membership read a column that is not
+    # there (or a different one than stored).
+    column, ycol = stored_str(column), stored_str(ycol)
     try:
-        cols_ok = column in probs.columns \
+        cols_ok = column is not None and ycol is not None \
+            and column in probs.columns \
             and ycol in labels.columns
     except Exception:  # noqa: BLE001 — unhashable junk column
         cols_ok = False

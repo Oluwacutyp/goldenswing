@@ -98,9 +98,7 @@ from ._guard import (
     proba_ok,
     stamps_sane,
 )
-from ._guard import count as _count
 from ._guard import fin as _fin2
-from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .mtf import FEATURE_SET, _atr, build_mtf_frame, close_stamped_frames, last_mtf_row
 from .outlook import DEADBAND_SIGMA, INTERVAL_COVERAGE, TRAINED_METHOD
@@ -158,7 +156,32 @@ _Q_HI = 1.0 - _Q_LO
 
 
 def _f(value: Any) -> float | None:
+    # Exact scalars only (intel6c): a float/int subclass whose
+    # __float__/__int__ claims a value it does not store is
+    # not a measurement. Numpy scalars are stored values.
+    if type(value) not in (int, float) and not (
+            isinstance(value, (np.integer, np.floating))
+            and type(value).__module__ == "numpy"):
+        return None
     return _fin2(value)
+
+
+def _exact_count(value: Any) -> int | None:
+    if type(value) is int:
+        return value if 0 <= value <= 10 ** 9 else None
+    if isinstance(value, np.integer) \
+            and type(value).__module__ == "numpy":
+        v = int(value)
+        return v if 0 <= v <= 10 ** 9 else None
+    v = _f(value)
+    if v is None or v < 0 or v > 10 ** 9 or v != int(v):
+        return None
+    return int(v)
+
+
+def _exact_unit(value: Any) -> float | None:
+    v = _f(value)
+    return v if v is not None and 0.0 <= v <= 1.0 else None
 
 
 def _r(value: float | None, nd: int = 2) -> float | None:
@@ -247,15 +270,20 @@ def _slice_frames(frames: dict, through) -> dict:
     cutoff is applied before ANY feature or label exists, so
     nothing downstream can read past it."""
     if through is None:
+        if type(frames) is not dict:
+            raise ValueError("training frames are not a mapping")
         return dict(frames)
-    if isinstance(through, (bool, int, float, np.bool_)):
-        raise ValueError(  # noqa: TRY004
-            f"training cutoff {through!r} unparseable")
+    if isinstance(through, (bool, int, float, np.bool_)) \
+            or (isinstance(through, str)
+                and type(through) is not str) \
+            or type(frames) is not dict:
+        raise ValueError(
+            "training cutoff/frames unparseable")
     try:
         ts = pd.Timestamp(through)
     except Exception as exc:
         raise ValueError(
-            f"training cutoff {through!r} unparseable") from exc
+            "training cutoff unparseable") from exc
     if pd.isna(ts):
         raise ValueError("training cutoff is NaT — refused")
     out = {}
@@ -404,7 +432,7 @@ def _fit_isotonic(scores: np.ndarray, outcomes: np.ndarray):
 
 
 def _apply_isotonic(iso, raw: float) -> float:
-    v = _unit(raw)
+    v = _exact_unit(raw)
     if v is None or not model_ok(iso, "predict"):
         return float("nan")
     out = _numeric_array(iso.predict([v]))
@@ -547,9 +575,13 @@ def train_trained(frames: dict, out_path: str | Path, *,
         raise ValueError(
             "cannot train F2: joblib is not installed on this host")
 
+    if not (type(out_path) is str or (
+            isinstance(out_path, Path)
+            and type(out_path).__module__ == "pathlib")) \
+            or type(frames) is not dict:
+        raise ValueError("cannot train F2: junk frames/path")
     check_output_path(out_path)
-    if isinstance(seed, (bool, np.bool_)) or not isinstance(
-            seed, (int, np.integer)) or seed < 0:
+    if type(seed) is not int or seed < 0:
         raise ValueError("seed is not a non-negative int")
     frames = _slice_frames(frames, through)
     # Stack frames are open-stamped; normalize to close stamps so
@@ -624,13 +656,15 @@ def train_trained(frames: dict, out_path: str | Path, *,
 
 
 def _validate_artifact(artifact) -> tuple[bool, str]:
-    if not isinstance(artifact, dict):
+    if type(artifact) is not dict:
         return False, "artifact is not a dict"
-    if artifact.get("version") != ARTIFACT_VERSION:
+    if type(artifact.get("version")) is not str \
+            or artifact.get("version") != ARTIFACT_VERSION:
         return False, (f"artifact version "
                        f"{artifact.get('version')!r} != "
                        f"{ARTIFACT_VERSION!r}")
-    if artifact.get("feature_set") != FEATURE_SET:
+    if type(artifact.get("feature_set")) is not str \
+            or artifact.get("feature_set") != FEATURE_SET:
         # Pre-mtf-v3 artifacts trained on open-stamp-leaked
         # features; scoring them on aligned features is the
         # train/serve skew in reverse. Refuse -> retrain.
@@ -638,24 +672,25 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
                        f"{artifact.get('feature_set')!r} != "
                        f"{FEATURE_SET!r}")
     feats = artifact.get("features")
-    if not isinstance(feats, list) or not feats \
-            or not all(isinstance(f, str) and f for f in feats) \
+    if type(feats) is not list or not feats \
+            or not all(type(f) is str and f for f in feats) \
             or len(set(feats)) != len(feats):
         return False, "artifact has no clean feature list"
-    if artifact.get("symbol") != "XAUUSD":
+    if type(artifact.get("symbol")) is not str \
+            or artifact.get("symbol") != "XAUUSD":
         return False, "artifact symbol is not XAUUSD"
     horizons = artifact.get("horizons")
-    if not isinstance(horizons, dict) or not horizons:
+    if type(horizons) is not dict or not horizons:
         return False, "artifact has no horizons"
     seen_h = set()
     for h, entry in horizons.items():
-        h_int = pos_int(h) or (int(h) if isinstance(h, str)
-                               and h.isdigit()
-                               and str(int(h)) == h else None)
+        h_int = (h if type(h) is int else
+                 int(h) if type(h) is str and h.isdigit()
+                 and str(int(h)) == h else None)
         if h_int not in HORIZONS or h_int in seen_h:
             return False, f"artifact horizon key {h!r} is junk"
         seen_h.add(h_int)
-        if not isinstance(entry, dict) \
+        if type(entry) is not dict \
                 or not model_ok(entry.get("dir_model")):
             return False, f"artifact horizon {h} lacks a model"
         # Optional model slots, when present, must be models —
@@ -667,12 +702,12 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
         for slot in ("quantiles", "exc_models"):
             models = entry.get(slot)
             if models is not None and (
-                    not isinstance(models, dict) or not all(
+                    type(models) is not dict or not all(
                         model_ok(m, "predict")
                         for m in models.values())):
                 return False, f"artifact horizon {h} {slot} junk"
         cals = entry.get("dir_calibrators")
-        if cals is not None and (not isinstance(cals, dict)
+        if cals is not None and (type(cals) is not dict
                 or any(v is not None and not model_ok(v, "predict")
                        for v in cals.values())):
             return False, f"artifact horizon {h} calibrators junk"
@@ -686,11 +721,11 @@ def _validate_artifact(artifact) -> tuple[bool, str]:
             return False, f"artifact horizon {h} deadband junk"
         for slot in ("n_train", "oof_n"):
             v = entry.get(slot)
-            if v is not None and _count(v) is None:
+            if v is not None and _exact_count(v) is None:
                 return False, f"artifact horizon {h} {slot} junk"
         rates = entry.get("base_rates")
-        if rates is not None and (not isinstance(rates, dict)
-                or any(_unit(rates.get(c)) is None for c in CLASSES)):
+        if rates is not None and (type(rates) is not dict
+                or any(_exact_unit(rates.get(c)) is None for c in CLASSES)):
             return False, f"artifact horizon {h} base_rates junk"
     stamp_reason = stamps_sane(artifact.get("trained_through"),
                                artifact.get("trained_at"))
@@ -781,18 +816,18 @@ def retrain_accrual(artifact: dict | None, h1_index,
         for key, entry in (artifact.get("horizons") or {}).items():
             h = int(key)
             cals = (entry or {}).get("dir_calibrators") \
-                if isinstance(entry, dict) else {}
-            cals = cals if isinstance(cals, dict) else {}
+                if type(entry) is dict else {}
+            cals = cals if type(cals) is dict else {}
             if any(cals.get(name) is None for name in CLASSES):
                 continue
             try:
                 _ok, info = book.graduated(h)
             except Exception:  # noqa: BLE001,S112 — junk book absent
                 continue
-            if not isinstance(info, dict):
+            if type(info) is not dict:
                 continue
-            n = _count(info.get("n")) or 0
-            ece = _unit(info.get("ece"))
+            n = _exact_count(info.get("n")) or 0
+            ece = _exact_unit(info.get("ece"))
             outside = (n >= GRAD_MIN_N and ece is not None
                        and ece > GRAD_MAX_ECE)
             cal["horizons"][h] = {"n": n, "ece": ece,
@@ -895,36 +930,43 @@ class ProbabilityBook:
         # graduate — n is RECOMPUTED from the cells, and cells
         # with hits/sum outside their count are dropped.
         clean: dict[str, Any] = {"horizons": {}}
-        horizons = data.get("horizons") if isinstance(data, dict) \
+        horizons = data.get("horizons") if type(data) is dict \
             else None
-        if isinstance(horizons, dict):
+        if type(horizons) is dict:
             for h, sources in horizons.items():
-                if not (isinstance(h, str) and h.isdigit()
+                if not (type(h) is str and h.isdigit()
                         and str(int(h)) == h
                         and int(h) in HORIZONS) \
-                        or not isinstance(sources, dict):
+                        or type(sources) is not dict:
                     continue
                 clean_h: dict[str, Any] = {}
                 for source, slot in sources.items():
-                    if source not in ("trained", "empirical") \
-                            or not isinstance(slot, dict) \
+                    if type(source) is not str \
+                            or source not in ("trained", "empirical") \
+                            or type(slot) is not dict \
                             or set(slot) != {"n", "cells"}:
                         continue
                     cells_in = slot.get("cells")
-                    if not isinstance(cells_in, dict):
+                    if type(cells_in) is not dict:
                         continue
                     cells: dict[str, Any] = {}
                     for key, cell in cells_in.items():
-                        if not isinstance(cell, dict) \
+                        if type(cell) is not dict \
                                 or set(cell) != {"n", "hits", "sum"}:
                             continue
-                        parts = str(key).split("|")
+                        if type(key) is not str:
+                            continue
+                        parts = key.split("|")
+                        # Canonical cell id only (intel6c): a
+                        # respelled "up|03" is a second claim on
+                        # bin 3, not a distinct cell.
                         if len(parts) != 2 or parts[0] not in CLASSES \
                                 or not parts[1].isdigit() \
+                                or str(int(parts[1])) != parts[1] \
                                 or not 0 <= int(parts[1]) < PROB_BINS:
                             continue
-                        n_c = _count(cell.get("n"))
-                        hits = _count(cell.get("hits"))
+                        n_c = _exact_count(cell.get("n"))
+                        hits = _exact_count(cell.get("hits"))
                         total = _f(cell.get("sum"))
                         # Bin consistency: the cell's stated
                         # average must lie inside its own decile
@@ -993,13 +1035,15 @@ class ProbabilityBook:
         All three class probabilities must be real probabilities
         in [0, 1]: a partial statement (only "up" stated) or a
         clamped 5.0 used to fold and count toward graduation."""
-        h = pos_int(horizon)
+        h = horizon if type(horizon) is int else None
         if h is None or h not in HORIZONS \
+                or type(source) is not str \
                 or source not in ("trained", "empirical") \
+                or type(realized) is not str \
                 or realized not in CLASSES \
-                or not isinstance(probs, dict):
+                or type(probs) is not dict:
             return False
-        vals = {cls: _unit(probs.get(cls)) for cls in CLASSES}
+        vals = {cls: _exact_unit(probs.get(cls)) for cls in CLASSES}
         if any(v is None for v in vals.values()):
             return False
         # A probability statement sums to one; rendered values
@@ -1029,21 +1073,26 @@ class ProbabilityBook:
         # stated total ~one per statement, each cell's average
         # inside its bin): data mutated post-construction gets
         # the same verdict as forged persisted data.
-        cells = (slot or {}).get("cells") or {}
+        cells = slot.get("cells") if type(slot) is dict else {}
+        cells = cells or {}
         per_class = {cls: 0 for cls in CLASSES}
         total_n = hits_total = 0
         stated_total = err = 0.0
-        sound = isinstance(cells, dict) and bool(cells)
+        sound = type(cells) is dict and bool(cells)
         for key, cell in (cells.items() if sound else []):
-            parts = str(key).split("|")
-            if len(parts) != 2 or parts[0] not in CLASSES \
-                    or not parts[1].isdigit() \
-                    or not 0 <= int(parts[1]) < PROB_BINS \
-                    or not isinstance(cell, dict):
+            if type(key) is not str:
                 sound = False
                 break
-            n = _count(cell.get("n"))
-            hits = _count(cell.get("hits"))
+            parts = key.split("|")
+            if len(parts) != 2 or parts[0] not in CLASSES \
+                    or not parts[1].isdigit() \
+                    or str(int(parts[1])) != parts[1] \
+                    or not 0 <= int(parts[1]) < PROB_BINS \
+                    or type(cell) is not dict:
+                sound = False
+                break
+            n = _exact_count(cell.get("n"))
+            hits = _exact_count(cell.get("hits"))
             total = _f(cell.get("sum"))
             bin_lo = int(parts[1]) / PROB_BINS
             bin_hi = (int(parts[1]) + 1) / PROB_BINS
@@ -1076,12 +1125,12 @@ class ProbabilityBook:
         self.data = ProbabilityBook(self.data).data
         horizons: dict[str, Any] = {}
         for h, sources in (self.data.get("horizons") or {}).items():
-            if not isinstance(sources, dict):
+            if type(sources) is not dict:
                 continue
             horizons[str(h)] = {
                 source: self._source_view(slot)
                 for source, slot in sources.items()
-                if isinstance(slot, dict)}
+                if type(slot) is dict}
         return {"horizons": horizons}
 
     def graduated(self, horizon: int) -> tuple[bool, dict]:
@@ -1090,7 +1139,7 @@ class ProbabilityBook:
         error at or under the bound. Returns (ok, {n, ece,
         gates}) — the numbers travel with the verdict so the
         record can say WHY a horizon did or did not switch."""
-        h = pos_int(horizon)
+        h = horizon if type(horizon) is int else None
         view = self.view()["horizons"].get(str(h)) or {} \
             if h is not None else {}
         trained = view.get("trained") or {}
@@ -1112,42 +1161,45 @@ def stated_probabilities(outlook: dict | None) -> dict:
     empirical source is F1's calibrated band frequencies.  A
     horizon that stated nothing registers nothing."""
     out: dict[str, Any] = {}
-    if not isinstance(outlook, dict):
+    if type(outlook) is not dict:
         return out
     horizons = outlook.get("horizons")
-    for key, ho in (horizons if isinstance(horizons, dict)
+    for key, ho in (horizons if type(horizons) is dict
                     else {}).items():
-        if not isinstance(ho, dict):
+        if type(ho) is not dict:
             continue
         probs = ho.get("probabilities")
-        probs = probs if isinstance(probs, dict) else {}
+        probs = probs if type(probs) is dict else {}
         shadow = ho.get("trained_shadow")
         entry = None
-        if ho.get("method") == TRAINED_METHOD \
+        if type(ho.get("method")) is str \
+                and ho.get("method") == TRAINED_METHOD \
+                and type(probs.get("state")) is str \
                 and probs.get("state") == "calibrated":
             entry = {"source": "trained",
                      "up": probs.get("up"), "dn": probs.get("dn"),
                      "neutral": probs.get("neutral"),
                      "deadband_pct": ho.get("deadband_pct")}
-        elif isinstance(shadow, dict):
+        elif type(shadow) is dict:
             entry = {"source": "trained",
                      "up": shadow.get("up"),
                      "dn": shadow.get("dn"),
                      "neutral": shadow.get("neutral"),
                      "deadband_pct": shadow.get("deadband_pct")}
-        elif probs.get("state") == "calibrated":
+        elif type(probs.get("state")) is str \
+                and probs.get("state") == "calibrated":
             entry = {"source": "empirical",
                      "up": probs.get("up"), "dn": probs.get("dn"),
                      "neutral": probs.get("neutral"),
                      "deadband_pct": ho.get("deadband_pct")}
-        horizon = pos_int(key) or (
-            int(key) if isinstance(key, str) and key.isdigit()
+        horizon = key if type(key) is int else (
+            int(key) if type(key) is str and key.isdigit()
             and str(int(key)) == key else None)
         deadband = _f(entry.get("deadband_pct")) \
             if entry is not None else None
         if entry is not None and horizon in HORIZONS \
                 and deadband is not None and deadband >= 0 \
-                and all(_unit(entry[c]) is not None
+                and all(_exact_unit(entry[c]) is not None
                         for c in CLASSES) \
                 and abs(sum(float(entry[c]) for c in CLASSES)
                         - 1.0) <= 0.002:
@@ -1163,9 +1215,9 @@ def render_prob_book_lines(book_view: dict,
     empirical source's standing beside it.  Numbers first, the
     gates stated once."""
     horizons = (book_view or {}).get("horizons") \
-        if isinstance(book_view, dict) else {}
-    horizons = horizons if isinstance(horizons, dict) else {}
-    states = states if isinstance(states, dict) else {}
+        if type(book_view) is dict else {}
+    horizons = horizons if type(horizons) is dict else {}
+    states = states if type(states) is dict else {}
     keys = sorted(
         {k for k in set(horizons) | {str(h) for h in states}
          if str(k).isdigit() and int(k) in HORIZONS},
@@ -1177,25 +1229,31 @@ def render_prob_book_lines(book_view: dict,
     for key in keys:
         state = states.get(int(key), states.get(key, ""))
         entry = horizons.get(key)
-        entry = entry if isinstance(entry, dict) else {}
+        entry = entry if type(entry) is dict else {}
         trained = entry.get("trained")
-        trained = trained if isinstance(trained, dict) else {}
+        trained = trained if type(trained) is dict else {}
         empirical = entry.get("empirical")
-        empirical = empirical if isinstance(empirical, dict) else {}
+        empirical = empirical if type(empirical) is dict else {}
         parts = []
         # "no artifact" with an empty book says nothing — the
         # section exists only when there is something to report.
+        # State is a closed vocabulary (intel6c): an arbitrary
+        # string (token/injection) never renders verbatim.
+        if type(state) is not str or not (
+                state in ("graduated", "shadow", "no artifact")
+                or state.startswith("shadow — held by battery")):
+            state = "unknown" if state else ""
         if state and (state != "no artifact"
                       or trained.get("n") or empirical.get("n")):
             parts.append(state)
-        if trained.get("n"):
-            parts.append(
-                f"trained n={trained['n']} · ECE "
-                f"{trained['ece'] if trained['ece'] is not None else '—'}")
-        if empirical.get("n"):
-            parts.append(
-                f"empirical n={empirical['n']} · ECE "
-                f"{empirical['ece'] if empirical['ece'] is not None else '—'}")
+        for label, slot in (("trained", trained),
+                            ("empirical", empirical)):
+            n_v = _exact_count(slot.get("n"))
+            if n_v:
+                ece_v = _exact_unit(slot.get("ece"))
+                parts.append(
+                    f"{label} n={n_v} · ECE "
+                    f"{ece_v if ece_v is not None else '—'}")
         if not parts:
             continue
         lines.append(f"    {tag_for(int(key))}: "
@@ -1220,14 +1278,27 @@ class TrainedOutlook:
     says why."""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path) if not isinstance(
-            path, (bool, int, float, np.bool_)) else Path(
-            "__no_trained_artifact__")
+        self.path = Path(path) if type(path) is str or (
+            isinstance(path, Path)
+            and type(path).__module__ == "pathlib") \
+            else Path("__no_trained_artifact__")
         self._artifact: dict | None = None
         self._mtime: float | None = None
         self._note = "not loaded"
 
     def artifact(self) -> tuple[dict | None, str]:
+        # A symlinked/hardlinked checkpoint is a traversal to
+        # a pickle somebody else planted (intel6c): the
+        # artifact the trainer wrote is a plain regular file.
+        try:
+            st = self.path.lstat()
+        except OSError:
+            st = None
+        if st is not None and (self.path.is_symlink()
+                               or st.st_nlink > 1):
+            self._artifact, self._mtime = None, None
+            self._note = "trained artifact is a link — refused"
+            return None, self._note
         if not self.path.is_file():
             self._artifact, self._mtime = None, None
             self._note = f"no trained artifact at {self.path}"
@@ -1271,8 +1342,8 @@ class TrainedOutlook:
         plus the barrier (large-move) probabilities.  probs is
         None when no isotonic fit exists — no honest probability
         can be stated, in render OR in shadow."""
-        model = entry.get("dir_model") if isinstance(
-            entry, dict) else None
+        model = entry.get("dir_model") if type(entry) is dict \
+            else None
         if not model_ok(model):
             return None, None, {}
         try:
@@ -1290,14 +1361,14 @@ class TrainedOutlook:
         raw_probs = {CLASSES[int(cls)]: float(proba[j])
                      for j, cls in enumerate(classes)}
         calibrators = entry.get("dir_calibrators")
-        calibrators = calibrators if isinstance(
-            calibrators, dict) else {}
+        calibrators = calibrators if type(calibrators) is dict \
+            else {}
         if any(calibrators.get(name) is None for name in CLASSES):
             return None, None, {}
         mapped = {name: _apply_isotonic(calibrators[name],
                                         raw_probs[name])
                   for name in CLASSES}
-        if any(_unit(mapped[name]) is None for name in CLASSES):
+        if any(_exact_unit(mapped[name]) is None for name in CLASSES):
             return None, None, {}
         total = sum(mapped.values())
         if total <= 1e-9:
@@ -1326,7 +1397,7 @@ class TrainedOutlook:
                 bclasses.index(1)])
             mapped_b = _apply_isotonic(cal, raw_b)
             large[side] = round(mapped_b, 4) \
-                if _unit(mapped_b) is not None else None
+                if _exact_unit(mapped_b) is not None else None
         shadow = {
             "state": "shadow",
             "up": probs["up"], "dn": probs["dn"],
@@ -1366,7 +1437,7 @@ class TrainedOutlook:
                 else last_mtf_row(frames)
         except Exception:  # noqa: BLE001
             return {}
-        if not isinstance(row, pd.DataFrame) or len(row) != 1 \
+        if type(row) is not pd.DataFrame or len(row) != 1 \
                 or row.columns.duplicated().any() \
                 or not set(artifact["features"]) <= set(row.columns) \
                 or any(row[c].dtype.kind not in "fiu"
@@ -1388,12 +1459,13 @@ class TrainedOutlook:
                   "through": artifact.get("trained_through"),
                   "rows": artifact.get("train_rows")}
         out: dict[int, dict] = {}
-        horizons = artifact.get("horizons") or {}
+        horizons = artifact.get("horizons")
+        horizons = horizons if type(horizons) is dict else {}
         for key in sorted(horizons, key=lambda k: int(k)):
             h = int(key)
             entry = horizons[key] \
                 if key in horizons else horizons.get(h)
-            if entry is None:
+            if type(entry) is not dict:
                 continue
             got = self._calibrated_probs(entry, row)
             if got[0] is None:
@@ -1405,12 +1477,21 @@ class TrainedOutlook:
                 shadow["train_window"] = window
             try:
                 quantiles = entry["quantiles"]
-                qs_raw = [float(quantiles[a].predict(row)[0])
+                exc_models = entry["exc_models"]
+                if type(quantiles) is not dict \
+                        or type(exc_models) is not dict:
+                    continue
+                # Exact stored scalars only: float() on a lying
+                # float subclass reads its claim (intel6c).
+                qs_raw = [_f(quantiles[a].predict(row)[0])
                           for a in (_Q_LO, 0.5, _Q_HI)]
-                exc_raw = {side: float(
-                    entry["exc_models"][side].predict(row)[0])
+                exc_raw = {side: _f(
+                    exc_models[side].predict(row)[0])
                     for side in ("up", "dn")}
             except Exception:  # noqa: BLE001, S112 — horizon absent
+                continue
+            if any(q is None for q in qs_raw) or any(
+                    v is None for v in exc_raw.values()):
                 continue
             if not all(math.isfinite(q) for q in qs_raw) \
                     or not all(math.isfinite(v)
@@ -1455,7 +1536,7 @@ class TrainedOutlook:
                 "fav_excursion_usd": _r(fav_src / 100.0 * close, 1),
                 "adv_excursion_usd": _r(adv_src / 100.0 * close, 1),
                 "method": TRAINED_METHOD,
-                "n": _count(entry.get("n_train")) or 0,
+                "n": _exact_count(entry.get("n_train")) or 0,
                 "deadband_pct": _r(deadband, 3),
                 "barriers": None, "scenario": None,
                 "invalidation": None,
@@ -1466,11 +1547,11 @@ class TrainedOutlook:
             if probs is not None:
                 tview = (book_view.get(str(h)) or {}).get(
                     "trained") or {}
-                live_n = _count(tview.get("n")) or 0
+                live_n = _exact_count(tview.get("n")) or 0
                 basis = (
                     f"trained estimator {ARTIFACT_VERSION}, "
                     f"isotonic-calibrated on "
-                    f"{_count(entry.get('oof_n')) or 0} out-of-fold "
+                    f"{_exact_count(entry.get('oof_n')) or 0} out-of-fold "
                     f"rows; live book n={live_n}")
                 if tview.get("ece") is not None:
                     basis += f", ECE {tview['ece']}"
@@ -1481,7 +1562,7 @@ class TrainedOutlook:
                 # reject every graduated substitution.
                 fields["probabilities"] = {
                     "state": "calibrated",
-                    "n": (_count(entry.get("oof_n")) or 0) or live_n,
+                    "n": (_exact_count(entry.get("oof_n")) or 0) or live_n,
                     "up": probs["up"], "dn": probs["dn"],
                     "neutral": probs["neutral"],
                     "large_up": large.get("up"),

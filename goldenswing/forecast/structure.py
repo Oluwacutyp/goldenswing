@@ -30,7 +30,13 @@ from ._guard import _numeric_array
 def _matrix(X):
     """Feature matrix with bool/string cells absent (NaN), never
     coerced: dtype=float read True->1.0 (range top) and
-    "0.9"->0.9 into a confident structural probability."""
+    "0.9"->0.9 into a confident structural probability.
+    Masked cells are absent too: np.asarray drops the mask
+    and reads the hidden stored value (round6)."""
+    if isinstance(X, np.ma.MaskedArray):
+        X = np.where(np.ma.getmaskarray(X), np.nan,
+                     np.asarray(X.data, dtype=float)) \
+            if X.dtype.kind in "fiu" else np.full(X.shape, np.nan)
     arr = _numeric_array(X)
     if arr.ndim == 1:
         arr = arr.reshape(1, -1)
@@ -56,6 +62,20 @@ SWING_RANGE_COLS = ("swing_range_pos_120", "swing_range_pos_240",
                     "swing_range_pos_480")
 
 
+def _exact_indices(indices, count=None):
+    if type(indices) not in (list, tuple) or not indices:
+        return None
+    if count is not None and len(indices) != count:
+        return None
+    if any(type(i) is not int and not (
+            isinstance(i, np.integer)
+            and type(i).__module__ == "numpy") or i < 0
+            for i in indices):
+        return None
+    idx = [int(i) for i in indices]
+    return idx if len(set(idx)) == len(idx) else None
+
+
 class StructureScore:
     """The swing-range read as an ensemble member.
 
@@ -76,17 +96,17 @@ class StructureScore:
     """
 
     def __init__(self, direction: str, indices):
-        if direction not in ("up", "dn"):
+        if type(direction) is not str or direction not in (
+                "up", "dn"):
             raise ValueError(
                 f"StructureScore direction must be 'up'/'dn', "
                 f"got {direction!r}")
         self.direction = direction
-        idx = list(indices)
-        if not idx or any(isinstance(i, bool)
-                          or not isinstance(i, (int, np.integer))
-                          or i < 0 for i in idx):
-            raise ValueError("indices must be non-negative ints")
-        self.indices = [int(i) for i in idx]
+        idx = _exact_indices(indices)
+        if idx is None:
+            raise ValueError(
+                "indices must be distinct non-negative ints")
+        self.indices = idx
         self.classes_ = np.array([0, 1])
 
     def fit(self, X, y=None):  # sklearn interface; y unused by design
@@ -113,8 +133,9 @@ def structure_member(direction: str, feature_names):
     """The structure-score ensemble member for one direction, or
     None when the frame does not carry the swing-range columns
     (an older frame: the ensemble is just the 3 learned models)."""
-    if not isinstance(feature_names, (list, tuple)) \
-            or not all(isinstance(n, str) for n in feature_names):
+    if type(feature_names) not in (list, tuple) \
+            or not all(type(n) is str for n in feature_names) \
+            or len(set(feature_names)) != len(feature_names):
         return None
     idx = [feature_names.index(n) for n in SWING_RANGE_COLS
            if n in feature_names]
@@ -146,16 +167,15 @@ class ChopScore:
     confident claim."""
 
     def __init__(self, direction: str, indices):
-        if direction not in ("up", "dn"):
+        if type(direction) is not str or direction not in (
+                "up", "dn"):
             raise ValueError(f"unknown direction {direction!r}")
         self.direction = direction
-        idx = list(indices)
-        if len(idx) != 2 or any(
-                isinstance(i, bool)
-                or not isinstance(i, (int, np.integer)) or i < 0
-                for i in idx):
-            raise ValueError("indices must be two non-negative ints")
-        self.indices = [int(i) for i in idx]
+        idx = _exact_indices(indices, count=2)
+        if idx is None:
+            raise ValueError(
+                "indices must be two distinct non-negative ints")
+        self.indices = idx
         self.classes_ = np.array([0, 1])
 
     def fit(self, X, y=None):  # fixed read, no fitting
@@ -184,8 +204,9 @@ def chop_member(direction: str, feature_names):
     """Build the chop member for a direction from the frame's
     feature names, or None when the frame predates the
     swing-range columns (an older frame: no chop member)."""
-    if not isinstance(feature_names, (list, tuple)) \
-            or not all(isinstance(n, str) for n in feature_names):
+    if type(feature_names) not in (list, tuple) \
+            or not all(type(n) is str for n in feature_names) \
+            or len(set(feature_names)) != len(feature_names):
         return None
     if not all(n in feature_names for n in CHOP_COLS):
         return None
