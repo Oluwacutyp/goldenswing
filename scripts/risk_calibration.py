@@ -14,7 +14,9 @@ Prints the measured statistics and the recommended RiskConfig values.
 """
 from __future__ import annotations
 
+import argparse
 import collections
+import math
 import sys
 from pathlib import Path
 
@@ -28,18 +30,63 @@ from goldenswing.playbooks import SweepReversalPlaybook
 from goldenswing.playbooks.base import EngineContext
 
 
-def main() -> None:
+def _fin(x):
+    if isinstance(x, (bool, str)) or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+#: Tail calibration on fewer trades than this is numerology:
+#: the recommendation below was derived from a ~200-trade book.
+MIN_CALIBRATION_TRADES = 30
+
+
+def main(argv: list[str] | None = None) -> int:
+    argparse.ArgumentParser(
+        description="Risk calibration from the anchor book."
+    ).parse_args(argv if argv is not None else [])
     df = load_gold_h1()
+    if df is None or len(df) < 2 \
+            or not df.index.is_monotonic_increasing:
+        print("INCONCLUSIVE: H1 data missing/short/non-monotonic; "
+              "no calibration is stated.")
+        return 3
     states = read_and_featurize(df, load_peers())
     years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    if not math.isfinite(years) or years <= 0:
+        print("INCONCLUSIVE: data span is not a positive duration.")
+        return 3
     ctx = EngineContext(df=df, states=states, years=years,
                         instrument="GC=F")
     pb = SweepReversalPlaybook()
+    if _fin(pb.live_threshold) is None:
+        print("INCONCLUSIVE: live_threshold is not finite.")
+        return 3
     cands = [c for c in pb.candidates(ctx)
-             if c.base_score >= pb.live_threshold]
-    book = ConfluenceEngine._greedy([c.outcome for c in cands],
-                                   pb.live_threshold)
-    print(f"anchor book: {len(book)} trades")
+             if _fin(c.base_score) is not None
+             and c.base_score >= pb.live_threshold]
+    raw_book = ConfluenceEngine._greedy([c.outcome for c in cands],
+                                        pb.live_threshold)
+    book = [o for o in raw_book
+            if _fin(o.r_net) is not None
+            and type(o.exit_index).__name__
+            in ("int", "int64", "int32")
+            and 0 <= o.exit_index < len(df)]
+    excluded = len(raw_book) - len(book)
+    print(f"anchor book: {len(book)} trades"
+          + (f" ({excluded} degenerate excluded)" if excluded else ""))
+    if len(book) < MIN_CALIBRATION_TRADES:
+        # Zero/thin books used to crash on min() of an empty
+        # day map — or worse, print the historical
+        # recommendation as if this run had measured it.
+        print(f"INCONCLUSIVE: {len(book)} finite trades is below "
+              f"the {MIN_CALIBRATION_TRADES}-trade calibration "
+              "floor; no recommendation is stated.")
+        return 3
 
     runs, cur = [], 0
     for o in book:
@@ -81,6 +128,10 @@ def main() -> None:
     print(f"worst week: ${min(week_pnl.values()):.0f} "
           f"({min(week_pnl.values())/100:.1%} of $10k)")
     m = book_metrics(book, years)
+    if _fin(m.get("max_dd_pct")) is None:
+        print("INCONCLUSIVE: book MaxDD is not finite; no "
+              "recommendation is stated.")
+        return 3
     print(f"in-sample MaxDD: {m['max_dd_pct']:.2f}%")
 
     print("\nRecommended RiskConfig (tail guards, not normal-operation "
@@ -93,7 +144,8 @@ def main() -> None:
     print("  daily_loss_pct         = 0.03  "
           "(worst in-sample day -2.2% at 1% risk)")
     print("  weekly_loss_pct        = 0.05  (unchanged; worst -3.1%)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))

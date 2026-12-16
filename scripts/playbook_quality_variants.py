@@ -157,5 +157,9 @@ def main():
                     V["retest_mid"].append(simulate(d,mid,stop,inval,1.5,h,l,c,k)); break
         out[spec.name]={k:summ(v) for k,v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
+    if Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").is_symlink() or Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
+    if Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").is_symlink() or Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
     Path("/home/hatch/workspace/gs-playbook-quality-verify/variants.json").write_text(json.dumps(out,indent=2, allow_nan=False))
 if __name__=="__main__": main()

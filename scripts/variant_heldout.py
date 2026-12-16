@@ -21,6 +21,7 @@ Writes experiments/VARIANT_HELDOUT.md.
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -41,10 +42,31 @@ OUT = REPO / "experiments" / "VARIANT_HELDOUT.md"
 
 
 def load_csv(path: Path) -> pd.DataFrame:
+    """Held-out bars, validated.  Corrupt/empty/duplicate bars
+    used to sail into a HOLDS/KILLED verdict: NaN closes booked
+    as no-trades, a 3-bar file printed as '2.75y held-out'."""
     df = pd.read_csv(path, index_col=0, parse_dates=True)
-    df.index = pd.to_datetime(df.index, utc=True)
-    df = df[~df.index.duplicated(keep="first")].sort_index()
-    return df[["open", "high", "low", "close", "volume"]]
+    df.index = pd.to_datetime(df.index, utc=True, errors="coerce")
+    if df.index.isna().any():
+        raise ValueError(f"{path.name}: unparseable timestamps")
+    if df.index.has_duplicates:
+        raise ValueError(f"{path.name}: duplicate timestamps")
+    df = df.sort_index()
+    cols = ["open", "high", "low", "close", "volume"]
+    missing = [c for c in cols if c not in df.columns]
+    if missing:
+        raise ValueError(f"{path.name}: missing columns {missing}")
+    df = df[cols].apply(pd.to_numeric, errors="coerce")
+    if df.empty:
+        raise ValueError(f"{path.name}: no bars")
+    values = df.to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError(f"{path.name}: non-finite OHLCV values")
+    if (df[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError(f"{path.name}: non-positive prices")
+    if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
+        raise ValueError(f"{path.name}: high<low or negative volume")
+    return df
 
 
 
@@ -114,16 +136,27 @@ def build_book(df: pd.DataFrame, peers: dict, variant: bool):
         if not _idx_ok(c.signal_index, len(states)) \
                 or not _dir_ok(c.direction):
             continue
-        ok, _ = pb.check_context(c, ctx)
+        try:
+            ok, _ = pb.check_context(c, ctx)
+        except Exception:  # noqa: BLE001, S112 - gate fails closed
+            continue
         if not ok:
             continue
         if pb.hunting_ground.excluded:
-            lv = context_levels(states, c.signal_index, c.direction)
+            try:
+                lv = context_levels(states, c.signal_index,
+                                    c.direction)
+            except Exception:  # noqa: BLE001, S112 - fails closed
+                continue
             if any(lv.get(d) == l
                    for d, l in pb.hunting_ground.excluded):
                 continue
         if variant:
-            lv = context_levels(states, c.signal_index, c.direction)
+            try:
+                lv = context_levels(states, c.signal_index,
+                                    c.direction)
+            except Exception:  # noqa: BLE001, S112 - fails closed
+                continue
             if c.direction != 1:
                 continue
             if lv.get("htf") != "with-bias":
@@ -142,6 +175,8 @@ def frame(book, df, states):
         t = o.signal.index
         if not _idx_ok(t, len(df)) or not _dir_ok(o.signal.direction):
             continue
+        if _fin(o.r_net) is None:
+            continue
         lv = context_levels(states, t, o.signal.direction)
         rows.append({
             "time": df.index[t],
@@ -155,9 +190,35 @@ def frame(book, df, states):
     return pd.DataFrame(rows)
 
 
-def main() -> None:
-    df = load_csv(REPO / "data" / "XAU_H1_2022_2024.csv")
-    silver = load_csv(REPO / "data" / "XAG_H1_2022_2024.csv")
+#: Below this the held-out window cannot support a verdict
+#: either way (the real window is ~16k H1 bars).
+MIN_HELDOUT_BARS = 1000
+
+
+def main(argv: list[str] | None = None) -> int:
+    # argv used to be ignored: --help ran the full held-out
+    # measurement and overwrote VARIANT_HELDOUT.md.
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", type=Path, default=OUT,
+                    help="report path (default: "
+                         "experiments/VARIANT_HELDOUT.md)")
+    args = ap.parse_args(argv)
+    out = args.out
+    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
+        print(f"--out {out} is a symlink/directory (or under a "
+              "symlinked directory) — refusing", file=sys.stderr)
+        return 2
+    try:
+        df = load_csv(REPO / "data" / "XAU_H1_2022_2024.csv")
+        silver = load_csv(REPO / "data" / "XAG_H1_2022_2024.csv")
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot load held-out data: {exc}", file=sys.stderr)
+        return 2
+    if len(df) < MIN_HELDOUT_BARS:
+        print(f"INCONCLUSIVE: {len(df)} gold bars below the "
+              f"{MIN_HELDOUT_BARS}-bar floor — no held-out "
+              "verdict is possible on this sample.")
+        return 3
     peers = {"silver": silver, "dollar": None}
     print(f"gold: {df.shape} {df.index[0]} -> {df.index[-1]}", flush=True)
     print(f"silver: {silver.shape}", flush=True)
@@ -187,7 +248,8 @@ def main() -> None:
     a = lines.append
     a("# Variant Held-Out Validation — sweep_reversal long/with-bias/expanded")
     a("")
-    a("**Data:** XAU/USD H1, Dukascopy, 2022-01-01 → 2024-10-01 "
+    a(f"**Data:** XAU/USD H1, Dukascopy, {df.index[0].date()} → "
+      f"{df.index[-1].date()} "
       f"({len(df)} bars, {(df.index[-1]-df.index[0]).days/365.25:.2f}y). "
       "yfinance cannot serve H1 before ~Oct 2024 (730-day intraday wall), "
       "so the task's 2022–2024 GC=F request was fulfilled with the same "
@@ -256,7 +318,7 @@ def main() -> None:
           "2022–2024 data. No variant, no promotion.")
     else:
         a(f"**VARIANT INCONCLUSIVE — below the 50-trade bar.** Only "
-          f"{m_v['trades']} trades on 2.75y of held-out data "
+          f"{m_v['trades']} trades on the held-out window "
           f"(avg {m_v['avg_r']:+.3f}R, PF {m_v['pf']:.2f}). Cannot promote "
           "or kill on this count; the hunting ground is too thin to "
           "validate here.")
@@ -270,9 +332,11 @@ def main() -> None:
       "parameters are the validated anchor's. Spot-vs-futures and "
       "missing-dollar-peer are the documented deviations from the "
       "development setup.")
-    OUT.write_text("\n".join(lines) + "\n")
-    print(f"wrote {OUT}", flush=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n")
+    print(f"wrote {out}", flush=True)
+    return 0 if m_v["trades"] >= 50 else 3
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

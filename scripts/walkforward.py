@@ -68,8 +68,10 @@ def _window_book(cands: list, threshold: float, years: float) -> dict:
     # _greedy filters by signal.score >= threshold itself; no pre-filter.
     if not isinstance(cands, (list, tuple)):
         raise ValueError("window candidates must be a list")  # noqa: TRY004
-    if _fin(threshold) is None:
-        raise ValueError("window threshold must be a finite number")
+    th = _fin(threshold)
+    if th is None or th < 0:
+        raise ValueError(
+            "window threshold must be a non-negative number")
     yrs = _fin(years)
     if yrs is None or yrs <= 0:
         raise ValueError("window years must be a positive number")
@@ -196,6 +198,11 @@ def walkforward(pb: Playbook, ctx: EngineContext,
         rows.append({
             "is_end_mo": start, "oos": f"{start:.0f}-{end:.0f}mo",
             "is_trades": len(is_c), "fit_th": best_t,
+            # No IS window cleared MIN_IS_TRADES: best_t is the
+            # live threshold, NOT a fit.  Labelling it FIT
+            # dressed the fixed config up as walk-forward
+            # evidence.
+            "fit_fallback": best_sharpe is None,
             "oos_years": years_oos,
             "oos_trades_fit": fit_m["trades"],
             "oos_ret_fit": fit_m["return_pct"],
@@ -222,6 +229,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     df = load_gold_h1()
+    if not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.isna().any() or df.index.has_duplicates \
+            or not df.index.is_monotonic_increasing:
+        print("INCONCLUSIVE: gold frame index is not a sorted, "
+              "deduplicated DatetimeIndex — no walk-forward "
+              "window exists.")
+        return 3
     if len(df) < 2:
         print(f"INCONCLUSIVE: {len(df)} bars — no walk-forward "
               f"window exists.")
@@ -254,7 +268,9 @@ def main(argv: list[str] | None = None) -> int:
         agg = []
         for r in rows:
             agg.extend(r["oos_book_fit"])
-            print(f"{r['oos']:>12} {r['is_trades']:>6} {r['fit_th']:>7.0f} | "
+            fit_label = (f"{r['fit_th']:.0f}*" if r["fit_fallback"]
+                         else f"{r['fit_th']:.0f}")
+            print(f"{r['oos']:>12} {r['is_trades']:>6} {fit_label:>7} | "
                   f"{r['oos_trades_fit']:>7} {r['oos_ret_fit']:>+8.2f} "
                   f"{r['oos_pf_fit']:>6.2f} | "
                   f"{r['oos_trades_fix']:>7} {r['oos_ret_fix']:>+8.2f} "
@@ -273,7 +289,11 @@ def main(argv: list[str] | None = None) -> int:
         total_oos_trades += len(agg)
         if agg:
             m = book_metrics(agg, sum(r["oos_years"] for r in rows))
-            print(f"aggregate OOS (IS-fit thresholds): {m['trades']} trades | "
+            agg_label = ("live threshold (no IS fit cleared "
+                         f"{MIN_IS_TRADES} trades)"
+                         if all(r["fit_fallback"] for r in rows)
+                         else "IS-fit thresholds (* = live fallback)")
+            print(f"aggregate OOS ({agg_label}): {m['trades']} trades | "
                   f"win {m['win_rate']:.1f}% | PF {m['pf']:.2f} | "
                   f"return {m['return_pct']:+.2f}% | Sharpe {m['sharpe']:.2f}")
         else:

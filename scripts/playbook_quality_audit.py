@@ -9,14 +9,17 @@ expectancy (r_net, halves) split by:
 - first-target R < 1.50 (the r_floor-refused shape) vs >= 1.50,
   net of half-spread on entry and target distance.
 
-Usage: python scripts/funnel_seam_expectancy.py [--out PATH]
+Usage: python scripts/playbook_quality_audit.py [--out PATH]
 """
 from __future__ import annotations
 
 import argparse
 import inspect
 import json
+import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -61,7 +64,7 @@ def _finite_rs(rs):
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v):
@@ -77,7 +80,7 @@ def _fin(x):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if _isfinite(v) else None
 
@@ -95,10 +98,20 @@ def _summ(rs):
     if not rs:
         return {"n": 0, "nonfinite": _nf, "censored": _cen}
     h = len(rs) // 2
-    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp_r": round(float(np.mean(rs)), 4),
-            "total_r": round(float(np.sum(rs)), 2),
-            "h1_exp": round(float(np.mean(rs[:h])), 4) if h else None,
-            "h2_exp": round(float(np.mean(rs[h:])), 4) if h else None,
+
+    def _stat(values, fn, digits):
+        if not values:
+            return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            v = float(fn(values))
+        # Overflowed means/sums are undefined, never inf in JSON.
+        return round(v, digits) if math.isfinite(v) else None
+
+    return {"n": len(rs), "nonfinite": _nf, "censored": _cen,
+            "exp_r": _stat(rs, np.mean, 4),
+            "total_r": _stat(rs, np.sum, 2),
+            "h1_exp": _stat(rs[:h], np.mean, 4) if h else None,
+            "h2_exp": _stat(rs[h:], np.mean, 4) if h else None,
             "win_rate": round(float(np.mean(
                 [r > 0 for r in rs])), 3)}
 
@@ -117,93 +130,203 @@ def _net_r_bucket(entry, direction, target, risk):
         return None
     return "low_r" if net_r < 1.50 else "high_r"
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="")
-    args = ap.parse_args()
-    raw = {tf: obd.load(tf) for tf in ("M5", "M15", "H1", "H4", "D1")}
+def _write_out(path, payload) -> None:
+    """Strict JSON, atomically, never through a symlink
+    (target or any ancestor)."""
+    path = Path(path)
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlinked ancestor "
+                f"{ancestor}")
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    text = json.dumps(payload, indent=2, allow_nan=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    fd, tmp = tempfile.mkstemp(dir=path.parent,
+                               prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlink: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _one_line(value) -> str:
+    return " ".join(str(value).splitlines()).strip()[:200]
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Playbook quality audit over the MT5 export.")
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv if argv is not None else [])
+    if args.out is not None and not args.out.strip():
+        print("--out must not be blank (blank once meant: "
+              "silently write nothing and exit 0)")
+        return 2
+    try:
+        raw = {tf: obd.load(tf)
+               for tf in ("M5", "M15", "H1", "H4", "D1")}
+    except Exception as exc:  # noqa: BLE001 - named, not a crash
+        print(f"export frames not loaded: {_one_line(exc)}")
+        return 1
+    for tf, df in raw.items():
+        if df is None or len(df) == 0 or "time" not in df.columns:
+            print(f"INCONCLUSIVE: {tf} frame is empty/corrupt; "
+                  "no audit is stated.")
+            return 3
+        times = pd.DatetimeIndex(df["time"])
+        if not times.is_monotonic_increasing or times.has_duplicates:
+            print(f"INCONCLUSIVE: {tf} time is not strictly "
+                  "increasing — a shuffled export is lookahead.")
+            return 3
     frames = {tf: _indexed(df) for tf, df in raw.items()}
-    span_days = (raw["M15"]["time"].iloc[-1]
-                 - raw["M15"]["time"].iloc[0]).days
+    m15_times = pd.DatetimeIndex(raw["M15"]["time"])
+    span_days = (m15_times[-1] - m15_times[0]).days
     months = span_days / 30.44
+    if not math.isfinite(months) or months <= 0:
+        print("INCONCLUSIVE: export span is not a positive "
+              "duration; per-month rates would be fabricated.")
+        return 3
     states = {"M5": [], "D1": []}
     for tf in ("H1", "H4", "M15"):
         states[tf] = MarketReader().read(frames[tf])
+    specs = [spec for spec in PLAYBOOK_REGISTRY
+             if NAMES is None or spec.name in NAMES]
+    if not specs:
+        print("INCONCLUSIVE: no playbooks selected — an empty "
+              "audit is not a passing audit.")
+        return 3
     out = {"months": round(months, 2), "spread": SPREAD,
            "playbooks": {}}
-    for spec in PLAYBOOK_REGISTRY:
-        if NAMES is not None and spec.name not in NAMES:
+    errors = 0
+    total_candidates = 0
+    for spec in specs:
+        if spec.name in out["playbooks"]:
+            print(_one_line(spec.name),
+                  "ERROR duplicate registry name; keeping the "
+                  "first row, not overwriting it")
+            errors += 1
             continue
-        pb = spec.playbook_class()
-        if hasattr(pb, "set_frames"):
-            params = inspect.signature(pb.set_frames).parameters
-            kw = {}
-            for tf in ("M5", "M15", "H1", "H4", "D1"):
-                for key in (f"{tf.lower()}_df", tf.lower()):
-                    if key in params:
-                        kw[key] = frames[tf]
-            pb.set_frames(**kw)
-        clock = spec.native_tf
-        if hasattr(pb, "set_formation") and spec.trigger_tf:
-            clock = spec.trigger_tf
-            if hasattr(pb, "set_formation_tf"):
-                pb.set_formation_tf(clock)
-            pb.set_formation(frames[spec.native_tf], spec.native_tf)
-        if hasattr(pb, "set_h4_frame"):
-            pb.set_h4_frame(frames["H4"])
-        ctx = EngineContext(df=frames[clock], states=states[clock],
-                            years=months / 12.0, instrument="XAUUSD")
         try:
-            cands = pb.candidates(ctx)
-        except Exception as exc:  # noqa: BLE001
-            out["playbooks"][spec.name] = {
-                "error": f"{type(exc).__name__}: {exc}"[:160]}
-            continue
-        gate, low_r, high_r = [], [], []
-        for c in cands:
-            sig = c.outcome.signal
-            try:
-                ok_ctx, _ = pb.check_context(c, ctx)
-            except Exception:  # noqa: BLE001
-                ok_ctx = False
-            entry = sig.entry_ref or (
-                sum(sig.entry_zone) / 2.0 if sig.entry_zone else 0.0)
-            geo = assess_geometry(
-                entry=entry, invalidation=sig.invalidation,
-                targets=sig.targets, direction=sig.direction,
-                atr=sig.atr)
-            fric = assess_entry_friction(
-                entry=entry, stop=sig.broker_stop or sig.invalidation,
-                spread_price=SPREAD)
-            if not (ok_ctx and c.base_score >= pb.live_threshold
-                    and not geo.refused
-                    and not getattr(fric, "refused", False)):
-                continue
-            gate.append(c.r_net)
-            targets = [float(t) for t in (sig.targets or [])
-                       if _fin(t) is not None]
-            risk = (abs(float(entry) - float(sig.invalidation))
-                    if _fin(entry) is not None
-                    and _fin(sig.invalidation) is not None else 0.0)
-            bucket = (_net_r_bucket(entry, sig.direction,
-                                    targets[0], risk)
-                      if targets else None)
-            if bucket == "low_r":
-                low_r.append(c.r_net)
-            elif bucket == "high_r":
-                high_r.append(c.r_net)
-        row = {"candidates": len(cands),
-               "gate_passing": _summ(gate),
-               "gate_passing_per_month": round(len(gate) / months, 2),
-               "first_target_below_1p5r": _summ(low_r),
-               "first_target_at_least_1p5r": _summ(high_r)}
+            row = _audit_one(spec, frames, states, months)
+        except Exception as exc:  # noqa: BLE001 - per-playbook row
+            row = {"error": f"{type(exc).__name__}: "
+                            f"{_one_line(exc)}"[:160]}
+        if "error" in row:
+            errors += 1
+        total_candidates += row.get("candidates", 0) or 0
         out["playbooks"][spec.name] = row
-        print(spec.name, json.dumps(row, allow_nan=False), flush=True)
+        print(_one_line(spec.name),
+              json.dumps(row, allow_nan=False), flush=True)
     if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=2, allow_nan=False))
+        try:
+            _write_out(args.out, out)
+        except (ValueError, OSError) as exc:
+            print(f"audit not written: {_one_line(exc)}")
+            return 1
         print("wrote", args.out)
+    if errors:
+        print(f"audit incomplete: {errors} playbook(s) errored")
+        return 1
+    if total_candidates == 0:
+        print("INCONCLUSIVE: zero candidates across every "
+              "playbook — nothing was measured.")
+        return 3
     return 0
 
 
+def _audit_one(spec, frames, states, months) -> dict:
+    pb = spec.playbook_class()
+    if hasattr(pb, "set_frames"):
+        params = inspect.signature(pb.set_frames).parameters
+        kw = {}
+        for tf in ("M5", "M15", "H1", "H4", "D1"):
+            for key in (f"{tf.lower()}_df", tf.lower()):
+                if key in params:
+                    kw[key] = frames[tf]
+        pb.set_frames(**kw)
+    clock = spec.native_tf
+    if hasattr(pb, "set_formation") and spec.trigger_tf:
+        clock = spec.trigger_tf
+        if hasattr(pb, "set_formation_tf"):
+            pb.set_formation_tf(clock)
+        pb.set_formation(frames[spec.native_tf], spec.native_tf)
+    if hasattr(pb, "set_h4_frame"):
+        pb.set_h4_frame(frames["H4"])
+    if clock not in frames or clock not in states:
+        raise ValueError(f"native clock {clock!r} has no frame/state")
+    if _fin(pb.live_threshold) is None:
+        raise ValueError("live_threshold is not finite")
+    ctx = EngineContext(df=frames[clock], states=states[clock],
+                        years=months / 12.0, instrument="XAUUSD")
+    cands = pb.candidates(ctx)
+    gate, low_r, high_r = [], [], []
+    excluded_nonfinite = 0
+    for c in cands:
+        sig = c.outcome.signal
+        try:
+            ok_ctx, _ = pb.check_context(c, ctx)
+        except Exception:  # noqa: BLE001
+            ok_ctx = False
+        if _fin(sig.entry_ref) is not None:
+            entry = float(sig.entry_ref)
+        elif sig.entry_zone and all(
+                _fin(v) is not None for v in sig.entry_zone):
+            entry = sum(float(v) for v in sig.entry_zone) \
+                / len(sig.entry_zone)
+        else:
+            continue
+        geo = assess_geometry(
+            entry=entry, invalidation=sig.invalidation,
+            targets=sig.targets, direction=sig.direction,
+            atr=sig.atr)
+        fric = assess_entry_friction(
+            entry=entry, stop=sig.broker_stop or sig.invalidation,
+            spread_price=SPREAD)
+        if not (ok_ctx and _fin(c.base_score) is not None
+                and c.base_score >= pb.live_threshold
+                and not geo.refused
+                and not getattr(fric, "refused", False)):
+            continue
+        if _fin(c.r_net) is None:
+            # Counted in the gate rate before, then silently
+            # dropped from _summ: the two numbers disagreed.
+            excluded_nonfinite += 1
+            continue
+        gate.append(c.r_net)
+        targets = [float(t) for t in (sig.targets or [])
+                   if _fin(t) is not None]
+        risk = (abs(entry - float(sig.invalidation))
+                if _fin(sig.invalidation) is not None else 0.0)
+        bucket = (_net_r_bucket(entry, sig.direction,
+                                targets[0], risk)
+                  if targets else None)
+        if bucket == "low_r":
+            low_r.append(c.r_net)
+        elif bucket == "high_r":
+            high_r.append(c.r_net)
+    return {"candidates": len(cands),
+            "gate_passing": _summ(gate),
+            "gate_passing_per_month": round(len(gate) / months, 2),
+            "excluded_nonfinite_r": excluded_nonfinite,
+            "first_target_below_1p5r": _summ(low_r),
+            "first_target_at_least_1p5r": _summ(high_r)}
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

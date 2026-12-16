@@ -440,8 +440,10 @@ def main():
         out[shape]["_setups"] = len(rows)
         out[shape]["_funnel"] = funnel
         print(shape, json.dumps(
-            {v: out[shape][v] for v in VARIANTS}), flush=True)
+            {v: out[shape][v] for v in VARIANTS}, allow_nan=False), flush=True)
     dest = Path("/home/hatch/workspace/gs-hierarchy-verify")
+    if dest.is_symlink():
+        raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "hierarchy.json").write_text(json.dumps(out, indent=2, allow_nan=False))
 

@@ -11,16 +11,21 @@ Runs the production detector config (Combo A {relstr, volume, phases}
 
 Run:  python3 scripts/alert_demo.py
 """
+import argparse
 import math
 import os
 import sys
 from pathlib import Path
 
-# The demo is offline BY DESIGN: strip any ambient alert credentials
-# so the senders fall back to the outbox instead of really sending.
-for var in ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID",
-            "GS_SMTP_HOST", "GS_ALERT_EMAIL_TO"):
-    os.environ.pop(var, None)
+# The demo is offline BY DESIGN: main() strips any ambient alert
+# credentials for the demo run so the senders fall back to the
+# outbox instead of really sending.  Importing this module must
+# not mutate the process environment (composed runs import it).
+_CREDENTIAL_VARS = (
+    "GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID",
+    "GS_TELEGRAM_ALERT_CHAT_IDS", "GS_SMTP_HOST", "GS_SMTP_PORT",
+    "GS_SMTP_USER", "GS_SMTP_PASSWORD", "GS_ALERT_EMAIL_TO",
+    "GS_ALERT_OUTBOX")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -46,15 +51,26 @@ def forecast_note_for(signal, probs: pd.DataFrame | None) -> charts.ForecastNote
     signal bar has an out-of-fold row."""
     if probs is None or signal.index not in probs.index:
         return None
+    if type(signal.direction) is not int \
+            or signal.direction not in (1, -1):
+        return None
     col = "ens_up" if signal.direction == 1 else "ens_dn"
     if col not in probs.columns:
         return None
     series = probs[col].dropna()
+    series = series[[isinstance(v, (int, float))
+                     and not isinstance(v, bool)
+                     and math.isfinite(float(v))
+                     and 0.0 <= float(v) <= 1.0
+                     for v in series]]
     if len(series) == 0:
         return None
+    raw_p = probs.loc[signal.index, col]
+    if isinstance(raw_p, bool):
+        return None
     try:
-        p = float(probs.loc[signal.index, col])
-    except (TypeError, ValueError):
+        p = float(raw_p)
+    except (TypeError, ValueError, OverflowError):
         return None
     # A NaN/inf/out-of-range ensemble prob is absent evidence,
     # never a rendered forecast note.
@@ -69,8 +85,30 @@ def forecast_note_for(signal, probs: pd.DataFrame | None) -> charts.ForecastNote
         text=f"ensemble 3-day big-{word}-move prob")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argparse.ArgumentParser(
+        description="Phase-7 alert demo (offline outbox)."
+    ).parse_args(argv if argv is not None else [])
+    saved = {var: os.environ.pop(var, None)
+             for var in _CREDENTIAL_VARS}
+    try:
+        return _main_inner()
+    finally:
+        for var, value in saved.items():
+            if value is not None:
+                os.environ[var] = value
+
+
+def _main_inner() -> int:
+    if SAMPLES.is_symlink() or OUTBOX.is_symlink():
+        # Rendering/alerting through a symlinked samples/outbox
+        # dir overwrites whatever the link names.
+        print("samples/outbox path is a symlink — refusing")
+        return 1
     SAMPLES.mkdir(parents=True, exist_ok=True)
+    if SAMPLES.is_symlink() or not SAMPLES.is_dir():
+        print("samples path is not a real directory — refusing")
+        return 1
     df = load_gold_h1()
     peers = load_peers()
     if df is None or len(df) == 0:
@@ -81,6 +119,12 @@ def main() -> int:
     states = MarketReader().read(df)
     engine = FeatureEngine()
     fsets = engine.compute(df, states, peers)
+    if len(states) != len(df) or len(fsets) != len(states):
+        # zip() would silently truncate to the shortest and the
+        # demo would chart a misaligned state as the signal's.
+        print(f"state/feature length mismatch: bars={len(df)} "
+              f"states={len(states)} fsets={len(fsets)}")
+        return 1
     for s, fs in zip(states, fsets):
         s.features = fs
 
@@ -88,7 +132,14 @@ def main() -> int:
         emit_floor=35.0, golden_threshold=60.0,
         feature_families=COMBO_A, **P2_FLAGS))
     signals = detector.scan(states)
-    golden = [s for s in signals if s.is_golden]
+    golden = [s for s in signals if s.is_golden
+              and type(s.index) is int
+              and 0 <= s.index < len(states)
+              and type(s.direction) is int
+              and s.direction in (1, -1)
+              and isinstance(s.score, (int, float))
+              and not isinstance(s.score, bool)
+              and math.isfinite(float(s.score))]
     print(f"signals: {len(signals)}  golden: {len(golden)}")
     if not golden:
         print("no golden signals — demo cannot proceed")
@@ -96,19 +147,33 @@ def main() -> int:
 
     probs = None
     probs_path = REPO / "data" / "forecast_oof_probs.csv"
-    if probs_path.exists():
-        probs = pd.read_csv(probs_path, index_col=0)
+    if probs_path.is_file():
+        try:
+            probs = pd.read_csv(probs_path, index_col=0)
+        except Exception as exc:  # noqa: BLE001 - optional context
+            print(f"forecast probs unreadable ({exc}); "
+                  "continuing without the forecast note")
+            probs = None
 
     # ---- 4 style samples from the highest-scoring golden signal -----
     best = max(golden, key=lambda s: s.score)
     print(f"best signal: bar {best.index} {best.timestamp} "
           f"dir {best.direction:+d} score {best.score:.0f} ({best.kind})")
+    if not charts.STYLES:
+        print("no chart styles registered — demo cannot proceed")
+        return 1
     for style in charts.STYLES:
         path = SAMPLES / f"chart_{style}.png"
+        if path.is_symlink():
+            print(f"sample path is a symlink — refusing: {path}")
+            return 1
         charts.render_to_file(
             path, df, states[best.index], best, style=style,
             features=fsets, forecast=forecast_note_for(best, probs),
             mode="swing")
+        if not path.is_file() or path.stat().st_size == 0:
+            print(f"sample [{style}] was not written: {path}")
+            return 1
         print(f"  sample [{style}]: {path} ({path.stat().st_size} bytes)")
 
     # ---- 3 alerts through the service (outbox mode) ------------------
@@ -129,10 +194,18 @@ def main() -> int:
             suppressed += 1
             print(f"  alert bar {sig.index}: SUPPRESSED by cooldown")
             continue
+        results = list(alert.send_results or [])
+        if not results or any(r.mode != "outbox" for r in results):
+            # The demo is offline by design: a live "sent" mode
+            # (or no send result at all) is a failed demo, not
+            # a delivered alert.
+            print(f"  alert bar {sig.index}: NOT offline-outbox "
+                  f"({[(r.channel, r.mode) for r in results]})")
+            return 1
         delivered += 1
         modes = ", ".join(f"{r.channel}={r.mode}"
                           f"({'sent' if r.delivered else 'outbox'})"
-                          for r in alert.send_results)
+                          for r in results)
         print(f"  alert {alert.alert_id} bar {sig.index} "
               f"score {sig.score:.0f}: {modes}")
     contents = sorted(p.name for p in OUTBOX.iterdir()) \
@@ -146,4 +219,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

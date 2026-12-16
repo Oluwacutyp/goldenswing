@@ -20,6 +20,7 @@ Metrics: median terminal equity (start 1000, 500 trades),
 P(ruin: equity<50% start), P(daily-style 15% peak DD breach),
 median max DD. 500 paths, seed fixed.
 """
+import argparse
 import csv
 import random
 import statistics
@@ -31,38 +32,95 @@ from goldenswing.live.sizing import kelly_fraction
 
 EXP = Path.home()/"workspace/gs-mt5-export-20261211/mt5-M15-20251201-20261211.csv"
 
-def r_stream():
-    with open(EXP) as fh:
-        rows=list(csv.DictReader(fh))
-    closes=[float(r["close"]) for r in rows]
-    ema=closes[0]; emas=[]
+def r_stream(path=None):
+    """Empirical R population from the export CSV, strict:
+    junk/non-finite/non-positive bars, missing columns, a
+    non-monotonic time column or a too-short export are a
+    refusal (ValueError), never a silently thinned population
+    the sizing verdict then pretends was the market."""
+    path = Path(path) if path is not None else EXP
+    if not path.is_file():
+        raise ValueError(f"export CSV not found: {path}")
+    with open(path, newline="") as fh:
+        reader = csv.DictReader(fh)
+        fields = reader.fieldnames or []
+        missing = [c for c in ("open", "high", "low", "close")
+                   if c not in fields]
+        if missing:
+            raise ValueError(
+                f"export CSV missing columns {missing}: {path}")
+        rows = list(reader)
+    if len(rows) > 2_000_000:
+        raise ValueError(f"export CSV implausibly large: "
+                         f"{len(rows)} rows")
+    if len(rows) < 241:
+        raise ValueError(
+            f"export CSV has {len(rows)} bars; the EMA200 "
+            "warmup + 40-bar horizon needs at least 241")
+    bars = []
+    prev_time = None
+    for i, r in enumerate(rows):
+        try:
+            o, h, low, c = (float(r["open"]), float(r["high"]),
+                            float(r["low"]), float(r["close"]))
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"export row {i + 2} is not numeric") from None
+        if not all(_fin(v) is not None and v > 0
+                   for v in (o, h, low, c)) or h < low:
+            raise ValueError(
+                f"export row {i + 2} is not a real bar "
+                f"(o={o} h={h} l={low} c={c})")
+        stamp = r.get("time")
+        if stamp:
+            if prev_time is not None and stamp <= prev_time:
+                raise ValueError(
+                    f"export time not strictly increasing at "
+                    f"row {i + 2} ({stamp} after {prev_time}) — "
+                    "a shuffled export is lookahead")
+            prev_time = stamp
+        bars.append((o, h, low, c))
+    closes = [b[3] for b in bars]
+    ema = closes[0]
+    emas = []
     for c in closes:
-        ema=c*2/201+ema*(1-2/201); emas.append(ema)
-    trs=[]
-    for i,r in enumerate(rows):
-        h,l=float(r["high"]),float(r["low"])
-        pc=closes[i-1] if i else closes[0]
-        trs.append(max(h-l,abs(h-pc),abs(l-pc)))
-    atr=sum(trs[:14])/14; atrs=[atr]*14
+        ema = c * 2 / 201 + ema * (1 - 2 / 201)
+        emas.append(ema)
+    trs = []
+    for i, (_o, h, low, _c) in enumerate(bars):
+        pc = closes[i - 1] if i else closes[0]
+        trs.append(max(h - low, abs(h - pc), abs(low - pc)))
+    atr = sum(trs[:14]) / 14
+    atrs = [atr] * 14
     for tr in trs[14:]:
-        atr=(atr*13+tr)/14; atrs.append(atr)
-    out=[]
-    for i in range(200,len(rows)-40):
-        d=1 if closes[i]>emas[i] else -1
-        stop=atrs[i]; entry=closes[i]
-        if _fin(stop) is None or not stop>0 or _fin(entry) is None: continue
-        spread_r=0.24/stop
-        res=None
-        for j in range(i+1,min(i+41,len(rows))):
-            h,l=float(rows[j]["high"]),float(rows[j]["low"])
-            adverse=(entry-l) if d>0 else (h-entry)
-            favour=(h-entry) if d>0 else (entry-l)
-            if adverse>=stop: res=-1.0; break
-            if favour>=1.5*stop: res=1.5; break
+        atr = (atr * 13 + tr) / 14
+        atrs.append(atr)
+    out = []
+    for i in range(200, len(bars) - 40):
+        d = 1 if closes[i] > emas[i] else -1
+        stop = atrs[i]
+        entry = closes[i]
+        if _fin(stop) is None or stop <= 0.24:
+            # Stop at/below the $0.24 spread: spread alone is
+            # >=1R, a degenerate geometry, not a sizing sample.
+            continue
+        spread_r = 0.24 / stop
+        res = None
+        for j in range(i + 1, min(i + 41, len(bars))):
+            h, low = bars[j][1], bars[j][2]
+            adverse = (entry - low) if d > 0 else (h - entry)
+            favour = (h - entry) if d > 0 else (entry - low)
+            if adverse >= stop:
+                res = -1.0
+                break
+            if favour >= 1.5 * stop:
+                res = 1.5
+                break
         if res is None:
-            res=d*(closes[min(i+40,len(rows)-1)]-entry)/stop
-            res=max(-1.0,min(1.5,res))
-        out.append(res-spread_r)
+            res = d * (closes[min(i + 40, len(bars) - 1)]
+                       - entry) / stop
+            res = max(-1.0, min(1.5, res))
+        out.append(res - spread_r)
     return out
 
 
@@ -86,7 +144,7 @@ def _finite_rs(rs):
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v):
@@ -102,7 +160,7 @@ def _fin(x):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if _isfinite(v) else None
 
@@ -124,6 +182,8 @@ def kelly_fast(hist,mult=0.25):
     wins=[r for r in hist if r>0]; losses=[-r for r in hist if r<=0]
     if not wins: return 0.005
     if not losses or sum(losses)==0: full=len(wins)/n
+    elif _fin(sum(wins)) is None or _fin(sum(losses)) is None:
+        return 0.005
     else:
         b=(sum(wins)/len(wins))/(sum(losses)/len(losses))
         p=len(wins)/n; full=p-(1-p)/b
@@ -134,9 +194,11 @@ def frac(variant,hist,equity,peak,streak):
     if not isinstance(variant,str):
         raise TypeError(f"unknown sizing variant {variant!r}")
     if variant.startswith("flat_"):
-        try: v=float(variant[5:])
-        except ValueError: raise ValueError(
-            f"unknown sizing variant {variant!r}") from None
+        import re as _re
+        if not _re.fullmatch(r"flat_\d+(\.\d+)?", variant):
+            raise ValueError(
+                f"unknown sizing variant {variant!r}")
+        v=float(variant[5:])
         if _fin(v) is None or not 0<v<=2:
             raise ValueError(f"flat fraction out of range {variant!r}")
         return v/100
@@ -157,27 +219,53 @@ def frac(variant,hist,equity,peak,streak):
         if streak>=3: f*=0.5
     return f
 
-def main():
-    stream=r_stream()
-    wins=[r for r in stream if r>0]
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Predeclared sizing-policy simulation.")
+    ap.add_argument("--export", default=None,
+                    help="MT5 M15 export CSV "
+                         f"(default: {EXP})")
+    args = ap.parse_args(argv if argv is not None else [])
+    if args.export is not None and not args.export.strip():
+        print("--export must not be blank")
+        return 2
+    try:
+        stream = r_stream(args.export)
+    except (ValueError, OSError) as exc:
+        print(f"cannot build R population: {exc}")
+        return 2
+    wins = [r for r in stream if r > 0]
+    losses = [r for r in stream if r <= 0]
+    if len(stream) < 320 or not wins or not losses:
+        # The block bootstrap + 300-trade Kelly equivalence
+        # sample need a real population; a one-sided or thin
+        # stream is inconclusive, never a sizing verdict.
+        print(f"INCONCLUSIVE: R population n={len(stream)} "
+              f"wins={len(wins)} losses={len(losses)} — below "
+              "the 320-sample / two-sided floor.")
+        return 3
     print(f"R population n={len(stream)} win%={len(wins)/len(stream):.3f} "
           f"exp={statistics.mean(stream):+.4f}R avgW={statistics.mean(wins):.3f} "
-          f"avgL={statistics.mean([r for r in stream if r<=0]):.3f}")
+          f"avgL={statistics.mean(losses):.3f}")
     variants=["flat_0.5","flat_1","flat_2","quarter_kelly_live",
               "quarter_kelly_recency","half_kelly_cap2",
               "dd_throttle","streak_throttle"]
     sample=[{"r_net":r} for r in stream[:300]]
-    assert abs(kelly_fast(stream[:300])-
-               kelly_fraction(sample,cap=0.02)["fraction"])<1e-12
+    # Explicit check, never an assert (python -O strips those):
+    # the fast Kelly must equal the live sizing Kelly.
+    if abs(kelly_fast(stream[:300])-
+           kelly_fraction(sample,cap=0.02)["fraction"])>=1e-12:
+        print("FAILED: kelly_fast disagrees with the live "
+              "kelly_fraction on the equivalence sample")
+        return 1
     rng=random.Random(20261212)
     for v in variants:
         terms=[]; ruins=0; breaches=0; mdds=[]
         for _ in range(500):
-            # block bootstrap 500 trades
             trades=[]
             while len(trades)<500:
-                s=rng.randrange(len(stream)-20)
-                trades+=stream[s:s+20]
+                start=rng.randrange(len(stream)-20)
+                trades+=stream[start:start+20]
             trades=trades[:500]
             eq=peak=1000.0; hist=[]; streak=0; mdd=0.0; breach=False
             for r in trades:
@@ -193,6 +281,7 @@ def main():
         print(f"{v:24s} median_term={statistics.median(terms):9.1f} "
               f"P(ruin<50%)={ruins/500:.3f} P(15%DD)={breaches/500:.3f} "
               f"median_maxDD={statistics.median(mdds):.3f}")
+    return 0
 
 
 def positive_scenario():
@@ -223,4 +312,7 @@ def positive_scenario():
               f"median_maxDD={statistics.median(mdds):.3f}")
 
 if __name__=="__main__":
-    main(); positive_scenario()
+    _rc = main(sys.argv[1:])
+    if _rc == 0:
+        positive_scenario()
+    raise SystemExit(_rc)

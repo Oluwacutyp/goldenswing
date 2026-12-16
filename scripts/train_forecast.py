@@ -66,6 +66,10 @@ def _fit_entry(df, Xv, atr, horizon: int) -> dict:
     base_rates: dict[str, float] = {}
     for dname, col in (("up", "y_up"), ("dn", "y_dn")):
         y = labels[col].to_numpy(dtype=float)[known]
+        if not np.isfinite(y).all() or not set(np.unique(y)) <= {0.0, 1.0}:
+            raise ValueError(
+                f"horizon {horizon} {dname}: labels are not "
+                "binary 0/1 — not training")
         positives = int((y > 0.5).sum())
         negatives = int(len(y) - positives)
         if min(positives, negatives) < MIN_CLASS_BARS:
@@ -90,10 +94,38 @@ def _fit_entry(df, Xv, atr, horizon: int) -> dict:
     }
 
 
+def _validate_features(Xv, atr) -> None:
+    """Feature/ATR matrix must be an aligned, sane sample.
+
+    NaN is the feature frame's designed absent marker (the
+    pipelines impute it), but inf is never absent — it is
+    corruption the imputer/scaler turn into a trained bundle
+    that looks exactly like a real one.  An all-NaN column is
+    silently dropped by the imputer, desyncing the fitted
+    models from the bundle's feature list.  Refuse both."""
+    Xv = np.asarray(Xv, dtype=float)
+    atr = np.asarray(atr, dtype=float)
+    if Xv.ndim != 2 or Xv.shape[0] == 0 or Xv.shape[1] == 0:
+        raise ValueError(f"feature frame shape {Xv.shape} "
+                         "is not a training sample")
+    if atr.shape != (Xv.shape[0],):
+        raise ValueError(f"atr shape {atr.shape} does not align "
+                         f"with {Xv.shape[0]} feature rows")
+    if np.isinf(Xv).any():
+        raise ValueError("feature frame carries infinite values")
+    if np.isnan(Xv).all(axis=0).any():
+        raise ValueError("feature frame has an all-NaN column")
+    if np.isinf(atr).any() or (atr < 0).any():
+        raise ValueError("atr carries infinite/negative values")
+
+
 def _save_bundle(bundle: dict, out: Path) -> None:
     """Atomic bundle write: dump to a temp file in the same
     directory, then rename over the target.  A crash mid-dump
     used to leave a truncated model where the live bundle was."""
+    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
+        raise ValueError(f"--out {out} is a symlink/directory "
+                         "(or under a symlinked directory)")
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(out.parent), prefix=out.name + ".", suffix=".tmp")
@@ -115,7 +147,19 @@ def main(argv: list[str] | None = None) -> int:
                     help="bundle path (default: "
                          "data/forecast_models.joblib)")
     args = ap.parse_args(argv)
+    out = args.out if args.out is not None else (
+        Path(__file__).resolve().parents[1] / "data"
+        / "forecast_models.joblib")
+    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
+        print(f"--out {out} is a symlink/directory (or under a "
+              "symlinked directory) — refusing", file=sys.stderr)
+        return 2
     df = load_gold_h1()
+    if len(df) < MIN_LABELLED_BARS:
+        print(f"INCONCLUSIVE: {len(df)} bars below the "
+              f"{MIN_LABELLED_BARS}-bar floor — not training",
+              file=sys.stderr)
+        return 3
     peers = load_peers()
     states = MarketReader().read(df)
     FeatureEngine().attach(df, states, peers)
@@ -123,6 +167,11 @@ def main(argv: list[str] | None = None) -> int:
 
     X = build_feature_frame(states)
     Xv = X.to_numpy(dtype=float)
+    try:
+        _validate_features(Xv, atr)
+    except ValueError as exc:
+        print(f"INCONCLUSIVE: {exc}", file=sys.stderr)
+        return 3
 
     try:
         horizons = {h: _fit_entry(df, Xv, atr, h) for h in HORIZONS}
@@ -142,9 +191,6 @@ def main(argv: list[str] | None = None) -> int:
         "definition": legacy["definition"],
         "horizons": horizons,
     }
-    out = args.out if args.out is not None else (
-        Path(__file__).resolve().parents[1] / "data"
-        / "forecast_models.joblib")
     _save_bundle(bundle, out)
     for h in HORIZONS:
         e = horizons[h]

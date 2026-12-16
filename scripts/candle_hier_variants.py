@@ -77,6 +77,30 @@ CHART = (
 )
 
 
+def _earns(solo: dict, s: dict) -> bool:
+    """Wire rule.  A missing solo baseline is NOT -9: hierarchy
+    cannot 'beat solo' when solo was never measured."""
+    import math as _math
+
+    def _fin(x):
+        if isinstance(x, bool) or x is None:
+            return None
+        try:
+            v = float(x)
+        except (TypeError, ValueError):
+            return None
+        return v if _math.isfinite(v) else None
+
+    solo_exp = _fin(solo.get("exp"))
+    exp, h1, h2 = _fin(s.get("exp")), _fin(s.get("h1")), _fin(s.get("h2"))
+    n = _fin(s.get("n"))
+    return bool(solo_exp is not None and exp is not None
+                and h1 is not None and h2 is not None
+                and n is not None and n >= 30
+                and exp > 0 and h1 > 0 and h2 > 0
+                and exp >= solo_exp)
+
+
 def collect(fr):
     setups = {}
     for tf in ("M15", "H1"):
@@ -256,18 +280,16 @@ def main():
         out[shape] = {v: summ(res[v]) for v in VARIANTS}
         out[shape]["_setups"] = len(rows)
     dest = Path("/home/hatch/workspace/gs-candle-hier-verify")
+    if dest.is_symlink():
+        raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "candle_hier.json").write_text(json.dumps(out, indent=2))
+    (dest / "candle_hier.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     wireable = ("hier", "hier_m1", "hier_ha_both",
                 "hier_ha_bias", "hier_ha_trig")
     for shape, r in sorted(out.items()):
-        solo = r["solo"].get("exp", -9)
         for v in wireable:
             s = r[v]
-            if s.get("n", 0) >= 30 and s.get("exp", -9) > 0 \
-                    and (s.get("h1") or -9) > 0 \
-                    and (s.get("h2") or -9) > 0 \
-                    and s["exp"] >= solo:
+            if _earns(r["solo"], s):
                 print("EARN", shape, v, s, "solo", r["solo"],
                       flush=True)
     print("shapes", len(out))

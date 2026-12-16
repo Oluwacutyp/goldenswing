@@ -63,6 +63,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is not None and not args.out.strip():
         print("--out must not be empty", file=sys.stderr)
         return 2
+    if args.out is not None and (Path(args.out).is_symlink()
+                                  or Path(args.out).parent.is_symlink()):
+        # A symlinked --out (or parent) silently redirected the
+        # report write onto whatever it pointed at.
+        print("--out is a symlink (or under a symlinked "
+              "directory) — refusing", file=sys.stderr)
+        return 2
     if args.out is not None and _same_path(args.out, args.journal):
         # --out == --journal overwrote the source journal with the
         # report, destroying the evidence being validated.
@@ -80,7 +87,12 @@ def main(argv: list[str] | None = None) -> int:
     result = validate(records, horizon_h=args.horizon,
                       malformed=malformed)
     if args.json:
-        print(json.dumps(result, indent=1))
+        try:
+            print(json.dumps(result, indent=1, allow_nan=False))
+        except ValueError as exc:
+            print(f"result is not strict JSON: {exc}",
+                  file=sys.stderr)
+            return 2
     else:
         report = render_markdown(result)
         print(report)

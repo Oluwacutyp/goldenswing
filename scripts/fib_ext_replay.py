@@ -30,10 +30,16 @@ from goldenswing.playbooks.owner_method import simulate, swings
 VARIANTS = ["control", "ext1272", "ext1618", "structural", "ladder"]
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.out and (Path(args.out).is_symlink()
+                     or Path(args.out).is_dir()):
+        # Refuse before compute: write_text would follow the link
+        # and overwrite the victim after a long measurement.
+        print(f"--out {args.out} is a symlink/directory — refusing")
+        return 2
     m15, m5 = load("M15"), load("M5")
     h = m15["high"].to_numpy(float)
     lo = m15["low"].to_numpy(float)
@@ -48,6 +54,9 @@ def main():
     pop = [t for t in fib if simulate(m15, t) is not None]
     pop.sort(key=lambda t: t.index)
     print(f"fib triggers={len(fib)} population={len(pop)}", flush=True)
+    if not pop:
+        print("INCONCLUSIVE: no fib population to measure")
+        return 3
 
     rows: dict[str, list[dict]] = {v: [] for v in VARIANTS}
     geo: dict[str, dict] = {}
@@ -137,10 +146,12 @@ def main():
                 [r["tgt_r"] for r in rows["ext1618"]])), 3),
         },
     }
-    print(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1, allow_nan=False))
     if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=1))
+        Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

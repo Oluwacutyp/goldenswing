@@ -21,6 +21,7 @@ Writes experiments/SLEEVES_HELDOUT.md.
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -41,10 +42,31 @@ OUT = REPO / "experiments" / "SLEEVES_HELDOUT.md"
 
 
 def load_csv(path: Path) -> pd.DataFrame:
+    """Held-out bars, validated.  Corrupt/empty/duplicate bars
+    used to sail into a HOLDS/KILLED verdict: NaN closes booked
+    as no-trades, a 3-bar file printed as '2.75y held-out'."""
     df = pd.read_csv(path, index_col=0, parse_dates=True)
-    df.index = pd.to_datetime(df.index, utc=True)
-    df = df[~df.index.duplicated(keep="first")].sort_index()
-    return df[["open", "high", "low", "close", "volume"]]
+    df.index = pd.to_datetime(df.index, utc=True, errors="coerce")
+    if df.index.isna().any():
+        raise ValueError(f"{path.name}: unparseable timestamps")
+    if df.index.has_duplicates:
+        raise ValueError(f"{path.name}: duplicate timestamps")
+    df = df.sort_index()
+    cols = ["open", "high", "low", "close", "volume"]
+    missing = [c for c in cols if c not in df.columns]
+    if missing:
+        raise ValueError(f"{path.name}: missing columns {missing}")
+    df = df[cols].apply(pd.to_numeric, errors="coerce")
+    if df.empty:
+        raise ValueError(f"{path.name}: no bars")
+    values = df.to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError(f"{path.name}: non-finite OHLCV values")
+    if (df[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError(f"{path.name}: non-positive prices")
+    if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
+        raise ValueError(f"{path.name}: high<low or negative volume")
+    return df
 
 
 def gated_candidates(pb, ctx):
@@ -55,16 +77,27 @@ def gated_candidates(pb, ctx):
     cands = pb.candidates(ctx)
     scoped = []
     for c in cands:
-        if pb.session_scope != "any":
-            t = c.signal_index
-            if (not _idx_ok(t, len(states))
-                    or states[t].session != pb.session_scope):
-                continue
-        ok, _ = pb.check_context(c, ctx)
+        # Forged index/direction used to wrap into the frame or
+        # crash context_levels; a gate that cannot read the
+        # candidate fails it (walkforward convention).
+        if not _idx_ok(c.signal_index, len(states)) \
+                or not _dir_ok(c.direction):
+            continue
+        if pb.session_scope != "any" \
+                and states[c.signal_index].session != pb.session_scope:
+            continue
+        try:
+            ok, _ = pb.check_context(c, ctx)
+        except Exception:  # noqa: BLE001, S112 - gate fails closed
+            continue
         if not ok:
             continue
         if pb.hunting_ground.excluded:
-            lv = context_levels(states, c.signal_index, c.direction)
+            try:
+                lv = context_levels(states, c.signal_index,
+                                    c.direction)
+            except Exception:  # noqa: BLE001, S112 - fails closed
+                continue
             if any(lv.get(d) == l
                    for d, l in pb.hunting_ground.excluded):
                 continue
@@ -77,6 +110,8 @@ def frame(book, df, states):
     for o in sorted(book, key=lambda x: x.signal.index):
         t = o.signal.index
         if not _idx_ok(t, len(df)) or not _dir_ok(o.signal.direction):
+            continue
+        if _fin(o.r_net) is None:
             continue
         lv = context_levels(states, t, o.signal.direction)
         rows.append({
@@ -203,9 +238,35 @@ def table(fr: pd.DataFrame, col: str) -> list[str]:
     return out
 
 
-def main() -> None:
-    df = load_csv(REPO / "data" / "XAU_H1_2022_2024.csv")
-    silver = load_csv(REPO / "data" / "XAG_H1_2022_2024.csv")
+#: Below this the held-out window cannot support a verdict
+#: either way (the real window is ~16k H1 bars).
+MIN_HELDOUT_BARS = 1000
+
+
+def main(argv: list[str] | None = None) -> int:
+    # argv used to be ignored: --help ran the full held-out
+    # measurement and overwrote SLEEVES_HELDOUT.md.
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", type=Path, default=OUT,
+                    help="report path (default: "
+                         "experiments/SLEEVES_HELDOUT.md)")
+    args = ap.parse_args(argv)
+    out = args.out
+    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
+        print(f"--out {out} is a symlink/directory (or under a "
+              "symlinked directory) — refusing", file=sys.stderr)
+        return 2
+    try:
+        df = load_csv(REPO / "data" / "XAU_H1_2022_2024.csv")
+        silver = load_csv(REPO / "data" / "XAG_H1_2022_2024.csv")
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot load held-out data: {exc}", file=sys.stderr)
+        return 2
+    if len(df) < MIN_HELDOUT_BARS:
+        print(f"INCONCLUSIVE: {len(df)} gold bars below the "
+              f"{MIN_HELDOUT_BARS}-bar floor — no held-out "
+              "verdict is possible on this sample.")
+        return 3
     peers = {"silver": silver, "dollar": None}
     print(f"gold: {df.shape} {df.index[0]} -> {df.index[-1]}", flush=True)
     bad = df[(df["high"] < df["low"])]
@@ -248,7 +309,8 @@ def main() -> None:
     a = lines.append
     a("# Sleeves Held-Out Validation — fvg_midline + trendline_retest")
     a("")
-    a("**Data:** XAU/USD H1, Dukascopy, 2022-01-01 → 2024-10-01 "
+    a(f"**Data:** XAU/USD H1, Dukascopy, {df.index[0].date()} → "
+      f"{df.index[-1].date()} "
       f"({len(df)} bars, {(df.index[-1]-df.index[0]).days/365.25:.2f}y). "
       "yfinance cannot serve H1 before ~Oct 2024 (730-day intraday wall), "
       "so the 2022–2024 window uses the same underlying market as spot "
@@ -340,13 +402,13 @@ def main() -> None:
               f"{dev_trades} / {dev_note}).")
         elif m["trades"] > 0:
             a(f"**{name}: INCONCLUSIVE — below the 50-trade bar.** Only "
-              f"{m['trades']} trades on 2.75y of held-out data "
+              f"{m['trades']} trades on the held-out window "
               f"(avg {m['avg_r']:+.3f}R, PF {m['pf']:.2f}; dev baseline "
               f"{dev_trades} / {dev_note}). Cannot promote or kill on "
               "this count.")
         else:
             a(f"**{name}: NO TRADES on held-out data.** The scanner fired "
-              f"zero validated setups in 2.75y (dev baseline {dev_trades} "
+              f"zero validated setups in the window (dev baseline {dev_trades} "
               f"/ {dev_note}). The sleeve's contexts did not occur here — "
               "neither a kill nor a hold, but no evidence either.")
     a("")
@@ -355,9 +417,13 @@ def main() -> None:
       "are the documented deviations from the development setup. The "
       "paper loop is unaffected by these verdicts — it keeps earning "
       "live OOS evidence either way.")
-    OUT.write_text("\n".join(lines) + "\n")
-    print(f"wrote {OUT}", flush=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n")
+    print(f"wrote {out}", flush=True)
+    measured = any(results[n]["m"]["trades"] >= 50
+                   for n in ("fvg_midline", "trendline_retest"))
+    return 0 if measured else 3
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

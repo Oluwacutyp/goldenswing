@@ -92,7 +92,7 @@ def score_candidates(candidates, ticks: pd.DataFrame,
     ask = pd.to_numeric(ticks["ask"], errors="coerce")
     sound = (bid.notna() & ask.notna()
              & (bid > 0) & (ask > 0) & (ask != float("inf"))
-             & (bid != float("inf"))
+             & (bid != float("inf")) & (ask >= bid)
              & ticks.index.notna())
     # bool columns coerce to 0/1 prices: reject the dtype outright
     if ticks["bid"].dtype.kind == "b" or ticks["ask"].dtype.kind == "b":
@@ -242,8 +242,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("ticks_csv", type=Path)
     parser.add_argument("--horizon-minutes", type=float, default=120.0)
     args = parser.parse_args(argv)
-    if _num(args.horizon_minutes) is None or args.horizon_minutes <= 0:
-        print("--horizon-minutes must be finite and > 0, "
+    if _num(args.horizon_minutes) is None \
+            or not 0 < args.horizon_minutes <= 60 * 24 * 30:
+        print("--horizon-minutes must be finite in (0, 43200], "
               f"got {args.horizon_minutes!r}")
         return 2
     candidates = []
@@ -252,13 +253,17 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"cannot read replay file: {exc}")
         return 2
-    for line in lines:
+    for lineno, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
             row = json.loads(line)
         except ValueError:
-            continue
+            # A corrupt line used to be silently dropped — it
+            # could be exactly the losing candidate.
+            print(f"corrupt JSONL line {lineno} — refusing to "
+                  f"score a censored replay")
+            return 2
         event = row.get("event", row) if isinstance(row, dict) else None
         if isinstance(event, dict) and event.get("event") == "candidate_shadow":
             candidates.append(event)
@@ -277,7 +282,11 @@ def main(argv: list[str] | None = None) -> int:
         print("no ticks to score against")
         return 2
     result.pop("scored")
-    print(json.dumps(result, indent=2, sort_keys=True, default=str))
+    print(json.dumps(result, indent=2, sort_keys=True, default=str,
+                     allow_nan=False))
+    if not result["totals"]["resolved"]:
+        print("INCONCLUSIVE: no resolved candidates")
+        return 3
     return 0
 
 

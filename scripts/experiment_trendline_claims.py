@@ -1,6 +1,7 @@
 """Run the three trendline-claim experiments and print report tables."""
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -9,27 +10,87 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.experiments import trendline_claims as T
 
 
+def _fin(x):
+    """Finite float or None; bool/str/None never coerced."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _count(x):
+    v = _fin(x)
+    return int(v) if v is not None and v >= 0 and v == int(v) else None
+
+
+def _pf(pf) -> str:
+    """PF cell: no-losses is n/a (undefined), never 'inf'."""
+    if pf == float("inf"):
+        return "n/a(no losses)"
+    v = _fin(pf)
+    return f"{v:.2f}" if v is not None and v >= 0 else "invalid"
+
+
+def _row_guard(name, n, vals, pf=None):
+    """Zero sample is INCONCLUSIVE and corrupt metrics are invalid;
+    neither may print a fabricated 0.000 expectancy / 0.00 PF."""
+    if n is None or any(v is None for v in vals) or (
+            pf is not None and _pf(pf) == "invalid"):
+        return f"| {name} | invalid |"
+    if n == 0:
+        return f"| {name} | 0 | INCONCLUSIVE (no sample) |"
+    return None
+
+
+
 def _q_row(label: str, q: dict) -> str:
+    guard = _row_guard(label, _count(q.get("n_touches")),
+                       [_fin(q.get(k)) for k in
+                        ("bounce_rate", "mean_adverse_atr",
+                         "median_adverse_atr", "failed_touch_rate")])
+    if guard:
+        return guard
     return (f"| {label:8s} | {q['n_lines']:5d} | {q['n_touches']:6d} | "
             f"{q['bounce_rate']:.3f} | {q['mean_adverse_atr']:+.3f} | "
             f"{q['median_adverse_atr']:+.3f} | {q['failed_touch_rate']:.3f} |")
 
 
+
 def _ctx_row(label: str, s: dict) -> str:
+    guard = _row_guard(label, _count(s.get("n")),
+                       [_fin(s.get(k)) for k in ("avg_r", "win_rate")],
+                       pf=s.get("pf"))
+    if guard:
+        return guard
     return (f"| {label:10s} | {s['n']:4d} | {s['avg_r']:+.3f} | "
-            f"{s['win_rate']:5.1f} | {s['pf']:.2f} |")
+            f"{s['win_rate']:5.1f} | {_pf(s['pf'])} |")
+
 
 
 def _book_row(label: str, b: dict) -> str:
+    guard = _row_guard(label, _count(b.get("trades")),
+                       [_fin(b.get(k)) for k in ("win_rate", "avg_r", "return_pct", "max_dd_pct", "sharpe")],
+                       pf=b.get("pf"))
+    if guard:
+        return guard
     return (f"| {label:12s} | {b['trades']:4d} | {b['win_rate']:5.1f} | "
-            f"{b['pf']:.2f} | {b['return_pct']:+7.2f}% | "
+            f"{_pf(b['pf'])} | {b['return_pct']:+7.2f}% | "
             f"{b['max_dd_pct']:5.2f}% | {b['sharpe']:+.2f} | "
             f"{b['avg_r']:+.3f} |")
 
 
+
 def _shadow_row(label: str, s: dict) -> str:
+    guard = _row_guard(label, _count(s.get("n")),
+                       [_fin(s.get(k)) for k in ("win_rate", "avg_r")],
+                       pf=s.get("pf"))
+    if guard:
+        return guard
     return (f"| {label:12s} | {s['n']:4d} | {s['win_rate']:5.1f} | "
-            f"{s['pf']:.2f} | {'':9s} | {'':7s} | {'':6s} | "
+            f"{_pf(s['pf'])} | {'':9s} | {'':7s} | {'':6s} | "
             f"{s['avg_r']:+.3f} |")
 
 

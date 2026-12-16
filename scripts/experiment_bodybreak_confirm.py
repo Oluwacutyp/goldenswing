@@ -5,6 +5,7 @@ A/B5/B10/C comparison, and writes experiments/BODYBREAK_CONFIRM.md.
 """
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -14,17 +15,60 @@ sys.path.insert(0, str(REPO))
 from goldenswing.experiments import bodybreak_confirm as E  # noqa: E402
 
 
-def _pf(pf: float) -> str:
-    return f"{pf:.2f}" if pf != float("inf") else "inf"
+def _fin(x):
+    """Finite float or None; bool/str/None never coerced."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _count(x):
+    v = _fin(x)
+    return int(v) if v is not None and v >= 0 and v == int(v) else None
+
+
+def _pf(pf) -> str:
+    """PF cell: no-losses is n/a (undefined), never 'inf'."""
+    if pf == float("inf"):
+        return "n/a(no losses)"
+    v = _fin(pf)
+    return f"{v:.2f}" if v is not None and v >= 0 else "invalid"
+
+
+def _row_guard(name, n, vals, pf=None):
+    """Zero sample is INCONCLUSIVE and corrupt metrics are invalid;
+    neither may print a fabricated 0.000 expectancy / 0.00 PF."""
+    if n is None or any(v is None for v in vals) or (
+            pf is not None and _pf(pf) == "invalid"):
+        return f"| {name} | invalid |"
+    if n == 0:
+        return f"| {name} | 0 | INCONCLUSIVE (no sample) |"
+    return None
+
 
 
 def _book_row(name: str, b: dict) -> str:
+    guard = _row_guard(name, _count(b.get("trades")),
+                       [_fin(b.get(k)) for k in ("win_rate", "avg_r", "return_pct", "max_dd_pct", "sharpe", "avg_hold")],
+                       pf=b.get("pf"))
+    if guard:
+        return guard
     return (f"| {name} | {b['trades']} | {b['win_rate']:.1f}% | "
             f"{_pf(b['pf'])} | {b['avg_r']:+.3f} | {b['return_pct']:+.2f}% | "
             f"{b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | {b['avg_hold']:.1f} |")
 
 
+
 def _shadow_row(name: str, s: dict) -> str:
+    guard = _row_guard(name, _count(s.get("n")),
+                       [_fin(s.get(k)) for k in ("win_rate", "avg_r")],
+                       pf=s.get("pf"))
+    if guard:
+        return guard
     return (f"| {name} | {s['n']} | {s['win_rate']:.1f}% | "
             f"{_pf(s['pf'])} | {s['avg_r']:+.3f} |")
 
@@ -140,6 +184,8 @@ def main() -> None:
     L.append("- Entry at next-bar-open (harness convention), not literally "
              "at market on the trigger bar as the author states.")
     out = REPO / "experiments" / "BODYBREAK_CONFIRM.md"
+    if out.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text("\n".join(L) + "\n")
     print(f"wrote {out}")
 

@@ -6,6 +6,7 @@ mined claims, the map, and the verdict.
 """
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -15,11 +16,50 @@ sys.path.insert(0, str(REPO))
 from goldenswing.experiments import candles as C  # noqa: E402
 
 
+def _fin(x):
+    """Finite float or None; bool/str/None never coerced."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _count(x):
+    v = _fin(x)
+    return int(v) if v is not None and v >= 0 and v == int(v) else None
+
+
+def _pf(pf) -> str:
+    """PF cell: no-losses is n/a (undefined), never 'inf'."""
+    if pf == float("inf"):
+        return "n/a(no losses)"
+    v = _fin(pf)
+    return f"{v:.2f}" if v is not None and v >= 0 else "invalid"
+
+
+def _row_guard(name, n, vals, pf=None):
+    """Zero sample is INCONCLUSIVE and corrupt metrics are invalid;
+    neither may print a fabricated 0.000 expectancy / 0.00 PF."""
+    if n is None or any(v is None for v in vals) or (
+            pf is not None and _pf(pf) == "invalid"):
+        return f"| {name} | invalid |"
+    if n == 0:
+        return f"| {name} | 0 | INCONCLUSIVE (no sample) |"
+    return None
+
+
+
 def _fmt_row(name: str, st: dict) -> str:
-    pf = st["pf"]
-    pf_s = f"{pf:.2f}" if pf != float("inf") else "inf"
+    guard = _row_guard(name, _count(st.get("n")),
+                       [_fin(st.get(k)) for k in ("win_rate", "avg_r")],
+                       pf=st.get("pf"))
+    if guard:
+        return guard
     return (f"| {name} | {st['n']} | {st['win_rate']:.1f}% | "
-            f"{st['avg_r']:+.3f} | {pf_s} |")
+            f"{st['avg_r']:+.3f} | {_pf(st['pf'])} |")
 
 
 def main() -> None:
@@ -135,6 +175,8 @@ def main() -> None:
                      f"(n={best_n}, avg R={best_r:+.3f}){verdict}.")
     lines.append("")
     out = REPO / "experiments" / "CANDLES.md"
+    if out.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text("\n".join(lines))
     print(f"wrote {out}")
     for sig, cell, r, n, v in earned:

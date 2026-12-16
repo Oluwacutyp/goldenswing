@@ -10,7 +10,10 @@ Writes experiments/ANCHOR_AUTOPSY.md.
 """
 from __future__ import annotations
 
+import argparse
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -51,7 +54,7 @@ def _finite_rs(rs):
             continue
         try:
             v = float(r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             nonfinite += 1
             continue
         if not _isfinite(v):
@@ -67,7 +70,7 @@ def _fin(x):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if _isfinite(v) else None
 
@@ -80,11 +83,77 @@ def _idx_ok(i, n):
     return (type(i).__name__ in ("int", "int64", "int32")
             and 0 <= int(i) < n)
 
-def main() -> None:
+def _avg(values) -> str:
+    """Mean R of a possibly-empty group: n/a, never nan."""
+    clean, _nf, _cen = _finite_rs(list(values))
+    if not clean:
+        return "n/a"
+    mean = sum(clean) / len(clean)
+    return f"{mean:+.3f}" if _isfinite(mean) else "n/a"
+
+
+def _pct(values) -> str:
+    vals = list(values)
+    if not vals:
+        return "n/a"
+    return f"{sum(1 for v in vals if v) / len(vals) * 100:.0f}"
+
+
+def _cell(value) -> str:
+    """One markdown table cell: data-born labels (exit reasons,
+    context levels) must not inject rows or forge sections."""
+    text = " ".join(str(value).splitlines()).strip()[:120]
+    return text.replace("|", "\\|")
+
+
+def _write_out(path, text: str) -> None:
+    """Atomic write, never through a symlink (target/ancestor)."""
+    path = Path(path)
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlinked ancestor "
+                f"{ancestor}")
+    if path.is_symlink() or path.is_dir():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent,
+                               prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_symlink():
+            raise ValueError(
+                f"refusing to write through symlink: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    argparse.ArgumentParser(
+        description="Anchor autopsy (diagnosis only).").parse_args(argv if argv is not None else [])
     df = load_gold_h1()
+    if df is None or len(df) < 2 or not all(
+            c in df.columns for c in ("open", "high", "low", "close")) \
+            or not df.index.is_monotonic_increasing:
+        print("INCONCLUSIVE: H1 data missing/short/non-monotonic — "
+              "no autopsy is stated and the previous report is "
+              "left untouched.")
+        return 3
     peers = load_peers()
     states = read_and_featurize(df, peers)
     years = (df.index[-1] - df.index[0]).total_seconds() / 86400.0 / 365.25
+    if not _isfinite(years) or years <= 0:
+        print("INCONCLUSIVE: data span is not a positive duration.")
+        return 3
     ctx = EngineContext(df=df, states=states, years=years, instrument="GC=F")
     pb = SweepReversalPlaybook()
 
@@ -112,11 +181,26 @@ def main() -> None:
     print(f"candidates: {len(cands)}, after gates: {len(scoped)}")
 
     # ---- traded book at the validated threshold (full sample)
+    if _fin(pb.live_threshold) is None:
+        print("INCONCLUSIVE: live_threshold is not finite.")
+        return 3
     outs = [c.outcome for c in scoped]
     book = ConfluenceEngine._greedy(outs, pb.live_threshold)
+    if not book:
+        print("INCONCLUSIVE: zero traded outcomes at the validated "
+              "threshold — no autopsy is stated and the previous "
+              "report is left untouched.")
+        return 3
     m = book_metrics(book, years)
+    if _fin(m.get("return_pct")) is None \
+            or not isinstance(m.get("trades"), int) \
+            or m["trades"] <= 0:
+        print("INCONCLUSIVE: book metrics are not finite/positive.")
+        return 3
+    pf_txt = (f"{m['pf']:.2f}" if _fin(m.get("pf")) is not None
+              else "n/a")
     print(f"traded: {m['trades']} trades, return {m['return_pct']:+.2f}%, "
-          f"PF {m['pf']:.2f}")
+          f"PF {pf_txt}")
 
     # ---- per-trade frame
     O = df["open"].to_numpy(float); H = df["high"].to_numpy(float)
@@ -128,6 +212,7 @@ def main() -> None:
     sfp_cols = [c for c in trap.columns if "sfp" in c.lower()]
 
     rows = []
+    excluded = 0
     for o in sorted(book, key=lambda x: x.signal.index):
         t = o.signal.index
         d = o.signal.direction
@@ -135,12 +220,25 @@ def main() -> None:
                 or not _idx_ok(o.entry_index, len(df))
                 or not _idx_ok(o.exit_index, len(df))
                 or o.exit_index < o.entry_index
-                or _fin(o.signal.invalidation) is None):
+                or _fin(o.signal.invalidation) is None
+                or _fin(o.r_net) is None):
+            excluded += 1
             continue
         entry_px = O[o.entry_index]
-        if _fin(entry_px) is None:
+        if _fin(entry_px) is None or not float(entry_px) > 0:
+            excluded += 1
             continue
         risk = abs(entry_px - o.signal.invalidation)
+        if not _isfinite(risk) or risk <= 0:
+            # Zero risk fabricated MFE 0.0 ("never went
+            # anywhere") for a trade whose R is undefined.
+            excluded += 1
+            continue
+        window = (H[o.entry_index:o.exit_index + 1] if d == 1
+                  else L[o.entry_index:o.exit_index + 1])
+        if len(window) == 0 or not np.all(np.isfinite(window)):
+            excluded += 1
+            continue
         # MFE in R over the holding period
         if d == 1:
             mfe = float(np.max(d * (H[o.entry_index:o.exit_index + 1] - entry_px) / risk)) if risk > 0 else 0.0
@@ -157,27 +255,40 @@ def main() -> None:
             "month_idx": int(months[t]),
             "ts": ts,
             "side": "long" if d == 1 else "short",
-            "r": o.r_net,
-            "win": o.r_net > 0,
+            "r": float(o.r_net),
+            "win": float(o.r_net) > 0,
             "exit": o.exit_reason,
             "hold": o.hold_bars,
             "mfe": mfe,
             "partial": o.partial_taken,
-            "wicked": o.wicked_inv,
+            "wicked": o.wicked_inv is True,
             "bait": bait,
             "sfp": sfp,
             **{f"ctx_{k}": v for k, v in ctx_lv.items()},
         })
+    if not rows:
+        print(f"INCONCLUSIVE: every traded outcome was excluded "
+              f"as degenerate ({excluded} excluded) — no autopsy "
+              "is stated.")
+        return 3
+    if excluded:
+        print(f"excluded {excluded} degenerate outcome(s) "
+              "(non-finite R / zero risk / bad bars)")
     T = pd.DataFrame(rows)
     T["half"] = np.where(T["month"] < 12, "H1 (mo 0-12)", "H2 (mo 12-24)")
 
     L = []
     A = L.append
     A("# Anchor Autopsy — sweep_reversal\n")
+    pf_txt = (f"{m['pf']:.2f}" if _fin(m.get("pf")) is not None
+              else "n/a")
     A(f"_Data: {len(df)} H1 bars, {df.index[0].date()} → {df.index[-1].date()} "
       f"({years:.2f}y). Traded book at validated threshold "
       f"{pb.live_threshold:.0f}: **{m['trades']} trades, "
-      f"{m['return_pct']:+.2f}%, PF {m['pf']:.2f}**._\n")
+      f"{m['return_pct']:+.2f}%, PF {pf_txt}**._\n")
+    if excluded:
+        A(f"_{excluded} degenerate outcome(s) excluded "
+          "(non-finite R / zero risk / bad bars)._\n")
 
     # ---- 1. monthly equity
     A("## 1. Where it broke — monthly\n")
@@ -192,9 +303,9 @@ def main() -> None:
     h1 = T[T["half"].str.startswith("H1")]["r"]
     h2 = T[T["half"].str.startswith("H2")]["r"]
     A(f"\n**H1 (mo 0–12): {len(h1)} trades, {h1.sum():+.1f}R, "
-      f"avg {h1.mean():+.3f}R/trade, win {h1.gt(0).mean() * 100:.0f}%**")
+      f"avg {_avg(h1)}R/trade, win {_pct(h1.gt(0))}%**")
     A(f"**H2 (mo 12–24): {len(h2)} trades, {h2.sum():+.1f}R, "
-      f"avg {h2.mean():+.3f}R/trade, win {h2.gt(0).mean() * 100:.0f}%**\n")
+      f"avg {_avg(h2)}R/trade, win {_pct(h2.gt(0))}%**\n")
 
     # cliff vs decay: cumulative R by month + first negative quarter
     A("Monthly cumulative R: " + ", ".join(
@@ -208,10 +319,10 @@ def main() -> None:
         for lvl, g in T.groupby(col):
             g1 = g[g["half"].str.startswith("H1")]
             g2 = g[g["half"].str.startswith("H2")]
-            A(f"| {lvl} | {len(g)} | {g['r'].mean():+.3f} | "
-              f"{g['win'].mean() * 100:.0f} | "
-              f"{len(g1)}/{g1['r'].mean():+.3f} | "
-              f"{len(g2)}/{g2['r'].mean():+.3f} |")
+            A(f"| {_cell(lvl)} | {len(g)} | {_avg(g['r'])} | "
+              f"{_pct(g['win'])} | "
+              f"{len(g1)}/{_avg(g1['r'])} | "
+              f"{len(g2)}/{_avg(g2['r'])} |")
         A("")
 
     cell_table("ctx_session", "2. Session")
@@ -229,19 +340,19 @@ def main() -> None:
     A("| Side | Half | n | avgR | Win% |")
     A("|---|---|---:|---:|---:|")
     for (s, h), g in T.groupby(["side", "half"]):
-        A(f"| {s} | {h} | {len(g)} | {g['r'].mean():+.3f} | "
-          f"{g['win'].mean() * 100:.0f} |")
+        A(f"| {_cell(s)} | {_cell(h)} | {len(g)} | {_avg(g['r'])} | "
+          f"{_pct(g['win'])} |")
     A("\n### Session × half (top sessions)")
     A("| Session | Half | n | avgR | Win% |")
     A("|---|---|---:|---:|---:|")
     for (s, h), g in T.groupby(["ctx_session", "half"]):
-        A(f"| {s} | {h} | {len(g)} | {g['r'].mean():+.3f} | "
-          f"{g['win'].mean() * 100:.0f} |")
+        A(f"| {_cell(s)} | {_cell(h)} | {len(g)} | {_avg(g['r'])} | "
+          f"{_pct(g['win'])} |")
     A("\n### Exit reason × half")
     A("| Exit | Half | n | avgR |")
     A("|---|---|---:|---:|")
     for (e, h), g in T.groupby(["exit", "half"]):
-        A(f"| {e} | {h} | {len(g)} | {g['r'].mean():+.3f} |")
+        A(f"| {_cell(e)} | {_cell(h)} | {len(g)} | {_avg(g['r'])} |")
 
     # ---- direction vs timing
     A("\n## 11. Direction vs timing (MFE analysis)\n")
@@ -258,14 +369,14 @@ def main() -> None:
         g1 = g[g["half"].str.startswith("H1")]
         g2 = g[g["half"].str.startswith("H2")]
         A(f"| {label} | {len(g1)} | "
-          f"{g1['r'].mean():+.3f} | {len(g2)} | {g2['r'].mean():+.3f} |")
+          f"{_avg(g1['r'])} | {len(g2)} | {_avg(g2['r'])} |")
     los = T[~T["win"]]
     A(f"\nOf {len(los)} losers: MFE<0.25R: {(los['mfe'] < 0.25).sum()} "
-      f"({(los['mfe'] < 0.25).mean() * 100:.0f}% never moved); "
+      f"({_pct(los['mfe'] < 0.25)}% never moved); "
       f"MFE≥1R: {(los['mfe'] >= 1).sum()} (had ≥1R then gave it back).")
     A(f"Wicked invalidation (crossed raw stop, survived): "
-      f"{int(T['wicked'].sum())} trades, avg {T[T['wicked']]['r'].mean():+.3f}R; "
-      f"non-wicked: avg {T[~T['wicked']]['r'].mean():+.3f}R.\n")
+      f"{int(T['wicked'].sum())} trades, avg {_avg(T[T['wicked']]['r'])}R; "
+      f"non-wicked: avg {_avg(T[~T['wicked']]['r'])}R.\n")
 
     # ---- trap overlap
     A("## 12. Trap-intelligence overlap\n")
@@ -274,13 +385,18 @@ def main() -> None:
         A("| Flag | Half | n | avgR | Win% |")
         A("|---|---|---:|---:|---:|")
         for (f, h), g in T.groupby([flag, "half"]):
-            A(f"| {f} | {h} | {len(g)} | {g['r'].mean():+.3f} | "
-              f"{g['win'].mean() * 100:.0f} |")
+            A(f"| {_cell(f)} | {_cell(h)} | {len(g)} | {_avg(g['r'])} | "
+              f"{_pct(g['win'])} |")
         A("")
 
-    OUT.write_text("\n".join(L))
+    try:
+        _write_out(OUT, "\n".join(L))
+    except (ValueError, OSError) as exc:
+        print(f"autopsy not written: {exc}")
+        return 1
     print(f"wrote {OUT}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))

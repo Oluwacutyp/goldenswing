@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import pandas as pd
 
 from goldenswing.backtest.mtf_hierarchy import (
@@ -34,12 +35,33 @@ M15 = ROOT / "data" / "OANDA_XAU_USD_M15_20241001_20261012.csv"
 M5 = ROOT / "data" / "OANDA_XAU_USD_M5_20260401_20261012.csv"
 
 
+def _validate_ohlc(df: pd.DataFrame, label: str) -> pd.DataFrame:
+    """Corrupt bars are not a validation sample: NaN/duplicate/
+    non-positive bars used to measure as a reading (or crash)."""
+    if df.empty:
+        raise ValueError(f"{label}: no bars")
+    if df.index.has_duplicates or not df.index.is_monotonic_increasing:
+        raise ValueError(f"{label}: duplicate/unsorted timestamps")
+    if df.index.isna().any():
+        raise ValueError(f"{label}: NaT timestamps")
+    cols = ["open", "high", "low", "close", "volume"]
+    values = df[cols].to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError(f"{label}: non-finite OHLCV values")
+    if (df[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError(f"{label}: non-positive prices")
+    if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
+        raise ValueError(f"{label}: high<low or negative volume")
+    return df
+
+
 def load(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path, parse_dates=["ts"])
     df = df.set_index("ts").sort_index()
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
-    return df[["open", "high", "low", "close", "volume"]]
+    return _validate_ohlc(
+        df[["open", "high", "low", "close", "volume"]], path.name)
 
 
 def _row(label: str, s: dict) -> str:
@@ -65,6 +87,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     frames = build_hierarchy_frames(h1, m15, m5)
     h1f = frames["H1"]
+    if len(h1f) == 0:
+        print("INCONCLUSIVE: full-stack intersection is empty — "
+              "the H1/M15/M5 windows do not overlap.")
+        return 3
     print(f"window: {h1f.index[0].date()} -> {h1f.index[-1].date()} "
           f"({len(h1f)} H1 bars, full-stack intersection)")
     result = run_hierarchy_backtest(frames, stamps=PRODUCTION_STAMPS)

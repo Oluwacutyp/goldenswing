@@ -23,6 +23,8 @@ holding those files, or place them in data/m1/ under the repo.
 from __future__ import annotations
 
 import argparse
+import math
+import re
 import sys
 from pathlib import Path
 
@@ -47,6 +49,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--m1-dir", default=None,
                     help="directory holding real Dukascopy bid M1 CSVs")
     args = ap.parse_args(argv)
+    for flag, value in (("--out-dir", args.out_dir),
+                        ("--m1-dir", args.m1_dir)):
+        if value is not None and not value.strip():
+            print(f"{flag} must not be blank", file=sys.stderr)
+            return 2
+    if args.m1_dir is not None and not Path(args.m1_dir).is_dir():
+        print(f"--m1-dir is not a directory: {args.m1_dir}",
+              file=sys.stderr)
+        return 2
+    if args.out_dir is not None:
+        out_path = Path(args.out_dir)
+        if out_path.is_symlink() or (out_path.exists()
+                                     and not out_path.is_dir()):
+            print(f"--out-dir refused (symlink or not a "
+                  f"directory): {args.out_dir}", file=sys.stderr)
+            return 2
+    if not re.match(r"^\d{4}-\d{2}-\d{2}([T ].*)?$",
+                    args.as_of.strip()):
+        # "now"/"2026" parse into instants the operator never
+        # named; the decision instant must be spelled out.
+        print(f"--as-of must be an ISO date/datetime: "
+              f"{args.as_of!r}", file=sys.stderr)
+        return 2
     try:
         as_of = pd.Timestamp(args.as_of, tz="UTC")
     except (ValueError, TypeError) as exc:
@@ -64,10 +89,43 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out_dir) if args.out_dir else (
         Path.cwd() / "vertical_slice_bundle")
     print(f"GoldenSwing vertical slice — {SYMBOL} as of {as_of}")
-    frames = load_frames(as_of, m1_dir=args.m1_dir)
+    try:
+        frames = load_frames(as_of, m1_dir=args.m1_dir)
+    except Exception as exc:  # noqa: BLE001 - named, not a crash
+        print(f"frames not loaded: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(frames, dict) or not frames:
+        print("no frames loaded — slice cannot proceed",
+              file=sys.stderr)
+        return 1
     for tf, df in frames.items():
+        if df is None or len(df) == 0 or "close" not in df.columns \
+                or not df.index.is_monotonic_increasing:
+            print(f"frame {tf} is empty/corrupt", file=sys.stderr)
+            return 1
+        last_close = df["close"].iloc[-1]
+        if isinstance(last_close, bool) \
+                or not isinstance(last_close, (int, float)) \
+                or not math.isfinite(float(last_close)) \
+                or float(last_close) <= 0:
+            print(f"frame {tf} last close is not a real price: "
+                  f"{last_close!r}", file=sys.stderr)
+            return 1
+        try:
+            lookahead = df.index[-1] >= as_of
+        except TypeError:
+            print(f"frame {tf} index is not comparable to the "
+                  "UTC as-of (tz-naive?)", file=sys.stderr)
+            return 1
+        if lookahead:
+            # A bar starting at/after the decision instant is
+            # lookahead, however it arrived in the frame.
+            print(f"frame {tf} last bar {df.index[-1]} is not "
+                  f"before as-of {as_of} — lookahead refused",
+                  file=sys.stderr)
+            return 1
         print(f"  {tf}: {len(df)} closed bars, last "
-              f"{df.index[-1]} close {df['close'].iloc[-1]:.2f}")
+              f"{df.index[-1]} close {float(last_close):.2f}")
     print("\nPlaybook evaluation (31/31 through the intelligence "
           "interfaces):")
     from goldenswing.intelligence.timeframe import get_timeframe_snapshot
@@ -89,8 +147,34 @@ def main(argv: list[str] | None = None) -> int:
                 f"{c}: {rec['status']} ({rec['n_candidates']})"
                 for c, rec in r.clocks.items())
         print(f"  {name}: {r.status}{extra}")
-    bundle = build_bundle(SYMBOL, as_of, frames, out_dir=out_dir,
-                          m1_dir=args.m1_dir, results=results)
+    evaluated_n = len(status["evaluated"])
+    no_signal_n = len(status["no_signal"])
+    remaining_n = status["n_remaining"]
+    if not results or not isinstance(remaining_n, int) \
+            or isinstance(remaining_n, bool) or remaining_n != 0 \
+            or evaluated_n + no_signal_n != len(results):
+        print(f"playbook evaluation incomplete: evaluated="
+              f"{evaluated_n} no_signal={no_signal_n} "
+              f"remaining={remaining_n!r} of {len(results)} — "
+              "the slice does not claim 31/31", file=sys.stderr)
+        return 1
+    try:
+        bundle = build_bundle(SYMBOL, as_of, frames, out_dir=out_dir,
+                              m1_dir=args.m1_dir, results=results)
+    except Exception as exc:  # noqa: BLE001 - named, not a crash
+        print(f"bundle not built: {exc}", file=sys.stderr)
+        return 1
+    setup = bundle.setup
+    if type(setup.direction) is not int \
+            or setup.direction not in (1, -1) \
+            or any(isinstance(v, bool)
+                   or not isinstance(v, (int, float))
+                   or not math.isfinite(float(v))
+                   for v in (setup.entry, setup.stop,
+                             *(setup.targets or ()))):
+        print("bundle setup geometry is not finite/directional",
+              file=sys.stderr)
+        return 1
     print("\nPer-timeframe intelligence (independent reads):")
     for tf, st in bundle.states.items():
         print(f"  {st.summary()}")
@@ -112,8 +196,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nSetups charted + simulated ({len(bundle.setups)}):")
     for rec in bundle.setups:
         out = rec["outcome"]
-        r_txt = (f"{out['r_net']:+.2f}R" if out["r_net"] is not None
-                 else "—")
+        r_net = out["r_net"]
+        r_txt = (f"{float(r_net):+.2f}R"
+                 if isinstance(r_net, (int, float))
+                 and not isinstance(r_net, bool)
+                 and math.isfinite(float(r_net)) else "—")
         print(f"  {rec['playbook']}: {out['exit']} {r_txt}  "
               f"({rec['page']})")
     print("  index.html")

@@ -178,6 +178,11 @@ def _out_refusal(out: Path) -> str | None:
     state into this run (stale trades analysed as fresh, a latched
     kill switch silently halting the engine).  Refuse a non-empty
     out dir; a fresh subdir is the operator's explicit choice."""
+    if out.is_symlink():
+        # A symlinked --out (to an empty dir, or dangling)
+        # silently redirected the whole run's journal/risk/
+        # results writes onto whatever it pointed at.
+        return f"--out {out} is a symlink: refusing to write through it"
     if out.exists() and not out.is_dir():
         return f"--out {out} exists and is not a directory"
     if out.is_dir() and any(out.iterdir()):
@@ -437,16 +442,41 @@ class SimClock:
 
 # ------------------------------------------------------------------- data
 def _load_csv(path: Path) -> pd.DataFrame:
+    """Feed bars, validated.  Corrupt bars (NaN/duplicate/
+    non-positive/high<low) used to tick through the sim and
+    print a results report as if measured; an empty file
+    crashed on index[0]."""
     df = pd.read_csv(path)
     ts_col = "ts" if "ts" in df.columns else "Datetime"
+    if ts_col not in df.columns:
+        raise ValueError(f"{path.name}: no ts/Datetime column")
+    missing = [c for c in ("open", "high", "low", "close")
+               if c not in df.columns]
+    if missing:
+        raise ValueError(f"{path.name}: missing columns {missing}")
     df = df.rename(columns={ts_col: "timestamp"})
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True,
+                                     errors="coerce")
+    if df["timestamp"].isna().any():
+        raise ValueError(f"{path.name}: unparseable timestamps")
     df = df.set_index("timestamp").sort_index()
+    if df.empty:
+        raise ValueError(f"{path.name}: no bars")
+    if df.index.has_duplicates:
+        raise ValueError(f"{path.name}: duplicate timestamps")
     for col in ("open", "high", "low", "close"):
-        df[col] = df[col].astype(float)
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     if "volume" not in df.columns:
         df["volume"] = 0.0
-    return df[["open", "high", "low", "close", "volume"]]
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
+    df = df[["open", "high", "low", "close", "volume"]]
+    if not np.isfinite(df.to_numpy(dtype=float)).all():
+        raise ValueError(f"{path.name}: non-finite OHLCV values")
+    if (df[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError(f"{path.name}: non-positive prices")
+    if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
+        raise ValueError(f"{path.name}: high<low or negative volume")
+    return df
 
 
 def _resample_open(df: pd.DataFrame, key: pd.DatetimeIndex) -> pd.DataFrame:
@@ -781,6 +811,8 @@ def _build_ticks(m5: pd.DataFrame, start: pd.Timestamp,
                  end_open: pd.Timestamp) -> list[dict]:
     ticks: list[dict] = []
     sub = m5[(m5.index >= start) & (m5.index <= end_open)]
+    if sub.empty:
+        return []
     for ts, row in sub.iterrows():
         for off_s, price in ((0, row["open"]), (120, row["high"]),
                              (240, row["low"]), (299, row["close"])):
@@ -823,6 +855,18 @@ def _main_impl(argv: list[str] | None = None) -> int:
                          "already delivers via ctx.deliver, so it does not "
                          "pass this flag.")
     args = ap.parse_args(argv)
+    if args.out is not None and not args.out.strip():
+        # "" used to fall through to a fresh temp dir: the
+        # operator's output vanished into /tmp with rc0.
+        print("--out must not be empty", file=sys.stderr)
+        return 2
+    if args.max_ticks is not None and not 0 < args.max_ticks <= 10**9:
+        print("--max-ticks must be in [1, 1e9]", file=sys.stderr)
+        return 2
+    if args.days is not None and not 0 < args.days <= 36500:
+        # Timedelta(days=10**12) overflowed as a traceback.
+        print("--days must be in [1, 36500]", file=sys.stderr)
+        return 2
     if args.max_ticks is not None and args.max_ticks <= 0:
         # 0 used to mean "unlimited" and a negative sliced ticks
         # from the end — refuse, never guess.
@@ -862,10 +906,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return BACKTEST_MISSING_DATA_EXIT
 
     # ------------------------------------------------------------ data
-    h1 = _with_feed_cols(_load_csv(DATA_DIR / "OANDA_XAU_USD_H1_20241001_20261012.csv"))
-    m15 = _with_feed_cols(_load_csv(DATA_DIR / "OANDA_XAU_USD_M15_20241001_20261012.csv"))
-    m5 = _with_feed_cols(_load_csv(DATA_DIR / "OANDA_XAU_USD_M5_20260401_20261012.csv"))
-    dxy = _load_csv(DATA_DIR / "DOLLAR_H1_2y.csv")
+    try:
+        h1 = _with_feed_cols(_load_csv(DATA_DIR / "OANDA_XAU_USD_H1_20241001_20261012.csv"))
+        m15 = _with_feed_cols(_load_csv(DATA_DIR / "OANDA_XAU_USD_M15_20241001_20261012.csv"))
+        m5 = _with_feed_cols(_load_csv(DATA_DIR / "OANDA_XAU_USD_M5_20260401_20261012.csv"))
+        dxy = _load_csv(DATA_DIR / "DOLLAR_H1_2y.csv")
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"corrupt backtest data: {exc}", file=sys.stderr)
+        return 2
     frames: dict[str, pd.DataFrame] = {
         "H1": h1,
         "H4": _resample(h1, "H4"),
@@ -890,7 +938,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
           f"(EMA200 needs 200) | MN1 bars: {len(frames['MN1'])}")
     print(f"DXY H1: {dxy.index[0]} -> {dxy.index[-1]} ({len(dxy)} bars)")
 
+    if start > end_open:
+        print(f"INCONCLUSIVE: timeframe windows do not overlap "
+              f"({start} > {end_open}) — nothing to backtest.")
+        return 3
     ticks = _build_ticks(m5, start, end_open)
+    if not ticks:
+        print("INCONCLUSIVE: zero ticks in window.")
+        return 3
     if args.max_ticks is not None:
         ticks = ticks[: args.max_ticks]
     print(f"ticks: {len(ticks):,}")

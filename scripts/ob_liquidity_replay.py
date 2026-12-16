@@ -1,4 +1,5 @@
 """Next-liquidity target vs fixed 2R, midpoint score>=4 shapes."""
+import argparse
 import json
 
 from goldenswing.playbooks.ob_definitions import (
@@ -15,6 +16,8 @@ HTF = {"M15": "H1", "H1": "H4"}
 
 
 def main():
+    # argv used to be ignored: --help/junk started a full replay.
+    argparse.ArgumentParser(description=__doc__).parse_args()
     out = {}
     for tf, htf_name in HTF.items():
         df, htf = load(tf), load(htf_name)
@@ -38,7 +41,7 @@ def main():
                                     if t["bar"] < half]).get("exp"),
                     "h2exp": stats([t["r"] for t in trades
                                     if t["bar"] >= half]).get("exp")}
-    print(json.dumps(out, indent=1, sort_keys=True))
+    print(json.dumps(out, indent=1, sort_keys=True, allow_nan=False))
     return out
 
 

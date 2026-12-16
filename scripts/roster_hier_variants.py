@@ -146,6 +146,10 @@ def main():
           "counter":summ([r for r,d,t in rows if aligned(t,-d,d1,h4)]),
         }
         print(s.name,results[s.name],flush=True)
+    if Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
+    if Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
     Path("/home/hatch/workspace/gs-roster-verify/roster_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False))
 
 if __name__=="__main__": main()

@@ -121,6 +121,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.out and (Path(args.out).is_symlink()
+                     or Path(args.out).is_dir()):
+        # Refuse before compute: write_text would follow the link
+        # and overwrite the victim after a long measurement.
+        print(f"--out {args.out} is a symlink/directory — refusing")
+        return 2
     raw = {tf: obd.load(tf) for tf in ("M5", "M15", "H1", "H4", "D1")}
     frames = {tf: df.set_index(pd.DatetimeIndex(df["time"]))
               for tf, df in raw.items()}

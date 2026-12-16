@@ -129,11 +129,26 @@ def validate(label: str, h1: pd.DataFrame) -> dict:
 
 
 def report(label: str, d1: pd.DataFrame) -> dict:
+    if d1 is None or len(d1) < 2:
+        raise ValueError(
+            f"{label}: {0 if d1 is None else len(d1)} daily bars "
+            "is not a validation sample")
+    _validate_frame(d1, label)
     years = (d1.index[-1] - d1.index[0]).total_seconds() / 86400 / 365.25
     ctx = EngineContext(df=d1, states=[], years=years,
                         instrument="XAUUSD")
     pb = QMD1Playbook()
-    cands = pb.candidates(ctx)
+    raw_cands = pb.candidates(ctx)
+    cands = [c for c in raw_cands
+             if isinstance(c.signal_index, int)
+             and not isinstance(c.signal_index, bool)
+             and 0 <= c.signal_index < len(d1)
+             and c.direction in (1, -1)
+             and isinstance(c.context, dict)
+             and isinstance(c.context.get("tags"), (list, tuple, set))]
+    if len(cands) != len(raw_cands):
+        print(f"  dropped {len(raw_cands) - len(cands)} forged/"
+              "out-of-range candidates (never booked)")
     rs = [c.outcome.r_net for c in cands]
     s = summarize(rs)
     mid = len(d1) // 2
@@ -214,6 +229,13 @@ def contiguous_segments(d1: pd.DataFrame,
     run across a hole (a 60-bar lookback spanning a 275-day hole is
     meaningless).  Normal weekend gaps are 1-3 days and stay inside
     a segment."""
+    if isinstance(max_gap_days, bool) \
+            or not isinstance(max_gap_days, (int, float)) \
+            or not np.isfinite(max_gap_days) or max_gap_days <= 0:
+        raise ValueError(
+            f"max_gap_days must be positive, got {max_gap_days!r}")
+    if d1.empty:
+        raise ValueError("no bars to segment")
     gaps = d1.index.to_series().diff().dt.total_seconds() / 86400
     breaks = gaps > max_gap_days
     groups = breaks.cumsum()
@@ -309,7 +331,13 @@ def main(argv: list[str] | None = None) -> int:
             print()
             two_y_ago = main_seg.index[-1] - pd.Timedelta(days=730)
             primary = main_seg[main_seg.index >= two_y_ago]
-            report("PRIMARY native D1 (last 2y of longest segment)", primary)
+            if len(primary) >= MIN_D1_BARS:
+                report("PRIMARY native D1 (last 2y of longest "
+                       "segment)", primary)
+            else:
+                print(f"PRIMARY native D1: INCONCLUSIVE — last-2y "
+                      f"slice has {len(primary)} bars "
+                      f"(< {MIN_D1_BARS} floor); EXTENDED only.")
             report("EXTENDED native D1 (longest contiguous segment)", main_seg)
             if args.replay_oct14:
                 replay_oct14(d1)

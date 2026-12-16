@@ -66,10 +66,16 @@ def _nonoverlap(rows: list[dict]) -> dict:
     return stats(taken)
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.out and (Path(args.out).is_symlink()
+                     or Path(args.out).is_dir()):
+        # Refuse before compute: write_text would follow the link
+        # and overwrite the victim after a long measurement.
+        print(f"--out {args.out} is a symlink/directory — refusing")
+        return 2
     m15, m5, h1, h4 = load("M15"), load("M5"), load("H1"), load("H4")
 
     # ---- 1. lane anchor: all-align, all kinds, non-overlap ----
@@ -139,10 +145,12 @@ def main() -> None:
                    ["pattern"] == p)
             for p in ("engulfing", "pin", "inside_break")},
     }
-    print(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1, allow_nan=False))
     if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=1))
+        Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

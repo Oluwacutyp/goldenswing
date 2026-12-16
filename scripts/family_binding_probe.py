@@ -456,8 +456,10 @@ def main() -> int:
                     "state dir at startup, so two runs MUST NOT "
                     "share one.")
     args = ap.parse_args()
-    if args.days <= 0 or args.frame_bars < 200:
-        print("error: --days must be > 0 and --frame-bars >= 200 "
+    if args.days <= 0 or args.days > 3660 \
+            or args.frame_bars < 200 or args.frame_bars > 20000:
+        print("error: --days in (0, 3660] and --frame-bars "
+              "in [200, 20000] "
               "(EMA200 warmup floor); refusing before any wipe",
               flush=True)
         return 2
@@ -883,6 +885,8 @@ def main() -> int:
               f"{r['rules']} {r['stages']}"
               + (f"  [{r['note']}]" if r["note"] else ""))
     out = tmp / "binding_counts.json"
+    if out.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text(json.dumps(rows, indent=2, allow_nan=False))
     print(f"wrote {out}")
     # FULL FUNNEL (fill-funnel lane 2026-11-27).
@@ -925,6 +929,8 @@ def main() -> int:
     print("\nFUNNEL:")
     print(json.dumps(funnel_doc, indent=2, allow_nan=False))
     fout = tmp / "funnel_counts.json"
+    if fout.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {fout}")
     fout.write_text(json.dumps(funnel_doc, indent=2, allow_nan=False))
     print(f"wrote {fout}")
     return 0

@@ -29,6 +29,7 @@ Writes experiments/HIERARCHICAL_ENTRY.md.
 from __future__ import annotations
 
 import copy
+import math
 import sys
 from pathlib import Path
 
@@ -58,7 +59,27 @@ ZONE_BUFFER_ATR = 0.3
 def simulate_hierarchical(sig, df_h1) -> object | None:
     """M5 patient entry for one H1 signal. None if no zone touch."""
     d = sig.direction
-    z_lo, z_hi = sorted(sig.entry_zone)
+    # Junk direction/zone/ATR used to fall through: direction 0
+    # scored as a short, NaN zone compared False everywhere, and
+    # NaN ATR silently became a zero buffer (fabricated stop).
+    if isinstance(d, bool) or d not in (1, -1):
+        return None
+    try:
+        zone = [float(v) for v in sig.entry_zone]
+    except (TypeError, ValueError):
+        return None
+    if len(zone) != 2 or not all(math.isfinite(v) and v > 0
+                                 for v in zone):
+        return None
+    atr = sig.atr
+    if isinstance(atr, bool) or not isinstance(atr, (int, float)) \
+            or not math.isfinite(float(atr)) or atr <= 0:
+        return None
+    if isinstance(sig.index, bool) \
+            or not isinstance(sig.index, int) \
+            or not 0 <= sig.index < len(df_h1):
+        return None
+    z_lo, z_hi = sorted(zone)
     if z_hi <= z_lo:
         return None
     t_sig = df_h1.index[sig.index]
@@ -88,7 +109,7 @@ def simulate_hierarchical(sig, df_h1) -> object | None:
         return None  # never came back — discipline: no trade
 
     entry_idx = touch + 1
-    buf = ZONE_BUFFER_ATR * sig.atr if sig.atr > 0 else 0.0
+    buf = ZONE_BUFFER_ATR * float(sig.atr)
     inv = (z_lo - buf) if d == 1 else (z_hi + buf)
 
     # same exit machinery, run on the M5 tape with the LTF entry
@@ -101,13 +122,23 @@ def simulate_hierarchical(sig, df_h1) -> object | None:
                                       abs(l - np.roll(c, 1))))
     tr[0] = h[0] - l[0]
     sig2.atr = float(pd.Series(tr).rolling(14).mean().iloc[-1])
+    if not math.isfinite(sig2.atr) or sig2.atr <= 0:
+        return None  # <14 M5 bars: ATR undefined, not a trade
     return simulate_signal_v2(m5, sig2)
 
 
-def main() -> None:
+def main() -> int:
+    pkl = REPO / "experiments" / "hierarchical_outcomes.pkl"
+    for dest in (OUT, pkl):
+        if dest.is_symlink() or dest.is_dir():
+            print(f"refusing to write through symlink/dir: {dest}")
+            return 2
     print("loading OANDA H1/H4 ...", flush=True)
     df = load_oanda("H1", START, END)
     print(f"H1: {len(df)} bars", flush=True)
+    if len(df) < 2:
+        print("INCONCLUSIVE: fewer than 2 H1 bars")
+        return 3
 
     print("featurizing ...", flush=True)
     states = read_and_featurize(df, {})
@@ -120,6 +151,11 @@ def main() -> None:
     sigs = [s for s in pb.detector.scan(states)
             if s is not None and s.score >= 60.0]
     print(f"{len(sigs)} signals at score>=60", flush=True)
+    if not sigs:
+        # Zero signals used to overwrite the report + pickle with
+        # PF=0.00 books and exit 0.
+        print("INCONCLUSIVE: 0 signals — report not overwritten")
+        return 3
 
     base_out, hier_out = [], []
     hier_trades, hier_skipped = 0, 0
@@ -145,13 +181,15 @@ def main() -> None:
 
     # persist outcomes so metric tweaks never require a re-run
     import pickle
-    with open(REPO / "experiments" / "hierarchical_outcomes.pkl",
-              "wb") as f:
+    with open(pkl, "wb") as f:
         pickle.dump({"base": base_out, "hier": hier_out,
                      "years": years}, f)
 
     def row(m):
-        pf = f"{m['pf']:.2f}" if m['pf'] != float('inf') else "inf"
+        if not m["trades"]:
+            return "    0  INCONCLUSIVE (no sample)"
+        pf = (f"{m['pf']:.2f}" if m['pf'] != float('inf')
+              else "n/a(no losses)")
         return (f"{m['trades']:>5}  {m['return_pct']:>8.2f}%  "
                 f"{pf:>6}  {m['win_rate']:>6.1f}%")
 
@@ -177,10 +215,13 @@ touched the zone (no trade — by design).
 ## Read
 {'TBD — fill after run.'}
 """
+    if OUT.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {OUT}")
     OUT.write_text(md)
     print(md)
     print(f"wrote {OUT}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

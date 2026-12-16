@@ -289,8 +289,10 @@ def main():
               out[shape]["solo"], "EARNERS", earners,
               {v: out[shape][v] for v in earners}, flush=True)
     dest = Path("/home/hatch/workspace/gs-hierarchy2-verify")
+    if dest.is_symlink():
+        raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "hierarchy2.json").write_text(json.dumps(out, indent=2))
+    (dest / "hierarchy2.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     print("WROTE", dest / "hierarchy2.json")
 
 

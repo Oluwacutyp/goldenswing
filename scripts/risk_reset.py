@@ -70,14 +70,58 @@ def main(argv: list[str] | None = None) -> int:
         print("--kill-path without --kill-switch does nothing; "
               "refusing to report success for an action not taken")
         return 2
-    if not args.reason.strip():
+    reason = " ".join(args.reason.split())
+    if not reason:
         # A blank rationale defeats the journaled-reason contract.
         print("--reason must say why the halt is being cleared")
+        return 2
+    if len(reason) > 500:
+        print("--reason is implausibly long (>500 chars); "
+              "the journal note is a rationale, not a document")
         return 2
 
     repo = Path(__file__).resolve().parents[1]
     state_path = (Path(args.state) if args.state
                   else default_state_path(repo))
+    journal_path = (Path(args.journal) if args.journal
+                    else repo / "data" / "trade_journal.jsonl")
+    kill_path = (Path(args.kill_path) if args.kill_path
+                 else repo / "data" / "KILL")
+    # Path aliasing destroys evidence: journal==state appends a
+    # note into the state file, kill==state/journal unlinks it.
+    named = [("state", state_path), ("journal", journal_path)]
+    if args.kill_switch:
+        named.append(("kill", kill_path))
+    resolved = {}
+    for label, path in named:
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key in resolved:
+            print(f"--{label} path aliases the {resolved[key]} "
+                  f"path ({path}); refusing")
+            return 2
+        resolved[key] = label
+    if state_path.is_symlink():
+        # Reading one file and atomically replacing the link
+        # would report "halt cleared" while the real state
+        # file the engine reads stays halted.
+        print(f"risk state path is a symlink, refusing: {state_path}")
+        return 2
+    if journal_path.is_symlink() or (
+            journal_path.exists() and not journal_path.is_file()):
+        # A FIFO journal blocks the note append forever; a
+        # symlinked journal appends the rationale into whatever
+        # the link names.  Refuse BEFORE clearing anything.
+        print(f"journal path refused (symlink or not a regular "
+              f"file): {journal_path}")
+        return 2
+    if journal_path.parent.exists() \
+            and not journal_path.parent.is_dir():
+        print(f"journal parent is not a directory: "
+              f"{journal_path.parent}")
+        return 2
     if not state_path.is_file():
         # Missing state used to read as "not halted / nothing to
         # reset" rc0 — the operator believes a halt was checked
@@ -89,11 +133,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"risk state unreadable: {guards.load_error}")
         return 2
     st = guards.state
+    if not isinstance(st.get("halted"), bool):
+        print(f"risk state halted flag is not a boolean: "
+              f"{st.get('halted')!r}; refusing to guess")
+        return 2
     print(f"halted: {st.get('halted')}")
-    print(f"halt_reason: {st.get('halt_reason') or '(none)'}")
+    halt_reason = " ".join(
+        str(st.get("halt_reason") or "(none)").splitlines())[:300]
+    print(f"halt_reason: {halt_reason}")
     actions: list[str] = []
     if st.get("halted"):
-        guards.reset_halt()
+        try:
+            guards.reset_halt()
+        except OSError as exc:
+            print(f"halt NOT cleared (state write failed): {exc}")
+            return 2
         print("halt cleared.")
         actions.append("halt cleared")
     else:
@@ -104,11 +158,13 @@ def main(argv: list[str] | None = None) -> int:
     # KILL file in place while reporting success).
     kill_failed = False
     if args.kill_switch:
-        kp = Path(args.kill_path) if args.kill_path else repo / "data" / "KILL"
-        if kp.is_dir():
+        kp = kill_path
+        if kp.is_dir() and not kp.is_symlink():
             print(f"KILL path is a directory, not removing: {kp}")
             kill_failed = True
-        elif kp.exists():
+        elif os.path.lexists(kp):
+            # lexists: a dangling KILL symlink is still a KILL
+            # artifact to remove, not "no KILL present".
             try:
                 kp.unlink()
             except OSError as exc:
@@ -124,10 +180,14 @@ def main(argv: list[str] | None = None) -> int:
         print("nothing to reset.")
         return 2 if kill_failed else 0
 
-    journal_path = Path(args.journal) if args.journal else repo / "data" / "trade_journal.jsonl"
-    TradeJournal(journal_path).log_note(
-        f"RISK HALT RESET by operator ({', '.join(actions)}): "
-        f"{args.reason.strip()}")
+    try:
+        TradeJournal(journal_path).log_note(
+            f"RISK HALT RESET by operator ({', '.join(actions)}): "
+            f"{reason}")
+    except Exception as exc:  # noqa: BLE001 - action taken, named
+        print(f"action taken ({', '.join(actions)}) but the "
+              f"rationale was NOT journaled: {exc}")
+        return 2
     print(f"journaled reset rationale to {journal_path}")
     return 2 if kill_failed else 0
 

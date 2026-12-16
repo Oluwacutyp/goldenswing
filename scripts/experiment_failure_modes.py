@@ -10,6 +10,7 @@ Ends with the random-entry control that calibrates the classifier.
 """
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -22,6 +23,11 @@ from goldenswing.experiments.failure_modes import (
 
 
 def _pct(a: int, b: int) -> str:
+    # Junk counts (nan/bool/negative) are n/a, never nan% printed.
+    for v in (a, b):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(float(v)) or v < 0:
+            return "n/a"
     return f"{100.0 * a / b:.1f}%" if b else "n/a"
 
 
@@ -50,23 +56,35 @@ def _print_diags(diags: list[StrategyDiagnosis]) -> None:
             sess: dict[str, int] = {}
             for r in timing:
                 sess[r.session] = sess.get(r.session, 0) + 1
-            dr = sorted(r.drift_24 for r in timing
-                        if r.drift_24 is not None)
-            med = dr[len(dr) // 2] if dr else float("nan")
-            mr = sorted(r.max_recovery_24 for r in timing
-                        if r.max_recovery_24 is not None)
-            med_mr = mr[len(mr) // 2] if mr else float("nan")
+            def _med(vals):
+                vals = sorted(v for v in vals if v is not None
+                              and isinstance(v, (int, float))
+                              and not isinstance(v, bool)
+                              and math.isfinite(float(v)))
+                return (f"{vals[len(vals) // 2]:.2f}R"
+                        if vals else "n/a")
             print(f"  timing-failure sessions: {sess}  "
-                  f"median net drift_24={med:.2f}R  "
-                  f"median max recovery={med_mr:.2f}R")
+                  f"median net drift_24="
+                  f"{_med([r.drift_24 for r in timing])}  "
+                  f"median max recovery="
+                  f"{_med([r.max_recovery_24 for r in timing])}")
 
 
-def main() -> None:
-    _print_diags(run_all())
+def main() -> int:
+    diags = run_all()
+    if not diags:
+        print("INCONCLUSIVE: no strategies diagnosed")
+        return 3
+    _print_diags(diags)
     print("\n\n########## CLASSIFIER CALIBRATION: random-entry control ##########")
     df = load_gold_h1()
-    _print_diags(run_random_control(df))
+    control = run_random_control(df)
+    if not control:
+        print("INCONCLUSIVE: random control produced no diagnosis")
+        return 3
+    _print_diags(control)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -20,10 +20,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "FORECAST.md")
-    if out.is_symlink() or out.is_dir():
+    if out.is_symlink() or out.is_dir() or out.parent.is_symlink():
         # A symlinked FORECAST.md silently redirected the write
         # onto whatever it pointed at; there was no --out escape.
-        print(f"--out {out} is a symlink/directory — refusing",
+        print(f"--out {out} is a symlink/directory (or under a symlinked directory) — refusing",
               file=sys.stderr)
         return 2
     if args.refresh_data:

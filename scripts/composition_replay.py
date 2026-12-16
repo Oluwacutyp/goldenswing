@@ -5,6 +5,7 @@ Spread $0.24, stop-first, non-overlap headline.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -36,6 +37,8 @@ def load(tf):
 
 
 def main():
+    # argv used to be ignored: --help/junk started a full replay.
+    argparse.ArgumentParser(description=__doc__).parse_args()
     m15, m5, h1, h4, d1 = (load(t) for t in
                            ("M15", "M5", "H1", "H4", "D1"))
     ctx = build_context(m15, m5, h1, h4)
@@ -118,7 +121,7 @@ def main():
     out["part2"]["htf_any_swing_pool"] = run_cell(m15, ts)[0]
     ts = mm_triggers(m15, ctx, swing_pools, "any_swing_pool")
     out["part2"]["any_swing_pool"] = run_cell(m15, ts)[0]
-    print(json.dumps(out, indent=1, default=str))
+    print(json.dumps(out, indent=1, default=str, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -7,45 +7,123 @@ V1 killzone (London 02-05 ET / NY 07-10 ET) vs non-killzone,
 V2 same, hierarchy: only when H4 EMA200 bias agrees.
 V3 Asia (18-02 ET) vs killzone under V2.
 Wire rule: exp>0 both halves n>=100 and beats comparator.
+
+Causality: the H4 bias for an M15 bar is the last H4 bar CLOSED
+by that M15 bar's close.  The original merge_asof on bar-open
+times read the forming H4 bar's close/EMA — up to 4h of
+lookahead in every hierarchy cell.
 """
+from __future__ import annotations
+
 import json
+import math
 
 import pandas as pd
 
 E = "/home/hatch/workspace/gs-mt5-export-20261211"
-m15 = pd.read_csv(f"{E}/mt5-M15-20251201-20261211.csv")
-h4 = pd.read_csv(f"{E}/mt5-H4-20251201-20261211.csv")
-for d in (m15, h4):
-    d["t"] = pd.to_datetime(d.time, utc=True)
-m15["ema50"] = m15.close.ewm(span=50).mean()
-h4["ema200"] = h4.close.ewm(span=200).mean()
-h4["bias"] = (h4.close > h4.ema200).astype(int) * 2 - 1
-m15 = pd.merge_asof(m15.sort_values("t"), h4[["t", "bias"]],
-                    on="t", direction="backward")
-tr = (m15.high - m15.low).rolling(14).mean()
-m15["atr"] = tr
-m15["dir"] = (m15.close > m15.ema50).astype(int) * 2 - 1
-m15["fwd"] = m15.close.shift(-8) - m15.close
-m15["r"] = (m15.dir * m15.fwd - 0.24) / m15.atr
-ny = m15.t.dt.tz_convert("America/New_York")
-m15["hh"] = ny.dt.hour + ny.dt.minute / 60
-m15["kz"] = ((m15.hh >= 2) & (m15.hh < 5)) | ((m15.hh >= 7) & (m15.hh < 10))
-m15["asia"] = (m15.hh >= 18) | (m15.hh < 2)
-d = m15.dropna(subset=["r", "bias"]).iloc[::8]  # non-overlap
 
 
 def stat(x):
-    h = len(x) // 2
-    return {"n": len(x), "exp": round(float(x.r.mean()), 4),
-            "h1": round(float(x.r.iloc[:h].mean()), 4),
-            "h2": round(float(x.r.iloc[h:].mean()), 4)}
+    """Expectancy cell.  Zero/one sample and non-finite R are
+    named (None / invalid count), never NaN expectancy."""
+    vals = []
+    invalid = 0
+    for v in list(x.r) if len(x) and "r" in x else []:
+        if isinstance(v, bool):
+            invalid += 1
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            invalid += 1
+            continue
+        if math.isfinite(f):
+            vals.append(f)
+        else:
+            invalid += 1
+    n = len(vals)
+    if not n:
+        out = {"n": 0, "exp": None, "h1": None, "h2": None}
+    else:
+        h = n // 2
+        out = {"n": n,
+               "exp": round(sum(vals) / n, 4),
+               "h1": round(sum(vals[:h]) / h, 4) if h else None,
+               "h2": round(sum(vals[h:]) / (n - h), 4)}
+    if invalid:
+        out["invalid"] = invalid
+    return out
 
 
-hier = d[d.dir == d.bias]
-out = {
-    "V1_killzone": stat(d[d.kz]), "V1_non_kz": stat(d[~d.kz]),
-    "V2_hier_kz": stat(hier[hier.kz]),
-    "V2_hier_non_kz": stat(hier[~hier.kz]),
-    "V3_hier_asia": stat(hier[hier.asia]),
-}
-print(json.dumps(out, indent=1))
+def _bias_asof(m15: pd.DataFrame, h4: pd.DataFrame) -> pd.Series:
+    """H4 bias known at each M15 bar's close (open + 15m): only
+    H4 bars whose close (open + 4h) is at or before that."""
+    left = pd.DataFrame(
+        {"t": pd.DatetimeIndex(m15["t"]) + pd.Timedelta(minutes=15)})
+    right = pd.DataFrame(
+        {"t": pd.DatetimeIndex(h4["t"]) + pd.Timedelta(hours=4),
+         "bias": list(h4["bias"])})
+    merged = pd.merge_asof(left.sort_values("t"),
+                           right.sort_values("t"),
+                           on="t", direction="backward")
+    return merged["bias"]
+
+
+def _validate(df: pd.DataFrame, tf: str) -> None:
+    if not len(df):
+        raise ValueError(f"{tf}: empty frame")
+    for col in ("open", "high", "low", "close"):
+        vals = pd.to_numeric(df[col], errors="coerce")
+        if vals.isna().any() or not vals.map(math.isfinite).all() \
+                or (vals <= 0).any():
+            raise ValueError(f"{tf}: corrupt {col} values")
+    if (df["high"] < df["low"]).any():
+        raise ValueError(f"{tf}: high < low")
+    if df["t"].isna().any() or df["t"].duplicated().any() \
+            or not df["t"].is_monotonic_increasing:
+        raise ValueError(f"{tf}: times not strictly increasing")
+
+
+def main() -> int:
+    m15 = pd.read_csv(f"{E}/mt5-M15-20251201-20261211.csv")
+    h4 = pd.read_csv(f"{E}/mt5-H4-20251201-20261211.csv")
+    for d in (m15, h4):
+        d["t"] = pd.to_datetime(d.time, utc=True)
+    # Export repeats month-boundary bars verbatim; exact dupes
+    # drop, divergent dupes still refuse in _validate.
+    m15 = m15.drop_duplicates().reset_index(drop=True)
+    h4 = h4.drop_duplicates().reset_index(drop=True)
+    _validate(m15, "M15")
+    _validate(h4, "H4")
+    m15["ema50"] = m15.close.ewm(span=50).mean()
+    h4["ema200"] = h4.close.ewm(span=200).mean()
+    h4["bias"] = (h4.close > h4.ema200).astype(int) * 2 - 1
+    m15["bias"] = _bias_asof(m15, h4).to_numpy()
+    tr = (m15.high - m15.low).rolling(14).mean()
+    m15["atr"] = tr
+    m15["dir"] = (m15.close > m15.ema50).astype(int) * 2 - 1
+    m15["fwd"] = m15.close.shift(-8) - m15.close
+    m15["r"] = (m15.dir * m15.fwd - 0.24) / m15.atr
+    ny = m15.t.dt.tz_convert("America/New_York")
+    m15["hh"] = ny.dt.hour + ny.dt.minute / 60
+    m15["kz"] = ((m15.hh >= 2) & (m15.hh < 5)) | \
+        ((m15.hh >= 7) & (m15.hh < 10))
+    m15["asia"] = (m15.hh >= 18) | (m15.hh < 2)
+    d = m15.dropna(subset=["r", "bias"]).iloc[::8]  # non-overlap
+    d = d[d.atr > 0]
+    if not len(d):
+        print("INCONCLUSIVE: no measurable M15 samples")
+        return 3
+    hier = d[d.dir == d.bias]
+    out = {
+        "V1_killzone": stat(d[d.kz]), "V1_non_kz": stat(d[~d.kz]),
+        "V2_hier_kz": stat(hier[hier.kz]),
+        "V2_hier_non_kz": stat(hier[~hier.kz]),
+        "V3_hier_asia": stat(hier[hier.asia]),
+    }
+    print(json.dumps(out, indent=1, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

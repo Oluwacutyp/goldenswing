@@ -175,8 +175,11 @@ def main():
                              if aligned(t, -d, d1, h4)]),
         }
         print(s.name, results[s.name], flush=True)
-    Path("/home/hatch/workspace/gs-families-verify/"
-         "families_hier.json").write_text(json.dumps(results, indent=1, allow_nan=False))
+    dest = Path("/home/hatch/workspace/gs-families-verify/"
+                "families_hier.json")
+    if dest.is_symlink() or dest.parent.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {dest}")
+    dest.write_text(json.dumps(results, indent=1, allow_nan=False))
 
 
 if __name__ == "__main__":

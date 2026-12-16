@@ -18,48 +18,92 @@ import json
 import math
 from pathlib import Path
 
-with open("/home/hatch/workspace/gs-mt5-export-20261211/"
-          "mt5-M15-20251201-20261211.csv") as fh:
-    rows = list(csv.DictReader(fh))
-# normalize columns
+POLICIES = "ABCDEFGHI"
+SRC = ("/home/hatch/workspace/gs-mt5-export-20261211/"
+       "mt5-M15-20251201-20261211.csv")
+DEST = Path("/home/hatch/workspace/gs-management-verify")
+
+
 def col(r, names):
     for n in names:
-        if n in r: return float(r[n])
+        if n in r:
+            return float(r[n])
     raise KeyError(names)
-H=[col(r,("high","High")) for r in rows]
-L=[col(r,("low","Low")) for r in rows]
-C=[col(r,("close","Close")) for r in rows]
-n=len(C)
-# Wilder ATR14
-atr=[math.nan]*n; trs=[]
-for i in range(n):
-    tr=H[i]-L[i] if i==0 else max(H[i]-L[i],abs(H[i]-C[i-1]),abs(L[i]-C[i-1]))
-    trs.append(tr)
-    if i==13: atr[i]=sum(trs[:14])/14
-    elif i>13: atr[i]=(atr[i-1]*13+tr)/14
 
-entries=[]
-for i in range(30,n-200):
-    if math.isnan(atr[i]) or atr[i]<=0: continue
-    if C[i]>max(H[i-20:i]): entries.append((i,1))
-    elif C[i]<min(L[i-20:i]): entries.append((i,-1))
-# de-overlap: skip entries within 48 bars of previous same-dir
-filt=[]; last={}
-for i,d in entries:
-    if i-last.get(d,-999)>=48:
-        filt.append((i,d)); last[d]=i
-entries=filt
-SPREAD=0.24
 
-def swings_upto(i):
+def load_rows(path=SRC):
+    """Validated OHLC arrays.  NaN/inf/impossible prints used to
+    load as bars and mint NaN expectancy in the JSON report."""
+    with open(path) as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows:
+        raise ValueError(f"{path}: no bars")
+    H = [col(r, ("high", "High")) for r in rows]
+    L = [col(r, ("low", "Low")) for r in rows]
+    C = [col(r, ("close", "Close")) for r in rows]
+    for i, (h, lo, c) in enumerate(zip(H, L, C)):
+        if not all(math.isfinite(v) and v > 0 for v in (h, lo, c)) \
+                or h < lo or not lo <= c <= h:
+            raise ValueError(f"{path} row {i + 2}: corrupt OHLC "
+                             f"{h}/{lo}/{c}")
+    return H, L, C
+
+
+def _atr(H, L, C):
+    n = len(C)
+    atr = [math.nan] * n
+    trs = []
+    for i in range(n):
+        tr = H[i] - L[i] if i == 0 else max(
+            H[i] - L[i], abs(H[i] - C[i - 1]), abs(L[i] - C[i - 1]))
+        trs.append(tr)
+        if i == 13:
+            atr[i] = sum(trs[:14]) / 14
+        elif i > 13:
+            atr[i] = (atr[i - 1] * 13 + tr) / 14
+    return atr
+
+
+def _entries(H, L, C, atr):
+    n = len(C)
+    entries = []
+    for i in range(30, n - 200):
+        if math.isnan(atr[i]) or atr[i] <= 0:
+            continue
+        if C[i] > max(H[i - 20:i]):
+            entries.append((i, 1))
+        elif C[i] < min(L[i - 20:i]):
+            entries.append((i, -1))
+    # de-overlap: skip entries within 48 bars of previous same-dir
+    filt = []
+    last = {}
+    for i, d in entries:
+        if i - last.get(d, -999) >= 48:
+            filt.append((i, d))
+            last[d] = i
+    return filt
+
+
+SPREAD = 0.24
+
+
+def swings_upto(H, L, i):
     # confirmed fractal w2 swings with index+2<=i, return last hi/lo
-    hi=lo=None
-    for j in range(max(2,i-60),i-1):
-        if H[j]==max(H[j-2:j+3]): hi=H[j]
-        if L[j]==min(L[j-2:j+3]): lo=L[j]
-    return hi,lo
+    hi = lo = None
+    for j in range(max(2, i - 60), i - 1):
+        if H[j] == max(H[j - 2:j + 3]):
+            hi = H[j]
+        if L[j] == min(L[j - 2:j + 3]):
+            lo = L[j]
+    return hi, lo
 
-def simulate(policy):
+
+def simulate(policy, entries, H, L, C, atr):
+    if policy not in POLICIES:
+        # An unknown policy used to fall through every branch and
+        # exit at the horizon — a fabricated variant reading.
+        raise ValueError(f"unknown policy {policy!r}")
+    n = len(C)
     out=[]
     for i,d in entries:
         entry=C[i]; R=atr[i]; stop=entry-d*R
@@ -95,7 +139,7 @@ def simulate(policy):
             elif policy in("E","F"):
                 if fav>=1: sl=max(sl,entry) if d>0 else min(sl,entry)
                 if fav>=4: pnl+=remaining*4; remaining=0; break
-                hi_s,lo_s=swings_upto(j)
+                hi_s,lo_s=swings_upto(H, L, j)
                 swing=lo_s if d>0 else hi_s
                 if swing is not None:
                     if policy=="F" and j>i+2 and ((d>0 and C[j]<swing) or (d<0 and C[j]>swing)):
@@ -108,12 +152,50 @@ def simulate(policy):
         out.append(pnl)
     return out
 
-res={}
-for p in "ABCDEFGHI":
-    v=simulate(p); h=len(v)//2
-    res[p]={"n":len(v),"exp":round(sum(v)/len(v),4),
-            "total":round(sum(v),1),
-            "h1":round(sum(v[:h])/h,4),"h2":round(sum(v[h:])/(len(v)-h),4)}
-print(json.dumps(res,indent=1))
-Path("/home/hatch/workspace/gs-management-verify").mkdir(exist_ok=True)
-Path("/home/hatch/workspace/gs-management-verify/variants.json").write_text(json.dumps(res,indent=1))
+
+def _summarize(v):
+    vals = []
+    invalid = 0
+    for x in v:
+        if isinstance(x, bool) or not isinstance(x, (int, float)) \
+                or not math.isfinite(float(x)):
+            invalid += 1
+        else:
+            vals.append(float(x))
+    if not vals:
+        out = {"n": 0, "exp": None, "total": None,
+               "h1": None, "h2": None}
+    else:
+        h = len(vals) // 2
+        out = {"n": len(vals),
+               "exp": round(sum(vals) / len(vals), 4),
+               "total": round(sum(vals), 1),
+               "h1": round(sum(vals[:h]) / h, 4) if h else None,
+               "h2": round(sum(vals[h:]) / (len(vals) - h), 4)}
+    if invalid:
+        out["invalid"] = invalid
+    return out
+
+
+def main() -> int:
+    dest_file = DEST / "variants.json"
+    if DEST.is_symlink() or dest_file.is_symlink():
+        print(f"refusing to write through symlink: {dest_file}")
+        return 2
+    H, L, C = load_rows()
+    atr = _atr(H, L, C)
+    entries = _entries(H, L, C, atr)
+    if not entries:
+        print("INCONCLUSIVE: no breakout entries — report not "
+              "overwritten")
+        return 3
+    res = {p: _summarize(simulate(p, entries, H, L, C, atr))
+           for p in POLICIES}
+    print(json.dumps(res, indent=1, allow_nan=False))
+    DEST.mkdir(exist_ok=True)
+    dest_file.write_text(json.dumps(res, indent=1, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

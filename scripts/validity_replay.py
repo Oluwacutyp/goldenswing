@@ -392,6 +392,8 @@ def main():
         print(f"validity_floor_{floor}",
               out[f"validity_floor_{floor}"])
     dest = Path.home() / "workspace/gs-validity-verify"
+    if dest.is_symlink():
+        raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "replay.json").write_text(json.dumps(out, indent=2, allow_nan=False))
     print("wrote", dest / "replay.json")

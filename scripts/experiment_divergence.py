@@ -1,6 +1,7 @@
 """Run the RSI-divergence experiment and print the report tables."""
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -11,17 +12,65 @@ from goldenswing.backtest.validation import COMBO_A
 from goldenswing.experiments import divergence as D
 
 
+def _fin(x):
+    """Finite float or None; bool/str/None never coerced."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _count(x):
+    v = _fin(x)
+    return int(v) if v is not None and v >= 0 and v == int(v) else None
+
+
+def _pf(pf) -> str:
+    """PF cell: no-losses is n/a (undefined), never 'inf'."""
+    if pf == float("inf"):
+        return "n/a(no losses)"
+    v = _fin(pf)
+    return f"{v:.2f}" if v is not None and v >= 0 else "invalid"
+
+
+def _row_guard(name, n, vals, pf=None):
+    """Zero sample is INCONCLUSIVE and corrupt metrics are invalid;
+    neither may print a fabricated 0.000 expectancy / 0.00 PF."""
+    if n is None or any(v is None for v in vals) or (
+            pf is not None and _pf(pf) == "invalid"):
+        return f"| {name} | invalid |"
+    if n == 0:
+        return f"| {name} | 0 | INCONCLUSIVE (no sample) |"
+    return None
+
+
+
 def _book_row(label: str, res) -> str:
     b = res.book60
+    guard = _row_guard(label, _count(b.get("trades")),
+                       [_fin(b.get(k)) for k in ("win_rate", "avg_r", "return_pct", "max_dd_pct", "sharpe", "avg_hold")]
+                       + [_fin(res.shadow60.get("avg_r"))],
+                       pf=b.get("pf"))
+    if guard:
+        return guard
     return (f"| {label} | {res.n_signals} | {b['trades']} | "
-            f"{b['win_rate']:.1f} | {b['pf']:.2f} | {b['return_pct']:+.2f}% | "
+            f"{b['win_rate']:.1f} | {_pf(b['pf'])} | {b['return_pct']:+.2f}% | "
             f"{b['max_dd_pct']:.2f}% | {b['sharpe']:.2f} | "
             f"{b['avg_r']:+.3f} | {res.shadow60['avg_r']:+.3f} |")
 
 
+
 def _ctx_row(label: str, s: dict) -> str:
+    guard = _row_guard(label, _count(s.get("n")),
+                       [_fin(s.get(k)) for k in ("avg_r", "win")],
+                       pf=s.get("pf"))
+    if guard:
+        return guard
     return (f"| {label:16s} | {s['n']:4d} | {s['avg_r']:+.3f} | "
-            f"{s['win']:.3f} | {s['pf']:.2f} |")
+            f"{s['win']:.3f} | {_pf(s['pf'])} |")
 
 
 def main() -> None:

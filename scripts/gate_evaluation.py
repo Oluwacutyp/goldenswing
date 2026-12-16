@@ -219,14 +219,35 @@ def _auc(y: np.ndarray, p: np.ndarray) -> float | None:
     return float(roc_auc_score(y_arr, np.array([float(v) for v in p])))
 
 
+def _chunk_auc(auc_up, auc_dn):
+    """The weaker direction governs a stability chunk: a
+    direction with no measurable AUC makes the chunk
+    unmeasured, never governed by the other direction alone."""
+    if auc_up is None or auc_dn is None:
+        return None
+    return min(auc_up, auc_dn)
+
+
 def _load_tick_spreads(paths: list[Path]) -> pd.Series:
     """Median spread per H1 hour, from real tick files."""
     frames = []
+    seen: set[Path] = set()
     for path in paths:
+        # The same file listed twice double-weighted its ticks
+        # in the median — coverage fabricated by repetition.
+        key = path.resolve()
+        if key in seen:
+            print(f"tick file duplicate (skipped): {path}")
+            continue
+        seen.add(key)
         if not path.exists():
             print(f"tick file missing (skipped): {path}")
             continue
-        d = pd.read_csv(path, usecols=["time", "spread"])
+        try:
+            d = pd.read_csv(path, usecols=["time", "spread"])
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"tick file unreadable (skipped): {path}: {exc}")
+            continue
         d["time"] = pd.to_datetime(d["time"], utc=True,
                                    errors="coerce")
         d["spread"] = pd.to_numeric(d["spread"], errors="coerce")
@@ -245,18 +266,40 @@ def _load_tick_spreads(paths: list[Path]) -> pd.Series:
     return ticks.groupby("hour")["spread"].median()
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--m1-dir", type=Path, default=M1_DIR_DEFAULT)
+    # default=None + resolve in main: action="append" with a
+    # list default ADDED operator files to the defaults, so
+    # --tick-file only.csv silently also read every default
+    # harvest file.
     ap.add_argument("--tick-file", type=Path, action="append",
-                    default=TICK_FILES_DEFAULT)
+                    default=None)
     ap.add_argument("--bar-spread-file", type=Path,
                     default=BAR_SPREAD_DEFAULT)
     ap.add_argument("--out", type=Path, default=OUT_DEFAULT)
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.tick_file is None:
+        args.tick_file = list(TICK_FILES_DEFAULT)
+    inputs = {p.resolve() for p in args.tick_file}
+    inputs.add(args.bar_spread_file.resolve())
+    if args.out.is_symlink() or args.out.is_dir() \
+            or args.out.parent.is_symlink() \
+            or args.out.resolve() in inputs:
+        print(f"--out {args.out} is a symlink/directory/input "
+              "file (or under a symlinked directory) — refusing",
+              file=sys.stderr)
+        return 2
 
     m1 = _load_m1(args.m1_dir, TRAIN_START,
                   pd.Timestamp("2026-10-19T13:59:00Z"))
+    if m1 is None or len(m1) == 0:
+        print("INCONCLUSIVE: zero M1 bars — no gate was measured.")
+        return 3
     print(f"M1 bars: {len(m1)} ({m1.index.min()} .. {m1.index.max()})")
     frames = _aggregate(m1)
     for tf, df in frames.items():
@@ -385,12 +428,11 @@ def main() -> int:
                   _probs_raw("up", np.isin(np.arange(len(X)), chunk)))
         cd = _auc(y_dn.to_numpy(dtype=float)[chunk],
                   _probs_raw("dn", np.isin(np.arange(len(X)), chunk)))
-        aucs = [a for a in (cu, cd) if a is not None]
         stability_chunks.append({
             "n": len(chunk),
             "auc_up": cu, "auc_dn": cd,
             # The weaker direction governs the chunk.
-            "auc": min(aucs) if aucs else None})
+            "auc": _chunk_auc(cu, cd)})
     stability = {"chunks": stability_chunks,
                  "pooled_auc": _auc(
                      np.concatenate([y_up_h, y_dn_h]),

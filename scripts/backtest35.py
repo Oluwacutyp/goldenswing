@@ -5,7 +5,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from goldenswing.backtest.validation import main35
+from goldenswing.backtest.validation import main35 as _delegate
+
+#: Fixed report path the delegate writes.  A symlinked report
+#: silently redirected that write onto whatever it pointed at.
+OUT = Path(__file__).resolve().parents[1] / "VALIDATION.md"
+
+
+def _main(argv: list[str] | None = None) -> int:
+    if OUT.is_symlink() or OUT.is_dir():
+        print(f"{OUT} is a symlink/directory — refusing",
+              file=sys.stderr)
+        return 2
+    _delegate(sys.argv[1:] if argv is None else argv)
+    return 0
+
 
 if __name__ == "__main__":
-    main35()
+    raise SystemExit(_main())

@@ -58,7 +58,11 @@ def load_frames() -> dict:
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
         path = EXPORT / f"mt5-{tf}-20251201-20261211.csv"
         df = pd.read_csv(path, parse_dates=["time"])
-        df = df.drop_duplicates(subset="time").set_index("time")
+        if df.empty or df["time"].isna().any():
+            raise ValueError(f"{path.name}: empty/NaT bars")
+        if df["time"].duplicated().any():
+            raise ValueError(f"{path.name}: duplicate timestamps")
+        df = df.set_index("time")
         df.index = pd.DatetimeIndex(df.index)
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
@@ -66,7 +70,36 @@ def load_frames() -> dict:
     return frames
 
 
+def _prob_label_arrays(probs, labels):
+    """(probs, labels) as finite float arrays, or None.
+
+    Empty/NaN/out-of-range probs and non-binary labels are
+    UNMEASURED — ece([]) used to return 0.0, perfect
+    calibration on zero samples."""
+    try:
+        probs = np.asarray(probs, dtype=float).ravel()
+        labels = np.asarray(labels, dtype=float).ravel()
+    except (TypeError, ValueError):
+        return None
+    if len(probs) == 0 or len(probs) != len(labels):
+        return None
+    if not np.isfinite(probs).all() \
+            or (probs < 0).any() or (probs > 1).any():
+        return None
+    if not set(np.unique(labels)) <= {0.0, 1.0}:
+        return None
+    return probs, labels
+
+
 def ece(probs, labels, n_bins=10):
+    if isinstance(n_bins, bool) \
+            or not isinstance(n_bins, (int, np.integer)) \
+            or n_bins < 1:
+        return None
+    pair = _prob_label_arrays(probs, labels)
+    if pair is None:
+        return None
+    probs, labels = pair
     edges = np.linspace(0, 1, n_bins + 1)
     total = 0.0
     for b in range(n_bins):
@@ -80,13 +113,58 @@ def ece(probs, labels, n_bins=10):
 
 
 def auc(y, p):
-    return float(roc_auc_score(y, p)) if len(np.unique(y)) > 1 \
-        else None
+    pair = _prob_label_arrays(p, y)
+    if pair is None or len(np.unique(pair[1])) < 2:
+        return None
+    return float(roc_auc_score(pair[1], pair[0]))
+
+
+def _friction_refused(fired, spread, atr):
+    """Fired signals refused by the friction gate.
+
+    Unknown spread (NaN/negative) or unknown/non-positive ATR
+    refuses: NaN comparisons are False, so a fired signal with
+    no spread measurement used to SURVIVE the friction gate
+    and count toward the hit rate."""
+    fired = np.asarray(fired, dtype=bool)
+    spread = np.asarray(spread, dtype=float)
+    atr = np.asarray(atr, dtype=float)
+    known = np.isfinite(spread) & (spread >= 0) \
+        & np.isfinite(atr) & (atr > 0)
+    ratio = np.where(known, spread / np.where(known, atr, 1.0),
+                     np.inf)
+    return fired & (~known | (ratio > 0.10))
 
 
 def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             hold_mask, label):
     Xv = X.to_numpy(dtype=float)
+    if not np.asarray(train_mask).sum() \
+            or not np.asarray(hold_mask).sum():
+        # Zero-sample side: UNMEASURED verdict, never a crash
+        # and never a fabricated 0.0 ECE / AUC.
+        verdict = evaluate_gates(
+            system=f"forecast-{label}",
+            oos={"n_holdout": int(np.asarray(hold_mask).sum()),
+                 "auc_up": None, "auc_dn": None,
+                 "horizon": HORIZON},
+            calibration={"n": int(np.asarray(hold_mask).sum()),
+                         "ece": None},
+            friction={"n_signals": 0, "n_refused": 0,
+                      "hit_rate": None},
+            stability={"chunks": [{"n": 0, "auc": None}] * 3,
+                       "pooled_auc": None})
+        print(f"[{label}] n={int(np.asarray(hold_mask).sum())} "
+              "UNMEASURED (zero train/holdout rows) "
+              f"live={verdict['live_allowed']} "
+              f"blockers={verdict['blockers']}")
+        return {"label": label,
+                "n_holdout": int(np.asarray(hold_mask).sum()),
+                "auc_up": None, "auc_dn": None, "ece_up": None,
+                "fired": 0, "fired_up": 0, "fired_dn": 0,
+                "refused": 0, "hit_rate": None,
+                "base_up": None, "base_dn": None,
+                "verdict": verdict}
     fitted = _fit_on_rows(Xv, y_up, y_dn, HORIZON, train_mask,
                           list(X.columns))
     # Gate convention: raw probs drive AUC/stability/firing
@@ -106,18 +184,23 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
     fired = np.maximum(p_up, p_dn) >= THRESHOLD
     direction_up = p_up >= p_dn
     hit = np.where(direction_up, yu, yd)
+    hit_known = np.isfinite(hit) & np.isin(hit, (0.0, 1.0))
     atr_h = atr_row[hold_mask]
     spread_h = spread_row[hold_mask]
-    refused = fired & (spread_h / np.maximum(atr_h, 1e-9) > 0.10)
+    refused = _friction_refused(fired, spread_h, atr_h)
     surviving = fired & ~refused
     chunks = []
     idx = np.flatnonzero(hold_mask)
     for part in np.array_split(np.arange(len(idx)), 3):
         a_up = auc(yu[part], p_up[part])
         a_dn = auc(yd[part], p_dn[part])
+        # The weaker direction governs: a direction with no
+        # measurable AUC makes the chunk unmeasured, never
+        # silently governed by the other direction alone.
         chunks.append({"n": len(part),
-                       "auc": min(a for a in (a_up, a_dn)
-                                  if a is not None)})
+                       "auc": min(a_up, a_dn)
+                       if a_up is not None and a_dn is not None
+                       else None})
     verdict = evaluate_gates(
         system=f"forecast-{label}",
         oos={"n_holdout": int(hold_mask.sum()),
@@ -128,10 +211,13 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
         friction={"n_signals": int(fired.sum()),
                   "n_refused": int(refused.sum()),
                   "hit_rate": float(hit[surviving].mean())
-                  if surviving.sum() else None},
+                  if surviving.sum()
+                  and hit_known[surviving].all() else None},
         stability={"chunks": chunks,
-                   "pooled_auc": min(auc(yu, p_up),
-                                     auc(yd, p_dn))})
+                   "pooled_auc": (min(auc(yu, p_up), auc(yd, p_dn))
+                                  if auc(yu, p_up) is not None
+                                  and auc(yd, p_dn) is not None
+                                  else None)})
     out = {
         "label": label, "n_holdout": int(hold_mask.sum()),
         "auc_up": auc(yu, p_up), "auc_dn": auc(yd, p_dn),
@@ -140,13 +226,17 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
         "fired_dn": int((fired & ~direction_up).sum()),
         "refused": int(refused.sum()),
         "hit_rate": float(hit[surviving].mean())
-        if surviving.sum() else None,
-        "base_up": float(yu.mean()), "base_dn": float(yd.mean()),
+        if surviving.sum() and hit_known[surviving].all()
+        else None,
+        "base_up": float(yu.mean()) if len(yu) else None,
+        "base_dn": float(yd.mean()) if len(yd) else None,
         "verdict": verdict,
     }
+    def _fmt(v):
+        return f"{v:.3f}" if v is not None else "unmeasured"
     print(f"[{label}] n={out['n_holdout']} AUC up "
-          f"{out['auc_up']:.3f} dn {out['auc_dn']:.3f} ECE "
-          f"{out['ece_up']:.3f} fired {out['fired']} "
+          f"{_fmt(out['auc_up'])} dn {_fmt(out['auc_dn'])} ECE "
+          f"{_fmt(out['ece_up'])} fired {out['fired']} "
           f"({out['fired_up']}up/{out['fired_dn']}dn) hit "
           f"{out['hit_rate']} live={verdict['live_allowed']} "
           f"blockers={verdict['blockers']}")
@@ -185,7 +275,16 @@ def main(argv: list[str] | None = None) -> int:
         print("--out must not overwrite an input CSV",
               file=sys.stderr)
         return 2
-    frames = load_frames()
+    if args.out is not None and (args.out.is_symlink()
+                                  or args.out.parent.is_symlink()):
+        print("--out is a symlink (or under a symlinked "
+              "directory) — refusing", file=sys.stderr)
+        return 2
+    try:
+        frames = load_frames()
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot load export frames: {exc}", file=sys.stderr)
+        return 2
     X = build_mtf_frame(frames)  # open-stamped stack convention
     print(f"MTF frame: {len(X)} rows {X.index.min()} .. "
           f"{X.index.max()}, {len(X.columns)} features")
@@ -207,6 +306,10 @@ def main(argv: list[str] | None = None) -> int:
     b_mask = known & (times >= A_END)
     print(f"train {train_mask.sum()} A {a_mask.sum()} "
           f"B {b_mask.sum()}")
+    if not train_mask.sum() or not b_mask.sum():
+        print("INCONCLUSIVE: zero train or zero fresh-holdout "
+              "(B) rows — the fresh gate measured nothing.")
+        return 3
     results = {}
     for hold_name, mask in (("A_gate_window", a_mask),
                             ("B_fresh", b_mask)):
@@ -220,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         X, y_up, y_dn, atr_row, spread_row,
         exp_train, b_mask, "B_expanding")
     if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(_json_safe(results), indent=2,
                                        default=str, allow_nan=False))
         print(f"wrote {args.out}")

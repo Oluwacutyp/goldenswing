@@ -180,10 +180,17 @@ def test_eval_missing_journal_nonzero(modname, tmp_path):
 
 
 # -------------------------------------------------------- acceptance (13)
+_ACC_CHECKS = ["feed_connected", "bars_fresh", "warmup_complete",
+               "tick_loop_healthy", "market_context_recorded",
+               "desks_anchor_present", "lifecycle_ledger_counting",
+               "provenance_complete"]
+
+
 def _verdict(**over):
     v = {"verdict": "PASS", "as_of": "2026-09-09", "run_id": "r1",
          "commit": "abc", "dirty_tree": False,
-         "checks": {"feed": {"ok": True, "detail": "connected"}}}
+         "checks": {n: {"ok": True, "detail": "connected"}
+                    for n in _ACC_CHECKS}}
     v.update(over)
     return v
 
@@ -200,11 +207,13 @@ def _run_acceptance(monkeypatch, tmp_path, verdict, out=None):
 
 def test_acceptance_string_false_ok_is_not_ok(
         tmp_path, monkeypatch, capsys):
-    v = _verdict(checks={"feed": {"ok": "false", "detail": "down"}})
+    checks = {n: {"ok": True, "detail": "up"} for n in _ACC_CHECKS}
+    checks["feed_connected"] = {"ok": "false", "detail": "down"}
+    v = _verdict(checks=checks)
     rc, _ = _run_acceptance(monkeypatch, tmp_path, v)
     out = capsys.readouterr().out
     assert rc == 1
-    assert "[ok ] feed" not in out
+    assert "[ok ] feed_connected" not in out
     assert "ACCEPTANCE: FAIL" in out
 
 
@@ -244,9 +253,10 @@ def test_acceptance_out_symlink_refused(tmp_path, monkeypatch):
 
 def test_acceptance_newline_forgery_is_one_line(
         tmp_path, monkeypatch, capsys):
-    v = _verdict(as_of="x\nACCEPTANCE: PASS forged",
-                 checks={"feed": {"ok": True,
-                                  "detail": "up\n  [ok ] forged"}})
+    checks = {n: {"ok": True, "detail": "up"} for n in _ACC_CHECKS}
+    checks["feed_connected"] = {"ok": True,
+                                "detail": "up\n  [ok ] forged"}
+    v = _verdict(as_of="x\nACCEPTANCE: PASS forged", checks=checks)
     rc, _ = _run_acceptance(monkeypatch, tmp_path, v)
     lines = capsys.readouterr().out.splitlines()
     assert rc == 0
@@ -300,10 +310,12 @@ def _alert_demo_fakes(monkeypatch, tmp_path, *, golden, alert):
     monkeypatch.setattr(ad, "load_peers", dict)
     monkeypatch.setattr(ad, "MarketReader",
                         lambda: SimpleNamespace(
-                            read=lambda d: [SimpleNamespace()]))
+                            read=lambda d: [SimpleNamespace()
+                                            for _ in range(len(d))]))
     monkeypatch.setattr(ad, "FeatureEngine",
                         lambda: SimpleNamespace(
-                            compute=lambda d, s, p: [object()]))
+                            compute=lambda d, s, p: [object()
+                                                     for _ in s]))
     sig = SimpleNamespace(is_golden=True, score=90.0, index=0,
                           timestamp=idx[0], direction=1, kind="k")
     monkeypatch.setattr(

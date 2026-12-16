@@ -167,31 +167,40 @@ def stats(R, label):
     _clean, _nf, _cen = _finite_rs(
         list(R.r) if len(R) and "r" in R else [])
     if not _clean:
-        print(f"{label:28s} n=0 nonfinite={_nf} censored={_cen}")
-        return
+        print(f"{label:28s} n=0 INCONCLUSIVE nonfinite={_nf} "
+              f"censored={_cen}")
+        return 0
     R = R[[_fin(v) is not None for v in R.r]]
     mid = R.time.median()
     h1, h2 = R[R.time < mid], R[R.time >= mid]
     _loss = abs(R.r[R.r < 0].sum())
     pf = (R.r[R.r > 0].sum() / _loss) if _loss else None
     pf_s = f"{pf:.2f}" if pf is not None else "n/a"
+    h1_s = f"{h1.r.mean():+.3f}" if len(h1) else "n/a"
+    h2_s = f"{h2.r.mean():+.3f}" if len(h2) else "n/a"
     print(f"{label:28s} n={len(R):4d} exp={R.r.mean():+.3f} "
           f"PF={pf_s} tot={R.r.sum():+7.1f} "
-          f"H1={h1.r.mean():+.3f} H2={h2.r.mean():+.3f} "
+          f"H1={h1_s} H2={h2_s} "
           f"nonfinite={_nf}")
+    return len(R)
 
 
-def main():
+def main() -> int:
+    total = 0
     for tf, params in (("M15", M15_PARAMS), ("M5", M5_PARAMS)):
         R = population(tf, params)
         print(f"\n=== {tf} QM checklist (1.5R floor, non-overlap) ===")
-        stats(R, "ALL touches")
+        total += stats(R, "ALL touches") or 0
         stats(R[R.wait <= params.max_retrace_bars], "current clock expiry")
         for th in (1, 2, 3, 4):
             stats(R[R.conviction >= th], f"conviction>={th}")
         stats(R[R.rej], "rejection candle")
         stats(R[~R.rej], "no rejection")
+    if not total:
+        print("INCONCLUSIVE: no QM touches on either timeframe")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -376,6 +376,10 @@ def main(argv: list[str] | None = None) -> dict:
                         tgt["return_pct"])
     print("baselines reproduce the known books (canary + shadow targets)")
 
+    if REPORT_PATH.is_symlink():
+
+        raise SystemExit(f"refusing symlinked report path: {REPORT_PATH}")
+
     REPORT_PATH.write_text(build_report(results, cfg))
     print(f"\n[written to {REPORT_PATH}]")
     return results

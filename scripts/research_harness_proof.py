@@ -16,6 +16,7 @@ shipped.  Usage: python scripts/research_harness_proof.py [export_dir]
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -63,12 +64,49 @@ def main(argv: list[str] | None = None) -> int:
         print(f"INCONCLUSIVE: M15 {len(m15)} / H4 {len(h4)} bars "
               f"below the proof floors (1000/100).")
         return 3
+    for label, frame in (("M15", m15), ("H4", h4)):
+        cols = ("open", "high", "low", "close")
+        if not all(c in frame.columns for c in cols) \
+                or not frame.index.is_monotonic_increasing \
+                or frame.index.has_duplicates:
+            print(f"INCONCLUSIVE: {label} frame is missing "
+                  "columns or its index is not strictly "
+                  "increasing — a shuffled export is lookahead.")
+            return 3
+        for col in cols:
+            values = frame[col]
+            if not values.map(
+                    lambda v: isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                    and float(v) > 0).all():
+                print(f"INCONCLUSIVE: {label} {col} carries "
+                      "non-finite/non-positive bars.")
+                return 3
+    if "spread_usd" not in m15.columns:
+        print("INCONCLUSIVE: M15 export carries no spread_usd — "
+              "friction cannot be proven from this export.")
+        return 3
+    spread = m15["spread_usd"]
+    if not spread.map(
+            lambda v: isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(float(v)) and float(v) > 0).all():
+        print("INCONCLUSIVE: spread_usd carries non-finite/"
+              "non-positive values — friction is unproven.")
+        return 3
     print(f"M15 bars={len(m15)} {m15.index[0]} -> {m15.index[-1]} "
           f"spread_usd median={m15['spread_usd'].median():.3f} "
           f"mean={m15['spread_usd'].mean():.3f}")
     print(f"H4 bars={len(h4)} {h4.index[0]} -> {h4.index[-1]}")
     assumptions = ExecutionAssumptions.gs_export()
-    ctx = EngineContext(df=m15, states=[], years=1.0, instrument="XAUUSD")
+    span_years = ((m15.index[-1] - m15.index[0]).total_seconds()
+                  / 86400.0 / 365.25)
+    if not math.isfinite(span_years) or span_years <= 0:
+        print("INCONCLUSIVE: export span is not positive.")
+        return 3
+    ctx = EngineContext(df=m15, states=[], years=span_years,
+                        instrument="XAUUSD")
 
     populations = {}
     qm = QMM15Playbook().candidates(ctx)
@@ -80,6 +118,15 @@ def main(argv: list[str] | None = None) -> int:
 
     for name, (samples, skipped) in populations.items():
         print(f"\n== {name}: samples={len(samples)} skipped={skipped}")
+        if not isinstance(skipped, int) or isinstance(skipped, bool) \
+                or skipped < 0 or len(samples) < 15:
+            # Leakage checks over an empty population pass
+            # vacuously; the proof would exit 0 having proven
+            # nothing about either playbook.
+            print(f"INCONCLUSIVE: {name} population "
+                  f"({len(samples)} samples, skipped={skipped!r}) "
+                  "is below the 15-sample walk-forward floor.")
+            return 3
         print("  all:", compute_backtest(samples, assumptions).summary())
         wf = WalkForwardEngine(assumptions).validate(
             samples, name, n_splits=3)
@@ -88,12 +135,17 @@ def main(argv: list[str] | None = None) -> int:
         print(gate.summary())
         # Leakage checks on the same split the gate used.
         split = split_temporal(samples)
-        assert_no_future_decisions(split.train, split.val_start,
-                                   label=f"{name} train")
-        assert_no_outcome_leakage(split.train, split.val_start,
-                                  label=f"{name} train")
-        assert_no_outcome_leakage(split.validation, split.oos_start,
-                                  label=f"{name} validation")
+        try:
+            assert_no_future_decisions(split.train, split.val_start,
+                                       label=f"{name} train")
+            assert_no_outcome_leakage(split.train, split.val_start,
+                                      label=f"{name} train")
+            assert_no_outcome_leakage(split.validation,
+                                      split.oos_start,
+                                      label=f"{name} validation")
+        except AssertionError as exc:
+            print(f"LEAKAGE CHECK FAILED ({name}): {exc}")
+            return 1
         print(f"  leakage checks OK (purged={split.purged} "
               f"embargoed={split.embargoed})")
 
@@ -109,16 +161,34 @@ def main(argv: list[str] | None = None) -> int:
     # Triple-barrier labeling on real bars.
     labeler = TripleBarrierLabeler()
     labeled = labeler.label_bars(m15)
+    if labeled is None or len(labeled) == 0:
+        print("INCONCLUSIVE: triple-barrier labeling produced "
+              "no labeled bars.")
+        return 3
     print("\ntriple-barrier M15:", labeler.compute_metrics(labeled).summary())
 
     # Causal SMC features + truncation proof.
     feats = smc_features(m15)
+    if feats is None or feats.shape[0] == 0 or feats.shape[1] == 0:
+        print("INCONCLUSIVE: smc_features produced no features.")
+        return 3
     idx = sorted({i for i in (100, 1000, 5000, 12000, len(m15) - 1)
                   if 0 <= i < len(m15)})
-    checked = assert_causal(smc_features, m15, idx)
+    try:
+        checked = assert_causal(smc_features, m15, idx)
+    except AssertionError as exc:
+        print(f"CAUSALITY CHECK FAILED: {exc}")
+        return 1
+    if not checked:
+        print("INCONCLUSIVE: causality checked at zero bars.")
+        return 3
     print(f"smc_features: {feats.shape[0]}x{feats.shape[1]} "
           f"causality truncation-invariant at bars {checked}")
-    print("feature means:\n", feats.mean(numeric_only=True).round(4).to_string())
+    means = feats.mean(numeric_only=True)
+    means = means[[math.isfinite(float(v)) for v in means]]
+    print("feature means (finite only):\n",
+          means.round(4).to_string() if len(means)
+          else "  (no finite feature means)")
     return 0
 
 

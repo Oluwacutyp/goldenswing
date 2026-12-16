@@ -187,8 +187,11 @@ def main():
                 res[v].append(r); busy[v]=exit_t
         out[shape]={v:summ(res[v]) for v in variants}
         out[shape]["_setups"]=len(rows)
-        print(shape,json.dumps(out[shape]),flush=True)
-    dest=Path("/home/hatch/workspace/gs-indicators-verify"); dest.mkdir(parents=True,exist_ok=True)
-    (dest/"indicators.json").write_text(json.dumps(out,indent=2,default=str))
+        print(shape,json.dumps(out[shape], allow_nan=False),flush=True)
+    dest=Path("/home/hatch/workspace/gs-indicators-verify")
+    if dest.is_symlink():
+        raise SystemExit(f"refusing symlinked dest dir: {dest}")
+    dest.mkdir(parents=True,exist_ok=True)
+    (dest/"indicators.json").write_text(json.dumps(out,indent=2,default=str, allow_nan=False))
 
 if __name__=="__main__": main()

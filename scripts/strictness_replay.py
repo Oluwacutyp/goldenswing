@@ -252,7 +252,7 @@ def bos_variants(raw, months):
                         summ["all"].get("n", 0) / months, 1),
                 }
             out[tf][variant] = cell
-            print(tf, variant, json.dumps(cell), flush=True)
+            print(tf, variant, json.dumps(cell, allow_nan=False), flush=True)
     return out
 
 
@@ -260,6 +260,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.out and (Path(args.out).is_symlink()
+                     or Path(args.out).is_dir()):
+        # Refuse before compute: write_text would follow the link
+        # and overwrite the victim after a long measurement.
+        print(f"--out {args.out} is a symlink/directory — refusing")
+        return 2
     raw = {tf: obd.load(tf)
            for tf in ("M5", "M15", "H1", "H4", "D1")}
     span_days = (raw["M15"]["time"].iloc[-1]
@@ -275,7 +281,7 @@ def main() -> int:
     }
     if args.out:
         Path(args.out).write_text(json.dumps(result, indent=1,
-                                             default=str))
+                                             default=str, allow_nan=False))
         print("wrote", args.out)
     return 0
 

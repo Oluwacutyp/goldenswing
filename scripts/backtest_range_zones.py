@@ -120,7 +120,18 @@ def main(argv=None) -> int:
         # success.  Refuse before mkdir/load.
         print("--max-bars must be positive", file=sys.stderr)
         return 2
+    if args.out is not None and not str(args.out).strip():
+        print("--out must not be empty", file=sys.stderr)
+        return 2
     out = Path(args.out) if args.out else Path("data/reports/range_zones_bt")
+    # Same stale-state shape _out_refusal guards in the full
+    # engine: a reused --out seeded zones.db with the previous
+    # run's zones and counted them as this run's; a symlinked
+    # --out wrote through to its target.
+    refusal = bt_full._out_refusal(out)
+    if refusal is not None:
+        print(refusal + " — refusing", file=sys.stderr)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
 
@@ -129,12 +140,16 @@ def main(argv=None) -> int:
         print(f"missing backtest data: {missing}", file=sys.stderr)
         return 2
 
-    h1 = bt_full._with_feed_cols(bt_full._load_csv(
-        bt_full.DATA_DIR / "OANDA_XAU_USD_H1_20241001_20261012.csv"))
-    m15 = bt_full._with_feed_cols(bt_full._load_csv(
-        bt_full.DATA_DIR / "OANDA_XAU_USD_M15_20241001_20261012.csv"))
-    m5 = bt_full._with_feed_cols(bt_full._load_csv(
-        bt_full.DATA_DIR / "OANDA_XAU_USD_M5_20260401_20261012.csv"))
+    try:
+        h1 = bt_full._with_feed_cols(bt_full._load_csv(
+            bt_full.DATA_DIR / "OANDA_XAU_USD_H1_20241001_20261012.csv"))
+        m15 = bt_full._with_feed_cols(bt_full._load_csv(
+            bt_full.DATA_DIR / "OANDA_XAU_USD_M15_20241001_20261012.csv"))
+        m5 = bt_full._with_feed_cols(bt_full._load_csv(
+            bt_full.DATA_DIR / "OANDA_XAU_USD_M5_20260401_20261012.csv"))
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"corrupt backtest data: {exc}", file=sys.stderr)
+        return 2
     frames = {
         "H1": h1,
         "H4": bt_full._resample(h1, "H4"),
@@ -233,7 +248,11 @@ def main(argv=None) -> int:
     playbooks = [RangeSweepReclaimPlaybook(), RangeQMPlaybook(),
                  RangeMeanReversionPlaybook(),
                  RangeCompressionBreakoutPlaybook()]
-    ctx = EngineContext(df=h1.iloc[:n_h1], states=[], years=2.0)
+    walked_years = max(
+        (h1.index[n_h1 - 1] - h1.index[0]).total_seconds()
+        / 86400.0 / 365.25, 1e-9) if n_h1 else 1e-9
+    ctx = EngineContext(df=h1.iloc[:n_h1], states=[],
+                        years=walked_years)
     per_pb: dict[str, dict] = {}
     all_rs: list[float] = []
     exit_reasons: Counter = Counter()
@@ -248,18 +267,22 @@ def main(argv=None) -> int:
             oc = c.outcome
             if oc is None:
                 continue
-            rs.append(float(oc.r_net))
-            all_rs.append(float(oc.r_net))
+            rs.append(oc.r_net)
+            all_rs.append(oc.r_net)
             exit_reasons[str(oc.exit_reason)] += 1
             partials += 1 if getattr(oc, "partial_taken", False) else 0
-            hold_bars.append(int(oc.hold_bars))
+            if isinstance(oc.hold_bars, (int, float)) \
+                    and not isinstance(oc.hold_bars, bool) \
+                    and math.isfinite(oc.hold_bars) \
+                    and oc.hold_bars >= 0:
+                hold_bars.append(int(oc.hold_bars))
             # Live gate 0b: range playbooks fire ONLY when the
             # hierarchy verdict regime == "range".  candidates()
             # does not apply that gate, so split raw vs gated here.
             j = int(getattr(getattr(oc, "signal", None), "index", -1))
             if 0 <= j < len(regime_by_bar) \
                     and regime_by_bar[j] == "range":
-                gated_rs.append(float(oc.r_net))
+                gated_rs.append(oc.r_net)
         per_pb[pb.name] = {
             "signals": len(cands), "fills": len(rs),
             **_r_stats(rs),
@@ -384,7 +407,8 @@ def main(argv=None) -> int:
           flush=True)
 
     report = {
-        "window": {"start": str(h1.index[0]), "end": str(h1.index[-1]),
+        "window": {"start": str(h1.index[0]),
+                   "end": str(h1.index[n_h1 - 1]) if n_h1 else None,
                    "h1_bars_walked": n_h1,
                    "h4_bars": len(frames["H4"]),
                    "d1_bars": len(frames["D1"]),
@@ -446,6 +470,10 @@ def main(argv=None) -> int:
     print(json.dumps(report, indent=2, default=str,
                      allow_nan=False)[:4000], flush=True)
     print(f"report: {out / 'results.json'}", flush=True)
+    if n_h1 and regime_counts.get("evaluate_error", 0) >= n_h1:
+        print("INCONCLUSIVE: evaluate_hierarchy errored on "
+              "every walked bar — no regime was measured.")
+        return 3
     return 0
 
 

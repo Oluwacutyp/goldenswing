@@ -474,7 +474,9 @@ def test_range_promotion_report_real_module(tmp_path, capsys):
     journal.write_text("")
     out_json = tmp_path / "out.json"
     rc = rpr.main([str(journal), "--json", str(out_json)])
-    assert rc == 0
+    # Zero candidates evaluated is INCONCLUSIVE (rc3), not a
+    # successful evaluation (scripts5a); the JSON still lands.
+    assert rc == 3
     assert "insufficient_data" in capsys.readouterr().out
     snapshot = json.loads(out_json.read_text())
     assert snapshot["routes"]

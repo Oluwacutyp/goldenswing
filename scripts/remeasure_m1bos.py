@@ -31,11 +31,21 @@ TFS = ("M1", "M5", "M15", "H1", "H4", "D1")
 
 
 def summarize(rs):
-    rs = [float(r) for r in rs if math.isfinite(float(r))]
+    # Non-finite/junk R used to be silently dropped: n shrank and
+    # the wire rule could pass on a censored sample.
+    clean, invalid = [], 0
+    for r in rs:
+        if isinstance(r, bool) or not isinstance(r, (int, float)) \
+                or not math.isfinite(float(r)):
+            invalid += 1
+        else:
+            clean.append(float(r))
+    rs = clean
     n = len(rs)
     if not n:
         return {"n": 0, "exp": None, "pf": None, "half1": None,
-                "half2": None, "win": None, "wire": False}
+                "half2": None, "win": None, "wire": False,
+                "invalid": invalid}
     half = n // 2
     h1 = sum(rs[:half]) / half if half else None
     h2 = sum(rs[half:]) / (n - half)
@@ -49,7 +59,8 @@ def summarize(rs):
         "half2": round(h2, 4),
         "win": round(sum(r > 0 for r in rs) / n, 3),
         "wire": bool(exp > 0 and h1 is not None and h1 > 0
-                     and h2 > 0 and n >= 30),
+                     and h2 > 0 and n >= 30 and not invalid),
+        "invalid": invalid,
     }
 
 
@@ -65,7 +76,29 @@ def load_frames(export_dir):
         # the export repeats month-boundary bars verbatim;
         # exact duplicates only, divergent prints stay (and
         # _norm then refuses the frame, honestly)
-        frames[tf] = df.drop_duplicates().reset_index(drop=True)
+        df = df.drop_duplicates().reset_index(drop=True)
+        # Corrupt bars must refuse here, not flow into candidates:
+        # NaN OHLC, impossible prints, duplicate/divergent times,
+        # or unsorted time all fabricate the remeasure.
+        if not len(df):
+            raise ValueError(f"{tf}: empty frame in {hits[-1]}")
+        if df["time"].isna().any() \
+                or df["time"].duplicated().any() \
+                or not df["time"].is_monotonic_increasing:
+            raise ValueError(
+                f"{tf}: times not strictly increasing in {hits[-1]}")
+        for col in ("open", "high", "low", "close"):
+            vals = pd.to_numeric(df[col], errors="coerce")
+            if vals.isna().any() \
+                    or not vals.map(math.isfinite).all() \
+                    or (vals <= 0).any():
+                raise ValueError(
+                    f"{tf}: corrupt {col} in {hits[-1]}")
+        if (df["high"] < df["low"]).any() \
+                or (df["close"] > df["high"]).any() \
+                or (df["close"] < df["low"]).any():
+            raise ValueError(f"{tf}: impossible OHLC in {hits[-1]}")
+        frames[tf] = df
     return frames
 
 
@@ -99,22 +132,46 @@ def measure(spec, frames, trigger=None):
     return out
 
 
-def main(argv):
-    frames = load_frames(argv[1])
+def main(argv) -> int:
+    if len(argv) < 2 or argv[1].startswith("-"):
+        print("usage: remeasure_m1bos.py <export_dir> "
+              "[--trigger=KIND] [name ...]", file=sys.stderr)
+        return 2
     trigger = None
     rest = argv[2:]
     if rest and rest[0].startswith("--trigger="):
         trigger = rest[0].split("=", 1)[1]
+        if not trigger or not all(
+                c.isalnum() or c == "_" for c in trigger):
+            print(f"junk --trigger={trigger!r}", file=sys.stderr)
+            return 2
         rest = rest[1:]
     want = set(rest)
+    eligible = {spec.name for spec in PLAYBOOK_REGISTRY
+                if getattr(spec.playbook_class, "trigger_kind", "")
+                == "m1_bos"}
+    unknown = want - eligible
+    if unknown:
+        # Unknown names used to print nothing and exit 0.
+        print(f"not m1_bos earners: {sorted(unknown)}",
+              file=sys.stderr)
+        return 2
+    frames = load_frames(argv[1])
+    measured = 0
     for spec in PLAYBOOK_REGISTRY:
-        if getattr(spec.playbook_class, "trigger_kind", "") \
-                != "m1_bos":
+        if spec.name not in eligible:
             continue
         if want and spec.name not in want:
             continue
-        print(json.dumps(measure(spec, frames, trigger)), flush=True)
+        print(json.dumps(measure(spec, frames, trigger),
+                         allow_nan=False), flush=True)
+        measured += 1
+    if not measured:
+        print("INCONCLUSIVE: no m1_bos earners measured",
+              file=sys.stderr)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    raise SystemExit(main(sys.argv))

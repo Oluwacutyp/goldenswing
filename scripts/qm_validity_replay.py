@@ -165,6 +165,8 @@ def main():
             result[f"{tf}_{label}"] = s
             print(tf, label, json.dumps(s, allow_nan=False), flush=True)
     out = Path.home() / "workspace/gs-qm-validity-verify"
+    if out.is_symlink() or (out / "replay.json").is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {out}")
     out.mkdir(parents=True, exist_ok=True)
     (out / "replay.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     print("wrote", out / "replay.json")

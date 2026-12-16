@@ -12,8 +12,11 @@ from goldenswing.backtest.data import load_gold_h1
 from goldenswing.experiments import imbalance as I
 
 
-def main() -> None:
+def main() -> int:
     df = load_gold_h1()
+    if not len(df):
+        print("INCONCLUSIVE: 0 bars — no imbalance measurement")
+        return 3
     print(f"bars: {len(df)}  {df.index[0]} -> {df.index[-1]}")
     gaps = I.detect_gaps(df)
     bull = sum(1 for g in gaps if g.direction == 1)
@@ -23,10 +26,12 @@ def main() -> None:
     print("\n== 1. MAGNET: revisit (fill) rate ==")
     mag = I.magnet_stats(lives)
     for k, (hit, n, r) in mag.items():
-        print(f"  {k:22s} {hit:5d}/{n:<5d}  {r:.3f}")
+        print(f"  {k:22s} {hit:5d}/{n:<5d}  "
+              f"{r:.3f}" if n else f"  {k:22s} 0/0  n/a")
     print("  -- placebo (random zones, same sizes) --")
     for k, (hit, n, r) in I.placebo_stats(df, gaps).items():
-        print(f"  {k:22s} {hit:5d}/{n:<5d}  {r:.3f}")
+        print(f"  {k:22s} {hit:5d}/{n:<5d}  "
+              f"{r:.3f}" if n else f"  {k:22s} 0/0  n/a")
     kinds = {}
     for lf in lives:
         if lf.end_kind:
@@ -55,5 +60,8 @@ def main() -> None:
         print(f"  {k:8s} n={b['n']:4d}  hold_rate={b['hold_rate']:.3f}")
 
 
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

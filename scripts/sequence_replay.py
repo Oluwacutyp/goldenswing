@@ -5,6 +5,7 @@ Spread $0.24, stop-first, unified 1.5R exits, non-overlap headline.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -45,6 +46,8 @@ def cell(m15, triggers):
 
 
 def main():
+    # argv used to be ignored: --help/junk started a full replay.
+    argparse.ArgumentParser(description=__doc__).parse_args()
     m15, m5, h1, h4, d1 = (load(t) for t in
                            ("M15", "M5", "H1", "H4", "D1"))
     ctx = build_context(m15, m5, h1, h4)
@@ -92,7 +95,7 @@ def main():
                               ablate="no_confirm_struct",
                               entry_mode="displacement")
     out["mm2"]["displacement_no_confirm_struct"] = cell(m15, ts)
-    print(json.dumps(out, indent=1, default=str))
+    print(json.dumps(out, indent=1, default=str, allow_nan=False))
 
 
 if __name__ == "__main__":

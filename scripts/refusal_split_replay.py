@@ -109,8 +109,10 @@ def main() -> int:
                     "the seed's own effect is separated from the "
                     "reader's)")
     args = ap.parse_args()
-    if args.days <= 0 or args.frame_bars < 200:
-        print("error: --days must be > 0 and --frame-bars >= 200 "
+    if args.days <= 0 or args.days > 3660 \
+            or args.frame_bars < 200 or args.frame_bars > 20000:
+        print("error: --days in (0, 3660] and --frame-bars "
+              "in [200, 20000] "
               "(EMA200 warmup floor); refusing before any wipe",
               flush=True)
         return 2
@@ -530,8 +532,10 @@ def main() -> int:
     }
     print("\nCOUNTS:")
     print(json.dumps({k: v for k, v in out.items()
-                      if k != "exemplars"}, indent=2))
+                      if k != "exemplars"}, indent=2, allow_nan=False))
     fout = tmp / "refusal_split_counts.json"
+    if fout.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {fout}")
     fout.write_text(json.dumps(out, indent=2, allow_nan=False))
     print(f"wrote {fout}")
     # Alert discipline (slice 6): every alert the engine sent,
@@ -539,6 +543,8 @@ def main() -> int:
     # journal's takes (one alert per take, naming TAKE; none
     # for an abstain / refusal).
     afout = tmp / "alerts.json"
+    if afout.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {afout}")
     afout.write_text(json.dumps(sent_alerts, indent=2, allow_nan=False))
     print(f"wrote {afout} ({len(sent_alerts)} alerts)")
     return 0

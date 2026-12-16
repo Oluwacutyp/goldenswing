@@ -141,5 +141,9 @@ def main():
           "dirs":{str(k):int(v) for k,v in pd.Series([d for _,d,_,_ in rows]).value_counts().items()} if rows else {},
         }
         print(name,results[name],flush=True)
+    if Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
+    if Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").is_symlink() or Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
     Path("/home/hatch/workspace/gs-qmlevels-verify/qmlevels_hier.json").write_text(json.dumps(results,indent=1, allow_nan=False))
 if __name__=="__main__": main()

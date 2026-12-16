@@ -218,8 +218,9 @@ def main():
                     break
         out[spec.name] = {k: summ(v) for k, v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
-    Path("/home/hatch/workspace/gs-weakest-verify/variants.json") \
-        .write_text(json.dumps(out, indent=2, allow_nan=False))
+    if Path("/home/hatch/workspace/gs-weakest-verify/variants.json").is_symlink() or Path("/home/hatch/workspace/gs-weakest-verify/variants.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
+    Path("/home/hatch/workspace/gs-weakest-verify/variants.json").write_text(json.dumps(out, indent=2, allow_nan=False))
 
 
 
@@ -267,8 +268,9 @@ def main_multitf():
             out[f"{spec.name}@{tf}"] = summ(rs)
             print(tf, spec.name, json.dumps(out[f"{spec.name}@{tf}"], allow_nan=False),
                   flush=True)
-    Path("/home/hatch/workspace/gs-weakest-verify/multitf.json") \
-        .write_text(json.dumps(out, indent=2, allow_nan=False))
+    if Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").is_symlink() or Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").parent.is_symlink():
+        raise SystemExit("refusing symlinked report path")
+    Path("/home/hatch/workspace/gs-weakest-verify/multitf.json").write_text(json.dumps(out, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

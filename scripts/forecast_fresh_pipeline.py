@@ -34,9 +34,21 @@ def load_frames(export: Path) -> dict:
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
         matches = sorted(export.glob(f"mt5-{tf}-*.csv"))
         if not matches:
-            raise SystemExit(f"no mt5-{tf}-*.csv in {export}")
-        df = pd.read_csv(matches[-1], parse_dates=["time"])
-        df = df.drop_duplicates(subset="time").set_index("time")
+            raise ValueError(f"no mt5-{tf}-*.csv in {export}")
+        if len(matches) > 1:
+            # Lexicographic-last silently measured whichever
+            # export/backup sorted last — a stale window read
+            # as the fresh one.
+            raise ValueError(
+                f"ambiguous {tf} export in {export}: "
+                f"{[m.name for m in matches]}")
+        df = pd.read_csv(matches[0], parse_dates=["time"])
+        if df.empty or df["time"].isna().any():
+            raise ValueError(f"{matches[0].name}: empty/NaT bars")
+        if df["time"].duplicated().any():
+            raise ValueError(
+                f"{matches[0].name}: duplicate timestamps")
+        df = df.set_index("time")
         df.index = pd.DatetimeIndex(df.index)
         if df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
@@ -72,7 +84,15 @@ def main(argv: list[str] | None = None) -> int:
             print("--out must not overwrite an input CSV",
                   file=sys.stderr)
             return 2
-    result = evaluate_frames(load_frames(args.export))
+        if args.out.is_symlink() or args.out.parent.is_symlink():
+            print("--out is a symlink (or under a symlinked "
+                  "directory) — refusing", file=sys.stderr)
+            return 2
+    try:
+        result = evaluate_frames(load_frames(args.export))
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"cannot evaluate export: {exc}", file=sys.stderr)
+        return 2
     for name, v in result["variants"].items():
         print(f"[{name}] n={v['n_scored']} abstained="
               f"{v['abstained']} AUC up {v['auc_up']} dn "
@@ -82,7 +102,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"blocks={result['blocks_evaluated']} "
           f"live_allowed={result['live_allowed']} "
           f"live_variant={result['live_variant']}")
+    if not result.get("blocks_evaluated"):
+        print("INCONCLUSIVE: zero fresh blocks evaluated — "
+              "nothing was measured.")
+        return 3
     if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(_json_safe(result), indent=2,
                                        default=str, allow_nan=False))
         print(f"wrote {args.out}")

@@ -22,6 +22,11 @@ def main() -> int:
     ap.add_argument("csv", nargs="+")
     ap.add_argument("--json", default=None)
     args = ap.parse_args()
+    if args.json and (Path(args.json).is_symlink()
+                      or Path(args.json).is_dir()):
+        print(f"--json {args.json} is a symlink/directory — "
+              f"refusing", file=sys.stderr)
+        return 2
     results = []
     for path in args.csv:
         r = crosscheck(load_bars(path))
@@ -52,7 +57,8 @@ def main() -> int:
               f"gs_setups={ob['gs_retested_setups']} "
               f"gs_in_ref={ob['gs_ob_in_reference_same_direction']}")
     if args.json:
-        Path(args.json).write_text(json.dumps(results, indent=1))
+        Path(args.json).write_text(
+            json.dumps(results, indent=1, allow_nan=False))
         print(f"\nwrote {args.json}")
     return 0
 

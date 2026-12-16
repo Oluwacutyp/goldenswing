@@ -7,6 +7,7 @@ experiments/OTE_ENTRY.md.
 """
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -15,15 +16,62 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.experiments.ote_entry import FIB_LEVELS, run_ote
 
 
+def _fin(x):
+    """Finite float or None; bool/str/None never coerced."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _count(x):
+    v = _fin(x)
+    return int(v) if v is not None and v >= 0 and v == int(v) else None
+
+
+def _pf(pf) -> str:
+    """PF cell: no-losses is n/a (undefined), never 'inf'."""
+    if pf == float("inf"):
+        return "n/a(no losses)"
+    v = _fin(pf)
+    return f"{v:.2f}" if v is not None and v >= 0 else "invalid"
+
+
+def _row_guard(name, n, vals, pf=None):
+    """Zero sample is INCONCLUSIVE and corrupt metrics are invalid;
+    neither may print a fabricated 0.000 expectancy / 0.00 PF."""
+    if n is None or any(v is None for v in vals) or (
+            pf is not None and _pf(pf) == "invalid"):
+        return f"| {name} | invalid |"
+    if n == 0:
+        return f"| {name} | 0 | INCONCLUSIVE (no sample) |"
+    return None
+
+
+
 def _fmt_book(name, book):
+    guard = _row_guard(name, _count(book.get("trades")),
+                       [_fin(book.get(k)) for k in ("win_rate", "avg_r", "return_pct", "max_dd_pct", "sharpe")],
+                       pf=book.get("pf"))
+    if guard:
+        return guard
     return (f"| {name} | {book['trades']} | {book['win_rate']:.1f} | "
-            f"{book['pf']:.2f} | {book['avg_r']:+.3f} | "
+            f"{_pf(book['pf'])} | {book['avg_r']:+.3f} | "
             f"{book['return_pct']:+.2f}% | {book['max_dd_pct']:.2f}% | "
             f"{book['sharpe']:.2f} |")
 
 
+
 def _fmt_shadow(name, s):
-    return (f"| {name} | {s['n']} | {s['win_rate']:.1f} | {s['pf']:.2f} | "
+    guard = _row_guard(name, _count(s.get("n")),
+                       [_fin(s.get(k)) for k in ("win_rate", "avg_r")],
+                       pf=s.get("pf"))
+    if guard:
+        return guard
+    return (f"| {name} | {s['n']} | {s['win_rate']:.1f} | {_pf(s['pf'])} | "
             f"{s['avg_r']:+.3f} |")
 
 
@@ -33,10 +81,14 @@ def _halves(name, outcomes, mid_bar, years_half):
     h2 = [o for o in outcomes if o.signal.index >= mid_bar]
     b1 = book_metrics(build_book(h1, 60.0), years_half)
     b2 = book_metrics(build_book(h2, 60.0), years_half)
-    return (f"| {name} H1 | {b1['trades']} | {b1['return_pct']:+.2f}% | "
-            f"{b1['pf']:.2f} |\n"
-            f"| {name} H2 | {b2['trades']} | {b2['return_pct']:+.2f}% | "
-            f"{b2['pf']:.2f} |")
+    def _half(label, b):
+        guard = _row_guard(label, _count(b.get("trades")),
+                           [_fin(b.get("return_pct"))], pf=b.get("pf"))
+        if guard:
+            return guard
+        return (f"| {label} | {b['trades']} | "
+                f"{b['return_pct']:+.2f}% | {_pf(b['pf'])} |")
+    return _half(f"{name} H1", b1) + "\n" + _half(f"{name} H2", b2)
 
 
 def main() -> None:
@@ -157,6 +209,8 @@ def main() -> None:
       "do not model; this tests the OTE entry mechanic alone.")
 
     out = Path(__file__).resolve().parents[1] / "experiments" / "OTE_ENTRY.md"
+    if out.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text("\n".join(lines) + "\n")
     print(f"wrote {out}")
     print()

@@ -1,27 +1,58 @@
 """Run the QQQ opening-range breakout + retest experiment on both grids."""
 from __future__ import annotations
 
+import math
 import sys
+from pathlib import Path
 
-sys.path.insert(0, ".")
+# Repo root, never cwd: "." let the operator's directory shadow
+# the goldenswing package.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.experiments.opening_range import run_experiment
 
 
+def _fin(x):
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _row(name: str, v: dict) -> str:
+    n = _fin(v.get("trades"))
+    vals = [_fin(v.get(k)) for k in
+            ("win_rate", "avg_r", "return_pct", "max_dd_pct",
+             "sharpe", "avg_hold")]
+    pf = v.get("pf")
+    pf_s = "n/a(no losses)" if pf == float("inf") else (
+        f"{_fin(pf):5.2f}" if _fin(pf) is not None and _fin(pf) >= 0
+        else "invalid")
+    if n is None or n < 0 or n != int(n) or any(
+            x is None for x in vals) or pf_s == "invalid":
+        return f"{name:34s} invalid"
+    if n == 0:
+        return f"{name:34s} n=0 INCONCLUSIVE (no sample)"
     return (f"{name:34s} n={v['trades']:3d} "
-            f"win={v['win_rate']:5.1f}% pf={v['pf']:5.2f} "
+            f"win={v['win_rate']:5.1f}% pf={pf_s} "
             f"avgR={v['avg_r']:+.3f} ret={v['return_pct']:+7.2f}% "
             f"dd={v['max_dd_pct']:5.2f}% shr={v['sharpe']:+.2f} "
             f"hold={v['avg_hold']:4.1f}b")
 
 
-def main() -> None:
+def main() -> int:
+    failed = []
     for grid in ("5m", "1m"):
         try:
             r = run_experiment(grid=grid)
         except RuntimeError as e:
-            print(f"[{grid}] {e}")
+            # A failed grid used to be skipped and the run still
+            # exited 0 — a half-measurement read as success.
+            print(f"[{grid}] FAILED: {e}")
+            failed.append(grid)
             continue
         print(f"\n=== QQQ opening-range, grid={grid} ===")
         print(f"bars={r.bars}  {r.start} -> {r.end}")
@@ -30,7 +61,11 @@ def main() -> None:
               f"gated={r.n_gated} bias_blocked={r.n_bias_blocked}")
         for name in sorted(r.variants):
             print(_row(name, r.variants[name]))
+    if failed:
+        print(f"INCOMPLETE: grid(s) {failed} failed")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

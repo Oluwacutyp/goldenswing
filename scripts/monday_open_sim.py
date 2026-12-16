@@ -42,8 +42,13 @@ def main() -> int:
             fails.append(f"calendar {stamp}: {got} != {want}")
     # Feed health across the weekend gap.
     h = HealthMonitor()
-    h.note_tick(_dt("2026-12-11T21:59")) if hasattr(
-        h, "note_tick") else None
+    if not hasattr(h, "note_tick"):
+        # Silently skipping used to let the sim PASS without the
+        # weekend-gap evidence it claims to check.
+        fails.append("HealthMonitor.note_tick missing — "
+                     "weekend-gap check not exercised")
+    else:
+        h.note_tick(_dt("2026-12-11T21:59"))
     state = h.tick_state(_dt("2026-12-13T23:01"))
     if state == "stale":
         fails.append("Sunday open +60s reads stale (false breach)")
@@ -95,6 +100,12 @@ def main() -> int:
     since = seconds_since_market_open(_dt("2026-12-13T23:01"))
     print(f"registry {len(PLAYBOOK_NAMES)} playbooks; "
           f"since_open@23:01Z={since}")
+    if not PLAYBOOK_NAMES:
+        fails.append("playbook registry is empty — PASS on zero "
+                     "evidence")
+    if since != 60:
+        fails.append(f"seconds_since_market_open@23:01Z={since} "
+                     f"!= 60")
     if fails:
         print("MONDAY-OPEN SIM FAIL:")
         for f in fails:

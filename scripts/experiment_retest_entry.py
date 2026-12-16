@@ -11,6 +11,7 @@ PF 1.41) are quoted from their committed reports rather than re-run.
 """
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -27,15 +28,63 @@ from goldenswing.experiments.retest_entry import (ENTRY_EDGE, ENTRY_MID,
 from goldenswing.features.engine import read_and_featurize
 
 
+def _fin(x):
+    """Finite float or None; bool/str/None never coerced."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _count(x):
+    v = _fin(x)
+    return int(v) if v is not None and v >= 0 and v == int(v) else None
+
+
+def _pf(pf) -> str:
+    """PF cell: no-losses is n/a (undefined), never 'inf'."""
+    if pf == float("inf"):
+        return "n/a(no losses)"
+    v = _fin(pf)
+    return f"{v:.2f}" if v is not None and v >= 0 else "invalid"
+
+
+def _row_guard(name, n, vals, pf=None):
+    """Zero sample is INCONCLUSIVE and corrupt metrics are invalid;
+    neither may print a fabricated 0.000 expectancy / 0.00 PF."""
+    if n is None or any(v is None for v in vals) or (
+            pf is not None and _pf(pf) == "invalid"):
+        return f"| {name} | invalid |"
+    if n == 0:
+        return f"| {name} | 0 | INCONCLUSIVE (no sample) |"
+    return None
+
+
+
 def _fmt_book(name, book):
+    guard = _row_guard(name, _count(book.get("trades")),
+                       [_fin(book.get(k)) for k in ("win_rate", "avg_r", "return_pct", "max_dd_pct", "sharpe", "avg_hold")],
+                       pf=book.get("pf"))
+    if guard:
+        return guard
     return (f"| {name} | {book['trades']} | {book['win_rate']:.1f} | "
-            f"{book['pf']:.2f} | {book['avg_r']:+.3f} | "
+            f"{_pf(book['pf'])} | {book['avg_r']:+.3f} | "
             f"{book['return_pct']:+.2f}% | {book['max_dd_pct']:.2f}% | "
-            f"{book['sharpe']:.2f} | {book['avg_hold']:.1f} |")
+            f"{book['sharpe']:.2f} |"
+            + (f" {book['avg_hold']:.1f} |" if True else ""))
+
 
 
 def _fmt_shadow(name, s):
-    return (f"| {name} | {s['n']} | {s['win_rate']:.1f} | {s['pf']:.2f} | "
+    guard = _row_guard(name, _count(s.get("n")),
+                       [_fin(s.get(k)) for k in ("win_rate", "avg_r")],
+                       pf=s.get("pf"))
+    if guard:
+        return guard
+    return (f"| {name} | {s['n']} | {s['win_rate']:.1f} | {_pf(s['pf'])} | "
             f"{s['avg_r']:+.3f} |")
 
 
@@ -175,6 +224,8 @@ def main() -> None:
     out_path = (Path(__file__).resolve().parents[1] / "experiments"
                 / "RETEST_ENTRY.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {out_path}")
     out_path.write_text("\n".join(lines))
     print(f"wrote {out_path}")
 

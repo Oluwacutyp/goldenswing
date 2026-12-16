@@ -53,22 +53,78 @@ def _one_line(value) -> str:
     return " ".join(str(value).splitlines()).strip()
 
 
+def _nesting_depth(line: str) -> int:
+    depth = peak = 0
+    in_string = escaped = False
+    for ch in line:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            peak = max(peak, depth)
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+    return peak
+
+
 def _read_journal_stream(path) -> tuple[list[dict], int]:
     """Stream the journal line by line (never whole-file): torn
-    or oversized lines are counted malformed, never fatal."""
+    or oversized lines are counted malformed, never fatal.
+    Strict JSON only — NaN/Infinity constants, duplicate keys
+    (last-wins could erase a judgment's type) and absurd ints
+    are malformed, never graded."""
+    def reject_constant(token):
+        raise ValueError(token)
+
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(key)
+            obj[key] = value
+        return obj
+
+    def bounded_int(token):
+        if len(token.lstrip("-")) > 18:
+            raise ValueError("int too large")
+        return int(token)
+
     records: list[dict] = []
     malformed = 0
     with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
+        while True:
+            # Bounded read: a single torn line must not be loaded
+            # whole before its size is judged.
+            line = fh.readline(1_000_001)
+            if not line:
+                break
             if len(line) > 1_000_000:
                 malformed += 1
+                while line and not line.endswith("\n"):
+                    line = fh.readline(1_000_001)
                 continue
             line = line.strip()
             if not line:
                 continue
+            if _nesting_depth(line) > 100:
+                # Deeply nested JSON recurses the evaluator /
+                # renderer; a journal record is never 100 deep.
+                malformed += 1
+                continue
             try:
-                row = json.loads(line)
-            except ValueError:
+                row = json.loads(line,
+                                 parse_constant=reject_constant,
+                                 object_pairs_hook=no_duplicates,
+                                 parse_int=bounded_int)
+            except (ValueError, RecursionError):
                 malformed += 1
                 continue
             if isinstance(row, dict):
@@ -142,6 +198,41 @@ def _pct(value) -> str:
     return f"{v:.0%}"
 
 
+def _honest_verdict(row, take, abstain) -> tuple[str, str]:
+    """A verdict is derived, never trusted from the snapshot:
+    ready/not_ready require both arms at the paired floor, and
+    ready additionally requires the discrimination reads to
+    actually point the right way.  Anything else is unknown —
+    a forged or corrupt snapshot must not print "ready" over
+    zero paired outcomes."""
+    verdict = row.get("verdict")
+    reason = _one_line(row.get("verdict_reason") or "unknown")
+    if verdict not in ("ready", "not_ready", "insufficient_data"):
+        return "unknown", "unknown"
+    if verdict == "insufficient_data":
+        return verdict, reason
+    take_n, abstain_n = _count(take.get("paired")), \
+        _count(abstain.get("paired"))
+    if take_n is None or abstain_n is None \
+            or take_n < MIN_PAIRED_PER_ARM \
+            or abstain_n < MIN_PAIRED_PER_ARM:
+        return "unknown", ("verdict inconsistent with paired "
+                           "counts; no verdict is stated")
+    if verdict == "ready":
+        take_med = _finite(take.get("median_r"))
+        abstain_med = _finite(abstain.get("median_r"))
+        take_hit = _finite(take.get("hit_rate"))
+        abstain_hit = _finite(abstain.get("hit_rate"))
+        if None in (take_med, abstain_med, take_hit, abstain_hit) \
+                or take_med < 0 or abstain_med > take_med \
+                or abstain_hit > take_hit \
+                or not 0.0 <= take_hit <= 1.0 \
+                or not 0.0 <= abstain_hit <= 1.0:
+            return "unknown", ("ready verdict inconsistent with "
+                               "its own arms; no verdict stated")
+    return verdict, reason
+
+
 def render(snapshot: dict, *, journal: str, records: int,
            malformed: int) -> str:
     snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -174,8 +265,9 @@ def render(snapshot: dict, *, journal: str, records: int,
             row.get("take"), dict) else {}
         abstain = row.get("abstain") if isinstance(
             row.get("abstain"), dict) else {}
+        verdict, verdict_reason = _honest_verdict(row, take, abstain)
         lines += [
-            f"## {_one_line(playbook)} — {_one_line(row.get('verdict') or 'unknown')}",
+            f"## {_one_line(playbook)} — {verdict}",
             "",
             f"- evaluated: {_count(row.get('evaluated')) if _count(row.get('evaluated')) is not None else 'unknown'} §G candidates "
             f"({_count(row.get('pending_outcomes')) if _count(row.get('pending_outcomes')) is not None else 'unknown'} awaiting outcomes, "
@@ -188,7 +280,7 @@ def render(snapshot: dict, *, journal: str, records: int,
             f"- would-abstain: {_count(abstain.get('paired')) if _count(abstain.get('paired')) is not None else 'unknown'} paired · "
             f"hit {_pct(abstain.get('hit_rate'))} · median "
             f"{_r(abstain.get('median_r'))}",
-            f"- {_one_line(row.get('verdict_reason') or 'unknown')}",
+            f"- {verdict_reason}",
             "",
         ]
     lines.append(
@@ -205,13 +297,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", default=None,
                         help="also write the snapshot JSON here")
     args = parser.parse_args(argv)
+    journal_path = Path(args.journal)
+    if not journal_path.is_file():
+        # Missing, a directory, or a FIFO (open would block
+        # forever): none of them is a journal to evaluate.
+        print(f"cannot read journal {_one_line(args.journal)}: "
+              "not a regular file")
+        return 1
+    if args.json:
+        json_path = Path(args.json)
+        try:
+            same = json_path.resolve() == journal_path.resolve() or (
+                json_path.exists()
+                and os.path.samefile(json_path, journal_path))
+        except OSError:
+            same = False
+        if same:
+            # Writing the snapshot over the journal destroys the
+            # evidence the report was built from.
+            print("refusing to write --json over the journal itself")
+            return 1
     try:
         records, malformed = _read_journal_stream(args.journal)
     except OSError as exc:
         print(f"cannot read journal {_one_line(args.journal)}: "
               f"{_one_line(exc)}")
         return 1
-    snapshot = evaluate_records(records)
+    try:
+        snapshot = evaluate_records(records)
+    except Exception as exc:  # noqa: BLE001 - named failure, not a crash
+        print(f"evaluation failed: {_one_line(exc)}")
+        return 1
     print(render(snapshot, journal=args.journal,
                  records=len(records), malformed=malformed))
     if args.json:
@@ -221,6 +337,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nJSON not written: {_one_line(exc)}")
             return 1
         print(f"\nwrote {_one_line(args.json)}")
+    routes = snapshot.get("routes") if isinstance(snapshot, dict) \
+        else None
+    evaluated = 0
+    if isinstance(routes, dict):
+        for row in routes.values():
+            if isinstance(row, dict):
+                n = _count(row.get("evaluated"))
+                evaluated += n or 0
+    if evaluated == 0:
+        # Zero candidates graded is not a successful evaluation;
+        # it is no evidence at all.
+        print("\nINCONCLUSIVE: no route-stamped candidates were "
+              "evaluated — nothing was measured.")
+        return 3
     return 0
 
 

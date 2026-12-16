@@ -85,21 +85,35 @@ def measure(spec, frames, approach):
     return out
 
 
-def main(argv):
-    frames = load_frames(argv[1])
+def main(argv) -> int:
+    if len(argv) < 2 or argv[1].startswith("-"):
+        print("usage: entry_approach.py <export_dir> [name ...]",
+              file=sys.stderr)
+        return 2
     want = set(argv[2:]) or set(WIRE_FAIL_28)
     specs = {s.name: s for s in PLAYBOOK_REGISTRY}
     missing = want - set(specs)
     if missing:
-        raise SystemExit(f"unregistered names: {sorted(missing)}")
+        print(f"unregistered names: {sorted(missing)}",
+              file=sys.stderr)
+        return 2
+    outside = want - set(WIRE_FAIL_28)
+    if outside:
+        # Registered-but-unlisted names used to print nothing and
+        # exit 0 (the loop only walks the 28).
+        print(f"not in the wire-fail 28: {sorted(outside)}",
+              file=sys.stderr)
+        return 2
+    frames = load_frames(argv[1])
     for name in WIRE_FAIL_28:
         if name not in want:
             continue
         for approach in APPROACHES:
             print(json.dumps(
-                measure(specs[name], frames, approach)),
-                flush=True)
+                measure(specs[name], frames, approach),
+                allow_nan=False), flush=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    raise SystemExit(main(sys.argv))

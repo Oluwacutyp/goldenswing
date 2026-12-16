@@ -16,6 +16,7 @@ same _build_chart and must be REJECTED with the defect named.
 """
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -78,33 +79,65 @@ def _prepare_work(out: Path) -> Path:
     """The demo's scratch dir under ``out``.  A previous demo
     work dir (marker present) is cleared; anything else that
     already holds files is refused, never rmtree'd blind, and
-    a symlinked out/work is refused outright."""
+    a symlinked out/work (or any ancestor of out) is refused
+    outright — the clear must never delete through a link."""
     import shutil
 
+    out = Path(out)
+    absolute = out if out.is_absolute() else Path.cwd() / out
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            raise ValueError(
+                f"demo out dir under symlinked ancestor {ancestor}")
     if out.is_symlink():
         raise ValueError(f"demo out dir is a symlink: {out}")
+    if out.exists() and not out.is_dir():
+        raise ValueError(f"demo out path is not a directory: {out}")
     work = out / "work"
     if work.is_symlink():
         raise ValueError(f"demo work dir is a symlink: {work}")
-    if work.exists() and any(work.iterdir()) \
-            and not (work / _MARKER).is_file():
-        raise ValueError(
-            f"{work} holds files this demo did not write "
-            f"(no {_MARKER} marker) — refusing to delete them")
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
-    (work / _MARKER).write_text("chart_artifact demo scratch\n",
-                                encoding="utf-8")
+    if work.exists() and not work.is_dir():
+        raise ValueError(f"demo work path is not a directory: {work}")
+    marker = work / _MARKER
+    if marker.is_symlink():
+        raise ValueError(f"demo work marker is a symlink: {marker}")
+    try:
+        if work.exists() and any(work.iterdir()) \
+                and not marker.is_file():
+            raise ValueError(
+                f"{work} holds files this demo did not write "
+                f"(no {_MARKER} marker) — refusing to delete them")
+        shutil.rmtree(work, ignore_errors=True)
+        if work.exists():
+            raise ValueError(f"could not clear demo work dir {work}")
+        work.mkdir(parents=True, exist_ok=True)
+        marker.write_text("chart_artifact demo scratch\n",
+                          encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"demo work dir unusable: {exc}") from exc
     return work
+
+
+def _path_arg(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError(
+            "path must not be blank (blank once meant the cwd, "
+            "whose ./work the demo would clear)")
+    return Path(value)
+
+
+def _fail(message: str) -> int:
+    print(f"demo FAILED: {message}")
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
     import shutil  # noqa: F401  (kept for the work-dir clear below)
     parser = argparse.ArgumentParser(
         description="P3 chart-artifact demo on the real cycle.")
-    parser.add_argument("--out", type=Path, default=OUT,
+    parser.add_argument("--out", type=_path_arg, default=OUT,
                         help="demo output dir")
-    parser.add_argument("--m1-dir", type=Path, default=M1_DIR,
+    parser.add_argument("--m1-dir", type=_path_arg, default=M1_DIR,
                         help="real Dukascopy M1 data dir "
                              "(default: $GS_M1_DATA_DIR or "
                              "<tree>/data/m1)")
@@ -150,8 +183,16 @@ def main(argv: list[str] | None = None) -> int:
     later = load_frames(pd.Timestamp("2026-09-10T04:40:00Z"),
                         data_dir=data_dir, m1_dir=m1_dir)
     feed_tfs = ("D1", "H4", "H1", "M30", "M15", "M5", "M1")
+    for label, frames in (("warm", warm), ("later", later)):
+        for tf in feed_tfs:
+            frame = frames.get(tf) if isinstance(frames, dict) else None
+            if frame is None or len(frame) == 0:
+                return _fail(f"{label} frame {tf} is empty — "
+                             "the cycle has nothing to chart")
     combined = {tf: later[tf] for tf in feed_tfs}
     price = float(warm["M5"]["close"].iloc[-1])
+    if not math.isfinite(price) or price <= 0:
+        return _fail(f"warm M5 close is not a real price: {price}")
     cfg = MT5RunnerConfig(
         journal_path=work / "mt5_journal.jsonl",
         risk_state_path=work / "mt5_risk.json",
@@ -195,7 +236,12 @@ def main(argv: list[str] | None = None) -> int:
         m5_closed = combined["M5"][
             combined["M5"].index
             + pd.Timedelta(minutes=5) <= when]
+        if len(m5_closed) == 0:
+            return _fail(f"no closed M5 bar by {when}")
         tick_price = float(m5_closed["close"].iloc[-1])
+        if not math.isfinite(tick_price) or tick_price <= 0:
+            return _fail(f"M5 close at {when} is not a real "
+                         f"price: {tick_price}")
         tick = _acceptance_tick(tick_price, when)
         runner._last_tick = tick
         runner._health.note_tick(tick["time"])
@@ -206,8 +252,13 @@ def main(argv: list[str] | None = None) -> int:
     m5_40 = combined["M5"][
         combined["M5"].index
         + pd.Timedelta(minutes=5) <= when40]
-    tick40 = _acceptance_tick(float(m5_40["close"].iloc[-1]),
-                              when40)
+    if len(m5_40) == 0:
+        return _fail(f"no closed M5 bar by {when40}")
+    price40 = float(m5_40["close"].iloc[-1])
+    if not math.isfinite(price40) or price40 <= 0:
+        return _fail(f"M5 close at {when40} is not a real "
+                     f"price: {price40}")
+    tick40 = _acceptance_tick(price40, when40)
     runner._last_tick = tick40
     runner._health.note_tick(tick40["time"])
     runner._tick_count += 1
@@ -215,15 +266,32 @@ def main(argv: list[str] | None = None) -> int:
     runner._run_desks(["H2"], stats, tick40)
 
     orders = list(runner.executor.orders)
-    assert len(orders) == 1, f"expected one desk order, got {orders}"
+    if len(orders) != 1:
+        return _fail(f"expected one desk order, got {orders}")
     charts_dir = work / "mt5_charts"
     pngs = sorted(charts_dir.glob("*.png"))
     sidecars = sorted(charts_dir.glob("*-artifact.json"))
-    assert pngs, "no chart PNGs were written"
-    assert sidecars, "no artifact sidecars were written"
+    if not pngs or any(p.stat().st_size == 0 for p in pngs):
+        return _fail("no (non-empty) chart PNGs were written")
+    if not sidecars:
+        return _fail("no artifact sidecars were written")
     summary: dict = {"part_a": [], "part_b": None}
     for sc in sidecars:
-        record = json.loads(sc.read_text())
+        def _reject(token):
+            raise ValueError(token)
+        try:
+            record = json.loads(sc.read_text(),
+                                parse_constant=_reject)
+        except ValueError as exc:
+            return _fail(f"sidecar {sc.name} is not strict "
+                         f"JSON: {exc}")
+        if not isinstance(record, dict) or not all(
+                isinstance(record.get(k), str)
+                for k in ("chart_id", "renderer", "record_sha")) \
+                or not isinstance(record.get("objects"), list) \
+                or not isinstance(record.get("refused"), list) \
+                or not isinstance(record.get("provenance"), dict):
+            return _fail(f"sidecar {sc.name} record is malformed")
         chart_pngs = sorted(charts_dir.glob(
             sc.name.replace("-artifact.json", "-*.png")))
         stamps = {}
@@ -252,16 +320,20 @@ def main(argv: list[str] | None = None) -> int:
     # writes nothing for a REJECTED chart — so the sidecars
     # themselves are the Part A verdicts; the main journal must
     # carry no REJECTED note before Part B.
-    journal = (work / "mt5_journal.jsonl").read_text()
-    assert "chart review REJECTED" not in journal, \
-        "a real-cycle chart was rejected"
+    journal_path = work / "mt5_journal.jsonl"
+    if not journal_path.is_file():
+        return _fail("the cycle wrote no journal")
+    journal = journal_path.read_text()
+    if "chart review REJECTED" in journal:
+        return _fail("a real-cycle chart was rejected")
 
     # ---- Part B: the deliberately defective chart.  The same
     # signal, but with a target 1400 points below the market:
     # the panel never admits it, so the review must REJECT the
     # chart as off-screen and name the target — and _build_chart
     # must return (None, None) without writing anything.
-    assert calls, "the cycle never called _build_chart"
+    if not calls:
+        return _fail("the cycle never called _build_chart")
     call = next(
         (c for c in calls
          if not c["kw"].get("suffix")
@@ -281,24 +353,29 @@ def main(argv: list[str] | None = None) -> int:
         playbook="desk_swing",
         decision_score=call["kw"].get("decision_score"))
     after = {p.name for p in charts_dir.iterdir()}
-    assert result == (None, None), \
-        f"defective chart was not withheld: {result}"
-    assert after == before, \
-        f"defective chart wrote files: {sorted(after - before)}"
-    journal = (work / "mt5_journal.jsonl").read_text()
+    if result != (None, None):
+        return _fail(f"defective chart was not withheld: {result}")
+    if after != before:
+        return _fail("defective chart wrote files: "
+                     f"{sorted(after - before)}")
+    journal = journal_path.read_text()
     note = next((line for line in journal.splitlines()
                  if "chart review REJECTED DEMO-defect" in line),
                 None)
-    assert note is not None, \
-        "no REJECTED journal note for the defective chart"
-    assert "3000.0" in note and "sits outside" in note, \
-        f"the note does not name the defect: {note}"
+    if note is None:
+        return _fail("no REJECTED journal note for the "
+                     "defective chart")
+    if "3000.0" not in note or "sits outside" not in note:
+        return _fail(f"the note does not name the defect: {note}")
     summary["part_b"] = {
         "rejected": True,
         "note": json.loads(note).get("text", note),
     }
     print("DEFECT REJECTED:", summary["part_b"]["note"])
-    _write_summary(out / "demo_chart_artifact.json", summary)
+    try:
+        _write_summary(out / "demo_chart_artifact.json", summary)
+    except (ValueError, OSError) as exc:
+        return _fail(f"summary not written: {exc}")
     print(f"demo done: {len(pngs)} PNGs, {len(sidecars)} sidecars, "
           f"1 defective chart rejected")
     return 0

@@ -3,6 +3,7 @@
 Entry TFs H1/M15/M5 (D1/H4 direction).  Primary gate: every entry
 method x every exit mode.  Gate ablations on combined entries.
 """
+import argparse
 import json
 
 from goldenswing.playbooks.strategy_breadth import load
@@ -17,6 +18,8 @@ from goldenswing.playbooks.trend_following import (
 
 
 def main():
+    # argv used to be ignored: --help/junk started a full replay.
+    argparse.ArgumentParser(description=__doc__).parse_args()
     frames = {tf: load(tf) for tf in ("D1", "H4", "H1", "M15", "M5")}
     out = {}
     for tf in ("H1", "M15", "M5"):
@@ -36,7 +39,7 @@ def main():
                 mode: run_variant(ctx, ent, mode)
                 for mode in ("fixed2", "trail", "choch", "trail_choch")}
         print(f"== {tf} done", flush=True)
-    print(json.dumps(out, indent=1, sort_keys=True))
+    print(json.dumps(out, indent=1, sort_keys=True, allow_nan=False))
     return out
 
 

@@ -439,9 +439,11 @@ def run_tf(tf):
 
 def main():
     out = [run_tf(tf) for tf in ("M15", "H1", "H4")]
-    print(json.dumps(out, indent=1, default=str))
+    print(json.dumps(out, indent=1, default=str, allow_nan=False))
     dest = Path.home() / "workspace/gs-ob-breaker-verify/results.json"
-    dest.write_text(json.dumps(out, indent=1, default=str))
+    if dest.is_symlink() or dest.parent.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {dest}")
+    dest.write_text(json.dumps(out, indent=1, default=str, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -32,10 +32,16 @@ def load(tf: str) -> pd.DataFrame:
     return df.sort_values("time").reset_index(drop=True)
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.out and (Path(args.out).is_symlink()
+                     or Path(args.out).is_dir()):
+        # Refuse before compute: write_text would follow the link
+        # and overwrite the victim after a long measurement.
+        print(f"--out {args.out} is a symlink/directory — refusing")
+        return 2
     m15, m5, h1, h4 = load("M15"), load("M5"), load("H1"), load("H4")
     trig, bos_by_m15 = gen_triggers(m15, m5)
     d_h4 = asof_dir(h4, direction_series(h4), "H4", m15["time"])
@@ -144,10 +150,12 @@ def main():
     out["nonoverlap_by_kind"] = {
         k: nonoverlap([r for r in rows if r["kind"] == k])
         for k in kinds}
-    print(json.dumps(out, indent=1))
+    print(json.dumps(out, indent=1, allow_nan=False))
     if args.out:
-        Path(args.out).write_text(json.dumps(out, indent=1))
+        Path(args.out).write_text(json.dumps(out, indent=1, allow_nan=False))
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

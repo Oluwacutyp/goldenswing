@@ -13,6 +13,7 @@ Usage: python3 scripts/paper_report.py [journal_path]
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -24,8 +25,15 @@ from goldenswing.execution.reporting import (  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    path = Path(args[0]) if args else \
+    parser = argparse.ArgumentParser(
+        description="Paper OOS report from the paper trade journal.")
+    parser.add_argument("journal", nargs="?", default=None,
+                        help="journal path (default: "
+                             "data/trade_journal.jsonl)")
+    args = parser.parse_args(argv)
+    if args.journal is not None and not args.journal.strip():
+        parser.error("journal path must not be blank")
+    path = Path(args.journal) if args.journal else \
         REPO_ROOT / "data" / "trade_journal.jsonl"
     if not path.is_file():
         # A missing journal is an error, never a reason to create

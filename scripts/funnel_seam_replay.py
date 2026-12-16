@@ -57,13 +57,20 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=0,
                     help="cap M15 steps (0 = whole window)")
     args = ap.parse_args()
-    if args.days <= 0 or args.frame_bars < 200:
-        print("error: --days must be > 0 and --frame-bars >= 200 "
+    if Path(args.out).is_symlink() or Path(args.out).is_dir():
+        print(f"--out {args.out} is a symlink/directory — refusing",
+              flush=True)
+        return 2
+    if args.days <= 0 or args.days > 3660 \
+            or args.frame_bars < 200 or args.frame_bars > 20000:
+        print("error: --days in (0, 3660] and --frame-bars "
+              "in [200, 20000] "
               "(EMA200 warmup floor); refusing before any wipe",
               flush=True)
         return 2
-    if args.max_steps < 0:
-        print("error: --max-steps must be >= 0 (0 = whole window)",
+    if args.max_steps < 0 or args.max_steps > 10_000_000:
+        print("error: --max-steps in [0, 10000000] "
+              "(0 = whole window)",
               flush=True)
         return 2
     start_arg = None
@@ -397,7 +404,7 @@ def main() -> int:
         "fires_at_max_positions", "terminal_counts",
         "signal_decisions", "judgment_decisions",
         "abstain_reasons", "opens_total", "opens_by_playbook",
-        "holding_hist_steps", "pending_hist_steps")}, indent=2))
+        "holding_hist_steps", "pending_hist_steps")}, indent=2, allow_nan=False))
     print(f"wrote {args.out}")
     return 0
 

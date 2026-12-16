@@ -538,7 +538,7 @@ def main():
         out[shape]["_funnel"] = funnel
         out[shape]["_producer"] = funnel0.get(shape)
         print(shape, json.dumps(
-            {v: out[shape][v] for v in variants}), flush=True)
+            {v: out[shape][v] for v in variants}, allow_nan=False), flush=True)
 
     # fib extension targets on fib_hier_m1 entries
     m15 = fr["M15"]
@@ -590,10 +590,12 @@ def main():
     out["fib_ext_on_hier_m1"]["_setups"] = len(fib_rows)
     out["fib_ext_on_hier_m1"]["_funnel"] = funnel
     print("fib_ext_on_hier_m1", json.dumps(
-        {v: out["fib_ext_on_hier_m1"][v] for v in arms}),
+        {v: out["fib_ext_on_hier_m1"][v] for v in arms}, allow_nan=False),
         flush=True)
 
     dest = Path("/home/hatch/workspace/gs-deadcensus-verify")
+    if dest.is_symlink():
+        raise SystemExit(f"refusing symlinked dest dir: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "deadcensus.json").write_text(
         json.dumps(out, indent=2, default=str, allow_nan=False))

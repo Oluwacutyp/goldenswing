@@ -22,6 +22,7 @@ Usage: python scripts/command_latency_demo.py
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -132,17 +133,20 @@ def _poll_with(runner, api):
 
 def _latency_records(path):
     out = []
-    if not path.exists():
+    if not path.is_file():
         return out
-    for line in path.read_text().splitlines():
+    for line in path.read_text(errors="replace").splitlines():
         line = line.strip()
         if not line:
+            continue
+        if len(line) > 1_000_000:
             continue
         try:
             rec = json.loads(line)
         except ValueError:
             continue
-        if rec.get("type") == "command_latency":
+        if isinstance(rec, dict) \
+                and rec.get("type") == "command_latency":
             out.append(rec)
     return out
 
@@ -157,8 +161,14 @@ def _slow_demo_handler(ctx, args):
 
 def _wait_for(predicate, wait_s: float) -> bool:
     """The dispatcher is async past the ack threshold: poll for
-    the evidence instead of asserting in the same instant."""
-    deadline = time.monotonic() + max(0.0, wait_s)
+    the evidence instead of asserting in the same instant.
+    A NaN/inf wait is no wait at all — deadline arithmetic on
+    NaN never expires and the demo would hang forever."""
+    if isinstance(wait_s, bool) \
+            or not isinstance(wait_s, (int, float)) \
+            or not math.isfinite(float(wait_s)) or wait_s < 0:
+        return bool(predicate())
+    deadline = time.monotonic() + float(wait_s)
     while True:
         if predicate():
             return True
@@ -176,19 +186,45 @@ def _record_for(recs, command, outcome):
         if isinstance(latency, bool) \
                 or not isinstance(latency, (int, float)) \
                 or not math.isfinite(float(latency)) \
-                or float(latency) < 0:
+                or float(latency) < 0 or float(latency) > 3600:
             continue
         return rec
     return None
 
 
-def main(wait_s: float = 15.0) -> int:
+def main(wait_s: float = 15.0, argv=None) -> int:
     """Exit 0 only on evidence: a fast reply + ``answered``
     latency record, an ack naming the slow command, its result
     after the work, and an ``acked_then_answered`` record.
     Anything missing is a failed demo, exit 1 — never a
     green print over zero evidence."""
+    argparse.ArgumentParser(
+        description="Command latency + ack demo.").parse_args(argv if argv is not None else [])
+    if isinstance(wait_s, bool) \
+            or not isinstance(wait_s, (int, float)) \
+            or not math.isfinite(float(wait_s)) \
+            or not 0 < float(wait_s) <= 120:
+        print(f"wait_s must be finite in (0, 120], got {wait_s!r}")
+        return 2
     failures: list[str] = []
+    # The demo's owner is the fake OWNER: an ambient real chat
+    # id/token in the environment must neither break the demo
+    # (commands from OWNER ignored) nor be exercised by it.
+    _prev_env = {k: os.environ.get(k) for k in
+                 ("GS_TELEGRAM_CHAT_ID", "GS_TELEGRAM_BOT_TOKEN")}
+    os.environ["GS_TELEGRAM_CHAT_ID"] = OWNER
+    os.environ.pop("GS_TELEGRAM_BOT_TOKEN", None)
+    try:
+        return _main_inner(wait_s, failures)
+    finally:
+        for key, value in _prev_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _main_inner(wait_s, failures) -> int:
     tmp = Path(tempfile.mkdtemp(prefix="gs-p6-demo-"))
     runner = _runner(tmp)
     journal_path = runner.cfg.journal_path
@@ -211,6 +247,7 @@ def main(wait_s: float = 15.0) -> int:
     print(f"   wall time: {time.monotonic() - t0:.3f}s")
 
     print("== 2. slow command: /p6demo (3s handler, ack first) ==")
+    _prev_p6demo = MT5_COMMANDS.get("/p6demo")
     MT5_COMMANDS["/p6demo"] = ("demo slow command (P6 only)",
                                _slow_demo_handler)
     try:
@@ -258,7 +295,12 @@ def main(wait_s: float = 15.0) -> int:
                             "cover the 3s handler")
         print(f"   wall time: {elapsed:.3f}s")
     finally:
-        MT5_COMMANDS.pop("/p6demo", None)
+        # Restore, never delete: /p6demo may have been a real
+        # registered command before the demo borrowed the name.
+        if _prev_p6demo is None:
+            MT5_COMMANDS.pop("/p6demo", None)
+        else:
+            MT5_COMMANDS["/p6demo"] = _prev_p6demo
         runner._command_router = None
     print("== 3. /status latency section (operator-visible) ==")
     try:
@@ -285,4 +327,4 @@ def main(wait_s: float = 15.0) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(argv=sys.argv[1:]))

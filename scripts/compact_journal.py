@@ -80,8 +80,21 @@ def _is_droppable(line: bytes, cutoff: str) -> bool:
         return False
     if not isinstance(ts, str) or len(ts) < 10:
         return False
+    # The whole stamp must be a real instant: "2020-01-01T99:99"
+    # and "2020-01-01garbage" have a valid date prefix but are
+    # not dates — dropping on the prefix destroys records whose
+    # age was never proven.
+    if not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}"
+            r"([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?"
+            r"(Z|[+-]\d{2}:?\d{2})?)?", ts):
+        return False
     try:
-        day = dt.date.fromisoformat(ts[:10]).isoformat()
+        parsed = dt.datetime.fromisoformat(
+            ts.replace("Z", "+00:00").replace(" ", "T", 1)) \
+            if len(ts) > 10 else None
+        day = (parsed.date() if parsed is not None
+               else dt.date.fromisoformat(ts)).isoformat()
     except ValueError:
         return False
     return day < cutoff
@@ -92,11 +105,18 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--keep-days", type=int, default=3,
+    ap.add_argument("--keep-days", type=int, default=None,
                     help="keep bulky types newer than this many days (default 3)")
     ap.add_argument("--cutoff", default=None,
                     help="YYYY-MM-DD: bulky types strictly older than this are dropped")
     args = ap.parse_args(argv)
+    if args.cutoff is not None and args.keep_days is not None:
+        # One silently winning over the other drops records the
+        # operator's other flag said to keep.
+        print("--cutoff and --keep-days conflict; pass one")
+        return 2
+    if args.keep_days is None:
+        args.keep_days = 3
 
     src, dst = Path(args.src), Path(args.dst)
     if not src.is_file():
@@ -139,11 +159,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         cutoff = (dt.datetime.now(dt.timezone.utc).date()
                   - dt.timedelta(days=args.keep_days)).isoformat()
+    if cutoff > dt.datetime.now(dt.timezone.utc).date().isoformat():
+        # A future cutoff drops today's (and future-dated) bulky
+        # records — the same destruction a negative --keep-days
+        # is refused for, spelled as a date.
+        print(f"--cutoff {cutoff} is in the future; refusing")
+        return 2
     cutoff_b = cutoff.encode()
 
     total = src.stat().st_size
     print(f"source {src}  {total/1e6:,.0f} MB; dropping bulky types older than {cutoff}")
-    kept_n = dropped_n = 0
+    kept_n = dropped_n = blank_n = 0
     kept_b = dropped_b = 0
     drop_by_type: Counter = Counter()
     keep_by_type: Counter = Counter()
@@ -152,9 +178,16 @@ def main(argv: list[str] | None = None) -> int:
     next_report = 200_000_000
 
     try:
-        with open(src, "rb") as fin, open(dst, "xb") as fout:
+        # 0o600 from creation: a compacted journal carries the
+        # same account facts as the original; umask-default
+        # 0o644 would widen who can read it.
+        dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+        with open(src, "rb") as fin, os.fdopen(dst_fd, "wb") as fout:
             for line in fin:
                 read += len(line)
+                if not line.strip():
+                    blank_n += 1
                 head = line[:160]
                 m = TYPE_RE.search(head)
                 typ = m.group(1) if m else b"?"
@@ -187,7 +220,8 @@ def main(argv: list[str] | None = None) -> int:
                     drop_by_type[label] += len(line)
                 else:
                     fout.write(line)
-                    kept_n += 1
+                    if line.strip():
+                        kept_n += 1
                     kept_b += len(line)
                     keep_by_type[label] += len(line)
                 if read >= next_report:
@@ -196,6 +230,13 @@ def main(argv: list[str] | None = None) -> int:
                           f"{time.monotonic()-t0:.0f}s")
             fout.flush()
             os.fsync(fout.fileno())
+        if kept_n + dropped_n == 0:
+            # Every line was blank: there is no journal here,
+            # and a "done, kept N records" over whitespace is a
+            # fabricated compaction.  Remove the empty result.
+            os.unlink(dst)
+            print(f"source holds no records (blank lines only): {src}")
+            return 2
     except BaseException:
         # A partial compact file must not stand as the result
         # (and block every rerun as "already exists").

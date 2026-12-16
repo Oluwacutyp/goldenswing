@@ -17,8 +17,11 @@ from goldenswing.golden.detector import (DetectorConfig,  # noqa: E402
                                          GoldenSwingDetector)
 
 
-def main() -> None:
+def main() -> int:
     df = load_gold_h1()
+    if not len(df):
+        print("INCONCLUSIVE: 0 bars — no sensitivity measurement")
+        return 3
     states = read_and_featurize(df)
     det = GoldenSwingDetector(DetectorConfig(
         require_sweep_confirmation=True, daily_veto=True))
@@ -31,11 +34,20 @@ def main() -> None:
         book = build_book(outcomes, 0.0)
         bm = book_metrics(book, yrs)
         sh = slice_stats(outcomes)
+        if not sh["n"] and not bm["trades"]:
+            print(f"min_touches={mt}: hits={len(hits)} "
+                  f"INCONCLUSIVE (no sample)")
+            continue
+        pf = ("n/a(no losses)" if bm["pf"] == float("inf")
+              else f"{bm['pf']:.2f}")
         print(f"min_touches={mt}: hits={len(hits)} "
               f"shadow_n={sh['n']} avgR={sh['avg_r']:+.3f} "
               f"book_trades={bm['trades']} ret={bm['return_pct']:+.2f}% "
-              f"pf={bm['pf']:.2f} wr={bm['win_rate']:.1f}%")
+              f"pf={pf} wr={bm['win_rate']:.1f}%")
+
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

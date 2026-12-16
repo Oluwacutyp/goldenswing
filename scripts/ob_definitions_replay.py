@@ -1,4 +1,5 @@
 """Replay validity-scored OB/breaker across M15/H1/H4 (M5 confirm)."""
+import argparse
 import json
 
 from goldenswing.playbooks.ob_definitions import (
@@ -15,6 +16,8 @@ HTF = {"M15": "H1", "H1": "H4", "H4": "D1"}
 
 
 def main():
+    # argv used to be ignored: --help/junk started a full replay.
+    argparse.ArgumentParser(description=__doc__).parse_args()
     m5 = load("M5")
     out = {}
     for tf, htf_name in HTF.items():
@@ -32,7 +35,7 @@ def main():
             for mode in ("proximal", "midpoint", "confirm"):
                 trades = evaluate(df, setups, entry_mode=mode, m5=m5)
                 out[tf][f"{kind}_{mode}"] = summarize(df, trades)
-    print(json.dumps(out, indent=1, sort_keys=True))
+    print(json.dumps(out, indent=1, sort_keys=True, allow_nan=False))
     return out
 
 

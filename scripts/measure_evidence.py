@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import tempfile
 from pathlib import Path
 
@@ -59,8 +60,28 @@ class _NoOrderExec:
 
 def _load(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path, parse_dates=["ts"])
+    for col in ("open", "high", "low", "close"):
+        if col not in df.columns:
+            raise ValueError(f"{path}: missing column {col!r}")
+        vals = pd.to_numeric(df[col], errors="coerce")
+        if len(df) and (vals.isna().any()
+                        or not vals.map(math.isfinite).all()
+                        or (vals <= 0).any()):
+            raise ValueError(f"{path}: corrupt {col} values")
+        df[col] = vals
+    if len(df) and ((df["high"] < df["low"]).any()
+                    or (df["close"] > df["high"]).any()
+                    or (df["close"] < df["low"]).any()):
+        raise ValueError(f"{path}: impossible OHLC")
+    df["ts"] = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+    if df["ts"].isna().any() or df["ts"].duplicated().any():
+        raise ValueError(f"{path}: duplicate/empty timestamps")
     df = df.set_index("ts").sort_index()
-    df.index = pd.DatetimeIndex(df.index, tz="UTC")
+    if not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.tz is None:
+        df.index = pd.DatetimeIndex(df.index, tz="UTC")
+    else:
+        df.index = df.index.tz_convert("UTC")
     return df
 
 
@@ -89,9 +110,14 @@ def measure(m5: pd.DataFrame, m15: pd.DataFrame, *, window: int,
         raise ValueError(
             f"window/step/horizon_bars must be positive, got "
             f"{window}/{step}/{horizon_bars}")
-    if not math.isfinite(spread) or spread < 0:
-        # A negative/NaN spread fabricates the measured outcomes.
-        raise ValueError(f"spread must be finite and >= 0, got {spread}")
+    if window > 200_000 or step > 100_000 or horizon_bars > 10_000:
+        raise ValueError(
+            f"window/step/horizon_bars absurd, got "
+            f"{window}/{step}/{horizon_bars}")
+    if not math.isfinite(spread) or spread < 0 or spread > 100.0:
+        # A negative/NaN/absurd spread fabricates the outcomes.
+        raise ValueError(
+            f"spread must be finite in [0, 100], got {spread}")
     tmp = Path(tempfile.mkdtemp(prefix="gs-measure-evidence-"))
     cfg = MT5RunnerConfig(
         journal_path=tmp / "mt5_journal.jsonl",
@@ -231,14 +257,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spread", type=float, default=0.30)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
-    result = measure(_load(args.m5), _load(args.m15),
-                     window=args.window, step=args.step,
-                     horizon_bars=args.horizon_bars, spread=args.spread)
+    if args.out is not None and (args.out.is_symlink()
+                                 or args.out.is_dir()):
+        print(f"--out {args.out} is a symlink/directory — refusing",
+              file=sys.stderr)
+        return 2
+    try:
+        result = measure(_load(args.m5), _load(args.m15),
+                         window=args.window, step=args.step,
+                         horizon_bars=args.horizon_bars,
+                         spread=args.spread)
+    except (ValueError, OSError, KeyError) as exc:
+        print(f"cannot measure: {exc}", file=sys.stderr)
+        return 2
     summary = {k: v for k, v in result.items() if k != "rows"}
-    print(json.dumps(summary, indent=2, sort_keys=True, default=str))
+    print(json.dumps(summary, indent=2, sort_keys=True, default=str,
+                     allow_nan=False))
     if args.out is not None:
-        args.out.write_text(json.dumps(result, indent=2, sort_keys=True,
-                                       default=str))
+        args.out.write_text(json.dumps(
+            result, indent=2, sort_keys=True, default=str,
+            allow_nan=False))
+    resolved = sum(v["wins"] + v["losses"]
+                   for v in result["per_direction"].values())
+    if not result["samples"] or not resolved:
+        # Zero evidence used to exit 0 like a measurement.
+        print("INCONCLUSIVE: no resolved evidence samples",
+              file=sys.stderr)
+        return 3
     return 0
 
 

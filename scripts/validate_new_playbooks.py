@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import pandas as pd
 
 from goldenswing.playbooks.base import EngineContext
@@ -55,12 +56,33 @@ PLAYBOOKS = [
 ]
 
 
+def _validate_ohlc(df: pd.DataFrame, label: str) -> pd.DataFrame:
+    """Corrupt bars are not a validation sample: NaN/duplicate/
+    non-positive bars used to measure as a reading (or crash)."""
+    if df.empty:
+        raise ValueError(f"{label}: no bars")
+    if df.index.has_duplicates or not df.index.is_monotonic_increasing:
+        raise ValueError(f"{label}: duplicate/unsorted timestamps")
+    if df.index.isna().any():
+        raise ValueError(f"{label}: NaT timestamps")
+    cols = ["open", "high", "low", "close", "volume"]
+    values = df[cols].to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError(f"{label}: non-finite OHLCV values")
+    if (df[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError(f"{label}: non-positive prices")
+    if (df["high"] < df["low"]).any() or (df["volume"] < 0).any():
+        raise ValueError(f"{label}: high<low or negative volume")
+    return df
+
+
 def load() -> pd.DataFrame:
     df = pd.read_csv(DATA, parse_dates=["ts"])
     df = df.set_index("ts").sort_index()
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
-    return df[["open", "high", "low", "close", "volume"]]
+    return _validate_ohlc(
+        df[["open", "high", "low", "close", "volume"]], DATA.name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,18 +109,25 @@ def main(argv: list[str] | None = None) -> int:
           f"{MIN_PF} AND total R > 0 AND trades >= {MIN_TRADES}")
     print()
     verdicts: dict[str, bool] = {}
+    total_trades = 0
     for cls in PLAYBOOKS:
         pb = cls()
         cands = pb.candidates(ctx)
         rs = [c.outcome.r_net for c in cands]
         s = summarize(rs)
         # Halves (by signal bar): stability check, not part of the rule.
-        first = [c.outcome.r_net for c in cands
-                 if c.signal_index < mid]
-        second = [c.outcome.r_net for c in cands
-                  if c.signal_index >= mid]
+        def _finite_r(c):
+            r = c.outcome.r_net
+            return float(r) if isinstance(r, (int, float)) \
+                and not isinstance(r, bool) \
+                and np.isfinite(r) else None
+        first = [r for c in cands if c.signal_index < mid
+                 for r in [_finite_r(c)] if r is not None]
+        second = [r for c in cands if c.signal_index >= mid
+                  for r in [_finite_r(c)] if r is not None]
         ok, reason = promotion_verdict(s)
         verdicts[pb.name] = ok
+        total_trades += s["trades"]
         print(f"{pb.name}: trades={s['trades']} win={s['win_rate']:.0%} "
               f"total_R={s['total_r']:+.1f} PF={s['pf']:.2f} "
               f"avg_R={s['avg_r']:+.2f} maxDD={s['max_dd_r']:.1f}R "
@@ -112,6 +141,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"clears the historical bar: {above or 'none'}")
     print(f"under the bar (map reading only — execution is the "
           f"owner's call): {below or 'none'}")
+    if total_trades == 0:
+        print("INCONCLUSIVE: zero trades across every playbook — "
+              "nothing was measured.")
+        return 3
     return 0
 
 

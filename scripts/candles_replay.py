@@ -324,6 +324,8 @@ def main():
                       f"exp={v['against'].get('exp')}")
     out = Path.home() / "workspace/gs-candles-verify/replay.json"
     out.parent.mkdir(parents=True, exist_ok=True)
+    if out.is_symlink():
+        raise SystemExit(f"refusing symlinked report path: {out}")
     out.write_text(json.dumps(result, indent=1, default=str, allow_nan=False))
     print(f"\nwrote {out}")
 

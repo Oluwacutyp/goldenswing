@@ -239,6 +239,26 @@ def _print_coverage(args) -> int:
 DEFAULT_TELEGRAM_CHAT_ID = "5478650254"
 
 
+def _symbol_refusal(symbol) -> str | None:
+    """Broker symbol becomes cache filenames downstream: junk
+    (empty/path separators/newlines) is refused, never
+    sanitised into a different symbol's data."""
+    if not isinstance(symbol, str) or not symbol.strip() \
+            or symbol != symbol.strip() \
+            or any(c in symbol for c in "/\\\n\r\x00"):
+        return f"--symbol {symbol!r} is not a broker symbol"
+    return None
+
+
+def _chat_refusal(chat) -> str | None:
+    if chat is None:
+        return None
+    if not isinstance(chat, str) \
+            or not chat.lstrip("-").isdigit():
+        return f"--telegram-chat {chat!r} is not a chat id"
+    return None
+
+
 def build_telegram_summary(report: dict) -> str:
     """One Telegram message: window, TFs, ticks, trades, WR, PF,
     expectancy, max DD, TP1/2/3 hit rates, regime breakdown,
@@ -246,6 +266,23 @@ def build_telegram_summary(report: dict) -> str:
     the live code as-is, nothing disabled or tuned."""
     t = report["trades"]
     w = report["window"]
+    # NaN/inf/out-of-range stats printed as measured numbers
+    # in the owner's Telegram are fabricated readings: render
+    # them "n/a" (unmeasured), never nan/inf/150%.
+    def _num(key, fmt, lo=None, hi=None):
+        v = t.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(v) \
+                or (lo is not None and v < lo) \
+                or (hi is not None and v > hi):
+            return "n/a"
+        return format(v, fmt)
+
+    def _count(key):
+        v = t.get(key)
+        return str(v) if isinstance(v, int) \
+            and not isinstance(v, bool) and v >= 0 else "n/a"
+
     prov = report.get("data_provenance", {})
     tfs = ", ".join(
         f"{tf}:{m['rows']}" for tf, m in prov.items()
@@ -266,12 +303,14 @@ def build_telegram_summary(report: dict) -> str:
         f"Window: {w['start']} -> {w['end_open']}\n"
         f"TFs (native rows): {tfs}\n"
         f"Ticks: {w['ticks']:,} ({prov.get('ticks', '?')})\n"
-        f"Trades closed: {t['closed']} (open at end: "
-        f"{t['open_at_end']})\n"
-        f"Win rate: {t['win_rate']:.1%} | PF: {t['profit_factor']} | "
-        f"Expectancy: {t['avg_r']:+.3f}R | Max DD: "
-        f"{t['max_drawdown_r']:.2f}R\n"
-        f"Total: {t['total_r']:+.2f}R (${t['total_dollar']:+,.2f})\n"
+        f"Trades closed: {_count('closed')} (open at end: "
+        f"{_count('open_at_end')})\n"
+        f"Win rate: {_num('win_rate', '.1%', 0.0, 1.0)} | "
+        f"PF: {_num('profit_factor', '.2f', 0.0)} | "
+        f"Expectancy: {_num('avg_r', '+.3f')}R | Max DD: "
+        f"{_num('max_drawdown_r', '.2f')}R\n"
+        f"Total: {_num('total_r', '+.2f')}R "
+        f"(${_num('total_dollar', '+,.2f')})\n"
         f"TP hit rates: {tp_line}\n"
         f"Regime breakdown:\n{reg_line}\n"
         f"Resampling: NONE | Engine: MT5Runner (live code)\n"
@@ -321,9 +360,17 @@ def write_data_report(report: dict, out: Path) -> dict:
 
     ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
     data_dir = REPO_ROOT / "data"
+    if data_dir.is_symlink() or out.is_symlink():
+        raise ValueError(
+            "data/ or --out is a symlink — refusing to write "
+            "the backtest report through it")
     data_dir.mkdir(parents=True, exist_ok=True)
     json_path = data_dir / f"mt5_backtest_results_{ts}.json"
     md_path = data_dir / f"mt5_backtest_report_{ts}.md"
+    for _p in (json_path, md_path, out / "results.json"):
+        if _p.is_symlink():
+            raise ValueError(f"{_p} is a symlink — refusing "
+                             "to write through it")
     json_path.write_text(json.dumps(bfe._json_safe(report), indent=2,
                                     default=str, allow_nan=False))
     md_path.write_text(
@@ -509,6 +556,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="Telegram chat id (default: "
                          "$GS_TELEGRAM_CHAT_ID or 5478650254)")
     args = ap.parse_args(argv)
+    for refusal in (_symbol_refusal(args.symbol),
+                    _chat_refusal(args.telegram_chat)):
+        if refusal is not None:
+            print(refusal, file=sys.stderr)
+            return 2
+    if args.out is not None and not args.out.strip():
+        print("--out must not be empty", file=sys.stderr)
+        return 2
+    if args.cache_dir is not None and not args.cache_dir.strip():
+        print("--cache-dir must not be empty", file=sys.stderr)
+        return 2
     # Flag conflicts were silently resolved by precedence: e.g.
     # --coverage --fetch-only ran coverage and never fetched,
     # --fetch-only --no-fetch fetched nothing and exited 0.

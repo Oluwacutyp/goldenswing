@@ -261,6 +261,8 @@ def main() -> None:
     print("floor:", report["primary_floor"])
     print("character:", report["primary_character"])
     if OUT:
+        if OUT.is_symlink():
+            raise SystemExit(f"refusing symlinked report path: {OUT}")
         OUT.write_text(json.dumps(report, indent=1, default=str, allow_nan=False))
         print("wrote", OUT)
 
