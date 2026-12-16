@@ -1,14 +1,14 @@
 {
-  "chart_id": "MT5-desk_swing-783-trade",
+  "chart_id": "MT5-desk_swing-2026-09-09 20:40:00+00:00-trade",
   "instrument": "XAUUSD",
   "playbook": "desk_swing",
   "tf": "H1",
-  "as_of": "2026-09-09T20:40:00+00:00",
+  "as_of": "2026-09-09T20:40:00Z",
   "renderer": "matplotlib-fallback",
   "provenance": {
-    "commit": "d42593a",
+    "commit": "032793c",
     "dirty_tree": true,
-    "run_id": "13c0ee344066"
+    "run_id": "battery35c-golden-regen"
   },
   "objects": [
     {
@@ -16,10 +16,10 @@
       "role": "entry",
       "panel": "trade",
       "tf": "H1",
-      "ts": "2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
       "price": 4399.575,
       "label": " ENTRY 4,399.6 (planned)",
-      "source_obs_id": "signal:MT5-desk_swing-783:2026-09-09T20:40:00+00:00",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -28,10 +28,10 @@
       "role": "stop",
       "panel": "trade",
       "tf": "H1",
-      "ts": "2026-09-09T20:40:00+00:00",
-      "price": 4448.3314553922,
-      "label": " STOP 4,448.3 (structural)",
-      "source_obs_id": "signal:MT5-desk_swing-783:2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
+      "price": 4448.546423720048,
+      "label": " STOP 4,448.5 (structural)",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -40,10 +40,10 @@
       "role": "target-1",
       "panel": "trade",
       "tf": "H1",
-      "ts": "2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
       "price": 4282.625,
       "label": " T1 4,282.6 (planned)",
-      "source_obs_id": "signal:MT5-desk_swing-783:2026-09-09T20:40:00+00:00",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -78,7 +78,7 @@
       "tf": "H4",
       "ts": "2026-09-02 16:00:00+00:00",
       "price": 4348.81,
-      "label": " FVG \u00b7 H4 \u00b7 30b ",
+      "label": " FVG \u00b7 H4 \u00b7 28b ",
       "source_obs_id": "bar:H4:2026-09-02T16:00:00+00:00",
       "source_kind": "bar",
       "edge_label": true
@@ -90,7 +90,7 @@
       "tf": "H4",
       "ts": "2026-09-04 16:00:00+00:00",
       "price": 4453.8075,
-      "label": " FVG \u00b7 H4 \u00b7 18b ",
+      "label": " FVG \u00b7 H4 \u00b7 16b ",
       "source_obs_id": "bar:H4:2026-09-04T16:00:00+00:00",
       "source_kind": "bar",
       "edge_label": true
@@ -100,7 +100,7 @@
       "role": "bsl",
       "panel": "context",
       "tf": "H4",
-      "ts": "2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
       "price": 4442.98,
       "label": " BSL 4,443.0 x1",
       "source_obs_id": "situation:20260909T204000Z-0029",
@@ -112,7 +112,7 @@
       "role": "ssl",
       "panel": "context",
       "tf": "H4",
-      "ts": "2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
       "price": 4341.255,
       "label": " SSL 4,341.3 x1",
       "source_obs_id": "situation:20260909T204000Z-0029",
@@ -361,12 +361,12 @@
     },
     {
       "kind": "structure-event",
-      "role": "CHOCH",
+      "role": "choch",
       "panel": "context",
       "tf": "H4",
       "ts": "2026-09-08 16:00:00+00:00",
       "price": 4381.24,
-      "label": " CHOCH ",
+      "label": " choch ",
       "source_obs_id": "bar:H4:2026-09-08T16:00:00+00:00",
       "source_kind": "bar",
       "edge_label": true
@@ -376,10 +376,10 @@
       "role": "entry-ref",
       "panel": "context",
       "tf": "H4",
-      "ts": "2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
       "price": 4399.575,
       "label": " ENTRY 4,399.6 (ref)",
-      "source_obs_id": "signal:MT5-desk_swing-783:2026-09-09T20:40:00+00:00",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -388,10 +388,10 @@
       "role": "stop-ref",
       "panel": "context",
       "tf": "H4",
-      "ts": "2026-09-09T20:40:00+00:00",
-      "price": 4448.3314553922,
-      "label": " STOP 4,448.3 (ref)",
-      "source_obs_id": "signal:MT5-desk_swing-783:2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
+      "price": 4448.546423720048,
+      "label": " STOP 4,448.5 (ref)",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     },
@@ -400,10 +400,10 @@
       "role": "target-1-ref",
       "panel": "context",
       "tf": "H4",
-      "ts": "2026-09-09T20:40:00+00:00",
+      "ts": "2026-09-09T20:40:00Z",
       "price": 4282.625,
       "label": " T1 4,282.6 (ref)",
-      "source_obs_id": "signal:MT5-desk_swing-783:2026-09-09T20:40:00+00:00",
+      "source_obs_id": "signal:MT5-desk_swing-2026-09-09 20_40_00+00_00:2026-09-09T20:40:00Z",
       "source_kind": "signal",
       "edge_label": true
     }
@@ -414,8 +414,8 @@
       "role": "trade",
       "tf": "H1",
       "ylim": [
-        4271.025548122546,
-        4459.930907269654
+        4271.010500339597,
+        4460.160923380451
       ],
       "height_px": 977.777777777778,
       "frame_start": "2026-06-10 03:00:00+00:00",
@@ -429,7 +429,7 @@
         4726.1186
       ],
       "height_px": 977.777777777778,
-      "frame_start": "2026-07-01 12:00:00+00:00",
+      "frame_start": "2026-06-29 16:00:00+00:00",
       "frame_end": "2026-09-09 16:00:00+00:00"
     },
     {
@@ -440,9 +440,9 @@
         4505.473900000001
       ],
       "height_px": 977.777777777778,
-      "frame_start": "2026-06-10 02:00:00+00:00",
+      "frame_start": "2026-06-10 04:00:00+00:00",
       "frame_end": "2026-09-09 18:00:00+00:00"
     }
   ],
-  "record_sha": "1edf3e767e1833840ee7dfe4d9141dc13b97b69847e569a30e8958087fb3964d"
+  "record_sha": "cb7ac075e4b3d671895c959d101a4fa57e240df5291c8bb29bb48561b1fa6219"
 }

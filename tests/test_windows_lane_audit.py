@@ -94,6 +94,12 @@ def test_atomic_replace_rides_out_held_open_destination(
     calls = {"n": 0}
 
     def flaky(src, dst):
+        # state_io.os IS the global os module: an unscoped patch
+        # also counts (and refuses) a background thread's
+        # unrelated replace under battery load — calls read 4.
+        # Only this destination is held open.
+        if os.fspath(dst) != os.fspath(p):
+            return real_replace(src, dst)
         calls["n"] += 1
         if calls["n"] < 3:
             raise PermissionError(32, "being used by another process")
@@ -109,7 +115,14 @@ def test_replace_with_retry_still_raises_when_locked(
         tmp_path, monkeypatch):
     from goldenswing import state_io
 
+    real_replace = os.replace
+    target = tmp_path / "b"
+
     def locked(src, dst):
+        # Scoped: the patch is global (see above); only this
+        # destination is locked, other threads' replaces pass.
+        if os.fspath(dst) != os.fspath(target):
+            return real_replace(src, dst)
         raise PermissionError(32, "locked")
 
     monkeypatch.setattr(state_io.os, "replace", locked)

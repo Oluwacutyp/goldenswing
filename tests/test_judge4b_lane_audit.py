@@ -170,6 +170,7 @@ def _fblock(**over):
          "bar_time": "2026-11-03 10:00:00", "dir_rank": 90.0,
          "opp_rank": 10.0, "move_pressure": 90.0, "lean": 80.0,
          "stance": "supporting", "trust": "trusted",
+         "direction": "up",
          "fresh": True, "fresh_gate": "live",
          "fresh_gate_variant": "expanding_all", "weighed": True,
          "text": "forecast up@24h rank 90 vs dn 10 "
@@ -291,12 +292,26 @@ def test_go_verdict_impossible_take_rejected(verdict):
 
 
 def test_go_verdict_sound_shapes_pass():
-    jg._validate_go_verdict(
-        {"decision": "take", "direction": -1, "confidence": 0.9,
-         "expected_r": 2.0, "reason": "structure supports"})
-    jg._validate_go_verdict(
-        {"decision": "abstain", "direction": 1, "confidence": 0.4,
-         "expected_r": 2.0, "reason": "not enough"})
-    jg._validate_go_verdict(
-        {"decision": "abstain", "direction": 0, "confidence": 0.0,
-         "expected_r": None, "reason": "invalid geometry"})
+    # Full Python-rung verdict shape (intel5c): a minimal
+    # {decision, direction, confidence, expected_r, reason}
+    # dict is no longer a verdict, and confidence is capped
+    # at the 0.75 read-share ceiling.
+    def verdict(**kw):
+        v = {"mode": "live", "rung": "code",
+             "decision": "take", "direction": -1,
+             "confidence": 0.75, "expected_r": 2.0,
+             "confidence_basis": "read-share capped",
+             "expected_r_basis": "geometric",
+             "market_state": {}, "structure": {},
+             "reason": "structure supports",
+             "reason_category": 4}
+        v.update(kw)
+        return v
+
+    jg._validate_go_verdict(verdict())
+    jg._validate_go_verdict(verdict(
+        decision="abstain", direction=1, confidence=0.4,
+        reason="not enough"))
+    jg._validate_go_verdict(verdict(
+        decision="abstain", direction=0, confidence=0.0,
+        expected_r=None, reason="invalid geometry"))

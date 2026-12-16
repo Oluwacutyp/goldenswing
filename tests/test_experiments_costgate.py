@@ -180,9 +180,11 @@ class TestHarness:
         # the book — a "subtract the cut trade" approach would report
         # an empty book; the rebuilt book holds c2 (+1.0R).
         c1 = _cand(-2.0, entry_index=11)   # occupies 11..20
-        oc2 = Outcome(signal=_sig(index=12), entry_index=12,
+        # Signal bar 11 -> entry bar 12 (entry ON the signal bar is
+        # lookahead geometry and never enters a book).
+        oc2 = Outcome(signal=_sig(index=11), entry_index=12,
                       exit_index=15, exit_reason="target",
-                      r_net=1.0, hold_bars=3)
+                      r_net=1.0, hold_bars=4)
         c2 = Candidate(playbook="sweep_reversal", outcome=oc2,
                        base_score=70.0, thesis="t")
         res = SV.run_filter_experiment(

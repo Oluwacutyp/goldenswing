@@ -177,10 +177,16 @@ def test_daily_bias_warmup_is_neutral():
 
 # --------------------------------------------------------------- swing exits
 def _sig(**over) -> GoldenSignal:
-    base = dict(index=0, timestamp="t", direction=1, score=80.0,
+    base = dict(index=0, direction=1, score=80.0,
                 kind="continuation", entry_ref=2000.0,
                 invalidation=1990.0, targets=[2025.0], atr=10.0)
     base.update(over)
+    # make_df starts 2024-01-01 hourly UTC; a present stamp must BE
+    # bar `index`'s stamp (harness clock contract), not a dummy.
+    base.setdefault(
+        "timestamp",
+        pd.Timestamp("2024-01-01", tz="UTC")
+        + pd.Timedelta(hours=base["index"]))
     return GoldenSignal(**base)
 
 

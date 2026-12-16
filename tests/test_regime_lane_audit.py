@@ -1,6 +1,5 @@
 """Regime lane: corrupt evidence is no evidence — bedrock,
 ATR regime, posture and session multiplier degenerate-proof."""
-import math
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -59,14 +58,17 @@ def test_atr_regime_degenerate_normal_no_ratio():
     for cur, base in [(NAN, 10), (10, NAN), (INF, 10),
                       (10, INF), ("x", 10), (None, 10)]:
         out = atr_regime(cur, base)
-        assert out["regime"] == "NORMAL"
-        assert math.isfinite(out["ratio"])
+        # Unmeasured volatility is HIGH with no ratio, never a
+        # fabricated NORMAL (intel5b).
+        assert out["regime"] == "HIGH"
+        assert out["ratio"] is None
     assert atr_regime(25, 10)["regime"] == "EXTREME"
 
 
 def test_time_stop_degenerate():
-    assert scaled_time_stop(8, NAN) == 8
-    assert scaled_time_stop(8, INF) == 8
+    # Corrupt ratio: shortest stop, not the full baseline.
+    assert scaled_time_stop(8, NAN) == 3
+    assert scaled_time_stop(8, INF) == 3
     assert scaled_time_stop(NAN, 1.5) == 0
     assert scaled_time_stop(-3, 1.5) == 0
     assert remaining_time_stop(NAN, 5) == 0
@@ -77,7 +79,9 @@ def test_time_stop_degenerate():
     out = apply_in_trade_atr({"time_stop_h1": 8}, ratio=INF,
                              current_r=1.0, elapsed_h1=2,
                              entry_sl=3990)
-    assert "breakeven_now" not in out
+    # Unmeasured in-trade ratio is treated HIGH: early
+    # breakeven at +0.5R fires (intel5b), never calm.
+    assert out["breakeven_now"] is True
 
 
 def test_baseline_missing_columns():

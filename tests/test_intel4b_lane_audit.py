@@ -325,8 +325,11 @@ def test_atr_unknown_not_loosest_nan_sl():
                              entry_sl=float("nan"))
     assert not (isinstance(out.get("sl"), float)
                 and math.isnan(out["sl"]))
-    assert atr_regime(np.True_, 10)["current"] == 0.0
-    assert atr_regime("5", 10)["current"] == 0.0
+    # Bool/string is no ATR read: absent (None) + HIGH, never
+    # a fabricated 0.0 measurement (intel5b).
+    assert atr_regime(np.True_, 10)["current"] is None
+    assert atr_regime(np.True_, 10)["regime"] == "HIGH"
+    assert atr_regime("5", 10)["current"] is None
     idx = pd.date_range("2026-01-01", periods=120, freq="4h", tz="UTC")
     base = 4000 + np.arange(120.)
     d = pd.DataFrame({"open": base, "high": base + 3, "low": base - 3,
@@ -402,7 +405,12 @@ def test_features_bias_clip_pool_side_bool_dir():
         pools_above=[SimpleNamespace(price=3000)],
         pools_below=[SimpleNamespace(price=5000)])
     op = pd.DataFrame({"det_score": [50], "det_dir": [1],
-                       "det_sweep": [0]}, index=[999])
+                       "det_sweep": [0]}, index=[0])
+    # Opinions align by index, never positionally: a stamp
+    # outside the states is refused, not silently read.
+    with pytest.raises(ValueError):
+        build_feature_frame(
+            [s], opinions=op.set_axis([999]))
     X = build_feature_frame([s], opinions=op)
     assert X.iloc[0]["bias"] == 0.0
     assert X.iloc[0]["daily_bias"] == 0.0

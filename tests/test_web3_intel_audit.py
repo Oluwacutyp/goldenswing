@@ -446,13 +446,18 @@ def test_webterminal_symbol_tick_alias_jump_future():
     tick.bid = 9999.0  # alias mutation after the push
     tick.ask = 9999.3
     assert feed.tick()["bid"] == 4000.0
-    # A 15% jump seconds later is not this series; a sustained new
-    # level is accepted once it is no longer an instant jump.
+    # A 15% jump is not this series until a sustained cluster
+    # confirms it (3 prints, the MT5/tick_log shape): elapsed
+    # time alone never re-anchors — the old 10s window let a
+    # single print 11s later jump 50% into the served quote.
     client.cb(SimpleNamespace(symbol="XAUUSDm", bid=4600.0, ask=4600.3,
                               timestamp=now - 59, spread=25))
     assert feed.tick()["bid"] == 4000.0
     client.cb(SimpleNamespace(symbol="XAUUSDm", bid=4600.0, ask=4600.3,
                               timestamp=now - 30, spread=25))
+    assert feed.tick()["bid"] == 4000.0
+    client.cb(SimpleNamespace(symbol="XAUUSDm", bid=4600.0, ask=4600.3,
+                              timestamp=now - 29, spread=25))
     assert feed.tick()["bid"] == 4600.0
     # Future prints are refused, never served as live.
     with pytest.raises(ValueError):

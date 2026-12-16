@@ -63,10 +63,6 @@ MIN_PRICE = 1e-8
 #: Clock-skew allowance for a stamp ahead of receipt.  The old
 #: 300s served future quotes/bars as live for minutes.
 MAX_FUTURE_SKEW_SECONDS = 120.0
-#: A single-print jump beyond the divergent-duplicate band
-#: inside this window is not this series (flash/fabricated
-#: print); a sustained new level is accepted after it.
-MAX_JUMP_WINDOW_SECONDS = 10.0
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}$")
 _TF_SECONDS = {
     "M1": 60, "M2": 120, "M3": 180, "M4": 240, "M5": 300,

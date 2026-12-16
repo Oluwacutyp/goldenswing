@@ -127,6 +127,13 @@ def normalize_symbol(raw: str) -> tuple[str, str]:
     if not isinstance(raw, str):
         raise TypeError(f"not an FX pair symbol: {raw!r}")
     broker = raw.strip()
+    # Exact pair shapes only: stripping junk characters
+    # canonicalized XAUUSDx1 / EUR-USD! into a real pair the
+    # manifest never named (same shape as _export_fx_parse_args).
+    if not re.fullmatch(
+            r"[A-Za-z]{6}[A-Za-z]?|[A-Za-z]{3}[/_][A-Za-z]{3}",
+            broker):
+        raise ValueError(f"not an FX pair symbol: {raw!r}")
     s = re.sub(r"[^A-Za-z]", "", broker).upper()
     if len(s) == 7 and s[:6] in MAJORS + CROSSES + (
             "XAUUSD", "XAGUSD"):

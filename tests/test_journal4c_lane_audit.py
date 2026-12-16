@@ -174,7 +174,10 @@ def test_calibrate_duplicate_identity_and_forged_cell():
                    rel_dir="no_bias")
     body = jc.calibrate([forged])
     assert "victim|with_bias" not in body["cells"]
-    assert "other|no_bias" in body["cells"]
+    # Unknown structure vocabulary pools into unknown|no_bias;
+    # it never mints an arbitrary "other" cell (intel5c).
+    assert "other|no_bias" not in body["cells"]
+    assert "unknown|no_bias" in body["cells"]
 
 
 def test_compare_duplicate_identity_cannot_manufacture_win():

@@ -73,7 +73,11 @@ def _flat(n, px=4150.0):
 # ------------------------------------------------------------ unit: range exit
 def _range_signal(*, direction=-1, entry_ref=4180.0, inv=4210.0,
                   targets=(4150.0,), index=10):
-    return _to_signal(index=index, timestamp=pd.Timestamp("2026-01-01", tz="UTC"),
+    # _declining_df starts 2026-01-01 hourly UTC: the stamp must BE
+    # bar `index`'s stamp (harness clock contract).
+    return _to_signal(index=index,
+                      timestamp=pd.Timestamp("2026-01-01", tz="UTC")
+                      + pd.Timedelta(hours=index),
                       direction=direction, score=70.0, kind="range_sweep_reclaim",
                       factors=["range_sweep_reclaim"], entry_ref=entry_ref,
                       invalidation=inv, targets=list(targets), atr=ATR,

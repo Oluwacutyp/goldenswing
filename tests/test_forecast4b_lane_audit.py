@@ -194,6 +194,7 @@ def _weighed_block(**over):
         "dir_rank": 92.0, "opp_rank": 40.0,
         "move_pressure": 92.0, "lean": 52.0,
         "stance": "supporting", "trust": "trusted",
+        "direction": "up",
         "weighed": True, "fresh": True,
         "fresh_gate": "live", "fresh_gate_variant": "expanding_all",
         "text": "forecast up@24h rank 92 vs dn 40 "

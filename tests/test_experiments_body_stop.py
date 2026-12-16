@@ -160,7 +160,9 @@ def test_b2_gate_rejects_too_tight_stop():
 # ------------------------------------------------------------- simulation
 def _signal_for_sim(inv, atr=ATR):
     return GoldenSignal(
-        index=8, timestamp=pd.Timestamp("2024-01-01", tz="UTC"),
+        # make_df starts 2024-01-01 hourly UTC: bar 8 stamps 08:00.
+        index=8, timestamp=pd.Timestamp("2024-01-01", tz="UTC")
+        + pd.Timedelta(hours=8),
         direction=1, score=100.0, kind="sweep_reversal",
         invalidation=float(inv), targets=[130.0], atr=float(atr),
         entry_ref=105.0)

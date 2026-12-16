@@ -33,7 +33,9 @@ def test_scaled_time_stop_never_above_baseline():
     assert scaled_time_stop(8, 1.67) == 5
     assert scaled_time_stop(True, 2.0) == 0
     assert scaled_time_stop("8", 2.0) == 0
-    assert scaled_time_stop(8, float("inf")) == 8
+    # Unmeasured ratio gets the shortest stop, never the full
+    # baseline as if calm were proven (intel5b).
+    assert scaled_time_stop(8, float("inf")) == 3
 
 
 def test_remaining_time_stop_clamped():
@@ -43,10 +45,13 @@ def test_remaining_time_stop_clamped():
 
 
 def test_atr_regime_corrupt_reads_absent():
+    # Corrupt ATR is unmeasured: HIGH with no fabricated
+    # current/ratio sentinel (intel5b), never NORMAL/0.0.
     r = atr_regime(-5, 10)
-    assert r["current"] == 0.0 and r["ratio"] == 0.0
+    assert r["current"] is None and r["ratio"] is None
+    assert r["regime"] == "HIGH"
     r = atr_regime(True, 1)
-    assert r["current"] == 0.0
+    assert r["current"] is None and r["regime"] == "HIGH"
     out = apply_in_trade_atr({"time_stop_h1": 2}, ratio=2.0,
                              current_r=0.0, elapsed_h1=-4,
                              entry_sl=1.0)
