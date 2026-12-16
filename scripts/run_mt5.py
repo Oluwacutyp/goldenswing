@@ -56,6 +56,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -199,6 +200,23 @@ def _dotenv_path() -> Path:
     return Path(__file__).resolve().parent.parent / ".env"
 
 
+_DOTENV_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03bf": "o"})
+_DOTENV_INVISIBLE = dict.fromkeys(
+    map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
+
+
+def _dotenv_canonical(text: str) -> str:
+    """Respelling-insensitive form (fullwidth folds, invisible
+    chars dropped, homoglyphs folded) for near-miss naming."""
+    return unicodedata.normalize("NFKC", text).translate(
+        _DOTENV_INVISIBLE).translate(
+            _DOTENV_CONFUSABLES).strip().upper()
+
+
 def _load_dotenv() -> int:
     """Load GoldenSwing env vars from a repo-root .env (if present).
 
@@ -210,18 +228,40 @@ def _load_dotenv() -> int:
     else from the file is trusted.  Returns the number loaded.
     """
     env_path = _dotenv_path()
-    if not env_path.is_file():
+    if not os.path.lexists(env_path):
         return 0
     loaded_keys: set[str] = set()
+    _authority_seen: dict[str, str] = {}
     # Capped regular-file read: a .env swapped for a FIFO after
     # the is_file check blocked startup in read_bytes forever.
+    # A symlink to a regular file loads (config5a: the capped
+    # helper's lstat silently refused it); a dangling symlink/
+    # FIFO/dir is named loudly, never "not found".
     raw_bytes = _read_capped_regular_file(env_path, cap=1_000_000)
+    if raw_bytes is None and env_path.is_symlink():
+        try:
+            import stat as _stat
+            fd = os.open(env_path, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0))
+            try:
+                if _stat.S_ISREG(os.fstat(fd).st_mode):
+                    raw_bytes = os.read(fd, 1_000_001)
+            finally:
+                os.close(fd)
+        except OSError:
+            raw_bytes = None
     if raw_bytes is None:
         try:
             size = env_path.stat().st_size
         except OSError:
+            print(f"MT5 startup: .env at {env_path} is not a "
+                  "readable regular file — line skipped "
+                  "(not loaded)", flush=True)
             return 0
         if size <= 1_000_000:
+            print(f"MT5 startup: .env at {env_path} is not a "
+                  "regular file — skipped (not loaded)",
+                  flush=True)
             return 0
         raw_bytes = b"x" * (1_000_001)  # oversized: named below
     if len(raw_bytes) > 1_000_000:
@@ -264,7 +304,17 @@ def _load_dotenv() -> int:
     # the line is skipped below.
     for raw in text.split("\n"):
         line = raw.strip().lstrip("\ufeff").strip()
-        if not line or line.startswith("#") or "=" not in line:
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            # Fullwidth ＝ / respelled separator on a GS line:
+            # silently dropping it hid a mis-typed key.
+            canon = _dotenv_canonical(line)
+            if re.match(r"(?:GS|MT5)_[A-Z0-9_]+=", canon):
+                print("MT5 startup: .env line for "
+                      f"{canon.split('=', 1)[0]} has a "
+                      "respelled separator — line skipped",
+                      flush=True)
             continue
         if re.match(r"export[ \t]", line, re.IGNORECASE):
             line = line[len("export"):].strip()
@@ -278,6 +328,11 @@ def _load_dotenv() -> int:
         # case-insensitive; a hand-edited gs_telegram_chat_id
         # silently loaded nothing on the Linux read side).
         if not re.fullmatch(r"(?i)(?:GS|MT5)_[A-Z0-9_]+", key):
+            canon = _dotenv_canonical(key)
+            if re.fullmatch(r"(?:GS|MT5)_[A-Z0-9_]+", canon):
+                print(f"MT5 startup: .env key {canon} is "
+                      "respelled (homoglyph/fullwidth/"
+                      "zero-width) — line skipped", flush=True)
             continue
         key = key.upper()
         if key in ("GS_MT5_DETACHED", "GS_MT5_SUPERVISOR_PID"):
@@ -338,6 +393,13 @@ def _load_dotenv() -> int:
         else:
             # Unquoted inline comment: "value # note".
             val = val.split(" #", 1)[0].strip()
+        if any(ord(c) in _DOTENV_INVISIBLE for c in val) \
+                and not key.endswith(
+                    ("PASSWORD", "TOKEN", "SECRET")):
+            print(f"MT5 startup: .env {key} contains an "
+                  "invisible/zero-width character — line "
+                  "skipped", flush=True)
+            continue
         if not val.strip() and key in loaded_keys \
                 and (os.environ.get(key) or "").strip():
             # A later blank duplicate must not wipe the value
@@ -368,6 +430,22 @@ def _load_dotenv() -> int:
                   "variable expansion, which .env does not do "
                   "— line skipped", flush=True)
             continue
+        # Duplicate authority key (config5c): GS_MT5_ALLOW_LIVE
+        # =0 then =1 silently enabled real-money trading on
+        # last-wins.  Conflicting duplicates keep the SAFEST
+        # value (0), named; agreeing duplicates load normally.
+        if key == "GS_MT5_ALLOW_LIVE":
+            _prev = _authority_seen.get(key)
+            if _prev is not None and _prev.strip() != val.strip():
+                print(f"MT5 startup: .env {key} has conflicting "
+                      f"duplicate values ({_prev!r} then "
+                      f"{val.strip()!r}) — safest value 0 stands",
+                      flush=True)
+                os.environ[key] = "0"
+                _authority_seen[key] = "0"
+                loaded_keys.add(key)
+                continue
+            _authority_seen[key] = val
         os.environ[key] = val
         loaded_keys.add(key)
     loaded = len(loaded_keys)
@@ -723,7 +801,7 @@ def _validated_journal_value(value) -> str | None:
     %VAR%/$VAR references are expanded HERE, once, so the
     supervisor's dir and the engine's file agree; an undefined
     %VAR% left behind is junk, not a literal directory name."""
-    if not isinstance(value, str):
+    if type(value) is not str:
         return None
     text = value.strip()
     if len(text) >= 2 and text[0] == text[-1] \
@@ -783,7 +861,10 @@ def _journal_value_from_argv(argv) -> str | None:
         return None
     value: str | None = None
     for i, arg in enumerate(argv):
-        if not isinstance(arg, str):
+        # Exact str only (config5c): a lying str subclass
+        # compared equal to "--" and hid --journal from the
+        # supervisor scan while argparse saw it.
+        if type(arg) is not str:
             continue
         if arg == "--":
             # Everything after -- is positional data for argparse
@@ -793,7 +874,7 @@ def _journal_value_from_argv(argv) -> str | None:
         if arg == "--journal":
             nxt = argv[i + 1] if i + 1 < len(argv) else None
             value = _validated_journal_value(nxt) \
-                if isinstance(nxt, str) \
+                if type(nxt) is str \
                 and not nxt.startswith("--") else None
         elif arg.startswith("--journal="):
             value = _validated_journal_value(
@@ -3448,7 +3529,7 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     # stale code after a ship and the screenshot could not say
     # which code it was on).
     if not isinstance(argv, (list, tuple)) or not all(
-            isinstance(a, str) for a in argv):
+            type(a) is str for a in argv):
         # A bare string argv iterated into per-character child
         # arguments; junk argv is a loud refusal, never a spawn.
         print(f"MT5 supervisor: unreadable argv {argv!r:.80} — "
@@ -3735,6 +3816,26 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
         _remove_supervisor_pid_file(pid_file, run_id=run_id)
 
 
+def _ascii_int_arg(text: str) -> int:
+    """CLI int, ASCII spelling only (config5c): argparse's
+    int() accepts 1_0 and unicode digits."""
+    if not re.fullmatch(r"[+-]?[0-9]+", text.strip()):
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII integer: {text!r}")
+    return int(text.strip(), 10)
+
+
+def _ascii_float_arg(text: str) -> float:
+    """CLI float, ASCII decimal only (config5c): nan/inf/
+    underscore/unicode spellings reject at the console."""
+    if not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+            r"(?:[eE][+-]?[0-9]+)?", text.strip()):
+        raise argparse.ArgumentTypeError(
+            f"not an ASCII decimal: {text!r}")
+    return float(text.strip())
+
+
 def _engine_arg_parser() -> argparse.ArgumentParser:
     """The engine child's CLI, stdlib-only so the supervisor
     fate can validate argv BEFORE spawning: an unknown flag
@@ -3759,9 +3860,9 @@ def _engine_arg_parser() -> argparse.ArgumentParser:
                          "initialize() — which can attach to a "
                          "different MT5 install than the one on "
                          "screen)")
-    ap.add_argument("--max-ticks", type=int, default=None)
-    ap.add_argument("--risk-pct", type=float, default=None)
-    ap.add_argument("--tick-interval", type=float, default=0.25)
+    ap.add_argument("--max-ticks", type=_ascii_int_arg, default=None)
+    ap.add_argument("--risk-pct", type=_ascii_float_arg, default=None)
+    ap.add_argument("--tick-interval", type=_ascii_float_arg, default=0.25)
     # Tri-state (default None): absent means the ENV decides
     # (GS_MT5_POLL_COMMANDS / GS_MT5_ALLOW_LIVE via from_env,
     # allow-live fail-closed to the exact value "1").  A plain

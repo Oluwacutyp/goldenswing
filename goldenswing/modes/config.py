@@ -19,6 +19,7 @@ modes.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 
 from ..backtest.ablation import P2_FLAGS
@@ -53,7 +54,12 @@ class ModeConfig:
         # negative cost added R to every trade, junk exit_style fell
         # into the scalp simulator in the runner.
         for name in ("name", "interval", "period"):
-            v = getattr(self, name)
+            raw_v = getattr(self, name)
+            # Stored text, not a lying str subclass's
+            # strip/lower/__eq__ (config5a).
+            v = str.__str__(raw_v) if isinstance(raw_v, str) \
+                else raw_v
+            object.__setattr__(self, name, v)
             # Padded tokens are refused, never stripped into a
             # different mode: interval=" 1h " used to miss the
             # runner's == "1h" swing branch and silently run the
@@ -61,11 +67,14 @@ class ModeConfig:
             if not isinstance(v, str) or not v.strip() \
                     or v != v.strip() \
                     or any(not ch.isprintable() for ch in v) \
-                    or (name != "name"
-                        and any(ch.isspace() for ch in v)):
+                    or (name != "name" and not re.fullmatch(
+                        r"[A-Za-z0-9]+", v)):
                 raise ValueError(f"ModeConfig.{name} must be a "
                                  f"non-empty unpadded str, got {v!r}")
-        if self.exit_style not in ("swing_v2", "nearest_pool"):
+        _exit = str.__str__(self.exit_style) if isinstance(
+            self.exit_style, str) else self.exit_style
+        object.__setattr__(self, "exit_style", _exit)
+        if _exit not in ("swing_v2", "nearest_pool"):
             raise ValueError(f"ModeConfig.exit_style unknown: "
                              f"{self.exit_style!r}")
         if not isinstance(self.killzone_only, bool):
@@ -76,7 +85,7 @@ class ModeConfig:
                 f"got {self.killzone_only!r}")
         kinds = self.allowed_kinds
         if isinstance(kinds, str):
-            kinds = frozenset({kinds})
+            kinds = frozenset({str.__str__(kinds)})
         elif kinds is not None:
             # Junk entries are refused, never silently dropped:
             # [123, "continuation"] used to reshape into a clean
@@ -89,21 +98,37 @@ class ModeConfig:
                 raise ValueError(  # noqa: TRY004 - refusal shape
                     "ModeConfig.allowed_kinds must be "
                                  "None, a kind, or a collection of kinds")
+            # Stored entries of a lying list/set subclass,
+            # plain-texted (config5a).
+            if isinstance(kinds, list):
+                kinds = list.copy(kinds)
+            elif isinstance(kinds, tuple):
+                kinds = tuple.__getitem__(kinds, slice(None))
+            elif isinstance(kinds, frozenset):
+                kinds = frozenset.copy(kinds)
+            elif isinstance(kinds, set):
+                kinds = set.copy(kinds)
             try:
-                kinds = frozenset(kinds)
+                kinds = frozenset(
+                    str.__str__(k) if isinstance(k, str) else k
+                    for k in kinds)
             except TypeError:
                 raise ValueError("ModeConfig.allowed_kinds entries "
                                  "must be kind names")
         if kinds is not None and (not kinds or any(
-                not isinstance(k, str) or not k or k != k.strip()
+                not isinstance(k, str)
+                or not re.fullmatch(r"[a-z][a-z0-9_]*", k)
                 for k in kinds)):
             raise ValueError("ModeConfig.allowed_kinds entries must "
                              f"be non-empty kind names, got {kinds!r}")
         object.__setattr__(self, "allowed_kinds", kinds)
-        if isinstance(self.horizon, bool) \
-                or not isinstance(self.horizon, int) or self.horizon < 1:
+        _horizon = int.__int__(self.horizon) if isinstance(
+            self.horizon, int) and not isinstance(
+                self.horizon, bool) else None
+        if _horizon is None or _horizon < 1:
             raise ValueError(f"ModeConfig.horizon must be int >= 1, "
                              f"got {self.horizon!r}")
+        object.__setattr__(self, "horizon", _horizon)
         for name, lo, strict in (("threshold", 0.0, True),
                                  ("min_displacement", 0.0, False),
                                  ("stop_buffer_atr", 0.0, False),
@@ -112,14 +137,22 @@ class ModeConfig:
             # threshold <= 0 trades every scanned signal: refused.
             # A huge int (10**400) is degenerate too — math.isfinite
             # raised OverflowError on it instead of refusing.
+            # Stored numeric value, plain float stored back:
+            # a lying float subclass's __le__/__float__ must
+            # not pass a zero threshold / negative cost.
+            if isinstance(v, bool) or not isinstance(
+                    v, (int, float)):
+                raise ValueError(  # noqa: TRY004 - config refusal shape
+                    f"ModeConfig.{name} degenerate: {v!r}")
             try:
-                finite = math.isfinite(v)
-            except (OverflowError, TypeError):
-                finite = False
-            if isinstance(v, bool) or not isinstance(v, (int, float)) \
-                    or not finite \
-                    or (v <= lo if strict else v < lo):
+                plain = float.__float__(v) if isinstance(
+                    v, float) else float(int.__int__(v))
+            except OverflowError:
+                plain = math.inf
+            if not math.isfinite(plain) or (
+                    plain <= lo if strict else plain < lo):
                 raise ValueError(f"ModeConfig.{name} degenerate: {v!r}")
+            object.__setattr__(self, name, plain)
 
     def detector_config(self, route_table: object = None) -> DetectorConfig:
         """The one detector every mode shares (Combo A + Phase-2

@@ -36,6 +36,7 @@ sheet; the live surface uses the compact desk.
 from __future__ import annotations
 
 import math
+import re
 
 STATE_NAMES = {
     0: "IDLE", 1: "HTF_ZONE_APPROACH", 2: "LIQUIDITY_SWEEP",
@@ -47,14 +48,41 @@ STATE_NAMES = {
 def _finite(value) -> float | None:
     """Exact finite numeric or None — bool/str/nan/inf are
     absent reads, never rendered as numbers."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    # Stored value only: a subclass __float__ can lie, and
+    # float(10**400) OverflowError'd the whole render.  Numpy
+    # scalars (live ATR/price reads) stay readable.
+    if type(value) in (int, float):
+        try:
+            v = float(value)
+        except OverflowError:
+            return None
+    elif isinstance(value, float):
+        v = float.__float__(value)
+    elif isinstance(value, int) and not isinstance(value, bool):
+        try:
+            v = float(int.__int__(value))
+        except OverflowError:
+            return None
+    elif type(value).__module__ == "numpy":
+        try:
+            v = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
         return None
-    v = float(value)
     return v if math.isfinite(v) else None
 
 
 def _dict(value) -> dict:
-    return dict(value) if isinstance(value, dict) else {}
+    # Stored items only: a dict subclass can forge keys/values
+    # through overridden keys()/__getitem__ (dict(value) reads
+    # through them); dict.items reads the stored mapping.
+    if not isinstance(value, dict):
+        return {}
+    try:
+        return dict(dict.items(value))
+    except Exception:  # noqa: BLE001 — unreadable = absent
+        return {}
 
 
 def _v(value, fmt="{:.1f}", default="n/a"):
@@ -84,20 +112,35 @@ def _r(value):
 
 def _direction(value) -> int | None:
     """Exactly ±1 or absent — True/1.9 are not a side."""
-    if isinstance(value, bool):
-        return None
-    return value if value in (1, -1) else None
+    # Exact int only: 1.0 and an __eq__-forging subclass both
+    # read as a side (LONG) before.
+    return value if type(value) is int and value in (1, -1) \
+        else None
+
+
+_SEPARATORS = re.compile(
+    r"[\x00-\x1f\x7f\u0085\u2028\u2029\u202a-\u202e"
+    r"\u2066-\u2069\u200b-\u200f\ufeff]+")
 
 
 def _text(value, default="n/a") -> str:
-    if value is None or value == "":
-        return default
-    return str(value).replace("\r", " ").replace("\n", " ")
+    """One clean line or the default: exact str (stored text,
+    never a lying __str__), separators/bidi/control folded so
+    a field cannot forge status rows, length capped."""
+    if type(value) is str:
+        text = _SEPARATORS.sub(" ", value).strip()[:300]
+        return text if text else default
+    if type(value) is bool:
+        return str(value)
+    if type(value) is int and abs(value) < 10 ** 15:
+        return str(value)
+    v = _finite(value)
+    return str(v) if v is not None else default
 
 
 def _targets(trade: dict) -> list:
     targets = trade.get("targets")
-    if not isinstance(targets, (list, tuple)):
+    if type(targets) not in (list, tuple):
         return []
     return list(targets)
 
@@ -158,16 +201,16 @@ def build_snapshot(*, narrative=None, management=None,
     snap["state_since"] = st.get("state_since")
     snap["state_narrative"] = st.get("state_narrative")
     narrative = st.get("narrative")
-    snap["narrative_log"] = [str(x) for x in narrative] \
-        if isinstance(narrative, (list, tuple)) else []
+    snap["narrative_log"] = [_text(x, "") for x in narrative[:50]] \
+        if type(narrative) in (list, tuple) else []
     snap["management"] = _dict(management) or _dict(st.get("management"))
     snap["entry_zone"] = _dict(entry_zone) or _dict(st.get("zone"))
     snap["opposing"] = _dict(opposing) or _dict(st.get("opposing"))
     snap["tp_adjustment"] = _dict(tp_adjustment)
     snap["sandwich"] = _dict(sandwich)
-    snap["nearest_zones"] = [_dict(z) for z in nearest_zones
+    snap["nearest_zones"] = [_dict(z) for z in nearest_zones[:50]
                              if isinstance(z, dict)] \
-        if isinstance(nearest_zones, (list, tuple)) else []
+        if type(nearest_zones) in (list, tuple) else []
     plan = _dict(snap["trade"].get("plan"))
     snap["min_lot"] = _dict(min_lot) or _dict(plan.get("min_lot"))
     # Trade basics from the narrative entry when the caller
@@ -193,27 +236,27 @@ def format_trade_status(snap: dict) -> str:
     lines = ["===== GOLDENSWING — ACTIVE TRADE DESK =====", ""]
     # 1. REGIME + STATE MACHINE
     lines.append("--- 1. REGIME + STATE MACHINE ---")
-    lines.append(f"Regime: {s.get('regime', 'n/a')}")
-    lines.append(f"Regime since: {s.get('regime_since', 'n/a')}")
+    lines.append(f"Regime: {_text(s.get('regime'))}")
+    lines.append(f"Regime since: {_text(s.get('regime_since'))}")
     lines.append("Regime lock remaining: "
                  f"{_v(s.get('regime_lock_remaining_h1'), '{:.0f}')} H1 bars")
     lines.append("Breakout confirm count: "
                  f"{_v(s.get('breakout_confirm_count'), '{:.0f}')}/2")
     lines.append("Regime state: persisted "
-                 f"({s.get('regime_state_file', 'n/a')}, last saved "
-                 f"{s.get('regime_state_last_saved', 'n/a')}, "
+                 f"({_text(s.get('regime_state_file'))}, last saved "
+                 f"{_text(s.get('regime_state_last_saved'))}, "
                  f"version {_v(s.get('regime_state_version'), '{:.0f}')})")
     st = s.get("state")
     st_name = STATE_NAMES.get(st, "n/a") \
-        if isinstance(st, int) and not isinstance(st, bool) \
+        if type(st) is int \
         else _text(st)
-    lines.append(f"State: STATE {st} {st_name}")
-    lines.append(f"State since: {s.get('state_since', 'n/a')}")
+    lines.append(f"State: STATE {_text(st)} {_text(st_name)}")
+    lines.append(f"State since: {_text(s.get('state_since'))}")
     _log = s.get("narrative_log")
-    _log_txt = " ".join(str(x) for x in _log) \
-        if isinstance(_log, (list, tuple)) else ""
+    _log_txt = " ".join(_text(x, "") for x in _log[:50]) \
+        if type(_log) in (list, tuple) else ""
     lines.append("Narrative: "
-                 f"{_text(s.get('state_narrative'), '') or _log_txt or 'n/a'}")
+                 f"{_text(s.get('state_narrative'), '') or _text(_log_txt, '') or 'n/a'}")
     lines.append("")
     # 2. ZONES
     lines.append("--- 2. ZONES (persistent 3-year store) ---")
@@ -227,12 +270,12 @@ def format_trade_status(snap: dict) -> str:
                      f"({_v(adj.get('opposing_distance_price'))} price, "
                      f"{_v(adj.get('opposing_distance_atr'))} ATR)")
         lines.append(f"Opposing TP adjustment: "
-                     f"{adj.get('log', 'n/a')}")
+                     f"{_text(adj.get('log'))}")
     else:
         lines.append("Opposing zone: none")
     nearest = [z for z in s.get("nearest_zones") or []
                if isinstance(z, dict)] \
-        if isinstance(s.get("nearest_zones"), (list, tuple)) else []
+        if type(s.get("nearest_zones")) in (list, tuple) else []
     if nearest:
         lines.append("Nearest MAJOR zones:")
         for i, z in enumerate(nearest[:3], 1):
@@ -243,7 +286,7 @@ def format_trade_status(snap: dict) -> str:
     zc = _dict(s.get("zone_cache"))
     lines.append(f"Zone cache: {_v(zc.get('active'), '{:.0f}')} active zones, "
                  f"{_v(zc.get('nearby'), '{:.0f}')} nearby, last refresh "
-                 f"{zc.get('last_refresh', 'n/a')}, query p95 "
+                 f"{_text(zc.get('last_refresh'))}, query p95 "
                  f"{_v(zc.get('query_p95_ms'))}ms")
     sw = _dict(s.get("sandwich"))
     if sw.get("present") is True:
@@ -269,10 +312,10 @@ def format_trade_status(snap: dict) -> str:
     style = tr.get("style") or mgmt.get("style") or "n/a"
     lines.append(f"Trade: {d_txt} {_v(tr.get('lots'))} @ "
                  f"{_v(tr.get('entry_price'))}, "
-                 f"entry type {tr.get('entry_type', 'n/a')}, "
-                 f"entry time {tr.get('entry_time', 'n/a')}, "
-                 f"fill {tr.get('fill_status', 'n/a')}, "
-                 f"style {style}")
+                 f"entry type {_text(tr.get('entry_type'))}, "
+                 f"entry time {_text(tr.get('entry_time'))}, "
+                 f"fill {_text(tr.get('fill_status'))}, "
+                 f"style {_text(style)}")
     # Sizing formula, rendered with its live inputs (owner ruling
     # 2026-10-24): the authorized risk is k x equity x C, C held
     # at 1.0 — no honest confidence field exists at order time.
@@ -280,7 +323,7 @@ def format_trade_status(snap: dict) -> str:
     _eq = _finite(_dict(s.get("margin")).get("equity")) or 0.0
     lines.append(f"Size: lots {_v(tr.get('lots'))}, multiplier "
                  f"{_v(mgmt.get('size_mult') or plan.get('size_mult'))}x, "
-                 f"reason {tr.get('size_reason', mgmt.get('confirm_kind', 'n/a'))}, "
+                 f"reason {_text(tr.get('size_reason', mgmt.get('confirm_kind')))}, "
                  f"$ risk {_money(tr.get('risk_usd'))} "
                  f"(k {_k} x ${_eq:.2f} equity x C 1.0)")
     # Min-lot floor: the min order is 0.01 lots; SL is
@@ -295,8 +338,8 @@ def format_trade_status(snap: dict) -> str:
     lines.append(f"SL: {_v(tr.get('stop'))} "
                  f"({_v(tr.get('sl_distance_atr'))} ATR, "
                  f"{_r(tr.get('sl_distance_r'))}), basis "
-                 f"{tr.get('sl_basis', 'min(sweep, FVG, CHoCH) - buffer')}, "
-                 f"moved: {tr.get('sl_moved', 'n/a')}, "
+                 f"{_text(tr.get('sl_basis'), 'min(sweep, FVG, CHoCH) - buffer')}, "
+                 f"moved: {_text(tr.get('sl_moved'))}, "
                  f"trailing level {_v(tr.get('trailing_level'))}")
     # TPs: prefer the management plan (it carries the adjusted
     # ladder); fall back to the entry plan targets.
@@ -308,21 +351,22 @@ def format_trade_status(snap: dict) -> str:
         tp_rows.append((i, price,
                         mgmt.get(f"tp{i}_r"),
                         mgmt.get(f"tp{i}_pct"),
-                        tr.get(f"tp{i}_status", "pending"),
-                        tr.get(f"tp{i}_adjustment", "")))
+                        _text(tr.get(f"tp{i}_status"), "pending"),
+                        _text(tr.get(f"tp{i}_adjustment"), "")))
     for i, price, r_mult, pct, status, adj_reason in tp_rows:
         if price is None and i == 3 and adj.get("tp3") is None \
                 and opp:
             lines.append(f"TP{i}: NONE (removed, opposing "
-                         f"{opp.get('tier', '')})")
+                         f"{_text(opp.get('tier'), '')})")
             continue
-        pct_txt = f"{pct * 100:.0f}%" \
-            if _finite(pct) is not None else "n/a"
+        _pct = _finite(pct)
+        pct_txt = f"{_pct * 100:.0f}%" if _pct is not None \
+            else "n/a"
         extra = f" ({adj_reason})" if adj_reason else ""
         if i == 2 and adj.get("moved") is True:
             extra = (f" (moved from "
                      f"+{_v(tr.get('tp2_original_r'))}R, "
-                     f"{adj.get('log', '')})")
+                     f"{_text(adj.get('log'), '')})")
         lines.append(f"TP{i}: {_v(price)} {_r(r_mult)} {pct_txt} "
                      f"{status}{extra}")
     cur = _dict(s.get("current"))
@@ -334,46 +378,46 @@ def format_trade_status(snap: dict) -> str:
                  f"unrealized P&L {_money(cur.get('pnl_usd'))} "
                  f"({_r(cur.get('pnl_r'))}), R multiple "
                  f"{_r(cur.get('r_multiple'))}, time in trade "
-                 f"{cur.get('time_in_trade', 'n/a')}, time stop "
+                 f"{_text(cur.get('time_in_trade'))}, time stop "
                  f"remaining {_v(cur.get('time_stop_remaining_h1'), '{:.0f}')} H1 bars")
     fp = _dict(s.get("footprint"))
     lines.append(f"Footprint: score {_v(fp.get('score'), '{:.0f}')} "
-                 f"({fp.get('classification', 'n/a')}), "
-                 f"SMT {fp.get('smt', 'n/a')}, "
-                 f"AMD {fp.get('amd', 'n/a')}, "
-                 f"Judas {fp.get('judas', 'n/a')}, "
-                 f"CTA {fp.get('cta', 'n/a')}, "
-                 f"retail trap {fp.get('retail_trap', 'n/a')}")
-    lines.append(f"Management: breakeven {mgmt.get('breakeven', tr.get('breakeven', 'n/a'))}, "
-                 f"trailing {mgmt.get('trailing', tr.get('trailing', 'n/a'))}, "
-                 f"partials taken {tr.get('partials_taken', 'n/a')}, "
-                 f"runner {mgmt.get('runner', tr.get('runner', 'n/a'))}, "
+                 f"({_text(fp.get('classification'))}), "
+                 f"SMT {_text(fp.get('smt'))}, "
+                 f"AMD {_text(fp.get('amd'))}, "
+                 f"Judas {_text(fp.get('judas'))}, "
+                 f"CTA {_text(fp.get('cta'))}, "
+                 f"retail trap {_text(fp.get('retail_trap'))}")
+    lines.append(f"Management: breakeven {_text(mgmt.get('breakeven', tr.get('breakeven')))}, "
+                 f"trailing {_text(mgmt.get('trailing', tr.get('trailing')))}, "
+                 f"partials taken {_text(tr.get('partials_taken'))}, "
+                 f"runner {_text(mgmt.get('runner', tr.get('runner')))}, "
                  f"invalidation { _v(tr.get('invalidation'))}, "
-                 f"next action: {tr.get('next_action', mgmt.get('next_action', 'n/a'))}")
+                 f"next action: {_text(tr.get('next_action', mgmt.get('next_action')))}")
     po = _dict(s.get("pending_orders"))
-    lines.append(f"Pending orders: audit {po.get('audit_status', 'n/a')}, "
-                 f"tickets {po.get('tickets', 'n/a')}, "
-                 f"expiry {po.get('expiry_bars', 'n/a')} bars, "
-                 f"decay {po.get('decay_bars', 'n/a')} bars")
+    lines.append(f"Pending orders: audit {_text(po.get('audit_status'))}, "
+                 f"tickets {_text(po.get('tickets'))}, "
+                 f"expiry {_text(po.get('expiry_bars'))} bars, "
+                 f"decay {_text(po.get('decay_bars'))} bars")
     lines.append("")
     # 4. FEED + EXECUTION
     lines.append("--- 4. FEED + EXECUTION ---")
     fd = _dict(s.get("feed"))
-    lines.append(f"Feed: {fd.get('status', 'n/a')}, last tick "
-                 f"{fd.get('last_tick', 'n/a')}, last bars "
-                 f"{fd.get('last_bars', 'n/a')}")
-    lines.append(f"D1 bias: structure {fd.get('d1_bias_structure', 'n/a')}, "
-                 f"EMA {fd.get('d1_bias_ema', 'n/a')}, "
-                 f"hold {fd.get('d1_hold_state', 'n/a')}")
-    lines.append(f"H4 bias: {fd.get('h4_bias', 'n/a')}, macro "
-                 f"alignment {fd.get('macro_alignment', 'n/a')}")
+    lines.append(f"Feed: {_text(fd.get('status'))}, last tick "
+                 f"{_text(fd.get('last_tick'))}, last bars "
+                 f"{_text(fd.get('last_bars'))}")
+    lines.append(f"D1 bias: structure {_text(fd.get('d1_bias_structure'))}, "
+                 f"EMA {_text(fd.get('d1_bias_ema'))}, "
+                 f"hold {_text(fd.get('d1_hold_state'))}")
+    lines.append(f"H4 bias: {_text(fd.get('h4_bias'))}, macro "
+                 f"alignment {_text(fd.get('macro_alignment'))}")
     mg = _dict(s.get("margin"))
     lines.append(f"Margin: equity {_money(mg.get('equity'))}, "
                  f"used {_money(mg.get('margin_used'))}, free "
                  f"{_money(mg.get('free_margin'))}, shield "
-                 f"{mg.get('shield', 'n/a')}")
+                 f"{_text(mg.get('shield'))}")
     jn = _dict(s.get("journal"))
-    lines.append(f"Journal: last entry {jn.get('last_entry', 'n/a')}, "
+    lines.append(f"Journal: last entry {_text(jn.get('last_entry'))}, "
                  f"trades today {_v(jn.get('trades_today'), '{:.0f}')}, "
                  f"daily P&L {_money(jn.get('daily_pnl'))}, "
                  f"daily {_r(jn.get('daily_r'))}")
@@ -387,14 +431,14 @@ def _desk_zone_line(label: str, zone) -> str:
     zone = _dict(zone)
     bits = []
     if zone.get("tf"):
-        bits.append(str(zone["tf"]))
+        bits.append(_text(zone["tf"], ""))
     if _finite(zone.get("level")) is not None:
         bits.append(_v(zone.get("level")))
     detail = []
     if _finite(zone.get("score")) is not None:
         detail.append(f"score {_v(zone.get('score'), '{:.0f}')}")
     if zone.get("tier"):
-        detail.append(f"tier {zone['tier']}")
+        detail.append(f"tier {_text(zone['tier'], '')}")
     if _finite(zone.get("touches")) is not None:
         detail.append(f"touches {_v(zone.get('touches'), '{:.0f}')}")
     if _finite(zone.get("displacement_atr")) is not None:
@@ -403,11 +447,11 @@ def _desk_zone_line(label: str, zone) -> str:
     if _finite(zone.get("age_d1")) is not None:
         detail.append(f"age {_v(zone.get('age_d1'), '{:.1f}')}d")
     if zone.get("mitigation_status"):
-        detail.append(str(zone["mitigation_status"]))
+        detail.append(_text(zone["mitigation_status"], ""))
     if zone.get("last_tested"):
-        detail.append(f"last tested {zone['last_tested']}")
+        detail.append(f"last tested {_text(zone['last_tested'], '')}")
     if zone.get("last_pattern"):
-        detail.append(f"last pattern {zone['last_pattern']}")
+        detail.append(f"last pattern {_text(zone['last_pattern'], '')}")
     line = f"{label}: " + " ".join(bits)
     if detail:
         line += " (" + ", ".join(detail) + ")"
@@ -423,14 +467,17 @@ def format_trade_desk(snap: dict) -> str | None:
     s = _dict(snap)
     tr = _dict(s.get("trade"))
     direction = _direction(tr.get("direction"))
-    if direction is None and not _dict(s.get("management")):
+    _open = any(_finite(tr.get(k)) is not None
+                for k in ("lots", "entry_price", "stop"))
+    if direction is None and not _open \
+            and not _dict(s.get("management")):
         return None
     cur = _dict(s.get("current"))
     mgmt = _dict(s.get("management"))
     st = s.get("state")
     st_name = STATE_NAMES.get(st) \
-        if isinstance(st, int) and not isinstance(st, bool) \
-        else st if isinstance(st, str) and st else None
+        if type(st) is int \
+        else _text(st, "") or None
     d_txt = "LONG" if direction == 1 else (
         "SHORT" if direction == -1 else "trade")
     verdict = f"Verdict: {d_txt}"
@@ -448,12 +495,12 @@ def format_trade_desk(snap: dict) -> str | None:
     if st_name:
         verdict += f" — state {st_name}"
     if mgmt.get("next_action"):
-        verdict += f"; next: {mgmt['next_action']}"
+        verdict += f"; next: {_text(mgmt['next_action'], '')}"
     lines = [verdict]
     # Regime + state machine — only the facts the machine holds.
     regime_bits = []
     if s.get("regime") and s.get("regime") != "unknown":
-        regime_bits.append(f"regime {s['regime']}")
+        regime_bits.append(f"regime {_text(s['regime'], '')}")
     if _finite(s.get("regime_lock_remaining_h1")) is not None:
         regime_bits.append(
             "lock "
@@ -466,8 +513,8 @@ def format_trade_desk(snap: dict) -> str | None:
         lines.append("Regime: " + ", ".join(regime_bits))
     _log = s.get("narrative_log")
     narrative = _text(s.get("state_narrative"), "") or (
-        " ".join(str(x) for x in _log)
-        if isinstance(_log, (list, tuple)) else "")
+        " ".join(_text(x, "") for x in _log[:50])
+        if type(_log) in (list, tuple) else "")
     if narrative:
         lines.append(f"Narrative: {narrative}")
     if _dict(s.get("entry_zone")):
@@ -481,7 +528,8 @@ def format_trade_desk(snap: dict) -> str | None:
             line += f" — {_r(adj.get('opposing_r'))} away"
         lines.append(line)
         if adj.get("log"):
-            lines.append(f"Opposing TP adjustment: {adj['log']}")
+            lines.append(
+                f"Opposing TP adjustment: {_text(adj['log'], '')}")
     sw = _dict(s.get("sandwich"))
     if sw.get("present") is True:
         lines.append(
@@ -492,7 +540,7 @@ def format_trade_desk(snap: dict) -> str | None:
     if _finite(tr.get("stop")) is not None:
         sl = f"SL: {_v(tr.get('stop'))}"
         if tr.get("sl_moved"):
-            sl += f" (moved: {tr['sl_moved']})"
+            sl += f" (moved: {_text(tr['sl_moved'], '')})"
         if _finite(tr.get("trailing_level")) is not None:
             sl += f", trailing {_v(tr.get('trailing_level'))}"
         lines.append(sl)
@@ -506,11 +554,11 @@ def format_trade_desk(snap: dict) -> str | None:
         row = f"TP{i}: {_v(price)}"
         if _finite(mgmt.get(f"tp{i}_r")) is not None:
             row += f" {_r(mgmt.get(f'tp{i}_r'))}"
-        pct = mgmt.get(f"tp{i}_pct")
-        if _finite(pct) is not None:
+        pct = _finite(mgmt.get(f"tp{i}_pct"))
+        if pct is not None:
             row += f" {pct * 100:.0f}%"
         if tr.get(f"tp{i}_status"):
-            row += f" {tr[f'tp{i}_status']}"
+            row += f" {_text(tr[f'tp{i}_status'], '')}"
         lines.append(row)
     mgmt_bits = []
     for label, key in (("breakeven", "breakeven"),
@@ -519,18 +567,19 @@ def format_trade_desk(snap: dict) -> str | None:
                        ("style", "style")):
         value = mgmt.get(key, tr.get(key))
         if value:
-            mgmt_bits.append(f"{label} {value}")
+            mgmt_bits.append(f"{label} {_text(value, '')}")
     if _finite(tr.get("invalidation")) is not None:
         mgmt_bits.append(f"invalidation {_v(tr.get('invalidation'))}")
     if mgmt.get("next_action"):
-        mgmt_bits.append(f"next action: {mgmt['next_action']}")
+        mgmt_bits.append(
+            f"next action: {_text(mgmt['next_action'], '')}")
     if mgmt_bits:
         lines.append("Management: " + ", ".join(mgmt_bits))
     fp = _dict(s.get("footprint"))
     if _finite(fp.get("score")) is not None:
         lines.append(
             f"Footprint: score {_v(fp.get('score'), '{:.0f}')}"
-            + (f" ({fp['classification']})"
+            + (f" ({_text(fp['classification'], '')})"
                if fp.get("classification") else ""))
     ml = _dict(s.get("min_lot"))
     if ml:

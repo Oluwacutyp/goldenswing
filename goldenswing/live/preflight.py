@@ -250,16 +250,29 @@ def _warmup_checks(snap: dict) -> list[Check]:
         # contradicts itself (warmed beside bars=0, a failure
         # reason, or an invented clock) proves the opposite.
         bars = row.get("bars") if type(row) is dict else None
+        signals = row.get("signals") if type(row) is dict else None
         reason = row.get("reason") if type(row) is dict else None
         clock = row.get("clock") if type(row) is dict else None
         formation = (row.get("formation_tf")
                      if type(row) is dict else None)
+        frames = snap.get("frame_bars")
+        frame_n = (_exact_int(frames.get(clock))
+                   if type(frames) is dict
+                   and type(clock) is str else None)
         if type(row) is not dict \
                 or row.get("warmed") is not True \
                 or type(name) is not str or not name.strip() \
                 or (bars is not None
                     and (_exact_int(bars) is None
-                         or _exact_int(bars) < 1)) \
+                         or not 1 <= _exact_int(bars)
+                         <= 10_000_000
+                         or (frame_n is not None
+                             and frame_n >= 0
+                             and _exact_int(bars) > frame_n))) \
+                or (signals is not None
+                    and (_exact_int(signals) is None
+                         or not 0 <= _exact_int(signals)
+                         <= 10_000_000)) \
                 or (reason is not None
                     and not (type(reason) is str
                              and not reason.strip())) \
@@ -360,6 +373,18 @@ def _risk_checks(snap: dict) -> list[Check]:
         return [Check("risk halt", WARN,
                       "peak_drawdown_pct corrupt (< 0) — "
                       "halt proximity unproven")]
+    if _equity is not None and _equity <= 0:
+        return [Check("risk halt", FAIL,
+                      "risk equity <= 0 but no halt latched — "
+                      "guard state inconsistent")]
+    if _equity is not None and _equity > 1e12:
+        return [Check("risk halt", WARN,
+                      "risk equity corrupt (huge) — "
+                      "halt proximity unproven")]
+    if _start is not None and _start > 1e12:
+        return [Check("risk halt", WARN,
+                      "day_start_balance corrupt (huge) — "
+                      "halt proximity unproven")]
     if _limit is not None and not 0.01 <= _limit <= 0.50:
         # A 99% limit disables the drawdown guard exactly like
         # a 10**9 loss cap; a 0.1% limit halts on spread noise.
@@ -395,6 +420,13 @@ def _risk_checks(snap: dict) -> list[Check]:
                 f"{_limit:.0%} limit, current {_dd:.1%} still "
                 "above the clear line, but no halt latched — "
                 "guard state inconsistent")]
+    if _peak is not None and _peak > 1.0:
+        # Peak past 100% means equity went deeply negative and
+        # recovered — a fabricated/corrupt guard read (c5b2:
+        # peak 500% beside current 0% read PASS).
+        return [Check("risk halt", WARN,
+                      "peak_drawdown_pct corrupt (> 100%) — "
+                      "halt proximity unproven")]
     _acct = _section(snap, "account")
     _acct_equity = (_finite(_acct.get("equity"))
                     if _acct else None)
@@ -501,6 +533,7 @@ def _mirror_checks(snap: dict) -> list[Check]:
     # PASS on junk (config4b).  Duplicates double-send.  ASCII
     # digits only: \d also matches Arabic-Indic digits (c5b).
     if any(not re.fullmatch(r"-?[1-9][0-9]{0,18}", r)
+           or not -2**63 <= int(r) < 2**63
            for r in recipients):
         return [Check("mirror scoping", WARN,
                       "predicate ok but alert recipients are not "
@@ -627,8 +660,13 @@ def _autostart_checks(snap: dict) -> list[Check]:
                  r"supervisor)\b|\b(dead|stopped|disabled|"
                  r"exited|crashed|missing|absent|killed|offline|"
                  r"inactive|terminated|unregistered|"
-                 r"deregistered)\b|\bnever\s+(started|ran|"
-                 r"running|present|alive)\b|\bisn'?t\b|"
+                 r"deregistered|uninstalled|removed|deleted|"
+                 r"gone|down|off|unreachable|hung|frozen|"
+                 r"silent|stale|expired)\b|\bnever\s+"
+                 r"(started|ran|running|present|alive)\b|"
+                 r"\bno\s+longer\b|\bisn'?t\b|"
+                 r"\b(alive|present|running|installed|"
+                 r"registered)\s*[:=]\s*(false|no|0|off)\b|"
                  r"kill switch|crash-loop backoff",
                  _neg):
         return [Check("autostart", FAIL,
@@ -640,9 +678,12 @@ def _autostart_checks(snap: dict) -> list[Check]:
         return [Check("autostart", FAIL,
                       f"autostart journal last line reports "
                       f"failure: {last[:120]}")]
-    if not re.search(r"goldenswing|watchdog|task|tick|alive|"
-                     r"present|installed|register|spawn|"
-                     r"supervisor", canon):
+    # Word boundaries: "taskbar"/"ticklish"/"presenting"
+    # contain the proof words as substrings and read PASS.
+    if not re.search(r"\b(goldenswing|watchdog|tasks?|tick|"
+                     r"alive|present|installed|registered|"
+                     r"register|spawn\w*|supervisor)\b",
+                     canon):
         # A fresh line about nothing ("hello world") is not a
         # watchdog tick — content must name the survival proof.
         return [Check("autostart", FAIL,
@@ -859,6 +900,39 @@ def _account_checks(snap: dict) -> list[Check]:
                          f"balance {_bal:.2f} beside equity "
                          f"{equity:.2f} with full free margin — "
                          "account read inconsistent"))
+    # Identity/connection facts the real account read carries:
+    # disconnected beside a stale equity, blank currency, zero
+    # leverage or a junk login all read PASS (c5b2).  Absent is
+    # unknown (older shapes omit them); present-corrupt is not.
+    if "connected" in acct and acct.get("connected") is not None:
+        if acct.get("connected") is False:
+            out.append(Check(
+                "account", FAIL,
+                "terminal disconnected — equity read is stale"))
+        elif acct.get("connected") is not True:
+            out.append(Check(
+                "account", WARN,
+                "connected flag unreadable — account read "
+                "unproven"))
+    if "currency" in acct and acct.get("currency") is not None:
+        _cur = acct.get("currency")
+        if type(_cur) is not str or not _cur.strip() \
+                or len(_cur.strip()) > 16:
+            out.append(Check("account", WARN,
+                             "currency unreadable — account "
+                             "read unproven"))
+    if "leverage" in acct and acct.get("leverage") is not None:
+        _lev = _finite(acct.get("leverage"))
+        if _lev is None or not 0 < _lev <= 1_000_000:
+            out.append(Check("account", WARN,
+                             "leverage unreadable/corrupt — "
+                             "account read unproven"))
+    if "login" in acct and acct.get("login") is not None:
+        _login = _exact_int(acct.get("login"))
+        if _login is None or not 0 < _login < 2**63:
+            out.append(Check("account", WARN,
+                             "login unreadable/corrupt — "
+                             "account read unproven"))
     if not out:
         out.append(Check("account", PASS,
                          f"demo, equity {equity}"))
@@ -925,14 +999,22 @@ def render_preflight(checks, *, code_version: str = "") -> str:
                 rows.append(Check("?", FAIL,
                                   "check row unreadable"))
                 continue
+            _name = (_clean_text(name, 80)
+                     if type(name) is str else "")
+            # A PASS row whose name/detail is unreadable
+            # (subclass liar, junk detail, "?") proves no
+            # check ran — it must not count green (c5b2).
+            _readable = bool(_name) and _name != "?" \
+                and type(detail) is str
             rows.append(Check(
-                _clean_text(name, 80) if type(name) is str
-                and _clean_text(name, 80) else "?",
+                _name if _name else "?",
                 # Exact str only: an object whose __eq__ claims
                 # "PASS" forged a green headline (config4b).
                 status if type(status) is str
-                and status in (PASS, WARN, FAIL) else FAIL,
-                _clean_text(detail)))
+                and status in (PASS, WARN, FAIL)
+                and _readable else FAIL,
+                _clean_text(detail)
+                if type(detail) is str else "?"))
     if len({(c.name, c.status, c.detail) for c in rows}) \
             != len(rows):
         # Exact-duplicate rows are copies, not checks: nine
@@ -940,6 +1022,17 @@ def render_preflight(checks, *, code_version: str = "") -> str:
         # with eight checks never run (c5b).
         rows.append(Check("preflight", FAIL,
                           "duplicate check rows — report "
+                          "unproven"))
+    _pass_names = [_canon(c.name) for c in rows
+                   if c.status == PASS]
+    if len(set(_pass_names)) != len(_pass_names):
+        # Same check PASSing twice under distinct details is
+        # copies, not checks: nine "account" PASS rows
+        # rendered green with eight checks never run (c5b2).
+        # (WARN/FAIL rows may repeat a name — timeframes and
+        # account legitimately emit several.)
+        rows.append(Check("preflight", FAIL,
+                          "duplicate PASS check rows — report "
                           "unproven"))
     if len(rows) > 100:
         # The real preflight emits ~10 rows; hundreds of forged

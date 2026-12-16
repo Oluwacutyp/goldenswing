@@ -29,6 +29,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -64,6 +65,40 @@ _ENV_TRUE_WORDS = ("1", "true", "yes", "on")
 _ENV_FALSE_WORDS = ("0", "false", "no", "off")
 
 
+def _norm_word(raw) -> str:
+    """Respelled word normalized (config5c): NFKC folds
+    fullwidth, zero-width chars strip; homoglyphs stay junk."""
+    if type(raw) is not str:
+        return ""
+    text = unicodedata.normalize("NFKC", raw)
+    text = "".join(c for c in text
+                   if c not in "\u200b\u200c\u200d\ufeff")
+    return text.strip().lower()
+
+
+def _paths_alias(a, b) -> bool:
+    """Same-file config paths (config5c): identical,
+    casefold-equal (Windows box), resolved-equal, hardlinked."""
+    try:
+        pa, pb = Path(a), Path(b)
+        if str(pa).replace("\\", "/").casefold() \
+                == str(pb).replace("\\", "/").casefold():
+            return True
+        try:
+            if str(pa.resolve()).casefold() \
+                    == str(pb.resolve()).casefold():
+                return True
+        except (OSError, RuntimeError):
+            pass
+        try:
+            return pa.exists() and pb.exists() \
+                and os.path.samefile(pa, pb)
+        except OSError:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _env_flag(name: str, default: bool) -> bool:
     """Word-aware env bool (config lane 3): GS_TELEGRAM_POLL=false
     used to keep polling and GS_COLD_START=true was ignored,
@@ -71,7 +106,7 @@ def _env_flag(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
-    low = raw.strip().lower()
+    low = _norm_word(raw)
     if low in _ENV_TRUE_WORDS:
         return True
     if low in _ENV_FALSE_WORDS:
@@ -81,11 +116,11 @@ def _env_flag(name: str, default: bool) -> bool:
 
 def _exact_int(value) -> int | None:
     """Exact int (numpy integers included), never bool/float/str."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
+    # Exact int only (config5c lying subclass); numpy plain.
+    if type(value) is int:
         return value
-    if isinstance(value, np.integer):
+    if isinstance(value, np.integer) \
+            and not isinstance(value, np.bool_):
         return int(value)
     return None
 
@@ -94,9 +129,8 @@ def _valid_score(value) -> float | None:
     """A producer score: finite number in [0, 100], else None.
     NaN/inf/huge/string/bool scores compared False against the
     floor (or raised) and emitted (order4a)."""
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float, np.integer,
-                                      np.floating)):
+    if type(value) not in (int, float) and not isinstance(
+            value, (np.integer, np.floating)):
         return None
     f = float(value)
     return f if math.isfinite(f) and 0.0 <= f <= 100.0 else None
@@ -111,8 +145,8 @@ def _finite_float(value) -> float | None:
     """Finite float or None — never bool/str, and never the
     OverflowError math.isfinite(10**400) / float(10**400)
     raises at startup (config4c)."""
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    if type(value) not in (int, float) and not isinstance(
+            value, (np.integer, np.floating)):
         return None
     try:
         f = float(value)
@@ -129,7 +163,7 @@ def _symbol_shape(value) -> str | None:
     XAUUSD.r) or None: slash/colon/control/space/500-char junk
     is a corrupt value that fetches nothing — or a different
     instrument — while reading configured (config4c)."""
-    if not isinstance(value, str):
+    if type(value) is not str:
         return None
     sym = value.strip()
     if not _SYMBOL_RE.match(sym) or ".." in sym \
@@ -156,14 +190,17 @@ def _name_set(value) -> set:
     junk entries drop, None is empty."""
     if value is None:
         return set()
-    if isinstance(value, str):
-        return {value.strip()} if value.strip() else set()
+    if type(value) is str:
+        name = value.strip()
+        return {name} if re.fullmatch(
+            r"[a-z][a-z0-9_]{0,63}", name) else set()
     try:
         items = list(value)
     except TypeError:
         return set()
     return {n.strip() for n in items
-            if isinstance(n, str) and n.strip()}
+            if type(n) is str and re.fullmatch(
+                r"[a-z][a-z0-9_]{0,63}", n.strip())}
 
 
 def _poll_commands_flag(value, default: bool = True) -> bool:
@@ -171,10 +208,10 @@ def _poll_commands_flag(value, default: bool = True) -> bool:
     is truthy and used to compete for the shared getUpdates
     poller the caller explicitly stood down from.  Real bools
     and true/false words mean themselves; junk is the default."""
-    if isinstance(value, bool):
+    if type(value) is bool:
         return value
-    if isinstance(value, str):
-        low = value.strip().lower()
+    if type(value) is str:
+        low = _norm_word(value)
         if low in _ENV_TRUE_WORDS:
             return True
         if low in _ENV_FALSE_WORDS:
@@ -250,11 +287,11 @@ def _connect_msg(result) -> str:
     and (1, msg) are truthy and used to read as connected;
     a non-pair crashed the unpack unnamed.  Only (True, msg)
     connects."""
-    if isinstance(result, (tuple, list)) and len(result) == 2 \
+    if type(result) in (tuple, list) and len(result) == 2 \
             and result[0] is True:
-        return result[1] if isinstance(result[1], str) \
+        return result[1] if type(result[1]) is str \
             else str(result[1])
-    detail = result[1] if isinstance(result, (tuple, list)) \
+    detail = result[1] if type(result) in (tuple, list) \
         and len(result) == 2 else result
     raise MT5Unavailable(
         f"MT5 connect failed: {detail!r}")
@@ -457,19 +494,20 @@ class RunnerConfig:
         _num("min_score", 60.0, 0.0, 100.0)
         if self.fixed_lots is not None:
             _num("fixed_lots", 0.01, 0.0, 100.0, lo_exclusive=True)
-        if (not isinstance(self.min_gap_bars, int)
-                or isinstance(self.min_gap_bars, bool)
-                or not 0 <= self.min_gap_bars <= 10000):
+        _gap = _exact_int(self.min_gap_bars)
+        if _gap is None or not 0 <= _gap <= 10000:
             print(f"RunnerConfig: min_gap_bars="
                   f"{self.min_gap_bars!r} invalid — default 0 stands",
                   flush=True)
             self.min_gap_bars = 0
+        else:
+            self.min_gap_bars = _gap
         # auto_execute is exact-bool only (order4a): the env
         # path already parses words into real bools; a string/
         # int/NaN reaching validate is a corrupt shape, and
         # the safe reading is the False default — never an
         # execution the owner did not exactly switch on.
-        if not isinstance(self.auto_execute, bool):
+        if type(self.auto_execute) is not bool:
             print(f"RunnerConfig: auto_execute="
                   f"{self.auto_execute!r} invalid — default "
                   f"False stands", flush=True)
@@ -479,10 +517,14 @@ class RunnerConfig:
         for _attr, _default in (("use_confluence", True),
                                 ("hierarchy_required", False)):
             _val = getattr(self, _attr)
-            if isinstance(_val, bool):
+            if type(_val) is bool:
                 continue
-            _low = _val.strip().lower() \
-                if isinstance(_val, str) else ""
+            # Int-spelled bools mean themselves (config5c):
+            # hierarchy_required=1 left the gate OFF.
+            if type(_val) is int and _val in (0, 1):
+                setattr(self, _attr, bool(_val))
+                continue
+            _low = _norm_word(_val)
             if _low in ("1", "true", "yes", "on"):
                 setattr(self, _attr, True)
             elif _low in ("0", "false", "no", "off"):
@@ -502,13 +544,15 @@ class RunnerConfig:
         # Mode is printed on every alert: a control-char /
         # whitespace / oversized token is corrupt, not a mode.
         _mode = self.mode.strip() \
-            if isinstance(self.mode, str) else ""
+            if type(self.mode) is str else ""
         self.mode = _mode if re.match(
             r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", _mode) \
             else "swing"
-        if self.chart_style not in (
-                "classic", "heikin_ashi", "line", "blueprint",
-                "signal"):
+        _style = _norm_word(self.chart_style)
+        if _style in ("classic", "heikin_ashi", "line",
+                      "blueprint", "signal"):
+            self.chart_style = _style
+        else:
             print(f"RunnerConfig: chart_style="
                   f"{self.chart_style!r} invalid — signal stands",
                   flush=True)
@@ -522,9 +566,15 @@ class RunnerConfig:
                 ("state_dir", DATA_DIR / "live_state", True)):
             _val = getattr(self, _attr)
             try:
-                if isinstance(_val, (bytes, bytearray)) \
-                        or not isinstance(
-                            _val, (str, os.PathLike)):
+                # Snapshot path text once (config5c flip PathLike).
+                if type(_val) is str:
+                    _raw = _val
+                elif isinstance(_val, os.PathLike) and not isinstance(
+                        _val, (bytes, bytearray)):
+                    _raw = os.fspath(_val)
+                    if type(_raw) is not str:
+                        raise TypeError("not a path")
+                else:
                     raise TypeError("not a path")
                 # Reserved-device / ADS / drive-relative shapes
                 # (config4c): a NUL kill switch can never be
@@ -534,7 +584,7 @@ class RunnerConfig:
                 # the kill switch.
                 setattr(self, _attr, _pinned_absolute(
                     validate_state_path(
-                        _val, what=f"RunnerConfig {_attr}",
+                        _raw, what=f"RunnerConfig {_attr}",
                         allow_dir=_is_dir)))
             except (ValueError, TypeError):
                 print(f"RunnerConfig: {_attr}={_val!r} invalid "
@@ -543,16 +593,47 @@ class RunnerConfig:
         _bundle = self.forecast_bundle_path
         if _bundle is not None:
             try:
-                if isinstance(_bundle, (bytes, bytearray)) \
-                        or not isinstance(
-                            _bundle, (str, os.PathLike)):
+                if type(_bundle) is str:
+                    _braw = _bundle
+                elif isinstance(_bundle, os.PathLike) \
+                        and not isinstance(
+                            _bundle, (bytes, bytearray)):
+                    _braw = os.fspath(_bundle)
+                    if type(_braw) is not str:
+                        raise TypeError("not a path")
+                else:
                     raise TypeError("not a path")
                 self.forecast_bundle_path = _pinned_absolute(
                     validate_state_path(
-                        _bundle,
+                        _braw,
                         what="RunnerConfig forecast_bundle_path"))
             except (ValueError, TypeError):
                 self.forecast_bundle_path = None
+        # Path aliasing (config5c): journal==risk==kill==state
+        # corrupted every record / refused every start.  Later
+        # aliased fields fall back to their defaults, named;
+        # a bundle aliasing a core path unsets.
+        _seen_paths = []
+        for _attr, _default in (
+                ("journal_path", DATA_DIR / "trade_journal.jsonl"),
+                ("risk_state_path", DATA_DIR / "risk_state.json"),
+                ("kill_switch_path", DATA_DIR / "KILL"),
+                ("state_dir", DATA_DIR / "live_state")):
+            _val = getattr(self, _attr)
+            if any(_paths_alias(_val, _other)
+                   for _other in _seen_paths):
+                print(f"RunnerConfig: {_attr}={_val!r} aliases "
+                      f"another state path — default {_default} "
+                      "stands", flush=True)
+                _val = _pinned_absolute(_default)
+                setattr(self, _attr, _val)
+            _seen_paths.append(_val)
+        if self.forecast_bundle_path is not None and any(
+                _paths_alias(self.forecast_bundle_path, _other)
+                for _other in _seen_paths):
+            print("RunnerConfig: forecast_bundle_path aliases a "
+                  "state path — unset stands", flush=True)
+            self.forecast_bundle_path = None
         # Nested risk book (config4c): RiskConfig alone allows
         # loosening past the owner invariants (99 positions,
         # 99% drawdown, 999-loss streak) and a mutated field
@@ -564,7 +645,24 @@ class RunnerConfig:
             print(f"RunnerConfig: risk={self.risk!r} invalid "
                   f"— default risk book stands", flush=True)
             self.risk = RiskConfig()
-        _risk = self.risk
+        # Detach from the caller's object (config5c): mutating
+        # the passed RiskConfig after construction rewrote the
+        # live caps (max_positions=99) with no validate between.
+        _src = self.risk
+        if getattr(self, "_risk_copy_id", None) == id(_src):
+            _risk = _src  # already our detached copy: clamp in place
+        else:
+            _risk = RiskConfig(
+                max_drawdown_pct=getattr(
+                    _src, "max_drawdown_pct", 0.15),
+                max_consecutive_losses=getattr(
+                    _src, "max_consecutive_losses", 6),
+                max_positions=getattr(_src, "max_positions", 3),
+                max_total_risk_pct=getattr(
+                    _src, "max_total_risk_pct", 0.03),
+                require_stops=getattr(_src, "require_stops", True))
+            self._risk_copy_id = id(_risk)
+        self.risk = _risk
         _pos = _exact_int(_risk.max_positions)
         _risk.max_positions = _pos if _pos is not None \
             and 1 <= _pos <= 3 else 3
@@ -577,9 +675,11 @@ class RunnerConfig:
         _total = _finite_float(_risk.max_total_risk_pct)
         _risk.max_total_risk_pct = _total if _total is not None \
             and (_total == 0.0 or 0.0 < _total <= 0.03) else 0.03
-        if not isinstance(_risk.require_stops, bool):
-            _low = _risk.require_stops.strip().lower() \
-                if isinstance(_risk.require_stops, str) else ""
+        if type(_risk.require_stops) is int \
+                and _risk.require_stops in (0, 1):
+            _risk.require_stops = bool(_risk.require_stops)
+        elif type(_risk.require_stops) is not bool:
+            _low = _norm_word(_risk.require_stops)
             _risk.require_stops = _low not in _ENV_FALSE_WORDS
         return self
 
@@ -596,7 +696,7 @@ class RunnerConfig:
             raw = os.environ.get(name)
             if raw is None or not raw.strip():
                 return default
-            low = raw.strip().lower()
+            low = _norm_word(raw)
             if low in ("1", "true", "yes", "on"):
                 return True
             if low in ("0", "false", "no", "off"):
@@ -610,12 +710,13 @@ class RunnerConfig:
             raw = os.environ.get(name)
             if raw is None or not raw.strip():
                 return default
-            try:
-                return float(raw)
-            except ValueError:
-                # Garbage env must not crash the entrypoint into a
-                # restart loop; validate() names the fallback.
+            # ASCII decimal only (config5c underscore/unicode/
+            # nan spellings); validate() names the fallback.
+            if not re.fullmatch(
+                    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+                    r"(?:[eE][+-]?[0-9]+)?", raw.strip()):
                 return float("nan")
+            return float(raw.strip())
         cfg = cls(
             instrument=os.environ.get("GS_SYMBOL", "XAUUSD"),
             mode=os.environ.get("GS_MODE", "swing"),
@@ -632,7 +733,7 @@ class RunnerConfig:
                 "GS_HIERARCHY_REQUIRED", False),
         )
         for key, value in overrides.items():
-            if not hasattr(cfg, key):
+            if type(key) is not str or key not in cls.__dataclass_fields__:
                 # A typo'd override silently setattr-ing a new
                 # attribute means the intended config never lands.
                 raise TypeError(

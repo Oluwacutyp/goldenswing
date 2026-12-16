@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -74,7 +75,9 @@ def _exact_int_in(value, name: str, lo: int, hi: int) -> int:
     exactly granted (cluster_size=True was single-node quorum,
     anchor_epoch_frames=2.9 truncated), and a huge int is a
     quorum/epoch that can never complete."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    # Exact int only (config5c): a lying int subclass carried
+    # cluster_size=999 past the quorum bound.
+    if type(value) is not int:
         raise TypeError(
             f"{name} must be an exact int, got "
             f"{type(value).__name__}")
@@ -91,26 +94,58 @@ def _checked_data_dir(data_dir) -> Path:
     the MT5 box, bytes/int crashed unnamed inside Path().  A
     relative dir is pinned absolute at construction so a later
     cwd change cannot move the journal."""
-    if isinstance(data_dir, (bytes, bytearray)) \
-            or not isinstance(data_dir, (str, os.PathLike)):
+    # Snapshot path text ONCE (config5c flip PathLike showed
+    # one dir to validation and another to the journal).
+    if type(data_dir) is str:
+        raw = data_dir
+    elif isinstance(data_dir, os.PathLike) and not isinstance(
+            data_dir, (bytes, bytearray)):
+        raw = os.fspath(data_dir)
+        if type(raw) is not str:
+            raise TypeError("data_dir must be a path")
+    else:
         raise TypeError(
             f"data_dir must be a path, got "
             f"{type(data_dir).__name__}")
-    if not str(data_dir).strip():
+    if not raw.strip():
         raise ValueError("data_dir is empty")
     checked = validate_state_path(
-        data_dir, what="deterministic data_dir", allow_dir=True)
-    return _pinned_absolute(checked)
+        raw, what="deterministic data_dir", allow_dir=True)
+    pinned = _pinned_absolute(checked)
+    # An existing file/FIFO/device squatting on the data_dir
+    # refused named BEFORE mkdir/secret side effects (config5c:
+    # mkdir raised unnamed, a FIFO journal dir hung startup).
+    try:
+        mode = os.lstat(pinned).st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError:
+        mode = None
+    if mode is not None and not stat.S_ISDIR(mode) \
+            and not stat.S_ISLNK(mode):
+        raise ValueError(
+            f"data_dir {pinned} exists and is not a directory")
+    if mode is not None and stat.S_ISLNK(mode) \
+            and not pinned.is_dir():
+        raise ValueError(
+            f"data_dir {pinned} is a symlink to a non-directory")
+    return pinned
 
 
 def load_or_create_secret(path: str | Path) -> bytes:
-    if isinstance(path, (bytes, bytearray)) \
-            or not isinstance(path, (str, os.PathLike)):
+    if type(path) is str:
+        raw = path
+    elif isinstance(path, os.PathLike) and not isinstance(
+            path, (bytes, bytearray)):
+        raw = os.fspath(path)
+        if type(raw) is not str:
+            raise TypeError("secret path must be a path")
+    else:
         raise TypeError(
             f"secret path must be a path, got "
             f"{type(path).__name__}")
     path = _pinned_absolute(validate_state_path(
-        path, what="engine secret path"))
+        raw, what="engine secret path"))
     env = os.environ.get("GS_ENGINE_SECRET", "")
     # A whitespace-only env secret is no secret: fencing with
     # b"   " is fencing with a public value.  Surrounding
@@ -126,6 +161,23 @@ def load_or_create_secret(path: str | Path) -> bytes:
         raise OSError(
             f"engine secret path {path} is a symlink — "
             f"refusing to read or write the secret through it")
+    # FIFO/dir/device/hardlink secret (config5c): read_bytes
+    # on a FIFO blocked startup forever; a hardlink's chmod
+    # re-modes the other name's file.  Regular file or absent.
+    try:
+        _st = os.lstat(path)
+    except FileNotFoundError:
+        _st = None
+    if _st is not None:
+        if not stat.S_ISREG(_st.st_mode):
+            raise OSError(
+                f"engine secret path {path} is not a regular "
+                "file — refusing to read the secret through it")
+        if _st.st_nlink > 1:
+            raise OSError(
+                f"engine secret path {path} is hardlinked "
+                f"({_st.st_nlink} names) — refusing to read or "
+                "re-mode the secret through an alias")
     path.parent.mkdir(parents=True, exist_ok=True)
     for _attempt in range(50):
         try:
@@ -191,7 +243,7 @@ class DeterministicRuntime:
         # committed without quorum, and a whitespace/short
         # explicit secret fenced with a public value.
         self.data_dir = _checked_data_dir(data_dir)
-        if not isinstance(node_id, str) \
+        if type(node_id) is not str \
                 or not _NODE_ID_RE.match(node_id):
             raise ValueError(
                 f"node_id must be a 1-64 char token "

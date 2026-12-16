@@ -77,6 +77,30 @@ MARKET_FLAG_TTL_SEC = 180.0
 LIVE_ERA_WINDOW_SEC = 48 * 3600.0
 
 
+def _num(value) -> float | None:
+    """A numeric's STORED value: exact int/float, a subclass
+    read through float.__float__/int.__int__ (never its lying
+    override), or a numpy scalar.  Str/bool/other = absent."""
+    if type(value) in (int, float):
+        try:
+            return float(value)
+        except OverflowError:
+            return None
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            return float(int.__int__(value))
+        except OverflowError:
+            return None
+    if type(value).__module__ == "numpy":
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
 def _threshold(value, default: float, hi: float) -> float:
     """A warn threshold must be finite, non-negative and sane.
     A NaN threshold compares False against every sample — the
@@ -84,11 +108,8 @@ def _threshold(value, default: float, hi: float) -> float:
     breaches; a huge int OverflowError'd float() (feed4c).
     Degenerate -> the default.  Revalidated at USE (property
     getters), so a mutated threshold cannot silence a breach."""
-    if isinstance(value, (bool, str)):
-        return float(default)
-    try:
-        v = float(value)
-    except (TypeError, ValueError, OverflowError):
+    v = _num(value)
+    if v is None:
         return float(default)
     return v if math.isfinite(v) and 0 <= v <= hi else float(default)
 
@@ -266,7 +287,7 @@ class HealthMonitor:
         two different markets."""
         if is_open is None:
             self._market_open = None
-        elif isinstance(is_open, str):
+        elif type(is_open) is str:
             word = is_open.strip().lower()
             self._market_open = (
                 True if word in ("true", "1", "yes", "open")
@@ -274,11 +295,8 @@ class HealthMonitor:
                 else None)
         elif isinstance(is_open, bool):
             self._market_open = is_open
-        elif isinstance(is_open, (int, float)):
-            try:
-                v = float(is_open)
-            except (OverflowError, ValueError):
-                v = None  # huge int: unknown, never a crash
+        elif type(is_open) in (int, float):
+            v = _num(is_open)  # huge int: unknown, never a crash
             # Exactly 0/1 only: 2/-1/0.5 read "open" (modes5c)
             # — a junk numeric is unknown, never a market state.
             self._market_open = (bool(v) if v in (0.0, 1.0)
@@ -294,17 +312,14 @@ class HealthMonitor:
 
     def note_order(self, latency_sec: float) -> None:
         placed = getattr(self, "orders_placed", 0)
-        self.orders_placed = (placed + 1 if isinstance(placed, int)
-                              and not isinstance(placed, bool) else 1)
+        self.orders_placed = (placed + 1 if type(placed) is int
+                              and placed >= 0 else 1)
         # A NaN/inf sample poisons mean/max forever and the
         # breach comparison reads False — silence, not health.
         # Negative latency is a clock artifact, not a sample.
-        if isinstance(latency_sec, (bool, str)):
-            return  # exact numerics only; "999" is unreadable
-        try:
-            v = float(latency_sec)
-        except (TypeError, ValueError, OverflowError):
-            return
+        v = _num(latency_sec)
+        if v is None:
+            return  # "999"/junk unreadable, liars read stored
         if math.isfinite(v) and v >= 0:
             # Clamp, never drop: 1e308 poisoned mean to inf and
             # describe printed a 300-digit latency (config4b);
@@ -314,12 +329,8 @@ class HealthMonitor:
     def note_fill(self, adverse_slip: float, atr: float) -> None:
         """Adverse slippage in price units + the ATR it is measured
         against.  ATR <= 0 -> the sample is dropped (no ratio)."""
-        if isinstance(adverse_slip, (bool, str)) \
-                or isinstance(atr, (bool, str)):
-            return
-        try:
-            slip, a = float(adverse_slip), float(atr)
-        except (TypeError, ValueError, OverflowError):
+        slip, a = _num(adverse_slip), _num(atr)
+        if slip is None or a is None:
             return
         if not math.isfinite(a) or a <= 0 \
                 or not math.isfinite(slip):
@@ -330,8 +341,8 @@ class HealthMonitor:
         ratio = max(-1000.0, min(ratio, 1000.0))  # clamp: mean
         # must stay finite while the breach survives (config4b)
         fills = getattr(self, "fills_recorded", 0)
-        self.fills_recorded = (fills + 1 if isinstance(fills, int)
-                               and not isinstance(fills, bool) else 1)
+        self.fills_recorded = (fills + 1 if type(fills) is int
+                               and fills >= 0 else 1)
         self._slippages.append(ratio)
 
     # ----------------------------------------------------------- readings
@@ -429,11 +440,8 @@ class HealthMonitor:
             return out
         cap = 3600.0 if nonneg else 1000.0
         for v in list(raw)[:10000]:
-            if isinstance(v, (bool, str)):
-                continue
-            try:
-                f = float(v)
-            except (TypeError, ValueError, OverflowError):
+            f = _num(v)
+            if f is None:
                 continue
             if math.isfinite(f) and (f >= 0 or not nonneg):
                 out.append(max(-cap, min(f, cap)))

@@ -38,7 +38,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import stat
+import unicodedata
 from pathlib import Path
 
 from ..state_io import atomic_write_json
@@ -78,6 +81,98 @@ PENDING_EXPIRY_MAX = 24
 SAFE_SCALAR_KEYS = ("max_layers", "manipulation_filter",
                     "pending_expiry_bars", "monthly_target")
 
+#: Every key the persisted file may carry, plus authority-shaped
+#: keys it must NEVER carry (live permission, risk caps, secrets):
+#: a respelling of either set (case/padding/fullwidth/zero-width/
+#: homoglyph) is not a harmless unknown key — silently dropping
+#: ``Paused``/``max_layers\u200b`` started the engine unpaused at
+#: the loosest layer cap, and an ``allow_live`` line read as
+#: inert.  Near-miss/authority keys fail closed (paused) and are
+#: journaled via config_problems (config5a).
+KNOWN_KEYS = ("max_layers", "manipulation_filter",
+              "pending_expiry_bars", "monthly_target",
+              "disabled_playbooks", "paused")
+AUTHORITY_KEYS = ("allow_live", "live", "live_trading",
+                  "trading", "risk_pct", "max_positions",
+                  "max_drawdown", "max_drawdown_pct", "token",
+                  "password", "secret", "api_key")
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03ba": "k", "\u03b9": "i"})
+_INVISIBLE = dict.fromkeys(
+    map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
+
+
+def _plain_str(value):
+    """Stored text of a str (subclass), ignoring lying
+    strip/lower/__eq__ overrides (config5a); None if not str."""
+    return str.__str__(value) if isinstance(value, str) else None
+
+
+def _plain_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int.__int__(value)
+
+
+def _plain_float(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        return float.__float__(value)
+    plain = _plain_int(value)
+    if plain is None:
+        return None
+    try:
+        return float(plain)
+    except OverflowError:
+        return None
+
+
+def _plain_dict(values):
+    """Actual stored mapping of a dict (subclass), ignoring
+    lying get/__contains__/items overrides; None if not dict."""
+    if not isinstance(values, dict):
+        return None
+    return dict(dict.items(values))
+
+
+def _plain_seq(value):
+    if isinstance(value, list):
+        return list.copy(value)
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None)))
+    return None
+
+
+def canonical_token(value) -> str:
+    """Respelling-insensitive form: NFKC (fullwidth folds),
+    invisible chars dropped, homoglyphs folded, lowercased."""
+    text = _plain_str(value)
+    if text is None:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    return text.translate(_INVISIBLE).translate(
+        _CONFUSABLES).strip().lower()
+
+
+def _bad_keys(values: dict) -> list[str]:
+    """Near-miss known keys + any authority key, named."""
+    bad = []
+    for key in values:
+        canon = canonical_token(key)
+        if canon in AUTHORITY_KEYS or (
+                canon in KNOWN_KEYS and key != canon) or (
+                _plain_str(key) is None or not re.fullmatch(
+                    r"[A-Za-z0-9_.-]+", _plain_str(key))):
+            bad.append(_plain_str(key) or repr(key))
+    return sorted(bad)
+
+
 
 def defaults() -> dict:
     """Default live config (sizing is dynamic-only — no key)."""
@@ -91,9 +186,9 @@ def _clean_monthly_target(value) -> float | None:
     """A stored monthly target survives only as a positive finite
     number; anything else (text, zero, negative, NaN/inf, a bool)
     is not a target — the key reads unset."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    val = _plain_float(value)
+    if val is None:
         return None
-    val = float(value)
     if not math.isfinite(val) or not 0 < val <= 1e12:
         return None
     return val
@@ -106,10 +201,12 @@ def _clean_bool(raw, default: bool) -> bool:
     True).  2 / 0.0 / "junk" are not bools."""
     if isinstance(raw, bool):
         return raw
-    if type(raw) is int and raw in (0, 1):
-        return bool(raw)
-    if isinstance(raw, str):
-        low = raw.strip().lower()
+    plain = _plain_int(raw)
+    if plain in (0, 1):
+        return bool(plain)
+    text = _plain_str(raw)
+    if text is not None:
+        low = text.strip().lower()
         if low in ("on", "true", "1", "yes"):
             return True
         if low in ("off", "false", "0", "no"):
@@ -124,18 +221,21 @@ def _clean_int(raw, lo: int, hi: int) -> int | None:
     strings ("02", "-0", " 1 ") are the number they spell."""
     if isinstance(raw, bool):
         return None
-    if isinstance(raw, str):
-        text = raw.strip()
+    text = _plain_str(raw)
+    if text is not None:
+        text = text.strip()
         if not re.fullmatch(r"[+-]?[0-9]{1,10}", text):
             return None
         raw = int(text)
     if isinstance(raw, float):
-        if not raw.is_integer():
+        plain_f = float.__float__(raw)
+        if not plain_f.is_integer():
             return None
-        raw = int(raw)
-    if not isinstance(raw, int) or not lo <= raw <= hi:
+        raw = int(plain_f)
+    plain = _plain_int(raw)
+    if plain is None or not lo <= plain <= hi:
         return None
-    return raw
+    return plain
 
 
 def config_problems(values) -> list[str]:
@@ -143,9 +243,13 @@ def config_problems(values) -> list[str]:
     journaled at startup, never silent (config lane): a broken
     kill-switch shape or an unparseable pause must not read as
     'all enabled, unpaused'."""
-    if not isinstance(values, dict):
+    values = _plain_dict(values)
+    if values is None:
         return ["persisted config is not a JSON object"]
-    problems = []
+    problems = [
+        f"config key {key!r} is a respelled/authority key — "
+        "engine starts PAUSED (fail closed)"
+        for key in _bad_keys(values)]
     if "paused" in values and not isinstance(values["paused"], bool) \
             and _clean_bool(values["paused"], None) is None:
         problems.append(
@@ -181,7 +285,8 @@ def config_problems(values) -> list[str]:
 def _clean(values: dict) -> dict:
     """Merge stored values over defaults, dropping unknown keys."""
     out = defaults()
-    if not isinstance(values, dict):
+    values = _plain_dict(values)
+    if values is None:
         # A non-object config cannot prove the engine was not
         # paused/killed — fail closed.
         out["paused"] = True
@@ -200,9 +305,14 @@ def _clean(values: dict) -> dict:
     # Unparseable paused fails CLOSED (paused); absent = default.
     out["paused"] = (_clean_bool(values["paused"], True)
                      if "paused" in values else False)
+    # A kill entry respelled (zero-width/fullwidth/homoglyph)
+    # still kills: dropping it re-enabled the playbook the
+    # file tried to switch off (config5a).
     out["disabled_playbooks"] = sorted(
-        {n.strip().lower() for n in _disabled_entries(values)
-         if n.strip().lower() in ALL_PLAYBOOK_NAMES})
+        {canonical_token(n) for n in _disabled_entries(values)
+         if canonical_token(n) in ALL_PLAYBOOK_NAMES})
+    if _bad_keys(values):
+        out["paused"] = True
     return out
 
 
@@ -212,13 +322,17 @@ def _disabled_entries(values) -> list:
     characters, never silently dropped — it is a kill switch);
     non-string entries are not names and never match, and an
     entry whose ``__str__`` raises cannot crash startup."""
-    if not isinstance(values, dict):
+    values = _plain_dict(values)
+    if values is None:
         return []
     disabled = values.get("disabled_playbooks")
-    if isinstance(disabled, str):
-        return [disabled]
-    if isinstance(disabled, (list, tuple)):
-        return [n for n in disabled if isinstance(n, str)]
+    text = _plain_str(disabled)
+    if text is not None:
+        return [text]
+    seq = _plain_seq(disabled)
+    if seq is not None:
+        return [s for n in seq
+                if (s := _plain_str(n)) is not None]
     return []
 
 
@@ -228,24 +342,24 @@ def unknown_disabled_names(values) -> list[str]:
     correct (a typo must not invent a playbook), but it must never
     be silent again: the runner journals this list at startup so a
     vanished kill-switch entry is a visible fact, not a mystery."""
-    if not isinstance(values, dict):
+    values = _plain_dict(values)
+    if values is None:
         return []
     disabled = values.get("disabled_playbooks")
-    if isinstance(disabled, str):
-        entries = [disabled]
-    elif isinstance(disabled, (list, tuple)):
-        entries = list(disabled)
+    if _plain_str(disabled) is not None:
+        entries = [_plain_str(disabled)]
+    elif _plain_seq(disabled) is not None:
+        entries = _plain_seq(disabled)
     else:
         return []
     unknown = []
     for n in entries:
         # Whitespace/case hand-edits are honoured by _clean, so
         # they are not "unknown" here either.
-        if isinstance(n, str) and n.strip().lower() \
-                in ALL_PLAYBOOK_NAMES:
+        if canonical_token(n) in ALL_PLAYBOOK_NAMES:
             continue
         try:
-            unknown.append(str(n))
+            unknown.append(_plain_str(n) or str(n))
         except Exception:  # noqa: BLE001 - unreadable entry
             unknown.append(f"<{type(n).__name__}>")
     return sorted(set(unknown))
@@ -259,7 +373,8 @@ def dropped_monthly_target(values) -> bool:
     be silent: the runner journals this at startup.  An absent key
     or an explicit null is a legitimately unset target, not a
     drop."""
-    if not isinstance(values, dict) or "monthly_target" not in values:
+    values = _plain_dict(values)
+    if values is None or "monthly_target" not in values:
         return False
     raw = values.get("monthly_target")
     if raw is None:
@@ -268,7 +383,10 @@ def dropped_monthly_target(values) -> bool:
 
 
 def _parse_bool(raw: str) -> bool | None:
-    low = raw.strip().lower()
+    text = _plain_str(raw)
+    if text is None:
+        return None
+    low = text.strip().lower()
     if low in ("on", "true", "1", "yes"):
         return True
     if low in ("off", "false", "0", "no"):
@@ -283,10 +401,12 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
     ...}`` or ``{"field": "playbook", "name": ..., "value": bool}``).
     ``error`` never echoes the supplied value.
     """
-    key = key.strip().lower() if isinstance(key, str) else ""
-    if not isinstance(raw_value, str):
+    plain_key = _plain_str(key)
+    key = plain_key.strip().lower() if plain_key else ""
+    plain_value = _plain_str(raw_value)
+    if plain_value is None:
         return None, "value must be text (on/off, a number)."
-    raw_value = raw_value.strip()
+    raw_value = plain_value.strip()
     if key in ("pause", "paused"):
         return None, ("pause is not a /set key — use the Pause / Resume "
                       "buttons (confirm required).")
@@ -355,39 +475,68 @@ def describe_change(change: dict) -> str:
     """Human-readable form of a parsed change.  Never raises:
     a junk change dict renders as junk, it does not crash the
     reply path that was reporting it."""
-    if not isinstance(change, dict):
-        return f"change = {change!r}"
-    if change.get("field") == "playbook":
-        return (f"playbook.{change.get('name')} = "
-                f"{'on' if change.get('value') else 'off'}")
-    if change.get("field") == "monthly_target":
+    change = _plain_dict(change)
+    if change is None:
+        return "change = <not a dict>"
+    if _plain_str(change.get("field")) == "playbook":
+        return (f"playbook.{_plain_str(change.get('name'))} = "
+                f"{'on' if _clean_bool(change.get('value'), False) else 'off'}")
+    if _plain_str(change.get("field")) == "monthly_target":
         if change.get("value") is None:
             return "monthly_target = off (target line hidden)"
         val = _clean_monthly_target(change.get("value"))
         if val is None:
             return "monthly_target = ? (unparseable)"
         return f"monthly_target = {val:,.2f}"
-    return f"{change.get('field')} = {change.get('value')}"
+    return (f"{_plain_str(change.get('field'))} = "
+            f"{change.get('value')!r}")
 
 
 class LiveConfigStore:
     """Atomic JSON store for the MT5 live config."""
 
     def __init__(self, path: str | Path):
-        self.path = Path(path)
+        raw = os.fspath(path) if isinstance(
+            path, (str, os.PathLike)) else path
+        self.path = Path(_plain_str(raw) or raw)
         #: Why the last load could not honour the file (None =
         #: clean or absent).  The runner journals it — a corrupt
         #: config must never silently unpause / re-enable.
         self.load_error: str | None = None
         self.problems: list[str] = []
+        #: Raw parsed object of the last load ({} when absent/
+        #: unreadable) so the runner journals dropped entries
+        #: from the SAME read, not a second racy re-read.
+        self.values: dict = {}
 
     def load(self) -> dict:
         self.load_error = None
         self.problems = []
-        if not self.path.exists():
+        self.values = {}
+        if not os.path.lexists(self.path):
             return defaults()
         try:
-            raw_bytes = self.path.read_bytes()
+            # lexists, not exists: a DANGLING config symlink
+            # read as absent and started unpaused on defaults;
+            # a FIFO blocked read_bytes forever.  Open
+            # non-blocking, fstat-regular, capped (config5a).
+            # A symlink to a regular file still loads.
+            fd = os.open(self.path, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError(
+                        "config path is not a regular file")
+                chunks, remaining = [], 1_000_001
+                while remaining > 0:
+                    chunk = os.read(fd, remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                raw_bytes = b"".join(chunks)
+            finally:
+                os.close(fd)
             if len(raw_bytes) > 1_000_000:
                 # The real config is a few hundred bytes; a
                 # megabyte-plus file is corrupt/hostile, and
@@ -401,12 +550,23 @@ class LiveConfigStore:
             # or JSONDecodeError on the BOM (config silently
             # dropped to paused defaults).  Decode by BOM,
             # the dotenv shape.
-            if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
-                text = raw_bytes.decode("utf-16",
-                                        errors="replace")
+            # Strict decode (config5a): errors="replace"
+            # mangled a corrupt byte inside a safety key
+            # (paus\xffed) into a dropped key + unpaused
+            # start.  UTF-32 checked before UTF-16 (its LE
+            # BOM starts with the UTF-16 LE BOM); no BOM:
+            # UTF-8, else cp1252 (the Windows ANSI editor).
+            if raw_bytes.startswith((b"\xff\xfe\x00\x00",
+                                     b"\x00\x00\xfe\xff")):
+                text = raw_bytes.decode("utf-32")
+            elif raw_bytes.startswith((b"\xff\xfe",
+                                       b"\xfe\xff")):
+                text = raw_bytes.decode("utf-16")
             else:
-                text = raw_bytes.decode("utf-8-sig",
-                                        errors="replace")
+                try:
+                    text = raw_bytes.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    text = raw_bytes.decode("cp1252")
             duplicates: list[str] = []
 
             def _pairs(pairs):
@@ -446,6 +606,7 @@ class LiveConfigStore:
             out = defaults()
             out["paused"] = True
             return out
+        self.values = _plain_dict(values) or {}
         self.problems = config_problems(values)
         return _clean(values)
 
@@ -492,10 +653,8 @@ class LiveConfigStore:
             **({"paused": cfg.paused}
                if hasattr(cfg, "paused") else {}),
         })
-        _risk = getattr(cfg, "risk_pct", None)
-        if isinstance(_risk, bool) or not isinstance(
-                _risk, (int, float)) \
-                or not math.isfinite(float(_risk)):
+        _risk = _plain_float(getattr(cfg, "risk_pct", None))
+        if _risk is None or not math.isfinite(_risk):
             _risk = None
         disabled = set(cleaned["disabled_playbooks"])
         return {

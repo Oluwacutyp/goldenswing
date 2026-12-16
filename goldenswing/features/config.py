@@ -144,7 +144,7 @@ class FeatureConfig:
                      "trendlines", "divergence", "aoc"):
             v = getattr(self, name)
             if isinstance(v, str):
-                lv = v.strip().lower()
+                lv = str.__str__(v).strip().lower()
                 v = True if lv in _TRUE else False if lv in _FALSE \
                     else defaults[name]
             # Exact bool or a known string spelling only: 2, None
@@ -156,8 +156,11 @@ class FeatureConfig:
             # Exact int only: True, "20", 20.9 and 1e308 (an int
             # with 309 digits) all coerced into counts upstream.
             v = getattr(self, name)
-            if isinstance(v, bool) or not isinstance(v, int) \
-                    or abs(v) > 10 ** 7:
+            # Stored int value: a lying subclass's __abs__/
+            # comparisons must not smuggle a negative period.
+            v = int.__int__(v) if isinstance(v, int) and not \
+                isinstance(v, bool) else None
+            if v is None or abs(v) > 10 ** 7:
                 v = defaults[name]
             setattr(self, name, max(lo, v))
 
@@ -167,7 +170,9 @@ class FeatureConfig:
                 v = float(defaults[name])
             else:
                 try:
-                    v = float(v)
+                    # Stored value, not lying __float__.
+                    v = float.__float__(v) if isinstance(
+                        v, float) else float(int.__int__(v))
                 except (TypeError, ValueError, OverflowError):
                     # 10**400 raised OverflowError out of __post_init__.
                     v = float(defaults[name])
