@@ -36,6 +36,7 @@ from .executor import (
     Position,
     _finite_positive,
     _integral,
+    _num,
     validate_order_request,
 )
 from .risk import SymbolSpec
@@ -243,7 +244,11 @@ def _strict_num(value) -> float | None:
         return None
     try:
         import math
-        v = float(value)
+        # Underlying stored value, never a lying __float__ /
+        # __int__ hook (size6b: a float subclass minted $1e9
+        # of account money over a stored $10).
+        v = float.__float__(value) if isinstance(value, float) \
+            else float(int.__int__(value))
     except OverflowError:
         return None
     return v if math.isfinite(v) else None
@@ -1099,11 +1104,45 @@ class MT5Executor(Executor):
             tick_ok = math.isfinite(tick_points) \
                 and 1.0 - 1e-6 <= tick_points <= 1_000_000 \
                 and abs(tick_points - round(tick_points)) <= 1e-6
+        # Margin-pricing fields (size6b): contract size and
+        # the margin rates price every margin number; junk
+        # there (NaN/0/negative contract, NaN margin_initial)
+        # was ignored while the spec sized as clean.  Absent
+        # (older struct) stays absent; present must be sane
+        # (margin rate 0 = leverage-derived, legitimate).
+        def _opt_field(name, lo, hi, *, strict_lo):
+            raw = getattr(info, name, None)
+            if raw is None:
+                return True
+            v = _strict_num(raw)
+            return v is not None and lo < v <= hi \
+                if strict_lo else v is not None \
+                and lo <= v <= hi
+        margin_fields_ok = (
+            _opt_field("trade_contract_size", 0.0, 1e7,
+                       strict_lo=True)
+            and _opt_field("margin_initial", 0.0, 1e15,
+                           strict_lo=False)
+            and _opt_field("margin_maintenance", 0.0, 1e15,
+                           strict_lo=False))
+        # Volume bounds on the step grid (size6b): min 0.03 /
+        # step 0.02 makes the advertised minimum itself
+        # unsendable and sizing clamps onto off-step lots.
+        def _on_step(v):
+            if not _finite_positive(spec.volume_step) \
+                    or not _finite_positive(v):
+                return False
+            steps = v / spec.volume_step
+            return math.isfinite(steps) and abs(
+                steps - round(steps)) <= 1e-6 * max(1.0, steps)
         # Magnitude envelope (exec6a): volume_max=1e308,
         # volume_step=1e-300 (steps overflow in sizing) and a
         # tick ratio minting absurd money per point all passed
         # positivity/coherence.
-        if not (_finite_positive(spec.tick_value)
+        if not (margin_fields_ok
+                and _on_step(spec.volume_min)
+                and _on_step(spec.volume_max)
+                and _finite_positive(spec.tick_value)
                 and _finite_positive(spec.tick_size)
                 and _finite_positive(spec.volume_min)
                 and _finite_positive(spec.volume_max)
@@ -1152,6 +1191,90 @@ class MT5Executor(Executor):
                                f"{spec.volume_max}, step "
                                f"{spec.volume_step})",
                 reason_code="order.invalid_volume")
+        return None
+
+    def _broker_margin(self, symbol: str, direction: int,
+                       volume: float, price: float) \
+            -> float | None:
+        """The terminal's own margin number, or None when it
+        cannot be had honestly (size6b): missing/raising
+        order_calc_margin, NaN/inf/str/bool, negative, absurd
+        magnitude — and zero, which for positive lots is
+        margin skipped, not margin satisfied (size5a)."""
+        mt5 = self._lib()
+        try:
+            raw = mt5.order_calc_margin(
+                self._const(mt5, "ORDER_TYPE_BUY"
+                            if direction == 1
+                            else "ORDER_TYPE_SELL"),
+                symbol, volume, price)
+        except Exception:  # noqa: BLE001 — unknown margin
+            return None
+        margin = _strict_num(raw)
+        return margin if margin is not None \
+            and 0 < margin <= 1e15 else None
+
+    def _margin_refusal(self, symbol: str, direction: int,
+                        volume: float, price: float) \
+            -> OrderResult | None:
+        """Free-margin gate at placement (size6b): placement
+        itself had NO margin check — a $1 account, a corrupt
+        account read and a NaN broker margin all sent to the
+        terminal, trusting the runner's earlier decision-stage
+        check to still be true at send time.  Now the send
+        re-judges: account money strict (account_state),
+        equity/free positive, broker margin for THIS order,
+        and resting pending orders reserved against the same
+        free margin (MT5 does not deduct pendings from
+        margin_free, so twenty pendings each passed against
+        one balance and filled together on credit).  Unknown
+        or junk margin state refuses by name, never passes."""
+        def refuse(detail):
+            return OrderResult(
+                False,
+                message=f"insufficient margin: {detail} — "
+                        f"refused pre-send",
+                reason_code="order.insufficient_margin")
+        try:
+            acct = self.account_state()
+        except Exception as exc:  # noqa: BLE001 — named refusal
+            return refuse(f"account money unreadable ({exc})")
+        if acct.equity <= 0 or acct.free_margin <= 0:
+            return refuse(
+                f"equity {acct.equity:.2f} / free margin "
+                f"{acct.free_margin:.2f} not positive")
+        margin = self._broker_margin(symbol, direction,
+                                     volume, price)
+        if margin is None:
+            return refuse(
+                f"broker margin for {volume} lots {symbol} "
+                f"@ {price} uncomputable")
+        try:
+            resting = self.pending_orders()
+        except Exception as exc:  # noqa: BLE001 — named refusal
+            return refuse(f"pending book unreadable ({exc})")
+        if len(resting) > 10_000:
+            return refuse(
+                f"pending book absurd ({len(resting)} orders)")
+        reserved = 0.0
+        for order in resting:
+            need = self._broker_margin(
+                order.symbol, order.direction,
+                order.volume, order.price)
+            if need is None:
+                return refuse(
+                    f"margin for resting pending "
+                    f"{order.ticket} uncomputable")
+            reserved += need
+            if not reserved <= 1e15:   # overflow/NaN guard
+                return refuse("reserved pending margin absurd")
+        available = acct.free_margin - reserved
+        if available < margin:
+            return refuse(
+                f"free margin {acct.free_margin:.2f} less "
+                f"pending reserve {reserved:.2f} = "
+                f"{available:.2f} < margin {margin:.2f} for "
+                f"{volume} lots {symbol} @ {price}")
         return None
 
     @staticmethod
@@ -1243,26 +1366,42 @@ class MT5Executor(Executor):
         balance = _strict_num(getattr(info, "balance", None))
         equity = _strict_num(getattr(info, "equity", None))
         free_margin = _strict_num(getattr(info, "margin_free", None))
+        # Used margin (size6b): the field was never read, so
+        # margin=999999 beside free==equity — money that
+        # cannot exist — sized as a clean account.  Absent
+        # (older struct shape) stays absent; present must
+        # satisfy the identity equity - free == margin >= 0
+        # (credit/bonus accounts keep the identity: credit
+        # is inside equity).  Cent-level tolerance only —
+        # the old $1 slack let free sit $0.99 above equity.
+        margin_raw = getattr(info, "margin", None)
+        margin = _strict_num(margin_raw) \
+            if margin_raw is not None else None
         currency = getattr(info, "currency", None)
         # Impossible money (exec6a): 1e308 magnitudes sized
         # against, margin_free above equity (free = equity -
         # margin, margin >= 0) licensed oversizing, and a
         # control-char currency rode into journals.
+        _tol = max(0.02, abs(equity) * 1e-9) \
+            if equity is not None else 0.02
         if balance is None or equity is None or free_margin is None \
                 or max(abs(balance), abs(equity),
                        abs(free_margin)) > 1e15 \
-                or free_margin > equity + max(
-                    1.0, abs(equity) * 1e-9) \
+                or free_margin > equity + _tol \
+                or (margin_raw is not None
+                    and (margin is None or margin < 0
+                         or margin > 1e15
+                         or abs(equity - free_margin - margin)
+                         > _tol)) \
                 or not (isinstance(currency, str)
                         and 1 <= len(currency) <= 8
                         and all(33 <= ord(c) <= 126
                                 for c in currency)):
             raise MT5Unavailable(
-                f"account_info corrupt: balance "
-                f"{getattr(info, 'balance', None)!r}, equity "
-                f"{getattr(info, 'equity', None)!r}, margin_free "
-                f"{getattr(info, 'margin_free', None)!r}, currency "
-                f"{currency!r}")
+                f"account_info corrupt: balance {balance!r}, "
+                f"equity {equity!r}, margin_free "
+                f"{free_margin!r}, margin {margin_raw!r}, "
+                f"currency {currency!r}")
         # Optional identity facts degrade to None, never invented:
         # leverage -500 was kept verbatim, login -5/huge likewise.
         leverage = _strict_num(getattr(info, "leverage", None))
@@ -1997,7 +2136,11 @@ class MT5Executor(Executor):
             float(request.take_profit or 0.0))
         if refusal is not None:
             return refusal
-        refusal = self._volume_refusal(symbol, float(request.volume))
+        # Volume captured ONCE as a plain float (size6b): a
+        # lying float subclass re-read at send time could
+        # differ from the volume validation/margin judged.
+        volume = _num(request.volume)
+        refusal = self._volume_refusal(symbol, volume)
         if refusal is not None:
             return refusal
         comment = (f"GS:{request.alert_id}" if request.alert_id
@@ -2005,7 +2148,7 @@ class MT5Executor(Executor):
         base = {
             "action": self._const(mt5, "TRADE_ACTION_DEAL"),
             "symbol": symbol,
-            "volume": round(float(request.volume), 8),
+            "volume": round(volume, 8),
             "type": self._const(mt5, "ORDER_TYPE_BUY")
                     if request.direction == 1
                     else self._const(mt5, "ORDER_TYPE_SELL"),
@@ -2032,7 +2175,10 @@ class MT5Executor(Executor):
                 float(rounded["sl"]), float(rounded["tp"])) \
             or self._trade_mode_refusal(
                 symbol, 1 if request.direction == 1 else -1) \
-            or self._drift_refusal(request, float(rounded["price"]))
+            or self._drift_refusal(request, float(rounded["price"])) \
+            or self._margin_refusal(
+                symbol, 1 if request.direction == 1 else -1,
+                round(volume, 8), float(rounded["price"]))
         if refusal is not None:
             return refusal
         return self._send_with_fillings(base)
@@ -2075,7 +2221,8 @@ class MT5Executor(Executor):
                     f"no sane tick for {symbol} — pending side "
                     f"unverifiable, refused rather than placed blind")
             return refusal
-        refusal = self._volume_refusal(symbol, float(request.volume))
+        volume = _num(request.volume)   # captured once (size6b)
+        refusal = self._volume_refusal(symbol, volume)
         if refusal is not None:
             return refusal
         # Post-rounding geometry (exec3 audit): BUY_LIMIT 1999.999
@@ -2117,7 +2264,10 @@ class MT5Executor(Executor):
                 symbol, ask if request.direction == 1 else bid,
                 price, 0.0) \
             or self._trade_mode_refusal(
-                symbol, 1 if request.direction > 0 else -1)
+                symbol, 1 if request.direction > 0 else -1) \
+            or self._margin_refusal(
+                symbol, 1 if request.direction > 0 else -1,
+                round(volume, 8), price)
         if refusal is not None:
             return refusal
         order_type = {
@@ -2131,7 +2281,7 @@ class MT5Executor(Executor):
         base = {
             "action": self._const(mt5, "TRADE_ACTION_PENDING"),
             "symbol": symbol,
-            "volume": round(float(request.volume), 8),
+            "volume": round(volume, 8),
             "type": order_type,
             "price": price,
             "sl": float(rounded["sl"]),
@@ -2174,18 +2324,18 @@ class MT5Executor(Executor):
             _rv = _strict_num(getattr(res, "volume", None))
             if _rp is None or _rp <= 0 or _rv is None or _rv <= 0 \
                     or abs(_rp - price) > max(1e-6, price * 1e-9) \
-                    or abs(_rv - float(request.volume)) > 1e-9:
+                    or abs(_rv - volume) > 1e-9:
                 return OrderResult(
                     False, ticket=ticket,
                     message=f"retcode {retcode} placed facts impossible "
                             f"(price {getattr(res, 'price', None)!r} volume "
                             f"{getattr(res, 'volume', None)!r} vs {price}/"
-                            f"{request.volume}) — outcome unknown, "
+                            f"{volume}) — outcome unknown, "
                             f"reconcile against orders_get",
                     retcode=retcode, reason_code="order.unknown_broker")
             return OrderResult(
                 True, ticket=ticket,
-                price=price, volume=float(request.volume),
+                price=price, volume=volume,
                 message=(_res_comment(res) or "placed") + suffix,
                 retcode=retcode)
         if retcode in _DONE_DEAL:

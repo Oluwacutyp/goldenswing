@@ -11653,6 +11653,38 @@ class MT5Runner:
                                    "rejections in this window"
                                    if blocked else ""))
                 elif action.kind == "partial":
+                    # Size6c: quantize the leg on the broker grid
+                    # BEFORE sending — off-grid dust filled short,
+                    # read as DONE_PARTIAL, and the unburned tier
+                    # re-banked until the position was gone.  A
+                    # sub-minimum leg burns its tier once (zero-
+                    # volume apply); junk spec/held refuses named.
+                    _held = getattr(pos, "volume", None) \
+                        if pos is not None else None
+                    _qvol = self._quantized_partial_volume(
+                        _held, action.volume)
+                    if _qvol is None:
+                        self.journal.log_note(
+                            f"mt5 tick: ticket {ticket} partial "
+                            f"REFUSED ({action.reason}): held "
+                            f"{_held!r} / requested "
+                            f"{action.volume!r} / spec unreadable "
+                            "— retry when readable")
+                        continue
+                    if _qvol == 0.0:
+                        self.tick_manager.apply(
+                            ticket, TickAction(
+                                "partial", level=action.level,
+                                volume=0.0, reason=action.reason))
+                        self.journal.log_note(
+                            f"mt5 tick: ticket {ticket} partial "
+                            f"({action.reason}) sub-minimum on the "
+                            "broker grid — tier skipped once, "
+                            "remainder rides")
+                        continue
+                    action = TickAction(
+                        "partial", level=action.level,
+                        volume=_qvol, reason=action.reason)
                     res = self.executor.close_position(ticket, action.volume)
                     _filled = self._done_partial_volume(
                         res, ticket, action.volume) \
@@ -15456,6 +15488,45 @@ class MT5Runner:
             "management_tf": plan.get("management_tf"),
         })
 
+    def _quantized_partial_volume(self, held, requested):
+        """Broker-grid partial volume for a tick action (size6c).
+
+        Returns the quantized volume to send, 0.0 when the leg is
+        sub-minimum on the broker grid (the tier is skipped once,
+        never retried), or None when the spec/held/requested read
+        is junk (refuse, retry when readable).  A leg leaving a
+        sub-minimum remainder shrinks by a step; a leg at/above
+        the held volume is the full remainder and sends whole."""
+        held_f = _strict_volume(held)
+        req_f = _finite_float(requested)
+        if held_f is None or req_f is None or req_f <= 0:
+            return None
+        if req_f >= held_f - 1e-9:
+            return round(held_f, 8)
+        try:
+            spec = self.executor.symbol_spec(self.cfg.symbol)
+        except Exception:  # noqa: BLE001 - junk spec refuses
+            spec = None
+        if spec is None:
+            return None
+        step = _finite_float(getattr(spec, "volume_step", None))
+        minv = _finite_float(getattr(spec, "volume_min", None))
+        maxv = _finite_float(getattr(spec, "volume_max", None))
+        if step is None or minv is None or step < 0.001 \
+                or minv <= 0 or step > minv or minv > 100.0 \
+                or (maxv is not None
+                    and not minv <= maxv <= 100.0):
+            return None
+        vol = float((Decimal(str(req_f)) / Decimal(str(step)))
+                    .to_integral_value(rounding="ROUND_FLOOR")
+                    * Decimal(str(step)))
+        vol = round(vol, 8)
+        if maxv is not None:
+            vol = min(vol, maxv)
+        if 0 < round(held_f - vol, 8) < minv:
+            vol = round(vol - step, 8)
+        return vol if vol >= minv else 0.0
+
     def _runner_partial(self, ticket: int, pos, frac: float,
                         reason: str, stats: dict,
                         price: float) -> bool:
@@ -15471,20 +15542,32 @@ class MT5Runner:
         # Exec5: frac<0 fell into sub-minimum branch and closed
         # the WHOLE position; junk frac/volume likewise.
         _frac = _finite_float(frac)
-        _pvol = _finite_float(getattr(pos, "volume", None))
+        _pvol = _strict_volume(getattr(pos, "volume", None))
+        _price = _strict_price(price)
         if _frac is None or not 0 < _frac <= 1 or _pvol is None \
-                or _pvol <= 0:
+                or _price is None:
+            # Size6c: held volume past the 100-lot envelope sent
+            # a 2500-lot partial; a NaN booking price banked the
+            # leg at NaN.  Both refuse before any send.
             self.journal.log_note(
                 f"mt5 {reason}: partial REFUSED ticket {ticket} "
-                f"frac={frac!r} volume={getattr(pos, 'volume', None)!r}")
+                f"frac={frac!r} volume={getattr(pos, 'volume', None)!r} "
+                f"price={price!r}")
             return False
         frac = _frac
+        price = _price
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
         except Exception:
             spec = None
         if spec is None:
-            step, minv = 0.01, 0.01
+            # Size6c: no spec, no assumed grid — an unreadable
+            # spec previously sent on a fabricated 0.01 step/min
+            # the broker may not trade (fail closed, named).
+            self.journal.log_note(
+                f"mt5 {reason}: partial REFUSED ticket {ticket}: "
+                "symbol spec unreadable — no assumed volume grid")
+            return False
         else:
             # Exec6b: junk spec (NaN step/min) sent an
             # unquantized dust volume; the minimum field is
@@ -15495,8 +15578,12 @@ class MT5Runner:
             if _min_raw is None:
                 _min_raw = getattr(spec, "min_volume", None)
             minv = _finite_float(_min_raw)
-            if step is None or minv is None or step <= 0 \
-                    or minv <= 0 or step > minv or minv > 100.0:
+            _max_raw = getattr(spec, "volume_max", None)
+            maxv = _finite_float(_max_raw) \
+                if _max_raw is not None else 100.0
+            if step is None or minv is None or step < 0.001 \
+                    or minv <= 0 or step > minv or minv > 100.0 \
+                    or maxv is None or not minv <= maxv <= 100.0:
                 self.journal.log_note(
                     f"mt5 {reason}: partial REFUSED ticket "
                     f"{ticket}: symbol spec volume_step="
@@ -15512,6 +15599,15 @@ class MT5Runner:
             rounding="ROUND_FLOOR") * _step)
         vol = round(vol, 8)
         remainder = round(_pvol - vol, 8)
+        if vol > maxv and remainder >= minv:
+            # Size6c: volume_max was never read — a partial above
+            # the broker maximum sent raw and died unnamed at the
+            # wire (or filled past the declared cap).
+            self.journal.log_note(
+                f"mt5 {reason}: partial REFUSED ticket {ticket}: "
+                f"quantized volume {vol} above broker maximum "
+                f"{maxv} — close in tranches or in full")
+            return False
         if vol < minv or remainder < minv:
             res = self.executor.close_position(int(ticket))
             if getattr(res, "ok", None) is not True \
@@ -15555,6 +15651,29 @@ class MT5Runner:
             return False
         # Exec5 DONE_PARTIAL: book filled volume, not requested.
         _filled = _finite_float(getattr(res, "volume", None))
+        if _filled is not None and _filled > vol:
+            # Size6c: a fill ABOVE the request (up to the whole
+            # position) booked only the requested leg, leaving a
+            # phantom remainder tracked after the broker closed
+            # it.  Book the filled leg; a full fill records the
+            # close (remainder 0 + banked legs = the total).
+            filled = min(_filled, _pvol)
+            leg = self._book_partial_leg(
+                ticket, pos, volume=filled, price=float(price),
+                entry=pos.entry_price, stop=pos.stop0)
+            self.tick_manager.book_external_partial(
+                int(ticket), filled)
+            self._log_management(
+                ticket, pos, reason,
+                f"mt5 {reason}: ticket {ticket} partial filled "
+                f"{filled:.2f} lots above the {vol:.2f} requested "
+                f"@ {price:.2f} ({self._fmt_leg_money(leg)})")
+            if filled >= _pvol - 1e-9:
+                return bool(self._record_close(
+                    int(ticket),
+                    _strict_price(getattr(res, "price", None))
+                    or float(price), reason, stats))
+            return True
         if _filled is not None and 0 < _filled < vol:
             vol = _filled
         # PNL-PARTIAL: book the leg now (base entry — management
@@ -26817,8 +26936,9 @@ class MT5Runner:
         top = layers[-1] if len(layers) > 1 else None
         pos_volume = _strict_volume(
             getattr(pos, "volume", None)) if pos else None
+        _act_vol = _strict_volume(getattr(action, "volume", None))
         if pos is None or top is None or pos_volume is None \
-                or action.volume >= pos_volume:
+                or _act_vol is None or _act_vol >= pos_volume:
             return "only the base layer — nothing to trim"
         try:
             res = self.executor.close_position(
@@ -27433,24 +27553,47 @@ class MT5Runner:
                 f"mt5: order refused {pb.name}: risk guard check "
                 f"failed, no symbol spec ({exc})")
             return False
+        # Size6c: float() on the raw account/lots parsed strings
+        # ("1000000" equity sized a million-dollar book), True
+        # lots, and NaN/500-lot sizes straight into the guard —
+        # junk reads refuse named here, the last gate before send.
+        _lots = _strict_volume(lots)
+        _bal = _finite_float(acct.get("balance")) \
+            if isinstance(acct, dict) else None
+        _eq = _finite_float(acct.get("equity")) \
+            if isinstance(acct, dict) else None
+        _entry = _strict_price(getattr(sig, "entry_ref", None))
+        _stop = _strict_price(stop0)
+        if _lots is None or _bal is None or _eq is None \
+                or not 0.0 <= _bal <= 1e12 \
+                or not 0.0 < _eq <= 1e12 \
+                or _entry is None or _stop is None:
+            self._record_blocked(
+                f"risk_guard: unreadable lots/account read (lots "
+                f"{lots!r}, balance "
+                f"{acct.get('balance') if isinstance(acct, dict) else acct!r}, "
+                f"equity "
+                f"{acct.get('equity') if isinstance(acct, dict) else None!r}) "
+                "— no order", pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: risk guard — "
+                "unreadable lots/account snapshot, no order")
+            return False
+        lots = _lots
         open_risk, unstopped = self._open_risk_state(spec)
-        new_risk = spec.money_for_move(
-            abs(float(sig.entry_ref) - stop0), lots)
+        new_risk = spec.money_for_move(abs(_entry - _stop), lots)
         decision = self.guards.check_new_trade(
-            balance=float(acct.get("balance", 0.0)),
-            equity=(float(acct["equity"])
-                        if acct.get("equity") is not None else None),
+            balance=_bal, equity=_eq,
             open_risk_money=open_risk, new_risk_money=new_risk,
             open_count=self._open_slot_count(),
             unstopped_positions=unstopped,
             new_position=not is_layer)
         if decision.allowed:
             return True
+        _free = _finite_float(acct.get("free_margin")) or 0.0
         _nums = (
-            f"balance {float(acct.get('balance', 0.0)):.2f}, "
-            f"equity {float(acct.get('equity', 0.0) or 0.0):.2f}, "
-            f"free margin "
-            f"{float(acct.get('free_margin', 0.0) or 0.0):.2f}, "
+            f"balance {_bal:.2f}, equity {_eq:.2f}, "
+            f"free margin {_free:.2f}, "
             f"lots {float(lots):.2f}, new risk {new_risk:.2f}, "
             f"open risk {open_risk:.2f}, open positions "
             f"{self._open_slot_count()}, unstopped {unstopped}, "
@@ -27510,15 +27653,28 @@ class MT5Runner:
                 if score is not None else 75.0
             band = 1.0 if total >= 75.0 else (
                 0.75 if total >= 60.0 else 0.5)
-            new_risk = float(acct.get("equity", 0.0)) \
+            _eq = _finite_float(acct.get("equity")) \
+                if isinstance(acct, dict) else None
+            _bal = _finite_float(acct.get("balance")) \
+                if isinstance(acct, dict) else None
+            if _eq is None or _bal is None \
+                    or not 0.0 < _eq <= 1e12 \
+                    or not 0.0 <= _bal <= 1e12:
+                # Size6c: a string/NaN equity snapshot sized the
+                # solvency budget on a fabricated book.
+                return False, (
+                    "account snapshot unreadable (balance "
+                    f"{acct.get('balance') if isinstance(acct, dict) else acct!r}, "
+                    "equity "
+                    f"{acct.get('equity') if isinstance(acct, dict) else None!r}) "
+                    "— fail closed, no order")
+            new_risk = _eq \
                 * self._dynamic_risk_fraction()[0] * band
             sizing_desc = (f"risk budget {new_risk:.2f} "
                            f"(band {band})")
             open_risk, unstopped = self._open_risk_state(spec)
             decision = self.guards.check_new_trade(
-                balance=float(acct.get("balance", 0.0)),
-                equity=(float(acct["equity"])
-                        if acct.get("equity") is not None else None),
+                balance=_bal, equity=_eq,
                 open_risk_money=open_risk,
                 new_risk_money=new_risk,
                 open_count=self._open_slot_count(),
@@ -27529,11 +27685,9 @@ class MT5Runner:
                 f"{decision.reason} [decision-stage solvency: "
                 f"{sizing_desc}, planned stop {stop0:.2f}, "
                 f"new risk {new_risk:.2f}, open risk "
-                f"{open_risk:.2f}, balance "
-                f"{float(acct.get('balance', 0.0)):.2f}, equity "
-                f"{float(acct.get('equity', 0.0) or 0.0):.2f}, "
-                f"free margin "
-                f"{float(acct.get('free_margin', 0.0) or 0.0):.2f}, "
+                f"{open_risk:.2f}, balance {_bal:.2f}, "
+                f"equity {_eq:.2f}, free margin "
+                f"{_finite_float(acct.get('free_margin')) or 0.0:.2f}, "
                 f"open positions {self._open_slot_count()}, "
                 f"unstopped {unstopped}]")
         except NativeCallKilled:
@@ -27576,12 +27730,12 @@ class MT5Runner:
             return v if v is not None and 0.0 <= v <= 100.0 else default
         buffer_pct = _pct("margin_buffer_pct", 5.0)
         shield_pct = _pct("margin_shield_pct", 40.0)
-        lots_f = _finite_float(lots)
+        lots_f = _strict_volume(lots)
         free = _finite_float(acct.get("free_margin")) \
             if isinstance(acct, dict) else None
         equity = _finite_float(acct.get("equity")) \
             if isinstance(acct, dict) else None
-        if lots_f is None or lots_f <= 0 or free is None \
+        if lots_f is None or free is None \
                 or equity is None or equity <= 0 or free < 0 \
                 or free > equity + 0.01:
             self._record_blocked(
@@ -28799,8 +28953,22 @@ class MT5Runner:
                 self._record_geometry_refusal(pb, sig, _geo)
                 return
         if is_layer:
-            # Layer size was pre-capped by _try_layer (total risk cap).
-            lots = float(layer_lots)
+            # Layer size was pre-capped by _try_layer (total risk
+            # cap) — re-validated here (size6c): a junk/oversize
+            # layer_lots reaching the order path directly sized
+            # past every pool ceiling the layer gate enforced.
+            lots = _strict_volume(layer_lots)
+            if lots is None:
+                stats["sizing_declined"] = stats.get(
+                    "sizing_declined", 0) + 1
+                self._record_blocked(
+                    f"sizing_decline: layer lots {layer_lots!r} "
+                    "unreadable/outside the volume envelope — "
+                    "no layer placed", pb.name)
+                self.journal.log_note(
+                    f"mt5: layer REFUSED {pb.name}: layer lots "
+                    f"{layer_lots!r} unreadable — no order")
+                return
         elif self._sizing_mode() == "risk":
             # ---- A13 risk sizing (Decimal, quantized once) ------
             # Risk money = equity x f x C x session, where f is
@@ -28836,7 +29004,29 @@ class MT5Runner:
                 playbook=_lc.get("kelly_playbook"),
                 cap=_lc.get("risk_cap"))
             _confidence_mult = 1.0  # unresolved — see above
-            risk_money = float(acct["equity"]) \
+            _equity = _finite_float(acct.get("equity")) \
+                if isinstance(acct, dict) else None
+            if _equity is None or not 0.0 < _equity <= 1e12 \
+                    or _finite_float(_k) is None \
+                    or not 0.0 < _k <= 0.10 \
+                    or _finite_float(_session_mult) is None \
+                    or not 0.0 <= _session_mult <= 2.0:
+                # Size6c: sizing on a junk equity snapshot (string
+                # parsed, NaN, magnitude-corrupt) or a junk Kelly/
+                # session scalar minted lots from no book at all.
+                stats["sizing_declined"] = stats.get(
+                    "sizing_declined", 0) + 1
+                self._record_blocked(
+                    "sizing_decline: account snapshot / sizing "
+                    f"scalar unreadable (equity "
+                    f"{acct.get('equity') if isinstance(acct, dict) else acct!r}, "
+                    f"kelly {_k!r}, session {_session_mult!r}) — "
+                    "no order sized on a fabricated book", pb.name)
+                self.journal.log_note(
+                    f"mt5: order DECLINED {pb.name}: sizing "
+                    "snapshot unreadable — no order")
+                return
+            risk_money = _equity \
                 * _k * _confidence_mult * _session_mult
             _stop_dist = abs(float(sig.entry_ref) - stop0)
             result = size_for_risk(

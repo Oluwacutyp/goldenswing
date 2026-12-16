@@ -112,9 +112,15 @@ class PaperExecutor(Executor):
         # default, never NaN equity or a fabricated edge (a
         # negative spread paid the trader to enter).
         bal = _fin(balance)
-        self._balance = bal if bal is not None else 10_000.0
+        # Size6c: a negative/zero/magnitude-corrupt balance is
+        # not a book — equity sized off it fabricated exposure
+        # (or refused everything) on a number nobody funded.
+        self._balance = bal if bal is not None \
+            and 0.0 < bal <= 1e12 else 10_000.0
         spread = _fin(spread_cost)
-        if spread is None:
+        if spread is None or spread > 100.0:
+            # A $1e9/oz spread filled longs at 1e9 and shorts
+            # below zero; corrupt cost reads as the standing one.
             spread = COST_PER_OZ
         self._half_spread = max(spread, 0.0) / 2.0
         self._stepper = ExitStepper(exits)
@@ -225,6 +231,20 @@ class PaperExecutor(Executor):
         refusal = validate_order_request(request)
         if refusal is not None:
             return refusal
+        # Size6c: the same candidate twice is ONE exposure — a
+        # duplicate alert_id already pending or open refuses
+        # named instead of doubling the position (the live path
+        # dedups by fingerprint; paper must not be softer).
+        alert = request.alert_id
+        if isinstance(alert, str) and alert and (
+                any(r.alert_id == alert
+                    for _t, r in self._pending_orders) or any(
+                    (self._meta.get(t) or _Meta()).alert_id == alert
+                    for t in self._tracked)):
+                return OrderResult(
+                    False, message=f"duplicate candidate {alert!r} "
+                    "already pending/open — one exposure per alert",
+                    reason_code="order.duplicate_candidate")
         entry_ref = _pos_fin(request.entry_ref)
         if entry_ref is not None and \
                 (entry_ref - request.stop_loss) * request.direction <= 0:

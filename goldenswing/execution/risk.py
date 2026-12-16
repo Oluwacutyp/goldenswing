@@ -95,12 +95,24 @@ def _snapshotted(fn):
     return wrapper
 
 
-def _finite_num(v) -> bool:
+def _plain_num(v) -> float | None:
+    """Stored numeric value as plain float, or None (size6a):
+    float(v) dispatched to lying subclass __float__ — balance
+    stored $100 claiming $1e9 sized VOLUME_MAX, risk_pct stored
+    1% claiming 25% sized 25x.  numpy float64 is a float subclass
+    and reads stored; Fraction/str/arbitrary objects refuse."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
     try:
-        return isinstance(v, (int, float)) \
-            and not isinstance(v, bool) and math.isfinite(v)
-    except OverflowError:  # math.isfinite(10**400)
-        return False
+        out = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
+    except OverflowError:  # float(10**400)
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _finite_num(v) -> bool:
+    return _plain_num(v) is not None
 
 
 def _count_value(v):
@@ -159,27 +171,25 @@ class SymbolSpec:
         # or tick_value crashed the helper).  A finite-input
         # result that overflows to inf is unreadable money: 0.0,
         # the established unreadable return.
-        if not all(_finite_num(v)
-                   for v in (stop_distance, self.tick_size,
-                             self.tick_value)) \
-                or float(self.tick_size) <= 0 \
-                or float(self.tick_value) <= 0:
+        dist, tick_size, tick_value = (
+            _plain_num(stop_distance), _plain_num(self.tick_size),
+            _plain_num(self.tick_value))
+        if dist is None or tick_size is None or tick_value is None \
+                or tick_size <= 0 or tick_value <= 0:
             return 0.0
-        out = abs(float(stop_distance)) / float(self.tick_size) \
-            * float(self.tick_value)
+        out = abs(dist) / tick_size * tick_value
         return out if math.isfinite(out) else 0.0
 
     def money_for_move(self, distance: float, volume: float) -> float:
         """Money value of a price move of ``distance`` at ``volume``."""
-        if not all(_finite_num(v)
-                   for v in (distance, volume, self.tick_size,
-                             self.tick_value)) \
-                or float(self.tick_size) <= 0 \
-                or float(self.tick_value) <= 0 \
-                or float(volume) < 0:
+        dist, vol, tick_size, tick_value = (
+            _plain_num(distance), _plain_num(volume),
+            _plain_num(self.tick_size), _plain_num(self.tick_value))
+        if dist is None or vol is None or tick_size is None \
+                or tick_value is None or tick_size <= 0 \
+                or tick_value <= 0 or vol < 0:
             return 0.0
-        out = abs(float(distance)) / float(self.tick_size) \
-            * float(self.tick_value) * float(volume)
+        out = abs(dist) / tick_size * tick_value * vol
         return out if math.isfinite(out) else 0.0
 
 
@@ -207,7 +217,8 @@ class SizingResult:
     def ok(self) -> bool:
         # Forged lots ("x"/NaN) read not-ok, never a crash or a
         # NaN comparison leaking downstream (size4a).
-        return _finite_num(self.lots) and float(self.lots) > 0
+        lots = _plain_num(self.lots)
+        return lots is not None and lots > 0
 
 
 def size_position(*, balance: float, risk_pct: float, entry: float,
@@ -249,14 +260,15 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
                          volume_min, volume_max,
                          volume_step)):
         return SizingResult(0.0, 0.0, "non-finite sizing input refused")
-    # Plain floats from here: float subclasses with lying
-    # comparisons must not steer the guards below (size4a).
-    balance, risk_pct, entry, stop = (float(balance), float(risk_pct),
-                                      float(entry), float(stop))
-    tick_value, tick_size = float(tick_value), float(tick_size)
-    volume_min, volume_max, volume_step = (float(volume_min),
-                                           float(volume_max),
-                                           float(volume_step))
+    # Plain floats from here, read at STORED value: float()
+    # dispatched to lying __float__ overrides (size6a).
+    balance, risk_pct, entry, stop = (
+        _plain_num(balance), _plain_num(risk_pct),
+        _plain_num(entry), _plain_num(stop))
+    tick_value, tick_size = _plain_num(tick_value), _plain_num(tick_size)
+    volume_min, volume_max, volume_step = (
+        _plain_num(volume_min), _plain_num(volume_max),
+        _plain_num(volume_step))
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
     if risk_pct <= 0 or risk_pct > 0.25:
@@ -375,20 +387,20 @@ class RiskConfig:
         # read truthy.  0 still disables each leg (documented
         # semantics); anything unreadable falls back to the
         # calibrated default, never to "off".
-        if not _finite_num(self.max_drawdown_pct) \
-                or not 0 <= float(self.max_drawdown_pct) <= 1:
+        _dd = _plain_num(self.max_drawdown_pct)
+        if _dd is None or not 0 <= _dd <= 1:
             self.max_drawdown_pct = 0.15
         else:
-            self.max_drawdown_pct = float(self.max_drawdown_pct)
+            self.max_drawdown_pct = _dd
         streak = _count_value(self.max_consecutive_losses)
         self.max_consecutive_losses = 6 if streak is None else streak
         positions = _count_value(self.max_positions)
         self.max_positions = 3 if positions is None else positions
-        if not _finite_num(self.max_total_risk_pct) \
-                or not 0 <= float(self.max_total_risk_pct) <= 1:
+        _tr = _plain_num(self.max_total_risk_pct)
+        if _tr is None or not 0 <= _tr <= 1:
             self.max_total_risk_pct = 0.03
         else:
-            self.max_total_risk_pct = float(self.max_total_risk_pct)
+            self.max_total_risk_pct = _tr
         if not isinstance(self.require_stops, bool):
             self.require_stops = True
 

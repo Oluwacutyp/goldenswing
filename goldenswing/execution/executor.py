@@ -68,7 +68,16 @@ def _num(value) -> float | None:
     if isinstance(value, (bool, str, bytes)):
         return None
     try:
-        v = float(value)
+        # Underlying value, never the hook (size6b): a float
+        # subclass with a lying __float__ minted account money
+        # / volume its stored value never held.  float.__float__
+        # reads the stored double (numpy float64 included).
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int):
+            v = float(int.__int__(value))
+        else:
+            v = float(value)
     except Exception:  # noqa: BLE001 - unreadable number
         return None
     return v if math.isfinite(v) else None
@@ -464,6 +473,42 @@ class AccountState:
     # Exec5: executor-side trade_mode for the order-boundary
     # demo re-check (feed/executor terminals can differ).
     trade_mode: int | None = None
+
+    def __post_init__(self):
+        # Forged/corrupt account money (size6b): NaN balance,
+        # inf equity and a $1e12 free margin rode verbatim
+        # into sizing from any executor that built this
+        # shape — the OrderResult precedent: sanitize at
+        # construction, fail-closed.  Junk/non-finite money
+        # is 0.0 (every margin gate refuses on it); finite
+        # negatives are real (blown account) and kept; free
+        # margin above equity is impossible money
+        # (free = equity - margin, margin >= 0) and reads
+        # corrupt-zero, never a licence to oversize.
+        for name in ("balance", "equity", "free_margin"):
+            v = _num(getattr(self, name))
+            setattr(self, name, v if v is not None else 0.0)
+        if self.free_margin > self.equity + max(
+                0.01, abs(self.equity) * 1e-9):
+            self.free_margin = 0.0
+        if not (isinstance(self.currency, str)
+                and 1 <= len(self.currency) <= 8
+                and all(33 <= ord(c) <= 126
+                        for c in self.currency)):
+            self.currency = ""
+        self.connected = self.connected is True
+        login = _integral(self.login)
+        self.login = login if login is not None \
+            and 0 < login < 2 ** 63 else None
+        leverage = _num(self.leverage)
+        self.leverage = leverage if leverage is not None \
+            and 0 < leverage <= 1_000_000 else None
+        # Absent (paper) stays absent; a present junk mode is
+        # the UNKNOWN sentinel -1, provably not demo.
+        if self.trade_mode is not None and not (
+                type(self.trade_mode) is int
+                and self.trade_mode in (0, 1, 2)):
+            self.trade_mode = -1
 
 
 class Executor(ABC):

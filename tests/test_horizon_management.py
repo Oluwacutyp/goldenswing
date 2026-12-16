@@ -740,8 +740,11 @@ def test_fixed_bracket_tick_management_is_byte_identical():
         tm, 51, [2005.0, 2012.5, 2020.0, 2025.0, 2037.5, 1995.0])
     assert actions == [
         ("partial", "partial_tier_1", 0.05, 2012.5),
-        ("partial", "partial_tier_2", 0.025, 2025.0),
-        ("partial", "partial_tier_3", 0.025, 2037.5),
+        # Size6c: tier legs quantize cumulatively onto the
+        # 0.01 broker grid (0.025 dust filled short, read as
+        # DONE_PARTIAL and re-banked) — legs sum to 0.10.
+        ("partial", "partial_tier_2", 0.02, 2025.0),
+        ("partial", "partial_tier_3", 0.03, 2037.5),
     ]
     assert all(kind != "modify_sl" for kind, *_ in actions)
 

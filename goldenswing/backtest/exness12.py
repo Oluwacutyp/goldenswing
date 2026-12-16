@@ -111,12 +111,18 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ, leverage: float = LEVE
     if entry_f is None or lot_f is None:
         raise ValueError("entry and lot_oz must be finite positive")
     if leverage is None or (isinstance(leverage, float)
-                            and math.isinf(leverage)):
+                            and math.isinf(float.__float__(leverage))
+                            and float.__float__(leverage) > 0):
         return 0.0
     lev = _pos(leverage)
     if lev is None:
         raise ValueError("leverage must be positive or inf for unlimited")
-    return float(entry_f * lot_f / lev)
+    out = entry_f * lot_f / lev
+    if not math.isfinite(out):
+        # Overflow margin (size6a) is unreadable, never inf
+        # evidence a caller could read as covered/uncovered.
+        raise ValueError("margin requirement overflow")
+    return float(out)
 
 
 def stop_out_price(entry: float, direction: int, balance_before: float, spread: float = SPREAD_PER_OZ, lot_oz: float = LOT_OZ) -> float:
@@ -136,7 +142,7 @@ def stop_out_price(entry: float, direction: int, balance_before: float, spread: 
             "stop_out_price needs positive entry/lot, direction +/-1, "
             "non-negative balance and spread")
     room = bal - spread_f * lot_f
-    return float(entry_f - int(direction) * room / lot_f)
+    return float(entry_f - _int_ok(direction) * room / lot_f)
 
 
 def parse_leverage(value: str | float) -> float:
@@ -146,7 +152,14 @@ def parse_leverage(value: str | float) -> float:
     if isinstance(value, bool):
         raise ValueError(f"unusable leverage {value!r}")
     if isinstance(value, (int, float)):
-        lev = float(value)
+        # Stored value only (size6a): leverage stored 2 claiming
+        # inf parsed as unlimited — margin $0 on a 1:2 account.
+        try:
+            lev = float.__float__(value) if isinstance(value, float) \
+                else float(int.__int__(value))
+        except OverflowError:
+            raise ValueError(
+                f"unusable leverage {value!r}") from None
         if math.isinf(lev) and lev > 0:
             return lev
     else:
@@ -170,7 +183,9 @@ def parse_leverage(value: str | float) -> float:
 
 
 def leverage_label(leverage: float) -> str:
-    if isinstance(leverage, float) and math.isinf(leverage):
+    if isinstance(leverage, float) \
+            and math.isinf(float.__float__(leverage)) \
+            and float.__float__(leverage) > 0:
         return "1:Unlimited"
     lev = _pos(leverage)
     return f"1:{lev:.0f}" if lev is not None else "1:unknown"

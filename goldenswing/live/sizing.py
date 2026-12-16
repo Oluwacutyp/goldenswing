@@ -86,9 +86,55 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from decimal import ROUND_FLOOR, Decimal
+from fractions import Fraction
 
 #: Friction reserve fraction kept from every stop-tightening refund.
 FRICTION_FRAC = Decimal("0.05")
+
+
+def _numpy_plain(x):
+    """Plain float/int for a numpy scalar, else None.  Module-name
+    check, never an import: live sizing must not drag numpy in.
+    numpy bool_ is not a number (size6a)."""
+    if type(x).__module__ != "numpy" \
+            or type(x).__name__ == "bool_":
+        return None
+    try:
+        v = x.item()
+    except Exception:  # noqa: BLE001 - unreadable scalar
+        return None
+    return v if type(v) in (int, float) else None
+
+
+def _plain_float(x) -> float | None:
+    """Stored numeric value as a plain float, or None.
+
+    float()/str()/int() dispatch to subclass overrides: a float
+    subclass storing 20 whose __float__ claims 1e9 minted
+    VOLUME_MAX lots through every sizer (size6a).  int/float/str/
+    Decimal subclasses read at their UNDERLYING value; exact
+    Fraction and numpy scalars read honestly; bool, strings-as-
+    numbers (callers that accept them parse explicitly) and
+    arbitrary __float__ objects are absent evidence."""
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        if isinstance(x, float):
+            v = float.__float__(x)
+        elif isinstance(x, int):
+            v = float(int.__int__(x))
+        elif isinstance(x, Decimal):
+            v = float(Decimal.__str__(x))
+        elif type(x) is Fraction:
+            v = x.numerator / x.denominator
+        else:
+            v = _numpy_plain(x)
+            if v is None:
+                return None
+            v = float(v)
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return None
+    return v if math.isfinite(v) else None
 
 
 def D(x) -> Decimal:
@@ -97,16 +143,33 @@ def D(x) -> Decimal:
     expansion.  Bool/None/non-finite/unparseable raise ValueError:
     Decimal('nan') comparisons are all False, so a NaN that slips
     through reads as neither <= 0 nor > 0 and poisons every
-    downstream comparison (sizing lane 2026-12-13)."""
-    # Type discipline (size4d): only honest numeric types (and
-    # numeric strings, the established D("0.05") shape) parse.
-    # An arbitrary object whose __str__ returns "1e9" previously
-    # minted size through Decimal(str(x)); numpy bool_ likewise.
-    if isinstance(x, bool) or x is None \
-            or not isinstance(x, (Decimal, int, float, str)):
+    downstream comparison (sizing lane 2026-12-13).
+
+    Subclasses read at their STORED value (size6a): Decimal(str(x))
+    dispatched to lying __str__/__float__ overrides, and a Decimal
+    subclass passed through untouched carried lying comparisons
+    that sized a negative risk budget at the minimum."""
+    if isinstance(x, bool) or x is None:
         raise ValueError(f"not a sizing number: {x!r}")
     try:
-        out = x if isinstance(x, Decimal) else Decimal(str(x))
+        if isinstance(x, Decimal):
+            out = Decimal(Decimal.__str__(x))
+        elif isinstance(x, float):
+            out = Decimal(repr(float.__float__(x)))
+        elif isinstance(x, int):
+            out = Decimal(int.__int__(x))
+        elif isinstance(x, str):
+            out = Decimal(str.__str__(x))
+        elif type(x) is Fraction:
+            out = Decimal(x.numerator) / Decimal(x.denominator)
+        else:
+            v = _numpy_plain(x)
+            if v is None:
+                raise ValueError(f"not a sizing number: {x!r}")
+            out = Decimal(repr(v)) if isinstance(v, float) \
+                else Decimal(v)
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(f"not a sizing number: {x!r}") from exc
     if not out.is_finite():
@@ -196,9 +259,14 @@ class SizingResult:
         # Forged/mutated lots (inf/NaN/string/bool/float) read
         # not-ok (size5a): verdict "ok" alone previously licensed
         # float(inf) lots downstream.
-        return self.verdict == "ok" \
-            and isinstance(self.lots, Decimal) \
-            and self.lots.is_finite() and self.lots > 0
+        if self.verdict != "ok" \
+                or not isinstance(self.lots, Decimal):
+            return False
+        try:
+            lots = D(self.lots)
+        except ValueError:
+            return False
+        return lots > 0
 
     @property
     def estimated_stop_exposure(self) -> Decimal:
@@ -360,15 +428,12 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     # (sizing lane 2026-12-13).  The cap always binds, cold start
     # included; floor above cap yields to the cap.
     def _param(v, default):
-        if isinstance(v, bool) or type(v).__name__ == "bool_":
-            return default
-        try:
-            out = float(v)
-        except (TypeError, ValueError, OverflowError):
-            # float(10**400) raises OverflowError — a huge-int
-            # cap/floor is degenerate input, same as inf (exec3).
-            return default
-        return out if math.isfinite(out) else default
+        # Stored value only (size6a): float(v) dispatched to a
+        # lying __float__ — cap stored 0.02 claiming 1.0 lifted
+        # Kelly to 25%.  Strings/arbitrary objects are degenerate
+        # parameters and sanitize to the documented default.
+        out = _plain_float(v)
+        return out if out is not None else default
     floor = _param(floor, 0.005)
     if floor <= 0:
         # floor=0 sized to exactly zero on negative edge / cold
@@ -384,9 +449,12 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     if kelly_mult <= 0:
         kelly_mult = 0.25
     kelly_mult = min(kelly_mult, 1.0)
-    if isinstance(min_n, bool) or not isinstance(min_n, int) \
-            or min_n < 1:
+    if isinstance(min_n, bool) or not isinstance(min_n, int):
         min_n = 20
+    else:
+        min_n = int.__int__(min_n)  # stored, not __int__ claim
+        if min_n < 1:
+            min_n = 20
     usable = []
     skipped = 0
     broken = False
@@ -409,19 +477,21 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             broken = True
             break
         try:
-            raw_r = r["r_net"]
-            if isinstance(raw_r, bool) or not isinstance(
-                    raw_r, (int, float, Decimal)):
+            # Stored dict value only (size6a): a dict subclass
+            # __getitem__ fabricated +10 wins over stored -1
+            # losses, and float(r_net) dispatched to lying
+            # __float__.  Non-dict rows are unreadable evidence.
+            if not isinstance(r, dict):
+                raise TypeError("row not a dict")
+            raw_r = dict.__getitem__(r, "r_net")
+            value = _plain_float(raw_r)
+            if value is None:
                 raise TypeError("r_net not numeric")
-            value = float(raw_r)
         except Exception:  # noqa: BLE001 - unreadable row skipped
             # r_net=10**400: float() overflows — skipped like any
             # other unreadable row, never raised (exec3).  A row
             # whose __getitem__ raises anything else is the same
             # unreadable shape, not an order-path crash (size4d).
-            skipped += 1
-            continue
-        if not math.isfinite(value):
             skipped += 1
             continue
         usable.append(value)
@@ -525,18 +595,27 @@ class _PoolLayer:
         # (direction=100, lots=NaN, tick_size=0) previously
         # scaled/crashed the ledger instead of reading unreadable.
         if isinstance(self.direction, bool) \
-                or type(self.direction).__name__ == "bool_" \
-                or self.direction not in (1, -1):
+                or not isinstance(self.direction, int) \
+                or int.__int__(self.direction) not in (1, -1):
             raise ValueError(f"bad layer direction: {self.direction!r}")
         lots, entry, stop = D(self.lots), D(self.entry), D(self.stop)
         tick_size, tick_value = D(self.tick_size), D(self.tick_value)
         if lots <= 0 or entry <= 0 or stop <= 0 \
                 or tick_size <= 0 or tick_value <= 0:
             raise ValueError("unreadable layer fields")
-        dist = (entry - stop) * D(self.direction)
+        dist = (entry - stop) * D(int.__int__(self.direction))
         if dist <= 0:
             return Decimal(0)
         return lots * (dist / tick_size) * tick_value
+
+
+def _layer_key(layer_id) -> str:
+    """Stored text of a str layer id (size6a): a str subclass
+    whose __str__ claims another id booked under a key the honest
+    id could never move/remove.  Non-str ids keep str() coercion
+    (alert ids arrive as ints from some callers)."""
+    return str.__str__(layer_id) if isinstance(layer_id, str) \
+        else str(layer_id)
 
 
 class RiskPool:
@@ -612,10 +691,18 @@ class RiskPool:
         def _f(v) -> float:
             # Mutated/huge Decimal state clamps finite, never inf
             # into journal JSON (risk4).
-            try:
-                out = float(v)
-            except (OverflowError, ValueError, TypeError):
-                return 0.0
+            # Stored value only (size6a): a mutated Decimal
+            # subclass __float__ journaled a fabricated size.
+            out = _plain_float(v)
+            if out is None:
+                # Past-float Decimal clamps to the float ceiling
+                # (risk4 shape), junk reads 0.
+                try:
+                    d = D(v)
+                except ValueError:
+                    return 0.0
+                return math.copysign(
+                    1.7976931348623157e308, float(d)) if d else 0.0
             if math.isinf(out):
                 return math.copysign(1.7976931348623157e308, out)
             return out if math.isfinite(out) else 0.0
@@ -644,7 +731,7 @@ class RiskPool:
         # Invalid layers (nonpositive/NaN lots, direction not
         # +/-1) book nothing.
         try:
-            key = str(layer_id)
+            key = _layer_key(layer_id)
             if key in self._layers:
                 return False
         except Exception:  # noqa: BLE001 - unreadable id/container
@@ -654,8 +741,8 @@ class RiskPool:
         # prices; a stop already in profit (trailed/adopted) still
         # books at zero raw risk — that is the ledger's design.
         if isinstance(direction, bool) \
-                or type(direction).__name__ == "bool_" \
-                or direction not in (1, -1):
+                or not isinstance(direction, int) \
+                or int.__int__(direction) not in (1, -1):
             return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
@@ -666,7 +753,7 @@ class RiskPool:
                 or tick_size <= 0 or tick_value <= 0:
             return False
         layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
-                           direction=int(direction),
+                           direction=int.__int__(direction),
                            tick_size=tick_size,
                            tick_value=tick_value,
                            accounted=Decimal(0))
@@ -686,14 +773,14 @@ class RiskPool:
         a permanently raised envelope.  Duplicate keys refuse:
         the caller books duplicates under a unique key."""
         try:
-            key = str(layer_id)
+            key = _layer_key(layer_id)
             if key in self._layers:
                 return False
         except Exception:  # noqa: BLE001 - unreadable id/container
             return False
         if isinstance(direction, bool) \
-                or type(direction).__name__ == "bool_" \
-                or direction not in (1, -1):
+                or not isinstance(direction, int) \
+                or int.__int__(direction) not in (1, -1):
             return False
         try:
             lots_d, entry_d, stop_d = D(lots), D(entry), D(stop)
@@ -705,7 +792,7 @@ class RiskPool:
                 or tick_size <= 0 or tick_value <= 0:
             return False
         layer = _PoolLayer(lots=lots_d, entry=entry_d, stop=stop_d,
-                           direction=int(direction),
+                           direction=int.__int__(direction),
                            tick_size=tick_size,
                            tick_value=tick_value,
                            accounted=Decimal(0))
@@ -717,7 +804,7 @@ class RiskPool:
         """Roll a layer's stop; returns the consumption refunded
         (net of the friction reserve).  Tightening only — a stop
         that would WIDEN the layer's risk raises."""
-        layer = self._layers[str(layer_id)]
+        layer = self._layers[_layer_key(layer_id)]
         new_stop_d = D(new_stop)  # junk stop: ValueError, by contract
         if new_stop_d <= 0:
             # A zero/negative stop is not a price: for a short it
@@ -777,7 +864,7 @@ class RiskPool:
         more than 50% of entry away on either side is corrupt,
         never a full refund (short stop=1 / long stop=1e308
         released the whole pool)."""
-        layer = self._layers[str(layer_id)]
+        layer = self._layers[_layer_key(layer_id)]
         new_stop_d = D(new_stop)
         entry = D(layer.entry)
         if new_stop_d <= 0 or entry <= 0 \
@@ -802,7 +889,7 @@ class RiskPool:
     def remove(self, layer_id: str) -> Decimal:
         """Close out a layer; returns the consumption released."""
         try:
-            layer = self._layers.pop(str(layer_id), None)
+            layer = self._layers.pop(_layer_key(layer_id), None)
         except Exception:  # noqa: BLE001 - unreadable id/container
             return Decimal(0)
         if layer is None:
@@ -821,7 +908,7 @@ class RiskPool:
         return min(Decimal("1.7976931348623157e308"), released)
 
     def resize_stop_distance(self, layer_id: str) -> Decimal:
-        layer = self._layers[str(layer_id)]
+        layer = self._layers[_layer_key(layer_id)]
         dist = abs(D(layer.entry) - D(layer.stop))
         if dist > Decimal("1.7976931348623157e308"):
             raise ValueError(f"unreadable layer {layer_id}")

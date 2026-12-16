@@ -55,6 +55,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
+from decimal import ROUND_FLOOR, Decimal
 
 from ..backtest.harness import ExitConfig
 from .executor import OrderRequest
@@ -200,6 +201,32 @@ def _clean_tiers(raw) -> tuple:
     return tuple(out)
 
 
+#: Standing broker volume grid (Exness gold: 0.01 step).  A tier
+#: fraction of orig volume is rarely on-grid (50% of 0.03 lots is
+#: 0.015); the executor quantizes such a partial DOWN and the
+#: short fill read as DONE_PARTIAL, so the tier never burned and
+#: re-banked every tick until the whole position was closed at
+#: tier 1 (size6c).  Tier volumes are therefore quantized here,
+#: cumulatively, so the legs sum to the declared split.
+_VOLUME_STEP_DEFAULT = 0.01
+
+
+def _volume_step(tcfg) -> float:
+    """Broker volume step at USE time: junk/out-of-envelope reads
+    as the standing 0.01 grid, never a dust or giant grid."""
+    out = _fin(getattr(tcfg, "volume_step", None))
+    return out if out is not None and 0.001 <= out <= 1.0 \
+        else _VOLUME_STEP_DEFAULT
+
+
+def _quantize_down(value: float, step: float) -> float:
+    """Floor ``value`` onto the volume grid (Decimal: float dust
+    under-banked a whole step, 0.58*0.5/0.01 = 28.999...)."""
+    q = (Decimal(str(value)) / Decimal(str(step))).to_integral_value(
+        rounding=ROUND_FLOOR) * Decimal(str(step))
+    return round(float(q), 8)
+
+
 @dataclass(frozen=True)
 class TickConfig:
     #: Favourable excursion (R) at which the stop moves to breakeven.
@@ -228,6 +255,9 @@ class TickConfig:
     #: Tier logic applies only at/above this size (owner's gate:
     #: 0.03 lots — below it, one plain partial).
     tier_min_volume: float = 0.03
+    #: Broker volume step partial legs quantize DOWN to (size6c:
+    #: off-grid tier dust re-banked until the position was gone).
+    volume_step: float = _VOLUME_STEP_DEFAULT
     #: Min-lot profit-lock (owner's rule): once the excursion hits
     #: ``profit_lock_trigger_r`` OR ``profit_lock_progress`` of the
     #: way to the first target, move the SL to entry + the lock
@@ -360,6 +390,11 @@ class TickConfig:
         num("breakeven_backstop_r", 2.0, lo=0.0, hi=10.0)
         num("breakeven_offset_r", 0.0, lo=-1.0, hi=10.0)
         num("tier_min_volume", 0.03, lo=0.0, hi=_VOLUME_MAX)
+        _step = _fin(getattr(self, "volume_step", None))
+        object.__setattr__(
+            self, "volume_step",
+            _step if _step is not None and 0.001 <= _step <= 1.0
+            else _VOLUME_STEP_DEFAULT)
         # Profit-lock caps (geo4b): trigger/progress 0 armed the
         # lock at best_r 0 — underwater, level past price; a
         # fraction of 1e6 minted a lock millions beyond market.
@@ -428,6 +463,7 @@ class TickConfig:
             "breakeven_backstop_r": self.breakeven_backstop_r,
             "partial_tiers": [list(t) for t in self.partial_tiers],
             "tier_min_volume": self.tier_min_volume,
+            "volume_step": _volume_step(self),
             "profit_lock_enabled": self.profit_lock_enabled,
             "profit_lock_trigger_r": self.profit_lock_trigger_r,
             "profit_lock_progress": self.profit_lock_progress,
@@ -2030,24 +2066,49 @@ class TickManager:
             # 0.5/str raised) blocks tier partials rather than
             # resetting to 0 and re-banking a fired tier.
             if not tiers_blocked and tiers_done < len(tiers):
-                trig_r, frac = tiers[tiers_done]
-                if pos.best_r >= trig_r:
-                    vol = min(frac * orig, volume)
+                # Cumulative quantization (size6c): each leg is
+                # the grid-floored cumulative split minus the
+                # grid-floored split already banked, so legs are
+                # on-grid and sum to the declared fractions
+                # (0.03 lots at 50/25/25 banks 0.01/0.01/0.01,
+                # never 0.015 dust re-banked to a full close).
+                # Sub-step tiers accumulate: the first crossed
+                # tier whose cumulative leg reaches the grid
+                # fires, carrying the skipped tiers with it.
+                step = _volume_step(tcfg)
+                prev_cum = sum(f for _t, f in tiers[:tiers_done])
+                banked_q = _quantize_down(prev_cum * orig, step)
+                cum = prev_cum
+                for idx in range(tiers_done, len(tiers)):
+                    trig_r, frac = tiers[idx]
+                    if pos.best_r < trig_r:
+                        break
+                    cum += frac
+                    vol = _quantize_down(cum * orig, step) - banked_q
+                    vol = round(min(vol, volume), 8)
+                    if 0 < round(volume - vol, 8) < step and vol < volume:
+                        vol = round(vol - step, 8)
+                    if vol <= 0:
+                        continue
                     level = _pos_fin(entry + d * trig_r * risk)
-                    if vol > 0 and math.isfinite(vol) \
-                            and level is not None:
+                    if math.isfinite(vol) and level is not None:
                         actions.append(TickAction(
                             "partial", level=level, volume=vol,
-                            reason=f"partial_tier_{tiers_done + 1}"))
+                            reason=f"partial_tier_{idx + 1}"))
+                    break
         elif not pos.no_partial and not pos.partial_done \
                 and pos.partial_price is not None:
             crossed = price >= pos.partial_price if d == 1 \
                 else price <= pos.partial_price
             if crossed:
                 frac = _fin(getattr(ex, "partial_frac", None))
-                vol = min((min(max(frac, 0.0), 1.0)
-                           if frac is not None else 0.0)
-                          * orig, volume)
+                step = _volume_step(tcfg)
+                vol = _quantize_down(
+                    (min(max(frac, 0.0), 1.0)
+                     if frac is not None else 0.0) * orig, step)
+                vol = round(min(vol, volume), 8)
+                if 0 < round(volume - vol, 8) < step and vol < volume:
+                    vol = round(vol - step, 8)
                 if vol > 0 and math.isfinite(vol):
                     actions.append(TickAction(
                         "partial", level=pos.partial_price,
@@ -2419,6 +2480,20 @@ class TickManager:
             if _is_true(pos.no_partial) or not (
                     reason == "partial"
                     or reason.startswith("partial_tier_")):
+                return
+            if _fin(getattr(action, "volume", None)) == 0.0 \
+                    and reason.startswith("partial_tier_"):
+                # Size6c: a tier the broker grid cannot bank is
+                # skipped ONCE (tiers_done advances) — no volume
+                # moves and no partial/be-earned is fabricated,
+                # but the tier never retries every tick.
+                _suffix = reason.rsplit("_", 1)[-1]
+                if not _suffix.isdigit() or int(_suffix) < 1:
+                    return
+                done = _integral(pos.tiers_done)
+                base = done if done is not None and done >= 0 else 0
+                if int(_suffix) > base:
+                    pos.tiers_done = base + 1
                 return
             # Exec6c: level required, volume may not exceed
             # what the position holds (capping a forged

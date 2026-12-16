@@ -9,6 +9,8 @@ default, never an extreme.
 from __future__ import annotations
 
 import math
+from decimal import Decimal
+from fractions import Fraction
 
 
 def _safe_float(x) -> float | None:
@@ -18,13 +20,35 @@ def _safe_float(x) -> float | None:
     and crashed NewsCalendar(cache_ttl_sec=10**400) and
     preprint_action through here (feed3 lane).  A bool is never
     a measurement (the cache-ts doctrine) and bytes never parse;
-    a numeric string from config/JSON still does."""
+    a numeric string from config/JSON still does.
+
+    Subclasses read at their STORED value (size6a): float()/str()
+    dispatched to lying overrides, so a fraction stored 0.001
+    claiming 100 clamped to the sizing cap.  Arbitrary objects
+    with a __float__ are absent evidence, never a measurement."""
     if isinstance(x, (bool, bytes)) \
             or type(x).__name__ == "bool_":
         return None
     try:
-        v = float(x)
-    except (TypeError, ValueError, OverflowError):
+        if isinstance(x, float):
+            v = float.__float__(x)
+        elif isinstance(x, int):
+            v = float(int.__int__(x))
+        elif isinstance(x, str):
+            v = float(str.__str__(x))
+        elif isinstance(x, Decimal):
+            v = float(Decimal.__str__(x))
+        elif type(x) is Fraction:
+            v = x.numerator / x.denominator
+        elif type(x).__module__ == "numpy":
+            item = x.item()
+            if type(item) not in (int, float):
+                return None
+            v = float(item)
+        else:
+            return None
+    except (TypeError, ValueError, OverflowError,
+            ZeroDivisionError):
         return None
     return v if math.isfinite(v) else None
 
@@ -35,6 +59,11 @@ def clamp_finite(x, lo: float, hi: float, default: float) -> float:
         d = _safe_float(default)
         return d if d is not None else 0.0
     lo_v, hi_v = _safe_float(lo), _safe_float(hi)
+    if lo_v is not None and hi_v is not None and lo_v > hi_v:
+        # Inverted bounds clamp nothing honestly (size6a):
+        # max(lo, min(hi, v)) returned lo — past the cap hi.
+        d = _safe_float(default)
+        return d if d is not None else 0.0
     if lo_v is None or hi_v is None:
         # A degenerate bound clamps nothing honestly; the value
         # itself is finite, so it stands unclamped rather than

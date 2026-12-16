@@ -300,23 +300,26 @@ def test_ladder_tiers_bank_tp1_tp2_and_the_runner_lives():
     pos = tm.position(7)
     assert pos.volume == pytest.approx(0.05)
     assert pos.tiers_done == 1
-    # TP2 reached: a quarter of the ORIGINAL volume banks.
+    # TP2 reached: a quarter of the ORIGINAL volume banks,
+    # quantized cumulatively onto the 0.01 broker grid (size6c:
+    # 0.025 dust filled short and re-banked) — 0.02 here, the
+    # 0.03 remainder rides as the runner.
     partials = [a for a in tm.on_tick(7, 3771.9)
                 if a.kind == "partial"]
     assert len(partials) == 1
     assert partials[0].reason == "partial_tier_2"
-    assert partials[0].volume == pytest.approx(0.025)
+    assert partials[0].volume == pytest.approx(0.02)
     tm.apply(7, partials[0])
     pos = tm.position(7)
-    assert pos.volume == pytest.approx(0.025)
+    assert pos.volume == pytest.approx(0.03)
     assert pos.tiers_done == 2
     # The runner price: NO partial — the runner is the broker
-    # TP, never a tier.  The 0.025 remainder lives past it.
+    # TP, never a tier.  The 0.03 remainder lives past it.
     partials = [a for a in tm.on_tick(7, 3768.8)
                 if a.kind == "partial"]
     assert partials == []
     pos = tm.position(7)
-    assert pos.volume == pytest.approx(0.025)
+    assert pos.volume == pytest.approx(0.03)
     assert not pos.closed
 
 

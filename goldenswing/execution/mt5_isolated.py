@@ -533,6 +533,17 @@ def _wire_opt_price(value) -> float | None:
     return _wire_price(value)
 
 
+def _respelled_keys(result: dict, known) -> bool:
+    """A respelled duplicate of a known key (``Free_Margin``
+    beside ``free_margin``) makes the reply ambiguous money
+    (size6b) — corrupt, never last-one-wins.  (Exact
+    duplicate keys cannot survive JSON parsing parent-side;
+    the worker emits one spelling.)"""
+    lowered = {k.lower() for k in known}
+    return any(isinstance(k, str) and k not in known
+               and k.lower() in lowered for k in result)
+
+
 # ------------------------------------------------------------------- feed
 class IsolatedMT5Feed:
     """MT5Feed over the worker — same methods, same return shapes."""
@@ -688,21 +699,69 @@ class IsolatedMT5Feed:
                      direction: int) -> float | None:
         # Junk in/out (exec6a): float("5")/NaN/negative margin
         # rode into sizing; junk inputs raised on coercion.
+        # Size6b: direction exactly +-1 (1.0 read BUY), volume
+        # inside the shared lot envelope, and zero margin is
+        # margin skipped, not satisfied — None, so every
+        # consumer refuses on it the same way.
         vol, px = _num(volume), _wire_price(price)
-        dir_i = _integral(direction)
-        if vol is None or not 0 < vol <= 10_000 or px is None \
-                or dir_i not in (1, -1):
+        if vol is None or not 0 < vol <= 100 or px is None \
+                or type(direction) is not int \
+                or direction not in (1, -1):
             return None
         result = self._call(
             "feed.order_margin",
-            {"volume": vol, "price": px, "direction": dir_i})
+            {"volume": vol, "price": px, "direction": direction})
         margin = _num(result)
         return margin if margin is not None \
-            and 0 <= margin <= 1e15 else None
+            and 0 < margin <= 1e15 else None
 
     def account_state(self) -> dict:
         result = self._call("feed.account_state")
-        acct = dict(result) if isinstance(result, dict) else {}
+        # Exact dict only (size6b): a lying dict subclass
+        # minted $999999 of account money through .get, and
+        # junk money ("5", True, 1e308, margin -9) was served
+        # verbatim into sizing.  Corrupt money is explicit
+        # None — every consumer's honest-number read refuses
+        # on it — never a coerced or fabricated figure.
+        acct = dict(result) if type(result) is dict else {}
+        known = ("balance", "equity", "margin", "free_margin",
+                 "currency", "login", "leverage", "trade_mode")
+        money = {k: _num(acct.get(k)) for k in
+                 ("balance", "equity", "margin", "free_margin")}
+        tol = max(0.02, abs(money["equity"]) * 1e-9) \
+            if money["equity"] is not None else 0.02
+        coherent = (
+            not _respelled_keys(acct, known)
+            and money["balance"] is not None
+            and money["equity"] is not None
+            and money["free_margin"] is not None
+            and max(abs(money["balance"]), abs(money["equity"]),
+                    abs(money["free_margin"])) <= 1e15
+            and money["free_margin"] <= money["equity"] + tol
+            and (acct.get("margin") is None
+                 or (money["margin"] is not None
+                     and 0 <= money["margin"] <= 1e15
+                     and abs(money["equity"]
+                             - money["free_margin"]
+                             - money["margin"]) <= tol)))
+        if coherent:
+            acct.update(money)
+            if acct.get("margin") is None:
+                acct.pop("margin", None)
+        else:
+            for key in money:
+                acct[key] = None
+        currency = acct.get("currency")
+        if not (isinstance(currency, str)
+                and 1 <= len(currency) <= 8
+                and all(33 <= ord(c) <= 126 for c in currency)):
+            acct["currency"] = ""
+        login = _integral(acct.get("login"))
+        acct["login"] = login if login is not None \
+            and 0 < login < 2 ** 63 else 0
+        leverage = _num(acct.get("leverage"))
+        acct["leverage"] = leverage if leverage is not None \
+            and 0 < leverage <= 1_000_000 else 0
         # Junk/missing trade_mode is the UNKNOWN sentinel -1
         # (exec6a), never "0"/absent at the demo gate.
         if type(acct.get("trade_mode")) is not int \
@@ -923,7 +982,9 @@ class IsolatedMT5Executor:
                             {"symbol": symbol})
         # Wire spec validation (exec6a): a foreign name, NaN
         # tick_value or zero volume_step rode into sizing.
-        if not isinstance(result, dict):
+        # Exact dict (size6b): a lying dict subclass prices
+        # margin through .get/__getitem__ hooks.
+        if type(result) is not dict:
             raise TypeError(
                 f"worker symbol_spec reply unreadable ({result!r})")
         try:
@@ -939,6 +1000,19 @@ class IsolatedMT5Executor:
         vol_min, vol_max, vol_step = (_num(spec.volume_min),
                                       _num(spec.volume_max),
                                       _num(spec.volume_step))
+        # Tick-grid + step-grid coherence (size6b, mirroring
+        # mt5.py): tick_size 0.015 on a 0.01 point and a
+        # volume_min off the step grid passed the wire while
+        # the direct executor refused both — money math
+        # differed by which side of the worker priced it.
+        def _on_step(v):
+            if v is None or vol_step is None or vol_step <= 0:
+                return False
+            steps = v / vol_step
+            return math.isfinite(steps) and abs(
+                steps - round(steps)) <= 1e-6 * max(1.0, steps)
+        tick_points = tick_size / point \
+            if tick_size is not None and point else None
         coherent = (
             spec.name == symbol and digits is not None
             and 0 <= digits <= 8 and point is not None
@@ -947,9 +1021,14 @@ class IsolatedMT5Executor:
             and tick_value is not None and tick_value > 0
             and tick_size is not None and tick_size > 0
             and tick_value / tick_size <= 1e7
+            and tick_points is not None
+            and math.isfinite(tick_points)
+            and 1.0 - 1e-6 <= tick_points <= 1_000_000
+            and abs(tick_points - round(tick_points)) <= 1e-6
             and vol_min is not None and vol_min >= 1e-8
             and vol_max is not None and vol_min <= vol_max <= 100_000
-            and vol_step is not None and 1e-8 <= vol_step <= vol_max)
+            and vol_step is not None and 1e-8 <= vol_step <= vol_max
+            and _on_step(vol_min) and _on_step(vol_max))
         if not coherent:
             raise TypeError(
                 f"worker symbol_spec reply corrupt ({result!r})")
@@ -963,16 +1042,24 @@ class IsolatedMT5Executor:
         # Wire account validation (exec6a): balance="x",
         # equity=NaN, connected="false" and trade_mode="0"
         # rode verbatim into sizing and the demo gate.
-        if not isinstance(result, dict):
+        # Exact dict + no respelled keys (size6b): a lying
+        # dict minted money through .get, a Free_Margin
+        # beside free_margin made the reply ambiguous, and
+        # the $1 slack let free sit $0.99 above equity.
+        if type(result) is not dict:
             raise TypeError(
                 f"worker account_state reply unreadable ({result!r})")
         balance = _num(result.get("balance"))
         equity = _num(result.get("equity"))
         free = _num(result.get("free_margin"))
         currency = result.get("currency")
-        if balance is None or equity is None or free is None \
+        if _respelled_keys(result, (
+                "balance", "equity", "free_margin", "currency",
+                "connected", "login", "leverage", "trade_mode")) \
+                or balance is None or equity is None \
+                or free is None \
                 or max(abs(balance), abs(equity), abs(free)) > 1e15 \
-                or free > equity + max(1.0, abs(equity) * 1e-9) \
+                or free > equity + max(0.02, abs(equity) * 1e-9) \
                 or not (isinstance(currency, str)
                         and 1 <= len(currency) <= 8
                         and all(33 <= ord(c) <= 126

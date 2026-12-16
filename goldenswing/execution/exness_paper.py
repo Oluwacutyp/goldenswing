@@ -77,7 +77,10 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
     def _pos(v):
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return None
-        f = float(v)
+        # Underlying stored value (size6b): a lying __float__
+        # leverage minted near-zero margin.
+        f = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
         return f if math.isfinite(f) and f > 0 else None
     if leverage is None or (isinstance(leverage, float)
                             and math.isinf(leverage)):
@@ -151,19 +154,23 @@ class ExnessPaperExecutor(PaperExecutor):
                  leverage: float = LEVERAGE,
                  exits: ExitConfig | None = None,
                  on_close=None, on_fill=None):
-        if leverage is None or (isinstance(leverage, float)
-                                and math.isinf(leverage)):
+        # Underlying stored value (size6b): a lying __float__
+        # leverage was stored at its hook's number.
+        _lev = float.__float__(leverage) \
+            if isinstance(leverage, float) else leverage
+        if _lev is None or (isinstance(_lev, float)
+                            and math.isinf(_lev)):
             self._leverage = float("inf")
-        elif isinstance(leverage, bool) \
-                or not isinstance(leverage, (int, float)) \
-                or not math.isfinite(float(leverage)) \
-                or leverage <= 0:
+        elif isinstance(_lev, bool) \
+                or not isinstance(_lev, (int, float)) \
+                or not math.isfinite(float(_lev)) \
+                or _lev <= 0:
             # Exec5: NaN leverage passed <=0 and orders queued
             # on NaN margin.  Junk leverage = margin
             # unmeasurable (1e18), every order refused named.
             self._leverage = float("nan")
         else:
-            self._leverage = float(leverage)
+            self._leverage = float(_lev)
         super().__init__(spec or gold_spec(), balance=balance,
                          spread_cost=spread_cost, exits=exits,
                          on_close=on_close, on_fill=on_fill)
@@ -189,13 +196,40 @@ class ExnessPaperExecutor(PaperExecutor):
         subtracts the margin actually used by open positions, because
         that is the number a margin call / stop-out is judged against.
         """
-        state = super().account_state()
+        # Total (size6b): a forged/raising tracked book raised
+        # out of account_state and place_order instead of
+        # refusing by name.  Unreadable book = poisoned free
+        # margin (huge negative), never fabricated equity.
+        try:
+            state = super().account_state()
+            balance, equity, currency = (state.balance,
+                                         state.equity,
+                                         state.currency)
+        except Exception:  # noqa: BLE001 — poisoned below
+            balance = _fin(getattr(self, "_balance", None)) or 0.0
+            equity, currency = 0.0, "USD"
+            return AccountState(balance=balance, equity=equity,
+                                free_margin=-1e18,
+                                currency=currency,
+                                leverage=self._leverage)
         used = 0.0
-        for pos in self._tracked.values():
-            used += self.margin_for(pos.entry_price, pos.volume)
-        return AccountState(balance=state.balance, equity=state.equity,
-                            free_margin=state.equity - used,
-                            currency=state.currency,
+        try:
+            tracked = list(self._tracked.values())
+        except Exception:  # noqa: BLE001 — poisoned below
+            tracked = None
+        if tracked is None:
+            used = 1e18
+        else:
+            for pos in tracked:
+                try:
+                    used += self.margin_for(
+                        getattr(pos, "entry_price", None),
+                        getattr(pos, "volume", None))
+                except Exception:  # noqa: BLE001 — poisoned
+                    used += 1e18
+        return AccountState(balance=balance, equity=equity,
+                            free_margin=equity - used,
+                            currency=currency,
                             leverage=self._leverage)
 
     # -------------------------------------------------------- Executor API
@@ -220,56 +254,72 @@ class ExnessPaperExecutor(PaperExecutor):
             return OrderResult(
                 False, message="account blown (balance <= 0) — "
                                "Exness stop-out already hit, no new risk")
-        oz = float(request.volume) * OZ_PER_LOT
+        # Volume captured once, underlying value (size6b).
+        _vol = float.__float__(request.volume) \
+            if isinstance(request.volume, float) \
+            else _pos_fin(request.volume)
+        if _vol is None:
+            return OrderResult(
+                False, message="insufficient margin: volume "
+                               "unmeasurable — refused")
+        oz = _vol * OZ_PER_LOT
         spread_total = float(half * 2.0 * oz)
         if balance <= spread_total:
             return OrderResult(
                 False, message="insufficient_for_spread: balance "
                                f"{balance:.2f} <= spread "
                                f"{spread_total:.2f}")
-        # Exec5: entry_ref=0 (the default) skipped margin
-        # entirely.  Fall back to stop distance scale / refuse
-        # unmeasurable: use entry_ref, else order_price, else
-        # stop_loss as the notional scale (same magnitude).
-        _ref = None
-        for _v in (getattr(request, "entry_ref", None),
-                   getattr(request, "order_price", None),
-                   getattr(request, "stop_loss", None)):
-            if isinstance(_v, (int, float)) \
-                    and not isinstance(_v, bool) \
-                    and math.isfinite(float(_v)) and float(_v) > 0:
-                _ref = float(_v)
-                break
-        if _ref is None:
+
+        def _scale(r):
+            # Notional scale = the HIGHEST honest price ref
+            # (size6b): first-present let a resting buy-stop
+            # at 4000 reserve at its 2000 entry_ref.  Exec5:
+            # entry_ref=0 skipped margin entirely — stop_loss
+            # is the fallback scale, same magnitude.
+            vals = []
+            for _v in (getattr(r, "entry_ref", None),
+                       getattr(r, "order_price", None),
+                       getattr(r, "stop_loss", None)):
+                _pv = _pos_fin(_v)
+                if _pv is not None:
+                    vals.append(_pv)
+            return max(vals) if vals else None
+        entry_ref = _scale(request)
+        if entry_ref is None:
             return OrderResult(
                 False, message="insufficient margin: entry "
                                "unmeasurable — refused")
-        entry_ref = _ref
-        margin = self.margin_for(entry_ref, request.volume)
+        margin = self.margin_for(entry_ref, _vol)
         # Exec6c: FREE margin, with pending orders reserved —
         # equity alone let 20 queued orders each pass against
         # the same $12 and fill together on credit, and an
         # open position's used margin was never subtracted.
-        free = self.account_state().free_margin
-        for _t, _req in self._pending_orders:
-            _pref = None
-            for _v in (getattr(_req, "entry_ref", None),
-                       getattr(_req, "order_price", None),
-                       getattr(_req, "stop_loss", None)):
-                _pv = _pos_fin(_v)
-                if _pv is not None:
-                    _pref = _pv
-                    break
-            free -= self.margin_for(
-                _pref if _pref is not None else entry_ref,
-                getattr(_req, "volume", None))
+        # Size6b: a forged queue/book refuses by name instead
+        # of raising, and free margin must cover margin AND
+        # the spread the fill will pay — unlimited leverage
+        # (margin $0) placed on $0.10 equity against a $0.20
+        # spread because balance alone was judged.
+        try:
+            free = self.account_state().free_margin
+            pending = list(self._pending_orders)
+            for _entry in pending:
+                _t, _req = _entry
+                _pref = _scale(_req)
+                free -= self.margin_for(
+                    _pref if _pref is not None else entry_ref,
+                    getattr(_req, "volume", None))
+        except Exception:  # noqa: BLE001 — named refusal
+            return OrderResult(
+                False, message="insufficient margin: pending "
+                               "book unreadable — refused")
         if not math.isfinite(margin) or not math.isfinite(free) \
-                or free < margin:
+                or free <= 0 or free < margin + spread_total:
             return OrderResult(
                 False, message="insufficient margin: free margin "
                                f"{free:.2f} < margin {margin:.2f} "
+                               f"+ spread {spread_total:.2f} "
                                f"(entry {entry_ref:.1f}, "
-                               f"{request.volume:.2f} lots, "
+                               f"{_vol:.2f} lots, "
                                f"leverage 1:{self._leverage:.0f})")
         return super().place_order(request)
 
@@ -341,8 +391,18 @@ class ExnessPaperExecutor(PaperExecutor):
         for ticket, req in pending_orders:
             _need = self.margin_for(o, getattr(req, "volume", None))
             _free = self.account_state().free_margin
+            # Fill pays the half spread too (size6b): margin
+            # $0 at unlimited leverage filled into negative
+            # equity on spread alone.  Junk half-spread =
+            # unmeasurable = refused fill.
+            _half = _fin(self._half_spread)
+            _vol = _pos_fin(getattr(req, "volume", None))
+            _spread = _half * _vol * OZ_PER_LOT \
+                if _half is not None and _half >= 0 \
+                and _vol is not None else None
             if not math.isfinite(_need) or not math.isfinite(_free) \
-                    or _free < _need:
+                    or _spread is None or _free <= 0 \
+                    or _free < _need + _spread:
                 events.append({"kind": "fill_refused",
                                "ticket": ticket, "price": o,
                                "reason": "insufficient margin at fill"})
