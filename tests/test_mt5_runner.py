@@ -131,6 +131,11 @@ def test_place_live_order_uses_buffered_stop_and_tracks(tmp_path):
     feed.connect()
     runner = _runner(tmp_path, feed=feed, executor=FakeExecutor())
     runner._stack = TimeframeStack.from_frames(feed.warm_start_all())
+    # Honest tick under evaluation, as _on_tick sets it: since
+    # geo5b selection refuses named on a missing tick instead of
+    # fabricating an at-level price from entry_ref.
+    runner._last_tick = {"mid": 2000.0, "bid": 1999.85,
+                         "ask": 2000.15}
     sig = SimpleNamespace(direction=1, score=80.0, entry_ref=2000.0,
                           invalidation=1990.0, targets=[2030.0],
                           atr=10.0, index=100)

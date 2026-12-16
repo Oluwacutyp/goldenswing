@@ -40,7 +40,13 @@ def _frame(closes, idx):
     rows = []
     prev = closes[0]
     for c in closes:
-        rows.append((prev, c + 0.25, c - 0.25, c))
+        # Sound bar: the open sits inside [low, high] (a real
+        # MT5 bar never opens outside its own range; the geo5
+        # chase gate now refuses such a frame as corrupt).
+        # High/low/close are unchanged, so every swing/ATR
+        # level the scenarios pin is identical.
+        rows.append((min(max(prev, c - 0.25), c + 0.25),
+                     c + 0.25, c - 0.25, c))
         prev = c
     return pd.DataFrame(
         rows, columns=["open", "high", "low", "close"],

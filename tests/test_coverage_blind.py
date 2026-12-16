@@ -246,7 +246,12 @@ def test_real_structural_asia_absence():
     # month-boundary bars minted 2 phantom candidates and the
     # duplicated clock zeroed sweep/auction outcomes in the
     # harness; load_export_frames now dedupes keep-last.
-    assert kz["asia"]["candidates"] == 80
+    # Asia 80 -> 82 (geo5, 360658a): the killzone engine's
+    # gap-epoch reset + restored-arm coherence legitimately
+    # shifted the candidate set (+4 new Asia, -2 removed, no
+    # duplicate stamps, all sane geometry; verified by
+    # diffing candidate lists across the geo5 boundary).
+    assert kz["asia"]["candidates"] == 82
     assert kz["london"]["candidates"] == 30
     assert kz["overlap"]["candidates"] == 55
     assert kz["newyork"]["candidates"] == 22

@@ -385,8 +385,12 @@ def test_tpladder_epsilon_risk_no_rungs():
 
 # ---------------------------------------------------------- desk
 def _prop(**kw):
+    # in_killzone declared: geo5c stopped defaulting an
+    # unmeasured proposal into the killzone (unknown != in),
+    # and this control is the clean-geometry LOW case.
     base = {"playbook": "probe", "direction": 1, "entry": 100.0,
-                "stop": 90.0, "tp1": 115.0, "tp2": 125.0, "tp3": 135.0}
+                "stop": 90.0, "tp1": 115.0, "tp2": 125.0, "tp3": 135.0,
+                "in_killzone": True}
     base.update(kw)
     return DeskProposal(**base)
 

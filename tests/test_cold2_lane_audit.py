@@ -1,5 +1,8 @@
-"""Cold2 lane audit: validity fast paths are identity on
-sound shapes and junk still takes the validating path."""
+"""Cold2 lane audit: validity fast paths preserve sound
+shapes and junk still takes the validating path.  (Risk5:
+the verdict snapshot is a copy, never an alias of the
+caller's Evidence — forging it after judgment must not
+rewrite the journaled reading.)"""
 import math
 
 from goldenswing.execution.validity import (
@@ -31,7 +34,11 @@ def test_rejudge_singleton_reuse_and_duplicate_merge():
     st, w = ValidityState(), EvidenceWeights()
     solo = Evidence("structure", 0.8, "s")
     v = rejudge(st, [solo], w)
-    assert v.evidence[0] is solo
+    # Singleton reuse of the reading itself (no merge mint),
+    # snapshotted as a copy: identical fields, never the
+    # caller's object (risk5 anti-alias).
+    assert v.evidence[0] is not solo
+    assert v.evidence[0] == solo
     dup_a = Evidence("structure", 0.8, "first")
     dup_b = Evidence("structure", -0.2, "second", -4.0)
     v2 = rejudge(ValidityState(), [dup_a, dup_b], w)

@@ -209,8 +209,13 @@ def test_v2_ladder_no_target_ahead_runs_the_r_rung_ladder():
     assert o.r_net == pytest.approx(1.8537, abs=1e-3)
 
 
+# TP2 130 (not 140): on this entry-100 / risk-10.25 fixture a
+# 140 target puts the ladder's invented runner rung at +50.25,
+# beyond geo5's 50%-of-entry distance envelope, so no ladder
+# declares at all.  130 is still >= TP1+1.0R and never reached
+# on either path, so every booked-R assertion is unchanged.
 def test_v2_ladder_forfeits_tp2_when_trail_takes_the_rest_first():
-    o = simulate_signal_v2(_df_e(), _sig([118., 140.]),
+    o = simulate_signal_v2(_df_e(), _sig([118., 130.]),
                            ExitConfig(nina_ladder=True))
     assert o is not None
     assert o.ladder is True
@@ -220,7 +225,7 @@ def test_v2_ladder_forfeits_tp2_when_trail_takes_the_rest_first():
 
 
 def test_v2_ladder_stop_before_tp1_books_minus_one_r():
-    o = simulate_signal_v2(_df_f(), _sig([118., 140.]),
+    o = simulate_signal_v2(_df_f(), _sig([118., 130.]),
                            ExitConfig(nina_ladder=True))
     assert o is not None
     assert o.exit_reason == "stop"
@@ -231,7 +236,7 @@ def test_v2_ladder_stop_before_tp1_books_minus_one_r():
 def test_v2_ladder_tp1_never_below_floor_on_synthetic():
     # Every banked TP1 across the ladder scenarios pays >= 1.50R net.
     for df, targets in ((_df_b(), [105., 120., 130.]),
-                        (_df_e(), [118., 140.])):
+                        (_df_e(), [118., 130.])):
         o = simulate_signal_v2(df, _sig(targets), ExitConfig(nina_ladder=True))
         assert o is not None and o.tp1_taken
         tp1_r = (o.tp1_price - 100.0) / RISK

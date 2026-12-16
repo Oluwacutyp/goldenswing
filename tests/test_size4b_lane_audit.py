@@ -97,8 +97,11 @@ def test_subtick_proposal_rejected_not_proposed():
     assert p.tp1_r() == 0.0
     assert classify_trade_risk(p).risk_class == "HIGH"
     assert ConsolidatedDesk().evaluate(p).decision == "REJECT"
-    # Legit tight geometry is untouched.
-    tight = prop(stop=4299.5, tp1=4300.75)
+    # Legit tight geometry is untouched.  in_killzone is stated
+    # explicitly: since geo5c an unmeasured killzone defaults
+    # False (unknown is not in-killzone) and classifies MEDIUM
+    # outside_killzone — that timing factor is not geometry.
+    tight = prop(stop=4299.5, tp1=4300.75, in_killzone=True)
     assert tight.degenerate_reason() == ""
     assert classify_trade_risk(tight).risk_class == "LOW"
 

@@ -94,7 +94,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live import session_range as _sr
 from ..live.shared_mechanisms import (
-    assess_r_floor,
+    assess_tp1_qualification,
     declare_ladder,
     resolve_reentry_anchor,
 )
@@ -558,16 +558,22 @@ class _SessionRangeBase(Playbook):
         playbook's own stop.  The gate passes ONLY when the
         first target clears ``SESSION_MIN_TARGET_R`` — a
         further target clearing it does NOT save the setup
-        (``assess_r_floor``'s "plan_further" is refused
-        here): a compressed pattern that cannot pay to its
-        own first target is skipped, not re-targeted (the
-        qm_m5 doctrine).  The assessment rides the signal
-        context as ``r_floor`` (the harness re-measures it
-        on the actual fill at order time)."""
-        res = assess_r_floor(
-            entry_fill=entry, stop=stop, direction=direction,
-            targets=targets, spread=0.0,
-            floor=SESSION_MIN_TARGET_R)
+        ("plan_further" is refused here): a compressed
+        pattern that cannot pay to its own first target is
+        skipped, not re-targeted (the qm_m5 doctrine).
+        This is a QUALIFICATION floor below the 1.50R
+        invariant — it goes through
+        ``assess_tp1_qualification``, never
+        ``assess_r_floor(floor=1.0)`` (geo5 refuses a
+        sub-invariant floor there, correctly: that door is
+        order authorization).  The ladder and the order
+        path still enforce 1.50R on the actual fill.  The
+        assessment rides the signal context as ``r_floor``
+        (the harness re-measures it on the actual fill at
+        order time)."""
+        res = assess_tp1_qualification(
+            entry=entry, stop=stop, direction=direction,
+            targets=targets, floor=SESSION_MIN_TARGET_R)
         return {**res, "floor": SESSION_MIN_TARGET_R,
                 "note": SESSION_MIN_R_NOTE}
 

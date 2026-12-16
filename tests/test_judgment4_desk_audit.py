@@ -49,8 +49,12 @@ HUGE = 10 ** 400
 
 
 def prop(**kw):
+    # in_killzone declared: geo5c stopped defaulting an
+    # unmeasured proposal into the killzone (unknown != in);
+    # these scenarios were written under the old default.
     base = {"playbook": "pb", "direction": 1, "entry": 4300.0,
-            "stop": 4290.0, "tp1": 4320.0, "invalidation": "close below"}
+            "stop": 4290.0, "tp1": 4320.0, "invalidation": "close below",
+            "in_killzone": True}
     base.update(kw)
     return DeskProposal(**base)
 

@@ -35,6 +35,12 @@ def _live_runner(tmp_path):
     feed.connect()
     runner = _runner(tmp_path, feed=feed, executor=FakeExecutor())
     runner._stack = TimeframeStack.from_frames(feed.warm_start_all())
+    # Honest tick under evaluation, as _on_tick sets it: since
+    # geo5b selection refuses named on a missing tick instead of
+    # fabricating an at-level price from entry_ref.  The
+    # ineligible stamp still refuses before selection.
+    runner._last_tick = {"mid": 2000.0, "bid": 1999.85,
+                         "ask": 2000.15}
     return runner
 
 

@@ -398,6 +398,101 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                       f"no trade at this target ({R_FLOOR_NOTE})"}
 
 
+def assess_tp1_qualification(*, entry: float, stop: float,
+                             direction: int, targets,
+                             floor: float) -> dict:
+    """A family's TP1 QUALIFICATION gate — not order
+    authorization.  Some families (session_range, slice S6)
+    declare a first-target qualification floor BELOW the
+    1.50R invariant: the signal may exist/journal when TP1
+    pays the family floor, while the ladder declaration and
+    the order path still enforce ``R_FLOOR`` on the actual
+    fill (a 1.13R breakout fires, its ladder is empty, the
+    order path refuses/re-plans — Battery33).  Routing that
+    qualification through ``assess_r_floor(floor=1.0)`` made
+    geo5's corrupt-floor hardening refuse every session
+    signal (battery38 slice A); the two floors are different
+    mechanisms and now have different doors.
+
+    Same fail-closed envelopes as ``assess_r_floor`` (price
+    magnitude, epsilon risk, distance/R sanity, targets
+    strictly ahead); the qualification floor itself must be
+    a finite real in (0, R_FLOOR] — stricter than the
+    invariant is ``assess_r_floor``'s job, and a corrupt
+    floor never qualifies anything.  Decision is "trade"
+    ONLY when the FIRST target clears the family floor (no
+    plan_further: a compressed pattern is skipped, not
+    re-targeted); "refuse" otherwise.  "trade" here means
+    qualified to exist as a signal — never that an order
+    may place below the 1.50R invariant."""
+    refuse = {"decision": "refuse", "first_target": None,
+              "first_net_r": 0.0, "planned_target": None,
+              "planned_net_r": 0.0}
+    fill = _price(entry)
+    stop_f = _price(stop)
+    floor_f = _num(floor)
+    d = _direction(direction)
+    if fill is None or stop_f is None or d == 0:
+        return {**refuse,
+                "reason": "tp1_qualification: entry/stop/"
+                          "direction unreadable — cannot "
+                          "measure the qualification"}
+    if floor_f is None or floor_f <= 0 or floor_f > R_FLOOR:
+        return {**refuse,
+                "reason": "tp1_qualification: floor is not a "
+                          "finite R multiple in (0, 1.50R] — "
+                          "a corrupt floor never qualifies"}
+    risk = (fill - stop_f) * d
+    if not math.isfinite(risk) or risk <= 0 \
+            or risk <= fill * _RISK_REL_MIN \
+            or risk > fill * _DIST_MAX_REL:
+        return {**refuse,
+                "reason": "tp1_qualification: no measurable "
+                          "risk distance inside the sane "
+                          "envelope — corrupt geometry"}
+    declared = _price_list(targets)
+    if declared is None or not declared:
+        return {**refuse,
+                "reason": "tp1_qualification: no declared "
+                          "target — nothing to qualify"}
+    if any((t - fill) * d <= 0 for t in declared):
+        return {**refuse,
+                "reason": "tp1_qualification: a declared "
+                          "target does not pay in the trade "
+                          "direction — corrupt geometry"}
+    ahead = sorted(declared, key=lambda t: (t - fill) * d)
+    if any((t - fill) * d > fill * _DIST_MAX_REL
+           or _net_r(attainable=fill, stop=stop_f, target=t,
+                     direction=d, spread=0.0) > _R_MAX
+           for t in ahead):
+        return {**refuse,
+                "reason": "tp1_qualification: a declared "
+                          "target is beyond the sane "
+                          "envelope — corrupt geometry"}
+    first = ahead[0]
+    first_r = _net_r(attainable=fill, stop=stop_f,
+                     target=first, direction=d, spread=0.0)
+    if first_r >= floor_f:
+        return {"decision": "trade", "first_target": first,
+                "first_net_r": first_r,
+                "planned_target": first,
+                "planned_net_r": first_r,
+                "reason": f"tp1_qualification: first target "
+                          f"{first:.2f} pays {first_r:.2f}R "
+                          f">= the family {floor_f:.2f}R "
+                          f"qualification floor (the 1.50R "
+                          f"invariant still governs the "
+                          f"ladder and the order path)"}
+    return {"decision": "refuse", "first_target": first,
+            "first_net_r": first_r, "planned_target": None,
+            "planned_net_r": 0.0,
+            "reason": f"tp1_qualification: first target "
+                      f"{first:.2f} pays {first_r:.2f}R < "
+                      f"the family {floor_f:.2f}R "
+                      f"qualification floor — skipped, "
+                      f"not re-targeted"}
+
+
 # ------------------------------------------------- 2. TP ladder
 
 def _valid_legs(raw, direction: int = 0) -> list | None:
