@@ -23,18 +23,19 @@ timeframe's logic on another timeframe's bars mislabels the
 patterns (the rule ``_get_playbooks``' docstring always stated for
 qm_d1 — the registry makes it structural for every playbook).
 
-Invariant (CI-pinned in tests/test_funnel_m5.py): roster routes
-∪ native routes == the config-manageable set, exactly.
+Invariant (import-checked below, CI-pinned in the census
+tests): the route partitions (roster ∪ native ∪ the five
+family partitions) == the full registry, disjointly, and
+every registered playbook is config-manageable.
 """
 from __future__ import annotations
 
 import copy
-import math
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ..contextmap import HuntingGround
+from ..contextmap import BONUS_TIER_2, DIMENSIONS, HuntingGround
 from ..playbooks import (
     AbcdLooseBiasPlaybook,
     AbcdStrictM15Playbook,
@@ -279,15 +280,49 @@ CLOCK_ROLES: tuple[str, ...] = (
     "context_tf", "formation_tf", "refinement_tf", "trigger_tf",
     "entry_tf", "management_tf", "invalidation_tf")
 
-_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
+#: No double/trailing underscore: a respelled identity
+#: ("qm__m5", "qm_m5_") is a second census entry for one
+#: playbook, killable only under its respelling.
+_NAME_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+_LEVEL_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 #: Connected order routes outside the registry (below).  A spec
 #: may never take one of these names: order_route_for /
 #: management_horizon_for resolve the spec first, so a registry
 #: entry named e.g. "hot_scalp" would silently shadow the
-#: connected path while the census counted both as one.
+#: connected path while the census counted both as one.  Route
+#: names are reserved for the same reason: they are the
+#: journal's route namespace, and a playbook named e.g.
+#: "h1_roster" makes route-vs-playbook attribution ambiguous.
+#: The "_native" suffix is refused in PlaybookSpec for the
+#: same reason (it is the native order-route namespace).
 RESERVED_PLAYBOOK_NAMES: frozenset = frozenset(
-    {"hot_scalp", "arrival_zone"})
+    {"hot_scalp", "arrival_zone"} | set(ROUTES))
+
+#: Route -> (native_tf, trigger_tf, refinement_tf) contract.
+#: The scheduled scans run hardcoded formation/trigger clocks
+#: per route (the runner's family scans, the range §G stages,
+#: the H1 roster path), so a spec declaring other home clocks
+#: on that route is evaluated on clocks it never declared —
+#: dead-live or mislabelled.  ``native_tf=None``: any clock
+#: (the native route dispatches on the spec's own clock).
+#: ``trigger_tf="native"``: unset or the native clock.
+#: ``trigger_tf="any"``: any clock not slower than native.
+#: ``refinement_tf=None``: refinement must be unset (only the
+#: range contract refines; elsewhere it declares scenario
+#: clocks no scan runs).
+_ROUTE_CLOCKS: dict[str, tuple] = {
+    ROUTE_H1_ROSTER: ("H1", "native", None),
+    ROUTE_RANGE_H4_H1: ("H4", "H1", "H1"),
+    ROUTE_VOLATILITY_EXPANSION: ("H1", "native", None),
+    ROUTE_TREND_MOMENTUM: ("H4", "H1", None),
+    ROUTE_AUCTION_VALUE: ("H1", "M15", None),
+    ROUTE_MEAN_REVERSION: ("H1", "M15", None),
+    ROUTE_SESSION_RANGE: ("H1", "M15", None),
+    ROUTE_NATIVE: (None, "any", None),
+}
+
+_TF_INDEX = {tf: i for i, tf in enumerate(KNOWN_TFS)}
 
 
 def _exact_name(name) -> str | None:
@@ -295,17 +330,97 @@ def _exact_name(name) -> str | None:
 
     Never ``str(name)``: an object whose ``__str__`` returns a
     registered name is not that playbook, and one whose
-    ``__str__`` raises must not crash a lookup in the order path.
+    ``__str__`` raises must not crash a lookup in the order
+    path.  A str SUBCLASS is absent too: one overriding
+    ``__hash__``/``__eq__`` respells a registered name into a
+    lookup miss (or a forged hit) while reading identically.
     """
-    return name if isinstance(name, str) else None
+    return name if type(name) is str else None
+
+
+def _clean_text(value, *, limit: int) -> bool:
+    """Declared prose: exact text, bounded, no control chars
+    (descriptions/premises are journalled and messaged
+    verbatim — a newline/control sequence injects fake
+    journal lines)."""
+    return type(value) is str and bool(value.strip()) \
+        and len(value) <= limit \
+        and all(32 <= ord(ch) != 127 for ch in value)
+
+
+def _hunting_cell_ok(cell) -> bool:
+    return type(cell) is tuple and len(cell) == 2 \
+        and type(cell[0]) is str and cell[0] in DIMENSIONS \
+        and type(cell[1]) is str and len(cell[1]) <= 32 \
+        and bool(_LEVEL_RE.fullmatch(cell[1]))
+
+
+def _validate_gate_attrs(label: str, obj) -> None:
+    """The class/instance attrs the gates read, fail-closed.
+
+    Applied to BOTH the playbook class and a constructed
+    instance: consumers read the instance's attrs, so an
+    ``__init__`` shadowing e.g. ``live_threshold`` with NaN
+    is the same dead-live declaration as a junk class attr.
+    Exact types throughout: an object whose ``__eq__``
+    answers True to every scope string is not a scope.
+    """
+    try:
+        regime = obj.regime_scope
+        session = obj.session_scope
+        threshold = obj.live_threshold
+        sweep_flag = obj.requires_sweep_confirmation
+        narrative_flag = obj.requires_narrative_chain
+        description = obj.description
+        context_description = obj.context_description
+        hunting = obj.hunting_ground
+    except Exception:  # noqa: BLE001 - junk attrs refuse
+        raise ValueError(
+            f"{label}: playbook gate attrs unreadable") from None
+    if type(regime) is not str \
+            or regime not in ("trend", "range", "both") \
+            or type(session) is not str \
+            or session not in ("any", "asia", "london",
+                               "overlap", "newyork", "off") \
+            or type(threshold) not in (int, float) \
+            or not 0 <= threshold <= 100 \
+            or type(sweep_flag) is not bool \
+            or type(narrative_flag) is not bool \
+            or not _clean_text(description, limit=4000) \
+            or not _clean_text(context_description, limit=4000):
+        raise ValueError(
+            f"{label}: junk gate attrs regime={regime!r} "
+            f"session={session!r} "
+            f"live_threshold={threshold!r}")
+    # Hunting-ground CONTENTS are gate data: a bogus dimension
+    # never matches (dead declaration), a NaN/huge bonus
+    # fabricates confluence score, a text bonus crashes the
+    # scoring sum, and a cell both excluded and bonused is
+    # lying evidence.  Bonus size is bounded by the measured
+    # derivation's top tier (contextmap.BONUS_TIER_2).
+    if type(hunting) is not HuntingGround \
+            or type(hunting.excluded) not in (set, frozenset) \
+            or type(hunting.bonuses) is not dict \
+            or len(hunting.excluded) > 256 \
+            or len(hunting.bonuses) > 256 \
+            or any(not _hunting_cell_ok(c)
+                   for c in hunting.excluded) \
+            or any(not _hunting_cell_ok(c)
+                   or type(b) not in (int, float)
+                   or not 0 < b <= BONUS_TIER_2
+                   for c, b in hunting.bonuses.items()) \
+            or set(hunting.excluded) & set(hunting.bonuses):
+        raise ValueError(
+            f"{label}: junk hunting_ground contents")
 
 
 @dataclass(frozen=True)
 class PlaybookSpec:
     """One registered playbook: identity, class, native clock,
-    route.  ``manageable`` is every registered playbook today (the
-    kill switch is universal); the field exists so a future
-    internal-only playbook must say so explicitly, in one place.
+    route.  ``manageable`` is every registered playbook (the
+    kill switch is universal); declaring False refuses — an
+    internal-only playbook needs its own route/contract first,
+    not a flag the config surface does not honour.
 
     ``native_tf`` is the playbook's GENERATION clock (the frame
     its patterns form on); ``refinement_tf`` is set only where a
@@ -446,15 +561,21 @@ class PlaybookSpec:
         playbook: an undeclared route falls out of every
         partition, a junk clock is never dispatched, a string
         ``"false"`` flag reads truthy, and a NaN validity window
-        never expires.
+        never expires.  Exact types throughout: an object whose
+        ``__eq__`` answers True to every route/clock/scope
+        string, or a str subclass respelling a name, is a
+        forged identity, not a declaration.
         """
-        if not isinstance(self.name, str) \
-                or not _NAME_RE.fullmatch(self.name):
+        if type(self.name) is not str \
+                or not _NAME_RE.fullmatch(self.name) \
+                or len(self.name) > 48 \
+                or self.name.endswith("_native"):
             raise ValueError(
-                f"playbook name must be snake_case text: {self.name!r}")
+                f"playbook name must be bounded snake_case text "
+                f"outside the route namespace: {self.name!r}")
         if self.name in RESERVED_PLAYBOOK_NAMES:
             raise ValueError(
-                f"{self.name}: reserved connected-route name")
+                f"{self.name}: reserved route/connected name")
         cls = self.playbook_class
         if not isinstance(cls, type) \
                 or not issubclass(cls, Playbook) \
@@ -473,46 +594,18 @@ class PlaybookSpec:
             cls_name, cls_live = cls.name, cls.live
         except Exception:  # noqa: BLE001 - junk class attrs refuse, never crash
             cls_name, cls_live = None, None
-        if cls_name != self.name or cls_live is not True:
+        if type(cls_name) is not str or cls_name != self.name \
+                or cls_live is not True:
             raise ValueError(
                 f"{self.name}: playbook_class declares "
                 f"name={cls_name!r} live={cls_live!r}")
         # The class attrs the gates read are declarations too:
         # a bogus regime/session scope never fires (dead-live),
-        # a NaN live_threshold never admits, a text "false"
-        # flag reads truthy and gates the playbook forever.
-        try:
-            regime = cls.regime_scope
-            session = cls.session_scope
-            threshold = cls.live_threshold
-            sweep_flag = cls.requires_sweep_confirmation
-            narrative_flag = cls.requires_narrative_chain
-            description = cls.description
-            context_description = cls.context_description
-            hunting = cls.hunting_ground
-        except Exception:  # noqa: BLE001 - junk attrs refuse
-            raise ValueError(
-                f"{self.name}: playbook_class gate attrs "
-                f"unreadable") from None
-        if regime not in ("trend", "range", "both") \
-                or session not in ("any", "asia", "london",
-                                   "overlap", "newyork", "off") \
-                or isinstance(threshold, bool) \
-                or not isinstance(threshold, (int, float)) \
-                or not math.isfinite(threshold) or threshold < 0 \
-                or not isinstance(sweep_flag, bool) \
-                or not isinstance(narrative_flag, bool) \
-                or not isinstance(description, str) \
-                or not description.strip() \
-                or not isinstance(context_description, str) \
-                or not context_description.strip() \
-                or not isinstance(hunting, HuntingGround):
-            raise ValueError(
-                f"{self.name}: playbook_class declares junk "
-                f"gate attrs regime={regime!r} "
-                f"session={session!r} "
-                f"live_threshold={threshold!r}")
-        if self.route not in ROUTES:
+        # a NaN/over-100 live_threshold never admits (scores
+        # live on the 0-100 contract), a text "false" flag
+        # reads truthy and gates the playbook forever.
+        _validate_gate_attrs(self.name, cls)
+        if type(self.route) is not str or self.route not in ROUTES:
             raise ValueError(
                 f"{self.name}: undeclared route {self.route!r}")
         for field_name in ("native_tf", "refinement_tf",
@@ -520,64 +613,172 @@ class PlaybookSpec:
             value = getattr(self, field_name)
             if value is None and field_name != "native_tf":
                 continue
-            if value not in KNOWN_TFS:
+            if type(value) is not str or value not in KNOWN_TFS:
                 raise ValueError(
                     f"{self.name}: {field_name} {value!r} is not "
                     f"a known clock")
+        # Route/clock contract: the scheduled scans run
+        # hardcoded clocks per route, so home clocks that
+        # contradict the route are never evaluated as declared.
+        want_native, want_trigger, want_refinement = \
+            _ROUTE_CLOCKS[self.route]
+        eff_trigger = self.trigger_tf or self.native_tf
+        if (want_native is not None
+                and self.native_tf != want_native) \
+                or (want_trigger == "native"
+                    and eff_trigger != self.native_tf) \
+                or (want_trigger not in ("native", "any")
+                    and eff_trigger != want_trigger) \
+                or self.refinement_tf != want_refinement \
+                or _TF_INDEX[eff_trigger] \
+                > _TF_INDEX[self.native_tf]:
+            raise ValueError(
+                f"{self.name}: route {self.route!r} clock "
+                f"contract is native={want_native} "
+                f"trigger={want_trigger} "
+                f"refinement={want_refinement}, declared "
+                f"{self.native_tf}/{eff_trigger}/"
+                f"{self.refinement_tf}")
         for field_name in ("manageable", "anchor_independent",
                            "reversal"):
-            if not isinstance(getattr(self, field_name), bool):
-                raise ValueError(  # noqa: TRY004 - declaration refusal
+            if type(getattr(self, field_name)) is not bool:
+                raise ValueError(
                     f"{self.name}: {field_name} must be a bool")
-        if isinstance(self.validity_bars, bool) \
-                or not isinstance(self.validity_bars, int) \
+        if self.manageable is not True:
+            # The kill switch is universal and config derives
+            # it from every registered name: manageable=False
+            # lies in the census today and would be
+            # unkillable-live if honoured.  An internal-only
+            # playbook needs its own route/contract first.
+            raise ValueError(
+                f"{self.name}: every registered playbook is "
+                f"manageable (kill switch is universal)")
+        if type(self.validity_bars) is not int \
                 or not 0 < self.validity_bars <= 100_000:
             raise ValueError(
                 f"{self.name}: validity_bars must be a positive int "
                 f"<= 100000 (a huge window never expires)")
-        if isinstance(self.chase_skip_atr, bool) \
-                or not isinstance(self.chase_skip_atr, (int, float)) \
+        if type(self.chase_skip_atr) not in (int, float) \
                 or not (0.0 <= self.chase_skip_atr <= 2.0):
             raise ValueError(
                 f"{self.name}: chase_skip_atr "
                 f"{self.chase_skip_atr!r}")
-        if self.entry_thesis not in ("limit", "market"):
+        if type(self.entry_thesis) is not str \
+                or self.entry_thesis not in ("limit", "market"):
             raise ValueError(
                 f"{self.name}: entry_thesis {self.entry_thesis!r}")
-        if self.management_horizon not in (
-                "scalp", "intraday", "swing"):
+        if type(self.management_horizon) is not str \
+                or self.management_horizon not in (
+                    "scalp", "intraday", "swing"):
             raise ValueError(
                 f"{self.name}: management_horizon "
                 f"{self.management_horizon!r}")
-        if not isinstance(self.flip_premise, str) \
+        if type(self.flip_premise) is not str \
                 or (self.flip_premise
-                    and not self.flip_premise.strip()):
-            raise ValueError(f"{self.name}: flip_premise must be text")
+                    and not _clean_text(self.flip_premise,
+                                        limit=500)):
+            raise ValueError(
+                f"{self.name}: flip_premise must be bounded "
+                f"single-line text")
         studies = self.chart_studies
-        if isinstance(studies, list):
+        if isinstance(studies, (list, tuple)):
             studies = tuple(studies)
             object.__setattr__(self, "chart_studies", studies)
-        if not isinstance(studies, tuple) or any(
-                not isinstance(x, str)
+        if type(studies) is not tuple or any(
+                type(x) is not str
                 or not _NAME_RE.fullmatch(x) for x in studies) \
                 or len(set(studies)) != len(studies):
             raise ValueError(
                 f"{self.name}: chart_studies must be a tuple of "
                 f"study names")
         clocks = self.clocks
-        if isinstance(clocks, list):
+        if isinstance(clocks, (list, tuple)):
             clocks = tuple(tuple(pair) if isinstance(
                 pair, (list, tuple)) else pair for pair in clocks)
             object.__setattr__(self, "clocks", clocks)
-        if not isinstance(clocks, tuple) or any(
-                not isinstance(pair, tuple) or len(pair) != 2
+        if type(clocks) is not tuple or any(
+                type(pair) is not tuple or len(pair) != 2
+                or type(pair[0]) is not str
                 or pair[0] not in CLOCK_ROLES
+                or type(pair[1]) is not str
                 or pair[1] not in KNOWN_TFS for pair in clocks) \
                 or len({pair[0] for pair in clocks}) \
                 != len(clocks):
             raise ValueError(
                 f"{self.name}: clocks must be (role, timeframe) "
                 f"pairs over the declared roles/clocks")
+        # Clock overrides WIN over the fields in the scenario
+        # book / runner clock assembly, so an override that
+        # contradicts the fields is two truths about one
+        # playbook's clocks; role ordering must stay coherent
+        # (context broadest, entry on the trigger clock,
+        # management/invalidation not faster than the trigger).
+        declared = dict(clocks)
+        if declared.get("formation_tf", self.native_tf) \
+                != self.native_tf \
+                or declared.get("trigger_tf", eff_trigger) \
+                != eff_trigger \
+                or declared.get("entry_tf", eff_trigger) \
+                != eff_trigger \
+                or declared.get("refinement_tf",
+                                self.refinement_tf) \
+                != self.refinement_tf \
+                or _TF_INDEX[declared.get(
+                    "context_tf", self.native_tf)] \
+                < _TF_INDEX[self.native_tf] \
+                or _TF_INDEX[declared.get(
+                    "management_tf", eff_trigger)] \
+                < _TF_INDEX[eff_trigger] \
+                or _TF_INDEX[declared.get(
+                    "invalidation_tf", eff_trigger)] \
+                < _TF_INDEX[eff_trigger] \
+                or ("context_tf" in declared
+                    and "invalidation_tf" in declared
+                    and _TF_INDEX[declared["invalidation_tf"]]
+                    > _TF_INDEX[declared["context_tf"]]):
+            raise ValueError(
+                f"{self.name}: clocks overrides contradict the "
+                f"declared fields or role ordering: {clocks!r}")
+        # The seams the runner calls must exist on the class
+        # AND the instance: a junk override (candidates=None
+        # assigned after class creation, an __init__ shadowing
+        # a seam or restamping name/live/gate attrs, a
+        # metaclass property forging cls.live) registers a
+        # playbook that crashes or executes as another.  The
+        # runner instantiates every spec with no arguments;
+        # construction proves that here, at import.
+        for seam in ("candidates", "live_signal",
+                     "check_context", "check_live_signal"):
+            try:
+                seam_ok = callable(getattr(cls, seam, None))
+            except Exception:  # noqa: BLE001 - junk seam refuses
+                seam_ok = False
+            if not seam_ok:
+                raise ValueError(
+                    f"{self.name}: playbook_class.{seam} is not "
+                    f"callable")
+        try:
+            instance = cls()
+        except Exception as exc:  # noqa: BLE001 - refuse, never crash import
+            raise ValueError(
+                f"{self.name}: playbook_class() construction "
+                f"failed: {exc!r}") from None
+        try:
+            inst_name, inst_live = instance.name, instance.live
+        except Exception:  # noqa: BLE001 - junk instance refuses
+            inst_name, inst_live = None, None
+        if type(inst_name) is not str \
+                or inst_name != self.name \
+                or inst_live is not True \
+                or any(not callable(getattr(instance, seam, None))
+                       for seam in ("candidates", "live_signal",
+                                    "check_context",
+                                    "check_live_signal")):
+            raise ValueError(
+                f"{self.name}: instance declares "
+                f"name={inst_name!r} live={inst_live!r} or a "
+                f"junk seam")
+        _validate_gate_attrs(f"{self.name} instance", instance)
 
 
 #: The registry, in canonical display order: the H1-clocked roster
@@ -1164,6 +1365,21 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  chase_skip_atr=0.25),
 )
 
+# Hunting grounds are per-playbook gate data, but most
+# classes inherit a SHARED mutable HuntingGround from an
+# intermediate base (one object gated 67 registered
+# playbooks): mutating one class's excluded/bonuses would
+# silently gate every sharer while the census stayed put.
+# The registry takes ownership at import: each registered
+# class gets its own copy, contents unchanged.
+_HG_SNAPSHOT = [(s.playbook_class,
+                 s.playbook_class.hunting_ground)
+                for s in PLAYBOOK_REGISTRY]
+for _hg_cls, _hg in _HG_SNAPSHOT:
+    _hg_cls.hunting_ground = HuntingGround(
+        excluded=set(_hg.excluded), bonuses=dict(_hg.bonuses))
+del _HG_SNAPSHOT, _hg_cls, _hg
+
 # Immutable: a mutated _BY_NAME / authority table forges or
 # deletes a playbook while PLAYBOOK_NAMES and every census
 # count derived from the registry tuple stay unchanged.
@@ -1192,21 +1408,20 @@ ROSTER_SPECS_H1: tuple[PlaybookSpec, ...] = tuple(
 RANGE_SPECS: tuple[PlaybookSpec, ...] = tuple(
     s for s in PLAYBOOK_REGISTRY if s.route == ROUTE_RANGE_H4_H1)
 
-#: The trigger-path roster: every playbook the H1-clocked signal
-#: path evaluates when the trigger lifecycle fires — the pure H1
-#: roster PLUS the range family (whose scheduled §G evaluation
-#: contract above is additional) PLUS the five families
-#: (origination, owner order 2026-11-25: their scheduled scans
-#: register live setups, and the trigger path routes them under
-#: their own routes).  This is the set ``_get_playbooks`` builds,
-#: in registry order — ROSTER_SPECS ∪ VOL_SPECS ∪ TREND_SPECS ∪
-#: AUCTION_SPECS ∪ REVERSION_SPECS ∪ SESSION_SPECS.  (Named
-#: ROSTER_SPECS for continuity with the Phase 1 invariant —
-#: extended at Passes 7a, 7b, 7c, 7d and 7e: ROSTER_SPECS ∪
-#: NATIVE_SPECS ∪ VOL_SPECS ∪ TREND_SPECS ∪ AUCTION_SPECS ∪
-#: REVERSION_SPECS ∪ SESSION_SPECS == the full registry; the
-#: only partition NOT on the trigger path is NATIVE_SPECS,
-#: whose playbooks run on their own clocks.)
+#: The roster partition: the pure H1 roster PLUS the range
+#: family (whose scheduled §G evaluation contract above is
+#: additional).  The five family partitions below are NOT in
+#: this tuple — the runner's ``_get_playbooks`` builds the
+#: trigger-path set as ROSTER_SPECS + VOL_SPECS + TREND_SPECS
+#: + AUCTION_SPECS + REVERSION_SPECS + SESSION_SPECS
+#: (origination, owner order 2026-11-25: the families'
+#: scheduled scans register live setups, and the trigger path
+#: routes them under their own routes).  Registry partition:
+#: ROSTER_SPECS ∪ NATIVE_SPECS ∪ VOL_SPECS ∪ TREND_SPECS ∪
+#: AUCTION_SPECS ∪ REVERSION_SPECS ∪ SESSION_SPECS == the
+#: full registry, disjointly (import-checked below); the only
+#: partition NOT on the trigger path is NATIVE_SPECS, whose
+#: playbooks run on their own clocks.
 ROSTER_SPECS: tuple[PlaybookSpec, ...] = tuple(
     s for s in PLAYBOOK_REGISTRY
     if s.route in (ROUTE_H1_ROSTER, ROUTE_RANGE_H4_H1))
@@ -1329,6 +1544,14 @@ FLOOR_AUTHORITY = MappingProxyType({
         "_run_one_playbook for the session / opening range "
         "family, route-stamped under the playbook's own route "
         "(never the H1 roster's floor)",
+    ROUTE_NATIVE:
+        "NO flat score floor (judgment route): native "
+        "candidates execute through the desk-native judgment "
+        "path, where the weighed Asymmetry evidence decides; "
+        "cfg.min_score is not a native floor.  Bespoke "
+        "exceptions declare their own entries below "
+        "(native:qm_d1's macro floor; native:qm_m5's "
+        "no-floor judgment route)",
     ROUTE_NATIVE + ":qm_m5":
         "NO score floor (judgment route): the weighed Asymmetry "
         "evidence decides; the sleeve base score (60.0) is a "
@@ -1340,9 +1563,15 @@ FLOOR_AUTHORITY = MappingProxyType({
 })
 
 
+#: Routes whose playbooks cannot re-emit on the pending
+#: re-score path: native playbooks are not in the H1 roster
+#: the re-score reads.  Absence there proves nothing about a
+#: resting limit — it is not "setup gone" evidence.
+_DECAY_EXEMPT_ROUTES: frozenset = frozenset({ROUTE_NATIVE})
+
+
 def decay_exempt(playbook_name: str) -> bool:
-    """True when a playbook's route carries NO score floor, so the
-    legacy score-decay cancellation must not touch its pendings.
+    """True when a pending must not collect re-score evidence.
 
     Step 2 (2026-10-27): decay re-scores on the H1 roster frame
     against ``min_score`` (legacy 60.0) — but the judgment route
@@ -1350,20 +1579,50 @@ def decay_exempt(playbook_name: str) -> bool:
     playbooks are not even in the H1 roster, so a re-score returns
     "gone" for every native pending and decay cancels it within
     ``score_decay_bars`` H1 closes (the 2026-10-26 4019.16 cancel).
-    Exempt routes skip floor-decay until step 4 restores a
-    native-frame decay; expiry, bias-flip and invalidation still
-    guard the pending.  Roster and range routes keep their floors.
+    The same fabricated-"gone" shape applies to every native
+    playbook — the exemption is therefore derived from the
+    spec's ROUTE, not from a FLOOR_AUTHORITY text prefix that
+    only qm_m5 happened to carry.  Exempt routes skip the
+    re-score evidence; expiry, bias-flip, invalidation and
+    the other validity evidence still guard the pending.
+    Roster, range and family playbooks are in the re-score
+    roster and keep their re-score.
     """
-    name = _exact_name(playbook_name)
-    if name is None:
-        return False
-    text = FLOOR_AUTHORITY.get("native:" + name, "")
-    return text.startswith("NO score floor")
+    spec = spec_for(playbook_name)
+    return spec is not None \
+        and spec.route in _DECAY_EXEMPT_ROUTES
 
 #: Names the Telegram control surface may manage (kill switch,
 #: /config, /playbooks).  Today: every registered playbook.
 MANAGEABLE_NAMES: tuple[str, ...] = tuple(
     s.name for s in PLAYBOOK_REGISTRY if s.manageable)
+
+# Route-derivation integrity, checked at import: the
+# partitions must cover the registry exactly and disjointly
+# (a route added to ROUTES without a partition would register
+# playbooks nothing evaluates), every route must carry floor
+# authority (a missing entry presents an incomplete census
+# in the manifest), every registered playbook must be
+# manageable, and no order-route label may collide with a
+# playbook name.
+_PARTITION_NAMES = [s.name for part in (
+    ROSTER_SPECS, NATIVE_SPECS, VOL_SPECS, TREND_SPECS,
+    AUCTION_SPECS, REVERSION_SPECS, SESSION_SPECS)
+    for s in part]
+if sorted(_PARTITION_NAMES) != sorted(PLAYBOOK_NAMES) \
+        or len(set(_PARTITION_NAMES)) != len(_PARTITION_NAMES):
+    raise ValueError(
+        "route partitions do not cover PLAYBOOK_REGISTRY "
+        "exactly")
+if any(route not in FLOOR_AUTHORITY for route in ROUTES):
+    raise ValueError("route without FLOOR_AUTHORITY entry")
+if MANAGEABLE_NAMES != PLAYBOOK_NAMES:
+    raise ValueError("registered playbook is not manageable")
+if any((f"{s.name}_native" if s.route == ROUTE_NATIVE
+        else s.route) in _BY_NAME for s in PLAYBOOK_REGISTRY):
+    raise ValueError(
+        "order-route label collides with a playbook name")
+del _PARTITION_NAMES
 
 
 def spec_for(name: str) -> PlaybookSpec | None:
@@ -1513,12 +1772,18 @@ _POLICY_PARAMS_RAW: dict[str, dict] = {
 }
 
 
-#: Immutable, nested: mutating a policy bundle in place would
-#: rewire every position managed under that policy id while
-#: the registry census still reported the declared policy.
+#: Immutable, nested, and NOT aliased to the raw table:
+#: wrapping the raw dicts directly would let a mutation of
+#: ``_POLICY_PARAMS_RAW`` rewire every position managed under
+#: that policy id through the proxy while the registry census
+#: still reported the declared policy.
 POLICY_PARAMS = MappingProxyType({
-    pid: MappingProxyType(params)
+    pid: MappingProxyType(copy.deepcopy(params))
     for pid, params in _POLICY_PARAMS_RAW.items()})
+
+if set(POLICY_PARAMS) != set(MANAGEMENT_POLICIES):
+    raise ValueError(
+        "POLICY_PARAMS does not cover MANAGEMENT_POLICIES")
 
 
 def policy_params_for(policy_id: str) -> dict:
@@ -1541,6 +1806,11 @@ def management_policy_for_horizon(horizon: str) -> tuple[str, int]:
     SAME rule, never a second table.  qm_m5's ladder policy
     is a NAME resolution, not a horizon one — it does not
     live here and no horizon input can reach it."""
+    if type(horizon) is not str:
+        # An object whose __eq__ answers True to "scalp" is
+        # not a declared horizon.
+        raise ValueError(
+            f"unknown management horizon {horizon!r}")
     if horizon == "scalp":
         return ("standard_scalp_v1",
                 MANAGEMENT_POLICIES["standard_scalp_v1"])

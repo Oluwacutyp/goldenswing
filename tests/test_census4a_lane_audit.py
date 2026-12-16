@@ -119,7 +119,9 @@ def test_census_reads_forged_recorded_refused():
             "relative_strength": {"status": "unavailable"},
             "candles": sec}
     _, block = census_reads(full, 1)
-    assert block["status"] == "recorded"
+    # census5a: bare {"status": "recorded"} sections are
+    # content-free — a family claimed read when nothing was.
+    assert block["status"] == "not_recorded"
 
 
 def test_blocks_count_deduped_and_stamped_on_real_bar(monkeypatch):
@@ -140,8 +142,8 @@ def test_blocks_count_deduped_and_stamped_on_real_bar(monkeypatch):
 
 
 def test_taxonomy_duplicates_and_junk_ages_dropped(monkeypatch):
-    hit = {"name": "hammer", "direction": 1, "bar_index": 3,
-           "bar_ts": "t", "bars_ago": 1}
+    hit = {"name": "hammer", "direction": 1, "bar_index": 78,
+           "bar_ts": str(_frame().index[78]), "bars_ago": 1}
     monkeypatch.setattr(
         ce, "detect_named_patterns",
         lambda f, window=10: [dict(hit), dict(hit),

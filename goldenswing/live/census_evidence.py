@@ -45,7 +45,7 @@ from ..features import relstrength as _relstrength
 from ..features.config import FeatureConfig
 from ..reader.reader import MarketReader
 from . import patterns as _live_patterns
-from .candle_taxonomy import detect_named_patterns
+from .candle_taxonomy import PATTERN_NAMES, detect_named_patterns
 from .revival import has_engulfing as _has_engulfing
 
 #: How many of the freshest blocks of each kind ride the record
@@ -104,7 +104,14 @@ def _exact_int(v, allowed=None):
 
 
 def _str_or_none(v):
-    return v if isinstance(v, str) and v else None
+    """Clean one-line text or None: control characters,
+    surrogates and unbounded strings never ride the record
+    (a forged tf/detail could inject fake card lines)."""
+    if not isinstance(v, str) or not v or len(v) > 200:
+        return None
+    if v != v.strip() or not all(ch.isprintable() for ch in v):
+        return None
+    return v
 
 
 def _sound_frame(frame):
@@ -240,9 +247,11 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
             d = _sound_pattern(inst)
             if d is None:
                 continue
+            # Identity is kind/direction/status/formed bar: the
+            # same pattern respelled with different levels is
+            # one pattern, never two active counts.
             key = tuple(d[k] for k in (
-                "kind", "direction", "status", "formed_bar_ts",
-                "neckline", "extreme", "target"))
+                "kind", "direction", "status", "formed_bar_ts"))
             if key in seen:  # same pattern counted twice
                 continue
             seen.add(key)
@@ -275,14 +284,31 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
     range_high = _num(pd_read.get("range_high"))
     range_low = _num(pd_read.get("range_low"))
     ote_low, ote_high = _num(ote.get("low")), _num(ote.get("high"))
+    # Producer invariants (live/patterns.premium_discount):
+    # positive range, zone and allowed_direction are one fact
+    # stated twice, the OTE band and its midpoint lie inside
+    # the dealing range.  A row breaking them is forged/corrupt
+    # evidence, not a read (census5a).
     if range_high is None or range_low is None \
+            or range_low <= 0 \
             or not range_low <= eq <= range_high \
+            or (zone, _exact_int(
+                pd_read.get("allowed_direction"),
+                allowed=(-1, 1))) not in (("premium", -1),
+                                          ("discount", 1)) \
             or (ote_low is not None and ote_high is not None
-                and ote_low > ote_high):
+                and not range_low <= ote_low <= ote_high
+                <= range_high) \
+            or (_num(pd_read.get("ote_50")) is not None
+                and not range_low
+                <= _num(pd_read.get("ote_50")) <= range_high):
         return _unavailable("premium_discount produced no read")
+    if ote_low is None or ote_high is None:
+        # Auxiliary band absent/junk: nulled, never half-shown.
+        ote_low = ote_high = None
     return {
         "status": "recorded",
-        "zone": zone if zone in ("premium", "discount") else None,
+        "zone": zone,
         "eq": eq,
         "range_high": range_high,
         "range_low": range_low,
@@ -339,7 +365,10 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
                     or (level is not None
                         and not bottom <= level <= top):
                 continue
-            key = (kind, direction, top, bottom, level, idx)
+            # Identity is the band on its bar: a level-respelled
+            # or opposite-direction twin is the same block
+            # counted twice (census5a).
+            key = (kind, top, bottom, idx)
             if key in seen:  # duplicate row, counted once
                 continue
             seen.add(key)
@@ -393,11 +422,19 @@ def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
                     getattr(p, "ratio", None), 0.0, None)
                 if available else None}
 
+    dollar = _peer(getattr(last, "dollar", None))
+    # Silver has no live feed (module contract): a producer row
+    # claiming it available is forged, never recorded.  Score
+    # is a mean of peer trends, so it lives in [-1, 1] and
+    # exists only when a peer actually read (census5a).
     out = {"frame": "H1",
-           "dollar": _peer(getattr(last, "dollar", None)),
-           "silver": _peer(getattr(last, "silver", None)),
-           "score": _num(getattr(last, "score", None))}
-    if getattr(last, "available", None) is True:
+           "dollar": dollar,
+           "silver": {"available": False, "trend": None,
+                      "percentile": None, "ratio": None},
+           "score": _bounded(getattr(last, "score", None),
+                             -1.0, 1.0)
+           if dollar["available"] else None}
+    if dollar["available"]:
         out["status"] = "recorded"
     else:
         out["status"] = "unavailable"
@@ -451,14 +488,18 @@ def _taxonomy(frame) -> list:
         # Producer bounds: completing bar inside the frame,
         # age inside the taxonomy window.  Negative/huge ages
         # and duplicate hits inflated the recorded census.
-        if name is None or direction is None \
-                or any(ch.isspace() for ch in name) \
+        # Declared names only (a homoglyph/zero-width respell
+        # or an invented pattern is not census evidence), and
+        # age must agree with the completing bar — a forged
+        # bars_ago made an old pattern read fresh (census5a).
+        if name not in PATTERN_NAMES or direction is None \
                 or bar_index is None \
                 or not 0 <= bar_index < len(frame) \
                 or bars_ago is None \
+                or bars_ago != len(frame) - 1 - bar_index \
                 or not 0 <= bars_ago < _TAXONOMY_WINDOW:
             continue
-        key = (name, direction, bar_index, bars_ago)
+        key = (name, bar_index)
         if key in seen:
             continue
         seen.add(key)
@@ -468,7 +509,9 @@ def _taxonomy(frame) -> list:
         out.append({
             "name": name, "direction": direction,
             "bar_index": bar_index,
-            "bar_ts": _str_or_none(hit.get("bar_ts")),
+            # Stamp derived from the frame, never trusted from
+            # the producer row.
+            "bar_ts": str(frame.index[bar_index]),
             "bars_ago": bars_ago})
     return out
 

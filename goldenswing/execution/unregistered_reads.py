@@ -18,10 +18,13 @@ fail honest ("nothing read"), never invented.
 """
 from __future__ import annotations
 
+import math
+import operator
 import threading
+from types import MappingProxyType
 
 # name -> (measured verdict, lane record, registration shape)
-UNREGISTERED_CATALOG = {
+UNREGISTERED_CATALOG = MappingProxyType({
     "macd_momentum": (
         ("owner method primary n=316 exp -0.046R PF 0.89, grade "
          "inverted; dashboard already on /status"),
@@ -54,20 +57,91 @@ UNREGISTERED_CATALOG = {
         "gs-sequence-verify",
         "displacement-entry shape only; retest is the add",
     ),
-}
+})
 
 _TAILS = {"M15": 3000, "M5": 9000, "H1": 800, "H4": 300, "D1": 120}
 
 
 def _tail(frames: dict, tf: str):
-    df = frames.get(tf)
-    if df is None or len(df) == 0:
+    """The sound tail a standing read may consume, or None.
+
+    NaN/string/unsorted/duplicate-clock bars read as a live
+    bias ("flat" off an all-NaN frame, "long" off string
+    closes and a reversed clock) — corrupt evidence is
+    absent evidence (census5a).  Frames without a clock
+    column/index keep their existing shape; a clock that is
+    present must be real and strictly increasing."""
+    import numpy as np
+    import pandas as pd
+
+    if not isinstance(frames, dict):
         return None
-    return df.iloc[-_TAILS[tf]:].reset_index(drop=True)
+    df = frames.get(tf)
+    if not isinstance(df, pd.DataFrame) or len(df) == 0:
+        return None
+    cols = list(df.columns)
+    if any(cols.count(c) != 1
+           for c in ("open", "high", "low", "close")):
+        return None
+    out = df.iloc[-_TAILS[tf]:].reset_index(drop=True)
+    arrays = {}
+    for c in ("open", "high", "low", "close"):
+        dtype = out[c].dtype
+        if not pd.api.types.is_numeric_dtype(dtype) \
+                or pd.api.types.is_bool_dtype(dtype) \
+                or pd.api.types.is_complex_dtype(dtype):
+            return None
+        arrays[c] = out[c].to_numpy(dtype=float)
+    o, h, l, c = (arrays[k] for k in ("open", "high", "low",
+                                      "close"))
+    tol = 1e-6 * np.maximum(h, 1.0)
+    if not (np.isfinite(o).all() and np.isfinite(h).all()
+            and np.isfinite(l).all() and np.isfinite(c).all()
+            and (o > 0).all() and (h > 0).all()
+            and (l > 0).all() and (c > 0).all()
+            and (h >= l).all() and (h <= 1e12).all()
+            and (o >= l - tol).all() and (o <= h + tol).all()
+            and (c >= l - tol).all()
+            and (c <= h + tol).all()):
+        return None
+    clock = None
+    if "time" in cols:
+        if cols.count("time") != 1:
+            return None
+        clock = pd.to_datetime(out["time"], errors="coerce",
+                               utc=True)
+        clock = pd.DatetimeIndex(clock)
+    elif isinstance(df.index, pd.DatetimeIndex):
+        clock = df.index[-len(out):]
+    if clock is not None and (clock.hasnans
+                              or not clock.is_monotonic_increasing
+                              or clock.has_duplicates):
+        return None
+    return out
+
+
+def _exact_index(v, hi=None):
+    if isinstance(v, bool):
+        return None
+    try:
+        out = operator.index(v)
+    except TypeError:
+        return None
+    if out < 0 or (hi is not None and out >= hi):
+        return None
+    return out
 
 
 def _dir_word(d: int) -> str:
-    return {1: "long", -1: "short", 0: "flat"}[int(d)]
+    """Exact direction word: True/1.9/"1" are corrupt, never
+    coerced into a long read."""
+    if isinstance(d, bool):
+        raise TypeError(f"junk direction {d!r}")
+    try:
+        exact = operator.index(d)
+    except TypeError:
+        raise TypeError(f"junk direction {d!r}") from None
+    return {1: "long", -1: "short", 0: "flat"}[exact]
 
 
 _CACHE: dict = {}
@@ -137,7 +211,22 @@ def _unregistered_lines(frames: dict) -> list[str]:
                          "nothing read")
         else:
             from ..playbooks.sweep_reclaim import detect
-            sigs = detect(m15, h1)
+            sigs = [sig for sig in (detect(m15, h1) or [])
+                    if _exact_index(
+                        getattr(sig, "index", None),
+                        len(m15)) is not None
+                    and getattr(sig, "direction", None) in (1, -1)
+                    and not isinstance(
+                        getattr(sig, "direction", None), bool)
+                    and getattr(sig, "grade", None)
+                    in ("A+", "A", "B")
+                    and isinstance(
+                        getattr(sig, "score", None),
+                        (int, float))
+                    and not isinstance(
+                        getattr(sig, "score", None), bool)
+                    and math.isfinite(sig.score)
+                    and 0.0 <= sig.score <= 100.0]
             if not sigs:
                 lines.append("sweep-reclaim: no signal on "
                              f"{len(m15)} M15 bars — unregistered")
@@ -171,22 +260,31 @@ def _unregistered_lines(frames: dict) -> list[str]:
                 mm2_triggers,
             )
             ctx = build_context(m15, m5, h1, h4)
-            trig = gen_triggers(m15)
+            trig = [t for t in (gen_triggers(m15) or [])
+                    if _exact_index(getattr(t, "index", None),
+                                    len(m15)) is not None]
             recent = len(m15) - 96  # last ~day of M15
             parts = []
             for kind in ("breaker", "two_touch"):
                 ts = [t for t in trig if t.kind == kind]
                 seq, _funnel, _journal = \
                     conviction_sequence_triggers(m15, ctx, ts)
-                n_recent = sum(1 for t in seq
-                               if t.index >= recent)
+                n_recent = sum(
+                    1 for t in seq
+                    if _exact_index(getattr(t, "index", None),
+                                    len(m15)) is not None
+                    and t.index >= recent)
                 parts.append(f"{kind}-seq {n_recent} in last 96 "
                              "M15 bars")
             if d1 is not None and len(d1) >= 20:
                 pools = gen_pools(m15, d1)
                 mm, _f = mm2_triggers(
                     m15, ctx, pools, entry_mode="displacement")
-                n_mm = sum(1 for t in mm if t.index >= recent)
+                n_mm = sum(
+                    1 for t in mm
+                    if _exact_index(getattr(t, "index", None),
+                                    len(m15)) is not None
+                    and t.index >= recent)
                 parts.append(f"MM-displacement {n_mm} in last 96")
             lines.append("sequence/MM: " + " · ".join(parts)
                          + " — unregistered, breaker +0.170 / "

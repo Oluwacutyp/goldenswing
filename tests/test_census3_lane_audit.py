@@ -66,12 +66,16 @@ def test_taxonomy_hit_fields_sanitized(monkeypatch):
     monkeypatch.setattr(
         ce, "detect_named_patterns",
         lambda frame, window=10: [{
-            "name": "hammer", "direction": 1, "bar_index": 3,
+            "name": "hammer", "direction": 1, "bar_index": 78,
             "bar_ts": "t", "bars_ago": 1,
             "evil": float("inf"), "obj": object()}])
     out = ce._taxonomy(_frame())
+    # census5a: bar_ts is derived from the frame, never the
+    # producer row's stamp.
     assert out == [{"name": "hammer", "direction": 1,
-                    "bar_index": 3, "bar_ts": "t", "bars_ago": 1}]
+                    "bar_index": 78,
+                    "bar_ts": str(_frame().index[78]),
+                    "bars_ago": 1}]
 
 
 def test_generator_evidence_not_silently_dropped():

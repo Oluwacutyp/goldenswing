@@ -63,6 +63,8 @@ ports this function byte-for-byte
 """
 from __future__ import annotations
 
+import math
+from datetime import datetime
 from types import MappingProxyType
 
 #: Census read names that vote in the judgment.  Empty since the
@@ -117,6 +119,93 @@ _CENSUS_SECTIONS = ("chart_patterns", "premium_discount",
                     "breaker_blocks", "mitigation_blocks",
                     "relative_strength", "candles")
 
+def _num(v):
+    if isinstance(v, (bool, str, bytes, complex)):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) and abs(f) <= 1e15 else None
+
+
+def _exact_int(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int) or (isinstance(v, float)
+                              and math.isfinite(v)
+                              and v.is_integer()):
+        out = int(v)
+        return out if abs(out) <= 10 ** 9 else None
+    return None
+
+
+def _bar_ts_ok(v) -> bool:
+    """A recorded census is stamped with its bar: a parseable
+    timestamp, never a forged/absent one."""
+    if not isinstance(v, str) or not v or len(v) > 64:
+        return False
+    try:
+        datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _section_ok(key, sec) -> bool:
+    """Content shape of one family section (census5a): a bare
+    {"status": "recorded"} claimed a family was read when
+    nothing was — counts/fields that lie are forged, and an
+    all-unavailable snapshot records nothing."""
+    if not isinstance(sec, dict):
+        return False
+    status = dict.get(sec, "status")
+    if status == "unavailable":
+        reason = dict.get(sec, "reason")
+        return isinstance(reason, str) and bool(reason.strip()) \
+            and len(reason) <= 500 \
+            and all(ch.isprintable() for ch in reason)
+    if status != "recorded":
+        return False
+    if key == "chart_patterns":
+        active = dict.get(sec, "active")
+        event = dict.get(sec, "event")
+        return isinstance(active, (list, tuple)) \
+            and all(isinstance(r, dict) for r in active) \
+            and (event is None or isinstance(event, dict))
+    if key == "premium_discount":
+        eq = _num(dict.get(sec, "eq"))
+        hi = _num(dict.get(sec, "range_high"))
+        lo = _num(dict.get(sec, "range_low"))
+        zone = dict.get(sec, "zone")
+        allowed = _exact_int(dict.get(sec, "allowed_direction"))
+        return None not in (eq, hi, lo) and lo > 0 \
+            and lo <= eq <= hi \
+            and (zone, allowed) in (("premium", -1),
+                                    ("discount", 1))
+    if key in ("breaker_blocks", "mitigation_blocks"):
+        count = _exact_int(dict.get(sec, "count"))
+        freshest = dict.get(sec, "freshest")
+        return count is not None and count >= 0 \
+            and isinstance(freshest, (list, tuple)) \
+            and len(freshest) <= min(count, 3) \
+            and all(isinstance(r, dict) for r in freshest)
+    if key == "relative_strength":
+        return all(isinstance(dict.get(sec, peer), dict)
+                   and isinstance(
+                       dict.get(dict.get(sec, peer),
+                                "available"), bool)
+                   for peer in ("dollar", "silver"))
+    if key == "candles":
+        engulfing = dict.get(sec, "engulfing")
+        taxonomy = dict.get(sec, "taxonomy")
+        return isinstance(engulfing, dict) \
+            and _exact_int(dict.get(engulfing, "direction")) \
+            in (-1, 0, 1) \
+            and isinstance(taxonomy, (list, tuple)) \
+            and all(isinstance(r, dict) for r in taxonomy)
+    return False
+
 
 def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
     """Net one census snapshot into judgment reads.
@@ -145,12 +234,14 @@ def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }
-    sections = [dict.get(census, key)
+    sections = [(key, dict.get(census, key))
                 for key in _CENSUS_SECTIONS]
-    if any(not isinstance(sec, dict)
-           or dict.get(sec, "status")
-           not in ("recorded", "unavailable")
-           for sec in sections):
+    if not _bar_ts_ok(dict.get(census, "bar_ts")) \
+            or not any(dict.get(sec, "status") == "recorded"
+                       for _key, sec in sections
+                       if isinstance(sec, dict)) \
+            or any(not _section_ok(key, sec)
+                   for key, sec in sections):
         return [], {
             "status": "not_recorded",
             "reason": "census snapshot incomplete — family "

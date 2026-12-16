@@ -80,9 +80,10 @@ def test_premium_discount_junk_returns(monkeypatch):
                    "zone": "premium",
                    "allowed_direction": "false"})
     out = ce.premium_discount_snapshot(_frame())
-    assert out["status"] == "recorded"
-    assert out["allowed_direction"] is None
-    assert out["ote_low"] is None
+    # census5a: zone without a sound allowed_direction is no
+    # read (the pair is one fact); auxiliary OTE junk alone
+    # still nulls rather than killing the section.
+    assert out["status"] == "unavailable"
 
 
 def test_blocks_junk_rows(monkeypatch):
