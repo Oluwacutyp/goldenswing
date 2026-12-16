@@ -50,7 +50,16 @@ ATR units — never a claim without the numbers beside it.
 """
 from __future__ import annotations
 
+import math
+
 from . import evaluation as _eval
+
+
+def _pos_fin(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) and 0 < f <= 1e7 else None
 
 #: Forward window for a detector evaluation, in hours.  6h is 24
 #: M15 bars — one session's worth of follow-through for the
@@ -85,12 +94,12 @@ def propose_detector(configuration: dict,
     A correction detector carries no fixed direction: the
     direction is the HTF bias as of each trigger, read at
     evaluation time (``direction_source: "htf_bias"``)."""
-    config = configuration or {}
+    config = configuration if isinstance(configuration, dict) else {}
     kind = config.get("kind")
     if kind == "tf" and config.get("phase") == "clean_trend":
         bias = config.get("bias")
-        if bias not in (-1, 1):
-            return None
+        if type(bias) is not int or bias not in (-1, 1):
+            return None  # Exec5: bias=True read as +1
         tf = config.get("tf")
         detector = {
             "detector_key": (
@@ -153,22 +162,25 @@ def _fill_reference(detector: dict, trigger_state: dict | None,
     direction (a correction detector's direction is read per
     episode): prices pending, the rule in ATR units still
     stands."""
-    state = trigger_state or {}
-    swings = state.get("swings") or {}
-    atr = (state.get("volatility") or {}).get("atr")
-    detector["atr"] = atr
+    state = trigger_state if isinstance(trigger_state, dict) else {}
+    swings = state.get("swings")
+    swings = swings if isinstance(swings, dict) else {}
+    vol = state.get("volatility")
+    atr = _pos_fin(vol.get("atr")) if isinstance(vol, dict) else None
+    detector["atr"] = atr  # Exec5: negative/zero ATR fabricated geometry
     detector["reference_favourable"] = None
     detector["reference_adverse"] = None
     detector["target_price"] = None
     detector["invalidation_price"] = None
     if direction is None:
         return
+    def _swing_price(key):
+        sw = swings.get(key)
+        return _pos_fin(sw.get("price")) if isinstance(sw, dict) else None
     if direction == -1:
-        fav = (swings.get("confirmed_low") or {}).get("price")
-        adv = (swings.get("confirmed_high") or {}).get("price")
+        fav, adv = _swing_price("confirmed_low"), _swing_price("confirmed_high")
     else:
-        fav = (swings.get("confirmed_high") or {}).get("price")
-        adv = (swings.get("confirmed_low") or {}).get("price")
+        fav, adv = _swing_price("confirmed_high"), _swing_price("confirmed_low")
     detector["reference_favourable"] = fav
     detector["reference_adverse"] = adv
     if fav is None or adv is None or atr is None:
@@ -191,6 +203,8 @@ def _as_of_index(situations: list[dict]) -> dict[str, list]:
     timestamp, never after it."""
     index: dict[str, list] = {}
     for row in situations or []:
+        if not isinstance(row, dict):
+            continue
         state = row.get("state")
         if not isinstance(state, dict):
             continue
@@ -231,11 +245,13 @@ def _swings_after(index: dict[str, list], tf: str, start,
     out = []
     seen: set[tuple] = set()
     for _row_ts, state in index.get(str(tf)) or []:
-        swings = state.get("swings") or {}
+        swings = state.get("swings")
+        swings = swings if isinstance(swings, dict) else {}
         for side, key in (("high", "confirmed_high"),
                           ("low", "confirmed_low")):
-            swing = swings.get(key) or {}
-            price = swing.get("price")
+            swing = swings.get(key)
+            swing = swing if isinstance(swing, dict) else {}
+            price = _pos_fin(swing.get("price"))
             swing_ts = _eval._ts(swing.get("ts"))
             if price is None or swing_ts is None:
                 continue
@@ -260,7 +276,8 @@ def _trigger_episodes(detector: dict, situations: list[dict],
     carrying = False
     ordered = sorted(
         (row for row in situations or []
-         if _eval._ts(row.get("ts")) is not None),
+         if isinstance(row, dict)
+         and _eval._ts(row.get("ts")) is not None),
         key=lambda row: _eval._ts(row.get("ts")))
     for row in ordered:
         ts = _eval._ts(row.get("ts"))
@@ -269,7 +286,8 @@ def _trigger_episodes(detector: dict, situations: list[dict],
         htf_state = None
         observed = False
         if kind == "trend_continuation":
-            state = row.get("state") or {}
+            state = row.get("state")
+            state = state if isinstance(state, dict) else {}
             # Only a record for THIS timeframe observes the
             # configuration: records for other TFs say nothing
             # about it and must not break the episode.
@@ -289,7 +307,8 @@ def _trigger_episodes(detector: dict, situations: list[dict],
             if rels is None:
                 continue
             observed = True
-            present = any(
+            present = isinstance(rels, list) and any(
+                isinstance(rel, dict) and
                 (rel.get("htf"), rel.get("ltf"),
                  rel.get("kind")) == (
                     detector["htf"], detector["tf"],
@@ -320,6 +339,16 @@ def evaluate_detector(detector: dict, situations: list[dict],
     numbers can be checked by hand."""
     from datetime import timedelta
 
+    if not isinstance(detector, dict) or not detector.get("tf") \
+            or _pos_fin(window_hours) is None \
+            or float(window_hours) > 24 * 366:
+        return {"episodes": 0, "evaluated": 0,
+                "excluded_incomplete": 0,
+                "excluded_no_reference": 0,
+                "excluded_no_htf_bias": 0, "hits": 0,
+                "invalidations": 0, "neither": 0,
+                "hit_rate": None, "mean_favourable_atr": None,
+                "mean_adverse_atr": None, "detail": []}
     index = _as_of_index(situations)
     episodes = _trigger_episodes(detector, situations, index)
     # The stream's end is the EVALUATION timeframe's last
@@ -351,7 +380,7 @@ def evaluate_detector(detector: dict, situations: list[dict],
             # is read per episode, never fixed at proposal.
             htf_state = ep.get("htf_state") or {}
             direction = htf_state.get("bias")
-            if direction not in (-1, 1):
+            if type(direction) is not int or direction not in (-1, 1):
                 counts["excluded_no_htf_bias"] += 1
                 row["outcome"] = "excluded_no_htf_bias"
                 detail.append(row)
@@ -467,8 +496,9 @@ def respond_to_gap(gap: dict, situations: list[dict] | None,
     lesser answer otherwise.  ``gap`` is an open-gap row from
     the coverage snapshot (config_key, configuration,
     classification, first_seen_ts)."""
-    gap = gap or {}
-    config = gap.get("configuration") or {}
+    gap = gap if isinstance(gap, dict) else {}
+    config = gap.get("configuration")
+    config = config if isinstance(config, dict) else {}
     classification = gap.get("classification")
     base = {"config_key": gap.get("config_key"),
             "classification": classification,
@@ -497,6 +527,11 @@ def respond_to_gap(gap: dict, situations: list[dict] | None,
                     "detector proposed; no situation stream "
                     "was supplied, so the chronological "
                     "evaluation is pending")}
+    if _pos_fin(window_hours) is None:
+        return {**base, "status": STATUS_PROPOSED,
+                "detector": detector, "evaluation": None,
+                "reason": "window_hours unmeasurable — "
+                          "evaluation pending"}
     evaluation = evaluate_detector(
         detector, situations, window_hours=window_hours)
     return {**base, "status": STATUS_EVALUATED,
@@ -512,7 +547,7 @@ def respond_to_open_gaps(open_gaps: list[dict],
     return {str(gap.get("config_key") or ""): respond_to_gap(
                 gap, situations, window_hours=window_hours)
             for gap in open_gaps or []
-            if gap.get("config_key")}
+            if isinstance(gap, dict) and gap.get("config_key")}
 
 
 def new_state() -> dict:

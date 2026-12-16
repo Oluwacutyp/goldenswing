@@ -67,12 +67,26 @@ def margin_required(entry: float, lot_oz: float = LOT_OZ,
     Unlimited leverage (inf) -> margin ~$0. 1:2 -> ~$2000 at $4000
     gold, so a $12 account CANNOT open even 0.01 lot at 1:2.
     """
+    # Exec5: NaN leverage / negative entry / negative oz
+    # minted NaN/negative margin that compared as affordable.
+    def _pos(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        f = float(v)
+        return f if math.isfinite(f) and f > 0 else None
     if leverage is None or (isinstance(leverage, float)
                             and math.isinf(leverage)):
+        lev = None
+    else:
+        lev = _pos(leverage)
+        if lev is None:
+            return 1e18  # junk leverage: unaffordable, finite
+    e, oz = _pos(entry), _pos(lot_oz)
+    if e is None or oz is None:
+        return 1e18  # unmeasurable margin = unaffordable, finite
+    if lev is None:
         return 0.0
-    if leverage <= 0:
-        raise ValueError("leverage must be positive or inf for unlimited")
-    return float(entry * lot_oz / leverage)
+    return float(e * oz / lev)
 
 
 def stop_out_price(entry: float, direction: int, balance_before: float,
@@ -84,10 +98,19 @@ def stop_out_price(entry: float, direction: int, balance_before: float,
     where spread_total = spread_per_oz * oz. Set = 0 and solve.
     For 1 oz: long stop-out = entry - (balance - spread).
     """
+    # Exec5 junk: direction=0 read short, NaN in -> NaN out.
+    if type(direction) is not int or direction not in (1, -1):
+        return 0.0
+    vals = [entry, balance_before, spread, lot_oz]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float))
+           or not math.isfinite(float(v)) for v in vals) \
+            or float(entry) <= 0 or float(lot_oz) <= 0 \
+            or float(spread) < 0:
+        return 0.0
     spread_total = float(spread * lot_oz)
     room = float(balance_before - spread_total)
     if direction == 1:
-        return float(entry - room / lot_oz)
+        return max(0.0, float(entry - room / lot_oz))
     return float(entry + room / lot_oz)
 
 
@@ -115,9 +138,14 @@ class ExnessPaperExecutor(PaperExecutor):
         if leverage is None or (isinstance(leverage, float)
                                 and math.isinf(leverage)):
             self._leverage = float("inf")
-        elif leverage <= 0:
-            raise ValueError(
-                f"leverage must be positive or inf (got {leverage})")
+        elif isinstance(leverage, bool) \
+                or not isinstance(leverage, (int, float)) \
+                or not math.isfinite(float(leverage)) \
+                or leverage <= 0:
+            # Exec5: NaN leverage passed <=0 and orders queued
+            # on NaN margin.  Junk leverage = margin
+            # unmeasurable (1e18), every order refused named.
+            self._leverage = float("nan")
         else:
             self._leverage = float(leverage)
         super().__init__(spec or gold_spec(), balance=balance,
@@ -131,8 +159,12 @@ class ExnessPaperExecutor(PaperExecutor):
 
     def margin_for(self, entry: float, volume_lots: float) -> float:
         """Margin for ``volume_lots`` at ``entry`` under this leverage."""
-        return margin_required(entry, lot_oz=volume_lots * OZ_PER_LOT,
-                               leverage=self._leverage)
+        try:
+            return margin_required(
+                entry, lot_oz=volume_lots * OZ_PER_LOT,
+                leverage=self._leverage)
+        except (ValueError, TypeError):
+            return 1e18
 
     def account_state(self) -> AccountState:
         """Balance + equity + free margin (equity - used margin).
@@ -163,11 +195,28 @@ class ExnessPaperExecutor(PaperExecutor):
                 False, message="insufficient_for_spread: balance "
                                f"{self._balance:.2f} <= spread "
                                f"{spread_total:.2f}")
-        entry_ref = float(request.entry_ref or 0.0)
-        if entry_ref > 0:
+        # Exec5: entry_ref=0 (the default) skipped margin
+        # entirely.  Fall back to stop distance scale / refuse
+        # unmeasurable: use entry_ref, else order_price, else
+        # stop_loss as the notional scale (same magnitude).
+        _ref = None
+        for _v in (getattr(request, "entry_ref", None),
+                   getattr(request, "order_price", None),
+                   getattr(request, "stop_loss", None)):
+            if isinstance(_v, (int, float)) \
+                    and not isinstance(_v, bool) \
+                    and math.isfinite(float(_v)) and float(_v) > 0:
+                _ref = float(_v)
+                break
+        if _ref is None:
+            return OrderResult(
+                False, message="insufficient margin: entry "
+                               "unmeasurable — refused")
+        entry_ref = _ref
+        if True:
             margin = self.margin_for(entry_ref, request.volume)
             equity = self.account_state().equity
-            if equity < margin:
+            if not math.isfinite(margin) or equity < margin:
                 return OrderResult(
                     False, message="insufficient margin: equity "
                                    f"{equity:.2f} < margin {margin:.2f} "

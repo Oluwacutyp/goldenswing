@@ -122,10 +122,16 @@ def instance_key(playbook: str, *, pattern_ts, direction: int,
     if isinstance(pattern_ts, float) \
             and not math.isfinite(pattern_ts):
         raise ValueError("instance_key pattern_ts is missing")
-    ts_text = str(pattern_ts)
+    # Exec5: same instant int 123 / float 123.0 minted two keys.
+    if isinstance(pattern_ts, (int, float)):
+        ts_text = (str(int(pattern_ts))
+                   if float(pattern_ts).is_integer()
+                   else repr(float(pattern_ts)))
+    else:
+        ts_text = str(pattern_ts)
     if not ts_text.strip() or len(ts_text) > 128:
         raise ValueError("instance_key pattern_ts is missing")
-    d = _exact_int(direction)
+    d = direction if type(direction) is int else None
     if d not in (1, -1):
         raise ValueError("instance_key direction is not +1/-1")
     if isinstance(level, (bool, str, bytes)):
@@ -135,7 +141,7 @@ def instance_key(playbook: str, *, pattern_ts, direction: int,
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(
             "instance_key level is not a price") from exc
-    if not math.isfinite(level_f) or level_f <= 0:
+    if not math.isfinite(level_f) or not 1e-4 <= level_f <= 1e7:
         raise ValueError("instance_key level is not a price")
     # Order4c: length-prefixed components (a colon inside the
     # playbook/timestamp cannot alias a different split) and the
@@ -237,7 +243,19 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
                 else source),
         touch_age_bars=touch_age_bars,
         validity_window_bars=validity_window_bars)
-    is_eligible = eligible is True and assessed_ok
+    def _safe_ts(v):
+        if v is None:
+            return None
+        try:
+            return str(v)
+        except Exception:  # noqa: BLE001 - hostile __str__
+            return None
+    _touch, _evaluated = _safe_ts(touch_ts), _safe_ts(evaluated_bar_ts)
+    # Exec5: eligible stamp with empty key / no timestamps is
+    # provenance that cannot be established — ineligible.
+    is_eligible = eligible is True and assessed_ok \
+        and isinstance(key, str) and bool(key.strip()) \
+        and _touch is not None and _evaluated is not None
     if is_eligible:
         code = None
     elif not assessed_ok:
@@ -248,20 +266,11 @@ def provenance_block(*, key: str, formation_ts, touch_ts,
     else:
         code = CODE_STALE_CANDIDATE
     return {
-        "pattern_formation_ts": (str(formation_ts)
-                                 if formation_ts is not None
-                                 else None),
-        "pattern_touch_ts": (str(touch_ts)
-                             if touch_ts is not None else None),
-        "candidate_created_ts": (str(created_ts)
-                                 if created_ts is not None
-                                 else None),
-        "evaluated_bar_ts": (str(evaluated_bar_ts)
-                             if evaluated_bar_ts is not None
-                             else None),
-        "evaluation_ts": (str(evaluation_ts)
-                          if evaluation_ts is not None
-                          else None),
+        "pattern_formation_ts": _safe_ts(formation_ts),
+        "pattern_touch_ts": _safe_ts(touch_ts),
+        "candidate_created_ts": _safe_ts(created_ts),
+        "evaluated_bar_ts": _safe_ts(evaluated_bar_ts),
+        "evaluation_ts": _safe_ts(evaluation_ts),
         "source": (source if isinstance(source, str) and source
                    else "unknown"),
         "instance_key": key if isinstance(key, str) else "",

@@ -591,12 +591,18 @@ class PaperExecutor(Executor):
                 pending_closes.append((tkt, volume))
 
         balance = _fin(state.get("balance"))
-        if balance is not None:
+        if balance is not None and abs(balance) <= 1e9:
             self._balance = balance
-        self._tracked = tracked
-        self._meta = meta
-        self._pending_orders = pending_orders
-        self._pending_closes = pending_closes
+        # Exec5: torn snapshot {"balance":500} (no tracked key)
+        # wiped live positions.  Absent keys keep current book;
+        # only present keys replace.
+        if "tracked" in state:
+            self._tracked = tracked
+            self._meta = meta
+        if "pending_orders" in state:
+            self._pending_orders = pending_orders
+        if "pending_closes" in state:
+            self._pending_closes = pending_closes
         last_close: dict[str, float] = {}
         raw_last = state.get("last_close")
         if isinstance(raw_last, dict):
@@ -604,8 +610,9 @@ class PaperExecutor(Executor):
                 px = _pos_fin(value)
                 if isinstance(symbol, str) and px is not None:
                     last_close[symbol] = px
-        self._last_close = last_close
-        existing = list(tracked) + [t for t, _ in pending_orders]
+        if "last_close" in state:
+            self._last_close = last_close
+        existing = list(self._tracked) + [t for t, _ in self._pending_orders]
         next_ticket = _ticket(state.get("next_ticket")) or 1
         if existing:
             next_ticket = max(next_ticket, max(existing) + 1)
@@ -622,6 +629,12 @@ class PaperExecutor(Executor):
         stop0 = _pos_fin(raw.get("stop0"))
         if d is None or None in (volume, orig, entry, invalidation,
                                  stop0):
+            return None
+        # Exec5 forged restore envelope + wrong-side stop.
+        if volume > 100.0 or orig > 100.0 or entry > 1e7 \
+                or invalidation > 1e7 or stop0 > 1e7 \
+                or (entry - stop0) * d <= 0 \
+                or (entry - invalidation) * d < 0:
             return None
         risk = _pos_fin(raw.get("risk_price"))
         if risk is None:

@@ -231,7 +231,7 @@ class TrackedSetup:
                              "events")
         if self.ticket is not None:
             ticket = _exact_int(self.ticket)
-            if ticket is None or ticket < 0:
+            if ticket is None or ticket <= 0:
                 raise ValueError("setup ticket is not a ticket")
             self.ticket = ticket
         if _exact_int(self.validity_bars) is None \
@@ -305,6 +305,22 @@ class TrackedSetup:
         if self.atr < 0 or self.entry_ref < 0 \
                 or self.invalidation < 0:
             raise ValueError("setup geometry is corrupt")
+        # Exec5: wrong-side geometry / huge score / target
+        # flood persisted active and routed later.
+        if abs(self.score) > 1e6 or self.entry_ref > 1e7 \
+                or self.invalidation > 1e7 or self.atr > 1e7:
+            raise ValueError("setup geometry is corrupt")
+        _tvals = [float(v) for v in _targets]
+        if len(_tvals) > 64 or any(t > 1e7 for t in _tvals):
+            raise ValueError("setup targets are corrupt")
+        if self.entry_ref > 0:
+            if self.invalidation > 0 and \
+                    (self.entry_ref - self.invalidation) \
+                    * self.direction <= 0:
+                raise ValueError("setup invalidation wrong side")
+            if any((t - self.entry_ref) * self.direction <= 0
+                   for t in _tvals):
+                raise ValueError("setup target wrong side")
         for name in ("formation_ts", "touch_ts", "created_ts",
                      "last_fired_bar", "expiry_ts"):
             value = getattr(self, name)
@@ -410,7 +426,12 @@ def sanitize_context(ctx) -> tuple[dict, int]:
     overwriting, and cyclic / over-deep structures are dropped
     instead of recursing to death."""
 
+    budget = [10000]  # Exec5: shared DAG expanded unbounded
+
     def clean(v, depth, seen):
+        budget[0] -= 1
+        if budget[0] < 0:
+            return False, None
         if v is None or isinstance(v, (bool, int, str)):
             return True, v
         if isinstance(v, float):
@@ -431,10 +452,14 @@ def sanitize_context(ctx) -> tuple[dict, int]:
             seen = seen | {id(v)}
             out = {}
             for k, item in v.items():
-                ok, cv = clean(item, depth + 1, seen)
-                if not ok or str(k) in out:
+                try:
+                    ks = str(k)
+                except Exception:  # noqa: BLE001 hostile key
                     return False, None
-                out[str(k)] = cv
+                ok, cv = clean(item, depth + 1, seen)
+                if not ok or ks in out:
+                    return False, None
+                out[ks] = cv
             return True, out
         return False, None
 
@@ -445,9 +470,14 @@ def sanitize_context(ctx) -> tuple[dict, int]:
     out: dict = {}
     dropped = 0
     for k, v in ctx.items():
+        try:
+            ks = str(k)
+        except Exception:  # noqa: BLE001 hostile key
+            dropped += 1
+            continue
         ok, cv = clean(v, 0, set())
-        if ok and str(k) not in out:
-            out[str(k)] = cv
+        if ok and ks not in out:
+            out[ks] = cv
         else:
             dropped += 1
     return out, dropped
@@ -508,6 +538,15 @@ class SetupLifecycleStore:
             # A terminal record never resurrects as a fresh
             # detection under register().
             return False
+        # Exec5: register() reset an order_submitted setup to
+        # detected retaining its ticket (duplicate dispatch),
+        # and two active setups could share one broker ticket.
+        if setup.stage != STAGE_DETECTED:
+            return False
+        if setup.ticket is not None and any(
+                s.active and s.ticket == setup.ticket
+                for s in self._setups.values()):
+            return False
         if setup.setup_id in self._setups:
             return False
         # Order4c: the store owns a COPY — later mutation of the
@@ -538,10 +577,24 @@ class SetupLifecycleStore:
         for the runner to journal (None when the setup is unknown
         or already terminal — a terminal setup never moves
         again)."""
+        if not isinstance(setup_id, str) \
+                or not isinstance(stage, str):
+            return None
         s = self._setups.get(setup_id)
         if s is None or s.stage in TERMINAL_STAGES:
             return None
         if stage not in _ALL_STAGES:
+            return None
+        # Exec5: filled/submitted with no ticket ever recorded,
+        # or a ticket another active setup already owns.
+        _eff_ticket = ticket if ticket is not None else s.ticket
+        _eff_alert = alert_id if alert_id is not None else s.alert_id
+        if stage == STAGE_FILLED and _eff_ticket is None \
+                and not _eff_alert:
+            return None
+        if ticket is not None and any(
+                o is not s and o.active and o.ticket == ticket
+                for o in self._setups.values()):
             return None
         if stage not in _ALLOWED_TRANSITIONS.get(s.stage, ()):
             # Out-of-order jump (detected -> filled, backward
@@ -606,6 +659,8 @@ class SetupLifecycleStore:
 
     # -- lookups -------------------------------------------------------
     def get(self, setup_id: str) -> TrackedSetup | None:
+        if not isinstance(setup_id, str):
+            return None
         return self._setups.get(setup_id)
 
     def active(self, *, direction: int | None = None,

@@ -418,7 +418,12 @@ def test_setup_transition_ordering_and_active_stages(tmp_path):
                   slc.STAGE_SUBMITTED, slc.STAGE_ARMED,  # cancel re-arm
                   slc.STAGE_TRIGGER_FIRED, slc.STAGE_EVALUATED,
                   slc.STAGE_FILLED):
-        assert store.transition("s1", stage, ts="t") is not None, stage
+        # exec5: filled requires a ticket/alert identity
+        assert store.transition(
+            "s1", stage, ts="t",
+            ticket=555 if stage in (slc.STAGE_SUBMITTED,
+                                    slc.STAGE_FILLED) else None
+        ) is not None, stage
     assert store.transition("s1", slc.STAGE_ARMED, ts="t") is None
 
 

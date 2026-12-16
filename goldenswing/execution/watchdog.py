@@ -53,7 +53,8 @@ def _positive_finite(value, default):
     negative limit halted entries forever on a healthy feed."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    if not math.isfinite(value) or value <= 0:
+    if not math.isfinite(value) or value <= 0 or value > 1e7:
+        # Exec5: 1e308 config -> inf limit / timedelta overflow.
         return default
     return value
 
@@ -164,9 +165,9 @@ class FeedWatchdog:
         """True if entries are allowed.  Halts + alerts on staleness."""
         now = _coerce_dt(now) or datetime.now(timezone.utc)
         self.checks += 1
-        if self._future_poison_at is not None and (
-                now - self._future_poison_at).total_seconds() \
-                <= self.cfg.staleness_limit_s:
+        # Exec5: poison halt aged out into entries-allowed on a
+        # dead feed; it clears only on a sane bar (note_bar).
+        if self._future_poison_at is not None:
             if not self.stale_halted:
                 self.stale_halted = True
                 self.stale_trips += 1

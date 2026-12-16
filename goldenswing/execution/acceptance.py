@@ -96,8 +96,14 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
     # ambiguous, so no `or []` on a frame.)
     stack = getattr(runner, "_stack", None)
     frames = getattr(stack, "frames", None) or {}
+    def _flen(f):
+        try:
+            return len(f)
+        except Exception:  # noqa: BLE001 junk frame
+            return 0
+    frames = frames if isinstance(frames, dict) else {}
     missing = [tf for tf in FEED_TFS
-               if frames.get(tf) is None or len(frames[tf]) == 0]
+               if frames.get(tf) is None or _flen(frames[tf]) == 0]
     checks["feed_connected"] = _check(
         "feed_connected", not missing,
         ("all seven feed TFs served bars"
@@ -112,7 +118,7 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
         fresh_bad.append("as_of unparseable")
     else:
         for tf, frame in frames.items():
-            if tf not in TF_MINUTES or not len(frame):
+            if tf not in TF_MINUTES or not _flen(frame):
                 continue
             end = last_processed.get(tf)
             if end is None:
@@ -217,7 +223,8 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
         if rec.get("playbook") != "desk_swing":
             continue
         anchor = _anchor_of_judgment(rec)
-        if anchor is not None and anchor.get("side") in (1, -1):
+        if anchor is not None and type(anchor.get("side")) is int \
+                and anchor.get("side") in (1, -1):
             desk_anchor = anchor
             break
     checks["desks_anchor_present"] = _check(
@@ -265,10 +272,21 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
         commit = runner._build_commit()
     except Exception:  # noqa: BLE001 - check fails, named
         commit = None
+    # Exec5: key-presence only — commit/dirty/run_id=None
+    # passed provenance, run_id None matched runner None.
+    def _prov_ok(r):
+        return isinstance(r, dict) \
+            and isinstance(r.get("commit"), str) \
+            and bool(r["commit"].strip()) \
+            and isinstance(r.get("dirty_tree"), bool) \
+            and isinstance(r.get("run_id"), str) \
+            and bool(r["run_id"].strip())
+    records = [r for r in records if isinstance(r, dict)]
     missing_prov = [r.get("type") for r in records
-                    if not all(k in r for k in
-                               ("commit", "dirty_tree", "run_id"))]
-    this_run = [r for r in records if r.get("run_id") == run_id]
+                    if not _prov_ok(r)]
+    this_run = [r for r in records
+                if isinstance(run_id, str) and run_id.strip()
+                and r.get("run_id") == run_id]
     mismatched = [r.get("type") for r in this_run
                   if r.get("commit") != commit]
     ok = (bool(records) and not missing_prov and bool(this_run)

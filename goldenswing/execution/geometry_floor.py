@@ -89,6 +89,8 @@ GEOMETRY_REASON_CODE = "risk.geometry"
 # [_PRICE_MIN, 1e7] — entry 10000001 / target 1e308 passed
 # the floor on ratio arithmetic alone.
 _PRICE_MIN = 1e-4
+# Exec5 post-init pass floor (gold scale, cf friction gate).
+_PASS_MIN = 0.037
 _PRICE_MAX = 1e7
 # Declared-target bound: 100 rungs passed; a ladder is short.
 _MAX_TARGETS = 64
@@ -135,11 +137,11 @@ class GeometryAssessment:
 
         def _consistent(dist, x):
             return dist is not None and x is not None \
-                and _PRICE_MIN <= dist <= _PRICE_MAX \
+                and _PASS_MIN <= dist <= _PRICE_MAX \
                 and abs(x - dist / atr) <= 1e-6 * max(1.0, x)
 
         ok = self.refused is False and atr is not None \
-            and _PRICE_MIN <= atr <= _PRICE_MAX \
+            and _PASS_MIN <= atr <= _PRICE_MAX \
             and inv_x is not None and inv_x >= MIN_INVALIDATION_ATR \
             and _consistent(inv_d, inv_x)
         if ok and tgt_d is None and tgt_x is None:

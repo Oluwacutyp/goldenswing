@@ -650,6 +650,33 @@ class IsolatedMT5Executor:
               timeout: float | None = None):
         return self.client.call(method, args, timeout=timeout)
 
+    @staticmethod
+    def _wire_result(result, what: str) -> OrderResult:
+        # Exec5: junk worker replies failed open (ok="False"
+        # success, corrupt close reply raised post-send).
+        # Corrupt post-send reply = unknown, reconcile.
+        try:
+            if not isinstance(result, dict):
+                raise TypeError("not a dict")
+            return OrderResult(**result)
+        except Exception:  # noqa: BLE001
+            return OrderResult(
+                False,
+                message=f"worker {what} reply unreadable "
+                        f"({result!r}) — outcome unknown, "
+                        "reconcile against positions",
+                reason_code="order.unknown_broker")
+
+    @staticmethod
+    def _wire_rows(result, what: str) -> list:
+        # None reply read as empty book: foreign risk invisible.
+        if not isinstance(result, list) or any(
+                not isinstance(d, dict) for d in result):
+            raise RuntimeError(
+                f"worker {what} reply unreadable ({result!r}) — "
+                "book unknown, never empty")
+        return result
+
     def connect(self, *, path: str | None = None,
                 login: int | None = None, password: str | None = None,
                 server: str | None = None) -> tuple[bool, str]:
@@ -660,7 +687,7 @@ class IsolatedMT5Executor:
             "path": path, "login": login, "password": password,
             "server": server})
         ok, msg = _as_tuple(result)
-        return bool(ok), str(msg)
+        return ok is True, str(msg)
 
     def shutdown(self) -> None:
         try:
@@ -670,7 +697,7 @@ class IsolatedMT5Executor:
 
     def ping(self) -> tuple[bool, str]:
         ok, msg = _as_tuple(self._call("executor.ping"))
-        return bool(ok), str(msg or "")
+        return ok is True, str(msg or "")
 
     def copy_rates_h1(self, symbol: str,
                       count: int = 1500) -> pd.DataFrame:
@@ -679,16 +706,24 @@ class IsolatedMT5Executor:
             {"symbol": symbol, "count": int(count)}))
 
     def symbol_spec(self, symbol: str) -> SymbolSpec:
-        return SymbolSpec(**self._call("executor.symbol_spec",
-                                       {"symbol": symbol}))
+        result = self._call("executor.symbol_spec",
+                            {"symbol": symbol})
+        if not isinstance(result, dict):
+            raise TypeError(
+                f"worker symbol_spec reply unreadable ({result!r})")
+        return SymbolSpec(**result)
 
     def account_state(self) -> AccountState:
-        return AccountState(**self._call("executor.account_state"))
+        result = self._call("executor.account_state")
+        if not isinstance(result, dict):
+            raise TypeError(
+                f"worker account_state reply unreadable ({result!r})")
+        return AccountState(**result)
 
     def positions(self, symbol: str | None = None) -> list[Position]:
-        return [Position(**d) for d in
-                (self._call("executor.positions",
-                           {"symbol": symbol}) or [])]
+        return [Position(**d) for d in self._wire_rows(
+            self._call("executor.positions", {"symbol": symbol}),
+            "positions")]
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         wire = _wire_order_request(request)
@@ -708,9 +743,9 @@ class IsolatedMT5Executor:
 
     def pending_orders(self, symbol: str | None = None
                        ) -> list[PendingOrder]:
-        return [PendingOrder(**d) for d in
-                (self._call("executor.pending_orders",
-                           {"symbol": symbol}) or [])]
+        return [PendingOrder(**d) for d in self._wire_rows(
+            self._call("executor.pending_orders",
+                       {"symbol": symbol}), "pending_orders")]
 
     def cancel_pending(self, ticket: int) -> OrderResult:
         ticket_i = _integral(ticket)
@@ -719,8 +754,9 @@ class IsolatedMT5Executor:
                 False, message=f"cancel refused: ticket {ticket!r} "
                                f"is not a positive integer",
                 reason_code="order.invalid_request")
-        return OrderResult(**self._call(
-            "executor.cancel_pending", {"ticket": ticket_i}))
+        return self._wire_result(self._call(
+            "executor.cancel_pending", {"ticket": ticket_i}),
+            "cancel_pending")
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
@@ -737,15 +773,16 @@ class IsolatedMT5Executor:
                 message=f"modify_sl refused: sl {sl!r} / tp {tp!r} "
                         f"is not a finite positive price",
                 reason_code="order.invalid_stops")
-        return OrderResult(**self._call(
+        return self._wire_result(self._call(
             "executor.modify_sl",
             {"ticket": ticket_i, "sl": float(sl),
-             "tp": float(tp) if tp is not None else None}))
+             "tp": float(tp) if tp is not None else None}),
+            "modify_sl")
 
     def sl_constraints(self, symbol: str) -> dict | None:
         result = self._call("executor.sl_constraints",
                             {"symbol": symbol})
-        return None if result is None else dict(result)
+        return dict(result) if isinstance(result, dict) else None
 
     def close_position(self, ticket: int,
                        volume: float | None = None) -> OrderResult:
@@ -761,16 +798,18 @@ class IsolatedMT5Executor:
                 message=f"close volume {volume!r} is not a finite "
                         f"positive lot size",
                 reason_code="order.invalid_close_volume")
-        return OrderResult(**self._call(
+        return self._wire_result(self._call(
             "executor.close_position",
             {"ticket": ticket_i,
-             "volume": float(volume) if volume is not None else None}))
+             "volume": float(volume) if volume is not None else None}),
+            "close_position")
 
     def close_all(self, symbol: str | None = None
                   ) -> list[OrderResult]:
-        return [OrderResult(**d) for d in
-                (self._call("executor.close_all",
-                           {"symbol": symbol}) or [])]
+        return [self._wire_result(d, "close_all")
+                for d in self._wire_rows(
+                    self._call("executor.close_all",
+                               {"symbol": symbol}), "close_all")]
 
     def closing_deal(self, ticket: int) -> dict | None:
         ticket_i = _integral(ticket)
@@ -778,7 +817,7 @@ class IsolatedMT5Executor:
             return None
         result = self._call("executor.closing_deal",
                             {"ticket": ticket_i})
-        return None if result is None else dict(result)
+        return dict(result) if isinstance(result, dict) else None
 
 
 # -------------------------------------------------------------------- pair

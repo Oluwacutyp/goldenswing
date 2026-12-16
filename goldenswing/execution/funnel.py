@@ -248,8 +248,8 @@ def terminal_decision(decision: dict | None) -> dict | None:
     Observation-only in the Phase 1 sense: this normalizes the
     RECORD, never the trading decision itself.
     """
-    if not decision:
-        return decision
+    if not isinstance(decision, dict) or not decision:
+        return decision if isinstance(decision, dict) else None
     ores = decision.get("order_result")
     if ores in TERMINAL_ORDER_REFUSALS \
             and decision.get("result") != "refused":
@@ -275,13 +275,15 @@ def decision_bucket(decision: dict | None) -> str:
     (path.pullback_watch) — is a waiting state, not a rejection:
     it must never read as 'ineligible' again.
     """
-    dec = decision or {}
+    dec = decision if isinstance(decision, dict) else {}
     ores = dec.get("order_result")
-    if ores in ORDERED_RESULTS:
-        return "ordered"
+    # Exec5: refused+filled contradictory record bucketed
+    # ordered, refusal erased.  Refusal is terminal.
     if dec.get("result") == "refused" \
             or ores in TERMINAL_ORDER_REFUSALS:
         return "refused"
+    if ores in ORDERED_RESULTS:
+        return "ordered"
     if dec.get("result") in ("registered", "watch") \
             or dec.get("reason_code") in (
                 "path.setup_registered", "path.pullback_watch"):
@@ -507,8 +509,13 @@ def assessment_block(*, outcome: str,
     here invents a score or a read: every value is derived from
     the record's own evidence/decision blocks, or marked absent.
     """
-    ev = evidence or {}
-    dec = decision or {}
+    # Exec5: junk evidence/reason shapes crashed assessment.
+    ev = evidence if isinstance(evidence, dict) else {}
+    dec = decision if isinstance(decision, dict) else {}
+    if not isinstance(reason, str):
+        reason = ""
+    if not isinstance(reason_code, str):
+        reason_code = None
     bucket = decision_bucket(dec) if dec else None
     code = reason_code or dec.get("reason_code")
     # --- verdict, in the owner's vocabulary -------------------
@@ -549,7 +556,8 @@ def assessment_block(*, outcome: str,
     else:  # no_setup / exception / skipped shapes
         verdict = "no-setup"
     # --- plain-language reason --------------------------------
-    reason_text = (dec.get("reason") or reason or "").strip()
+    _rt = dec.get("reason")
+    reason_text = (_rt if isinstance(_rt, str) else reason).strip()
     if not reason_text:
         reason_text = {
             "signal": "setup qualified and the order was placed",
@@ -596,7 +604,9 @@ def assessment_block(*, outcome: str,
     groups = ev.get("evidence_groups")
     if isinstance(groups, dict):
         for gname, items in groups.items():
-            for text in items or []:
+            if not isinstance(items, (list, tuple)):
+                continue
+            for text in items:
                 group_of[str(text)] = str(gname)
     prov = ev.get("provenance") or {}
     src_ts = (prov.get("evaluated_bar_ts") or prov.get("touch_ts")
@@ -611,8 +621,10 @@ def assessment_block(*, outcome: str,
                  "evidence_group": group_of.get(str(t))}
                 for t in (texts or [])]
 
-    supporting = list(ev.get("supporting") or [])
-    contradictory = list(ev.get("contradictory") or [])
+    supporting = list(ev.get("supporting")) \
+        if isinstance(ev.get("supporting"), (list, tuple)) else []
+    contradictory = list(ev.get("contradictory")) \
+        if isinstance(ev.get("contradictory"), (list, tuple)) else []
     evidence_items = (_items(supporting, "supporting")
                       + _items(contradictory, "contradictory"))
     # --- competing scenarios ------------------------------------
@@ -629,10 +641,10 @@ def assessment_block(*, outcome: str,
         # detectors' snapshot — markers report THIS record's
         # reads, flipped truthfully from the pre-wiring facts.
         markers.update(_census_markers(census))
-    if not evidence:
+    if not ev:
         markers["evidence"] = ("absent — this evaluation produced "
                                "no evidence block")
-    elif not {k: v for k, v in evidence.items() if k != "census"}:
+    elif not {k: v for k, v in ev.items() if k != "census"}:
         # Census-wiring pass: a record whose evidence block is
         # ONLY the census snapshot still produced no ROUTE
         # evidence — this marker speaks about the route's own
@@ -810,6 +822,8 @@ def funnel_fold_record(by_playbook: dict, state: dict,
         # "no_code_recorded" key — visible, never silent.
         code = dec.get("reason_code") or rec.get("reason_code") \
             or "no_code_recorded"
+        if not isinstance(code, str):
+            code = "no_code_recorded"  # Exec5 unhashable crash
         by_code = slot["terminal_by_code"].setdefault(bucket, {})
         by_code[code] = by_code.get(code, 0) + 1
         # Analytical layer (two-layer verdict law): how many
@@ -820,6 +834,8 @@ def funnel_fold_record(by_playbook: dict, state: dict,
                 and av.get("verdict") == "qualified":
             slot["qualified"] += 1
         code = dec.get("reason_code")
+        if not isinstance(code, str):
+            code = None
         if decision_bucket(dec) == "refused" and code:
             slot["refusals_by_code"][code] = \
                 slot["refusals_by_code"].get(code, 0) + 1
@@ -833,7 +849,7 @@ def funnel_fold_record(by_playbook: dict, state: dict,
         if dec.get("execution_eligible") is True:
             slot["reached_execution"] += 1
         ores = dec.get("order_result")
-        if ores:
+        if isinstance(ores, str) and ores:
             slot["orders"][ores] = slot["orders"].get(ores, 0) + 1
 
 

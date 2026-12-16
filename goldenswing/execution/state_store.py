@@ -22,6 +22,7 @@ own durability contracts.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import pickle
@@ -95,6 +96,54 @@ class StateStore:
             safe = f"{safe or 'playbook'}-{digest}"
         return self.path / "playbooks" / f"{safe}.json"
 
+    # Exec5: pickle.load on a forged bars.pkl executed code.
+    # Pickles are HMAC-signed with a key OUTSIDE the store dir
+    # (sibling file); unsigned/legacy/forged = corrupt cold
+    # start, never loaded.
+    @property
+    def _key_path(self) -> Path:
+        return self.path.parent / (self.path.name + ".hmac-key")
+
+    def _sign_key(self, create: bool = False) -> bytes | None:
+        try:
+            if self._key_path.exists():
+                key = self._key_path.read_bytes()
+                return key if len(key) >= 16 else None
+            if not create:
+                return None
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            key = os.urandom(32)
+            fd = os.open(self._key_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+            return key
+        except OSError:
+            return None
+
+    def _signed_pickle_bytes(self, obj) -> bytes:
+        import io
+        buf = io.BytesIO()
+        pickle.dump(obj, buf, protocol=pickle.HIGHEST_PROTOCOL)
+        payload = buf.getvalue()
+        key = self._sign_key(create=True)
+        if key is None:
+            raise OSError("state store signing key unavailable")
+        sig = hmac.new(key, payload, hashlib.sha256).digest()
+        return b"GSSTATE1" + sig + payload
+
+    def _load_signed_pickle(self, path: Path):
+        raw = path.read_bytes()
+        key = self._sign_key()
+        if key is None or not raw.startswith(b"GSSTATE1") \
+                or len(raw) <= 8 + 32:
+            raise ValueError("unsigned state pickle refused")
+        sig, payload = raw[8:40], raw[40:]
+        expect = hmac.new(key, payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(sig, expect):
+            raise ValueError("state pickle signature mismatch")
+        return pickle.loads(payload)
+
     def _atomic_pickle(self, dest: Path, obj) -> None:
         """Pickle via a UNIQUE tmp in the same directory:
         the fixed ``bars.pkl.tmp`` name let two writers
@@ -106,8 +155,7 @@ class StateStore:
                                    dir=str(self.path))
         try:
             with os.fdopen(fd, "wb") as f:
-                pickle.dump(obj, f,
-                            protocol=pickle.HIGHEST_PROTOCOL)
+                f.write(self._signed_pickle_bytes(obj))
                 f.flush()
                 os.fsync(f.fileno())
             replace_with_retry(tmp, dest)
@@ -135,8 +183,7 @@ class StateStore:
         if not self._bars_path.exists():
             return None
         try:
-            with self._bars_path.open("rb") as f:
-                df = pickle.load(f)
+            df = self._load_signed_pickle(self._bars_path)
             if not isinstance(df, pd.DataFrame):
                 raise TypeError(
                     f"bar buffer is not a frame "
@@ -264,8 +311,7 @@ class StateStore:
         if not self._stack_path.exists():
             return None
         try:
-            with self._stack_path.open("rb") as f:
-                frames = pickle.load(f)
+            frames = self._load_signed_pickle(self._stack_path)
             if not isinstance(frames, dict):
                 raise TypeError("stack is not a frame map")
             out = {}
@@ -285,6 +331,27 @@ class StateStore:
     # ----------------------------------------------------------------- misc
     @_locked
     def clear(self) -> None:
-        """Wipe the store (fresh cold start)."""
+        """Wipe the store (fresh cold start).
+
+        Exec5: unguarded rmtree(self.path) deleted any dir it
+        was pointed at.  Only known store files are removed;
+        foreign files survive, and a dir with no store files
+        is untouched."""
         import shutil
-        shutil.rmtree(self.path, ignore_errors=True)
+        known = [self._bars_path, self._meta_path,
+                 self._paper_path, self._stack_path]
+        playbooks = self.path / "playbooks"
+        if not any(p.exists() for p in known) \
+                and not playbooks.exists():
+            return
+        for p in known:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if playbooks.is_dir():
+            shutil.rmtree(playbooks, ignore_errors=True)
+        try:
+            self.path.rmdir()  # only if now empty
+        except OSError:
+            pass

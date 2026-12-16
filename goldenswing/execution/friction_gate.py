@@ -54,6 +54,10 @@ FRICTION_REASON_CODE = "risk.friction"
 # A 0.001 entry with a 1e-6 spread passed the ratio test at
 # 0.01 — cost/risk arithmetic on numbers inside quote noise.
 _EPSILON_FLOOR = 1e-4
+# Exec5: post-init pass floor at the assessor's gold scale
+# (1e-5 of ~3700 = 0.037); forged spread 0.001/stop 0.01 passed.
+_PASS_FLOOR = 0.037
+_PASS_SPREAD_FLOOR = 0.01
 
 
 @dataclass(frozen=True)
@@ -92,8 +96,8 @@ class FrictionAssessment:
         # quote-precision junk, never a measured cost.
         ok = self.refused is False and spread is not None \
             and stop is not None and ratio is not None \
-            and spread >= _EPSILON_FLOOR \
-            and stop >= _EPSILON_FLOOR \
+            and spread >= _PASS_SPREAD_FLOOR \
+            and stop >= _PASS_FLOOR \
             and 0 < ratio <= FRICTION_RATIO_LIMIT \
             and abs(ratio - spread / stop) <= 1e-6 * max(1.0, ratio)
         if not ok:

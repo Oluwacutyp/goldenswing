@@ -246,6 +246,33 @@ class EntryGate:
             self._max_seen = now
         return self._max_seen
 
+    def _future_poison(self, now: float) -> bool:
+        # Exec5: one far-future check (future tick / miscalibrated
+        # server offset) advanced _max_seen forever, refunding
+        # cap/cooldown/dedup for all real-time entries.  A clock
+        # read beyond the injected wall clock + skew (broker
+        # server offsets are hours, never days) is bad_clock and
+        # must not advance monotonic state.
+        try:
+            wall = self._clock()
+        except Exception:  # noqa: BLE001 - junk injected clock
+            return False
+        return _valid_now(wall) and now > wall + 48 * 3600
+
+    def _record_now(self, now) -> float:
+        # Exec5: record_open/close with a NaN clock silently
+        # dropped the placement/loss — same trigger re-fired.
+        # Fall back to last seen / wall clock so the record lands.
+        if _valid_now(now) and not self._future_poison(now):
+            return self._effective_now(now)
+        if self._max_seen is not None:
+            return self._max_seen
+        try:
+            wall = self._clock()
+        except Exception:  # noqa: BLE001
+            wall = None
+        return self._effective_now(wall) if _valid_now(wall) else 0.0
+
     # ------------------------------------------------------------ check
     def check_new_entry(self, now: float, fingerprint: str, *,
                         setup_key: str = "",
@@ -267,7 +294,7 @@ class EntryGate:
         re-firing — a NEW trigger at the same levels is a re-form
         (a second trade), never a duplicate, so the dedup never
         vetoes a revalidation claim (survey finding 1.9)."""
-        if not _valid_now(now):
+        if not _valid_now(now) or self._future_poison(now):
             return False, "bad_clock"
         now = self._effective_now(now)
         # Re-sanitize at use: config mutated after construction
@@ -322,9 +349,7 @@ class EntryGate:
     # ----------------------------------------------------------- record
     def record_open(self, now: float, fingerprint: str, *,
                     trigger_key: str = "") -> None:
-        if not _valid_now(now):
-            return
-        now = self._effective_now(now)
+        now = self._record_now(now)
         self.cfg = _sanitize_config(self.cfg)
         day = _trading_day_key(now)
         hour = datetime.fromtimestamp(
@@ -338,9 +363,7 @@ class EntryGate:
     def record_close(self, now: float, won: bool, *,
                      setup_key: str = "",
                      trigger_key: str = "") -> None:
-        if not _valid_now(now):
-            return
-        now = self._effective_now(now)
+        now = self._record_now(now)
         self._last_close_at = now
         # won is True ONLY: won="false"/NaN/1 read truthy and
         # took the win cooldown (0s) after a loss — immediate
@@ -399,7 +422,7 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
             return "invalid"  # numeric magnitude: pinned shape
         except Exception:  # noqa: BLE001 - hostile __float__
             return f"invalid:{type(v).__name__}"
-        return f"{f:.2f}" if math.isfinite(f) \
+        return f"{f:.3f}" if math.isfinite(f) \
             and 1e-4 <= f <= 1e7 else "invalid"
 
     def _pair(entry_v, inv_v) -> tuple[str, str]:
@@ -414,7 +437,7 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
         except Exception:  # noqa: BLE001 - hostile __float__
             return e_lvl, i_lvl
         if e_lvl != "invalid" and i_lvl != "invalid" \
-                and e_f != i_f and f"{e_f:.2f}" == f"{i_f:.2f}":
+                and e_f != i_f and f"{e_f:.3f}" == f"{i_f:.3f}":
             return repr(e_f), repr(i_f)
         return e_lvl, i_lvl
     # Exact int direction (size4c: a hostile __eq__ raised on

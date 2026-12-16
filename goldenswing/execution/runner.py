@@ -2460,23 +2460,47 @@ class _LiveManager:
                     ticket=ticket, alert_id=pos.alert_id)
                 continue
             prev_stop = pos.active_stop
+            prev_trail = getattr(pos, "trail_level", None)
             for ev in self.stepper.step(pos, bar, bar_index):
                 if ev.kind == "partial":
                     res = self.mt5.close_position(ticket, ev.volume)
+                    # Exec5: failed close banked/applied/notified
+                    # as done — position still open, now unmanaged
+                    # in the book.  Gate on exact ok; filled
+                    # volume is what books (DONE_PARTIAL).
+                    if getattr(res, "ok", None) is not True:
+                        pos.partial_done = False
+                        self.runner.journal.log_note(
+                            "partial close FAILED — nothing banked, "
+                            "tracking kept for retry",
+                            ticket=ticket,
+                            reason_code=getattr(res, "reason_code", None))
+                        continue
+                    filled = res.volume if 0 < res.volume <= ev.volume \
+                        else ev.volume
                     fill = res.price if res.price > 0 else (ev.level or 0.0)
                     spec = self.runner.spec
                     pnl = pos.direction * (fill - pos.entry_price) \
-                        / spec.tick_size * spec.tick_value * ev.volume
+                        / spec.tick_size * spec.tick_value * filled
                     self._banked[ticket] = self._banked.get(ticket, 0.0) \
                         + pnl
+                    ev.volume = filled
                     self.stepper.apply(pos, ev)
                     self._notify(
                         "on_partial", ticket=ticket,
                         direction=pos.direction, fill_price=fill,
-                        volume_closed=ev.volume, pnl_money=pnl,
+                        volume_closed=filled, pnl_money=pnl,
                         instrument=pos.symbol)
                 else:
                     res = self.mt5.close_position(ticket)
+                    if getattr(res, "ok", None) is not True:
+                        pos.closed = False
+                        self.runner.journal.log_note(
+                            "full close FAILED — tracking kept, "
+                            "nothing journaled as closed",
+                            ticket=ticket,
+                            reason_code=getattr(res, "reason_code", None))
+                        break
                     self._journal_close(pos, ev, res, bar)
                     self._last_trail_r.pop(ticket, None)
                     del self.tracked[ticket]
@@ -2484,8 +2508,23 @@ class _LiveManager:
             else:
                 if ticket in self.tracked and pos.active_stop != prev_stop \
                         and not pos.closed:
-                    self.mt5.modify_sl(ticket, pos.active_stop)
-                    self._notify_stop_move(pos, prev_stop)
+                    res = self.mt5.modify_sl(ticket, pos.active_stop)
+                    if getattr(res, "ok", None) is True:
+                        self._notify_stop_move(pos, prev_stop)
+                    else:
+                        # Dead modify narrated as breakeven/trail;
+                        # restore prior trail so next bar retries.
+                        try:
+                            pos.trail_level = prev_trail
+                        except Exception:  # noqa: BLE001, S110
+                            pass
+                        try:
+                            pos.active_stop = prev_stop
+                        except Exception:  # noqa: BLE001, S110 property
+                            pass
+                        self.runner.journal.log_note(
+                            "modify_sl FAILED — stop not moved",
+                            ticket=ticket)
 
     def _notify_stop_move(self, pos, prev_stop: float) -> None:
         """Narrate stop moves: breakeven crosses always, trail locks when

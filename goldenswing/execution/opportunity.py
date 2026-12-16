@@ -638,10 +638,37 @@ def evaluate_counterfactual(*, direction: int, entry: float,
     level exists (a reference claim): touches are recorded
     but R is None, never invented.
     """
-    d = 1 if int(direction) >= 0 else -1
-    entry_f = float(entry)
-    stop_f = float(stop) if stop is not None else None
-    tgts = [float(t) for t in (targets or [])]
+    # Exec5: direction=0 read long, wrong-side target banked
+    # negative-R "win", NaN bars / negative spread fabricated
+    # net>gross, non-dict bars raised.  Junk = unresolved.
+    if type(direction) is not int or direction not in (1, -1):
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="direction is not +1/-1")
+    d = direction
+    entry_f = _price(entry)
+    stop_f = _price(stop) if stop is not None else None
+    if entry_f is None or (stop is not None and stop_f is None):
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="entry/stop not a price")
+    if stop_f is not None and (entry_f - stop_f) * d <= 0:
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="stop wrong side of entry")
+    tgts = []
+    if targets is not None and not isinstance(targets, (list, tuple)):
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="targets not a list")
+    for t in (targets or []):
+        tf = _price(t)
+        if tf is None or (tf - entry_f) * d <= 0:
+            return Counterfactual(
+                outcome=CF_UNRESOLVED,
+                note="target wrong side / not a price")
+        tgts.append(tf)
+    _spread = _finite(spread_points)
+    if _spread is None or _spread < 0:
+        return Counterfactual(outcome=CF_UNRESOLVED,
+                              note="spread not measurable")
+    spread_points = _spread
     tp1 = tgts[0] if tgts else None
     tp2 = tgts[1] if len(tgts) > 1 else None
     risk = abs(entry_f - stop_f) if stop_f is not None else None
@@ -653,6 +680,8 @@ def evaluate_counterfactual(*, direction: int, entry: float,
 
     usable = []
     for bar in bars or []:
+        if not isinstance(bar, dict):
+            continue
         ts = _bar_ts(bar)
         if ts is None:
             continue
@@ -662,16 +691,16 @@ def evaluate_counterfactual(*, direction: int, entry: float,
         # the miss are skipped.
         if missed_at is not None and ts < missed_at:
             continue
-        try:
-            usable.append({
-                "ts": ts,
-                "high": float(bar["high"]),
-                "low": float(bar["low"]),
-                "close": float(bar["close"]),
-            })
-        except (KeyError, TypeError, ValueError):
-            continue
-    usable = usable[: int(horizon_bars)]
+        _h = _price(bar.get("high"))
+        _l = _price(bar.get("low"))
+        _c = _price(bar.get("close"))
+        if _h is None or _l is None or _c is None or _h < _l:
+            continue  # corrupt bar is absent, never a touch
+        usable.append({"ts": ts, "high": _h, "low": _l,
+                       "close": _c})
+    _hor = horizon_bars if type(horizon_bars) is int \
+        and horizon_bars > 0 else MISS_HORIZON_BARS
+    usable = usable[:_hor]
     if not usable:
         return Counterfactual(
             outcome=CF_UNRESOLVED,
@@ -1085,6 +1114,15 @@ class MissedTracker:
             and targets_ok and _name(reason_code) is not None \
             and (missed_at is None
                  or isinstance(missed_at, datetime))
+        # Exec5: wrong-side invalidation/targets stored open
+        # (record_refusal already refused these shapes).
+        # A single wrong-side leg is the recorded fact of a
+        # wrong-sided expiry; both legs wrong is incoherent.
+        if valid and inv_f is not None \
+                and (entry_f - inv_f) * d <= 0 \
+                and targets_f and all(
+                    (t - entry_f) * d <= 0 for t in targets_f):
+            valid = False
         miss = MissedOpportunity(
             key=k or "invalid",
             playbook=_name(playbook) or "invalid", direction=d,
@@ -1134,6 +1172,8 @@ class MissedTracker:
         miss = self._missed.get(k) if k is not None else None
         if miss is None:
             return None
+        if miss.state == "resolved":
+            return miss  # Exec5: resolved is terminal
         cf = evaluate_counterfactual(
             direction=miss.direction, entry=miss.entry_ref,
             stop=miss.invalidation, targets=miss.targets,

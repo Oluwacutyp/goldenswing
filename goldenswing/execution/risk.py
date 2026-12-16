@@ -808,6 +808,13 @@ class RiskGuards:
         ratio = max(anchor, current) / min(anchor, current)
         if ratio < 100.0:
             return False
+        # Exec5: a SANE anchor (10000) with balance collapsing
+        # to 90 is a real 99% collapse, not a bogus read —
+        # re-anchoring erased the sole drawdown halt.  Only an
+        # anchor outside sane account magnitude (cent / trillion
+        # first reads, exec3 shapes) is the broken read.
+        if 1.0 <= float(anchor) <= 1e9:
+            return False
         if st["halted"] or st.get("trades_today") \
                 or st.get("day_pnl_unknown") \
                 or st.get("day_realized"):

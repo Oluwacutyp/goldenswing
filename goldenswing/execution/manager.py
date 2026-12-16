@@ -219,9 +219,11 @@ class ExitStepper:
         ebar = _integral(entry_bar)
         if ebar is not None and ebar < 0:
             ebar = None
-        if tkt is None or d is None or fill is None \
-                or stop_loss is None or volume is None \
-                or not isinstance(symbol, str) or not symbol.strip():
+        if tkt is None or tkt <= 0 or d is None or fill is None \
+                or fill > 1e7 or stop_loss is None or stop_loss > 1e7 \
+                or volume is None or volume > 100.0 or ebar is None \
+                or not isinstance(symbol, str) or not symbol.strip() \
+                or not any(c.isascii() and c.isalnum() for c in symbol):
             return self._degenerate(tkt, symbol, d, ebar)
         atr = _pos_fin(getattr(request, "atr", None)) or 0.0
         buffer = _cfg_num(ex, "stop_buffer_atr", 0.0, lo=0.0) * atr
@@ -276,17 +278,26 @@ class ExitStepper:
         orig = _pos_fin(getattr(pos, "orig_volume", None))
         invalidation = _pos_fin(getattr(pos, "invalidation", None))
         stop0 = _pos_fin(getattr(pos, "stop0", None))
-        if getattr(pos, "closed", True) or d is None \
+        if getattr(pos, "closed", True) is True or d is None \
                 or None in (risk, entry, volume, orig, invalidation,
                             stop0):
             return []
+        # Exec5 coherence: closed="false" (truthy) left the
+        # position unmanaged; a wrong-side stop0 emitted a
+        # fabricated-profit close; volume>orig dispatched
+        # oversize.  Junk closed reads open, incoherent stop
+        # refuses the step, volume caps at orig.
+        pos.closed = False
+        if (entry - stop0) * d <= 0 or entry > 1e7 or stop0 > 1e7:
+            return []
+        volume = min(volume, orig)
         if not isinstance(bar, dict):
             return []
         o = _pos_fin(bar.get("open"))
         h = _pos_fin(bar.get("high"))
         l = _pos_fin(bar.get("low"))
         c = _pos_fin(bar.get("close"))
-        if None in (o, h, l, c) or h < l:
+        if None in (o, h, l, c) or h < l or max(o, h, l, c) > 1e7:
             # Corrupt bar = absent: no stop/partial/trail read and
             # it does not count toward the horizon.
             return []
@@ -338,9 +349,17 @@ class ExitStepper:
                     # what the partial left, never the pre-
                     # partial volume a second time.
                     remaining = max(0.0, volume - vol)
-                    events.append(ExitEvent(
-                        "partial", "partial", vol,
-                        pos.partial_price, pos.wicked_inv))
+                    if remaining <= 0:
+                        # Exec5: full-size partial is a close —
+                        # volume 0 / closed False stepped [] forever.
+                        pos.closed = True
+                        events.append(ExitEvent(
+                            "close", "partial", vol,
+                            pos.partial_price, pos.wicked_inv))
+                    else:
+                        events.append(ExitEvent(
+                            "partial", "partial", vol,
+                            pos.partial_price, pos.wicked_inv))
         # 3. trailing update from THIS bar's excursion (active next bar)
         fav = h if d == 1 else l
         excursion = _fin(d * (fav - entry) / risk)
@@ -376,6 +395,19 @@ class ExitStepper:
     def apply(pos: TrackedPosition, event: ExitEvent) -> None:
         """Reduce the tracked volume after an event was executed."""
         kind = getattr(event, "kind", None)
+        # Exec5 idempotency: same event object applied twice
+        # drained volume twice.
+        seen = getattr(pos, "_applied_event_ids", None)
+        if seen is None:
+            seen = set()
+            try:
+                pos._applied_event_ids = seen
+            except Exception:  # noqa: BLE001
+                seen = None
+        if seen is not None:
+            if id(event) in seen:
+                return
+            seen.add(id(event))
         if kind == "partial":
             vol = _pos_fin(getattr(event, "volume", None))
             current = _pos_fin(getattr(pos, "volume", None))
@@ -384,3 +416,4 @@ class ExitStepper:
             pos.volume = max(0.0, current - min(vol, current))
         elif kind == "close":
             pos.volume = 0.0
+            pos.closed = True

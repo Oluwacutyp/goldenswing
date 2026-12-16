@@ -14632,6 +14632,17 @@ class MT5Runner:
             if isinstance(getattr(self, "_position_ctx", None), dict) else {}
         if getattr(pos, "no_partial", False) or _ctx.get("manual_adopted"):
             return False
+        # Exec5: frac<0 fell into sub-minimum branch and closed
+        # the WHOLE position; junk frac/volume likewise.
+        _frac = _finite_float(frac)
+        _pvol = _finite_float(getattr(pos, "volume", None))
+        if _frac is None or not 0 < _frac <= 1 or _pvol is None \
+                or _pvol <= 0:
+            self.journal.log_note(
+                f"mt5 {reason}: partial REFUSED ticket {ticket} "
+                f"frac={frac!r} volume={getattr(pos, 'volume', None)!r}")
+            return False
+        frac = _frac
         try:
             spec = self.executor.symbol_spec(self.cfg.symbol)
             step = float(getattr(spec, "volume_step", 0.01) or 0.01)
@@ -14647,6 +14658,23 @@ class MT5Runner:
                 self._journal_close_failure(
                     int(ticket), reason, res)
                 return False
+            # Exec5 DONE_PARTIAL: filled < held is not a full
+            # close — book the filled leg, keep tracking.
+            _filled = _finite_float(getattr(res, "volume", None))
+            if _filled is not None and 0 < _filled \
+                    < float(pos.volume) - 1e-9:
+                leg = self._book_partial_leg(
+                    ticket, pos, volume=_filled,
+                    price=float(price), entry=pos.entry_price,
+                    stop=pos.stop0)
+                self.tick_manager.book_external_partial(
+                    int(ticket), _filled)
+                self._log_management(
+                    ticket, pos, reason,
+                    f"mt5 {reason}: ticket {ticket} full-close "
+                    f"filled only {_filled:.2f} lots — remainder "
+                    "still open, booked as partial leg")
+                return True
             self._log_management(
                 ticket, pos, reason,
                 f"mt5 {reason}: ticket {ticket} closing in full "
@@ -14661,6 +14689,10 @@ class MT5Runner:
                 f"mt5 {reason}: partial close FAILED for ticket "
                 f"{ticket} ({res.message})")
             return False
+        # Exec5 DONE_PARTIAL: book filled volume, not requested.
+        _filled = _finite_float(getattr(res, "volume", None))
+        if _filled is not None and 0 < _filled < vol:
+            vol = _filled
         # PNL-PARTIAL: book the leg now (base entry — management
         # trims are position-level, consistent with the remainder
         # convention in _record_close), then reduce the volume.
@@ -24929,19 +24961,36 @@ class MT5Runner:
         """Apply one parsed /set change (from mt5_config.parse_set):
         validate already happened — this applies + persists +
         journals.  Returns (ok, message)."""
+        # Exec5: unvalidated change dicts applied live
+        # (max_layers=99 stuck, "false" turned filter ON) via
+        # staged-confirm seam bypassing parse_set.  Re-validate
+        # at apply time with parse_set's own bounds.
+        if not isinstance(change, dict):
+            return False, "config change is not a dict — not applied"
         field = change.get("field")
         value = change.get("value")
         if field == "max_layers":
-            self.cfg.layer_max_layers = int(value)
+            if type(value) is not int or not 0 <= value <= 3:
+                return False, "max_layers out of range (0-3) — not applied"
+            self.cfg.layer_max_layers = value
         elif field == "manipulation_filter":
-            self.cfg.manipulation_filter = bool(value)
+            if type(value) is not bool:
+                return False, "manipulation_filter takes on/off — not applied"
+            self.cfg.manipulation_filter = value
         elif field == "pending_expiry_bars":
-            self.cfg.pending_expiry_bars = int(value)
+            return False, "pending_expiry_bars is retired — not applied"
         elif field == "monthly_target":
+            if value is not None and (
+                    _finite_float(value) is None
+                    or not 0 < float(value) <= 1e12):
+                return False, "monthly_target invalid — not applied"
             self.cfg.monthly_target = (
                 None if value is None else float(value))
         elif field == "playbook":
             name = change.get("name")
+            if not isinstance(name, str) or not name.strip() \
+                    or type(value) is not bool:
+                return False, "playbook change invalid — not applied"
             disabled = set(self.cfg.disabled_playbooks or ())
             if value:
                 disabled.discard(name)
@@ -26069,6 +26118,40 @@ class MT5Runner:
                     False,
                     message="runner paused at broker send",
                     reason_code="path.paused")
+            # Exec5: demo gate was startup-only on the feed
+            # account — account switched to real mid-run (or
+            # executor terminal != feed) still placed orders.
+            # Re-check any source that reports trade_mode.
+            if getattr(self.cfg, "allow_live", None) is not True:
+                _modes = []
+                _feed = getattr(self, "feed", None)
+                if _feed is not None and callable(
+                        getattr(_feed, "account_state", None)):
+                    try:
+                        _acct = _feed.account_state()
+                    except Exception:  # noqa: BLE001 unreadable
+                        _acct = None
+                    if isinstance(_acct, dict) and \
+                            "trade_mode" in _acct:
+                        _modes.append(_acct.get("trade_mode"))
+                if callable(getattr(executor, "account_state", None)):
+                    try:
+                        _estate = executor.account_state()
+                    except Exception:  # noqa: BLE001
+                        _estate = None
+                    _emode = (_estate.get("trade_mode")
+                              if isinstance(_estate, dict)
+                              else getattr(_estate, "trade_mode", None))
+                    if _emode is not None:
+                        _modes.append(_emode)
+                if any(type(m) is not int or m != TRADE_MODE_DEMO
+                       for m in _modes):
+                    return OrderResult(
+                        False,
+                        message="demo gate re-check at broker "
+                                f"send: trade_mode={_modes!r} "
+                                "not proven demo — refused",
+                        reason_code="path.demo_gate")
             try:
                 return executor.place_order(request)
             except NativeCallKilled as exc:
@@ -28427,6 +28510,14 @@ class MT5Runner:
                 or direction not in (1, -1):
             direction = 0
         ref = self._valid_level(price)
+        # Exec5: reconcile retry priced foreign positions off
+        # the GOLD price (EURUSD SL ~2000 = naked).  Foreign
+        # symbol / wild scale vs entry: anchor on entry.
+        if ref is not None and entry is not None and (
+                str(getattr(pos, "symbol", "")) != str(
+                    getattr(self.cfg, "symbol", ""))
+                or not 0.2 <= ref / entry <= 5.0):
+            ref = entry
         if entry is None or direction not in (1, -1):
             self.journal.log_note(
                 f"mt5 {source}: protect REFUSED ticket {ticket}: "

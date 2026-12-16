@@ -407,12 +407,24 @@ class LedgerFold:
         self._seen_close_keys.update(keys)
         # Attribution is consumed: the open is closed, a
         # later open reusing the id starts a new trade.
+        # Exec5: ticket-only close was unattributed and did
+        # not consume the alert identity — same trade closed
+        # again by alert_id (double count).
         op = (self._opens_by_alert.pop(alert_key, None)
               if alert_key is not None else None)
-        if ticket_key is not None:
+        if op is None and ticket_key is not None:
+            op = self._opens_by_ticket.pop(ticket_key, None)
+        elif ticket_key is not None:
             self._opens_by_ticket.pop(ticket_key, None)
-        if op is not None and _ticket(op.get("ticket")) is not None:
-            self._opens_by_ticket.pop(op["ticket"], None)
+        if op is not None:
+            _oa = _identity(op.get("alert_id"))
+            _ot = _ticket(op.get("ticket"))
+            if _oa is not None:
+                self._opens_by_alert.pop(_oa, None)
+                self._seen_close_keys.add(("alert", _oa))
+            if _ot is not None:
+                self._opens_by_ticket.pop(_ot, None)
+                self._seen_close_keys.add(("ticket", _ot))
         self._close_one(
             name=(op.get("playbook") if op is not None else None),
             reason=rec.get("reason"),
@@ -602,9 +614,15 @@ def render_lines(ledger: dict) -> list[str]:
                "accepted", "rejected", "submitted", "filled",
                "managed", "closed", "fully_graded")}
     total_r = totals_in.get("total_r")
-    totals["total_r"] = (float(total_r) if isinstance(
-        total_r, (int, float)) and not isinstance(total_r, bool)
-        and math.isfinite(float(total_r)) else 0.0)
+    try:
+        _tr = float(total_r) if isinstance(
+            total_r, (int, float)) \
+            and not isinstance(total_r, bool) else None
+    except (OverflowError, ValueError):
+        _tr = None  # Exec5: 10**400 raised in render
+    totals["total_r"] = (_tr if _tr is not None
+                         and math.isfinite(_tr)
+                         and abs(_tr) <= 1e6 else 0.0)
     by_route = ledger.get("by_route")
     by_route = by_route if isinstance(by_route, dict) else {}
     not_called = ledger.get("not_called")

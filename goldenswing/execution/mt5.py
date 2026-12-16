@@ -188,9 +188,18 @@ def safe_order_comment(raw) -> str:
     cleaned = cleaned.strip("_") or "GS"
     if cleaned.startswith("GS_MT5_"):
         cleaned = "GS_" + cleaned[len("GS_MT5_"):]
-    if len(cleaned) <= _COMMENT_MAX:
-        return cleaned
+    # Exec5 identity alias: 'GS:a-b' and 'GS:a_b' both cleaned
+    # to GS_a_b — reconcile read both back as one alert.  When
+    # cleaning changed anything beyond the GS: separator, a
+    # hash of the raw identity keeps distinct ids distinct.
     import hashlib
+    lossy = cleaned != raw.replace("GS:", "GS_", 1)
+    if len(cleaned) <= _COMMENT_MAX and not lossy:
+        return cleaned
+    if lossy and len(cleaned) <= _COMMENT_MAX - 7:
+        digest = hashlib.sha1(
+            raw.encode("utf-8", "replace")).hexdigest()
+        return f"{cleaned}_{digest[:6]}" 
     digest = hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
     return f"{cleaned[:17].rstrip('_')}_{digest[:6]}"
 
@@ -1127,7 +1136,8 @@ class MT5Executor(Executor):
             connected=getattr(term, "connected", False) is True
             if term else False,
             login=_ticket_of(getattr(info, "login", None)),
-            leverage=leverage)
+            leverage=leverage,
+            trade_mode=_exact_int(getattr(info, "trade_mode", None)))
 
     def _position_rows(self, symbol: str | None = None,
                        ticket: int | None = None) -> list:
@@ -2388,7 +2398,15 @@ class MT5Executor(Executor):
         if not deals:
             return None
         outs = []
+        _seen_deals = set()
         for d in deals:
+            # Exec5: duplicate OUT rows (same deal ticket)
+            # double-counted profit / skewed weighted price.
+            _dt = _exact_int(getattr(d, "ticket", None))
+            if _dt is not None:
+                if _dt in _seen_deals:
+                    continue
+                _seen_deals.add(_dt)
             if _exact_int(getattr(d, "entry", None)) not in (1, 2, 3):
                 continue
             when = _exact_int(getattr(d, "time", None))

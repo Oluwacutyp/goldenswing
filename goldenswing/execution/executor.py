@@ -187,6 +187,7 @@ def _validate_order_request(request) -> OrderResult | None:
             reason_code="order.invalid_stops")
     _sym = getattr(request, "symbol", None)
     if not isinstance(_sym, str) or not 1 <= len(_sym) <= 32 \
+            or not any(c.isascii() and c.isalnum() for c in _sym) \
             or any(not (c.isascii() and c.isalnum())
                    and c not in "._-" for c in _sym):
         # size4c: "XAU USDm\n;DROP" and a 5000-char symbol passed
@@ -371,6 +372,26 @@ class OrderResult:
     # snapshot the backstop judged the pending against — the
     # assessment needs both sides to show WHY it was refused).
 
+    def __post_init__(self):
+        # Exec5 forged result: ok="false"/1 read truthy-success
+        # at every `if not res.ok` consumer.  ok is True only;
+        # ticket positive-or-None; price/volume finite-or-0.
+        self.ok = self.ok is True
+        t = _integral(self.ticket)
+        self.ticket = t if t is not None and t > 0 else None
+        for name in ("price", "volume"):
+            v = _num(getattr(self, name))
+            setattr(self, name, v if v is not None and v >= 0 else 0.0)
+        rc = _integral(self.retcode)
+        self.retcode = rc
+        if not isinstance(self.message, str):
+            self.message = ""
+        if not isinstance(self.reason_code, (str, type(None))):
+            self.reason_code = None
+        for name in ("bid", "ask"):
+            v = _num(getattr(self, name))
+            setattr(self, name, v if v is not None and v > 0 else None)
+
 
 @dataclass
 class Position:
@@ -426,6 +447,9 @@ class AccountState:
     # to margin math (owner refinement 2026-12-07: the 1:2000
     # assumption is journaled live instead of assumed).
     leverage: float | None = None
+    # Exec5: executor-side trade_mode for the order-boundary
+    # demo re-check (feed/executor terminals can differ).
+    trade_mode: int | None = None
 
 
 class Executor(ABC):
