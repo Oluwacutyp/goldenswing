@@ -40,7 +40,7 @@ def _req(**kw):
 
 # ---------------------------------------------------------- 125 sweep
 def test_all_129_playbook_shapes_place_strict():
-    assert len(PLAYBOOK_NAMES) == 133
+    assert len(PLAYBOOK_NAMES) == 139
     shapes = 0
     for name in PLAYBOOK_NAMES:
         for direction in (1, -1):

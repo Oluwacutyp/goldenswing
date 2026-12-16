@@ -75,7 +75,7 @@ from .base import Candidate, EngineContext, Playbook, sound_ohlc_frame, sound_sp
 from .inversion import InversionPlaybook
 from .macd_momentum import MacdMomentumPlaybook
 from .market_maker import gen_triggers
-from .owner_method import Trigger, bos_events, simulate, swings
+from .owner_method import Trigger, bos_events, bos_events_levels, simulate, swings
 from .owner_shape import SLEEVE_BASE_SCORE, OwnerShapePlaybook, floor_legs
 from .qm_m5 import QMM5Playbook
 from .strategy_breadth import ichimoku_trades
@@ -237,6 +237,11 @@ def _prep_frame(tf, df):
 def _prep_bos(f: _F):
     return _cached(("bos", _frame_key(f.tf, f.df)),
                    lambda: bos_events(f.df))
+
+
+def _prep_bos_levels(f: _F):
+    return _cached(("bos_levels", _frame_key(f.tf, f.df)),
+                   lambda: bos_events_levels(f.df))
 
 
 def _frame_sound(f) -> bool:
@@ -801,7 +806,10 @@ class _HierarchyBase(Playbook):
     base_tf = ""
     base_route = ""
     bias_kind = "ema"       # ema | ha | ema_counter
-    trigger_kind = "m1_bos"  # m1_bos | ha_m5
+    # m1_bos | m5_bos | ha_m5 | setup_close | m1_bos_close
+    # (M1 native scan, entry at the BOS bar close) |
+    # m1_bos_retest (resting limit at the broken swing level)
+    trigger_kind = "m1_bos"
     _scan_tf: ClassVar[str] = "M5"
     # live scan windows (tail); measurement subclasses widen
     _scan_tail: ClassVar[dict] = {"M1": 30000, "M15": 4000,
@@ -980,12 +988,25 @@ class _HierarchyBase(Playbook):
         return True
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
-        m5df = _norm(ctx.df)
-        if m5df is None or len(m5df) < 320:
+        # Entry-approach lane: m1_bos_close scans on the M1
+        # clock (native_tf M1, dispatched on every M1 close)
+        # and enters at the BOS bar's own close; every other
+        # trigger kind scans M5 as before.
+        scan_tf = "M1" if self.trigger_kind == "m1_bos_close" \
+            else "M5"
+        scandf = _norm(ctx.df)
+        if scandf is None or len(scandf) < 320:
             return []
-        need = {"M5": m5df, "H1": self._fr.get("H1"),
+        self._entry_stats = {"triggered": 0, "filled": 0}
+        need = {"M5": scandf if scan_tf == "M5"
+                else self._fr.get("M5"),
+                "H1": self._fr.get("H1"),
                 "H4": self._fr.get("H4"), "D1": self._fr.get("D1"),
-                "M15": self._fr.get("M15"), "M1": self._fr.get("M1")}
+                "M15": self._fr.get("M15"),
+                "M1": scandf if scan_tf == "M1"
+                else self._fr.get("M1")}
+        if need["M5"] is None:
+            return []  # M5 ATR/geometry basis, never guessed
         if (self.shape in ("cisd", "cloud", "fib", "ifvg", "bpr",
                            "eqraid", "divergence", "stochrsi")
                 or self.shape.startswith("ind:")) \
@@ -1001,7 +1022,9 @@ class _HierarchyBase(Playbook):
             return []
         if self.shape == "cloud" and need["H1"] is None:
             return []
-        if self.trigger_kind == "m1_bos" and need["M1"] is None:
+        if self.trigger_kind in ("m1_bos", "m1_bos_close",
+                                 "m1_bos_retest") \
+                and need["M1"] is None:
             return []
         if need["H4"] is None or need["D1"] is None:
             return []
@@ -1019,7 +1042,7 @@ class _HierarchyBase(Playbook):
         for tf, df in need.items():
             if df is None:
                 continue
-            if tf in tail and len(df) > tail[tf]:
+            if tf in tail and tf != scan_tf and len(df) > tail[tf]:
                 df = df.iloc[-tail[tf]:].reset_index(drop=True)
             fr[tf] = _prep_frame(tf, df)
         m5 = fr["M5"]
@@ -1030,6 +1053,9 @@ class _HierarchyBase(Playbook):
             if self.trigger_kind == "m5_bos" else []
         bos5_t = np.array([m5.end[i] for i, _ in bos5]) \
             if bos5 else np.array([], dtype="datetime64[ns]")
+        bos1_lv = _prep_bos_levels(fr["M1"]) \
+            if self.trigger_kind == "m1_bos_retest" \
+            and "M1" in fr else []
         ha_o, ha_h, ha_l, ha_c = m5.ha
 
         def trigger(t, d, stop):
@@ -1039,7 +1065,7 @@ class _HierarchyBase(Playbook):
                 # M5 close at/after the setup close (fresh HTF
                 # level rejection is its own trigger).
                 i = int(np.searchsorted(m5.end, t, side="left"))
-                return (i, float(m5.c[i])) \
+                return (i, float(m5.c[i]), None) \
                     if i < len(m5.c) else None
             if self.trigger_kind == "ha_m5":
                 a = int(np.searchsorted(m5.end, t, side="right"))
@@ -1057,8 +1083,84 @@ class _HierarchyBase(Playbook):
                     opp = (ha_h[k] - max(ha_o[k], ha_c[k])) if d > 0 \
                         else (min(ha_o[k], ha_c[k]) - ha_l[k])
                     if opp <= 0.25 * rng:
-                        return k, float(m5.c[k])
+                        return k, float(m5.c[k]), None
                 return None
+            if self.trigger_kind in ("m1_bos_close",
+                                     "m1_bos_retest"):
+                # Same sequenced trigger (first M1 BOS after
+                # the setup within 4h, opposite BOS first
+                # kills); only the ENTRY differs.
+                m1 = fr["M1"]
+                j = int(np.searchsorted(bos1_t, t, side="right"))
+                trig = None
+                while j < len(bos1) and bos1_t[j] <= deadline:
+                    if bos1[j][1] != d:
+                        return None
+                    trig = bos1[j][0]
+                    break
+                if trig is None:
+                    return None
+                self._entry_stats["triggered"] += 1
+                if self.trigger_kind == "m1_bos_close":
+                    # Entry at the BOS bar's own close, on the
+                    # M1 scan clock.  A close beyond the stop
+                    # between setup and BOS kills, same as the
+                    # M5-close form's segment check.
+                    a = int(np.searchsorted(m1.end, t,
+                                            side="right"))
+                    seg = m1.c[a:trig]
+                    if len(seg) and ((seg - stop) * d <= 0).any():
+                        return None
+                    self._entry_stats["filled"] += 1
+                    return trig, float(m1.c[trig]), \
+                        (m1.df, trig, _TIMEOUT * 5,
+                         float(m1.c[trig]))
+                # Retest limit at the broken swing level.  The
+                # limit can only exist from the first M5 close
+                # at/after the BOS (the live M5 scan places
+                # it); fills are M1 touches after that, within
+                # 4h of the BOS close.  An M1 close beyond the
+                # stop before the touch cancels; a fill bar
+                # that also reaches the stop is refused
+                # (stop-first honesty, never a graded fill).
+                level = next(
+                    (lv for i2, d2, lv in bos1_lv
+                     if i2 == trig and d2 == d), None)
+                if level is None or not math.isfinite(level) \
+                        or (level - stop) * d <= 0:
+                    return None
+                place = int(np.searchsorted(
+                    m5.end, m1.end[trig], side="left"))
+                if place >= len(m5.c):
+                    return None
+                a = int(np.searchsorted(m5.end, t, side="right"))
+                seg = m5.c[a:place]
+                if len(seg) and ((seg - stop) * d <= 0).any():
+                    return None
+                fill_deadline = m1.end[trig] \
+                    + np.timedelta64(4, "h")
+                k = int(np.searchsorted(m1.end, m5.end[place],
+                                        side="right"))
+                while k < len(m1.c) \
+                        and m1.end[k] <= fill_deadline:
+                    if (m1.c[k] - stop) * d <= 0:
+                        return None  # stop close cancels
+                    touched = m1.lo[k] <= level if d > 0 \
+                        else m1.h[k] >= level
+                    if touched:
+                        if (m1.lo[k] <= stop if d > 0
+                                else m1.h[k] >= stop):
+                            return None
+                        fill = min(float(m1.o[k]), level) \
+                            if d > 0 else \
+                            max(float(m1.o[k]), level)
+                        if (fill - stop) * d <= 0:
+                            return None
+                        self._entry_stats["filled"] += 1
+                        return place, float(level), \
+                            (m1.df, k, _TIMEOUT * 5, fill)
+                    k += 1
+                return None  # unfilled: no candidate
             if self.trigger_kind == "m5_bos":
                 events, times_ev, ev_fr = bos5, bos5_t, m5
             else:
@@ -1086,7 +1188,7 @@ class _HierarchyBase(Playbook):
             seg = m5.c[a:idx]
             if len(seg) and ((seg - stop) * d <= 0).any():
                 return None
-            return idx, float(m5.c[idx])
+            return idx, float(m5.c[idx]), None
 
         try:
             raw_setups = self._setups(fr)
@@ -1107,7 +1209,8 @@ class _HierarchyBase(Playbook):
             relevant.add("M15")
         if self.shape == "cloud":
             relevant.add("H1")
-        if self.shape == "macd" or self.trigger_kind == "m1_bos":
+        if self.shape == "macd" or self.trigger_kind in (
+                "m1_bos", "m1_bos_close", "m1_bos_retest"):
             relevant.add("M1")
         if self.base_tf:
             relevant.add(self.base_tf)
@@ -1132,7 +1235,7 @@ class _HierarchyBase(Playbook):
             d = _exact_dir(d_raw)
             stop = _finite_pos(stop_raw)
             if d == 0 or stop is None or t is None \
-                    or pd.isna(t) or t > m5.end[-1] \
+                    or pd.isna(t) or t > fr[scan_tf].end[-1] \
                     or (price is not None
                         and _finite_pos(price) is None) \
                     or (tgt is not None
@@ -1146,7 +1249,7 @@ class _HierarchyBase(Playbook):
             setups.append((t, d, stop, price, tgt))
         setups.sort(key=lambda r: r[0])
         atr = atr_series(m5.h, m5.lo, m5.c)
-        times = pd.DatetimeIndex(m5df["time"])
+        times = pd.DatetimeIndex(scandf["time"])
         out: list[Candidate] = []
         active_until = -1
         for setup in setups:
@@ -1157,8 +1260,8 @@ class _HierarchyBase(Playbook):
             got = trigger(t, d, stop)
             if got is None:
                 continue
-            i, entry = got
-            if i <= active_until or i >= len(m5df) \
+            i, entry, sim_spec = got
+            if i <= active_until or i >= len(scandf) \
                     or _finite_pos(entry) is None:
                 continue
             risk = (entry - stop) * d
@@ -1174,22 +1277,38 @@ class _HierarchyBase(Playbook):
             if _finite_pos(target) is None \
                     or (target - entry) * d <= 0:
                 continue
-            trig = Trigger(self.shape, i, d, float(entry),
+            if sim_spec is None:
+                sdf, sidx, stimeout, sentry = \
+                    scandf, i, _TIMEOUT, float(entry)
+            else:
+                sdf, sidx, stimeout, sentry = sim_spec
+            trig = Trigger(self.shape, sidx, d, float(sentry),
                            float(stop), float(target))
-            sim = simulate(m5df, trig, spread=self.spread,
-                           timeout=_TIMEOUT)
+            sim = simulate(sdf, trig, spread=self.spread,
+                           timeout=stimeout)
             if sim is None:
-                if i != len(m5df) - 1:
+                if sidx != len(sdf) - 1:
                     continue
-                sim = {"r": -self.spread / risk, "exit": i,
+                sim = {"r": -self.spread / risk, "exit": sidx,
                        "why": "open"}
             if not math.isfinite(float(sim["r"])):
                 continue
             exit_idx, why = int(sim["exit"]), str(sim["why"])
-            if why == "timeout" and exit_idx == len(m5df) - 1 \
-                    and i + 1 + _TIMEOUT > len(m5df):
+            if why == "timeout" and exit_idx == len(sdf) - 1 \
+                    and sidx + 1 + stimeout > len(sdf):
                 why = "open"
-            atr_i = float(atr[i])
+            if sim_spec is not None and scan_tf == "M5":
+                # retest: exit was simulated on M1 bars; map
+                # back to the M5 scan clock for non-overlap
+                exit_idx = min(
+                    int(np.searchsorted(
+                        m5.end, fr["M1"].end[exit_idx],
+                        side="left")), len(scandf) - 1)
+            atr_idx = i if scan_tf == "M5" else min(
+                int(np.searchsorted(m5.end, fr["M1"].end[i],
+                                    side="left")),
+                len(m5.c) - 1)
+            atr_i = float(atr[atr_idx])
             if not math.isfinite(atr_i) or atr_i <= 0:
                 continue
             active_until = exit_idx
@@ -2030,4 +2149,100 @@ class CciHierM5BosPlaybook(CciHierM1Playbook):
                    "with sequenced M5 BOS trigger")
     context_description = (
         "M5 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+# Entry-approach lane 2026-12-15: the 28 m1_bos wire-fail
+# earners measured under M1-BOS-close entry (M1 native scan)
+# and retest-limit entry (resting limit at the broken swing
+# level).  Six wire earners rescued, registered additive;
+# originals stay, nothing removed/replaced.  Full table in
+# gs-entryapp-verify/LANE_RECORD.md.
+class KeltnerHierM1ClosePlaybook(KeltnerHierM1Playbook):
+    name = "keltner_hier_m1close"
+    trigger_kind = "m1_bos_close"
+    measured = ('hierarchy m1_bos_close entry-approach '
+                '2026-12-15 +0.137R PF 1.257 n=51 halves '
+                '+0.139/+0.135 wire=pass (m1_bos M5-close '
+                'form +0.108R wire=FAIL)')
+    description = ("M15 keltner_break setups inside D1+H4 "
+                   "EMA200 bias, entry at the M1 BOS close")
+    context_description = (
+        "M1 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class HaBearishHaramiM15HierM1ClosePlaybook(
+        HaBearishHaramiM15HierM1Playbook):
+    name = "ha_bearish_harami_m15_hier_m1close"
+    trigger_kind = "m1_bos_close"
+    measured = ('hierarchy m1_bos_close entry-approach '
+                '2026-12-15 +0.106R PF 1.189 n=51 halves '
+                '+0.076/+0.136 wire=pass (m1_bos M5-close '
+                'form +0.058R wire=FAIL)')
+    description = ("candleha:M15:bearish_harami setup in "
+                   "multi-timeframe hierarchy sequence, entry "
+                   "at the M1 BOS close")
+    context_description = (
+        "M1 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class BbReversionCounterM1ClosePlaybook(
+        BbReversionCounterM1Playbook):
+    name = "bb_reversion_counter_m1close"
+    trigger_kind = "m1_bos_close"
+    measured = ('hierarchy m1_bos_close entry-approach '
+                '2026-12-15 +0.065R PF 1.112 n=92 halves '
+                '+0.008/+0.122 wire=pass (m1_bos M5-close '
+                'form +0.033R wire=FAIL)')
+    description = ("M15 bb_reversion counter-bias setups, "
+                   "entry at the M1 BOS close")
+    context_description = (
+        "M1 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class IfvgHierRetestPlaybook(IfvgHierM1Playbook):
+    name = "ifvg_hier_retest"
+    trigger_kind = "m1_bos_retest"
+    measured = ('hierarchy m1_bos_retest entry-approach '
+                '2026-12-15 +0.077R PF 1.127 n=60 halves '
+                '+0.087/+0.067 wire=pass (m1_bos M5-close '
+                'form +0.070R wire=FAIL)')
+    description = ("M15 inversion-FVG setups inside D1+H4 "
+                   "EMA200 bias, retest limit at the broken "
+                   "M1 swing level")
+    context_description = (
+        "M5 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class HaBearishHaramiM15HierRetestPlaybook(
+        HaBearishHaramiM15HierM1Playbook):
+    name = "ha_bearish_harami_m15_hier_retest"
+    trigger_kind = "m1_bos_retest"
+    measured = ('hierarchy m1_bos_retest entry-approach '
+                '2026-12-15 +0.134R PF 1.218 n=50 halves '
+                '+0.077/+0.190 wire=pass (m1_bos M5-close '
+                'form +0.058R wire=FAIL)')
+    description = ("candleha:M15:bearish_harami setup in "
+                   "multi-timeframe hierarchy sequence, "
+                   "retest limit at the broken M1 swing level")
+    context_description = (
+        "M5 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class QmM5HierRetestPlaybook(QmM5HierM1Playbook):
+    name = "qm_m5_hier_retest"
+    trigger_kind = "m1_bos_retest"
+    measured = ('hierarchy m1_bos_retest entry-approach '
+                '2026-12-15 +0.049R PF 1.081 n=34 halves '
+                '+0.074/+0.024 wire=pass (m1_bos M5-close '
+                'form -0.148R wire=FAIL)')
+    description = ("QM M5 setups inside D1+H4 EMA200 bias, "
+                   "retest limit at the broken M1 swing level")
+    context_description = (
+        "M5 clock. Without threaded M5/H4/D1 frames it "
         "produces nothing.")

@@ -37,7 +37,7 @@ def test_all_registered_playbooks_live_and_executable(tmp_path):
     assert tuple(EXECUTE_PLAYBOOK_NAMES) == tuple(
         s.name for s in PLAYBOOK_REGISTRY), \
         "EXECUTE must be the whole registry — all 43"
-    assert len(EXECUTE_PLAYBOOK_NAMES) == 133  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87  # Paul setups lane +4 additive = 129
+    assert len(EXECUTE_PLAYBOOK_NAMES) == 139  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87  # Paul setups lane +4 additive = 129
     for spec in PLAYBOOK_REGISTRY:
         assert spec.playbook_class.live is True, \
             f"{spec.name} is not live"

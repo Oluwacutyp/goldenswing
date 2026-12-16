@@ -97,7 +97,18 @@ OB_EARNERS = ("ob_midpoint_m15", "ob_midpoint_h1",
               # Paul setups lane +4 additive earners.
               "rbs_ha_hier", "left_shoulder_h4_m1",
               "fresh_level_h4",
-              "left_shoulder_retest_counter_m1")
+              "left_shoulder_retest_counter_m1",
+              # Remeasure lane +4 m5_bos rescues.
+              "qm_m5_hier_m5bos", "ifvg_hier_m5bos",
+              "ha_bearish_harami_m15_hier_m5bos",
+              "cci_hier_m5bos",
+              # Entry-approach lane +6 rescues.
+              "keltner_hier_m1close",
+              "ha_bearish_harami_m15_hier_m1close",
+              "bb_reversion_counter_m1close",
+              "ifvg_hier_retest",
+              "ha_bearish_harami_m15_hier_retest",
+              "qm_m5_hier_retest")
 CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
            BumpRunDnM5Playbook, TriangleBreakDnM5Playbook,
            DoubleTopM15Playbook, AbcdStrictM15Playbook,
@@ -114,7 +125,7 @@ CLASSES = (PennantM5Playbook, TripleTopM5Playbook,
 
 
 def test_registry_57_earners_native_macd_absent():
-    assert len(PLAYBOOK_NAMES) == 133  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners  # Paul setups lane +4 additive = 129
+    assert len(PLAYBOOK_NAMES) == 139  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners  # Paul setups lane +4 additive = 129
     for name in EARNERS:
         spec = spec_for(name)
         assert spec is not None and spec.route == ROUTE_NATIVE
@@ -230,7 +241,7 @@ def test_mtf_pattern_clocks_and_no_duplicates():
         assert spec is not None and spec.route == ROUTE_NATIVE
         assert spec.native_tf == tf, (name, spec.native_tf)
     # Same family, different clocks coexist; H1 shapes once each.
-    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 133  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners  # Paul setups lane +4 additive = 129
+    assert len(PLAYBOOK_NAMES) == len(set(PLAYBOOK_NAMES)) == 139  # qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # SMC-depth +1 bpr; hierarchy2 lane: +4 hierarchy earners  # Paul setups lane +4 additive = 129
     for name in ("rectangle_dn_bias", "diamond_dn",
                  "abcd_loose_bias"):
         assert PLAYBOOK_NAMES.count(name) == 1

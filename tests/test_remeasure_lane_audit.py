@@ -19,7 +19,7 @@ from goldenswing.execution.playbook_registry import (
 
 
 def test_registry_unchanged_125():
-    assert len(PLAYBOOK_NAMES) == 133
+    assert len(PLAYBOOK_NAMES) == 139
 
 
 def test_featurized_states_consumers_pinned():

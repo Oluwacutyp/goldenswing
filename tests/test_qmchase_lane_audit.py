@@ -55,7 +55,7 @@ def test_default_no_skip_and_market_thesis_exempt():
 
 
 def test_qm_specs_declare_skip_registry_129():
-    assert len(PLAYBOOK_REGISTRY) == 133
+    assert len(PLAYBOOK_REGISTRY) == 139
     declared = {s.name for s in PLAYBOOK_REGISTRY
                 if s.chase_skip_atr == 0.25}
     assert declared == {

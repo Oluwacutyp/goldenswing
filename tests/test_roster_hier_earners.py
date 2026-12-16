@@ -8,7 +8,7 @@ from goldenswing.playbooks.registered_earners import (
 
 
 def test_registry_109_with_roster_hier_earners():
-    assert len(PLAYBOOK_NAMES) == 133  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 = 108  # Paul setups lane +4 additive = 129
+    assert len(PLAYBOOK_NAMES) == 139  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 = 108  # Paul setups lane +4 additive = 129
     assert "fvg_midline_hier" in PLAYBOOK_NAMES
     assert "killzone_hier" in PLAYBOOK_NAMES
     assert "fvg_midline_hier" in PLAYBOOK_EVIDENCE

@@ -36,7 +36,7 @@ def _frame(n=400, seed=3, tf="M15"):
 
 
 def test_additive_registry_129():
-    assert len(PLAYBOOK_NAMES) == 133  # Paul setups +4 additive
+    assert len(PLAYBOOK_NAMES) == 139  # Paul setups +4 additive
     for name in NEW:
         assert name in PLAYBOOK_NAMES
         assert name in PLAYBOOK_EVIDENCE

@@ -312,13 +312,13 @@ def test_management_horizon_junk_refused_not_intraday():
 
 def test_registry_composed_rehearsal():
     """Registry -> roster partitions -> candidate geometry sane."""
-    assert len(R.PLAYBOOK_REGISTRY) == 133
+    assert len(R.PLAYBOOK_REGISTRY) == 139
     parts = (R.ROSTER_SPECS, R.NATIVE_SPECS, R.VOL_SPECS,
              R.TREND_SPECS, R.AUCTION_SPECS, R.REVERSION_SPECS,
              R.SESSION_SPECS)
     names = [s.name for part in parts for s in part]
     assert sorted(names) == sorted(R.PLAYBOOK_NAMES)
-    assert len(set(names)) == 133
+    assert len(set(names)) == 139
     for spec in R.PLAYBOOK_REGISTRY:
         pb = spec.playbook_class()
         assert pb.name == spec.name and pb.live is True

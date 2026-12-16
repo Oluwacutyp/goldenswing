@@ -45,6 +45,7 @@ from ..playbooks import (
     AuctionRejectionHierPlaybook,
     AuctionValueAcceptancePlaybook,
     AuctionValueRejectionPlaybook,
+    BbReversionCounterM1ClosePlaybook,
     BbReversionCounterM1Playbook,
     BbSqueezeHierM1Playbook,
     BearishEngulfingH1HierM1Playbook,
@@ -76,8 +77,10 @@ from ..playbooks import (
     FVGLimitPlaybook,
     FvgMidlineHierPlaybook,
     FVGMidlinePlaybook,
+    HaBearishHaramiM15HierM1ClosePlaybook,
     HaBearishHaramiM15HierM1Playbook,
     HaBearishHaramiM15HierM5BosPlaybook,
+    HaBearishHaramiM15HierRetestPlaybook,
     HaHangingManM15HierM1Playbook,
     HaInvertedHammerM15HaHierPlaybook,
     HangingManM15HierM1Playbook,
@@ -88,9 +91,11 @@ from ..playbooks import (
     HullHaHierPlaybook,
     IfvgHierM1Playbook,
     IfvgHierM5BosPlaybook,
+    IfvgHierRetestPlaybook,
     InversionHierM1Playbook,
     InversionPlaybook,
     JudasSwingPlaybook,
+    KeltnerHierM1ClosePlaybook,
     KeltnerHierM1Playbook,
     KijunBouncePlaybook,
     KillzoneHierPlaybook,
@@ -121,6 +126,7 @@ from ..playbooks import (
     QmM5HierM1Playbook,
     QmM5HierM5BosPlaybook,
     QmM5HierPlaybook,
+    QmM5HierRetestPlaybook,
     QMM5Playbook,
     QmM15DailyHierPlaybook,
     QMM15DailyPlaybook,
@@ -1130,6 +1136,32 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  management_horizon="intraday", reversal=True),
     PlaybookSpec("cci_hier_m5bos", CciHierM5BosPlaybook, "M5", ROUTE_NATIVE,
                  management_horizon="intraday"),
+    # Entry-approach lane 2026-12-15: 28 m1_bos wire-fail
+    # earners under M1-BOS-close + retest-limit entries; 6
+    # wire rescues, additive; 133 -> 139.  M1-close forms
+    # scan native M1 (market entry at the BOS close);
+    # retest forms rest a limit at the broken swing level.
+    # Nothing removed/replaced.
+    PlaybookSpec("keltner_hier_m1close", KeltnerHierM1ClosePlaybook,
+                 "M1", ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market"),
+    PlaybookSpec("ha_bearish_harami_m15_hier_m1close",
+                 HaBearishHaramiM15HierM1ClosePlaybook,
+                 "M1", ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    PlaybookSpec("bb_reversion_counter_m1close",
+                 BbReversionCounterM1ClosePlaybook,
+                 "M1", ROUTE_NATIVE, management_horizon="intraday",
+                 entry_thesis="market", reversal=True),
+    PlaybookSpec("ifvg_hier_retest", IfvgHierRetestPlaybook,
+                 "M5", ROUTE_NATIVE, management_horizon="intraday"),
+    PlaybookSpec("ha_bearish_harami_m15_hier_retest",
+                 HaBearishHaramiM15HierRetestPlaybook,
+                 "M5", ROUTE_NATIVE, management_horizon="intraday",
+                 reversal=True),
+    PlaybookSpec("qm_m5_hier_retest", QmM5HierRetestPlaybook,
+                 "M5", ROUTE_NATIVE, management_horizon="intraday",
+                 chase_skip_atr=0.25),
 )
 
 # Immutable: a mutated _BY_NAME / authority table forges or

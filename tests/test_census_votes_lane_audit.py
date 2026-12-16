@@ -50,8 +50,8 @@ SCHEDULED = (
 
 def test_registry_is_129_unique():
     names = [s.name for s in PLAYBOOK_REGISTRY]
-    assert len(names) == 133
-    assert len(set(names)) == 133
+    assert len(names) == 139
+    assert len(set(names)) == 139
 
 
 def test_zero_vote_names_all_registered_and_routed():

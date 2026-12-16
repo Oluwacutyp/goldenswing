@@ -32,7 +32,7 @@ from goldenswing.playbooks.registered_earners import (
 
 
 def test_registry_112_with_qm_hier_earners():
-    assert len(PLAYBOOK_NAMES) == 133  # indicator-depth +13 = 125; qmlevels lane +3 hier = 112  # Paul setups lane +4 additive = 129
+    assert len(PLAYBOOK_NAMES) == 139  # indicator-depth +13 = 125; qmlevels lane +3 hier = 112  # Paul setups lane +4 additive = 129
     for name in ("qm_m5_hier", "qm_m15_hier", "qm_m15_daily_hier"):
         assert name in PLAYBOOK_NAMES
         assert name in PLAYBOOK_EVIDENCE

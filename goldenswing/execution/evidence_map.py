@@ -1520,6 +1520,48 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-15 (remeasure lane, M5 BOS "
                  "rescue after causal entry mapping). +0.071R PF 1.123 n=183 halves +0.012/+0.128.",
     },
+    "keltner_hier_m1close": {
+        "route": "keltner_hier_m1close_native",
+        "detector": "M15 Keltner setup, D1+H4 EMA200 bias, entry at M1 BOS close",
+        "authority": "desk-native M1 route",
+        "notes": "Registered 2026-12-15 (entry-approach lane, M1-BOS-close "
+                 "rescue). +0.137R PF 1.257 n=51 halves +0.139/+0.135.",
+    },
+    "ha_bearish_harami_m15_hier_m1close": {
+        "route": "ha_bearish_harami_m15_hier_m1close_native",
+        "detector": "HA bearish harami M15, D1+H4 EMA200 bias, entry at M1 BOS close",
+        "authority": "desk-native M1 route",
+        "notes": "Registered 2026-12-15 (entry-approach lane, M1-BOS-close "
+                 "rescue). +0.106R PF 1.189 n=51 halves +0.076/+0.136.",
+    },
+    "bb_reversion_counter_m1close": {
+        "route": "bb_reversion_counter_m1close_native",
+        "detector": "M15 BB reversion counter-bias, entry at M1 BOS close",
+        "authority": "desk-native M1 route",
+        "notes": "Registered 2026-12-15 (entry-approach lane, M1-BOS-close "
+                 "rescue). +0.065R PF 1.112 n=92 halves +0.008/+0.122.",
+    },
+    "ifvg_hier_retest": {
+        "route": "ifvg_hier_retest_native",
+        "detector": "M15 inversion FVG, D1+H4 EMA200 bias, retest limit at broken M1 swing level",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-15 (entry-approach lane, retest-limit "
+                 "rescue). +0.077R PF 1.127 n=60 halves +0.087/+0.067.",
+    },
+    "ha_bearish_harami_m15_hier_retest": {
+        "route": "ha_bearish_harami_m15_hier_retest_native",
+        "detector": "HA bearish harami M15, D1+H4 EMA200 bias, retest limit at broken M1 swing level",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-15 (entry-approach lane, retest-limit "
+                 "rescue). +0.134R PF 1.218 n=50 halves +0.077/+0.190.",
+    },
+    "qm_m5_hier_retest": {
+        "route": "qm_m5_hier_retest_native",
+        "detector": "QM M5 setup, D1+H4 EMA200 bias, retest limit at broken M1 swing level",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-15 (entry-approach lane, retest-limit "
+                 "rescue). +0.049R PF 1.081 n=34 halves +0.074/+0.024.",
+    },
 }
 
 

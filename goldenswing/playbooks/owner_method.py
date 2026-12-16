@@ -194,10 +194,12 @@ def confirmation_candle(df: pd.DataFrame, i: int, direction: int) -> str | None:
     return None
 
 
-def bos_events(df: pd.DataFrame):
-    """M5 (or any TF) BOS events: (bar_index, direction).  Close
-    breaks the most recent confirmed fractal swing in that
-    direction; each swing breaks once."""
+def bos_events_levels(df: pd.DataFrame):
+    """BOS events with the broken swing level:
+    (bar_index, direction, level).  Close breaks the most
+    recent confirmed fractal swing in that direction; each
+    swing breaks once.  The level is the retest-limit price
+    for the entry-approach shapes."""
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float)
     sw = swings(h, lo)
@@ -214,10 +216,15 @@ def bos_events(df: pd.DataFrame):
         if not np.isfinite(c[i]) or c[i] <= 0:
             continue  # corrupt close breaks nothing
         if last_hi is not None and c[i] > last_hi:
-            events.append((i, 1)); last_hi = None
+            events.append((i, 1, float(last_hi))); last_hi = None
         if last_lo is not None and c[i] < last_lo:
-            events.append((i, -1)); last_lo = None
+            events.append((i, -1, float(last_lo))); last_lo = None
     return events
+
+
+def bos_events(df: pd.DataFrame):
+    """M5 (or any TF) BOS events: (bar_index, direction)."""
+    return [(i, d) for i, d, _lv in bos_events_levels(df)]
 
 
 def fvg_zones(df: pd.DataFrame):

@@ -96,7 +96,7 @@ def test_m5bos_rescue_earners_registered_additive():
                  "ha_bearish_harami_m15_hier_m1", "cci_hier_m1",
                  "macd_hier_m1", "cloud_hier_m1"):
         assert name in names
-    assert len(names) == len(set(names)) == 133
+    assert len(names) == len(set(names)) == 139
 
 
 def test_measured_strings_are_causal_remeasure():
