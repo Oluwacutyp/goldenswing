@@ -50,9 +50,11 @@ from ..live.shared_mechanisms import R_FLOOR, assess_r_floor, ladder_progress
 from .base import Candidate, EngineContext, Playbook
 from .common import confirmed_swings
 from .fvg_limit import declare_floor_ladder
+from .live_band import live_band_ok
 from .signal_sanity import (
     bar_index,
     context_of,
+    direction_of,
     fin,
     fin_pos,
     instrument_ok,
@@ -289,6 +291,37 @@ MAX_CHOCH_AGE_AT_FILL = 48
 VALIDATED_INSTRUMENTS = ("GC=F", "XAUUSD")
 
 
+def _restored_setup(s) -> SleeveSetup | None:
+    """A restored resting setup, coherent or absent (round6):
+    exact direction/indices in causal order, finite positive
+    prices, mid inside its FVG, stop on the loss side with
+    risk == |mid - stop|.  One junk record used to raise in
+    SleeveSetup(**s) and the wrapper reset the WHOLE machine,
+    sane pending and cursor included."""
+    if not isinstance(s, dict):
+        return None
+    d = direction_of(s.get("direction"))
+    index = bar_index(s.get("index"))
+    created = bar_index(s.get("fvg_created_at"))
+    choch = bar_index(s.get("choch_index"))
+    mid, stop = fin_pos(s.get("mid")), fin_pos(s.get("stop"))
+    risk, atr = fin_pos(s.get("risk")), fin_pos(s.get("atr"))
+    top = fin_pos(s.get("fvg_top"))
+    bottom = fin_pos(s.get("fvg_bottom"))
+    level = fin_pos(s.get("choch_level"))
+    if d == 0 or None in (index, created, choch, mid, stop,
+                          risk, atr, top, bottom, level) \
+            or top <= bottom or not bottom <= mid <= top \
+            or (mid - stop) * d <= 0 \
+            or abs(risk - abs(mid - stop)) > 1e-9 * max(1.0, risk) \
+            or not created <= index or not choch <= index:
+        return None
+    return SleeveSetup(index=index, direction=d, mid=mid,
+                       stop=stop, risk=risk, atr=atr, fvg_top=top,
+                       fvg_bottom=bottom, fvg_created_at=created,
+                       choch_index=choch, choch_level=level)
+
+
 class FVGMidlinePlaybook(Playbook):
     name = "fvg_midline"
     description = (
@@ -399,6 +432,9 @@ class FVGMidlinePlaybook(Playbook):
         if not ok:
             return False, reason
         ok, reason = signal_sane(signal, ctx)
+        if not ok:
+            return False, reason
+        ok, reason = live_band_ok(signal, ctx)
         if not ok:
             return False, reason
         c = context_of(signal, context)
@@ -595,10 +631,18 @@ class FVGMidlinePlaybook(Playbook):
         return out
 
     def export_state(self) -> dict:
+        # Copy, never s.__dict__ by reference: mutating the
+        # exported state rewrote the live resting setups.
         return {"processed": self._processed,
-                "pending": [s.__dict__ for s in self._pending]}
+                "pending": [dict(s.__dict__)
+                            for s in self._pending]}
 
     def import_state(self, state: dict) -> None:
-        self._processed = int(state.get("processed", -1))
-        self._pending = [SleeveSetup(**s)
-                         for s in state.get("pending", [])]
+        state = state if isinstance(state, dict) else {}
+        proc = state.get("processed", -1)
+        self._processed = proc if isinstance(proc, int) \
+            and not isinstance(proc, bool) and proc >= -1 else -1
+        raw = state.get("pending", [])
+        self._pending = [r for r in map(_restored_setup, raw)
+                         if r is not None] \
+            if isinstance(raw, (list, tuple)) else []

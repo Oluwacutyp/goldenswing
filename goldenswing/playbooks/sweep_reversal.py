@@ -32,6 +32,7 @@ from ..backtest.validation import COMBO_A
 from ..contextmap import HuntingGround
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
+from .live_band import live_band_ok
 from .signal_sanity import instrument_ok, signal_sane
 
 #: The validated anchor configuration.  Do not touch without a new
@@ -96,7 +97,8 @@ class SweepReversalPlaybook(Playbook):
             ctx, VALIDATED_INSTRUMENTS, "XAUUSD H1")
         if not ok:
             return False, reason
-        return signal_sane(signal, ctx)
+        ok, reason = signal_sane(signal, ctx)
+        return live_band_ok(signal, ctx) if ok else (ok, reason)
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
         out: list[Candidate] = []

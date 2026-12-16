@@ -68,8 +68,10 @@ from .base import (
     Candidate,
     EngineContext,
     Playbook,
+    _exact_bar_index,
     _exact_direction,
     _finite_number,
+    _plain_copy,
     sound_ohlc_frame,
     sound_spread,
 )
@@ -92,7 +94,7 @@ def _norm(df):
     DatetimeIndex; lane pipelines read df["time"]).  Junk is
     absent (None), never a crash that leaves the previous
     threaded frames in place to trade stale."""
-    if not isinstance(df, pd.DataFrame) or len(df) == 0:
+    if type(df) is not pd.DataFrame or len(df) == 0:
         return None
     cols = list(df.columns)
     if any(cols.count(c) != 1
@@ -105,7 +107,11 @@ def _norm(df):
             if cols.count("time") != 1:
                 return None
             if pd.api.types.is_datetime64_any_dtype(df["time"]):
-                out = df
+                # Own the threaded frame: aliasing the caller's
+                # frame let post-threading mutation (appended
+                # future bars, rewritten closes) rewrite the
+                # validated chart under the earner.
+                out = df.copy(deep=True)
             elif pd.api.types.is_numeric_dtype(df["time"]) \
                     or pd.api.types.is_bool_dtype(df["time"]):
                 # Epoch ints parse as nanoseconds since 1970:
@@ -128,6 +134,16 @@ def _norm(df):
         if times.hasnans or not times.is_monotonic_increasing \
                 or times.has_duplicates:
             return None
+        if isinstance(df.index, pd.DatetimeIndex) \
+                and (times.tz is None) == (df.index.tz is None):
+            # The time column and the index must name the same
+            # bars: a stale column under fresh prices makes
+            # every asof bias read the wrong era.
+            left = times.tz_convert("UTC") if times.tz else times
+            right = df.index.tz_convert("UTC") \
+                if df.index.tz else df.index
+            if not (left.asi8 == right.asi8).all():
+                return None
         return out
     except (TypeError, ValueError, OverflowError):
         return None
@@ -141,8 +157,12 @@ def _setup_facts(context, signal, name):
     string context crashed the gate instead of refusing."""
     c = context if context is not None else getattr(
         signal, "live_context", None)
-    if not isinstance(c, dict):
+    if not isinstance(c, dict) or type(name) is not str:
         return None, "setup facts absent or unreadable"
+    # Plain facts: a dict/str subclass lies per read (kind
+    # __eq__/__ne__ answering for this earner), and caller
+    # mutation after the gate must not rewrite the setup.
+    c = _plain_copy(c)
     need = ("entry", "stop", "target", "direction", name)
     missing = [k for k in need if k not in c]
     if missing:
@@ -168,7 +188,8 @@ def _setup_facts(context, signal, name):
     if sig_dir is not None and _exact_direction(sig_dir) != d:
         return None, "signal direction disagrees with setup"
     sig_kind = getattr(signal, "kind", None)
-    if sig_kind is not None and sig_kind != name:
+    if sig_kind is not None and (type(sig_kind) is not str
+                                 or sig_kind != name):
         return None, f"signal kind {sig_kind!r} != {name!r}"
     for attr, want in (("entry_ref", prices[0]),
                        ("invalidation", prices[1])):
@@ -177,7 +198,7 @@ def _setup_facts(context, signal, name):
                 and abs(got - want) > 1e-6 * max(1.0, abs(want)):
             return None, f"signal {attr} disagrees with setup"
     sig_targets = getattr(signal, "targets", None)
-    if isinstance(sig_targets, (list, tuple)) and sig_targets:
+    if type(sig_targets) in (list, tuple) and sig_targets:
         got = _finite_number(sig_targets[0])
         if got is None or abs(got - prices[2]) > \
                 1e-6 * max(1.0, abs(prices[2])):
@@ -259,40 +280,41 @@ class _EarnerBase(Playbook):
                   if self._scan_tf == "M15" else None)
         out: list[Candidate] = []
         active_until = -1
-        if not isinstance(pairs, (list, tuple)):
+        if type(pairs) not in (list, tuple):
             self.last_error = "trigger producer returned no list"
             return []
         clean = []
         for pair in pairs:
-            if not isinstance(pair, (list, tuple)) \
-                    or len(pair) != 2:
+            if type(pair) not in (list, tuple) or len(pair) != 2:
                 continue
             trig, evidence = pair
-            idx = getattr(trig, "index", None)
+            idx = _exact_bar_index(getattr(trig, "index", None))
             d = _exact_direction(getattr(trig, "direction", None))
             prices = [_finite_number(getattr(trig, k, None))
                       for k in ("entry", "stop", "target")]
-            if isinstance(idx, bool) or not isinstance(idx, int) \
-                    or not 0 <= idx < len(scan) or d == 0 \
+            if idx is None or not 0 <= idx < len(scan) or d == 0 \
                     or any(v is None or v <= 0 for v in prices) \
                     or (prices[0] - prices[1]) * d <= 0 \
                     or (prices[2] - prices[0]) * d <= 0 \
                     or not isinstance(evidence, dict):
                 continue
-            clean.append((trig, evidence))
+            # Plain facts only downstream: the raw trigger's
+            # lying float/str fields never reach the candidate.
+            clean.append((idx, d, prices, _plain_copy(evidence),
+                          _plain_copy(getattr(trig, "kind", "")),
+                          _plain_copy(getattr(trig, "zone", None))))
         seen_trig = set()
-        for trig, evidence in sorted(clean,
-                                     key=lambda p: p[0].index):
-            i = trig.index + offset
-            d = trig.direction
-            key = (i, d, float(trig.entry), float(trig.stop),
-                   float(trig.target))
+        for idx, d, prices, evidence, kind, zone in sorted(
+                clean, key=lambda p: p[0]):
+            i = idx + offset
+            key = (i, d, prices[0], prices[1], prices[2])
             if key in seen_trig or i <= active_until \
                     or i >= len(frame):
                 continue
             seen_trig.add(key)
-            full = Trigger(trig.kind, i, d, trig.entry, trig.stop,
-                           trig.target, trig.zone)
+            full = Trigger(
+                kind if type(kind) is str else self.name,
+                i, d, prices[0], prices[1], prices[2], zone)
             sim = simulate(frame, full, spread=self.spread,
                            timeout=self.timeout)
             if sim is None:
@@ -303,12 +325,12 @@ class _EarnerBase(Playbook):
                        "exit": i, "why": "open"}
             if not isinstance(sim, dict):
                 continue
-            exit_raw, r_raw = sim.get("exit"), sim.get("r")
-            if isinstance(exit_raw, bool) \
-                    or not isinstance(exit_raw, int) \
+            exit_raw = _exact_bar_index(sim.get("exit"))
+            r_raw = _finite_number(sim.get("r"))
+            if exit_raw is None \
                     or not i <= exit_raw < len(frame) \
-                    or _finite_number(r_raw) is None \
-                    or not isinstance(sim.get("why"), str):
+                    or r_raw is None \
+                    or type(sim.get("why")) is not str:
                 continue
             exit_idx, why = exit_raw, sim["why"]
             if (why == "timeout" and exit_idx == len(frame) - 1
@@ -323,10 +345,10 @@ class _EarnerBase(Playbook):
                               d, atr_i)
             ev = dict(evidence)
             ev["measured"] = self.measured
-            if struct is not None and trig.index < len(struct[0]):
-                ext, internal, align = (int(struct[0][trig.index]),
-                                        int(struct[1][trig.index]),
-                                        int(struct[2][trig.index]))
+            if struct is not None and idx < len(struct[0]):
+                ext, internal, align = (int(struct[0][idx]),
+                                        int(struct[1][idx]),
+                                        int(struct[2][idx]))
                 ev["structure"] = {
                     "external": ext, "internal": internal,
                     "fractal_align": align,
@@ -356,20 +378,24 @@ class _EarnerBase(Playbook):
             sig = GoldenSignal(
                 index=i, timestamp=times[i], direction=d,
                 score=SLEEVE_BASE_SCORE, kind=self.name,
-                factors=[self.name, str(ev.get("trigger", trig.kind))],
+                factors=[self.name,
+                         str(ev.get("trigger", full.kind))],
                 entry_zone=(full.entry, full.entry),
                 entry_ref=full.entry, invalidation=full.stop,
                 targets=[full.target], atr=atr_i)
-            sig.live_context = dict(context)
+            # Independent copies: mutating the candidate's
+            # context must not rewrite the signal's facts (or
+            # the reverse) after emission.
+            sig.live_context = _plain_copy(context)
             out.append(Candidate(
                 playbook=self.name,
                 outcome=Outcome(
                     signal=sig, entry_index=i, exit_index=exit_idx,
-                    exit_reason=why, r_net=float(sim["r"]),
+                    exit_reason=why, r_net=r_raw,
                     hold_bars=exit_idx - i),
                 base_score=SLEEVE_BASE_SCORE,
                 thesis=context["assessment"]["render"] + (
-                    f"; exit {why} {sim['r']:+.3f}R net"),
+                    f"; exit {why} {r_raw:+.3f}R net"),
                 context=context))
         return out
 
@@ -1068,14 +1094,20 @@ class _RosterHierBase(_EarnerBase):
             return []
         times = _times(frame)
         out: list[Candidate] = []
-        if not isinstance(inner, (list, tuple)):
+        if type(inner) not in (list, tuple):
             self.last_error = "roster producer returned no list"
             return []
         seen_cand = set()
         for cand in inner:
-            i = getattr(cand, "signal_index", None)
-            if isinstance(i, bool) or not isinstance(i, int) \
-                    or i < 0 or i >= len(frame):
+            # The inner candidate must be the roster playbook's
+            # own: a forged inner name composed under this
+            # earner's name routes orders to the wrong thesis.
+            if type(getattr(cand, "playbook", None)) is not str \
+                    or cand.playbook != self.roster_name:
+                continue
+            i = _exact_bar_index(
+                getattr(cand, "signal_index", None))
+            if i is None or i >= len(frame):
                 continue
             d = _exact_direction(getattr(cand, "direction", None))
             if d == 0:
@@ -1090,7 +1122,7 @@ class _RosterHierBase(_EarnerBase):
                 getattr(sig, "invalidation", None))
             raw_targets = getattr(sig, "targets", None)
             targets = ([_finite_number(t) for t in raw_targets]
-                       if isinstance(raw_targets, (list, tuple))
+                       if type(raw_targets) in (list, tuple)
                        else [])
             if entry is None or stop is None or entry <= 0 \
                     or stop <= 0 or not targets \
@@ -1102,7 +1134,7 @@ class _RosterHierBase(_EarnerBase):
             if key in seen_cand:
                 continue
             seen_cand.add(key)
-            context = dict(cand.context) \
+            context = _plain_copy(cand.context) \
                 if isinstance(cand.context, dict) else {}
             context.update({
                 "entry": entry, "stop": stop,
@@ -1119,9 +1151,19 @@ class _RosterHierBase(_EarnerBase):
             # roster name in the same scan.
             sig = copy.copy(sig)
             sig.kind = self.name
-            sig.live_context = dict(context)
+            # Unalias from the inner roster signal (ranked
+            # under its own name in the same scan): plain
+            # normalized geometry, own targets/factors lists.
+            sig.entry_ref = entry
+            sig.invalidation = stop
+            sig.targets = list(targets)
+            sig.factors = _plain_copy(
+                getattr(sig, "factors", []) or [])
+            sig.live_context = _plain_copy(context)
             outcome = copy.copy(cand.outcome)
             outcome.signal = sig
+            outcome.r_net = _finite_number(
+                getattr(outcome, "r_net", None)) or 0.0
             out.append(Candidate(
                 playbook=self.name, outcome=outcome,
                 base_score=SLEEVE_BASE_SCORE,

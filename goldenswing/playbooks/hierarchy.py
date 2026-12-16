@@ -84,6 +84,11 @@ from .sweep_reversal import SweepReversalPlaybook
 TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
           "D1": 1440}
 _TIMEOUT = 288
+_TRIGGER_KINDS = ("m1_bos", "m5_bos", "ha_m5", "setup_close",
+                  "m1_bos_close", "m1_bos_retest")
+_BIAS_KINDS = ("ema", "ha", "ema_counter", "h4_ema")
+_SHAPES = ("macd", "cisd", "cloud", "fib", "ifvg", "bpr",
+           "eqraid", "divergence", "stochrsi")
 
 
 def heikin_ashi(df):
@@ -281,6 +286,20 @@ def _frame_sound(f) -> bool:
                 and (c >= lo).all() and (c <= h).all())
 
 
+def _sound_setups(rows):
+    """Collector output gate: finite prices, stop on its own
+    side of the setup price.  A NaN-ATR or wrong-side stop
+    setup is absent, never a candidate geometry (play6b)."""
+    out = []
+    for row in rows:
+        _t, d, stop, price = row[0], _exact_dir(row[1]), \
+            _finite_pos(row[2]), _finite_pos(row[3])
+        if d and stop is not None and price is not None \
+                and (price - stop) * d > 0:
+            out.append(row)
+    return out
+
+
 def fib_setups(m15: _F):
     if not _frame_sound(m15):
         return []
@@ -308,7 +327,7 @@ def fib_setups(m15: _F):
                                 float(pa + 1.618 * (pb - pa))))
                     used.add((ib, d))
                     break
-    return out
+    return _sound_setups(out)
 
 
 def bpr_setups(m15: _F):
@@ -337,7 +356,7 @@ def bpr_setups(m15: _F):
                 out.append((m15.end[i2], s2, float(stop),
                             float(c[i2])))
                 break
-    return out
+    return _sound_setups(out)
 
 
 def eqraid_setups(m15: _F):
@@ -375,7 +394,7 @@ def eqraid_setups(m15: _F):
                                 float(lo[k] - 0.25 * atr[k]),
                                 float(c[k])))
                     break
-    return out
+    return _sound_setups(out)
 
 
 def ifvg_setups(m15: _F):
@@ -403,7 +422,7 @@ def ifvg_setups(m15: _F):
                     break
                 if c[k] > top:
                     break
-    return out
+    return _sound_setups(out)
 
 
 def _rsi14(c):
@@ -441,7 +460,7 @@ def divergence_setups(m15: _F):
                 out.append((m15.end[k], 1,
                             float(pb - 0.1 * atr[k]),
                             float(c[k])))
-    return out
+    return _sound_setups(out)
 
 
 def stochrsi_setups(m15: _F):
@@ -465,7 +484,7 @@ def stochrsi_setups(m15: _F):
         elif k[i - 1] <= 20 < k[i]:
             out.append((m15.end[i], 1, float(c[i] - atr[i]),
                         float(c[i])))
-    return out
+    return _sound_setups(out)
 
 
 def sweep_reversal_setups(h1: _F):
@@ -476,6 +495,8 @@ def sweep_reversal_setups(h1: _F):
     from ..execution.geometry_floor import assess_geometry
     from ..reader.reader import MarketReader
     from .sweep_reversal import SweepReversalPlaybook
+    if not _frame_sound(h1):
+        return []
     df = h1.df.set_index(pd.DatetimeIndex(h1.df["time"]))
     pb = SweepReversalPlaybook()
     ctx = EngineContext(df=df, states=MarketReader().read(df),
@@ -483,6 +504,12 @@ def sweep_reversal_setups(h1: _F):
     out = []
     for cand in pb.candidates(ctx):
         sig = cand.outcome.signal
+        if _exact_dir(sig.direction) == 0 \
+                or not isinstance(cand.entry_index, int) \
+                or isinstance(cand.entry_index, bool) \
+                or not 0 <= cand.entry_index < len(h1.c) \
+                or not np.isfinite(cand.base_score):
+            continue
         try:
             ok, _ = pb.check_context(cand, ctx)
         except Exception:  # noqa: BLE001
@@ -493,17 +520,19 @@ def sweep_reversal_setups(h1: _F):
             entry=entry, invalidation=sig.invalidation,
             targets=sig.targets, direction=sig.direction,
             atr=sig.atr)
+        stop = _finite_pos(sig.broker_stop) \
+            or _finite_pos(sig.invalidation)
+        if _finite_pos(entry) is None or stop is None \
+                or (entry - stop) * sig.direction <= 0:
+            continue
         fric = assess_entry_friction(
-            entry=entry, stop=sig.broker_stop or sig.invalidation,
-            spread_price=0.24)
+            entry=entry, stop=stop, spread_price=0.24)
         if ok and cand.base_score >= pb.live_threshold \
                 and not geo.refused \
                 and not getattr(fric, "refused", False):
             i = cand.entry_index
             out.append((h1.end[i], int(sig.direction),
-                        float(sig.broker_stop
-                              or sig.invalidation),
-                        float(h1.c[i])))
+                        float(stop), float(h1.c[i])))
     return out
 
 
@@ -848,7 +877,7 @@ def indicator_setups(m15: _F, shape: str):
     unhashable frame computes fresh, never a shared fallback.
     Callers get a copy — mutating the returned list cannot
     poison the cache."""
-    if not _frame_sound(m15):
+    if not _frame_sound(m15) or not isinstance(shape, str):
         return []
     fk = _frame_key(m15.tf, m15.df)
     if fk is None:
@@ -867,7 +896,7 @@ def _candle_setups_uncached(f: _F, pattern: str,
     3-bar pattern extreme -/+ 0.1 ATR.  ``ha_candles`` runs the
     same taxonomy on Heikin Ashi OHLC of the setup frame; stop
     still from real bars (the level that invalidates)."""
-    if not _frame_sound(f):
+    if not _frame_sound(f) or not isinstance(ha_candles, bool):
         return []
     from ..live.candle_taxonomy import patterns_at
     atr = atr_series(f.h, f.lo, f.c)
@@ -908,7 +937,8 @@ def candle_setups(f: _F, pattern: str, ha_candles: bool = False):
     indicator_setups): taxonomy scan + ATR + stop derivation
     run once per setup-frame close, not once per scan clock.
     Copy out, unhashable computes fresh."""
-    if not _frame_sound(f):
+    if not _frame_sound(f) or not isinstance(ha_candles, bool) \
+            or not isinstance(pattern, str):
         return []
     fk = _frame_key(f.tf, f.df)
     if fk is None:
@@ -1117,6 +1147,23 @@ class _HierarchyBase(Playbook):
         # clock (native_tf M1, dispatched on every M1 close)
         # and enters at the BOS bar's own close; every other
         # trigger kind scans M5 as before.
+        # Lying/respelled vocabulary fails closed: an unknown
+        # trigger_kind used to fall through to the M1-BOS
+        # branch and trade a different measured shape (play6b).
+        shape_ok = bool(getattr(self, "paul_shape", "")) \
+            or self.base_cls is not None \
+            or self.shape in _SHAPES \
+            or (isinstance(self.shape, str)
+                and (self.shape.startswith("ind:")
+                     or (self.shape.startswith(
+                         ("candle:", "candleha:"))
+                         and self.shape.split(":")[1] in TF_MIN)))
+        if self.trigger_kind not in _TRIGGER_KINDS \
+                or self.bias_kind not in _BIAS_KINDS \
+                or not shape_ok \
+                or _finite_pos(self.target_r) is None:
+            self.last_error = "unknown hierarchy vocabulary"
+            return []
         scan_tf = "M1" if self.trigger_kind == "m1_bos_close" \
             else "M5"
         scandf = _norm(ctx.df)
@@ -1190,8 +1237,14 @@ class _HierarchyBase(Playbook):
                 # M5 close at/after the setup close (fresh HTF
                 # level rejection is its own trigger).
                 i = int(np.searchsorted(m5.end, t, side="left"))
-                return (i, float(m5.c[i]), None) \
-                    if i < len(m5.c) else None
+                if i >= len(m5.c) or m5.end[i] - t > \
+                        np.timedelta64(4, "h") + _STALE_EXTRA:
+                    return None  # stale setup, dead-feed gap
+                a = int(np.searchsorted(m5.end, t, side="right"))
+                seg = m5.c[a:i]
+                if len(seg) and ((seg - stop) * d <= 0).any():
+                    return None
+                return i, float(m5.c[i]), None
             if self.trigger_kind == "ha_m5":
                 a = int(np.searchsorted(m5.end, t, side="right"))
                 for k in range(a, len(m5.c)):
@@ -1262,6 +1315,13 @@ class _HierarchyBase(Playbook):
                 seg = m5.c[a:place]
                 if len(seg) and ((seg - stop) * d <= 0).any():
                     return None
+                # M1 closes beyond the stop between setup and
+                # BOS kill too (the M1-close form already did;
+                # the retest form only read M5 closes).
+                a1 = int(np.searchsorted(m1.end, t, side="right"))
+                seg1 = m1.c[a1:trig]
+                if len(seg1) and ((seg1 - stop) * d <= 0).any():
+                    return None
                 fill_deadline = m1.end[trig] \
                     + np.timedelta64(4, "h")
                 k = int(np.searchsorted(m1.end, m5.end[place],
@@ -1281,8 +1341,17 @@ class _HierarchyBase(Playbook):
                             max(float(m1.o[k]), level)
                         if (fill - stop) * d <= 0:
                             return None
+                        # Entry index is the first M5 close
+                        # at/after the FILL, and a fill after
+                        # the scan end is future knowledge:
+                        # the candidate minted at placement
+                        # used a fill that had not happened.
+                        fill_idx = int(np.searchsorted(
+                            m5.end, m1.end[k], side="left"))
+                        if fill_idx >= len(m5.c):
+                            return None
                         self._entry_stats["filled"] += 1
-                        return place, float(level), \
+                        return fill_idx, float(level), \
                             (m1.df, k, _TIMEOUT * 5, fill)
                     k += 1
                 return None  # unfilled: no candidate
@@ -1359,14 +1428,38 @@ class _HierarchyBase(Playbook):
                 continue
             d = _exact_dir(d_raw)
             stop = _finite_pos(stop_raw)
+            # Setup time must be a real timestamp on the scan
+            # clock: a string/int crashed the scan, a naive
+            # stamp against an aware clock is unorderable.
+            try:
+                t = pd.Timestamp(t) if isinstance(
+                    t, (pd.Timestamp, np.datetime64)) or \
+                    hasattr(t, "tzinfo") else None
+            except (TypeError, ValueError, OverflowError):
+                t = None
+            scan_end = fr[scan_tf].end[-1]
+            if t is not None and not pd.isna(t):
+                t_aware = t.tzinfo is not None
+                scan_aware = pd.Timestamp(scan_end).tzinfo \
+                    is not None
+                if t_aware != scan_aware:
+                    t = None
+                elif t_aware:
+                    t = t.tz_convert(
+                        pd.Timestamp(scan_end).tzinfo)
+            price_v = _finite_pos(price) \
+                if price is not None else None
+            tgt_v = _finite_pos(tgt) if tgt is not None else None
             if d == 0 or stop is None or t is None \
-                    or pd.isna(t) or t > fr[scan_tf].end[-1] \
-                    or (price is not None
-                        and _finite_pos(price) is None) \
-                    or (tgt is not None
-                        and _finite_pos(tgt) is None):
-                continue  # junk/future setup mints nothing
-            key = (str(t), d, stop,
+                    or pd.isna(t) or t > scan_end \
+                    or (price is not None and price_v is None) \
+                    or (tgt is not None and tgt_v is None) \
+                    or (price_v is not None
+                        and (price_v - stop) * d <= 0) \
+                    or (price_v is not None and tgt_v is not None
+                        and (tgt_v - price_v) * d <= 0):
+                continue  # junk/future/dead setup mints nothing
+            key = (t.value, d, stop,
                    None if tgt is None else float(tgt))
             if key in seen_setups:
                 continue  # duplicate vote, one candidate
@@ -1386,6 +1479,10 @@ class _HierarchyBase(Playbook):
             if got is None:
                 continue
             i, entry, sim_spec = got
+            if self.trigger_kind == "setup_close" \
+                    and fr["M5"].end[i] > t \
+                    and not self._bias_ok(fr, fr["M5"].end[i], d):
+                continue  # bias read at entry, not only setup
             if i <= active_until or i >= len(scandf) \
                     or _finite_pos(entry) is None:
                 continue
@@ -1488,6 +1585,15 @@ class _HierarchyBase(Playbook):
             return False, f"missing setup facts: {missing}"
         if not isinstance(c[self.name], dict):
             return False, "setup evidence is not a mapping"
+        if _finite_pos(self.target_r) is None:
+            return False, "target_r is not a finite positive R"
+        ev = c[self.name]
+        for key, want in (("trigger", self.shape),
+                          ("bias", self.bias_kind),
+                          ("ltf_trigger", self.trigger_kind)):
+            if key in ev and ev[key] != want:
+                return False, (
+                    f"evidence {key} {ev[key]!r} != {want!r}")
         d = _exact_dir(c["direction"])
         if d == 0:
             return False, "direction must be exactly +/-1"
@@ -1510,9 +1616,10 @@ class _HierarchyBase(Playbook):
 
     def live_signal(self, states: list, t: int, df=None) -> list:
         if df is None or isinstance(t, bool) \
-                or not isinstance(t, int) \
+                or not isinstance(t, (int, np.integer)) \
                 or t < 0 or t >= len(df):
             return []
+        t = int(t)
         sub = df.iloc[:t + 1]
         ctx = EngineContext(df=sub, states=[], years=0.0)
         return [cand.outcome.signal

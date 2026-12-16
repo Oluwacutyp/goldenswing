@@ -27,7 +27,26 @@ relabeled.  The reading informs the owner; it does not gate the
 """
 from __future__ import annotations
 
+from decimal import Decimal
+from fractions import Fraction
+
 import numpy as np
+
+#: Exact scalar types.  A subclass overriding __eq__/__float__/
+#: __abs__ fabricates facts (EvilInt(2) direction halved every
+#: R; a lying float overflowed summarize to inf PF).
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
+def _plain_num(value) -> float | None:
+    if type(value) not in _EXACT_NUMBERS:
+        return None
+    out = float(value)
+    return out if np.isfinite(out) else None
 
 #: Fixed target, in R (fvg_limit's validated exit).
 TARGET_R = 1.5
@@ -47,9 +66,15 @@ def _float_array(values):
     """A real numeric 1-D price array, else None.  String /
     bool / object / complex arrays never parse into prices:
     ``np.asarray(["100"], dtype=float)`` fabricates a bar."""
+    if isinstance(values, np.ma.MaskedArray):
+        # asarray strips the mask: masked-out corrupt bars read
+        # as their underlying values, minting fills.
+        return None
     try:
         arr = np.asarray(values)
     except (TypeError, ValueError, OverflowError):
+        return None
+    if isinstance(arr, np.ma.MaskedArray):
         return None
     if arr.dtype.kind not in "fiu" or arr.ndim != 1:
         return None
@@ -74,17 +99,17 @@ def avg_body(close, open_, i: int, n: int = 20) -> float:
     downstream.  Corrupt bars (non-finite / non-positive prices)
     are absent from the mean, not averaged in.
     """
-    if isinstance(i, bool) or isinstance(n, bool) \
-            or not isinstance(i, (int, float)) \
-            or not isinstance(n, (int, float)) \
-            or not np.isfinite(i) or not np.isfinite(n) \
-            or int(i) != i or int(n) != n or i < 1 or n < 1:
+    i_f, n_f = _plain_num(i), _plain_num(n)
+    if i_f is None or n_f is None \
+            or int(i_f) != i_f or int(n_f) != n_f \
+            or i_f < 1 or n_f < 1:
         return 0.0
+    i, n = int(i_f), int(n_f)
     c, o = _float_array(close), _float_array(open_)
     if c is None or o is None:
         return 0.0
-    m = min(len(c), len(o), int(i))
-    lo = max(0, m - int(n))
+    m = min(len(c), len(o), i)
+    lo = max(0, m - n)
     if m <= lo:
         return 0.0
     bodies = np.abs(c[lo:m] - o[lo:m])
@@ -118,13 +143,12 @@ def simulate_exit(direction: int, entry: float, stop: float,
     trade is unresolved after ``max_hold`` bars (dropped,
     never booked).
     """
-    if isinstance(direction, bool) or direction not in (1, -1):
+    direction_f = _plain_num(direction)
+    if direction_f not in (1.0, -1.0):
         return None
+    direction = int(direction_f)
     def _num(v):
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
-            return None
-        out = float(v)
-        return out if np.isfinite(out) else None
+        return _plain_num(v)
     entry, stop, invalidation, target, spread = (
         _num(entry), _num(stop), _num(invalidation),
         _num(target), _num(spread))
@@ -136,16 +160,12 @@ def simulate_exit(direction: int, entry: float, stop: float,
             or (entry - invalidation) * direction <= 0:
         # An absurd spread overflows cost R to -inf.
         return None
-    if isinstance(start_idx, bool) or isinstance(max_hold, bool) \
-            or not isinstance(start_idx, (int, float)) \
-            or not isinstance(max_hold, (int, float)) \
-            or not np.isfinite(start_idx) \
-            or not np.isfinite(max_hold) \
-            or int(start_idx) != start_idx \
-            or int(max_hold) != max_hold \
-            or start_idx < 0 or max_hold <= 0:
+    start_f, hold_f = _plain_num(start_idx), _plain_num(max_hold)
+    if start_f is None or hold_f is None \
+            or int(start_f) != start_f or int(hold_f) != hold_f \
+            or start_f < 0 or hold_f <= 0:
         return None
-    start_idx, max_hold = int(start_idx), int(max_hold)
+    start_idx, max_hold = int(start_f), int(hold_f)
     o, h, l, c = (_float_array(o), _float_array(h),
                   _float_array(l), _float_array(c))
     if any(a is None for a in (o, h, l, c)) \
@@ -213,14 +233,13 @@ def summarize(r_multiples: list[float]) -> dict:
     else:
         try:
             items = list(r_multiples)
-        except TypeError:
+        except Exception:  # noqa: BLE001 - evil iterator absent
             items = []
         # |R| beyond 1e6 is corrupt, not a trade: two such
-        # values overflow total/PF to inf/nan readings.
-        rs = [float(r) for r in items
-              if not isinstance(r, bool)
-              and isinstance(r, (int, float))
-              and np.isfinite(r) and abs(r) <= 1e6]
+        # values overflow total/PF to inf/nan readings.  Check
+        # the PLAIN value: a lying float's __abs__ hid 1e308.
+        rs = [v for v in (_plain_num(r) for r in items)
+              if v is not None and abs(v) <= 1e6]
     n = len(rs)
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r < 0]
@@ -272,9 +291,12 @@ def confirmed_swings(high, low, up_to: int, n: int = 3,
     """
     # Exact ints only: int("3") / int(2.9) fabricate a swing
     # definition the caller never declared.
-    if any(isinstance(v, bool) or not isinstance(v, int)
+    if any(type(v) not in _EXACT_INTS
            for v in (n, lookback, up_to)):
+        # An int subclass whose __lt__ answers False for n=0
+        # minted every bar a confirmed swing.
         return [], []
+    n, lookback, up_to = int(n), int(lookback), int(up_to)
     h, l = _float_array(high), _float_array(low)
     if h is None or l is None or len(h) != len(l) \
             or n < 1 or lookback < 0 or up_to < 0:
@@ -327,11 +349,18 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
     """
     if not isinstance(summary, dict):
         return False, "no readable summary"
+    try:
+        summary = {str.__str__(k) if isinstance(k, str) else k: v
+                   for k, v in summary.items()}
+    except Exception:  # noqa: BLE001 - evil dict unreadable
+        return False, "no readable summary"
     trades = summary.get("trades")
     total_r = summary.get("total_r")
     pf = summary.get("pf")
     def _num(v):
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
+        # PF may legitimately be +inf (wins-only book); every
+        # other field is checked finite by the caller.
+        if type(v) not in _EXACT_NUMBERS:
             return None
         return float(v)
     trades_f, total_f, pf_f = _num(trades), _num(total_r), _num(pf)
@@ -384,34 +413,30 @@ def floor_aware_invalidation(high, low, entry: float,
     real levels; it never invents a price at the floor.
     """
     def _price(v):
-        if isinstance(v, (bool, np.bool_, str, bytes)):
+        if type(v) not in _EXACT_NUMBERS \
+                and type(v) not in (Decimal, Fraction):
             return None
-        try:
-            out_v = float(v)
-        except (TypeError, ValueError, OverflowError):
-            return None
+        out_v = float(v)
         return out_v if np.isfinite(out_v) and out_v > 0 else None
 
     entry_f = _price(entry)
     atr_f = _price(atr)
-    d = direction if (not isinstance(direction, bool)
-                      and isinstance(direction, (int, float))
-                      and direction in (1, -1)) else 0
+    direction_f = _plain_num(direction)
+    d = int(direction_f) if direction_f in (1.0, -1.0) else 0
     if entry_f is None or atr_f is None or d == 0:
         return None
-    if isinstance(entry_bar, bool) \
-            or not isinstance(entry_bar, (int, float)) \
-            or not np.isfinite(entry_bar) \
-            or int(entry_bar) != entry_bar or entry_bar < 0:
+    bar_f = _plain_num(entry_bar)
+    if bar_f is None or int(bar_f) != bar_f or bar_f < 0:
         return None
-    entry, atr, direction = entry_f, atr_f, int(d)
-    highs, lows = confirmed_swings(high, low, int(entry_bar) - 3)
+    entry, atr, direction = entry_f, atr_f, d
+    entry_bar = int(bar_f)
+    highs, lows = confirmed_swings(high, low, entry_bar - 3)
     if direction > 0:
         pool = [p for _i, p in lows if p < entry]
     else:
         pool = [p for _i, p in highs if p > entry]
-    extra = extra_levels if isinstance(
-        extra_levels, (list, tuple)) else []
+    extra = extra_levels if type(extra_levels) in (list, tuple) \
+        else []
     pool += [p for p in (_price(v) for v in extra)
              if p is not None and (entry - p) * direction > 0]
     for level in sorted(set(pool),

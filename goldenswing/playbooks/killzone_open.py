@@ -98,6 +98,8 @@ Executes.
 """
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 
 from ..contextmap import HuntingGround
@@ -707,7 +709,9 @@ class _Engine:
         return {"block_session": self.block_session,
                 "block_high": self.block_high,
                 "block_low": self.block_low,
-                "armed": self.armed,
+                # Copy, never by reference (round6): mutating
+                # the exported state rewrote the live arm.
+                "armed": copy.deepcopy(self.armed),
                 "last_epoch": self._last_epoch}
 
     @classmethod

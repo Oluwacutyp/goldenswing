@@ -61,7 +61,9 @@ def _sound(f) -> bool:
 
 
 def _setup_ok(end, d, stop, price) -> bool:
-    return bool(d in (1, -1) and not isinstance(d, bool)
+    return bool(isinstance(end, (pd.Timestamp, np.datetime64))
+                and not pd.isna(end)
+                and d in (1, -1) and not isinstance(d, bool)
                 and all(isinstance(v, (int, float, np.floating))
                         and math.isfinite(float(v)) and v > 0
                         for v in (stop, price))
@@ -139,6 +141,9 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
                        poc_magnet: bool = False):
     """First touch of a fresh (untouched since formation) H4/D1
     swing level on M15, rejection close, trade against level."""
+    if not isinstance(poc_confluence, bool) \
+            or not isinstance(poc_magnet, bool):
+        return []
     m15 = fr.get("M15")
     if m15 is None or not _sound(m15):
         return []
@@ -160,6 +165,18 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
             a = int(np.searchsorted(m15.end, confirm_end,
                                     side="right"))
             if a >= len(m15.c):
+                continue
+            # A touch between the swing bar and its
+            # confirmation already spent the level: searching
+            # only after confirmation called it fresh (play6b).
+            pre = int(np.searchsorted(m15.end, f.end[idx],
+                                      side="right"))
+            pre_h, pre_lo = m15.h[pre:a], m15.lo[pre:a]
+            pre_atr = atr[pre:a]
+            if len(pre_h) and ((pre_h >= level - 0.1 * pre_atr)
+                               if d < 0 else
+                               (pre_lo <= level
+                                + 0.1 * pre_atr)).any():
                 continue
             # Freshness is only knowable if M15 coverage starts
             # at/before the level confirmed: a frame starting
@@ -206,7 +223,8 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
                                       or abs(level - poc[k])
                                       > 0.5 * atr[k]):
                 continue
-            key = (tf, round(float(level), 2), d)
+            # Same level on H4 and D1 is one level, one vote.
+            key = (round(float(level), 2), d)
             stop = float(level - d * 0.5 * atr[k])
             if key in used or not _setup_ok(m15.end[k], d, stop,
                                             m15.c[k]):
@@ -219,7 +237,7 @@ def fresh_level_setups(fr, poc_confluence: bool = False,
 def left_shoulder_setups(m15, retest: bool = False):
     """H&S left-shoulder level return (first touch, or second
     touch after a first rejection for the retest variant)."""
-    if not _sound(m15):
+    if not _sound(m15) or not isinstance(retest, bool):
         return []
     h, lo, c = m15.h, m15.lo, m15.c
     atr = atr_series(h, lo, c)
@@ -242,7 +260,15 @@ def left_shoulder_setups(m15, retest: bool = False):
             touched = h[k] >= ls - 0.25 * atr[k] if d < 0 \
                 else lo[k] <= ls + 0.25 * atr[k]
             if touched and (c[k] - ls) * d > 0:
-                if not touches or k > touches[-1] + 2:
+                # A retest is a second ARRIVAL: price must
+                # leave the level between touches, not merely
+                # sit on it for three bars (play6b).
+                left = not touches or any(
+                    not (h[j] >= ls - 0.25 * atr[j] if d < 0
+                         else lo[j] <= ls + 0.25 * atr[j])
+                    for j in range(touches[-1] + 1, k))
+                if left and (not touches
+                             or k > touches[-1] + 2):
                     touches.append(k)
                 if len(touches) >= 2:
                     break

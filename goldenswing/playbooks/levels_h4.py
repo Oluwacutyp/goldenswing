@@ -68,6 +68,7 @@ from ..live import levels as _lv
 from ..live.trend_momentum import last_formation_bar
 from .base import Candidate, EngineContext, Playbook
 from .levels_qm import M15_PARAMS
+from .live_band import live_band_ok
 from .qm_m5 import (
     _arrays,
     _Broken,
@@ -77,7 +78,7 @@ from .qm_m5 import (
     _Touch,
     _Triple,
 )
-from .signal_sanity import signal_sane
+from .signal_sanity import bar_index, direction_of, fin_pos, signal_sane
 
 FORMATION_TF = "H4"
 TRIGGER_TF = "M15"
@@ -158,7 +159,8 @@ class LevelsH4SupBuyPlaybook(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
-        return signal_sane(signal, ctx)
+        ok, reason = signal_sane(signal, ctx)
+        return live_band_ok(signal, ctx) if ok else (ok, reason)
 
     def __init__(self) -> None:
         self._processed = -1  # last TRIGGER bar scanned
@@ -650,21 +652,36 @@ class LevelsH4SupBuyPlaybook(Playbook):
                             for t in self._qm_prev]}
 
     def import_state(self, state: dict) -> None:
-        state = state or {}
-        self._processed = int(state.get("processed", -1))
-        self._signalled = {(float(p), int(f)) for p, f in
-                           state.get("signalled", [])}
+        state = state if isinstance(state, dict) else {}
+        proc = state.get("processed", -1)
+        self._processed = proc if isinstance(proc, int) \
+            and not isinstance(proc, bool) and proc >= -1 else -1
+        # Exact or absent (round6): float("3700.5")/int("3")/NaN
+        # signalled entries fabricated already-traded levels.
+        raw = state.get("signalled", [])
+        self._signalled = set()
+        if isinstance(raw, (list, tuple)):
+            for entry in raw:
+                if isinstance(entry, (list, tuple)) \
+                        and len(entry) == 2:
+                    price = fin_pos(entry[0])
+                    bar = bar_index(entry[1])
+                    if price is not None and bar is not None:
+                        self._signalled.add((price, bar))
         # {} means RESET (fresh load / rebase fast-forward): build
         # a FRESH engine, never keep stale streaming state.
         self._qm_engine = _QMEngine(M15_PARAMS)
-        self._qm_engine.pivots = [_Pivot.from_dict(p)
-                                  for p in state.get("pivots", [])]
-        self._qm_engine.pending = [_Triple.from_dict(tr)
-                                   for tr in state.get("pending", [])]
-        self._qm_engine.broken = [_Broken.from_dict(br)
-                                  for br in state.get("broken", [])]
-        self._qm_prev = [_touch_from_dict(t)
-                         for t in state.get("qm_prev", [])]
+        for attr, cls in (("pivots", _Pivot), ("pending", _Triple),
+                          ("broken", _Broken)):
+            raw = state.get(attr, [])
+            setattr(self._qm_engine, attr,
+                    [r for r in map(cls.from_dict, raw)
+                     if r is not None]
+                    if isinstance(raw, (list, tuple)) else [])
+        raw = state.get("qm_prev", [])
+        self._qm_prev = [r for r in map(_touch_from_dict, raw)
+                         if r is not None] \
+            if isinstance(raw, (list, tuple)) else []
 
 
 def _touch_dict(t: _Touch) -> dict:
@@ -685,19 +702,40 @@ def _touch_dict(t: _Touch) -> dict:
             "min_target_r": float(t.min_target_r)}
 
 
-def _touch_from_dict(d: dict) -> _Touch:
-    """The inverse of _touch_dict (for import_state)."""
-    return _Touch(direction=int(d["direction"]),
-                  touch_index=int(d["touch_index"]),
-                  qm_level=float(d["qm_level"]),
-                  head=float(d["head"]),
-                  neckline=float(d["neckline"]),
-                  break_index=int(d["break_index"]),
-                  p0_index=int(d["p0_index"]),
-                  p1_index=int(d["p1_index"]),
-                  p2_index=int(d["p2_index"]),
-                  atr=float(d["atr"]),
-                  tags=list(d.get("tags") or []),
-                  stop_buffer_atr=float(d["stop_buffer_atr"]),
-                  max_hold_bars=int(d["max_hold_bars"]),
-                  min_target_r=float(d["min_target_r"]))
+def _touch_from_dict(d: dict) -> _Touch | None:
+    """The inverse of _touch_dict, exact or absent (round6):
+    coerced text/bool or wrong-side QM geometry fabricated a
+    completed touch that never formed."""
+    if not isinstance(d, dict):
+        return None
+    direction = direction_of(d.get("direction"))
+    idx = {k: bar_index(d.get(k)) for k in
+           ("touch_index", "break_index", "p0_index", "p1_index",
+            "p2_index", "max_hold_bars")}
+    price = {k: fin_pos(d.get(k)) for k in
+             ("qm_level", "head", "neckline", "atr",
+              "stop_buffer_atr", "min_target_r")}
+    tags = d.get("tags") or []
+    if direction == 0 or None in idx.values() \
+            or None in price.values() \
+            or not isinstance(tags, (list, tuple)) \
+            or not all(isinstance(t, str) for t in tags) \
+            or not idx["p0_index"] < idx["p1_index"] \
+            < idx["p2_index"] <= idx["break_index"] \
+            <= idx["touch_index"] \
+            or (price["neckline"] - price["qm_level"]) \
+            * direction <= 0 \
+            or (price["qm_level"] - price["head"]) \
+            * direction <= 0:
+        return None
+    return _Touch(direction=direction,
+                  touch_index=idx["touch_index"],
+                  qm_level=price["qm_level"], head=price["head"],
+                  neckline=price["neckline"],
+                  break_index=idx["break_index"],
+                  p0_index=idx["p0_index"], p1_index=idx["p1_index"],
+                  p2_index=idx["p2_index"], atr=price["atr"],
+                  tags=list(tags),
+                  stop_buffer_atr=price["stop_buffer_atr"],
+                  max_hold_bars=idx["max_hold_bars"],
+                  min_target_r=price["min_target_r"])

@@ -73,7 +73,8 @@ _TF_MIN = {"M5": 5, "M15": 15, "H1": 60, "H4": 240, "D1": 1440}
 def _frame_ok(df, tf: str) -> bool:
     """Sound OHLC + time column + median spacing is ``tf``."""
     if not sound_ohlc_frame(df) or len(df) < 3 \
-            or "time" not in df or tf not in _TF_MIN:
+            or "time" not in df or tf not in _TF_MIN \
+            or list(df.columns).count("time") != 1:
         return False
     times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)) \
         if not pd.api.types.is_datetime64_any_dtype(df["time"]) \
@@ -117,7 +118,8 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
     d = _exact_dir(d)
     stop = _finite_pos(stop)
     if d == 0 or stop is None or not sound_ohlc_frame(df) \
-            or isinstance(i, bool) or not isinstance(i, int) \
+            or isinstance(i, bool) \
+            or not isinstance(i, (int, np.integer)) \
             or isinstance(timeout, bool) \
             or not isinstance(timeout, int) or timeout < 1 \
             or _finite_pos(rr) is None \
@@ -126,6 +128,7 @@ def simulate(df, i, d, stop, rr=1.5, timeout=96, spread=SPREAD):
             or not math.isfinite(float(spread)) or spread < 0 \
             or i < 0 or i + 1 >= len(df):
         return None
+    i = int(i)
     c = df["close"].to_numpy(float); h = df["high"].to_numpy(float)
     lo = df["low"].to_numpy(float); o = df["open"].to_numpy(float)
     entry = c[i]; risk = (entry - stop) * d
@@ -156,11 +159,13 @@ def run_trades(df, trades, timeout=96):
             i, d, stop, tag = tr
         except (TypeError, ValueError):
             continue
-        if isinstance(i, bool) or not isinstance(i, int) \
+        if isinstance(i, bool) \
+                or not isinstance(i, (int, np.integer)) \
                 or _exact_dir(d) == 0 \
                 or _finite_pos(stop) is None:
             continue
-        key = (i, _exact_dir(d), float(stop), str(tag))
+        i = int(i)
+        key = (i, _exact_dir(d), float(stop))
         if key in seen_t:
             continue
         seen_t.add(key)
@@ -189,8 +194,12 @@ def ichimoku(df, tenkan=9, kijun=26, senkou_b=52, disp=26):
     for _p in (tenkan, kijun, senkou_b):
         if isinstance(_p, bool) or not isinstance(_p, int) or _p < 1:
             raise ValueError("ichimoku periods must be positive ints")
-    if isinstance(disp, bool) or not isinstance(disp, int) or disp < 0:
-        raise ValueError("ichimoku displacement must be >= 0")
+    if isinstance(disp, bool) or not isinstance(disp, int) \
+            or disp < 1 or disp >= len(df):
+        raise ValueError(
+            "ichimoku displacement must be in [1, len(df))")
+    if not sound_ohlc_frame(df):
+        raise ValueError("ichimoku frame is not sound OHLC")
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float); n = len(df)
 
@@ -308,7 +317,10 @@ def ichimoku_trades(m15, h1, h4):
                 else (tk[j - 1] >= kj[j - 1] and tk[j] < kj[j])
             if not cross:
                 continue
-            i = int(np.searchsorted(m15_end, h1_end[j], side="left"))
+            # Entry at the NEXT M15 close after the H1 cross
+            # bar ends, not the simultaneous close (play6b).
+            i = int(np.searchsorted(m15_end, h1_end[j],
+                                    side="right"))
             # Entry bar must exist and the cross must be fresh
             # against it: an ancient H1 cross used to map onto
             # M15 bar 0 / the first bar after a long gap.
@@ -436,7 +448,7 @@ def candle_marginal(m15, triggers):
                 or atr[i] <= 0 or _finite_pos(c[i]) is None \
                 or (c[i] - stop) * d <= 0:
             continue
-        _key = (i, d, stop, str(getattr(t, "kind", "")))
+        _key = (i, d, stop)
         if _key in _seen_trig:
             continue
         _seen_trig.add(_key)
@@ -447,7 +459,9 @@ def candle_marginal(m15, triggers):
         if risk <= 0:
             continue
         found = None
-        for k in range(i, min(len(m15) - 1, i + 40)):
+        # Confirmation is a stage AFTER the trigger bar,
+        # not the same close (play6b).
+        for k in range(i + 1, min(len(m15) - 1, i + 41)):
             if k > i:
                 if d > 0 and c[k] < stop or d < 0 and c[k] > stop:
                     break

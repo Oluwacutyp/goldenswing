@@ -124,6 +124,8 @@ __all__ = [
     "FVGMidlinePlaybook",
     "FVGLimitH4Playbook", "FVGLimitPlaybook",
     "MacdHierM1Playbook", "CisdHaHierPlaybook",
+    "InversionHierM1Playbook", "QmM5HierM1Playbook",
+    "OwnerShapeHaHierPlaybook",
     "CloudHierM1Playbook", "CloudHaHierPlaybook",
     "FibHierM1Playbook", "SweepReversalHaHierPlaybook",
     "IfvgHierM1Playbook", "BprHierM1Playbook", "QmM5HierM5BosPlaybook", "IfvgHierM5BosPlaybook", "HaBearishHaramiM15HierM5BosPlaybook", "CciHierM5BosPlaybook", "KeltnerHierM1ClosePlaybook", "HaBearishHaramiM15HierM1ClosePlaybook", "BbReversionCounterM1ClosePlaybook", "IfvgHierRetestPlaybook", "HaBearishHaramiM15HierRetestPlaybook", "QmM5HierRetestPlaybook", "RsiDivCounterM1Playbook",

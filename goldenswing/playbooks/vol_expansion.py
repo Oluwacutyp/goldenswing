@@ -48,6 +48,7 @@ from ..live import vol_expansion as _vol
 from ..live.regime import classify_regime
 from ..live.shared_mechanisms import assess_r_floor, resolve_reentry_anchor
 from .base import Candidate, EngineContext, Playbook
+from .live_band import live_band_ok
 from .signal_sanity import signal_sane
 
 FAMILY = "volatility_expansion"
@@ -89,7 +90,8 @@ class _VolExpansionBase(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
-        return signal_sane(signal, ctx)
+        ok, reason = signal_sane(signal, ctx)
+        return live_band_ok(signal, ctx) if ok else (ok, reason)
 
     def __init__(self) -> None:
         self._processed = -1  # last bar run through live_signal

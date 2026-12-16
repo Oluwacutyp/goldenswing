@@ -95,7 +95,8 @@ from .common import (FLOOR_MIN_INVALIDATION_ATR, STOP_BUFFER_ATR,
                      simulate_exit)
 from ..live.atr import FrameAtr
 from .signal_sanity import (
-    append_unique_setup, bar_index, context_of, facts_match_signal,
+    append_unique_setup, bar_index, context_of, direction_of,
+    facts_match_signal, fin_pos,
     geometry_facts_ok, instrument_ok, signal_sane)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -120,6 +121,43 @@ HTF_FRESH_BARS = 24
 #: while the HTF-gate fix work runs.
 LADDER_ADOPTED = False
 SCORE_CALIBRATED = False
+
+
+def _restored_zone(key, v) -> dict | None:
+    """A restored registry zone, coherent or absent (round6):
+    key IS the formed bar, exact direction, finite positive
+    top > bottom, state exactly holding/inverted with the
+    inversion bar present iff inverted and after formation.
+    Junk restored verbatim bricked live; a key/formed mismatch
+    consumed the wrong zone."""
+    if not isinstance(v, dict):
+        return None
+    formed = bar_index(v.get("formed_idx"))
+    try:
+        key_i = int(key)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isinstance(key, bool) or formed is None or key_i != formed \
+            or str(key) != str(formed):
+        return None
+    d = direction_of(v.get("direction"))
+    top, bottom = fin_pos(v.get("top")), fin_pos(v.get("bottom"))
+    state = v.get("state")
+    inv = v.get("inversion_idx")
+    if d == 0 or top is None or bottom is None or top <= bottom:
+        return None
+    if state == "holding":
+        if inv is not None:
+            return None
+    elif state == "inverted":
+        inv = bar_index(inv)
+        if inv is None or inv <= formed:
+            return None
+    else:
+        return None
+    return {"top": top, "bottom": bottom, "direction": d,
+            "formed_idx": formed, "state": state,
+            "inversion_idx": inv}
 
 
 class _Engine:
@@ -243,10 +281,18 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        state = state or {}
-        eng.registry = {int(k): dict(v)
-                        for k, v in state.get("registry", {}).items()}
-        eng.consumed = set(state.get("consumed", []))
+        state = state if isinstance(state, dict) else {}
+        raw = state.get("registry", {})
+        eng.registry = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                rec = _restored_zone(k, v)
+                if rec is not None:
+                    eng.registry[rec["formed_idx"]] = rec
+        consumed = state.get("consumed", [])
+        eng.consumed = {i for i in map(bar_index, consumed)
+                        if i is not None} \
+            if isinstance(consumed, (list, tuple, set)) else set()
         tracker_state = state.get("tracker")
         if tracker_state is not None:
             eng._tracker = FVGTracker.from_dict(tracker_state)

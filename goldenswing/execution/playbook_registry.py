@@ -681,7 +681,7 @@ class PlaybookSpec:
                 f"{self.name}: flip_premise must be bounded "
                 f"single-line text")
         studies = self.chart_studies
-        if isinstance(studies, (list, tuple)):
+        if type(studies) in (list, tuple):
             studies = tuple(studies)
             object.__setattr__(self, "chart_studies", studies)
         if type(studies) is not tuple or any(
@@ -692,9 +692,12 @@ class PlaybookSpec:
                 f"{self.name}: chart_studies must be a tuple of "
                 f"study names")
         clocks = self.clocks
-        if isinstance(clocks, (list, tuple)):
-            clocks = tuple(tuple(pair) if isinstance(
-                pair, (list, tuple)) else pair for pair in clocks)
+        if type(clocks) in (list, tuple):
+            # Exact containers only: a list subclass whose
+            # __iter__ raises crashed spec construction with a
+            # RuntimeError instead of refusing the declaration.
+            clocks = tuple(tuple(pair) if type(pair) in (list, tuple)
+                           else pair for pair in clocks)
             object.__setattr__(self, "clocks", clocks)
         if type(clocks) is not tuple or any(
                 type(pair) is not tuple or len(pair) != 2

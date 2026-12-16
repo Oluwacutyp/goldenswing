@@ -88,6 +88,7 @@ from .qm_checklist import checklist_evidence, conviction_score_delta
 from .signal_sanity import (
     bar_index,
     context_of,
+    direction_of,
     facts_match_signal,
     fin,
     fin_pos,
@@ -198,9 +199,18 @@ class _Pivot:
         return {"index": self.index, "price": self.price, "side": self.side}
 
     @classmethod
-    def from_dict(cls, d: dict) -> _Pivot:
-        return cls(index=int(d["index"]), price=float(d["price"]),
-                   side=int(d["side"]))
+    def from_dict(cls, d: dict) -> _Pivot | None:
+        # Exact or absent (round6): int("10")/float("3700")/
+        # side=True fabricated pivots; NaN prices and side 7
+        # restored verbatim into the streaming machine.
+        if not isinstance(d, dict):
+            return None
+        index = bar_index(d.get("index"))
+        price = fin_pos(d.get("price"))
+        side = direction_of(d.get("side"))
+        if index is None or price is None or side == 0:
+            return None
+        return cls(index=index, price=price, side=side)
 
 
 @dataclass
@@ -232,14 +242,30 @@ class _Triple:
                 "validity_bars": int(self.validity_bars)}
 
     @classmethod
-    def from_dict(cls, d: dict) -> _Triple:
-        return cls(direction=int(d["direction"]),
-                   p0=_Pivot.from_dict(d["p0"]),
-                   p1=_Pivot.from_dict(d["p1"]),
-                   p2=_Pivot.from_dict(d["p2"]),
-                   sweep_head=bool(d.get("sweep_head", False)),
-                   validity_log_odds=d.get("validity_log_odds"),
-                   validity_bars=int(d.get("validity_bars", 0)))
+    def from_dict(cls, d: dict) -> _Triple | None:
+        if not isinstance(d, dict):
+            return None
+        direction = direction_of(d.get("direction"))
+        p0 = _Pivot.from_dict(d.get("p0"))
+        p1 = _Pivot.from_dict(d.get("p1"))
+        p2 = _Pivot.from_dict(d.get("p2"))
+        sweep = d.get("sweep_head", False)
+        log_odds = d.get("validity_log_odds")
+        bars = bar_index(d.get("validity_bars", 0))
+        if direction == 0 or None in (p0, p1, p2) \
+                or not isinstance(sweep, bool) or bars is None \
+                or (log_odds is not None and fin(log_odds) is None) \
+                or not p0.index < p1.index < p2.index \
+                or p0.side != -direction or p1.side != direction \
+                or p2.side != -direction \
+                or (p1.price - p0.price) * direction <= 0 \
+                or (p1.price - p2.price) * direction <= 0:
+            return None
+        return cls(direction=direction, p0=p0, p1=p1, p2=p2,
+                   sweep_head=sweep,
+                   validity_log_odds=(None if log_odds is None
+                                      else fin(log_odds)),
+                   validity_bars=bars)
 
     @property
     def head(self) -> float:
@@ -273,12 +299,25 @@ class _Broken:
                 "validity_bars": int(self.validity_bars)}
 
     @classmethod
-    def from_dict(cls, d: dict) -> _Broken:
-        return cls(triple=_Triple.from_dict(d["triple"]),
-                   break_index=int(d["break_index"]),
-                   displacement=bool(d.get("displacement", False)),
-                   validity_log_odds=d.get("validity_log_odds"),
-                   validity_bars=int(d.get("validity_bars", 0)))
+    def from_dict(cls, d: dict) -> _Broken | None:
+        if not isinstance(d, dict):
+            return None
+        triple = _Triple.from_dict(d.get("triple"))
+        break_index = bar_index(d.get("break_index"))
+        displacement = d.get("displacement", False)
+        log_odds = d.get("validity_log_odds")
+        bars = bar_index(d.get("validity_bars", 0))
+        if triple is None or break_index is None \
+                or break_index < triple.p2.index \
+                or not isinstance(displacement, bool) \
+                or bars is None \
+                or (log_odds is not None and fin(log_odds) is None):
+            return None
+        return cls(triple=triple, break_index=break_index,
+                   displacement=displacement,
+                   validity_log_odds=(None if log_odds is None
+                                      else fin(log_odds)),
+                   validity_bars=bars)
 
 
 @dataclass
@@ -969,15 +1008,18 @@ class QMPlaybookBase(Playbook):
     def import_state(self, state: dict) -> None:
         # {} means RESET (fresh load / rebase fast-forward): build a
         # FRESH engine, never keep stale streaming state.
-        state = state or {}
-        self._processed = int(state.get("processed", -1))
+        state = state if isinstance(state, dict) else {}
+        proc = state.get("processed", -1)
+        self._processed = proc if isinstance(proc, int) \
+            and not isinstance(proc, bool) and proc >= -1 else -1
         self._engine = _QMEngine(self.params)
-        self._engine.pivots = [_Pivot.from_dict(p)
-                                for p in state.get("pivots", [])]
-        self._engine.pending = [_Triple.from_dict(tr)
-                                for tr in state.get("pending", [])]
-        self._engine.broken = [_Broken.from_dict(br)
-                                for br in state.get("broken", [])]
+        for attr, cls in (("pivots", _Pivot), ("pending", _Triple),
+                          ("broken", _Broken)):
+            raw = state.get(attr, [])
+            setattr(self._engine, attr,
+                    [r for r in map(cls.from_dict, raw)
+                     if r is not None]
+                    if isinstance(raw, (list, tuple)) else [])
 
 
 class QMM5Playbook(QMPlaybookBase):

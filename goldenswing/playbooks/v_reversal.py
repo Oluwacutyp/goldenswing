@@ -52,7 +52,8 @@ from .base import Candidate, EngineContext, Playbook
 from .common import (MAX_HOLD_BARS, STOP_BUFFER_ATR, TARGET_R, simulate_exit)
 from ..live.atr import FrameAtr
 from .signal_sanity import (
-    bar_index, context_of, facts_match_signal, geometry_facts_ok,
+    bar_index, context_of, direction_of, facts_match_signal,
+    fin_pos, geometry_facts_ok,
     instrument_ok, signal_sane)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -74,6 +75,25 @@ SPIKE_RANGE_ATR = 0.8
 SPIKE_WICK_FRAC = 0.6
 #: Preceding down leg: close < close-5 - this x ATR.
 LEG_DECLINE_ATR = 0.5
+
+
+def _restored_spike(p) -> dict | None:
+    """A restored pending spike, coherent or absent (round6):
+    exact direction/indices, finite positive extreme/mid with
+    the extreme beyond the mid on the spike side.  Junk
+    restored verbatim bricked live."""
+    if not isinstance(p, dict):
+        return None
+    d = direction_of(p.get("direction"))
+    extreme, mid = fin_pos(p.get("extreme")), fin_pos(p.get("mid"))
+    spike = bar_index(p.get("spike_idx"))
+    expiry = bar_index(p.get("expiry"))
+    if d == 0 or extreme is None or mid is None \
+            or (mid - extreme) * d <= 0 \
+            or spike is None or expiry is None or expiry < spike:
+        return None
+    return {"direction": d, "spike_idx": spike,
+            "extreme": extreme, "mid": mid, "expiry": expiry}
 
 
 class _Engine:
@@ -152,7 +172,11 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        eng.pending = [dict(p) for p in (state or {}).get("pending", [])]
+        raw = state.get("pending", []) \
+            if isinstance(state, dict) else []
+        eng.pending = [r for r in map(_restored_spike, raw)
+                       if r is not None] \
+            if isinstance(raw, (list, tuple)) else []
         return eng
 
 

@@ -72,7 +72,9 @@ from .signal_sanity import (
     append_unique_setup,
     bar_index,
     context_of,
+    direction_of,
     facts_match_signal,
+    fin_pos,
     geometry_facts_ok,
     instrument_ok,
     signal_sane,
@@ -109,6 +111,24 @@ DISP_BODY_AVG = 1.5
 OB_LOOKBACK = 5
 #: OB lifetime after formation (bars).
 OB_MAX_AGE = 100
+
+
+def _restored_ob(p) -> dict | None:
+    """A restored pending OB, coherent or absent (round6): exact
+    direction/indices, finite positive zone with top > bottom,
+    block bar before formation.  A junk record restored verbatim
+    raised KeyError on every live bar and bricked the playbook."""
+    if not isinstance(p, dict):
+        return None
+    d = direction_of(p.get("direction"))
+    top, bottom = fin_pos(p.get("top")), fin_pos(p.get("bottom"))
+    ob_idx = bar_index(p.get("ob_idx"))
+    formed = bar_index(p.get("formed_idx"))
+    if d == 0 or top is None or bottom is None or top <= bottom \
+            or ob_idx is None or formed is None or ob_idx > formed:
+        return None
+    return {"direction": d, "top": top, "bottom": bottom,
+            "ob_idx": ob_idx, "formed_idx": formed}
 
 
 class _Engine:
@@ -203,7 +223,11 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> _Engine:
         eng = cls()
-        eng.pending = [dict(p) for p in (state or {}).get("pending", [])]
+        raw = (state or {}).get("pending", []) \
+            if isinstance(state, dict) else []
+        eng.pending = [r for r in map(_restored_ob, raw)
+                       if r is not None] \
+            if isinstance(raw, (list, tuple)) else []
         return eng
 
 

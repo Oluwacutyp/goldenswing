@@ -288,7 +288,9 @@ def earner_triggers(name, h1, h4):
     subclass + registry line in registered_earners (parent ships).
     """
     from goldenswing.playbooks.owner_method import Trigger
-    variant = EARNERS[name]
+    variant = EARNERS.get(name) if isinstance(name, str) else None
+    if variant is None:
+        return []  # unknown earner vocabulary: named refusal
     trades = chart_pattern2_trades(h1, h4).get(variant, [])
     close = h1["close"].to_numpy(float)
     pairs = []

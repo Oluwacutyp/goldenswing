@@ -103,7 +103,17 @@ def sma(x: np.ndarray, n: int) -> np.ndarray:
 
 
 def direction_series(df: pd.DataFrame) -> np.ndarray:
-    close = df["close"].to_numpy(float)
+    try:
+        if not isinstance(df, pd.DataFrame) \
+                or list(df.columns).count("close") != 1 \
+                or pd.api.types.is_bool_dtype(df["close"].dtype) \
+                or not pd.api.types.is_numeric_dtype(
+                    df["close"].dtype):
+            n = len(df) if hasattr(df, "__len__") else 0
+            return np.zeros(n, dtype=int)
+        close = df["close"].to_numpy(float)
+    except (TypeError, ValueError, KeyError):
+        return np.zeros(0, dtype=int)
     s50, s200 = sma(close, 50), sma(close, 200)
     d = np.zeros(len(df), dtype=int)
     d[(close > s200) & (s50 > s200)] = 1
@@ -258,19 +268,24 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     target = _finite_pos(getattr(t, "target", None))
     if d == 0 or entry is None or stop is None or target is None \
             or isinstance(t.index, bool) \
-            or not isinstance(t.index, int) \
+            or not isinstance(t.index, (int, np.integer)) \
             or isinstance(timeout, bool) \
             or not isinstance(timeout, int) or timeout < 1 \
             or isinstance(spread, bool) \
             or not isinstance(spread, (int, float)) \
             or not math.isfinite(float(spread)) or spread < 0:
         return None
-    t = Trigger(t.kind, t.index, d, entry, stop, target,
+    t = Trigger(t.kind, int(t.index), d, entry, stop, target,
                 getattr(t, "zone", (0.0, 0.0)))
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float); o = df["open"].to_numpy(float)
     risk = (t.entry - t.stop) * d
     if risk <= 0 or t.index < 0 or t.index + 1 >= len(df):
+        return None
+    # The entry price must have traded inside the entry bar:
+    # a fabricated entry far from the market minted R from
+    # nothing (play6b).  Limit fills sit inside the fill bar.
+    if not lo[t.index] <= t.entry <= h[t.index]:
         return None
     if (t.target - t.entry) * d <= 0:
         return None
@@ -297,15 +312,21 @@ def simulate(df: pd.DataFrame, t: Trigger, spread: float = SPREAD_GOLD,
     return {"r": float(r), "exit": end - 1, "why": "timeout"}
 
 
-DUR = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
+DUR = {"M1": 1, "M5": 5, "M15": 15, "H1": 60, "H4": 240,
+       "D1": 1440}
 
 
 def asof_dir(htf: pd.DataFrame, dirs: np.ndarray, tf: str,
              times: pd.Series) -> np.ndarray:
     """Direction of last HTF bar CLOSED by each M15 bar end.
     Stale (dead-feed) or mislabelled-spacing HTF reads 0."""
-    out = np.zeros(len(times), dtype=int)
-    if tf not in DUR or htf is None or "time" not in htf \
+    try:
+        n_q = len(times)
+    except TypeError:
+        return np.zeros(0, dtype=int)
+    out = np.zeros(n_q, dtype=int)
+    if tf not in DUR or not isinstance(htf, pd.DataFrame) \
+            or "time" not in htf \
             or len(dirs) != len(htf) \
             or not _spacing_ok(tf, htf["time"]):
         return out
@@ -325,6 +346,14 @@ def asof_dir(htf: pd.DataFrame, dirs: np.ndarray, tf: str,
 def key_level(h4: pd.DataFrame, times: pd.Series,
               price: np.ndarray) -> np.ndarray:
     """Price within 0.25xH4-ATR of a recent H4 swing or unfilled FVG."""
+    try:
+        out = np.zeros(len(times), dtype=bool)
+    except TypeError:
+        return np.zeros(0, dtype=bool)
+    if not sound_ohlc_frame(h4) or "time" not in h4 \
+            or not _spacing_ok("H4", h4["time"]) \
+            or len(price) != len(times):
+        return out
     h = h4["high"].to_numpy(float); lo = h4["low"].to_numpy(float)
     c = h4["close"].to_numpy(float)
     atr = atr_series(h, lo, c)
@@ -332,10 +361,6 @@ def key_level(h4: pd.DataFrame, times: pd.Series,
     fvgs = fvg_zones(h4)
     end = (h4["time"] + pd.Timedelta(minutes=240)).to_numpy()
     q = (times + pd.Timedelta(minutes=15)).to_numpy()
-    out = np.zeros(len(times), dtype=bool)
-    if not _spacing_ok("H4", h4["time"]) \
-            or len(price) != len(times):
-        return out
     for n in range(len(times)):
         k = np.searchsorted(end, q[n], side="right") - 1
         if k < 0 or not np.isfinite(atr[k]) or atr[k] <= 0 \
@@ -506,7 +531,11 @@ def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
                     max(extreme, h[k])
                 if (lo[k] <= lvl236) if d > 0 else (h[k] >= lvl236):
                     retraced = True
-                if retraced and d in bos_by_m15.get(k, []):
+                # Latest BOS in the bucket must be the trade
+                # direction: an opposite BOS after it flipped
+                # structure before the M15 close (play6b).
+                bucket = bos_by_m15.get(k, [])
+                if retraced and bucket and bucket[-1] == d:
                     stop = (min(extreme, lvl618) - 0.1 * atr[k]) \
                         if d > 0 else \
                         (max(extreme, lvl618) + 0.1 * atr[k])
@@ -525,7 +554,8 @@ def gen_triggers(m15: pd.DataFrame, m5: pd.DataFrame):
 def stats(rows: list[dict]) -> dict:
     rows = [x for x in (rows or [])
             if isinstance(x, dict)
-            and isinstance(x.get("r"), (int, float))
+            and isinstance(x.get("r"),
+                           (int, float, np.integer, np.floating))
             and not isinstance(x.get("r"), bool)
             and math.isfinite(float(x["r"]))]
     if not rows:

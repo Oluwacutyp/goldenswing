@@ -16,11 +16,60 @@ import math
 import re
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 from ..backtest.harness import Outcome
 from ..contextmap import HuntingGround
 from ..reader.state import MarketState
+
+#: Exact numeric scalar types a producer may legitimately emit
+#: (plain int/float, or a numpy scalar read off a frame/array).
+#: A SUBCLASS of int/float is never exact: one overriding
+#: __eq__/__float__ fabricates a direction/price the trigger
+#: never declared (EvilInt(2) == 1 read as a long, direction 2
+#: leaked downstream) while reading identically in the journal.
+_EXACT_NUMBERS = (int, float, np.float16, np.float32, np.float64,
+                  np.int8, np.int16, np.int32, np.int64,
+                  np.uint8, np.uint16, np.uint32, np.uint64)
+_EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
+               np.uint8, np.uint16, np.uint32, np.uint64)
+
+
+def _plain_copy(value, _seen=frozenset()):
+    """A plain, unaliased copy of fact data: dict/list/tuple/set
+    subclasses become plain containers, str/int/float subclasses
+    become their plain content, anything else deep-copies (an
+    uncopyable field rides by reference).  Caller mutation after
+    emission — or a lying container — can never rewrite a
+    candidate's facts, a trigger snapshot or a verdict's costs.
+    Cycles read as empty containers, never a recursion crash."""
+    if isinstance(value, dict):
+        if id(value) in _seen:
+            return {}
+        seen = _seen | {id(value)}
+        return {_plain_copy(k, seen): _plain_copy(v, seen)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if id(value) in _seen:
+            return [] if isinstance(value, list) else ()
+        seen = _seen | {id(value)}
+        items = [_plain_copy(v, seen) for v in value]
+        return items if isinstance(value, list) else tuple(items)
+    if isinstance(value, (set, frozenset)):
+        try:
+            return {_plain_copy(v, _seen) for v in value}
+        except TypeError:
+            return set(value)
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    return _safe_deepcopy(value)
 
 
 def canonical_instrument(symbol: str) -> str:
@@ -35,7 +84,11 @@ def canonical_instrument(symbol: str) -> str:
     else passes through unchanged, so a genuinely wrong instrument
     (e.g. EURUSD) still trips the tripwire exactly as before.
     """
-    if not isinstance(symbol, str):
+    if type(symbol) is not str:
+        # A str subclass overriding strip/upper canonicalizes a
+        # forged instrument (EURUSD content, XAUUSD strip) past
+        # the tripwire; homoglyph/fullwidth spellings never match
+        # the ASCII pattern below and trip it as themselves.
         return ""
     s = symbol.strip().upper()
     # Only a real broker suffix canonicalizes (single letter:
@@ -51,26 +104,26 @@ def _exact_direction(value) -> int:
     """Exactly +1/-1, else 0.  ``int(1.9)`` truncating to a long,
     ``True`` as a long and ``"1"`` as a long all fabricate a side
     the trigger never declared; NaN/inf/text must not raise."""
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
+    if type(value) not in _EXACT_NUMBERS:
         return 0
-    if isinstance(value, float) and not math.isfinite(value):
-        return 0
-    return int(value) if value in (1, -1) else 0
+    out = float(value)
+    return int(out) if out in (1.0, -1.0) else 0
 
 
 def _finite_number(value) -> float | None:
     """An exact finite number (never bool/text), else None."""
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
+    if type(value) not in _EXACT_NUMBERS:
         return None
     out = float(value)
     return out if math.isfinite(out) else None
 
 
 def _positive_price(value) -> float | None:
+    # Absurd-price bound (gold trades in the thousands; the
+    # bar-index cap's analogue): 1e308 geometry overflows
+    # sizing/friction arithmetic downstream.
     out = _finite_number(value)
-    return out if out is not None and out > 0 else None
+    return out if out is not None and 0 < out <= 10 ** 7 else None
 
 
 def sound_spread(value, default: float = 0.24) -> float:
@@ -98,7 +151,9 @@ def sound_ohlc_frame(df) -> bool:
     crashed); complex prices discarded their imaginary part;
     impossible bars crashed the FVG-tracker playbooks and
     fabricated candidates in others (play3 lane)."""
-    if not isinstance(df, pd.DataFrame):
+    if type(df) is not pd.DataFrame:
+        # A DataFrame subclass can lie about columns/length/
+        # values per read; producers emit plain frames.
         return False
     cols = list(df.columns)
     for col in ("open", "high", "low", "close"):
@@ -117,11 +172,37 @@ def sound_ohlc_frame(df) -> bool:
             df.index.hasnans
             or not df.index.is_monotonic_increasing):
         return False
-    if list(df.columns).count("time") == 1 and \
-            pd.api.types.is_datetime64_any_dtype(df["time"]):
-        times = df["time"]
-        if times.isna().any() or not times.is_monotonic_increasing:
+    if list(df.columns).count("time") == 1:
+        # A time column is a clock claim: descending time
+        # strings, epoch ints, or a stale column disagreeing
+        # with the index make every time-reading consumer
+        # (asof bias, session) read a different bar than the
+        # prices belong to — lookahead/stale by construction.
+        raw_time = df["time"]
+        if pd.api.types.is_datetime64_any_dtype(raw_time):
+            times = pd.DatetimeIndex(raw_time)
+        elif pd.api.types.is_numeric_dtype(raw_time) \
+                or pd.api.types.is_bool_dtype(raw_time):
             return False
+        else:
+            try:
+                times = pd.DatetimeIndex(pd.to_datetime(
+                    raw_time, utc=True, errors="raise"))
+            except (TypeError, ValueError, OverflowError):
+                return False
+        if times.hasnans or not times.is_monotonic_increasing:
+            return False
+        if isinstance(df.index, pd.DatetimeIndex) and len(df) \
+                and (times.tz is None) == (df.index.tz is None):
+            # Same tz-awareness: the two clocks must name the
+            # same bars.  Mixed awareness keeps the monotonic
+            # check only (wall-clock vs UTC frames are a
+            # producer convention, not a disagreement proof).
+            left = times.tz_convert("UTC") if times.tz else times
+            right = df.index.tz_convert("UTC") \
+                if df.index.tz else df.index
+            if not (left.asi8 == right.asi8).all():
+                return False
     if len(df) == 0:
         return True
     try:
@@ -176,17 +257,24 @@ class EngineContext:
             self.df = pd.DataFrame(
                 {col: pd.Series(dtype=float)
                  for col in ("open", "high", "low", "close")})
-        if isinstance(self.states, tuple):
+        else:
+            # Own the frame: caller mutation after construction
+            # (appended future bars, rewritten closes) must not
+            # rewrite the validated chart under the playbooks.
+            self.df = self.df.copy(deep=True)
+        if type(self.states) in (list, tuple):
             self.states = list(self.states)
-        elif not isinstance(self.states, list):
+        else:
             self.states = []
         years = _finite_number(self.years)
         self.years = years if years is not None and years >= 0 else 0.0
         balance = _positive_price(self.start_balance)
         self.start_balance = balance if balance is not None else 10_000.0
-        if self.trap_features is not None and not isinstance(
-                self.trap_features, pd.DataFrame):
-            self.trap_features = None
+        if self.trap_features is not None:
+            self.trap_features = (
+                self.trap_features.copy(deep=True)
+                if type(self.trap_features) is pd.DataFrame
+                else None)
     start_balance: float = 10_000.0
     forecast_table: object = None  # ForecastTable | None — the quality
     # dial: horizon agreement earns a confluence bonus / sizing input,
@@ -220,20 +308,24 @@ class Candidate:
         # downstream (NaN sorts nowhere); corrupt reads as 0.
         score = _finite_number(self.base_score)
         self.base_score = score if score is not None else 0.0
-        if not isinstance(self.playbook, str):
-            self.playbook = ""
-        if not isinstance(self.thesis, str):
-            self.thesis = ""
-        if not isinstance(self.context, dict):
-            self.context = {}
+        # Plain content only: a str subclass whose __eq__/__ne__
+        # answer for another playbook is an alias, and caller
+        # mutation of the context dict after emission must not
+        # rewrite the candidate's setup facts.
+        self.playbook = str.__str__(self.playbook) \
+            if isinstance(self.playbook, str) else ""
+        self.thesis = str.__str__(self.thesis) \
+            if isinstance(self.thesis, str) else ""
+        self.context = _plain_copy(self.context) \
+            if isinstance(self.context, dict) else {}
 
     # Properties are total: a junk outcome reads as absent
     # (-1 / 0), never an AttributeError into the ranking path.
     @property
     def signal_index(self) -> int:
-        idx = getattr(getattr(self.outcome, "signal", None),
-                      "index", None)
-        return idx if _exact_bar_index(idx) is not None else -1
+        idx = _exact_bar_index(getattr(
+            getattr(self.outcome, "signal", None), "index", None))
+        return idx if idx is not None else -1
 
     @property
     def direction(self) -> int:
@@ -243,13 +335,15 @@ class Candidate:
 
     @property
     def entry_index(self) -> int:
-        idx = getattr(self.outcome, "entry_index", None)
-        return idx if _exact_bar_index(idx) is not None else -1
+        idx = _exact_bar_index(
+            getattr(self.outcome, "entry_index", None))
+        return idx if idx is not None else -1
 
     @property
     def exit_index(self) -> int:
-        idx = getattr(self.outcome, "exit_index", None)
-        return idx if _exact_bar_index(idx) is not None else -1
+        idx = _exact_bar_index(
+            getattr(self.outcome, "exit_index", None))
+        return idx if idx is not None else -1
 
     @property
     def r_net(self) -> float:
@@ -258,9 +352,10 @@ class Candidate:
 
 
 def _exact_bar_index(value) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) not in _EXACT_INTS:
         return None
-    return value if 0 <= value <= 10 ** 7 else None
+    out = int(value)
+    return out if 0 <= out <= 10 ** 7 else None
 
 
 def _sound_signal(sig, max_index: int) -> bool:
@@ -277,7 +372,7 @@ def _sound_signal(sig, max_index: int) -> bool:
     if direction == 0 or idx is None or idx > max_index:
         return False
     kind = getattr(sig, "kind", None)
-    if kind is not None and not (isinstance(kind, str) and kind):
+    if kind is not None and not (type(kind) is str and kind):
         return False
     score = getattr(sig, "score", None)
     if score is not None and _finite_number(score) is None:
@@ -285,24 +380,34 @@ def _sound_signal(sig, max_index: int) -> bool:
     entry = getattr(sig, "entry_ref", None)
     stop = getattr(sig, "invalidation", None)
     for value in (entry, stop):
-        if value is not None and value != 0 \
+        # Exact unset only: a float subclass whose __ne__
+        # answers False to 0 read as unset geometry and
+        # skipped every geometry check.
+        if value is not None and not (
+                type(value) in _EXACT_NUMBERS
+                and float(value) == 0.0) \
                 and _positive_price(value) is None:
             return False
     entry_f = _positive_price(entry)
     stop_f = _positive_price(stop)
-    if entry_f is not None and stop_f is not None \
-            and (entry_f - stop_f) * direction <= 0:
-        return False
+    if entry_f is not None and stop_f is not None:
+        risk = (entry_f - stop_f) * direction
+        # Epsilon/overflow risk is degenerate geometry: sizing
+        # divides by it (signal_sanity's floor, at emission).
+        if not math.isfinite(risk) or risk <= entry_f * 1e-9:
+            return False
     targets = getattr(sig, "targets", None)
     if targets is not None:
-        if not isinstance(targets, (list, tuple)):
+        if type(targets) not in (list, tuple):
             return False
         prices = [_positive_price(t) for t in targets]
         if any(t is None for t in prices):
             return False
-        if prices and entry_f is not None \
-                and (prices[0] - entry_f) * direction <= 0:
-            return False
+        if prices and entry_f is not None:
+            dist = (prices[0] - entry_f) * direction
+            if not math.isfinite(dist) \
+                    or dist <= entry_f * 1e-9:
+                return False
     return True
 
 
@@ -313,7 +418,8 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
     R, sound signal geometry."""
     if not isinstance(cand, Candidate):
         return False
-    if not isinstance(playbook_name, str) \
+    if type(playbook_name) is not str \
+            or type(cand.playbook) is not str \
             or cand.playbook != playbook_name:
         return False
     outcome = cand.outcome
@@ -335,7 +441,12 @@ def _filter_emitted(self, out, keep, key):
     """Drop junk/forged/future/duplicate emissions, journalled
     via last_error — never silently, never into the book."""
     kept, seen, dropped = [], set(), 0
-    for item in out:
+    try:
+        items = list(out)
+    except Exception:  # noqa: BLE001 - evil iterator is junk
+        self.last_error = "dropped emission list (unreadable)"
+        return []
+    for item in items:
         try:
             if not keep(item):
                 dropped += 1
@@ -379,7 +490,14 @@ def _wrap_candidates(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
-        if not isinstance(out, list):
+        if type(out) is not list:
+            # A list subclass can lie per iteration (yield the
+            # checked item, then another); producers return
+            # plain lists.
+            self.last_error = "candidates() returned no plain list"
+            return []
+        if type(getattr(self, "name", None)) is not str:
+            self.last_error = "playbook name is not exact text"
             return []
         ctx = bound.arguments.get("ctx")
         try:
@@ -395,11 +513,13 @@ def _wrap_candidates(fn):
             self, out,
             lambda c: _sound_candidate(c, self.name, n_bars),
             lambda c: (c.signal_index, c.direction,
-                       getattr(c.outcome.signal, "entry_ref", None),
-                       getattr(c.outcome.signal, "invalidation",
-                               None),
-                       tuple(getattr(c.outcome.signal, "targets",
-                                     None) or ())))
+                       _positive_price(getattr(
+                           c.outcome.signal, "entry_ref", None)),
+                       _positive_price(getattr(
+                           c.outcome.signal, "invalidation", None)),
+                       tuple(_positive_price(t) for t in
+                             (getattr(c.outcome.signal, "targets",
+                                      None) or ()))))
     return wrapper
 
 
@@ -413,10 +533,8 @@ def _wrap_live_signal(fn):
         if _exact_bar_index(bound.arguments.get("t")) is None:
             return []
         states = bound.arguments.get("states")
-        if isinstance(states, tuple):
-            bound.arguments["states"] = list(states)
-        elif not isinstance(states, list):
-            bound.arguments["states"] = []
+        bound.arguments["states"] = list(states) \
+            if type(states) in (list, tuple) else []
         df = bound.arguments.get("df")
         if df is not None and not sound_ohlc_frame(df):
             return []
@@ -427,23 +545,26 @@ def _wrap_live_signal(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return []
-        if not isinstance(out, list):
+        if type(out) is not list:
+            self.last_error = "live_signal() returned no plain list"
             return []
         t = bound.arguments.get("t")
         return _filter_emitted(
             self, out,
             lambda sig: _sound_signal(sig, t),
-            lambda sig: (sig.index, sig.direction,
-                         getattr(sig, "entry_ref", None),
-                         getattr(sig, "invalidation", None)))
+            lambda sig: (_exact_bar_index(sig.index),
+                         _exact_direction(sig.direction),
+                         _positive_price(
+                             getattr(sig, "entry_ref", None)),
+                         _positive_price(
+                             getattr(sig, "invalidation", None))))
     return wrapper
 
 
 def _wrap_import_state(fn):
     @functools.wraps(fn)
     def wrapper(self, state):
-        if not isinstance(state, dict):
-            state = {}
+        state = _plain_copy(state) if isinstance(state, dict) else {}
         try:
             fn(self, state)
         except Exception as exc:  # noqa: BLE001 - corrupt state
@@ -458,10 +579,11 @@ def _wrap_import_state(fn):
                     f"; reset also failed: "
                     f"{type(reset_exc).__name__}: {reset_exc}")
         processed = getattr(self, "_processed", -1)
-        if isinstance(processed, bool) \
-                or not isinstance(processed, int) \
-                or not -1 <= processed <= 10 ** 6:
+        if type(processed) not in _EXACT_INTS \
+                or not -1 <= int(processed) <= 10 ** 6:
             self._processed = -1
+        else:
+            self._processed = int(processed)
     return wrapper
 
 
@@ -479,18 +601,29 @@ def _wrap_frame_setter(fn):
         signature.bind(self, *args, **kwargs)
 
         def clean(value):
-            if isinstance(value, pd.DataFrame):
-                return value if sound_ohlc_frame(value) else None
+            if type(value) is pd.DataFrame:
+                # Own the threaded frame: caller mutation after
+                # set_frames must not rewrite the chart a
+                # playbook already validated.
+                return value.copy(deep=True) \
+                    if sound_ohlc_frame(value) else None
             if isinstance(value, dict):
-                return {k: clean(v) for k, v in value.items()}
-            if isinstance(value, (list, tuple)):
+                return {_plain_copy(k): clean(v)
+                        for k, v in value.items()}
+            if type(value) in (list, tuple):
                 return [clean(v) for v in value]
-            if value is None or isinstance(
-                    value, (str, int, float, bool)):
+            if isinstance(value, str):
+                return str.__str__(value)
+            if value is None or type(value) in _EXACT_NUMBERS \
+                    or type(value) is bool:
                 return value
             return None
-        args = tuple(clean(a) for a in args)
-        kwargs = {k: clean(v) for k, v in kwargs.items()}
+        try:
+            args = tuple(clean(a) for a in args)
+            kwargs = {k: clean(v) for k, v in kwargs.items()}
+        except Exception as exc:  # noqa: BLE001 - evil container
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return None
         try:
             return fn(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - fail closed
@@ -509,9 +642,11 @@ def _wrap_check(fn):
             out = fn(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - fail closed
             return False, f"context check error: {exc}"
-        if isinstance(out, tuple) and len(out) == 2 \
-                and isinstance(out[0], bool) \
-                and isinstance(out[1], str):
+        if type(out) is tuple and len(out) == 2 \
+                and type(out[0]) is bool \
+                and type(out[1]) is str:
+            # Exact types: a tuple subclass flips its verdict
+            # between the wrapper's read and the gate's.
             return out
         return False, "context check returned no verdict"
     return wrapper
@@ -525,7 +660,7 @@ def _wrap_export_state(fn):
         except Exception as exc:  # noqa: BLE001 - fail closed
             self.last_error = f"{type(exc).__name__}: {exc}"
             return {}
-        return out if isinstance(out, dict) else {}
+        return _plain_copy(out) if isinstance(out, dict) else {}
     return wrapper
 
 
@@ -637,7 +772,7 @@ class Playbook(abc.ABC):
 
     def describe_context(self) -> str:
         """Human-readable required context, from the experiment report."""
-        return self.context_description \
+        return str.__str__(self.context_description) \
             if isinstance(self.context_description, str) else ""
 
     def check_context(self, candidate: Candidate,
@@ -656,6 +791,8 @@ class Playbook(abc.ABC):
         shares the same gates without needing a pre-simulated outcome.
         """
         if not isinstance(candidate, Candidate) \
+                or type(candidate.playbook) is not str \
+                or type(self.name) is not str \
                 or candidate.playbook != self.name \
                 or candidate.outcome is None \
                 or _exact_direction(getattr(
@@ -748,7 +885,7 @@ class Playbook(abc.ABC):
         costs / geometry, is ``invalid`` — never a fabricated
         ``valid`` verdict downstream sizing could trade on.
         """
-        name = self.name if isinstance(self.name, str) and self.name \
+        name = self.name if type(self.name) is str and self.name \
             else type(self).__name__
         trigger_ctx = snapshot_trigger_context(ctx)
         direction = _exact_direction(trigger_ctx.get("direction"))
@@ -772,6 +909,11 @@ class Playbook(abc.ABC):
                 direction=direction, score=0.0,
                 reason="pattern_absent",
                 trigger_context=trigger_ctx)
+        if isinstance(found, dict):
+            # Plain facts: a dict/str/float subclass lies per
+            # read, and the verdict must not alias the tactical
+            # result the caller can still mutate.
+            found = _plain_copy(found)
         if not isinstance(found, dict):
             return PlaybookVerdict(
                 playbook=name, status="invalid",
@@ -793,7 +935,7 @@ class Playbook(abc.ABC):
         costs = found.get("costs")
         if isinstance(costs, dict):
             costs_ok = all(
-                isinstance(k, str)
+                type(k) is str
                 and (_finite_number(v) is not None
                      and _finite_number(v) >= 0)
                 for k, v in costs.items())
@@ -808,24 +950,30 @@ class Playbook(abc.ABC):
             if value is not None and _positive_price(value) is None:
                 geometry_ok = False
         if geometry_ok and entry is not None:
-            entry_f = float(entry)
+            entry_f = _positive_price(entry)
             # Invalidation/stop sit on the loss side, target ahead:
             # a wrong-side level is corrupt geometry, not a trade.
             if invalidation is not None \
                     and (entry_f - invalidation) * direction <= 0:
                 geometry_ok = False
             if stop is not None \
-                    and (entry_f - float(stop)) * direction <= 0:
+                    and (entry_f - _positive_price(stop)) \
+                    * direction <= 0:
                 geometry_ok = False
             if target is not None \
-                    and (float(target) - entry_f) * direction <= 0:
+                    and (_positive_price(target) - entry_f) \
+                    * direction <= 0:
                 geometry_ok = False
-        if score is None or score < 0 or invalidation is None \
+        if score is None or not 0 <= score <= 100 \
+                or invalidation is None \
                 or not costs_ok or not geometry_ok:
+            # Scores live on the 0-100 contract (registry gate
+            # attrs); a 1e308 score overflows every ranking sum.
             return PlaybookVerdict(
                 playbook=name, status="invalid",
                 direction=direction,
-                score=score if score is not None and score >= 0 else 0.0,
+                score=score if score is not None
+                and 0 <= score <= 100 else 0.0,
                 reason="invalid: corrupt score, invalidation, "
                        "costs or geometry",
                 trigger_context=trigger_ctx)
@@ -834,11 +982,14 @@ class Playbook(abc.ABC):
         return PlaybookVerdict(
             playbook=name, status="valid",
             direction=direction, score=score,
-            invalidation=invalidation, costs=costs,
-            entry=entry, stop=stop, target=target,
-            pattern=pattern if isinstance(pattern, str) else name,
-            location=found.get("location"),
-            reason=reason if isinstance(reason, str) else "valid",
+            invalidation=invalidation,
+            costs=_plain_copy(costs),
+            entry=_positive_price(entry),
+            stop=_positive_price(stop),
+            target=_positive_price(target),
+            pattern=pattern if type(pattern) is str else name,
+            location=_plain_copy(found.get("location")),
+            reason=reason if type(reason) is str else "valid",
             trigger_context=trigger_ctx)
 
 @dataclass(frozen=True)
@@ -892,7 +1043,9 @@ def snapshot_trigger_context(ctx) -> dict:
     if ctx is None:
         return {"direction": 0}
     if isinstance(ctx, dict):
-        raw = _safe_deepcopy(ctx)
+        # Plain copy: a dict subclass whose __setitem__ is a
+        # no-op ate the normalised direction whole.
+        raw = _plain_copy(ctx)
     else:
         raw = {}
         for key in ("direction", "trigger_direction", "zone",
@@ -901,7 +1054,7 @@ def snapshot_trigger_context(ctx) -> dict:
                     "amd_phase", "trigger_tf", "zone_tf", "bias_tf"):
             try:
                 if hasattr(ctx, key):
-                    raw[key] = _safe_deepcopy(getattr(ctx, key))
+                    raw[key] = _plain_copy(getattr(ctx, key))
             except Exception:  # noqa: BLE001,S112 - unreadable attr
                 continue
         # EngineContext-style objects carry no trigger fields; the
@@ -913,6 +1066,63 @@ def snapshot_trigger_context(ctx) -> dict:
     if "ttl_bars" not in out and "ttl" in out:
         out["ttl_bars"] = out["ttl"]
     return out
+
+
+def _sound_verdict(verdict, name, trigger_direction: int) -> bool:
+    """A verdict the desk may rank: exact identity/status, the
+    TRIGGER direction (never re-decided), score on the 0-100
+    contract, and — when valid — a real invalidation and
+    geometry that does not contradict itself.  A forged
+    ``valid`` verdict pointing the other way with a NaN score
+    sailed through evaluate_all before this check."""
+    if not isinstance(verdict, PlaybookVerdict):
+        return False
+    if type(verdict.playbook) is not str or not verdict.playbook \
+            or (name and verdict.playbook != name) \
+            or type(verdict.status) is not str \
+            or verdict.status not in (
+                "pattern_absent", "valid", "invalid") \
+            or type(verdict.direction) is not int \
+            or verdict.direction != trigger_direction \
+            or type(verdict.reason) is not str \
+            or type(verdict.pattern) is not str \
+            or type(verdict.trigger_context) is not dict:
+        return False
+    score = _finite_number(verdict.score)
+    if score is None or not 0 <= score <= 100:
+        return False
+    if verdict.status != "valid":
+        return True
+    invalidation = _positive_price(verdict.invalidation)
+    if invalidation is None or trigger_direction == 0:
+        return False
+    costs = verdict.costs
+    if isinstance(costs, dict):
+        if not all(type(k) is str
+                   and _finite_number(v) is not None
+                   and _finite_number(v) >= 0
+                   for k, v in costs.items()):
+            return False
+    else:
+        cost = _finite_number(costs)
+        if cost is None or cost < 0:
+            return False
+    entry = _positive_price(verdict.entry)
+    for value in (verdict.entry, verdict.stop, verdict.target):
+        if value is not None and _positive_price(value) is None:
+            return False
+    if entry is not None:
+        if (entry - invalidation) * trigger_direction <= 0:
+            return False
+        stop = _positive_price(verdict.stop)
+        if stop is not None \
+                and (entry - stop) * trigger_direction <= 0:
+            return False
+        target = _positive_price(verdict.target)
+        if target is not None \
+                and (target - entry) * trigger_direction <= 0:
+            return False
+    return True
 
 
 def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
@@ -931,25 +1141,28 @@ def evaluate_all_playbooks(playbooks, bars, ctx) -> list[PlaybookVerdict]:
         return []
     try:
         roster = list(playbooks)
-    except TypeError:
+    except Exception:  # noqa: BLE001 - evil roster iterates nobody
         return []
+    trigger_direction = _exact_direction(
+        snapshot_trigger_context(ctx).get("direction"))
     verdicts: list[PlaybookVerdict] = []
     seen_ids: set = set()
+    seen_names: set = set()
     for pb in roster:
-        # The same instance listed twice fires once: double
-        # evaluation double-counts one playbook's vote.
-        # Distinct instances are the caller's roster as built.
+        # One playbook, one vote: the same instance listed
+        # twice — or two instances of one named playbook —
+        # double-counts its vote in every ranking sum.
         name = getattr(pb, "name", None)
-        name = name if isinstance(name, str) and name else None
-        if id(pb) in seen_ids:
+        name = name if type(name) is str and name else None
+        if id(pb) in seen_ids or (name and name in seen_names):
             continue
         seen_ids.add(id(pb))
+        if name:
+            seen_names.add(name)
         try:
             verdict = pb.evaluate(bars, ctx)
-            if not isinstance(verdict, PlaybookVerdict) \
-                    or verdict.status not in (
-                        "pattern_absent", "valid", "invalid") \
-                    or (name and verdict.playbook != name):
+            if not _sound_verdict(verdict, name,
+                                  trigger_direction):
                 raise ValueError(
                     f"evaluate returned no verdict: {verdict!r}")
             verdicts.append(verdict)

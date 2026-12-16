@@ -209,10 +209,17 @@ class TrendContext:
         self.entry_struct = _struct_series(df)
         comp = {}
         for tf in ("D1", "H4"):
+            # Absent HTF frame is degenerate-absent evidence
+            # (round6), never a KeyError bricking the scan.
+            htf = frames.get(tf)
+            if htf is None:
+                comp[f"{tf}_struct"] = np.zeros(len(df))
+                comp[f"{tf}_ema"] = np.zeros(len(df))
+                continue
             comp[f"{tf}_struct"] = _asof(
-                frames[tf], _struct_series(frames[tf]), tf, df, entry_tf)
+                htf, _struct_series(htf), tf, df, entry_tf)
             comp[f"{tf}_ema"] = _asof(
-                frames[tf], _ema_dir(frames[tf]), tf, df, entry_tf)
+                htf, _ema_dir(htf), tf, df, entry_tf)
         self.comp = comp
         self.score = (comp["D1_struct"] + comp["H4_struct"]
                       + comp["D1_ema"] + comp["H4_ema"]
@@ -529,8 +536,12 @@ def trend_trades(frames: dict, entry_tf: str,
 
 def earner_triggers(frames: dict, entry_tf: str, method: str,
                     gate: str = "primary") -> list:
-    """Registration-ready triggers for one measured shape."""
-    return trend_trades(frames, entry_tf, gate)[method]
+    """Registration-ready triggers for one measured shape.
+    Unknown method/gate vocabulary is absent, never a KeyError
+    (round6; the chart-pattern MTF sibling already refuses so)."""
+    if method not in METHODS or gate not in GATES:
+        return []
+    return trend_trades(frames, entry_tf, gate).get(method, [])
 
 
 # ------------------------------------------------------- registration shape

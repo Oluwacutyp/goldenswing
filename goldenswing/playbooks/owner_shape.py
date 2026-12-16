@@ -117,7 +117,8 @@ def _frame_ok(df, tf: str) -> bool:
     actually ``tf``.  A mislabelled HTF frame reads forming
     bars as closed (lookahead); a same-frame-for-every-TF
     threading aliases one clock into four votes (play5b)."""
-    if not sound_ohlc_frame(df) or len(df) < 3:
+    if tf not in _DUR_MIN or not sound_ohlc_frame(df) \
+            or len(df) < 3:
         return False
     try:
         times = _times(df)
@@ -149,6 +150,8 @@ def _asof_direction(htf: pd.DataFrame, tf: str,
 
     Confirmed-close only: an H4/H1 bar still forming at the M15
     trigger close never votes."""
+    if tf not in _DUR_MIN:
+        return np.zeros(len(m15_times), dtype=int)
     dirs = direction_series(htf)
     end = (_times(htf)
            + pd.Timedelta(minutes=_DUR_MIN[tf])).to_numpy()
@@ -169,6 +172,8 @@ def _ema200_side_asof(df: pd.DataFrame, tf: str,
     (H1+M15 above EMA200), confirmed-close only.  EMA is the
     Pine-seeded ruler from macd_momentum, the measured pipeline
     of scripts/owner_method_variants.py."""
+    if tf not in _DUR_MIN or not sound_ohlc_frame(df):
+        return np.zeros(len(m15_times), dtype=int)
     close = df["close"].to_numpy(float)
     ema = _ema(close, 200)
     side = np.where(np.isfinite(ema) & (close > ema), 1,
@@ -242,9 +247,15 @@ def _swings_fast(high: np.ndarray, low: np.ndarray, w: int = 2):
     lw = np.lib.stride_tricks.sliding_window_view(low, 2 * w + 1)
     idx = np.arange(w, n - w)
     hc, lc = high[idx], low[idx]
-    is_hi = (hc == hw.max(axis=1)) & (hc[:, None] > hw[:, :w]).all(axis=1) \
+    # Corrupt bars mint nothing, exactly as owner_method:
+    # an inf high used to become a swing level here.
+    hw_ok = np.isfinite(hw).all(axis=1) & (hw > 0).all(axis=1)
+    lw_ok = np.isfinite(lw).all(axis=1) & (lw > 0).all(axis=1)
+    is_hi = hw_ok & (hc == hw.max(axis=1)) \
+        & (hc[:, None] > hw[:, :w]).all(axis=1) \
         & (hc[:, None] >= hw[:, w + 1:]).all(axis=1)
-    is_lo = (lc == lw.min(axis=1)) & (lc[:, None] < lw[:, :w]).all(axis=1) \
+    is_lo = lw_ok & (lc == lw.min(axis=1)) \
+        & (lc[:, None] < lw[:, :w]).all(axis=1) \
         & (lc[:, None] <= lw[:, w + 1:]).all(axis=1)
     out = []
     for pos in np.where(is_hi | is_lo)[0]:
@@ -273,6 +284,8 @@ def _bos_events_fast(df: pd.DataFrame):
             else:
                 last_lo = price
             si += 1
+        if not np.isfinite(c[i]) or c[i] <= 0:
+            continue  # corrupt close breaks nothing
         if last_hi is not None and c[i] > last_hi:
             events.append((i, 1))
             last_hi = None
@@ -292,7 +305,8 @@ def _confirmation(o, h, lo, c, i: int, direction: int):
         return None
     for j in range(max(1, i - 2), i + 1):
         if not np.isfinite([o[j], h[j], lo[j], c[j],
-                            o[j - 1], c[j - 1]]).all() \
+                            o[j - 1], h[j - 1], lo[j - 1],
+                            c[j - 1]]).all() \
                 or h[j] < lo[j]:
             continue
         body = abs(c[j] - o[j])
@@ -651,6 +665,9 @@ class OwnerShapePlaybook(Playbook):
         ``open`` so a desk-native route executes a fresh signal
         promptly instead of after its simulated exit (the
         macd_momentum convention)."""
+        if self.direction_mode not in DIRECTION_MODES \
+                or self.confirmation_tf not in CONFIRMATION_MODES:
+            return []  # respelled mode is not a measured shape
         if not self.frames_threaded:
             return []
         m15 = ctx.df
@@ -846,9 +863,17 @@ class OwnerShapePlaybook(Playbook):
             return False, (
                 f"trigger {ev.get('trigger')!r} not in "
                 f"{TRIGGER_KINDS} — rejected kinds never produce")
+        # Evidence cannot relabel the gates: the mode that
+        # judges is this playbook's, not the candidate's claim.
+        if ev.get("direction_mode", self.direction_mode) \
+                != self.direction_mode:
+            return False, "direction_mode evidence != playbook"
+        if ev.get("confirmation_mode", self.confirmation_tf) \
+                != self.confirmation_tf:
+            return False, "confirmation_mode evidence != playbook"
         align = ev.get("direction_alignment") or {}
         clocks = (("H1", "M15")
-                  if ev.get("direction_mode") == "ema200_h1_m15"
+                  if self.direction_mode == "ema200_h1_m15"
                   else ("H4", "H1", "M15"))
         if not isinstance(align, dict):
             return False, "direction alignment is not a mapping"
@@ -857,8 +882,9 @@ class OwnerShapePlaybook(Playbook):
                 return False, (
                     f"{tf} direction missing — alignment on "
                     f"every clock is the gate, scanner regression")
-            got = (align.get(tf) or {}).get("direction") \
-                if isinstance(align.get(tf), dict) else None
+            got = _exact_dir((align.get(tf) or {}).get(
+                "direction")) \
+                if isinstance(align.get(tf), dict) else 0
             if got != d:
                 return False, (
                     f"{tf} direction {got} != trade direction "
@@ -869,17 +895,24 @@ class OwnerShapePlaybook(Playbook):
                 or conf.get("pattern") not in (
                     "engulfing", "pin", "inside_break"):
             return False, "no confirmation candle on the candidate"
-        if (ev.get("confirmation_mode", "M15") == "M15"
-                and conf.get("tf") != "M15"):
+        if conf.get("tf") not in (
+                ("M15",) if self.confirmation_tf == "M15"
+                else ("M15", "M5")):
             return False, (
-                "confirmation_mode M15 but confirmation tf is "
-                f"{conf.get('tf')!r}")
+                "confirmation tf "
+                f"{conf.get('tf')!r} not in the measured mode")
         shift = ev.get("structure_shift") or {}
+        bars_ago = shift.get("bars_ago_m15") \
+            if isinstance(shift, dict) else None
         if not isinstance(shift, dict) \
-                or _exact_dir(shift.get("direction")) != d:
+                or _exact_dir(shift.get("direction")) != d \
+                or isinstance(bars_ago, bool) \
+                or not isinstance(bars_ago, (int, np.integer)) \
+                or not 0 <= bars_ago <= 3:
             return False, (
-                "no M5 structure shift in the trade direction — "
-                "entry is always after market structure")
+                "no M5 structure shift in the trade direction "
+                "within the measured window — entry is always "
+                "after market structure")
         return True, ""
 
     # ------------------------------------------------------- live path
@@ -888,8 +921,10 @@ class OwnerShapePlaybook(Playbook):
         on the truncated frame — parity with the batch producer by
         construction, confirmed-close only, non-repaint)."""
         if df is None or isinstance(t, bool) \
-                or not isinstance(t, int) or t < 0 or t >= len(df):
+                or not isinstance(t, (int, np.integer)) \
+                or t < 0 or t >= len(df):
             return []
+        t = int(t)
         if not self.frames_threaded:
             return []
         sub = df.iloc[:t + 1]

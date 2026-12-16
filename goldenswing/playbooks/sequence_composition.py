@@ -135,9 +135,10 @@ def _dedupe_triggers(triggers, n: int):
     for tr in triggers or []:
         if not _sound_trigger(tr, n):
             continue
-        key = (str(getattr(tr, "kind", "")), tr.index,
-               _exact_dir(tr.direction), float(tr.stop),
-               float(tr.target))
+        # Kind is a label, not identity: the same geometry
+        # respelled is one vote (play6b).
+        key = (tr.index, _exact_dir(tr.direction),
+               float(tr.stop), float(tr.target))
         if key in seen:
             continue
         seen.add(key)
@@ -238,12 +239,12 @@ def _confirm_arrays(o, h, lo, c, k: int, d: int) -> str | None:
 def sweep_reclaim_triggers(m15, h1) -> list[Trigger]:
     """Sweep-reclaim events as unified-exit triggers (bias gate off:
     bias is stage 1 of the sequence, not baked into the trigger)."""
-    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
-    c = m15["close"].to_numpy(float)
-    atr = atr_series(h, lo, c)
     out = []
     if not sound_ohlc_frame(m15):
         return out
+    h = m15["high"].to_numpy(float); lo = m15["low"].to_numpy(float)
+    c = m15["close"].to_numpy(float)
+    atr = atr_series(h, lo, c)
     for s in sr_detect(m15, h1, bias=False):
         d = _exact_dir(getattr(s, "direction", None))
         if d == 0 or isinstance(s.index, bool) \
@@ -261,7 +262,7 @@ def sweep_reclaim_triggers(m15, h1) -> list[Trigger]:
         out.append(Trigger("sweep_reclaim", s.index, d,
                            float(s.entry), float(stop),
                            float(s.entry + d * 1.5 * risk)))
-    return out
+    return _dedupe_triggers(out, len(c))
 
 
 def _ohlc(m15):
@@ -276,12 +277,13 @@ def _post_stages(m15, ctx: Context, t: int, d: int, w_post: int,
     o, h, lo, c = _arr if _arr is not None else _ohlc(m15)
     struct_bar = confirm_bar = None
     for k in range(t + 1, min(len(m15), t + w_post + 1)):
-        if struct_bar is None:
-            seen, killed = _bos_scan(ctx.bos_by_bar, k, d)
-            if killed:
-                return None, confirm_bar, True
-            if seen:
-                struct_bar = k
+        # Opposite BOS kills even after structure completed:
+        # structure flipped before entry (play6b).
+        seen, killed = _bos_scan(ctx.bos_by_bar, k, d)
+        if killed:
+            return None, confirm_bar, True
+        if struct_bar is None and seen:
+            struct_bar = k
         if confirm_bar is None and _confirm_arrays(o, h, lo, c, k, d):
             confirm_bar = k
         if struct_bar is not None and confirm_bar is not None:
@@ -361,6 +363,8 @@ def sequence_triggers(m15, ctx: Context, triggers, *,
 def context_alone_sequenced(m15, ctx: Context, window: str = "base"):
     """Bias + arrival, then structure+confirmation either order.
     No named trigger — the baseline a trigger must beat."""
+    if window not in WINDOWS or not _ctx_ok(m15, ctx):
+        return []
     w_arrive, w_post = WINDOWS[window]
     arr = _ohlc(m15)
     c = arr[3]
@@ -393,16 +397,23 @@ def dealing_range(m15, ctx: Context):
     recover [lo, hi] as mid +/- half-width from ctx is impossible,
     so recompute from keylevel-era swings is overkill — instead
     location uses distance-to-mid in ATR units (graded, signed)."""
+    if not sound_ohlc_frame(m15):
+        n = len(m15) if hasattr(m15, "__len__") else 0
+        return np.full(n, np.nan)
     c = m15["close"].to_numpy(float)
     atr = atr_series(m15["high"].to_numpy(float),
                      m15["low"].to_numpy(float), c)
     mid = getattr(ctx, "dealing_mid", None)
-    if mid is None or len(mid) != len(c):
+    try:
+        mid = np.asarray(mid, dtype=float)
+    except (TypeError, ValueError):
+        return np.full(len(c), np.nan)
+    if mid.shape != c.shape:
         return np.full(len(c), np.nan)
     # ATR warmup bars are 0.0: location there is absent
     # (NaN, which the consumer's isfinite gate skips), not
     # +/-inf premium/discount (startup-sim console warning).
-    return np.divide(c - np.asarray(mid, dtype=float), atr,
+    return np.divide(c - mid, atr,
                      out=np.full(len(c), np.nan),
                      where=np.isfinite(atr) & (atr > 0))
 
@@ -427,12 +438,11 @@ def _post_validity(m15, ctx, t, d, stop, target, _arr=None, _atr=None):
             return None, None, True
         if (cl[k] - ol[k]) * d <= -0.75 * al[k]:
             return None, None, True
-        if struct_bar is None:
-            seen, killed = _bos_scan(bos, k, d)
-            if killed:
-                return None, confirm_bar, True
-            if seen:
-                struct_bar = k
+        seen, killed = _bos_scan(bos, k, d)
+        if killed:
+            return None, confirm_bar, True
+        if struct_bar is None and seen:
+            struct_bar = k
         if confirm_bar is None and _confirm_arrays(o, h, lo, c, k, d):
             confirm_bar = k
         if struct_bar is not None and confirm_bar is not None:
@@ -473,6 +483,8 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
         return [], funnel0
     pools = [pl for pl in (pools or [])
              if _exact_dir(getattr(pl, "side", None)) != 0
+             and isinstance(getattr(pl, "side", None),
+                            (int, np.integer))
              and _finite_pos(getattr(pl, "level", None)) is not None
              and isinstance(getattr(pl, "avail", None), int)
              and not isinstance(pl.avail, bool)
@@ -663,7 +675,10 @@ def mm2_triggers(m15, ctx: Context, pools: list[Pool], *,
                         entered = emit(e, c[e])
         if not entered:
             funnel["expired_retest"] += 1
-    return out, funnel
+    # Respelled duplicate pools emit one entry, not two votes.
+    deduped = _dedupe_triggers(out, len(c))
+    funnel["entered"] = len(deduped)
+    return deduped, funnel
 
 
 __all__ = [
@@ -780,11 +795,11 @@ def validity_sequence_triggers(m15, ctx: Context, triggers, *,
                 dead = "expired_bias"; break
             if (c[k] - o[k]) * d <= -0.75 * atr[k]:
                 dead = "expired_opposing_disp"; break
-            if struct_bar is None and ablate != "no_struct":
+            if ablate != "no_struct":
                 seen, killed = _bos_scan(ctx.bos_by_bar, k, d)
                 if killed:
                     dead = "expired_opposite_bos"; break
-                if seen:
+                if struct_bar is None and seen:
                     struct_bar = k
             if confirm_bar is None and ablate != "no_confirm" \
                     and _confirm_arrays(o, h, lo, c, k, d):
@@ -902,6 +917,7 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
         confirm_seen = ablate == "no_confirm"
         bias_state = int(bias_arr[t])
         buffer_warned = progress_warned = False
+        flip_counted = establish_counted = False
         entry_bar = None
         dead = None
         risk0 = abs(tr.entry - tr.stop)
@@ -911,9 +927,12 @@ def conviction_sequence_triggers(m15, ctx: Context, triggers, *,
             if h[k] >= tr.target if d > 0 else lo[k] <= tr.target:
                 dead = "killed_consumed"; break
             if ablate != "no_bias" and int(bias_arr[k]) != bias_state:
-                if bias_arr[k] == -d:
+                if bias_arr[k] == -d and not flip_counted:
+                    flip_counted = True
                     conv -= 3.0; ev.append((k, "bias_flip_against", -3.0))
-                elif bias_arr[k] == d and bias_state != d:
+                elif bias_arr[k] == d and bias_state != d \
+                        and not establish_counted:
+                    establish_counted = True
                     conv += 2.0; ev.append((k, "bias_established", 2.0))
                 bias_state = int(bias_arr[k])
             for bd in dict.fromkeys(

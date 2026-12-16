@@ -62,6 +62,7 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.narrative import ENTRY, NarrativeState, advance, chain_check
 from .base import Candidate, EngineContext, Playbook
+from .live_band import live_band_ok
 from .signal_sanity import signal_sane
 
 MIN_CHAIN_SCORE = 60.0
@@ -568,7 +569,8 @@ class NarrativePlaybook(Playbook):
         # tradable shape (exact direction/bar, invalidation on
         # the loss side, targets ahead) — a scanner regression
         # minting wrong-side geometry dies here, not at the desk.
-        return signal_sane(signal, ctx)
+        ok, reason = signal_sane(signal, ctx)
+        return live_band_ok(signal, ctx) if ok else (ok, reason)
 
     def __init__(self) -> None:
         # Multi-TF stack threaded by the runner (set_stack_frames);

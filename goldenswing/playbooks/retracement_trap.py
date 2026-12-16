@@ -58,7 +58,8 @@ from .base import Candidate, EngineContext, Playbook
 from .common import (STOP_BUFFER_ATR, TARGET_R, confirmed_swings, simulate_exit)
 from ..live.atr import FrameAtr
 from .signal_sanity import (
-    append_unique_setup, bar_index, context_of, facts_match_signal,
+    append_unique_setup, bar_index, context_of, direction_of,
+    facts_match_signal,
     fin_pos, geometry_facts_ok, instrument_ok, signal_sane)
 
 #: Validated instruments (XAUUSD H1, like the other sleeves).
@@ -78,6 +79,28 @@ FALSE_BREAK_ATR = 0.10
 RECLAIM_BARS = 3
 #: A swing level older than this (bars) never fires.
 LEVEL_MAX_AGE = 30
+
+
+def _restored_trap(p) -> dict | None:
+    """A restored pending false break, coherent or absent
+    (round6): exact direction/indices in causal order, finite
+    positive level/extreme with the extreme on the excursion
+    side of the level.  Junk restored verbatim bricked live."""
+    if not isinstance(p, dict):
+        return None
+    d = direction_of(p.get("direction"))
+    level, extreme = fin_pos(p.get("level")), fin_pos(p.get("extreme"))
+    swing = bar_index(p.get("swing_idx"))
+    brk = bar_index(p.get("break_idx"))
+    deadline = bar_index(p.get("deadline"))
+    if d == 0 or level is None or extreme is None \
+            or (level - extreme) * d <= 0 \
+            or swing is None or brk is None or deadline is None \
+            or not swing <= brk <= deadline:
+        return None
+    return {"direction": d, "level": level, "extreme": extreme,
+            "swing_idx": swing, "break_idx": brk,
+            "deadline": deadline}
 
 
 class _Engine:
@@ -175,8 +198,15 @@ class _Engine:
     @classmethod
     def from_dict(cls, state: dict | None) -> "_Engine":
         eng = cls()
-        eng.pending = [dict(p) for p in (state or {}).get("pending", [])]
-        eng.consumed = set((state or {}).get("consumed", []))
+        state = state if isinstance(state, dict) else {}
+        raw = state.get("pending", [])
+        eng.pending = [r for r in map(_restored_trap, raw)
+                       if r is not None] \
+            if isinstance(raw, (list, tuple)) else []
+        consumed = state.get("consumed", [])
+        eng.consumed = {i for i in map(bar_index, consumed)
+                        if i is not None} \
+            if isinstance(consumed, (list, tuple, set)) else set()
         return eng
 
 

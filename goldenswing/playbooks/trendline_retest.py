@@ -64,7 +64,14 @@ from ..features.config import FeatureConfig
 from ..features.trendlines import _Builder
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from .base import Candidate, EngineContext, Playbook
-from .signal_sanity import fin_pos, instrument_ok, signal_sane
+from .signal_sanity import (
+    bar_index,
+    direction_of,
+    fin,
+    fin_pos,
+    instrument_ok,
+    signal_sane,
+)
 
 #: Base score is a documented placeholder, NOT a measured score — the
 #: sleeve was validated without scoring.  OOS promotion must calibrate
@@ -372,7 +379,10 @@ class TrendlineRetestPlaybook(Playbook):
         return out
 
     def export_state(self) -> dict:
-        return {"processed": self._processed, "pending": self._pending}
+        # Copy, never the live list by reference (round6):
+        # mutating the exported state rewrote the machine.
+        return {"processed": self._processed,
+                "pending": [dict(b) for b in self._pending]}
 
     def import_state(self, state: dict) -> None:
         # The line builder itself is rebuilt by replaying history (the
@@ -389,29 +399,30 @@ class TrendlineRetestPlaybook(Playbook):
         clean = []
         if isinstance(pending, (list, tuple)):
             for b in pending:
+                # Exact or absent (round6): float("0.1")/int(95.9)
+                # coercion and d_trade=True (== 1) fabricated a
+                # pending break; traded/armed/away likewise.
                 if not isinstance(b, dict):
                     continue
-                try:
-                    slope = float(b["slope"])
-                    a1p = float(b["a1p"])
-                    a1i = int(b["a1i"])
-                    break_bar = int(b["break_bar"])
-                except Exception:  # noqa: BLE001, S112 — degenerate input is absent, never a crash
-                    continue
-                if b.get("d_trade") not in (1, -1) \
-                        or not math.isfinite(slope) \
-                        or not math.isfinite(a1p) or a1p <= 0 \
-                        or a1i < 0 or break_bar < 0:
+                slope, a1p = fin(b.get("slope")), fin_pos(b.get("a1p"))
+                a1i = bar_index(b.get("a1i"))
+                break_bar = bar_index(b.get("break_bar"))
+                d_trade = direction_of(b.get("d_trade"))
+                away = bar_index(b.get("away", 0))
+                if slope is None or a1p is None or a1i is None \
+                        or break_bar is None or d_trade == 0 \
+                        or away is None \
+                        or not isinstance(b.get("traded", False),
+                                          bool) \
+                        or not isinstance(b.get("armed", False),
+                                          bool):
                     continue
                 clean.append({
                     "slope": slope, "a1i": a1i, "a1p": a1p,
-                    "d_trade": b["d_trade"],
-                    "break_bar": break_bar,
-                    "traded": bool(b.get("traded", False)),
-                    "away": max(0, int(b.get("away", 0)))
-                    if isinstance(b.get("away", 0), int)
-                    else 0,
-                    "armed": bool(b.get("armed", False))})
+                    "d_trade": d_trade, "break_bar": break_bar,
+                    "traded": b.get("traded", False),
+                    "away": away,
+                    "armed": b.get("armed", False)})
         self._pending = clean
 
     def candidates(self, ctx: EngineContext) -> list[Candidate]:
