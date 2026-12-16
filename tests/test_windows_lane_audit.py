@@ -117,12 +117,21 @@ def test_replace_with_retry_still_raises_when_locked(
 
     real_replace = os.replace
     target = tmp_path / "b"
+    # win6c: replace_with_retry lstat-guards the source (a
+    # FIFO/symlink/dir source must never become the state
+    # file), so the source must be a real regular file —
+    # a missing source now raises FileNotFoundError before
+    # the retry loop, which is not the locked-destination
+    # path this test pins.
+    (tmp_path / "a").write_text("{}", encoding="utf-8")
+    calls = {"n": 0}
 
     def locked(src, dst):
         # Scoped: the patch is global (see above); only this
         # destination is locked, other threads' replaces pass.
         if os.fspath(dst) != os.fspath(target):
             return real_replace(src, dst)
+        calls["n"] += 1
         raise PermissionError(32, "locked")
 
     monkeypatch.setattr(state_io.os, "replace", locked)
@@ -133,6 +142,10 @@ def test_replace_with_retry_still_raises_when_locked(
         raise AssertionError("must raise")
     except PermissionError:
         pass
+    # Both attempts were spent against the locked destination
+    # (retry, then raise loudly) and the source survives.
+    assert calls["n"] == 2
+    assert (tmp_path / "a").read_text(encoding="utf-8") == "{}"
 
 
 def test_journal_blocking_lock_queues_past_msvcrt_limit(tmp_path):

@@ -252,10 +252,21 @@ def test_paper_duplicate_candidate_never_doubles():
     assert p.place_order(req(alert_id="a2")).ok
 
 
-@pytest.mark.parametrize("balance", [-5000.0, 0.0, 1e15, "10000"])
+@pytest.mark.parametrize("balance", [1e15, "10000"])
 def test_paper_junk_balance_reads_as_default(balance):
     p = PaperExecutor(balance=balance)
     assert p.account_state().equity == pytest.approx(10000.0)
+
+
+@pytest.mark.parametrize("balance", [-5000.0, 0.0])
+def test_paper_blown_balance_is_real_not_default(balance):
+    # Finite zero/negative is a blown book, not junk: it is
+    # preserved exactly and place_order refuses it as blown —
+    # resurrecting it as $10,000 queued orders on a dead book.
+    p = PaperExecutor(balance=balance)
+    assert p.account_state().balance == pytest.approx(balance)
+    res = p.place_order(req())
+    assert not res.ok and "blown" in res.message
 
 
 def test_paper_huge_spread_reads_as_default_cost():

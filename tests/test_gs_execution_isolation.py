@@ -39,7 +39,12 @@ def _live_runner(tmp_path):
     # geo5b selection refuses named on a missing tick instead of
     # fabricating an at-level price from entry_ref.  The
     # ineligible stamp still refuses before selection.
-    runner._last_tick = {"mid": 2000.0, "bid": 1999.85,
+    # Pin the tick clock midweek too: without a time the
+    # evaluation clock falls to the wall-anchored stack bars,
+    # and a run inside the daily break / weekly close refuses
+    # the eligible order as market_closed before placement.
+    runner._last_tick = {"time": "2026-10-14T12:00:00+00:00",
+                         "mid": 2000.0, "bid": 1999.85,
                          "ask": 2000.15}
     return runner
 

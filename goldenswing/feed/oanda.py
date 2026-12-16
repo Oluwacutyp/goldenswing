@@ -638,30 +638,16 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
         raise RuntimeError("OANDA candles reply too large")
     df = normalize_oanda_candles(
         payload, complete_only=complete_only is not False)
-    if complete_only is not False and len(df):
-        # Lying complete flag (feed6r audit): the still-forming
-        # bar stamped complete=True was served as closed
-        # (lookahead).  A closed bar's period has elapsed.
-        # BEFORE the over-return cap (battery41): capping first
-        # let the forming bar eat a slot, so count=5 over a
-        # 1000-candle over-return served 4 closed bars while a
-        # fifth closed bar sat in the payload.
-        _now = pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW
-        if granularity in ("M", "MN1"):
-            df = df[df.index + pd.DateOffset(months=1) <= _now]
-        else:
-            _per = _GRANULARITY_PERIOD_S.get(granularity, 3600)
-            df = df[df.index + pd.Timedelta(seconds=_per) <= _now]
-    # Over-return cap: count=5 returning 1000 candles served
-    # all 1000; the latest `count` is the contract.
-    if len(df) > count:
-        df = df.tail(count)
-    # Spacing identity (data5b audit): a payload with no
-    # granularity field carrying M5-spaced candles was served
-    # as the requested H1 series and read healthy.  The bars
-    # themselves must sit on the requested clock (median
-    # spacing; weekend/holiday gaps are multiples, never
-    # sub-period).
+    # Series identity BEFORE the period-elapsed filter and the
+    # over-return cap (battery42): identity is a property of
+    # the bars the payload carries, not of the window left
+    # after trimming.  Recent daily candles wearing "M" were
+    # all dropped as still-forming monthly bars, so the
+    # monthly-spacing refusal never fired and a wrong series
+    # was masked as an empty reply; the same masking hid
+    # recent sub-period / off-grid bars on every clock.
+    # Median spacing and splice gaps stay below, on the
+    # served window.
     if granularity in ("M", "MN1") and len(df) >= 2:
         # Monthly has no fixed period, but daily candles
         # wearing "M" are another series (feed5b).
@@ -694,6 +680,37 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
                 f"OANDA candles are off the {granularity} grid "
                 "— wrong series")
     period = _GRANULARITY_PERIOD_S.get(granularity)
+    if period is not None and len(df) >= 2:
+        # Sub-period spacing (data5b): M5-spaced candles
+        # wearing H1 are another series however recent.
+        _diffs = df.index.to_series().diff() \
+            .dt.total_seconds().dropna()
+        if bool((_diffs < period - 1.0).any()):
+            raise RuntimeError(
+                f"OANDA candles spacing is not {granularity} "
+                f"(median {float(_diffs.median()):.0f}s, "
+                f"expected {period}s) — wrong series")
+    if complete_only is not False and len(df):
+        # Lying complete flag (feed6r audit): the still-forming
+        # bar stamped complete=True was served as closed
+        # (lookahead).  A closed bar's period has elapsed.
+        # BEFORE the over-return cap (battery41): capping first
+        # let the forming bar eat a slot, so count=5 over a
+        # 1000-candle over-return served 4 closed bars while a
+        # fifth closed bar sat in the payload.
+        _now = pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW
+        if granularity in ("M", "MN1"):
+            df = df[df.index + pd.DateOffset(months=1) <= _now]
+        else:
+            _per = _GRANULARITY_PERIOD_S.get(granularity, 3600)
+            df = df[df.index + pd.Timedelta(seconds=_per) <= _now]
+    # Over-return cap: count=5 returning 1000 candles served
+    # all 1000; the latest `count` is the contract.
+    if len(df) > count:
+        df = df.tail(count)
+    # Served-window shape (data5b audit): median spacing on
+    # the requested clock (weekend/holiday gaps are
+    # multiples, never sub-period — identity above).
     if period is not None and len(df) >= 2:
         diffs = df.index.to_series().diff() \
             .dt.total_seconds().dropna()

@@ -60,15 +60,24 @@ def test_tiers_fire_in_order_at_r_levels():
 
 
 def test_tiers_skip_small_positions_use_pool_partial():
-    # Below the 0.03-lot tier gate: the legacy pool partial applies.
+    # Below the 0.03-lot tier gate: the legacy pool partial
+    # applies — at 0.02 lots its half (0.01) is on the broker
+    # volume grid (size6c quantization).
     mgr = TickManager()
-    _open(mgr, volume=0.01)
+    _open(mgr, volume=0.02)
     a = mgr.on_tick(101, 2030.0)  # pool at 2030
     partials = [x for x in a if x.kind == "partial"]
     assert len(partials) == 1
     assert partials[0].reason == "partial"
     assert partials[0].volume == pytest.approx(
-        0.5 * 0.01)  # partial_frac of orig
+        0.5 * 0.02)  # partial_frac of orig, on-grid
+    # A min-lot 0.01 position cannot bank half on the 0.01
+    # grid (0.005 dies invalid_volume at the broker): no
+    # partial is emitted — the min-lot profit-lock manages it.
+    mgr = TickManager()
+    _open(mgr, volume=0.01)
+    a = mgr.on_tick(101, 2030.0)
+    assert not [x for x in a if x.kind == "partial"]
 
 
 def test_tiers_never_over_close_on_gap_tick():

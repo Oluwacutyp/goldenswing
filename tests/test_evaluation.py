@@ -36,7 +36,18 @@ from goldenswing.execution import evaluation as ev
 # ------------------------------------------------ fabricated journals
 
 def _ts(i: int) -> str:
-    return (f"2026-10-{1 + i // 24:02d} {i % 24:02d}:00:00+00:00")
+    # Real calendar arithmetic: the old f-string day counter
+    # minted impossible dates past October ("2026-10-42" at
+    # i=1000, the _arm_records abstain offset; "2026-10-209"
+    # at the family files' start=5000).  The evaluator's
+    # judge6c clock gate rightly drops unparseable stamps,
+    # so those arms never graded and ready read
+    # insufficient_data.  Identical strings for i < 744.
+    from datetime import datetime, timedelta, timezone
+
+    base = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    return (base + timedelta(hours=i)).strftime(
+        "%Y-%m-%d %H:00:00+00:00")
 
 
 def _judgment(ts, playbook="range_qm", decision="take", *,

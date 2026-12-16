@@ -163,6 +163,15 @@ def test_oanda_fetch_alignment_and_monthly_identity(monkeypatch):
                         lambda *a, **k: payload(daily))
     with pytest.raises(RuntimeError):
         oanda.fetch_oanda("XAU_USD", "M", count=500)
+    # Same masking shape on a fixed clock (battery42): recent
+    # hourly bars wearing D1 are all still-forming daily bars,
+    # so the period-elapsed filter emptied the reply before
+    # the sub-period identity refusal could fire.
+    hourly = [NOW - pd.Timedelta(hours=i) for i in range(5, 0, -1)]
+    monkeypatch.setattr(oanda, "_get",
+                        lambda *a, **k: payload(hourly))
+    with pytest.raises(RuntimeError):
+        oanda.fetch_oanda("XAU_USD", "D1", count=500)
     # H4 on an offset hour grid (daily-alignment) is honest.
     # (feed6r: last bar period-elapsed; a complete=True bar
     # opened 2h ago on H4 is a lying forming bar.)

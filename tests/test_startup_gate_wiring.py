@@ -226,8 +226,13 @@ def test_blocked_gate_refuses_order_at_boundary(tmp_path):
     runner = _runner(tmp_path)
     runner._startup_gate_block = "unresolved position divergence(s): ['7']"
     pb = SimpleNamespace(name="fvg_midline")
+    # Complete candidate identity (order6a boundary): without
+    # invalidation/index/score the identity refusal fires first
+    # and the startup gate under test is never reached.
     sig = SimpleNamespace(execution_eligible=True, direction=1,
-                          entry_ref=2000.0)
+                          entry_ref=2000.0, invalidation=1990.0,
+                          index=100, score=80.0, targets=[2030.0],
+                          atr=10.0)
     runner._place_live_order(pb, sig, {})
     assert runner._blocked_leg_counts.get("startup_gate", 0) == 1
     journal = (tmp_path / "mt5_journal.jsonl").read_text()

@@ -26292,6 +26292,9 @@ class MT5Runner:
                         return _finite_float(
                             float(Decimal.__str__(value)))
                     except (ValueError, OverflowError):
+                        # Unreadable Decimal ledger value: None
+                        # refuses named (layer.no_pool) below,
+                        # never a guessed pool number.
                         return None
                 return _finite_float(value)
 
@@ -31501,6 +31504,8 @@ class MT5Runner:
             try:
                 yield next(iterator)
             except StopIteration:
+                # Normal exhaustion of the broker row stream,
+                # not a failure — rows already read stand.
                 return
             except Exception as exc:  # noqa: BLE001 — named
                 self.journal.log_note(

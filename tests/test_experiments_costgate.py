@@ -249,7 +249,11 @@ class TestCostgateExperiment:
     def test_run_costgate_experiment_shape(self, ctx):
         cands = [_cand(1.0, entry_index=11),
                  _cand(-1.0, entry_index=12,
-                       invalidation=2999.99)]  # leg-1 fail
+                       # risk 0.1: above the judge6c epsilon
+                       # floor (entry*1e-5 = 0.03, which the
+                       # old 2999.99 fixture now trips as
+                       # risk<=0), below leg-1's 2*cost = 2.4
+                       invalidation=2999.9)]  # leg-1 fail
         res = CG.run_costgate_experiment("pb", ctx, cands,
                                          ConfluenceConfig())
         assert res["n_cut"] == 1

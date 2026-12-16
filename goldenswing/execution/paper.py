@@ -102,6 +102,11 @@ def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
 
 
 class PaperExecutor(Executor):
+    #: Standing book a junk constructor balance reads as.  The
+    #: Exness subclass overrides it with its own $12 book — a
+    #: junk balance there must never resurrect as $10,000.
+    _standing_balance = 10_000.0
+
     def __init__(self, spec: SymbolSpec | None = None, *,
                  balance: float = 10_000.0,
                  spread_cost: float = COST_PER_OZ,
@@ -112,11 +117,18 @@ class PaperExecutor(Executor):
         # default, never NaN equity or a fabricated edge (a
         # negative spread paid the trader to enter).
         bal = _fin(balance)
-        # Size6c: a negative/zero/magnitude-corrupt balance is
-        # not a book — equity sized off it fabricated exposure
-        # (or refused everything) on a number nobody funded.
+        # A finite zero/negative balance is a REAL blown book
+        # (stop-out floored it, import_state preserves it) —
+        # never resurrect it as a funded default: place_order
+        # refuses it as blown.  Only junk/nonfinite or a
+        # magnitude-corrupt positive balance (nobody funded
+        # 1e15) reads as the standing default.
+        standing = _fin(getattr(type(self), "_standing_balance",
+                                None))
+        if standing is None or not 0.0 < standing <= 1e12:
+            standing = 10_000.0
         self._balance = bal if bal is not None \
-            and 0.0 < bal <= 1e12 else 10_000.0
+            and bal <= 1e12 else standing
         spread = _fin(spread_cost)
         if spread is None or spread > 100.0:
             # A $1e9/oz spread filled longs at 1e9 and shorts
@@ -231,6 +243,16 @@ class PaperExecutor(Executor):
         refusal = validate_order_request(request)
         if refusal is not None:
             return refusal
+        # Blown book: a finite balance <= 0 (or an unmeasurable
+        # one) takes no new risk — the Exness subclass refuses
+        # the same state with its margin checks; the base paper
+        # book must not be softer (import_state can restore a
+        # blown balance into either).
+        _bal = _fin(self._balance)
+        if _bal is None or _bal <= 0:
+            return OrderResult(
+                False, message="account blown (balance <= 0) — "
+                               "no new risk on a blown book")
         # Size6c: the same candidate twice is ONE exposure — a
         # duplicate alert_id already pending or open refuses
         # named instead of doubling the position (the live path

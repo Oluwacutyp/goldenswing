@@ -264,7 +264,36 @@ def test_except_return_census():
     # assertion below); the weak-token multis are fail-closed
     # surfaced values (friction-gate veto string, account
     # error field, UNKNOWN status rows, unstopped count).
-    assert len(ending) == 190
+    # 201 on 8284aee (battery42, census red on pristine): +11
+    # net ending handlers since fd96e7c (degenerate round6:
+    # windows/sizing/order/judgment + battery41 fixes) = eight
+    # single-statement (76 -> 84) + three multi-statement
+    # (96 -> 99); bare-raise (7), raise-ending (18) and break
+    # (0) unchanged.  Handler-by-handler diff vs fd96e7c
+    # (+14/-3 gross; three are renames/moves with identical
+    # bodies: _record_layer_fill->_locked tickets-unreadable,
+    # _confirm_pending_locked->_execute_staged staged-action
+    # failure, _money->_spec_money unpriceable).  The eleven
+    # genuinely new handlers, each verified in context:
+    # singles — _field unreadable -> None into strict checks
+    # refusing named (layer.gate_input/broker_state/layer_
+    # book); _dec_float unreadable Decimal -> None refusing
+    # named (layer.no_pool); _trim_top_layer_locked broker
+    # positions unreadable -> _broker_refuse (journaled,
+    # nothing closed); junk-row/event continues in _trim
+    # (row not counted, len!=1 refuses), _try_layer (event
+    # funds nothing, profit gate still applies) and
+    # _record_layer_fill_locked (event not consumed, no roll
+    # tightening from it, stop never loosened); _adopt_rows
+    # StopIteration = normal stream exhaustion; _adoption_
+    # atr copy_rates failure -> 0.0, caller journals + alerts
+    # no-ATR and retries protection.  Multis — _adopt_broker_
+    # position unreadable row journaled REFUSED; _adopt_rows
+    # mid-iteration death journaled named; _place_order_gated
+    # executor mid-send failure journaled send-unknown +
+    # named OrderResult.  Every single reasoned and every
+    # multi surfacing (asserted below).
+    assert len(ending) == 201
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -307,7 +336,12 @@ def test_except_return_census():
     # 76 on 27d492f (battery40): the four config5c singles
     # above, each fail-closed and reasoned in place
     # (asserted below).
-    assert len(single) == 76
+    # 84 on 8284aee (battery42): the eight net new singles
+    # enumerated in the census note above, each fail-closed
+    # or normal-exhaustion and reasoned in place (asserted
+    # below; _dec_float gained its missing reason comment
+    # in this lane).
+    assert len(single) == 84
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -338,7 +372,10 @@ def test_except_return_census():
     # 96 on fd96e7c (battery41): +1 surfacing multi handler
     # since battery40 (see census note above), token-asserted
     # below.
-    assert len(multi) == 96
+    # 99 on 8284aee (battery42): +3 net surfacing multi
+    # handlers since fd96e7c (see census note above; all
+    # journal via log_note), token-asserted below.
+    assert len(multi) == 99
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

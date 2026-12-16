@@ -16,7 +16,7 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
-from goldenswing.execution.executor import OrderResult
+from goldenswing.execution.executor import OrderRequest, OrderResult
 from goldenswing.execution.mt5_runner import MT5Runner
 
 
@@ -30,7 +30,8 @@ class _Journal:
 
 def _runner(executor):
     runner = object.__new__(MT5Runner)
-    runner.cfg = SimpleNamespace(paused=False, symbol="XAUUSDm")
+    runner.cfg = SimpleNamespace(paused=False, symbol="XAUUSDm",
+                                 magic=260101)
     runner._regime_pause = None
     runner._mutation_lock = threading.RLock()
     runner.executor = executor
@@ -47,9 +48,14 @@ def _runner(executor):
 def _place_pending(runner):
     pb = SimpleNamespace(name="probe_pb")
     sig = SimpleNamespace(atr=0.0, direction=1, invalidation=90.0)
-    request = SimpleNamespace(
-        volume=0.01, stop_loss=90.0, take_profit=110.0,
-        alert_id="MT5-probe-1")
+    # A real request carrying the configured symbol/magic
+    # exactly (order6a send identity refuses a bare namespace
+    # with no direction/symbol/magic before the broker seam).
+    request = OrderRequest(
+        symbol="XAUUSDm", direction=1, volume=0.01,
+        stop_loss=90.0, entry_ref=100.0, take_profit=110.0,
+        alert_id="MT5-probe-1", magic=260101,
+        order_kind="limit", order_price=100.0)
     return runner._place_pending_order(
         pb, sig, None, "limit", 100.0, request, request, {},
         entry_bar=1)

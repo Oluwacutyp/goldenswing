@@ -148,6 +148,10 @@ class ExnessPaperExecutor(PaperExecutor):
        the balance at $0.00 on a blow-up.
     """
 
+    # Junk constructor balance reads as the $12 book, never
+    # the base class's $10,000 (see PaperExecutor).
+    _standing_balance = START_BALANCE_12
+
     def __init__(self, spec: SymbolSpec | None = None, *,
                  balance: float = START_BALANCE_12,
                  spread_cost: float = SPREAD_PER_OZ,

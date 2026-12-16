@@ -68,10 +68,11 @@ def _runner(tmp_path, sender=None):
     return runner
 
 
-def _open_long(runner, ticket=7, entry=2005.0, targets=(2040.0,)):
-    """Long 0.01 @ 2005, raw invalidation 1990, ATR 10 -> buffered
+def _open_long(runner, ticket=7, entry=2005.0, targets=(2040.0,),
+               volume=0.01):
+    """Long @ 2005, raw invalidation 1990, ATR 10 -> buffered
     stop0 1987.5, risk 17.5."""
-    req = OrderRequest(symbol="XAUUSD", direction=1, volume=0.01,
+    req = OrderRequest(symbol="XAUUSD", direction=1, volume=volume,
                        stop_loss=1990.0, entry_ref=entry,
                        targets=list(targets), atr=10.0,
                        alert_id="MT5-fvg_limit-42", bar_index=10,
@@ -185,7 +186,10 @@ def test_breakeven_move_sends_follow_up(tmp_path):
 def test_partial_bank_sends_follow_up(tmp_path):
     sender = FakeSender()
     runner = _runner(tmp_path, sender)
-    _open_long(runner)
+    # 0.02 lots: the pool partial's half (0.01) is on the
+    # broker volume grid; a min-lot 0.01 cannot bank half
+    # (size6c) and is managed by the profit-lock instead.
+    _open_long(runner, volume=0.02)
     runner._manage_tick(2040.0, {"tick_actions": 0})  # partial pool + breakeven
     assert any("MT5 PARTIAL" in t and "banked" in t
                for t in sender.texts)

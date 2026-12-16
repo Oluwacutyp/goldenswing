@@ -276,7 +276,9 @@ class TickConfig:
     partial_tiers: tuple[tuple[float, float], ...] = (
         (1.0, 0.50), (2.0, 0.25), (3.0, 0.25))
     #: Tier logic applies only at/above this size (owner's gate:
-    #: 0.03 lots — below it, one plain partial).
+    #: 0.03 lots — below it, one plain pool partial when its
+    #: half is on the broker grid; a min-lot 0.01 cannot bank
+    #: half and rides the profit-lock instead).
     tier_min_volume: float = 0.03
     #: Broker volume step partial legs quantize DOWN to (size6c:
     #: off-grid tier dust re-banked until the position was gone).

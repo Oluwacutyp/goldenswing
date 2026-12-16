@@ -219,6 +219,17 @@ def test_load_dotenv_missing_file_is_noop(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- polling
 
 
+def _wait_for(predicate, timeout=5.0):
+    """Wait for a pump-thread condition instead of a fixed
+    sleep: under battery load the pump thread may not get a
+    second spin inside 50ms, so the fixed sleep read a
+    scheduling delay as a dead idle hook (battery42)."""
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.001)
+    return predicate()
+
+
 def test_tick_pump_idle_hook_fires_with_no_ticks():
     """Market-closed simulation: feed.tick() returns None forever —
     the idle hook must still fire (polling must not depend on ticks)."""
@@ -236,7 +247,7 @@ def test_tick_pump_idle_hook_fires_with_no_ticks():
                                 on_idle=lambda: calls.append(1)),
         daemon=True)
     thread.start()
-    time.sleep(0.05)
+    _wait_for(lambda: calls)
     pump.stop()
     thread.join(timeout=5)
     assert not thread.is_alive()
@@ -267,7 +278,7 @@ def test_tick_pump_idle_hook_fires_on_duplicate_ticks():
                                 on_idle=lambda: calls.append(1)),
         daemon=True)
     thread.start()
-    time.sleep(0.05)
+    _wait_for(lambda: calls)
     pump.stop()
     thread.join(timeout=5)
     assert not thread.is_alive()

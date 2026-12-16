@@ -6,10 +6,18 @@ from goldenswing.execution.judgment import DecisionStructure, verdict_from_struc
 from goldenswing.execution.judgment_calibration import classify_outcome
 from goldenswing.execution.market_context import _snapshot_confluence
 
+_PAIRS = [("D1", "H4"), ("H4", "H1"), ("H1", "M15"),
+          ("D1", "H1"), ("H4", "M15"), ("M15", "M5")]
 
-def _rel(bias):
-    return {"htf": "D1", "ltf": "H4", "kind": "aligned",
-            "evidence": {"bias_h": bias, "bias_l": bias}}
+
+def _rels(biases):
+    # Distinct pairs: one unordered pair counts once in
+    # confluence (judgment2 dedupe), so repeating D1->H4
+    # minted a single piece however many copies were listed
+    # and the majority fixtures below never voted.
+    return [{"htf": htf, "ltf": ltf, "kind": "aligned",
+             "evidence": {"bias_h": bias, "bias_l": bias}}
+            for (htf, ltf), bias in zip(_PAIRS, biases)]
 
 
 def _verdict(reads, **cand):
@@ -23,19 +31,19 @@ TAKE_READS = [("displacement", 1, "x"), ("htf_bias", 1, "y")]
 
 
 def test_confluence_majority_against_votes_against():
-    rels = [_rel(1), _rel(1)] + [_rel(-1)] * 4
+    rels = _rels([1, 1, -1, -1, -1, -1])
     out = _snapshot_confluence(rels, role_map=None, direction=1)
     assert out["direction"] == -1
 
 
 def test_confluence_tie_no_vote():
-    rels = [_rel(1)] * 2 + [_rel(-1)] * 2
+    rels = _rels([1, 1, -1, -1])
     out = _snapshot_confluence(rels, role_map=None, direction=1)
     assert out["direction"] == 0
 
 
 def test_confluence_majority_for_still_votes_for():
-    rels = [_rel(1)] * 3 + [_rel(-1)] * 2
+    rels = _rels([1, 1, 1, -1, -1])
     out = _snapshot_confluence(rels, role_map=None, direction=1)
     assert out["direction"] == 1
 

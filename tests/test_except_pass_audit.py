@@ -221,7 +221,15 @@ def test_except_pass_census_is_the_benign_set_only():
     # resolve() guard — unreadable resolve falls through to
     # the samefile probe, never assumes paths distinct;
     # reason-carrying (asserted below), all sites re-read.
-    assert len(sites) == 47
+    # 48 on 8284aee (battery42): +1 order6a journal-down guard
+    # nested in _place_order_gated's send-unknown handler —
+    # the executor failure is already surfaced in the named
+    # OrderResult (order.send_unknown) returned to the caller;
+    # the pass drops only the duplicate journal note when the
+    # journal itself is down.  Handler-by-handler vs fd96e7c:
+    # this is the sole new except-pass site, reason-carrying
+    # (asserted below).
+    assert len(sites) == 48
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
