@@ -1286,9 +1286,16 @@ class TestMinLotFloor:
         assert d["exceeds_halt_allowance"] is False
 
     def test_fixed_lots_12_accept_with_warning_guards(self):
-        d = evaluate_min_lot(sl_distance=21.25, target_risk=10.0,
+        # Possible account read only (battery37): free margin
+        # is equity minus used margin, so free 30 on equity 12
+        # is the fabricated read size5a refuses; and a 21.25
+        # min risk can never clear the margin shield on $12
+        # (free <= 12 < 21.25).  SL 11.25 keeps every pin —
+        # min risk $11.25 > $10 target, 94% of equity, shield
+        # verified against the full $12 free.
+        d = evaluate_min_lot(sl_distance=11.25, target_risk=10.0,
                              equity=12.0, mode="FIXED_LOTS",
-                             free_margin=30.0)
+                             free_margin=12.0)
         assert d["decision"] == "accept"
         assert d["lots"] == pytest.approx(0.01)
         assert "fixed-lots mode" in d["log"]
@@ -1306,9 +1313,12 @@ class TestMinLotFloor:
         assert "margin shield" in d["log"]
 
     def test_one_trade_max_in_fixed_lots(self):
-        d = evaluate_min_lot(sl_distance=21.25, target_risk=10.0,
+        # Same possible-read fixture as above: the shield
+        # passes ($12 free >= $11.25 min risk), so the skip
+        # is the one-trade guard itself, not the shield.
+        d = evaluate_min_lot(sl_distance=11.25, target_risk=10.0,
                              equity=12.0, mode="FIXED_LOTS",
-                             free_margin=30.0, open_trades=1)
+                             free_margin=12.0, open_trades=1)
         assert d["decision"] == "skip"
         assert "max 1 trade" in d["log"]
 
@@ -1327,11 +1337,16 @@ class TestMinLotFloor:
         assert plan.lots == pytest.approx(0.01)
         assert plan.lots >= 0.01
         assert "min_lot_exceeds_halt_allowance" in plan.flags
+        # FIXED_LOTS leg on a possible read (battery37): the
+        # frame's SL distance is 24, so equity/free 30 — free
+        # 30 on equity 12 is size5a's fabricated read, and
+        # free <= 12 could never clear the shield for a $24
+        # min risk.  The $12/>50% pin is plan above.
         plan2 = evaluate_entry(
             _entry_frame(), confirmation=_conf(),
             displacement={"strength": "strong", "move_atr": 2.0},
             sweep={"wick": 4200.0}, direction=1, atr=ATR,
-            risk_amount=10.0, equity=12.0, mode="FIXED_LOTS",
+            risk_amount=10.0, equity=30.0, mode="FIXED_LOTS",
             free_margin=30.0)
         assert plan2.valid
         assert plan2.stop == pytest.approx(4197.5)
@@ -1339,12 +1354,13 @@ class TestMinLotFloor:
         assert plan2.lots >= 0.01
 
     def test_status_risk_line(self):
-        d = evaluate_min_lot(sl_distance=21.25, target_risk=10.0,
+        # Possible-read fixture as above (battery37).
+        d = evaluate_min_lot(sl_distance=11.25, target_risk=10.0,
                              equity=12.0, mode="FIXED_LOTS",
-                             free_margin=30.0)
+                             free_margin=12.0)
         line = describe_min_lot(d, equity=12.0)
-        assert "min lot 0.01 risks $21.25" in line
-        assert "177% equity $12" in line
+        assert "min lot 0.01 risks $11.25" in line
+        assert "94% equity $12" in line
         assert "FIXED_LOTS" in line
         assert "margin shield ON" in line
         assert "halt allowance" in line

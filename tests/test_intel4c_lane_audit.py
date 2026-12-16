@@ -186,32 +186,38 @@ def test_book_negative_bar_selfpair_groups_junk():
     cfg = jb.BookJudgmentConfig(min_expected_r=-100,
                                 min_confidence=0)
     assert cfg.min_expected_r >= 0
-    assert jb.judge_pair(_scen("a", -50), _scen("b", -60), ts=1,
+    # Pair B sides stand opposite: competing is opposite
+    # directions, same-side abstains by design (judge5b) and
+    # would mask the bars/self-pair/groups paths pinned here.
+    assert jb.judge_pair(_scen("a", -50), _scen("b", -60, direction=-1), ts=1,
                          situation_id="s",
                          cfg=cfg)["verdict"] == "abstain"
-    assert jb.judge_pair(_scen("a", 1e308), _scen("b", 2), ts=1,
+    assert jb.judge_pair(_scen("a", 1e308), _scen("b", 2, direction=-1), ts=1,
                          situation_id="s",
                          cfg=jb.BookJudgmentConfig()
                          )["verdict"] == "abstain"
-    assert jb.judge_pair(_scen("a", 2), _scen("a", 1), ts=1,
+    assert jb.judge_pair(_scen("a", 2), _scen("a", 1, direction=-1), ts=1,
                          situation_id="s",
                          cfg=jb.BookJudgmentConfig()
                          )["verdict"] == "abstain"
     r = jb.judge_pair(_scen("a", 2, evidence_groups="forecast"),
-                      _scen("b", 1, evidence_groups="forecast"),
+                      _scen("b", 1, direction=-1,
+                            evidence_groups="forecast"),
                       ts=1, situation_id="s",
                       cfg=jb.BookJudgmentConfig())
     assert not any("shared evidence" in x for x in r["reasons"])
     assert jb.judge_pair(
-        _scen("a", 2, evidence_groups=[{"x": 1}]), _scen("b", 1),
+        _scen("a", 2, evidence_groups=[{"x": 1}]), _scen("b", 1, direction=-1),
         ts=1, situation_id="s",
         cfg=jb.BookJudgmentConfig())["verdict"] in ("take", "abstain")
     assert jb.judge_lone_triggered(
         _scen("a", 2, standing="weakened"), ts=1, situation_id="s",
         cfg=jb.BookJudgmentConfig())["verdict"] == "take"
+    # A junk direction is directionless: abstain by design
+    # (judge5b test_lone_directionless_abstains), never take.
     assert jb.judge_lone_triggered(
         _scen("a", 2, direction="x"), ts=1, situation_id="s",
-        cfg=jb.BookJudgmentConfig())["verdict"] == "take"
+        cfg=jb.BookJudgmentConfig())["verdict"] == "abstain"
     assert [jb._side_of({"direction": v})
             for v in (True, float("nan"), 1.9, "1")] == ["range"] * 4
     assert jb.judge_lone_triggered(

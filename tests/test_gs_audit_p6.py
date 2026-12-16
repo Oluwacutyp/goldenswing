@@ -27,7 +27,7 @@ import json
 import threading
 import time
 
-from test_mt5_telegram_control import OWNER, FakeApi, _poll_with, _runner
+from test_mt5_telegram_control import OWNER, FakeApi, FakeSender, _poll_with, _runner
 
 
 def _owner_update(text, update_id=1):
@@ -107,45 +107,83 @@ def test_slow_command_acks_before_result(tmp_path, monkeypatch):
     and the worker delivers the result when the job finishes.
     The ack-before-result order still holds, and the poller
     being free is now part of the pin.
+
+    Deterministic shape (battery37): the handler is gated on
+    an event the test releases, so "still running" is a fact,
+    not a sleep race; and the poll runs WITHOUT _poll_with,
+    whose battery36 worker-drain waits for delivery by design
+    — draining here would make the poller-free pin false by
+    construction (the drain, not the dispatcher, joins).
     """
+    import os
+
+    from goldenswing.alerts.commands import CommandResult
     from goldenswing.execution.mt5_commands import MT5_COMMANDS
     done = threading.Event()
+    release = threading.Event()
+
+    def _gated_handler(ctx, args):
+        # Bounded wait: a broken test must not wedge the worker.
+        release.wait(timeout=10.0)
+        done.set()
+        return CommandResult(
+            text="slow result: the work is finished now.")
+
     monkeypatch.setitem(MT5_COMMANDS, "/p6slow",
-                        ("test slow command (P6)",
-                         _slow_handler(0.3, done)))
+                        ("test slow command (P6)", _gated_handler))
     runner = _runner(tmp_path)
     runner._command_router = None
     # Test seam: the ack threshold (production default 0.25s).
     runner._command_ack_after_s = 0.05
     api = FakeApi([_owner_update("/p6slow")])
+    runner.senders = [FakeSender()]
+    runner._tg_api = api
+    runner._tg_synced = True
+    runner._tg_offset = 0
+    runner._last_poll = 0.0
+    old_env = os.environ.get("GS_TELEGRAM_CHAT_ID")
+    os.environ["GS_TELEGRAM_CHAT_ID"] = OWNER
+    started = time.monotonic()
     poll_thread = threading.Thread(
-        target=_poll_with, args=(runner, api), daemon=True)
-    poll_thread.start()
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
+        target=runner._poll_telegram_commands, daemon=True)
+    try:
+        poll_thread.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            acks = [p for m, p in api.calls if m == "sendMessage"]
+            if acks:
+                break
+            time.sleep(0.005)
         acks = [p for m, p in api.calls if m == "sendMessage"]
-        if acks:
-            break
-        time.sleep(0.005)
-    acks = [p for m, p in api.calls if m == "sendMessage"]
-    assert acks, "slow job stayed silent — no ack was sent"
-    ack_text = acks[0]["text"]
-    # The ack arrives while the handler is still running: no
-    # result may exist yet.
-    assert not done.is_set(), "handler finished before the ack"
-    assert not runner.senders[0].texts, \
-        "result sent before the handler returned"
-    # The ack names the command and never claims completion.
-    assert "/p6slow" in ack_text
-    from goldenswing.execution.command_latency import completion_claimed
-    assert not completion_claimed(ack_text), ack_text
-    # The poller is free: it returned after the ack instead of
-    # joining the slow job.
-    poll_thread.join(timeout=1.0)
-    assert not poll_thread.is_alive(), \
-        "poll thread still joined to the slow job"
-    assert not done.is_set(), \
-        "handler finished before the poller returned"
+        assert acks, "slow job stayed silent — no ack was sent"
+        ack_text = acks[0]["text"]
+        # The ack arrives while the handler is still gated: no
+        # result may exist yet.
+        assert not done.is_set(), "handler finished before the ack"
+        assert not runner.senders[0].texts, \
+            "result sent before the handler returned"
+        # The ack names the command and never claims completion.
+        assert "/p6slow" in ack_text
+        from goldenswing.execution.command_latency import completion_claimed
+        assert not completion_claimed(ack_text), ack_text
+        # The poller is free: it returned after the ack instead
+        # of joining the gated job.
+        poll_thread.join(timeout=5.0)
+        assert not poll_thread.is_alive(), \
+            "poll thread still joined to the slow job"
+        assert not done.is_set(), \
+            "handler finished before the poller returned"
+        # Hold the gate past 0.3s so the latency pin below is a
+        # lower bound the sleep guarantees, then release.
+        remaining = started + 0.4 - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+    finally:
+        release.set()
+        if old_env is None:
+            os.environ.pop("GS_TELEGRAM_CHAT_ID", None)
+        else:
+            os.environ["GS_TELEGRAM_CHAT_ID"] = old_env
     # The worker delivers the result when the job finishes.
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline and not runner.senders[0].texts:
@@ -157,7 +195,6 @@ def test_slow_command_acks_before_result(tmp_path, monkeypatch):
     assert recs and recs[-1]["command"] == "/p6slow"
     assert recs[-1]["outcome"] == "acked_then_answered"
     assert recs[-1]["latency_s"] >= 0.3, recs[-1]
-
 
 def test_ack_never_claims_completion(tmp_path):
     """For every registered command the ack text never claims

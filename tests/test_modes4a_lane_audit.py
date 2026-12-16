@@ -314,6 +314,15 @@ def test_score_main_empty_and_bad_horizon_nonzero(tmp_path):
         assert score_mod.main(
             [str(good), str(ticks_csv),
              "--horizon-minutes", horizon]) != 0
+    # Scripts5 zero-evidence semantics: the one candidate is
+    # open (tick 100.5/100.7 touches neither 99 stop nor 102
+    # target), so nothing resolved — INCONCLUSIVE rc 3, never
+    # a green 0 over zero evidence.
+    assert score_mod.main([str(good), str(ticks_csv)]) == 3
+    # A resolved candidate (bid reaches the 102 target) is the
+    # honest rc 0.
+    ticks_csv.write_text(
+        "time,bid,ask\n2026-01-01T00:01:00Z,102.0,102.2\n")
     assert score_mod.main([str(good), str(ticks_csv)]) == 0
 
 

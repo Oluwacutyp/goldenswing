@@ -41,10 +41,21 @@ def test_long_loss_scores_minus_one():
 
 
 def test_short_win_uses_ask_touch():
-    ticks = _ticks([("2026-10-27T00:51:00Z", 98.5, 98.0)])
-    result = score_candidates(
-        [_cand(direction=-1, entry_reference=100.0,
-               structural_stop=101.0, target_reference=98.0)], ticks)
+    # Sound quotes only: the old fixture (bid 98.5, ask 98.0)
+    # was a crossed quote, which scripts5 scoring rightly
+    # drops as corrupt (ask < bid is not a market, pinned in
+    # test_scripts5c_audit).  Ask-touch is proven with sound
+    # quotes instead: bid at the 98 target while ask is still
+    # above it does NOT win a short; ask reaching 98 does.
+    cand = _cand(direction=-1, entry_reference=100.0,
+                 structural_stop=101.0, target_reference=98.0)
+    bid_only = _ticks([("2026-10-27T00:51:00Z", 98.0, 98.02)])
+    result = score_candidates([cand], bid_only)
+    assert result["totals"]["wins"] == 0
+    assert result["totals"]["open"] == 1
+    ticks = _ticks([("2026-10-27T00:51:00Z", 98.0, 98.02),
+                    ("2026-10-27T00:52:00Z", 97.98, 98.0)])
+    result = score_candidates([cand], ticks)
     assert result["totals"]["wins"] == 1
     assert result["totals"]["expectancy_r"] == 2.0
 

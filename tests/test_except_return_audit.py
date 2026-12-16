@@ -235,7 +235,18 @@ def test_except_return_census():
     # propagations (report-then-die / NativeCallKilled class,
     # reasoned in place); multi (91) and bare-raise (7)
     # unchanged.
-    assert len(ending) == 180
+    # 186 on 322ac1d (battery37, census red on pristine): +6 net
+    # ending handlers since battery34 = one single-statement
+    # fail-closed guard (_open_slot_count returns 999 = full on
+    # unreadable tickets, reasoned in place) + five net
+    # surfacing multi-statement handlers (pool_sync_stop x3
+    # gross via _swallow_note/log, layer position-gone via
+    # _layer_skip, unbooked layer fill via _unbooked, trim
+    # close-raised via log + FAILED return; heal_pool continue
+    # removed in the dedupe); bare-raise (7), raise-ending (18)
+    # and break (0) unchanged, reason/surface assertions below
+    # verify every one.
+    assert len(ending) == 186
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -272,7 +283,10 @@ def test_except_return_census():
     # handlers added since battery32 (config4c fail-closed
     # parse/roster/kill-switch guards), reasoned in place
     # (asserted below).
-    assert len(single) == 71
+    # 72 on 322ac1d (battery37): the net single-statement
+    # handler above (_open_slot_count full-on-unreadable),
+    # reasoned in place (asserted below).
+    assert len(single) == 72
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (
@@ -294,16 +308,22 @@ def test_except_return_census():
     # since 52d5872, token-asserted below.
     # 91 on 802aa6c (battery30): the other net ending handler
     # above is multi-statement, token-asserted below.
-    assert len(multi) == 91
+    # 96 on 322ac1d (battery37): five net surfacing multi
+    # handlers since battery34 (see census note above),
+    # token-asserted below.
+    assert len(multi) == 96
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books
     # as unstopped in the guard return — a surfaced fail-closed
     # value, same class as veto/error.
+    # "_unbooked" (battery37): the layer-fill helper journals
+    # the failure AND tracks it in _unbooked_layer_fills for
+    # reconcile — surfacing, same class as _layer_skip.
     tokens = ("log_note", "_log.", "_swallow_note", "append(",
               "_emit", "_record_blocked", "_chain", "error",
               "veto", "detail", "_note_tick_error", "_send",
-              "print(", "unstopped", "_layer_skip")
+              "print(", "unstopped", "_layer_skip", "_unbooked")
     for node in multi:
         body = ast.unparse(node)
         assert any(t in body for t in tokens), (

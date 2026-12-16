@@ -22527,8 +22527,22 @@ class MT5Runner:
                    if _min_floor else
                    " — exception: placement sized past the envelope"))
             pool = RiskPool(max(budget, realized))
+            # ``realized`` is a float (money_for_move), the pool
+            # books Decimal-exact raw risk: 4014.77-4011.50 at
+            # 0.01 lots prices 3.269999999999982 in float but
+            # 3.270 in Decimal, so the widened budget sat a
+            # float-epsilon BELOW the layer it was widened to
+            # fit and the retry authorize refused a legitimate
+            # filled base (battery37).  book_filled is the
+            # order5c filled-over-ceiling booking: same
+            # validation, consumption may exceed the widened
+            # budget by that epsilon, headroom stays 0 — no
+            # spendable budget is minted either way.
             if not pool.authorize(alert_id, lots_v, entry_v,
-                                  stop_v, direction_v, spec):
+                                  stop_v, direction_v, spec) \
+                    and not pool.book_filled(
+                        alert_id, lots_v, entry_v, stop_v,
+                        direction_v, spec):
                 self.journal.log_note(
                     f"mt5 pool: no pool ledger for filled ticket "
                     f"{tkt} — base layer still unbookable after "

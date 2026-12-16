@@ -148,9 +148,9 @@ def test_expected_r_finite_and_capped():
 # ------------------------------------------------------------ book
 
 def _scenario(sid, *, decision="take", expected_r=0.30,
-              confidence=0.60):
+              confidence=0.60, direction=1):
     return {"scenario_id": sid, "family": "qm_m5", "version": 1,
-            "state": "triggered", "direction": 1,
+            "state": "triggered", "direction": direction,
             "evidence_groups": [],
             "s1": {"decision": decision,
                    "expected_r": expected_r,
@@ -158,6 +158,10 @@ def _scenario(sid, *, decision="take", expected_r=0.30,
                    "reason": "s1 reason"}}
 
 
+# Competing pairs stand opposite (scenario_book
+# pair_relationship); same-side pairs abstain by
+# design (judge5b), so B fixtures carry direction=-1
+# or these pins pass vacuously on the same-side gate.
 def _pair(a, b, cfg=None):
     return jb.judge_pair(a, b, ts="T", situation_id="s",
                          cfg=cfg or jb.BookJudgmentConfig())
@@ -167,7 +171,7 @@ def _pair(a, b, cfg=None):
                                  None])
 def test_book_pair_degenerate_expected_r_abstains(bad):
     rec = _pair(_scenario("A", expected_r=bad),
-                _scenario("B", expected_r=0.10, confidence=0.4))
+                _scenario("B", expected_r=0.10, confidence=0.4, direction=-1))
     assert rec["verdict"] == "abstain"
     assert rec["take_scenario_id"] is None
 
@@ -176,14 +180,14 @@ def test_book_pair_degenerate_expected_r_abstains(bad):
                                  1.5, -0.1])
 def test_book_pair_degenerate_confidence_abstains(bad):
     rec = _pair(_scenario("A", confidence=bad),
-                _scenario("B", expected_r=0.10, confidence=0.4))
+                _scenario("B", expected_r=0.10, confidence=0.4, direction=-1))
     assert rec["verdict"] == "abstain"
     assert rec["take_scenario_id"] is None
 
 
 def test_book_pair_winner_s1_abstain_is_respected():
     rec = _pair(_scenario("A", decision="abstain"),
-                _scenario("B", expected_r=0.10, confidence=0.4))
+                _scenario("B", expected_r=0.10, confidence=0.4, direction=-1))
     assert rec["verdict"] == "abstain"
     assert rec["take_scenario_id"] is None
     assert rec["closest_scenario_id"] == "A"
@@ -191,7 +195,7 @@ def test_book_pair_winner_s1_abstain_is_respected():
 
 def test_book_pair_clean_winner_still_takes():
     rec = _pair(_scenario("A"),
-                _scenario("B", expected_r=0.10, confidence=0.4))
+                _scenario("B", expected_r=0.10, confidence=0.4, direction=-1))
     assert rec["verdict"] == "take"
     assert rec["take_scenario_id"] == "A"
 
@@ -246,7 +250,7 @@ def test_book_config_nan_bar_cannot_take():
         pair_epsilon = NAN
         coverage_window = 3
     rec = _pair(_scenario("A", expected_r=0.01, confidence=0.01),
-                _scenario("B", expected_r=-0.5, confidence=0.01),
+                _scenario("B", expected_r=-0.5, confidence=0.01, direction=-1),
                 cfg=_Cfg())
     assert rec["verdict"] == "abstain"
 

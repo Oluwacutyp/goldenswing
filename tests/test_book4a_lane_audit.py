@@ -258,8 +258,12 @@ def test_judgment_evaluate_book_generator_live():
             self.relationships = {}
 
         def live(self):
+            # direction stated: a directionless lone scenario
+            # abstains by design (judge5b); this pin is the
+            # generator live() shape, not a directionless take.
             return (x for x in [{
                 "scenario_id": "a", "state": "triggered",
+                "direction": 1,
                 "s1": {"decision": "take", "expected_r": 1.0,
                        "confidence": 0.9}}])
     _records, extras = JB.evaluate_book(Book(), ts="t")

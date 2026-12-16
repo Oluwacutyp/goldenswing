@@ -160,16 +160,29 @@ def test_book_coverage_stamps_are_journalable():
     situation = {"per_tf": {"H1": {
         "readiness": "ready", "bias": 1,
         "structure_phase": "trend"}}, "relationships": []}
+    # Junk ts stamps journal as None, but the cycles still
+    # need readable distinct identities: a cycle with NO
+    # readable identity (ts and situation_id both junk) never
+    # advances the window -- persistence cannot be proven
+    # from junk cycles (judge5b fabricated-gap pin).
     records, strongest = [], None
-    for _ in range(3):
+    for i in range(3):
         records, strongest = tracker.observe(
             situation, [], ts=object(),
-            situation_id={"x": [1]},
+            situation_id=f"s{i}",
             cfg=JB.BookJudgmentConfig(coverage_window=3))
     json.dumps(records)
     json.dumps(strongest)
     assert records[0]["first_seen_ts"] is None
-    assert records[0]["situation_id"] is None
+    assert records[0]["ts"] is None
+    assert records[0]["situation_id"] == "s2"
+    junk = JB.CoverageTracker()
+    for _ in range(3):
+        records, strongest = junk.observe(
+            situation, [], ts=object(),
+            situation_id={"x": [1]},
+            cfg=JB.BookJudgmentConfig(coverage_window=3))
+        assert records == [] and strongest is None
 
 
 def test_book_junk_tracker_never_crashes_or_fabricates():
