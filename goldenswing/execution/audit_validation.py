@@ -29,8 +29,10 @@ evidence cannot reproduce), plus both item lists.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pandas as pd
 
@@ -47,44 +49,121 @@ JUDGMENT_HORIZON_H = 4
 ITEM_LIMIT = 100
 
 
+_SECRET_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api[-_ ]?key|"
+    r"authorization|auth|credential|cookie|jwt)\b\s*[:=]\s*\S+"
+    r"|\bBearer\s+\S+")
+
+
+def _clean(value) -> str:
+    text = _SECRET_RE.sub("[redacted]", str(value))
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    return " ".join(text.split())[:200]
+
+
+def _norm_key(key) -> str:
+    text = unicodedata.normalize("NFKC", str(key)).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _exact_dict(value) -> bool:
+    if type(value) is not dict:
+        return False
+    seen = set()
+    for key in value:
+        if type(key) is not str or _norm_key(key) in seen:
+            return False
+        seen.add(_norm_key(key))
+    return True
+
+
+def _exact_str(value, allowed=None) -> bool:
+    return type(value) is str and bool(value.strip()) and (
+        allowed is None or value in allowed)
+
+
+def _materialize(value):
+    """(exact-dict rows, junk count) from a list/tuple/generator.
+
+    A generator once exhausted itself in the first category and
+    every later category read empty — agreement by starvation.
+    Junk rows are counted, never silently dropped."""
+    if value is None or type(value) in (str, bytes, dict):
+        return [], 1
+    try:
+        rows = list(value)
+    except Exception:  # noqa: BLE001 - junk evidence
+        return [], 1
+    exact = [r for r in rows if _exact_dict(r)]
+    return exact, len(rows) - len(exact)
+
+
 def _ts(value):
-    if value is None:
+    if type(value) is str:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}", value.strip()):
+            return None
+    elif not isinstance(value, (pd.Timestamp, datetime)):
         return None
     try:
         stamp = pd.Timestamp(value)
-    except (ValueError, TypeError):
+    except Exception:  # noqa: BLE001 - unreadable clock
         return None
-    if pd.isna(stamp):
+    if stamp is pd.NaT or pd.isna(stamp):
         return None
     return stamp
 
 
 def _f(value):
+    """Finite exact number or None — bool/inf/NaN/huge/str are
+    not prices (inf bars once touched every target)."""
+    if type(value) not in (int, float):
+        return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if math.isnan(out):
+    return out if math.isfinite(out) else None
+
+
+def _direction(value):
+    return value if type(value) is int and value in (1, -1) else None
+
+
+def _id(value):
+    """Join identity: exact non-blank str or exact int, typed so
+    1 / "1" / True / None never join to each other."""
+    if type(value) is str and value.strip():
+        return ("str", value)
+    if type(value) is int:
+        return ("int", value)
+    return None
+
+
+def _target(value):
+    if type(value) not in (list, tuple) or not value:
         return None
-    return out
+    target = _f(value[0])
+    return target if target is not None and target > 0 else None
 
 
 def _bucket(decision: dict | None) -> str:
     """The terminal bucket a candidate's decision falls in."""
-    dec = decision or {}
+    dec = decision if _exact_dict(decision) else {}
     ores = dec.get("order_result")
-    if ores in ORDERED_RESULTS:
-        return "ordered"
-    if dec.get("result") == "refused" \
-            or ores in TERMINAL_ORDER_REFUSALS:
+    # Refusal is terminal: refused+filled is refused, never
+    # ordered (the funnel taxonomy, re-derived).
+    if _exact_str(dec.get("result"), ("refused",)) \
+            or _exact_str(ores, TERMINAL_ORDER_REFUSALS):
         return "refused"
-    if dec.get("result") in ("registered", "watch") \
-            or dec.get("reason_code") in (
-                "path.setup_registered", "path.pullback_watch"):
+    if _exact_str(ores, ORDERED_RESULTS):
+        return "ordered"
+    if _exact_str(dec.get("result"), ("registered", "watch")) \
+            or _exact_str(dec.get("reason_code"), (
+                "path.setup_registered", "path.pullback_watch")):
         return "shelf"
     if dec.get("execution_eligible") is False:
         return "ineligible"
-    if ores == "layer_no_order":
+    if _exact_str(ores, ("layer_no_order",)):
         return "no_order"
     return "unresolved"
 
@@ -95,7 +174,7 @@ def _reason_category(reason_code) -> int | None:
     8 = hard risk veto (risk.*), 9 = execution / broker failure
     (execution.*). Anything else is not an execution-boundary
     category."""
-    code = str(reason_code or "")
+    code = reason_code if type(reason_code) is str else ""
     if code.startswith("execution."):
         return 9
     if code.startswith("risk."):
@@ -105,11 +184,15 @@ def _reason_category(reason_code) -> int | None:
 
 def _bars_by_ts(bars):
     rows = []
-    for b in bars or []:
+    seen = set()
+    for b in bars:
         ts = _ts(b.get("ts"))
-        if ts is None:
+        high, low = _f(b.get("high")), _f(b.get("low"))
+        if ts is None or high is None or low is None \
+                or high < low or low <= 0 or ts in seen:
             continue
-        rows.append((ts, _f(b.get("high")), _f(b.get("low"))))
+        seen.add(ts)
+        rows.append((ts, high, low))
     rows.sort(key=lambda r: r[0])
     return rows
 
@@ -124,9 +207,12 @@ def _grade_from_bars(bar_rows, ts, direction, entry, stop, targets):
     adverse-first. A window the bars do not cover is
     unresolved — never estimated.
     """
-    if not targets:
+    target = _target(targets)
+    if target is None or entry is None or stop is None \
+            or entry <= 0 or stop <= 0 \
+            or (direction == 1 and not stop < entry < target) \
+            or (direction == -1 and not target < entry < stop):
         return "unresolved", None
-    target = float(targets[0])
     horizon_end = ts + timedelta(hours=JUDGMENT_HORIZON_H)
     if not bar_rows or bar_rows[0][0] > ts \
             or bar_rows[-1][0] + timedelta(hours=1) < horizon_end:
@@ -164,39 +250,46 @@ def _missed(records):
     items = []
     for row in records:
         rtype = row.get("type")
-        if rtype == "judgment_audit_event" \
-                and row.get("kind") == "missed_opportunity":
+        if _exact_str(rtype, ("judgment_audit_event",)) \
+                and _exact_str(row.get("kind"),
+                               ("missed_opportunity",)):
+            if _direction(row.get("direction")) is None \
+                    or _f(row.get("move_atr")) is None \
+                    or not _exact_str(row.get("bar")):
+                continue
             items.append({"kind": "bar_miss",
-                          "bar": row.get("bar"),
+                          "bar": _clean(row.get("bar")),
                           "direction": row.get("direction"),
-                          "move_atr": row.get("move_atr"),
-                          "reason_code": row.get("reason_code")})
+                          "move_atr": _f(row.get("move_atr")),
+                          "reason_code": _clean(
+                              row.get("reason_code") or "")})
             continue
-        if rtype != "evaluation":
+        if not _exact_str(rtype, ("evaluation",)):
             continue
         kind = row.get("kind")
-        if kind == "trigger_event":
-            if row.get("trigger_stage") in ("expired",
-                                            "invalidated"):
+        if _exact_str(kind, ("trigger_event",)):
+            if _exact_str(row.get("trigger_stage"),
+                          ("expired", "invalidated")):
                 items.append({
                     "playbook": "__trigger__",
-                    "reason_code": str(
+                    "reason_code": _clean(
                         row.get("reason_code")
                         or "trigger_" + str(row.get("trigger_stage")))})
             continue
-        if kind == "trigger_binding":
+        if _exact_str(kind, ("trigger_binding",)):
             continue
-        if row.get("outcome") != "candidate_emitted":
+        if not _exact_str(row.get("outcome"),
+                          ("candidate_emitted",)):
             continue
         decision = row.get("decision")
-        if not isinstance(decision, dict):
+        if not _exact_dict(decision):
             continue  # died somewhere unrecorded — unmeasurable
         if _bucket(decision) == "ordered":
             continue
         items.append({"ts": row.get("ts"),
-                      "playbook": str(row.get("playbook") or "?"),
+                      "playbook": _clean(row.get("playbook") or "?"),
                       "bucket": _bucket(decision),
-                      "reason_code": str(
+                      "reason_code": _clean(
                           decision.get("reason_code")
                           or row.get("reason_code")
                           or "no_code_recorded")})
@@ -206,24 +299,25 @@ def _missed(records):
 def _wrong(records, bar_rows):
     items = []
     for row in records:
-        if row.get("type") not in ("judgment", "judgment_shadow"):
+        if not _exact_str(row.get("type"),
+                          ("judgment", "judgment_shadow")):
             continue
         candidate = row.get("candidate")
-        judgment = row.get("judgment") or {}
-        if not isinstance(candidate, dict):
+        judgment = row.get("judgment")
+        if not _exact_dict(candidate) or not _exact_dict(judgment):
             continue
         decision = judgment.get("decision")
-        if decision not in ("take", "abstain"):
+        if not _exact_str(decision, ("take", "abstain")):
             continue
         ts = _ts(row.get("ts"))
         if ts is None:
             continue
-        direction = candidate.get("direction")
+        direction = _direction(candidate.get("direction"))
         entry = _f(candidate.get("entry"))
         stop = _f(candidate.get("stop"))
         targets = candidate.get("targets")
-        if direction not in (1, -1) or entry is None \
-                or stop is None or not targets:
+        if direction is None or entry is None \
+                or stop is None or _target(targets) is None:
             continue
         outcome, _hit = _grade_from_bars(
             bar_rows, ts, direction, entry, stop, targets)
@@ -239,36 +333,39 @@ def _wrong(records, bar_rows):
             if outcome == "lost":
                 realized = -1.0
             else:
-                realized = abs(float(targets[0]) - entry) / stop_dist
+                realized = abs(_target(targets) - entry) / stop_dist
         items.append({"ts": row.get("ts"),
-                      "playbook": str(row.get("playbook") or "?"),
+                      "playbook": _clean(row.get("playbook") or "?"),
                       "decision": decision,
                       "realized_r": realized,
-                      "expected_r": judgment.get("expected_r")})
+                      "expected_r": _f(judgment.get("expected_r"))})
     return items
 
 
 def _weak(records):
     items = []
     for row in records:
-        if row.get("type") not in ("judgment", "judgment_shadow"):
+        if not _exact_str(row.get("type"),
+                          ("judgment", "judgment_shadow")):
             continue
-        if row.get("gate_order_result") not in ORDERED_RESULTS:
+        if not _exact_str(row.get("gate_order_result"),
+                          ORDERED_RESULTS):
             continue
-        judgment = row.get("judgment") or {}
-        structure = judgment.get("structure") or {}
-        reads = structure.get("reads") if isinstance(
-            structure, dict) else None
-        if not isinstance(reads, list):
+        judgment = row.get("judgment")
+        structure = judgment.get("structure") \
+            if _exact_dict(judgment) else None
+        reads = structure.get("reads") if _exact_dict(structure) \
+            else None
+        if type(reads) is not list:
             continue
-        known = {str(r.get("name") or "") for r in reads
-                 if isinstance(r, dict)
-                 and str(r.get("name") or "") in KNOWN_READS
-                 and r.get("direction") not in (0, None)}
+        known = {r["name"] for r in reads
+                 if _exact_dict(r)
+                 and _exact_str(r.get("name"), tuple(KNOWN_READS))
+                 and _direction(r.get("direction")) is not None}
         if len(known) > WEAK_MAX_KNOWN_READS:
             continue
         items.append({"ts": row.get("ts"),
-                      "playbook": str(row.get("playbook") or "?"),
+                      "playbook": _clean(row.get("playbook") or "?"),
                       "known_reads": len(known),
                       "reads_present": sorted(known),
                       "reads_missing": sorted(KNOWN_READS - known)})
@@ -294,27 +391,40 @@ def _premature(records, bar_rows, now):
     targets_by_signal = {}
     opens = {}
     closes = []
+    duplicate_ids = set()
     for row in records:
         rtype = row.get("type")
-        if rtype == "signal":
-            targets_by_signal[str(row.get("signal_id"))] = \
-                row.get("targets")
-        elif rtype == "open":
-            opens[str(row.get("alert_id"))] = row
-        elif rtype == "close":
+        if _exact_str(rtype, ("signal",)):
+            ident = _id(row.get("signal_id"))
+            if ident is None:
+                continue
+            if ident in targets_by_signal:
+                duplicate_ids.add(ident)
+            targets_by_signal[ident] = row.get("targets")
+        elif _exact_str(rtype, ("open",)):
+            ident = _id(row.get("alert_id"))
+            if ident is None:
+                continue
+            if ident in opens:
+                duplicate_ids.add(ident)
+            opens[ident] = row
+        elif _exact_str(rtype, ("close",)):
             closes.append(row)
     one_h = timedelta(hours=1)
     for close in closes:
-        alert_id = str(close.get("alert_id"))
-        open_row = opens.get(alert_id)
+        ident = _id(close.get("alert_id"))
+        if ident is None or ident in duplicate_ids:
+            continue
+        alert_id = close.get("alert_id")
+        open_row = opens.get(ident)
         if open_row is None:
             continue
-        targets = targets_by_signal.get(alert_id)
-        if not targets:
+        target = _target(targets_by_signal.get(ident))
+        if target is None:
             continue
         open_ts = _ts(open_row.get("ts"))
         exit_ts = _ts(close.get("ts"))
-        if open_ts is None or exit_ts is None:
+        if open_ts is None or exit_ts is None or exit_ts < open_ts:
             continue
         due = exit_ts + timedelta(hours=PREMATURE_WINDOW_H)
         if now is None or now < due:
@@ -322,25 +432,26 @@ def _premature(records, bar_rows, now):
         if not bar_rows or bar_rows[0][0] > open_ts \
                 or bar_rows[-1][0] + one_h < due:
             continue
-        if close.get("partial_taken"):
+        if close.get("partial_taken") is True:
             continue
-        direction = int(open_row.get("direction") or 1)
-        target = float(targets[0])
-
+        direction = _direction(open_row.get("direction"))
+        if direction is None:
+            continue
         if _touched(bar_rows, open_ts, exit_ts, direction,
                     target) is not None:
-            continue  # target reached while held — not premature
+            continue
         hit = _touched(bar_rows, exit_ts, due, direction, target)
         if hit is None:
             continue
         items.append({
-            "ticket": open_row.get("ticket"),
+            "ticket": open_row.get("ticket")
+            if type(open_row.get("ticket")) is int else None,
             "alert_id": alert_id,
-            "playbook": str(open_row.get("playbook") or "?"),
+            "playbook": _clean(open_row.get("playbook") or "?"),
             "exit_ts": close.get("ts"),
-            "exit_price": close.get("exit"),
+            "exit_price": _f(close.get("exit")),
             "target": target,
-            "r_net": close.get("r_net"),
+            "r_net": _f(close.get("r_net")),
             "minutes_to_target_after_exit": int(max(
                 0.0, (hit - exit_ts).total_seconds() // 60))})
     return items
@@ -350,39 +461,44 @@ def _execution(records):
     items = []
     for row in records:
         rtype = row.get("type")
-        if rtype == "open":
+        if _exact_str(rtype, ("open",)):
             slippage = _f(row.get("slippage"))
             stop_distance = _f(row.get("stop_distance"))
             intended = _f(row.get("intended_entry"))
             if slippage is None or stop_distance is None \
                     or intended is None:
                 continue
-            if stop_distance > 0 and slippage > \
+            if stop_distance > 0 and intended > 0 \
+                    and slippage >= 0 and slippage > \
                     SLIPPAGE_STOP_FRAC * stop_distance:
                 items.append({
                     "kind": "fill_differs_from_intent",
-                    "ticket": row.get("ticket"),
-                    "alert_id": row.get("alert_id"),
-                    "playbook": str(row.get("playbook") or "?"),
+                    "ticket": row.get("ticket")
+                    if type(row.get("ticket")) is int else None,
+                    "alert_id": row.get("alert_id")
+                    if _id(row.get("alert_id")) else None,
+                    "playbook": _clean(row.get("playbook") or "?"),
                     "intended_entry": intended,
-                    "fill_entry": row.get("entry"),
+                    "fill_entry": _f(row.get("entry")),
                     "slippage": round(slippage, 4),
                     "slippage_frac_of_stop": round(
                         slippage / stop_distance, 4)})
             continue
-        if rtype != "evaluation" \
-                or row.get("kind") in ("trigger_event",
-                                       "trigger_binding"):
+        if not _exact_str(rtype, ("evaluation",)) \
+                or _exact_str(row.get("kind"), ("trigger_event",
+                                                "trigger_binding")):
             continue
-        if row.get("outcome") != "candidate_emitted":
+        if not _exact_str(row.get("outcome"),
+                          ("candidate_emitted",)):
             continue
         decision = row.get("decision")
-        if not isinstance(decision, dict):
+        if not _exact_dict(decision):
             continue
         bucket = _bucket(decision)
-        code = str(decision.get("reason_code")
-                   or row.get("reason_code") or "no_code_recorded")
-        playbook = str(row.get("playbook") or "?")
+        code = _clean(decision.get("reason_code")
+                      or row.get("reason_code")
+                      or "no_code_recorded")
+        playbook = _clean(row.get("playbook") or "?")
         if bucket == "unresolved":
             items.append({"kind": "unfilled_unaccounted",
                           "ts": row.get("ts"), "playbook": playbook,
@@ -392,7 +508,8 @@ def _execution(records):
                 decision.get("reason_code"))
             order_result = decision.get("order_result")
             if category == 9 \
-                    or order_result in TERMINAL_ORDER_REFUSALS:
+                    or _exact_str(order_result,
+                                  TERMINAL_ORDER_REFUSALS):
                 items.append({
                     "kind": "refused_at_execution_boundary",
                     "ts": row.get("ts"), "playbook": playbook,
@@ -420,41 +537,42 @@ def _key(category: str, item: dict):
         return ("missed", str(item.get("playbook")),
                 str(item.get("reason_code")))
     if category == "premature_exits":
-        return ("premature", str(item.get("alert_id")))
+        return ("premature", _id(item.get("alert_id")))
     if category == "execution_failures":
         if item.get("kind") == "fill_differs_from_intent":
-            return ("execution-slippage", str(item.get("ticket")))
+            return ("execution-slippage", item.get("ticket")
+                if type(item.get("ticket")) is int else None)
         return ("execution-refused", str(item.get("ts")),
                 str(item.get("playbook")))
     return (category, str(item.get("ts")), str(item.get("playbook")))
 
 
 def _compare(category: str, engine_items, independent_items,
-             engine_found=None):
-    """Compare one category's engine items against the
-    independent recompute, as multisets of keys.
+             engine_found=None, valid=True):
+    """Multiset comparison.  Counts are exact ints: found=True,
+    found=1.0 or n=True once agreed with a real count of 1, and
+    a missing found defaulted to whatever items claimed."""
+    def _count(item):
+        n = item.get("n", 1) if _exact_dict(item) else None
+        return n if type(n) is int and 1 <= n <= 100000 else None
 
-    The engine aggregates some categories (missed carries an
-    ``n`` per item), so the comparison repeats each engine
-    item ``n`` times. Agreement needs the counts to match AND
-    every engine item to be reproducible from the raw
-    evidence. An engine item with no independent counterpart
-    is unreproducible — flagged, never trusted."""
+    counts = [_count(it) for it in engine_items]
+    if any(n is None for n in counts) \
+            or type(engine_found) is not int or engine_found < 0:
+        valid = False
     engine_counter = Counter()
-    for it in engine_items:
-        n = it.get("n", 1)
-        n = n if isinstance(n, int) and n > 0 else 1
-        engine_counter[_key(category, it)] += n
+    for it, n in zip(engine_items, counts):
+        if n is not None:
+            engine_counter[_key(category, it)] += n
     indep_counter = Counter(_key(category, it)
                             for it in independent_items)
-    if engine_found is None:
-        engine_found = sum(engine_counter.values())
     remaining = Counter(indep_counter)
     unreproducible = []
-    for it in engine_items:
+    for it, n in zip(engine_items, counts):
+        if n is None:
+            unreproducible.append(it)
+            continue
         key = _key(category, it)
-        n = it.get("n", 1)
-        n = n if isinstance(n, int) and n > 0 else 1
         for _ in range(n):
             if remaining.get(key, 0) > 0:
                 remaining[key] -= 1
@@ -464,7 +582,9 @@ def _compare(category: str, engine_items, independent_items,
     mismatched = sorted(
         {k for k in set(engine_counter) | set(indep_counter)
          if engine_counter[k] != indep_counter[k]}, key=str)
-    agreement = (engine_found == len(independent_items)
+    agreement = (valid
+                 and engine_found == len(independent_items)
+                 and engine_found == sum(engine_counter.values())
                  and not unreproducible and not mismatched)
     return {
         "engine_found": engine_found,
@@ -478,42 +598,70 @@ def _compare(category: str, engine_items, independent_items,
 
 
 def validate_labels(records, bars, audit_record, *, now=None):
-    """Recompute the five self-audit categories from the raw
-    journal + bars and compare against the engine's record.
+    """Recompute the five categories and compare.
 
-    ``audit_record`` is the dict the engine's audit cycle
-    returned (its ``categories`` block). ``now`` is the
-    decision instant (defaults to the record's own ``now``).
-    A category agrees only when the engine's count matches
-    the independent count AND every engine item is
-    reproducible from the raw evidence. Unreproducible items
-    are flagged, never trusted.
-    """
-    if now is None:
-        now = _ts(audit_record.get("now"))
-    bar_rows = _bars_by_ts(bars)
-    engine_cats = audit_record.get("categories") or {}
+    Agreement is earned, never bare: the audit record must
+    carry exactly the five categories, each measured with
+    exact-int found/unmeasurable counts (unmeasurable > 0 is
+    an incomplete label, not agreement), and the raw evidence
+    must be exact-shaped rows — junk, generators starving
+    later categories, and damaged/unmeasurable cycles never
+    agree."""
+    records, junk_records = _materialize(records)
+    bar_list, junk_bars = _materialize(bars)
+    if now is None and _exact_dict(audit_record):
+        now = audit_record.get("now")
+    now_ts = _ts(now)
+    bar_rows = _bars_by_ts(bar_list)
+    if len(bar_rows) != len(bar_list):
+        junk_bars += len(bar_list) - len(bar_rows)
+    engine_cats = audit_record.get("categories") \
+        if _exact_dict(audit_record) else None
+    cats_ok = _exact_dict(engine_cats) and set(engine_cats) == {
+        "missed_opportunities", "wrong_judgments", "weak_setups",
+        "premature_exits", "execution_failures"}
     independent = {
         "missed_opportunities": _missed(records),
         "wrong_judgments": _wrong(records, bar_rows),
         "weak_setups": _weak(records),
-        "premature_exits": _premature(records, bar_rows, now),
+        "premature_exits": _premature(records, bar_rows, now_ts),
         "execution_failures": _execution(records),
     }
+    has_close = any(_exact_str(r.get("type"), ("close",))
+                    for r in records)
+    evidence_ok = not junk_records and not junk_bars and cats_ok \
+        and (now_ts is not None or not has_close)
     categories = {}
     for name, items in independent.items():
-        engine_cat = engine_cats.get(name) or {}
-        engine_items = list(engine_cat.get("items") or [])
-        if name == "missed_opportunities":
-            # The engine keeps bar-level misses on a separate
-            # list; they are part of the same category's count.
-            engine_items += [
-                dict(bm, kind="bar_miss")
-                for bm in engine_cat.get("bar_misses") or []]
+        engine_cat = engine_cats.get(name) if cats_ok else None
+        valid = evidence_ok and _exact_dict(engine_cat)
+        engine_items = []
+        found = None
+        if valid:
+            valid = _exact_str(engine_cat.get("state"),
+                               ("measured",)) \
+                and type(engine_cat.get("found")) is int \
+                and engine_cat["found"] >= 0 \
+                and type(engine_cat.get("unmeasurable")) is int \
+                and engine_cat["unmeasurable"] == 0 \
+                and type(engine_cat.get("items")) is list
+            found = engine_cat.get("found")
+            if type(engine_cat.get("items")) is list:
+                engine_items = list(engine_cat["items"])
+            if name == "missed_opportunities":
+                bar_misses = engine_cat.get("bar_misses", [])
+                if type(bar_misses) is not list:
+                    valid = False
+                else:
+                    engine_items += [
+                        dict(bm, kind="bar_miss")
+                        if _exact_dict(bm) else bm
+                        for bm in bar_misses]
         categories[name] = _compare(
-            name, engine_items, items,
-            engine_found=engine_cat.get("found"))
+            name, engine_items, items, engine_found=found,
+            valid=valid)
     return {
-        "agreement": all(c["agreement"] for c in categories.values()),
+        "agreement": all(c["agreement"]
+                         for c in categories.values()),
         "categories": categories,
     }

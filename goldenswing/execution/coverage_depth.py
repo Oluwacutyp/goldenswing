@@ -71,7 +71,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .funnel import decision_bucket, terminal_decision
 
@@ -165,7 +165,32 @@ STRUCTURAL_SESSION_GATES: dict[str, dict] = {
 }
 
 _TOKEN = re.compile(r"[a-z][a-z0-9_]*\Z")
-_CODE = re.compile(r"[a-z][a-z0-9_.]*\Z")
+_CODE = re.compile(
+    r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*\Z")
+
+
+# Census6b: stored-value reads only (a lying subclass's
+# __eq__/__float__/get() claim never counts), one snapshot per
+# record, junk containers are named absence.
+def _plain(v):
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def _snap(v) -> dict:
+    if not isinstance(v, dict):
+        return {}
+    return {_plain(k): val for k, val in dict.items(v)
+            if isinstance(k, str)}
+
+
+def _rows(v) -> list:
+    if isinstance(v, list):
+        return [list.__getitem__(v, i)
+                for i in range(list.__len__(v))]
+    if isinstance(v, tuple):
+        return [tuple.__getitem__(v, i)
+                for i in range(tuple.__len__(v))]
+    return []
 
 
 def _token(v, fallback, *, dots=False):
@@ -173,31 +198,52 @@ def _token(v, fallback, *, dots=False):
     respelled/homoglyph/whitespace identity is not a second
     playbook/session/code in the census (census5a)."""
     pat = _CODE if dots else _TOKEN
-    return v if isinstance(v, str) and len(v) <= 80 \
-        and pat.match(v) else fallback
+    p = _plain(v)
+    return p if p is not None and len(p) <= 80 \
+        and pat.match(p) else fallback
+
+
+def _stored_number(v):
+    """Stored float of a real number, or None.  Numpy scalars
+    (the replay/desk shapes) are honest numbers; arbitrary
+    objects with a claimed __float__ are not."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, float):
+        return float.__float__(v)
+    if isinstance(v, int):
+        out = int.__int__(v)
+        return float(out) if abs(out) <= 10 ** 15 else None
+    if type(v).__module__ == "numpy":
+        try:
+            return float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
 
 
 def _sound_r(v):
     """A real R multiple or None: string/bool/NaN/inf is
-    corrupt, never coerced into expectancy (census5a)."""
-    if isinstance(v, (bool, str, bytes, complex)):
+    corrupt, never coerced into expectancy (census5a).
+    Epsilon R normalizes to 0.0 — it is not a win."""
+    f = _stored_number(v)
+    if f is None or not math.isfinite(f) or abs(f) > 1e6:
         return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError, OverflowError):
+    return 0.0 if abs(f) < 1e-12 else f
+
+
+def _exact_count(v):
+    f = _stored_number(v)
+    if f is None or not math.isfinite(f) \
+            or not f.is_integer() or f < 0 or f > 10 ** 12:
         return None
-    return f if math.isfinite(f) and abs(f) <= 1e6 else None
+    return int(f)
 
 
 def _count(v):
     """Exact non-negative count or 0 for junk."""
-    if isinstance(v, bool):
-        return 0
-    if isinstance(v, int) or (isinstance(v, float)
-                              and math.isfinite(v)
-                              and v.is_integer()):
-        return max(0, min(int(v), 10 ** 12))
-    return 0
+    out = _exact_count(v)
+    return out if out is not None else 0
 
 
 def _registered_pairs(registered) -> dict:
@@ -205,71 +251,96 @@ def _registered_pairs(registered) -> dict:
     junk entries and respelled duplicates never mint extra
     registered playbooks."""
     if isinstance(registered, dict):
-        registered = list(registered.items())
+        entries = list(_snap(registered).items())
+    else:
+        entries = _rows(registered)
     routes: dict[str, str] = {}
-    try:
-        entries = list(registered or [])
-    except TypeError:
-        return routes
     for entry in entries:
-        if not isinstance(entry, (tuple, list)) \
-                or len(entry) != 2:
+        items = _rows(entry)
+        if len(items) != 2:
             continue
-        name = _token(entry[0], None)
+        name = _token(items[0], None)
         if name is None or name in routes:
             continue
-        routes[name] = _token(entry[1], "unregistered")
+        routes[name] = _token(items[1], "unregistered")
     return routes
+
+
+# A record clock outside this window is stale/future junk: it
+# must not poison first/last evidence or mint session presence.
+_TS_MIN = datetime(2000, 1, 1)
+_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
 
 def _parse_ts(ts):
     """Aware/naive timestamp -> comparable UTC-naive datetime,
-    or None for junk (bool/number/unparseable)."""
+    or None for junk (bool/number/unparseable/date-only/
+    stale/future)."""
     if isinstance(ts, str):
+        p = _plain(ts)
+        if p is None or len(p) > 64 or not _TS_RE.match(p) \
+                or any(not ch.isprintable() for ch in p):
+            return None
+        text = p[:-1] + "+00:00" if p.endswith(("Z", "z")) \
+            else p
         try:
-            ts = datetime.fromisoformat(
-                ts.replace("Z", "+00:00"))
+            ts = datetime.fromisoformat(text)
         except ValueError:
             return None
     if not isinstance(ts, datetime):
         return None
-    if ts.tzinfo is not None:
-        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
-    return ts
+    # Stored calendar fields, never a subclass claim.
+    plain = datetime(
+        datetime.year.__get__(ts), datetime.month.__get__(ts),
+        datetime.day.__get__(ts), datetime.hour.__get__(ts),
+        datetime.minute.__get__(ts),
+        datetime.second.__get__(ts),
+        datetime.microsecond.__get__(ts),
+        tzinfo=datetime.tzinfo.__get__(ts))
+    if plain.tzinfo is not None:
+        try:
+            plain = plain.astimezone(timezone.utc) \
+                .replace(tzinfo=None)
+        except (OverflowError, ValueError, OSError):
+            return None
+    latest = datetime.now(timezone.utc).replace(tzinfo=None) \
+        + timedelta(hours=1)
+    if plain < _TS_MIN or plain > latest:
+        return None
+    return plain
 
 
 def _session_of_record(rec: dict) -> str:
     """The record's own session stamp (evaluation instant first,
     candidate bar second); ``unknown`` when unstamped — named,
-    never derived here from a second clock."""
-    stamp = rec.get("session")
-    if not isinstance(stamp, dict):
+    never derived here from a second clock.  A present but
+    corrupt evaluation stamp does not fall through to the
+    candidate bar (that would mint presence from a second
+    clock)."""
+    stamp = _snap(rec.get("session"))
+    if not stamp:
         return "unknown"
     for key in ("evaluation", "candidate_bar"):
-        part = stamp.get(key)
-        if not isinstance(part, dict):
+        if key not in stamp:
             continue
-        name = part.get("session")
-        # Canonical sessions only: "Asia"/homoglyph/123 stamps
-        # minted phantom sessions the report never showed, so
-        # session rows stopped reconciling with the total.
-        if name in SESSIONS:
-            return name
+        part = _snap(stamp.get(key))
+        name = _plain(part.get("session"))
+        return name if name in SESSIONS else "unknown"
     return "unknown"
 
 
 def _session_of_ts(ts) -> str:
     """Session for a bare timestamp (missed_at, candidate time)
-    through the one DST-aware authority.  Unparseable = unknown."""
+    through the one DST-aware authority.  Unparseable, stale or
+    future = unknown."""
     parsed = _parse_ts(ts)
     if parsed is None:
         return "unknown"
     try:
         from ..reader.session_timeframes import session_of
         name = session_of(
-            parsed.replace(tzinfo=timezone.utc)
-            if isinstance(ts, str) and ("+" in ts or "Z" in ts)
-            else ts if isinstance(ts, datetime) else parsed)[0]
+            parsed.replace(tzinfo=timezone.utc))[0]
         return name if name in SESSIONS else "unknown"
     except Exception:  # noqa: BLE001 — absence stays named
         return "unknown"
@@ -293,45 +364,213 @@ def _slot() -> dict:
             "sessions": {}}
 
 
+def _count_map(value, *, key_ok) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, n in _snap(value).items():
+        count = _exact_count(n)
+        if count is None or not key_ok(key):
+            continue
+        if count:
+            out[key] = out.get(key, 0) + count
+    return out
+
+
+def _repair_slot(slot) -> dict:
+    """A slot whose counts reconcile.  Impossible forged counts
+    never render: candidates cap at evaluations, a terminal
+    breakdown that does not sum to candidates collapses to
+    unresolved (never a forged ordered), outcome/refusal/
+    presence maps that do not reconcile are dropped."""
+    slot = _snap(slot)
+    ev = _exact_count(slot.get("evaluations"))
+    if ev is None:
+        return _slot()
+    cand = _exact_count(slot.get("candidates"))
+    cand = min(cand, ev) if cand is not None else 0
+    terminal_raw = _snap(slot.get("terminal"))
+    terminal = {}
+    for bucket in _TERMINAL:
+        n = _exact_count(terminal_raw.get(bucket))
+        terminal[bucket] = n if n is not None else 0
+    if sum(terminal.values()) != cand:
+        terminal = {b: (cand if b == "unresolved" else 0)
+                    for b in _TERMINAL}
+    outcomes = _count_map(
+        slot.get("outcomes"),
+        key_ok=lambda k: k == "?" or _token(k, None))
+    if sum(outcomes.values()) != ev:
+        outcomes = {}
+    refusals = _count_map(
+        slot.get("refusals_by_code"),
+        key_ok=lambda k: _token(k, None, dots=True))
+    if sum(refusals.values()) > terminal["refused"]:
+        refusals = {}
+    playbooks = _count_map(
+        slot.get("playbooks"),
+        key_ok=lambda k: k == "?" or _token(k, None))
+    if sum(playbooks.values()) != ev:
+        playbooks = {}
+    sessions = _count_map(
+        slot.get("sessions"),
+        key_ok=lambda k: k in SESSIONS or k == "unknown")
+    if sum(sessions.values()) != ev:
+        sessions = {}
+    return {"evaluations": ev, "outcomes": outcomes,
+            "candidates": cand, "terminal": terminal,
+            "refusals_by_code": refusals,
+            "playbooks": playbooks, "sessions": sessions}
+
+
+def _merge_slots(slots) -> dict:
+    merged = _slot()
+    for slot in slots:
+        slot = _repair_slot(slot)
+        merged["evaluations"] += slot["evaluations"]
+        merged["candidates"] += slot["candidates"]
+        for bucket in _TERMINAL:
+            merged["terminal"][bucket] += slot["terminal"][bucket]
+        for field in ("outcomes", "refusals_by_code",
+                      "playbooks", "sessions"):
+            for key, n in slot[field].items():
+                merged[field][key] = \
+                    merged[field].get(key, 0) + n
+    return _repair_slot(merged)
+
+
+def _sanitize_state(state) -> dict:
+    """Internal reconciled copy of a fold state: session keys
+    canonical (respelled merges into unknown), playbook keys
+    canonical (respelled merges into "?"), matrix keys
+    canonical, first/last are sound clock extremes, and the
+    evaluation total is DERIVED from the session slots — a
+    claimed total never renders.  The caller's state is never
+    mutated."""
+    state = _snap(state)
+    sessions: dict[str, list] = {}
+    for name, slot in _snap(state.get("sessions")).items():
+        key = name if name in SESSIONS else "unknown"
+        sessions.setdefault(key, []).append(slot)
+    playbooks: dict[str, list] = {}
+    for name, slot in _snap(state.get("playbooks")).items():
+        key = _token(name, "?")
+        playbooks.setdefault(key, []).append(slot)
+    matrix: dict[str, dict] = {}
+    for key, cell in _snap(state.get("matrix")).items():
+        if "|" not in key:
+            continue
+        sess, _, name = key.partition("|")
+        sess = sess if sess in SESSIONS else "unknown"
+        name = _token(name, "?")
+        cell = _snap(cell)
+        ev = _count(cell.get("evaluations"))
+        cand = min(_count(cell.get("candidates")), ev)
+        ordered = _count(cell.get("ordered"))
+        refused = _count(cell.get("refused"))
+        if ordered + refused > cand:
+            ordered = refused = 0
+        slot = matrix.setdefault(
+            f"{sess}|{name}",
+            {"evaluations": 0, "candidates": 0,
+             "ordered": 0, "refused": 0})
+        slot["evaluations"] += ev
+        slot["candidates"] += cand
+        slot["ordered"] += ordered
+        slot["refused"] += refused
+    stamps = [t for t in (_parse_ts(state.get("first_ts")),
+                          _parse_ts(state.get("last_ts")))
+              if t is not None]
+    clean_sessions = {k: _merge_slots(v)
+                      for k, v in sessions.items()}
+    return {
+        "evaluations": sum(
+            s["evaluations"] for s in clean_sessions.values()),
+        "sessions": clean_sessions,
+        "playbooks": {k: _merge_slots(v)
+                      for k, v in playbooks.items()},
+        "matrix": matrix,
+        "first_ts": min(stamps).isoformat() if stamps else None,
+        "last_ts": max(stamps).isoformat() if stamps else None}
+
+
 def fold_record(state: dict, rec: dict) -> None:
     """Fold ONE journal record.  Non-evaluation and trigger-event
     records are ignored (trigger lifecycle is the funnel's count,
     not an evaluation presence).  Never raises into the caller:
     a malformed record counts as an evaluation under unknown
     session/playbook rather than breaking the signal path — the
-    runner still guards the call."""
-    if not isinstance(rec, dict) \
-            or rec.get("type") != "evaluation" \
-            or rec.get("kind") == "trigger_event":
+    runner still guards the call.
+
+    Census6b: the record is snapshotted once; a respelled kind
+    is neither trigger nor presence; corrupt prefilled state
+    is repaired before the real record counts, so forged
+    counts are never laundered into the census."""
+    if not isinstance(state, dict):
+        return
+    rec = _snap(rec)
+    if _plain(rec.get("type")) != "evaluation":
+        return
+    kind = _plain(rec.get("kind"))
+    if kind == "trigger_event":
+        return
+    if kind is not None and _token(kind, None) is None:
         return
     session = _session_of_record(rec)
     name = _token(rec.get("playbook"), "?")
     outcome = _token(rec.get("outcome"), "?")
-    state["evaluations"] = _count(state.get("evaluations")) + 1
+    # Repair only the slots this record touches (measure()
+    # fully sanitizes); a full-state sanitize per record made
+    # the live fold quadratic in roster size.
+    sessions = dict.get(state, "sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+        dict.__setitem__(state, "sessions", sessions)
+    playbooks = dict.get(state, "playbooks")
+    if not isinstance(playbooks, dict):
+        playbooks = {}
+        dict.__setitem__(state, "playbooks", playbooks)
+    matrix = dict.get(state, "matrix")
+    if not isinstance(matrix, dict):
+        matrix = {}
+        dict.__setitem__(state, "matrix", matrix)
+    dict.__setitem__(sessions, session,
+                     _repair_slot(dict.get(sessions, session)))
+    dict.__setitem__(playbooks, name,
+                     _repair_slot(dict.get(playbooks, name)))
+    stamps = [t for t in (_parse_ts(dict.get(state, "first_ts")),
+                          _parse_ts(dict.get(state, "last_ts")))
+              if t is not None]
+    dict.__setitem__(state, "first_ts",
+                     min(stamps).isoformat() if stamps else None)
+    dict.__setitem__(state, "last_ts",
+                     max(stamps).isoformat() if stamps else None)
     ts = _parse_ts(rec.get("ts"))
     if ts is not None:
-        # Clock extremes, not arrival order: an out-of-order
-        # record must not move last_ts backwards (stale stamp
-        # presented as the latest evidence).
         for key, better in (("first_ts", min), ("last_ts", max)):
-            cur = _parse_ts(state.get(key))
-            state[key] = (better(cur, ts) if cur else ts) \
-                .isoformat()
-    for slot in (state["sessions"].setdefault(session, _slot()),
-                 state["playbooks"].setdefault(name, _slot())):
+            cur = _parse_ts(dict.get(state, key))
+            dict.__setitem__(
+                state, key,
+                (better(cur, ts) if cur else ts).isoformat())
+    for slot in (dict.get(sessions, session),
+                 dict.get(playbooks, name)):
         slot["evaluations"] += 1
         slot["outcomes"][outcome] = \
             slot["outcomes"].get(outcome, 0) + 1
-    state["sessions"][session]["playbooks"][name] = \
-        state["sessions"][session]["playbooks"].get(name, 0) + 1
-    state["playbooks"][name]["sessions"][session] = \
-        state["playbooks"][name]["sessions"].get(session, 0) + 1
-    # Session x playbook matrix: the blind-spot fold.  A state
-    # built before this fold existed gets the matrix lazily.
-    cell = state.setdefault("matrix", {}).setdefault(
-        f"{session}|{name}",
-        {"evaluations": 0, "candidates": 0, "ordered": 0,
-         "refused": 0})
+    dict.get(sessions, session)["playbooks"][name] = \
+        dict.get(sessions, session)["playbooks"].get(name, 0) + 1
+    dict.get(playbooks, name)["sessions"][session] = \
+        dict.get(playbooks, name)["sessions"].get(session, 0) + 1
+    cell_key = f"{session}|{name}"
+    cell = _snap(dict.get(matrix, cell_key))
+    cell_ev = _count(cell.get("evaluations"))
+    cell_cand = min(_count(cell.get("candidates")), cell_ev)
+    cell = {"evaluations": cell_ev, "candidates": cell_cand,
+            "ordered": _count(cell.get("ordered")),
+            "refused": _count(cell.get("refused"))}
+    if cell["ordered"] + cell["refused"] > cell_cand:
+        cell["ordered"] = cell["refused"] = 0
+    dict.__setitem__(matrix, cell_key, cell)
     cell["evaluations"] += 1
     if outcome == "candidate_emitted":
         dec = terminal_decision(rec.get("decision")) or {}
@@ -339,8 +578,8 @@ def fold_record(state: dict, rec: dict) -> None:
         code = _token(dec.get("reason_code"), None, dots=True) \
             or _token(rec.get("reason_code"), None, dots=True) \
             or "no_code_recorded"
-        for slot in (state["sessions"][session],
-                     state["playbooks"][name]):
+        for slot in (dict.get(sessions, session),
+                     dict.get(playbooks, name)):
             slot["candidates"] += 1
             slot["terminal"][bucket] += 1
             if bucket == "refused":
@@ -349,6 +588,10 @@ def fold_record(state: dict, rec: dict) -> None:
         cell["candidates"] += 1
         if bucket in ("ordered", "refused"):
             cell[bucket] += 1
+    dict.__setitem__(
+        state, "evaluations",
+        sum(_repair_slot(slot)["evaluations"]
+            for slot in dict.values(sessions)))
 
 
 # ------------------------------------------------------------ measure
@@ -375,19 +618,16 @@ def blind_spots_from_matrix(matrix: dict, registered=()) -> list[dict]:
     Playbooks with no evaluations at all are never_called (the
     participation class already names them), not blind spots.
     """
-    if not isinstance(matrix, dict):
-        matrix = {}
+    matrix = _snap(matrix)
     names = list(_registered_pairs(registered)) or sorted(
         {k.split("|", 1)[1] for k in matrix
-         if isinstance(k, str) and "|" in k
-         and k.split("|", 1)[0] in SESSIONS
+         if "|" in k and k.split("|", 1)[0] in SESSIONS
          and _token(k.split("|", 1)[1], None)})
     out = []
     for name in names:
         cells = {}
         for sess in SESSIONS:
-            raw = matrix.get(f"{sess}|{name}")
-            raw = raw if isinstance(raw, dict) else {}
+            raw = _snap(matrix.get(f"{sess}|{name}"))
             ev = _count(raw.get("evaluations"))
             cells[sess] = {
                 "evaluations": ev,
@@ -424,15 +664,26 @@ def _diversity(counts: dict) -> dict | None:
     """Concentration of takes: top contributor + share, HHI, and
     the effective number of contributors (1/HHI — "the takes
     behave like N equal contributors").  None when nothing was
-    taken: absence, not zero diversity."""
-    if not isinstance(counts, dict) or any(
-            _count(v) != v or isinstance(v, bool)
-            for v in counts.values()):
+    taken: absence, not zero diversity.
+
+    Census6b: contributor keys are canonical tokens (respelled
+    keys merge into "?", never extra contributors) and counts
+    are exact stored integers — junk/epsilon/1e308 is absence,
+    never a share."""
+    if not isinstance(counts, dict):
         return None
-    total = sum(counts.values())
+    merged: dict[str, int] = {}
+    for key, value in _snap(counts).items():
+        count = _exact_count(value)
+        if count is None:
+            return None
+        name = _token(key, "?")
+        if count:
+            merged[name] = merged.get(name, 0) + count
+    total = sum(merged.values())
     if not total:
         return None
-    shares = {k: v / total for k, v in counts.items() if v}
+    shares = {k: v / total for k, v in merged.items()}
     hhi = sum(s * s for s in shares.values())
     top = max(shares, key=lambda k: shares[k])
     return {"total": total, "contributors": len(shares),
@@ -441,20 +692,29 @@ def _diversity(counts: dict) -> dict | None:
             "effective_n": round(1.0 / hhi, 2) if hhi else None}
 
 
+# Expectancy axes have canonical vocabularies: a respelled
+# label is unknown, never a second group (census6b).
+_EXPECTANCY_VOCAB = {
+    "risk_class": ("LOW", "MEDIUM", "HIGH"),
+    "session": ("asian", "london", "new_york", "late_ny"),
+}
+
+
 def _expectancy_rows(outcomes: list[dict], key: str) -> list[dict]:
     groups: dict[str, list[float]] = {}
-    for o in outcomes or []:
-        if not isinstance(o, dict):
+    for o in _rows(outcomes):
+        o = _snap(o)
+        if not o:
             continue
         r = _sound_r(o.get("r"))
         if r is None:
             continue
-        # Desk-clock/risk labels ride verbatim (LOW, asian):
-        # ASCII token, case preserved, junk named unknown.
-        raw = o.get(key)
-        name = raw if isinstance(raw, str) and len(raw) <= 80 \
-            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", raw) \
-            else "unknown"
+        raw = _plain(o.get(key))
+        if key in _EXPECTANCY_VOCAB:
+            name = raw if raw in _EXPECTANCY_VOCAB[key] \
+                else "unknown"
+        else:
+            name = _token(raw, "unknown")
         groups.setdefault(name, []).append(r)
     return [{"name": name, "closed": len(rs),
              "total_r": round(sum(rs), 2),
@@ -476,31 +736,9 @@ def measure(state: dict, *, registered=(), missed=(),
     ``missed`` is MissedTracker dicts; ``outcomes`` desk outcome
     dicts (playbook / risk_class / session / r)."""
     routes = _registered_pairs(registered)
-    if not isinstance(state, dict):
-        state = new_state()
-    for group in ("sessions", "playbooks"):
-        slots = state.get(group)
-        if not isinstance(slots, dict):
-            state[group] = {}
-            continue
-        for slot_name, slot in list(slots.items()):
-            if not isinstance(slot, dict):
-                slots[slot_name] = _slot()
-                continue
-            for field in ("evaluations", "candidates"):
-                slot[field] = _count(slot.get(field))
-            term = slot.get("terminal")
-            slot["terminal"] = {
-                b: _count(term.get(b)) if isinstance(term, dict)
-                else 0 for b in _TERMINAL}
-            for field in ("outcomes", "refusals_by_code",
-                          "playbooks", "sessions"):
-                vals = slot.get(field)
-                slot[field] = {
-                    k: _count(v) for k, v in vals.items()
-                    if isinstance(k, str)} \
-                    if isinstance(vals, dict) else {}
-    state["evaluations"] = _count(state.get("evaluations"))
+    # Census6b: measure a reconciled copy; the caller's state
+    # is never mutated and claimed totals never render.
+    state = _sanitize_state(state)
     sessions = []
     for name in SESSIONS + ("unknown",):
         slot = state["sessions"].get(name) or _slot()
@@ -572,7 +810,7 @@ def measure(state: dict, *, registered=(), missed=(),
         "by_session": _diversity(ordered_by_session),
     }
 
-    missed_rows = [m for m in (missed or [])
+    missed_rows = [_snap(m) for m in _rows(missed)
                    if isinstance(m, dict)]
     missed_by_session: dict[str, dict] = {}
     missed_by_playbook: dict[str, int] = {}
@@ -589,8 +827,7 @@ def measure(state: dict, *, registered=(), missed=(),
             "counterfactual_n": 0, "counterfactual_r": 0.0,
             "counterfactual_outcomes": {}})
         row["total"] += 1
-        cf = m.get("counterfactual")
-        cf = cf if isinstance(cf, dict) else {}
+        cf = _snap(m.get("counterfactual"))
         cf_r = _sound_r(cf.get("realized_r"))
         if cf_r is not None:
             row["counterfactual_n"] += 1
@@ -599,7 +836,7 @@ def measure(state: dict, *, registered=(), missed=(),
         if oc:
             row["counterfactual_outcomes"][oc] = \
                 row["counterfactual_outcomes"].get(oc, 0) + 1
-        if m.get("avoidability") == "avoidable":
+        if _plain(m.get("avoidability")) == "avoidable":
             row["avoidable"] += 1
             if cf_r is not None:
                 row["avoidable_cost_r"] += cf_r
@@ -612,9 +849,9 @@ def measure(state: dict, *, registered=(), missed=(),
         row["counterfactual_r"] = round(
             row["counterfactual_r"], 2)
 
-    outcome_rows = [o for o in (outcomes or [])
+    outcome_rows = [_snap(o) for o in _rows(outcomes)
                     if isinstance(o, dict)
-                    and _sound_r(o.get("r")) is not None]
+                    and _sound_r(_snap(o).get("r")) is not None]
     report = {
         "evaluations": state["evaluations"],
         "first_ts": state["first_ts"], "last_ts": state["last_ts"],
@@ -657,7 +894,7 @@ def measure_records(records, **kw) -> dict:
     """One-shot report over journal records (the same fold the
     live runner runs incrementally)."""
     state = new_state()
-    for rec in records or []:
+    for rec in _rows(records):
         fold_record(state, rec)
     return measure(state, **kw)
 
@@ -693,9 +930,164 @@ def _verdict_line(report: dict) -> str:
 
 # ------------------------------------------------------------ rendering
 
+
+def _sanitize_report(report) -> dict:
+    """A renderable report rebuilt from canonical rows: a
+    forged report dict (injected verdict text, participation
+    999, ordered > candidates, newline names) renders only
+    what reconciles, and the verdict line is recomputed."""
+    report = _snap(report)
+    sessions = []
+    seen_sessions = set()
+    for row in _rows(report.get("sessions")):
+        row = _snap(row)
+        name = _plain(row.get("session"))
+        if name not in SESSIONS + ("unknown",) \
+                or name in seen_sessions:
+            continue
+        seen_sessions.add(name)
+        ev = _count(row.get("evaluations"))
+        cand = min(_count(row.get("candidates")), ev)
+        terminal_raw = _snap(row.get("terminal"))
+        terminal = {b: _count(terminal_raw.get(b))
+                    for b in _TERMINAL}
+        if sum(terminal.values()) != cand:
+            terminal = {b: (cand if b == "unresolved" else 0)
+                        for b in _TERMINAL}
+        sessions.append({
+            "session": name, "plain": SESSION_PLAIN[name],
+            "evaluations": ev,
+            "playbooks_present": min(
+                _count(row.get("playbooks_present")), ev),
+            "candidates": cand, "terminal": terminal,
+            "participation": (round(
+                terminal["ordered"] / cand, 4) if cand else None),
+            "present": ev > 0})
+    for name in SESSIONS + ("unknown",):
+        if name not in seen_sessions:
+            sessions.append({
+                "session": name, "plain": SESSION_PLAIN[name],
+                "evaluations": 0, "playbooks_present": 0,
+                "candidates": 0,
+                "terminal": {b: 0 for b in _TERMINAL},
+                "participation": None, "present": False})
+    sessions.sort(key=lambda r: (SESSIONS + ("unknown",)).index(
+        r["session"]))
+    playbooks = []
+    for row in _rows(report.get("playbooks")):
+        row = _snap(row)
+        ev = _count(row.get("evaluations"))
+        cand = min(_count(row.get("candidates")), ev)
+        cls = _plain(row.get("class"))
+        if cls not in ("never_called", "evaluated_never_fired",
+                       "fired_never_ordered", "ordered"):
+            cls = "never_called" if not ev else \
+                "evaluated_never_fired" if not cand else \
+                "fired_never_ordered"
+        top_code = _token(row.get("top_refusal_code"), None,
+                          dots=True)
+        playbooks.append({
+            "name": _token(row.get("name"), "?"),
+            "route": _token(row.get("route"), "unregistered"),
+            "class": cls, "evaluations": ev,
+            "candidates": cand,
+            "top_refusal_code": top_code,
+            "top_refusal_n": min(
+                _count(row.get("top_refusal_n")), cand)
+            if top_code else 0})
+    by_class: dict[str, list[str]] = {}
+    for row in playbooks:
+        by_class.setdefault(row["class"], []).append(row["name"])
+    blind = []
+    for row in _rows(report.get("blind_spots")):
+        row = _snap(row)
+        if _plain(row.get("kind")) != "fire_blind":
+            continue
+        session = _plain(row.get("session"))
+        if session not in SESSIONS:
+            continue
+        blind.append({
+            "playbook": _token(row.get("playbook"), "?"),
+            "session": session, "kind": "fire_blind",
+            "class": "structural"
+            if _plain(row.get("class")) == "structural"
+            else "statistical"})
+    diversity = {}
+    div_raw = _snap(report.get("diversity"))
+    for axis in ("by_playbook", "by_family", "by_session"):
+        d = _snap(div_raw.get(axis))
+        total = _count(d.get("total"))
+        top_share = _stored_number(d.get("top_share"))
+        effective = _stored_number(d.get("effective_n"))
+        if not total or top_share is None \
+                or not 0.0 <= top_share <= 1.0 \
+                or effective is None or effective <= 0 \
+                or effective > total:
+            diversity[axis] = None
+        else:
+            diversity[axis] = {
+                "total": total,
+                "top": _token(d.get("top"), "?"),
+                "top_share": top_share,
+                "effective_n": effective}
+    missed_raw = _snap(report.get("missed"))
+    missed_rows = []
+    for row in _rows(missed_raw.get("by_session")):
+        row = _snap(row)
+        name = _plain(row.get("session"))
+        if name not in SESSIONS + ("unknown",):
+            continue
+        total = _count(row.get("total"))
+        cost = _sound_r(row.get("avoidable_cost_r"))
+        missed_rows.append({
+            "session": name, "plain": SESSION_PLAIN[name],
+            "total": total,
+            "avoidable": min(_count(row.get("avoidable")),
+                             total),
+            "avoidable_cost_r": cost if cost is not None
+            else 0.0})
+    exp_raw = _snap(report.get("expectancy"))
+    exp_rows = []
+    for row in _rows(exp_raw.get("by_risk_class")):
+        row = _snap(row)
+        name = _plain(row.get("name"))
+        expectancy = _sound_r(row.get("expectancy"))
+        if name not in _EXPECTANCY_VOCAB["risk_class"] \
+                and name != "unknown":
+            continue
+        if expectancy is None:
+            continue
+        exp_rows.append({
+            "name": name, "expectancy": expectancy,
+            "closed": _count(row.get("closed"))})
+    clean = {
+        "evaluations": sum(s["evaluations"] for s in sessions),
+        "sessions": sessions,
+        "absent_sessions": [
+            s["session"] for s in sessions
+            if s["session"] in SESSIONS and not s["present"]],
+        "playbooks": playbooks,
+        "playbooks_by_class": by_class,
+        "blind_spots": blind,
+        "registered": _count(report.get("registered")),
+        "diversity": diversity,
+        "missed": {
+            "total": sum(r["total"] for r in missed_rows),
+            "by_session": missed_rows},
+        "expectancy": {
+            "closed": sum(r["closed"] for r in exp_rows),
+            "by_risk_class": exp_rows},
+    }
+    clean["verdict_line"] = _verdict_line(clean)
+    return clean
+
+
 def render_lines(report: dict) -> list[str]:
     """Status-hub block: verdict first, plain words, only rows
-    with something to say, zero rows collapsed into one line."""
+    with something to say, zero rows collapsed into one line.
+    Census6b: the report is sanitized/recomputed first — a
+    forged report cannot inject lines or impossible shares."""
+    report = _sanitize_report(report)
     lines = [f"Verdict: {report['verdict_line']}"]
     if not report["evaluations"]:
         return lines
@@ -799,26 +1191,55 @@ def render_lines(report: dict) -> list[str]:
 
 # ------------------------------------------------------------ route slice
 def _reason(row) -> str:
-    raw = row.get("reason") or row.get("exit_reason")
-    return raw.strip().lower() if isinstance(raw, str) else ""
+    """Canonical exit reason: either field saying "open"
+    (respelled with case/whitespace/zero-width) means open —
+    a junk reason field never hides an open exit_reason and
+    counts unfinished work as earnings (census6b)."""
+    row = _snap(row)
+    values = []
+    for key in ("reason", "exit_reason"):
+        p = _plain(row.get(key))
+        if p is None:
+            continue
+        values.append(
+            p.replace("\u200b", "").replace("\ufeff", "")
+            .strip().lower())
+    if "open" in values:
+        return "open"
+    return values[0] if values else ""
+
+
+def _row_r(row):
+    """A candidate row's realized R, or None: junk r is not
+    rescued by r_net, and r/r_net contradicting each other
+    is not earnings."""
+    row = _snap(row)
+    r = _sound_r(row.get("r"))
+    r_net = _sound_r(row.get("r_net"))
+    if r is not None and r_net is not None \
+            and abs(r - r_net) > 1e-9:
+        return None
+    if r is not None:
+        return r
+    if row.get("r") is None:
+        return r_net
+    return None
 
 
 def _clean_bar_share(bar_share) -> dict:
     """Session bar shares in [0, 1] or absent: a string/NaN/
-    >1 share judged near-zero blind spots on junk."""
-    if not isinstance(bar_share, dict):
-        return {}
+    >1 share judged near-zero blind spots on junk.  Shares
+    summing past 1 are an impossible baseline — near-zero is
+    then not judged at all (census6b)."""
+    bar_share = _snap(bar_share)
     out = {}
     for sess in SESSIONS:
-        v = bar_share.get(sess)
-        if isinstance(v, (bool, str, bytes, complex)):
-            continue
-        try:
-            f = float(v)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if math.isfinite(f) and 0.0 <= f <= 1.0:
+        f = _stored_number(bar_share.get(sess))
+        if f is not None and math.isfinite(f) \
+                and 1e-12 <= f <= 1.0:
             out[sess] = f
+    if sum(out.values()) > 1.0 + 1e-9:
+        return {}
     return out
 
 
@@ -829,9 +1250,10 @@ def candidate_sessions(rows) -> dict:
     and what they earned there.  Sessions with no candidate are
     named absent; open rows count as candidates, not earnings."""
     by: dict[str, dict] = {}
-    for row in rows or []:
-        if not isinstance(row, dict):
+    for raw in _rows(rows):
+        if not isinstance(raw, dict):
             continue
+        row = _snap(raw)
         sess = _session_of_ts(row.get("time"))
         slot = by.setdefault(sess, {
             "session": sess,
@@ -841,7 +1263,7 @@ def candidate_sessions(rows) -> dict:
         # Finished means a sound R was realized: a missing/junk
         # r fabricated a 0R finish, and a respelled " Open "
         # counted unfinished work as earnings (census5a).
-        r = _sound_r(row.get("r"))
+        r = _row_r(row)
         if _reason(row) != "open" and r is not None:
             slot["finished"] += 1
             slot["total_r"] += r
@@ -908,9 +1330,10 @@ def candidate_matrix(rows, *, registered=(), bar_share=None) -> dict:
         return {"candidates": 0, "finished": 0, "total_r": 0.0}
 
     playbooks: dict[str, dict] = {}
-    for row in rows or []:
-        if not isinstance(row, dict):
+    for raw in _rows(rows):
+        if not isinstance(raw, dict):
             continue
+        row = _snap(raw)
         name = _token(row.get("playbook"), "?")
         sess = _session_of_ts(row.get("time")
                               or row.get("entry_time"))
@@ -920,9 +1343,7 @@ def candidate_matrix(rows, *, registered=(), bar_share=None) -> dict:
             "cells": {s: _cell() for s in SESSIONS + ("unknown",)}})
         cell = pb["cells"][sess]
         cell["candidates"] += 1
-        r = _sound_r(row.get("r"))
-        if r is None and row.get("r") is None:
-            r = _sound_r(row.get("r_net"))
+        r = _row_r(row)
         if _reason(row) != "open" and r is not None:
             cell["finished"] += 1
             cell["total_r"] += r

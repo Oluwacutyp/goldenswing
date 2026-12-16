@@ -46,6 +46,8 @@ state the open question instead of resolving it by guess.
 """
 from __future__ import annotations
 
+import re as _re
+
 #: Census families that carry a judgment read by measurement
 #: (execution/census_reads.py).  Empty since the 2026-12-12
 #: re-measure: premium/discount and the named-candle taxonomy
@@ -1565,14 +1567,88 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
 }
 
 
+_TOKEN_RE = _re.compile(r"[a-z][a-z0-9_]*\Z")
+_ROW_KEYS = ("route", "detector", "authority", "notes")
+
+
+def _plain(v):
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def _clean_line(v, cap=4000):
+    """One-line plain text or None: control characters and
+    unbounded strings never ride the evidence map."""
+    p = _plain(v)
+    if p is None or not p.strip() or len(p) > cap:
+        return None
+    if any(not ch.isprintable() for ch in p):
+        return None
+    return p.strip()
+
+
+def _token_list(values):
+    if type(values) not in (list, tuple):
+        return []
+    out, seen = [], set()
+    for v in values:
+        p = _plain(v)
+        if p is None or not _TOKEN_RE.match(p) or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+def _text_list(values):
+    if type(values) not in (list, tuple):
+        return []
+    out, seen = [], set()
+    for v in values:
+        p = _clean_line(v, 500)
+        if p is None or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
 def evidence_map() -> dict:
     """The full map: shared inputs, census (decision families +
-    evidence-only families), and one row per registered playbook."""
+    evidence-only families), and one row per registered playbook.
+
+    Census6b: the map is rebuilt from stored values on every
+    call — mutating a returned map never poisons the next one,
+    and a tampered global (respelled playbook key, junk/extra
+    row fields, a census family claimed as both decision and
+    evidence-only) fails closed: the row is dropped and the
+    family stays evidence-only, never forged evidence or a
+    forged decision read."""
+    evidence_only = _token_list(CENSUS_EVIDENCE_ONLY)
+    decision = [f for f in _token_list(CENSUS_DECISION)
+                if f not in evidence_only]
+    playbooks = {}
+    if isinstance(PLAYBOOK_EVIDENCE, dict):
+        for name, row in dict.items(PLAYBOOK_EVIDENCE):
+            name = _plain(name)
+            if name is None or not _TOKEN_RE.match(name) \
+                    or not isinstance(row, dict):
+                continue
+            stored = {_plain(k): v
+                      for k, v in dict.items(row)
+                      if isinstance(k, str)}
+            if set(stored) != set(_ROW_KEYS):
+                continue
+            clean = {k: _clean_line(stored[k])
+                     for k in _ROW_KEYS}
+            if any(v is None for v in clean.values()):
+                continue
+            playbooks[name] = clean
     return {
-        "shared_decision_inputs": list(SHARED_DECISION_INPUTS),
-        "shared_management_only": list(SHARED_MANAGEMENT_ONLY),
-        "census_decision": list(CENSUS_DECISION),
-        "census_evidence_only": list(CENSUS_EVIDENCE_ONLY),
-        "playbooks": {name: dict(row)
-                      for name, row in PLAYBOOK_EVIDENCE.items()},
+        "shared_decision_inputs": _text_list(
+            SHARED_DECISION_INPUTS),
+        "shared_management_only": _text_list(
+            SHARED_MANAGEMENT_ONLY),
+        "census_decision": decision,
+        "census_evidence_only": evidence_only,
+        "playbooks": playbooks,
     }

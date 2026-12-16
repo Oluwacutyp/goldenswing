@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import operator
+import re
 import threading
 from types import MappingProxyType
 
@@ -74,16 +75,25 @@ def _tail(frames: dict, tf: str):
     import numpy as np
     import pandas as pd
 
-    if not isinstance(frames, dict):
+    # Exact plain containers only (census6a): a dict subclass
+    # can claim a frame it does not store, an evil key can
+    # claim the "M15" slot it does not spell, and a DataFrame
+    # subclass can lie about its stored bars.
+    if type(frames) is not dict or len(frames) > 64 \
+            or any(type(k) is not str for k in frames):
         return None
-    df = frames.get(tf)
-    if not isinstance(df, pd.DataFrame) or len(df) == 0:
+    df = dict.get(frames, tf)
+    if type(df) is not pd.DataFrame or len(df) == 0:
         return None
     cols = list(df.columns)
     if any(cols.count(c) != 1
            for c in ("open", "high", "low", "close")):
         return None
-    out = df.iloc[-_TAILS[tf]:].reset_index(drop=True)
+    # Deep copy: the tail must not alias the caller's frame
+    # (mutation after the cache key is computed would poison
+    # the cached lines; a detector must not mutate live bars).
+    out = df.iloc[-_TAILS[tf]:].reset_index(
+        drop=True).copy(deep=True)
     arrays = {}
     for c in ("open", "high", "low", "close"):
         dtype = out[c].dtype
@@ -98,8 +108,9 @@ def _tail(frames: dict, tf: str):
     if not (np.isfinite(o).all() and np.isfinite(h).all()
             and np.isfinite(l).all() and np.isfinite(c).all()
             and (o > 0).all() and (h > 0).all()
-            and (l > 0).all() and (c > 0).all()
+            and (l >= 1e-4).all() and (c > 0).all()
             and (h >= l).all() and (h <= 1e12).all()
+            and (h <= 10.0 * l).all()
             and (o >= l - tol).all() and (o <= h + tol).all()
             and (c >= l - tol).all()
             and (c <= h + tol).all()):
@@ -108,14 +119,23 @@ def _tail(frames: dict, tf: str):
     if "time" in cols:
         if cols.count("time") != 1:
             return None
-        clock = pd.to_datetime(out["time"], errors="coerce",
-                               utc=True)
-        clock = pd.DatetimeIndex(clock)
-    elif isinstance(df.index, pd.DatetimeIndex):
-        clock = df.index[-len(out):]
+        clock = pd.DatetimeIndex(pd.to_datetime(
+            out["time"], errors="coerce", utc=True))
+    if isinstance(df.index, pd.DatetimeIndex):
+        index_clock = df.index[-len(out):]
+        if index_clock.tz is not None:
+            index_clock = index_clock.tz_convert("UTC")
+        else:
+            index_clock = index_clock.tz_localize("UTC")
+        if clock is not None and not clock.equals(index_clock):
+            # Two clocks naming different bars: identity spoof.
+            return None
+        clock = index_clock
     if clock is not None and (clock.hasnans
                               or not clock.is_monotonic_increasing
-                              or clock.has_duplicates):
+                              or clock.has_duplicates
+                              or clock[0].year < 2000
+                              or clock[-1].year > 2100):
         return None
     return out
 
@@ -125,7 +145,7 @@ def _exact_index(v, hi=None):
         return None
     try:
         out = operator.index(v)
-    except TypeError:
+    except Exception:  # noqa: BLE001 — junk index, absent
         return None
     if out < 0 or (hi is not None and out >= hi):
         return None
@@ -139,9 +159,28 @@ def _dir_word(d: int) -> str:
         raise TypeError(f"junk direction {d!r}")
     try:
         exact = operator.index(d)
-    except TypeError:
-        raise TypeError(f"junk direction {d!r}") from None
+    except Exception:  # noqa: BLE001 — junk direction
+        raise TypeError("junk direction") from None
     return {1: "long", -1: "short", 0: "flat"}[exact]
+
+
+def _fail_line(label: str, exc: Exception) -> str:
+    """A read-failed line that cannot inject /status lines:
+    exception text (and a dynamic class name) can carry
+    newlines and fake ordered/PASS text (census6a)."""
+    raw = type(exc).__name__
+    name = raw[:64] if re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_.]*", raw) else "Error"
+    return f"{label}: read failed ({name})"
+
+
+def _bounded_rows(v, cap=10000) -> list:
+    """Exact list/tuple of bounded size from a detector: a
+    generator/evil container raising mid-iteration, or an
+    unbounded dump, is no read."""
+    if type(v) not in (list, tuple) or len(v) > cap:
+        raise TypeError("detector produced no usable rows")
+    return list(v)
 
 
 _CACHE: dict = {}
@@ -201,8 +240,7 @@ def _unregistered_lines(frames: dict) -> list[str]:
                      + " · ".join(parts)
                      + " — unregistered, +0.102R measured")
     except Exception as exc:  # noqa: BLE001 — surface, never crash
-        lines.append(f"owner-method bias: read failed "
-                     f"({type(exc).__name__}: {exc})")
+        lines.append(_fail_line("owner-method bias", exc))
 
     # Sweep-reclaim: latest scored signal on the M15 tail.
     try:
@@ -211,36 +249,40 @@ def _unregistered_lines(frames: dict) -> list[str]:
                          "nothing read")
         else:
             from ..playbooks.sweep_reclaim import detect
-            sigs = [sig for sig in (detect(m15, h1) or [])
-                    if _exact_index(
-                        getattr(sig, "index", None),
-                        len(m15)) is not None
-                    and getattr(sig, "direction", None) in (1, -1)
-                    and not isinstance(
-                        getattr(sig, "direction", None), bool)
-                    and getattr(sig, "grade", None)
-                    in ("A+", "A", "B")
-                    and isinstance(
-                        getattr(sig, "score", None),
-                        (int, float))
-                    and not isinstance(
-                        getattr(sig, "score", None), bool)
-                    and math.isfinite(sig.score)
-                    and 0.0 <= sig.score <= 100.0]
+            # Snapshot each field exactly once and render the
+            # snapshot (census6a): a flipping property passed
+            # the filter as grade A+/score 88, then rendered
+            # grade-with-newline / score inf / a future index.
+            sigs = []
+            for sig in _bounded_rows(detect(m15, h1)):
+                index = _exact_index(
+                    getattr(sig, "index", None), len(m15))
+                direction = getattr(sig, "direction", None)
+                grade = getattr(sig, "grade", None)
+                score = getattr(sig, "score", None)
+                if index is not None \
+                        and type(direction) is int \
+                        and direction in (1, -1) \
+                        and type(grade) is str \
+                        and grade in ("A+", "A", "B") \
+                        and type(score) in (int, float) \
+                        and math.isfinite(score) \
+                        and 0.0 <= score <= 100.0:
+                    sigs.append((index, direction, grade,
+                                 float(score)))
             if not sigs:
                 lines.append("sweep-reclaim: no signal on "
                              f"{len(m15)} M15 bars — unregistered")
             else:
-                s = sigs[-1]
-                age = len(m15) - 1 - s.index
+                index, direction, grade, score = sigs[-1]
+                age = len(m15) - 1 - index
                 lines.append(
-                    f"sweep-reclaim: last {_dir_word(s.direction)} "
-                    f"grade {s.grade} score {s.score:.0f} "
+                    f"sweep-reclaim: last {_dir_word(direction)} "
+                    f"grade {grade} score {score:.0f} "
                     f"{age} M15 bars ago — unregistered, "
                     "+0.079R measured")
     except Exception as exc:  # noqa: BLE001 — surface, never crash
-        lines.append(f"sweep-reclaim: read failed "
-                     f"({type(exc).__name__}: {exc})")
+        lines.append(_fail_line("sweep-reclaim", exc))
 
     # Sequence composition + market-maker displacement: recent
     # conviction-sequenced entries on the bounded tail.  These
@@ -260,38 +302,45 @@ def _unregistered_lines(frames: dict) -> list[str]:
                 mm2_triggers,
             )
             ctx = build_context(m15, m5, h1, h4)
-            trig = [t for t in (gen_triggers(m15) or [])
-                    if _exact_index(getattr(t, "index", None),
-                                    len(m15)) is not None]
+            # Kind/index snapshot once per trigger; counts read
+            # the snapshot, never a flipping property twice.
+            trig = []
+            for t in _bounded_rows(gen_triggers(m15)):
+                index = _exact_index(
+                    getattr(t, "index", None), len(m15))
+                kind = getattr(t, "kind", None)
+                if index is not None and type(kind) is str:
+                    trig.append((kind, t))
             recent = len(m15) - 96  # last ~day of M15
+
+            def _recent_count(rows) -> int:
+                count = 0
+                for t in _bounded_rows(rows):
+                    index = _exact_index(
+                        getattr(t, "index", None), len(m15))
+                    if index is not None and index >= recent:
+                        count += 1
+                return count
+
             parts = []
             for kind in ("breaker", "two_touch"):
-                ts = [t for t in trig if t.kind == kind]
+                ts = [t for k, t in trig if k == kind]
                 seq, _funnel, _journal = \
                     conviction_sequence_triggers(m15, ctx, ts)
-                n_recent = sum(
-                    1 for t in seq
-                    if _exact_index(getattr(t, "index", None),
-                                    len(m15)) is not None
-                    and t.index >= recent)
+                n_recent = _recent_count(seq)
                 parts.append(f"{kind}-seq {n_recent} in last 96 "
                              "M15 bars")
             if d1 is not None and len(d1) >= 20:
                 pools = gen_pools(m15, d1)
                 mm, _f = mm2_triggers(
                     m15, ctx, pools, entry_mode="displacement")
-                n_mm = sum(
-                    1 for t in mm
-                    if _exact_index(getattr(t, "index", None),
-                                    len(m15)) is not None
-                    and t.index >= recent)
+                n_mm = _recent_count(mm)
                 parts.append(f"MM-displacement {n_mm} in last 96")
             lines.append("sequence/MM: " + " · ".join(parts)
                          + " — unregistered, breaker +0.170 / "
                            "MM +0.390R measured")
     except Exception as exc:  # noqa: BLE001 — surface, never crash
-        lines.append(f"sequence/MM: read failed "
-                     f"({type(exc).__name__}: {exc})")
+        lines.append(_fail_line("sequence/MM", exc))
 
     if key is not None:
         _CACHE.update(key=key, lines=list(lines))

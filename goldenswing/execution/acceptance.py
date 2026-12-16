@@ -16,6 +16,10 @@ command that runs the cycle and prints the verdict.
 """
 from __future__ import annotations
 
+import math
+import re
+import unicodedata
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,180 +37,303 @@ from .risk import gold_spec
 FEED_TFS = ("D1", "H4", "H1", "M30", "M15", "M5", "M1")
 
 
+#: The eight checks a PASS must prove — no more, no fewer.
+REQUIRED_CHECKS = (
+    "feed_connected", "bars_fresh", "warmup_complete",
+    "tick_loop_healthy", "market_context_recorded",
+    "desks_anchor_present", "lifecycle_ledger_counting",
+    "provenance_complete")
+
+
 def _check(name: str, ok: bool, detail: str) -> dict:
-    return {"ok": bool(ok), "detail": str(detail)}
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(detail))
+    return {"ok": ok is True, "detail": " ".join(text.split())[:500]}
+
+
+def _exact_str(value, allowed=None) -> bool:
+    return type(value) is str and bool(value.strip()) and (
+        allowed is None or value in allowed)
+
+
+def _norm_key(key) -> str:
+    text = unicodedata.normalize("NFKC", str(key)).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _dup_keys(mapping) -> bool:
+    """Respelled/duplicate keys (Commit vs commit, zero-width
+    run_id) make identity ambiguous — evidence, not a name."""
+    if type(mapping) is not dict:
+        return True
+    seen = set()
+    for key in mapping:
+        if type(key) is not str:
+            return True
+        norm = _norm_key(key)
+        if norm in seen:
+            return True
+        seen.add(norm)
+    return False
 
 
 def _to_utc_ts(value) -> pd.Timestamp | None:
     """A value as a tz-aware UTC Timestamp, or None.
 
-    Accepts strings, naive and tz-aware Timestamps/datimes.  (A
-    tz-aware Timestamp passed with tz= raises — convert, never
-    pass tz alongside a tz-aware value.)
-    """
+    Exact shapes only: an ISO string, a Timestamp or a datetime.
+    NaT, epoch numbers, bools and always-equal objects are not
+    instants (NaT comparisons are all False, so a NaT as_of once
+    read as "fresh")."""
+    if type(value) is str:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}", value.strip()):
+            return None
+    elif not isinstance(value, (pd.Timestamp, datetime)) \
+            or type(value) is bool:
+        return None
     try:
         ts = pd.Timestamp(value)
-    except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
+    except Exception:  # noqa: BLE001 - unreadable evidence fails, named
+        return None
+    if ts is pd.NaT or pd.isna(ts):
         return None
     try:
         if ts.tzinfo is None:
             return ts.tz_localize("UTC")
         return ts.tz_convert("UTC")
-    except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
+    except Exception:  # noqa: BLE001 - unreadable evidence fails, named
+        return None
+
+
+def _frame_end(frame, tf) -> pd.Timestamp | None:
+    """Validate a real OHLC frame; return its last close instant.
+
+    A string "x" once served as bars for every feed TF, and a
+    stale NaN frame passed freshness on a fresh last_processed
+    claim.  Exact DataFrame, unique monotonic DatetimeIndex, no
+    NaT, finite positive OHLC with high/low bracketing."""
+    if type(frame) is not pd.DataFrame or not len(frame):
+        return None
+    try:
+        if frame.columns.duplicated().any():
+            return None
+        cols = [c for c in frame.columns if type(c) is str]
+        if len(cols) != len(frame.columns) or not {
+                "open", "high", "low", "close"} <= set(cols):
+            return None
+        index = frame.index
+        if type(index) is not pd.DatetimeIndex \
+                or index.hasnans or not index.is_monotonic_increasing \
+                or not index.is_unique:
+            return None
+        ohlc = {}
+        for name in ("open", "high", "low", "close"):
+            series = frame[name]
+            if series.dtype.kind not in "fi":
+                return None
+            values = series.to_numpy(dtype=float)
+            if not all(math.isfinite(v) and v > 0 for v in values):
+                return None
+            ohlc[name] = values
+        for o, h, lo, c in zip(ohlc["open"], ohlc["high"],
+                               ohlc["low"], ohlc["close"]):
+            if h < max(o, c, lo) or lo > min(o, c, h):
+                return None
+        return _to_utc_ts(index[-1]) + pd.Timedelta(
+            minutes=TF_MINUTES[tf])
+    except Exception:  # noqa: BLE001 - junk frame is not bars
         return None
 
 
 def _anchor_of_judgment(record) -> dict | None:
-    """The anchor block of a type-"judgment" record, if any.
-
-    The judgment verdict (record["judgment"]) carries
-    market_state.anchor — the market context the judgment
-    recorded (audit P1).  Evaluation records carry the routing
-    decision, not the verdict, so they are not the source.
-    """
+    """The anchor block of a type-"judgment" record, if it is a
+    real anchor: exact dicts, side in (-1, 0, 1), strength None
+    or a finite fraction — a bare {} or NaN/past-limit strength
+    is not market context."""
+    if type(record) is not dict or _dup_keys(record):
+        return None
     verdict = record.get("judgment")
-    if not isinstance(verdict, dict):
+    if type(verdict) is not dict or _dup_keys(verdict):
         return None
     market_state = verdict.get("market_state")
-    if not isinstance(market_state, dict):
+    if type(market_state) is not dict or _dup_keys(market_state):
         return None
     anchor = market_state.get("anchor")
-    return anchor if isinstance(anchor, dict) else None
+    if type(anchor) is not dict or _dup_keys(anchor):
+        return None
+    if type(anchor.get("side")) is not int \
+            or anchor["side"] not in (-1, 0, 1) \
+            or "strength" not in anchor:
+        return None
+    strength = anchor["strength"]
+    if strength is not None and (
+            type(strength) not in (int, float)
+            or not math.isfinite(float(strength))
+            or not 0.0 <= float(strength) <= 1.0):
+        return None
+    for bias in ("d1_bias", "h4_bias"):
+        if bias in anchor and anchor[bias] is not None and (
+                type(anchor[bias]) is not int
+                or anchor[bias] not in (-1, 1)):
+            return None
+    return anchor
 
 
 def run_acceptance(runner, as_of, *, now=None) -> dict:
     """Check a driven runner + its journal; return the verdict.
 
-    ``as_of`` is the cycle instant (Timestamp/str); ``now`` is the
-    tick-clock instant for the health check (defaults to the
-    runner's last tick time, else ``as_of``).  Returns
-    {"verdict": "PASS"/"FAIL", "checks": {name: {ok, detail}},
-    "run_id", "commit", "dirty_tree"}.  Never raises: a check
-    that cannot read its evidence fails with the reason named,
-    never with an exception.
-    """
-    try:
-        as_of_ts = _to_utc_ts(as_of)
-    except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
-        as_of_ts = None
+    Never raises: a check that cannot read its evidence fails
+    with the reason named.  Evidence is exact-typed — lying
+    subclasses, always-True identity, NaN/inf/NaT and respelled
+    duplicate keys fail closed, never forge a PASS."""
+    as_of_ts = _to_utc_ts(as_of)
     checks: dict[str, dict] = {}
 
-    # -- feed connected: the warm start served real bars for every
-    # feed timeframe.  (len() only — a DataFrame's truth value is
-    # ambiguous, so no `or []` on a frame.)
     stack = getattr(runner, "_stack", None)
-    frames = getattr(stack, "frames", None) or {}
-    def _flen(f):
-        try:
-            return len(f)
-        except Exception:  # noqa: BLE001 junk frame
-            return 0
-    frames = frames if isinstance(frames, dict) else {}
-    missing = [tf for tf in FEED_TFS
-               if frames.get(tf) is None or _flen(frames[tf]) == 0]
+    frames = getattr(stack, "frames", None)
+    frames_ok = type(frames) is dict and not _dup_keys(frames) \
+        and all(type(tf) is str and tf in TF_MINUTES
+                for tf in frames)
+    if not frames_ok:
+        frames = {}
+    frame_ends = {}
+    missing = []
+    for tf in FEED_TFS:
+        end = _frame_end(frames.get(tf), tf) if frames_ok else None
+        if end is None:
+            missing.append(tf)
+        else:
+            frame_ends[tf] = end
     checks["feed_connected"] = _check(
-        "feed_connected", not missing,
-        ("all seven feed TFs served bars"
-         if not missing else f"no bars for {missing}"))
+        "feed_connected", frames_ok and not missing,
+        ("all seven feed TFs served real OHLC bars"
+         if frames_ok and not missing
+         else f"no real bars for {missing or 'respelled/lying frames'}"))
 
-    # -- bars fresh: each stack TF's last closed bar's window end
-    # is less than one period before as_of (a bar from the future
-    # is lookahead, not freshness — it fails too).
+    # -- bars fresh: the FRAME's own last close and any
+    # last_processed claim must each be fresh at as_of; neither
+    # may vouch for the other, and NaT is never fresh.
     fresh_bad = []
-    last_processed = getattr(runner, "_last_processed", None) or {}
+    last_processed = getattr(runner, "_last_processed", None)
+    if last_processed is None:
+        last_processed = {}
+    if type(last_processed) is not dict or _dup_keys(last_processed):
+        fresh_bad.append("last_processed is not an exact dict")
+        last_processed = {}
     if as_of_ts is None:
         fresh_bad.append("as_of unparseable")
     else:
-        for tf, frame in frames.items():
-            if tf not in TF_MINUTES or not _flen(frame):
+        for tf in sorted(set(frames) | set(last_processed),
+                         key=str):
+            if type(tf) is not str or tf not in TF_MINUTES:
+                fresh_bad.append(f"{tf!r}: unknown timeframe")
                 continue
-            end = last_processed.get(tf)
+            if tf not in frames:
+                fresh_bad.append(f"{tf}: processed claim, no frame")
+                continue
+            end = frame_ends.get(tf) or _frame_end(frames[tf], tf)
             if end is None:
-                try:
-                    end = frame.index[-1] + pd.Timedelta(
-                        minutes=TF_MINUTES[tf])
-                except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
-                    fresh_bad.append(f"{tf}: no last bar")
-                    continue
-            try:
-                gap_min = (as_of_ts - pd.Timestamp(end)).total_seconds() / 60.0
-            except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
-                fresh_bad.append(f"{tf}: bad last_processed")
+                fresh_bad.append(f"{tf}: frame is not real bars")
                 continue
-            if gap_min < 0 or gap_min >= TF_MINUTES[tf]:
-                fresh_bad.append(
-                    f"{tf}: last close ended {gap_min:.1f}m before "
-                    f"as_of (period {TF_MINUTES[tf]}m)")
+            frame_ends[tf] = end
+            for label, instant in (("frame", end),):
+                gap = (as_of_ts - instant).total_seconds() / 60.0
+                if not math.isfinite(gap) or gap < 0 \
+                        or gap >= TF_MINUTES[tf]:
+                    fresh_bad.append(
+                        f"{tf}: {label} last close ended "
+                        f"{gap:.1f}m before as_of "
+                        f"(period {TF_MINUTES[tf]}m)")
+            if tf in last_processed:
+                claimed = _to_utc_ts(last_processed[tf])
+                if claimed is None:
+                    fresh_bad.append(f"{tf}: bad last_processed")
+                else:
+                    gap = (as_of_ts - claimed).total_seconds() / 60.0
+                    if not math.isfinite(gap) or gap < 0 \
+                            or gap >= TF_MINUTES[tf]:
+                        fresh_bad.append(
+                            f"{tf}: last_processed ended {gap:.1f}m "
+                            f"before as_of (period {TF_MINUTES[tf]}m)")
+        for tf in FEED_TFS:
+            if tf not in frames:
+                fresh_bad.append(f"{tf}: no frame to be fresh")
     checks["bars_fresh"] = _check(
         "bars_fresh", not fresh_bad,
         ("every stack TF fresh at as_of"
          if not fresh_bad else "; ".join(fresh_bad)))
 
-    # -- warmup complete: the keeper names all nine per-TF states,
-    # each ready.
     keeper = getattr(runner, "_situation_keeper", None)
     snap = None
     try:
         snap = keeper.latest() if keeper is not None else None
-    except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
+    except Exception:  # noqa: BLE001 - unreadable evidence fails
         snap = None
-    per_tf = (snap or {}).get("per_tf") or {}
+    per_tf = snap.get("per_tf") if type(snap) is dict \
+        and not _dup_keys(snap) else None
+    if type(per_tf) is not dict or _dup_keys(per_tf):
+        per_tf = {}
     not_ready = [tf for tf in NINE_TFS
-                 if (per_tf.get(tf) or {}).get("readiness") != "ready"]
+                 if type(per_tf.get(tf)) is not dict
+                 or _dup_keys(per_tf[tf])
+                 or not _exact_str(per_tf[tf].get("readiness"),
+                                   ("ready",))]
+    extra_tf = [tf for tf in per_tf if tf not in NINE_TFS]
     checks["warmup_complete"] = _check(
-        "warmup_complete", not not_ready,
+        "warmup_complete", not not_ready and not extra_tf,
         ("all nine keeper states ready"
-         if not not_ready else f"not ready: {not_ready}"))
+         if not not_ready and not extra_tf
+         else f"not ready: {not_ready} extra: {extra_tf}"))
 
-    # -- tick loop healthy: the health monitor reads live at the
-    # tick-clock instant, and ticks were actually processed.
-    # ``now`` is normalised to a datetime first — the monitor
-    # subtracts datetimes, and a raw tick-time string would raise.
     health = getattr(runner, "_health", None)
-    tick_count = getattr(runner, "_tick_count", 0) or 0
+    tick_count = getattr(runner, "_tick_count", None)
     if now is None:
-        last_tick = getattr(runner, "_last_tick", None) or {}
-        now = (last_tick.get("time") if isinstance(last_tick, dict)
-               else None) or as_of
-    now_dt = None
+        last_tick = getattr(runner, "_last_tick", None)
+        now = (last_tick.get("time")
+               if type(last_tick) is dict else None) or as_of
+    now_ts = _to_utc_ts(now)
     try:
-        now_dt = pd.Timestamp(now).to_pydatetime()
-    except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
-        now_dt = None
-    try:
-        state = (health.tick_state(now_dt)
-                 if health is not None and now_dt is not None else None)
-    except Exception:  # noqa: BLE001 - a check that cannot read its evidence fails, named
+        state = (health.tick_state(now_ts.to_pydatetime())
+                 if health is not None and now_ts is not None
+                 else None)
+    except Exception:  # noqa: BLE001 - unreadable evidence fails
         state = None
+    ticks_ok = type(tick_count) is int and 0 < tick_count <= 10 ** 9
     checks["tick_loop_healthy"] = _check(
         "tick_loop_healthy",
-        state == "live" and tick_count > 0,
-        (f"tick_state={state}, ticks processed={tick_count}"
+        _exact_str(state, ("live",)) and ticks_ok,
+        (f"tick_state={state if type(state) is str else type(state).__name__}, "
+         f"ticks processed={tick_count if type(tick_count) is int else type(tick_count).__name__}"
          if state is not None else "no health monitor"))
 
-    # -- judgment recording market context: some evaluation record
-    # carries a verdict whose market_state has an anchor block.
     try:
-        records = runner.journal.records()
+        raw_records = runner.journal.records()
     except Exception as exc:  # noqa: BLE001 - check fails, named
+        raw_records = None
+        journal_error = f"journal unreadable: {type(exc).__name__}"
+    else:
+        journal_error = None
+    if type(raw_records) is not list:
+        journal_error = journal_error or "journal records not a list"
         records = []
-        checks["market_context_recorded"] = _check(
-            "market_context_recorded", False,
-            f"journal unreadable: {exc}")
-        checks["desks_anchor_present"] = _check(
-            "desks_anchor_present", False,
-            f"journal unreadable: {exc}")
-        checks["lifecycle_ledger_counting"] = _check(
-            "lifecycle_ledger_counting", False,
-            f"journal unreadable: {exc}")
-        checks["provenance_complete"] = _check(
-            "provenance_complete", False,
-            f"journal unreadable: {exc}")
+    else:
+        records = raw_records
+    exact_records = [r for r in records
+                     if type(r) is dict and not _dup_keys(r)]
+    junk_records = len(records) - len(exact_records)
+    if journal_error:
+        for name in ("market_context_recorded",
+                     "desks_anchor_present",
+                     "lifecycle_ledger_counting",
+                     "provenance_complete"):
+            checks[name] = _check(name, False, journal_error)
         return _verdict(runner, checks)
-    evals = [r for r in records if r.get("type") == "evaluation"]
-    # -- judgment recording market context: some judgment record
-    # carries a verdict whose market_state has an anchor block.
-    judgments = [r for r in records if r.get("type") == "judgment"]
+
+    def _is(rec, type_name, playbook=None):
+        return _exact_str(rec.get("type"), (type_name,)) and (
+            playbook is None
+            or _exact_str(rec.get("playbook"), (playbook,)))
+
+    evals = [r for r in exact_records if _is(r, "evaluation")]
+    judgments = [r for r in exact_records if _is(r, "judgment")]
     with_context = [r for r in judgments
                     if _anchor_of_judgment(r) is not None]
     checks["market_context_recorded"] = _check(
@@ -214,113 +341,114 @@ def run_acceptance(runner, as_of, *, now=None) -> dict:
         (f"{len(with_context)} judgment(s) carry market_state.anchor"
          if with_context else "no judgment records market context"))
 
-    # -- desks + anchor present: a desk_swing evaluation exists and
-    # a desk_swing judgment's anchor names a side.
-    desk_evals = [r for r in evals
-                  if r.get("playbook") == "desk_swing"]
+    desk_evals = [r for r in evals if _is(r, "evaluation",
+                                          "desk_swing")]
     desk_anchor = None
     for rec in judgments:
-        if rec.get("playbook") != "desk_swing":
+        if not _is(rec, "judgment", "desk_swing"):
             continue
         anchor = _anchor_of_judgment(rec)
-        if anchor is not None and type(anchor.get("side")) is int \
-                and anchor.get("side") in (1, -1):
+        if anchor is not None and anchor["side"] in (1, -1):
             desk_anchor = anchor
             break
     checks["desks_anchor_present"] = _check(
         "desks_anchor_present",
         bool(desk_evals) and desk_anchor is not None,
-        (f"desk_swing evaluations={len(desk_evals)}, judgment anchor "
-         f"side={desk_anchor['side']} "
+        (f"desk_swing evaluations={len(desk_evals)}, judgment "
+         f"anchor side={desk_anchor['side']} "
          f"strength={desk_anchor.get('strength')}"
          if desk_anchor is not None
          else f"desk_swing evaluations={len(desk_evals)}, "
               "none with a sided anchor"))
 
-    # -- lifecycle ledger counting: the ledger's evaluated count
-    # equals the funnel's own evaluation count (parity — the P2
-    # pin), and at least one evaluation was counted.
     try:
-        report = lifecycle_report(records)
-        ledger = report.get("ledger") or {}
+        report = lifecycle_report(exact_records)
+        ledger = report.get("ledger") if type(report) is dict \
+            else None
+        by_route = ledger.get("by_route") \
+            if type(ledger) is dict else None
+        if type(by_route) is not dict or _dup_keys(by_route):
+            raise ValueError("ledger by_route is not an exact dict")
         evaluated = 0
-        for row in (ledger.get("by_route") or {}).values():
-            evaluated += int(row.get("evaluated", 0) or 0)
+        for row in by_route.values():
+            if type(row) is not dict:
+                raise ValueError("ledger row is not an exact dict")
+            count = row.get("evaluated", 0)
+            if type(count) is not int or count < 0:
+                raise ValueError("ledger evaluated is not a count")
+            evaluated += count
         checks["lifecycle_ledger_counting"] = _check(
             "lifecycle_ledger_counting",
-            evaluated == len(evals) and evaluated > 0,
-            (f"ledger evaluated={evaluated}, "
-             f"journal evaluations={len(evals)}"
-             if evaluated == len(evals)
-             else f"ledger evaluated={evaluated} != journal "
-                  f"evaluations={len(evals)}"))
+            evaluated == len(evals) and evaluated > 0
+            and not junk_records,
+            f"ledger evaluated={evaluated}, journal "
+            f"evaluations={len(evals)}, junk records={junk_records}")
     except Exception as exc:  # noqa: BLE001 - check fails, named
         checks["lifecycle_ledger_counting"] = _check(
             "lifecycle_ledger_counting", False,
-            f"ledger build failed: {exc}")
+            f"ledger build failed: {type(exc).__name__}: {exc}")
 
-    # -- provenance complete: EVERY record carries commit +
-    # dirty_tree + run_id — including records written by EARLIER
-    # runs.  The journal is append-only across runs, so a record
-    # from a previous run legitimately carries that run's id and
-    # that run's commit; "wrong run" is not a failure.  What fails
-    # is a record with no provenance at all, a run that wrote no
-    # records, or a record stamped with this run's id but a
-    # different commit than this run's snapshot.
     run_id = getattr(runner, "_run_id", None)
     try:
         commit = runner._build_commit()
     except Exception:  # noqa: BLE001 - check fails, named
         commit = None
-    # Exec5: key-presence only — commit/dirty/run_id=None
-    # passed provenance, run_id None matched runner None.
+
     def _prov_ok(r):
-        return isinstance(r, dict) \
-            and isinstance(r.get("commit"), str) \
-            and bool(r["commit"].strip()) \
-            and isinstance(r.get("dirty_tree"), bool) \
-            and isinstance(r.get("run_id"), str) \
-            and bool(r["run_id"].strip())
-    records = [r for r in records if isinstance(r, dict)]
-    missing_prov = [r.get("type") for r in records
+        return _exact_str(r.get("commit")) \
+            and r["commit"].strip().casefold() != "unknown" \
+            and type(r.get("dirty_tree")) is bool \
+            and _exact_str(r.get("run_id"))
+
+    missing_prov = [r.get("type") for r in exact_records
                     if not _prov_ok(r)]
-    this_run = [r for r in records
-                if isinstance(run_id, str) and run_id.strip()
-                and r.get("run_id") == run_id]
+    this_run = [r for r in exact_records
+                if _exact_str(run_id)
+                and type(r.get("run_id")) is str
+                and r["run_id"] == run_id]
     mismatched = [r.get("type") for r in this_run
-                  if r.get("commit") != commit]
-    ok = (bool(records) and not missing_prov and bool(this_run)
-          and not mismatched)
-    if ok:
-        detail = (f"{len(records)} records, all carry "
-                  f"commit/dirty_tree/run_id; {len(this_run)} "
-                  f"from this run {run_id} stamped commit {commit}")
-    else:
-        detail = (f"{len(records)} records; missing provenance on "
-                  f"{missing_prov[:3]}; this run's records: "
-                  f"{len(this_run)}; mis-stamped on "
-                  f"{mismatched[:3]}")
+                  if type(r.get("commit")) is not str
+                  or r["commit"] != commit]
+    ok = (bool(records) and not junk_records and not missing_prov
+          and bool(this_run) and not mismatched
+          and _exact_str(commit)
+          and commit.strip().casefold() != "unknown")
+    detail = (f"{len(records)} records; missing provenance on "
+              f"{missing_prov[:3]}; junk records={junk_records}; "
+              f"this run's records: {len(this_run)}; "
+              f"mis-stamped on {mismatched[:3]}")
     checks["provenance_complete"] = _check(
         "provenance_complete", ok, detail)
-
     return _verdict(runner, checks)
 
 
 def _verdict(runner, checks: dict) -> dict:
-    ok = all(c["ok"] for c in checks.values())
+    """PASS is derived: exactly the eight required checks, each
+    ok exactly True with a named detail, plus real provenance.
+    An empty/truthy check set is a bare PASS — never one."""
     try:
         commit = runner._build_commit()
     except Exception:  # noqa: BLE001 - verdict still reports
         commit = "unknown"
-    snap = None
     try:
         snap = runner._source_snapshot()
     except Exception:  # noqa: BLE001 - verdict still reports
         snap = None
+    dirty = snap.get("dirty_tree") if type(snap) is dict else None
+    run_id = getattr(runner, "_run_id", None)
+    ok = (type(checks) is dict
+          and set(checks) == set(REQUIRED_CHECKS)
+          and all(type(c) is dict and c.get("ok") is True
+                  and _exact_str(c.get("detail"))
+                  for c in checks.values())
+          and _exact_str(commit)
+          and commit.strip().casefold() != "unknown"
+          and _exact_str(run_id)
+          and type(dirty) is bool)
     return {"verdict": "PASS" if ok else "FAIL", "checks": checks,
-            "run_id": getattr(runner, "_run_id", None),
-            "commit": commit,
-            "dirty_tree": (snap or {}).get("dirty_tree")}
+            "run_id": run_id if type(run_id) is str else None,
+            "commit": commit if type(commit) is str else "unknown",
+            "dirty_tree": dirty if type(dirty) is bool else None}
 
 
 # ------------------------------------------------------------ cycle driver
@@ -481,7 +609,23 @@ def run_acceptance_cycle(*, data_dir, m1_dir, work_dir,
     data_dir = Path(data_dir)
     m1_dir = Path(m1_dir)
     work_dir = Path(work_dir)
+    for label, directory in (("data", data_dir), ("m1", m1_dir)):
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError(
+                f"acceptance {label} dir is not a real directory: "
+                f"{directory}")
+    absolute_work = work_dir if work_dir.is_absolute() \
+        else Path.cwd() / work_dir
+    if work_dir.is_symlink() or any(
+            a.is_symlink() for a in absolute_work.parents) or (
+            work_dir.exists() and not work_dir.is_dir()):
+        raise ValueError(
+            f"acceptance work dir refused (symlink or not a "
+            f"directory): {work_dir}")
     work_dir.mkdir(parents=True, exist_ok=True)
+    if work_dir.is_symlink() or not work_dir.is_dir():
+        raise ValueError(
+            f"acceptance work dir refused: {work_dir}")
     as_of_ts = pd.Timestamp(as_of, tz="UTC")
     warm = load_frames(as_of_ts, data_dir=data_dir, m1_dir=m1_dir)
     later = load_frames(pd.Timestamp("2026-09-10T04:40:00Z"),
@@ -489,6 +633,9 @@ def run_acceptance_cycle(*, data_dir, m1_dir, work_dir,
     feed_tfs = FEED_TFS
     combined = {tf: later[tf] for tf in feed_tfs}
     price = float(warm["M5"]["close"].iloc[-1])
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"acceptance warm M5 close is not a "
+                         f"real price: {price}")
 
     cfg = MT5RunnerConfig(
         journal_path=work_dir / "mt5_journal.jsonl",

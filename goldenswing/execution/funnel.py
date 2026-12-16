@@ -54,6 +54,129 @@ the funnel on and off over the same drive).
 """
 from __future__ import annotations
 
+import math
+import re
+
+# Census6b: every identity/verdict read below goes through the
+# STORED value of a subclass (str.__str__ / dict.items /
+# float.__float__), never a claimed __eq__/__float__/get()
+# override, and containers are snapshotted once so a record
+# cannot change its answer between two reads (TOCTOU).
+_TOKEN_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
+_CODE_RE = re.compile(
+    r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*\Z")
+
+
+def _plain(v):
+    """The stored text of a string, or None for non-strings."""
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def _snap(v) -> dict:
+    """One snapshot of a dict's stored items, plain str keys."""
+    if not isinstance(v, dict):
+        return {}
+    return {_plain(k): val for k, val in dict.items(v)
+            if isinstance(k, str)}
+
+
+def _rows(v) -> list:
+    """Stored items of a list/tuple; junk containers are empty
+    (a string/dict/set is never a roster of records)."""
+    if isinstance(v, list):
+        return [list.__getitem__(v, i)
+                for i in range(list.__len__(v))]
+    if isinstance(v, tuple):
+        return [tuple.__getitem__(v, i)
+                for i in range(tuple.__len__(v))]
+    return []
+
+
+def _token(v, fallback=None):
+    p = _plain(v)
+    return p if p and len(p) <= 80 and _TOKEN_RE.match(p) \
+        else fallback
+
+
+def _code(v):
+    p = _plain(v)
+    return p if p and len(p) <= 80 and _CODE_RE.match(p) \
+        else None
+
+
+def _clean_text(v, cap=500):
+    p = _plain(v)
+    if p is None:
+        return None
+    p = "".join(ch for ch in p
+                if ch.isprintable() or ch == " ").strip()
+    return p[:cap] or None
+
+
+def _num(v):
+    """Stored finite number or None (bool/str/NaN/inf junk)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, float):
+        f = float.__float__(v)
+    elif isinstance(v, int):
+        f = float(int.__int__(v)) \
+            if abs(int.__int__(v)) <= 10 ** 15 else None
+        if f is None:
+            return None
+    else:
+        return None
+    return f if math.isfinite(f) and abs(f) <= 1e15 else None
+
+
+def _exact_int(v, lo=None, hi=None):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        out = int.__int__(v)
+    elif isinstance(v, float):
+        f = float.__float__(v)
+        if not math.isfinite(f) or not f.is_integer():
+            return None
+        out = int(f)
+    else:
+        return None
+    if lo is not None and out < lo:
+        return None
+    if hi is not None and out > hi:
+        return None
+    return out
+
+
+def _count(v) -> int:
+    out = _exact_int(v, 0, 10 ** 12)
+    return out if out is not None else 0
+
+
+def _safe_copy(v, depth=0):
+    """JSON-shaped deep copy: plain scalars, dicts with plain
+    keys, lists.  Anything else (objects, NaN, huge ints) is
+    None — a journaled block never aliases its source."""
+    if depth > 8:
+        return None
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return _plain(v)[:10000]
+    if isinstance(v, int):
+        out = int.__int__(v)
+        return out if abs(out) <= 10 ** 15 else None
+    if isinstance(v, float):
+        return _num(v)
+    if isinstance(v, dict):
+        return {k: _safe_copy(val, depth + 1)
+                for k, val in list(_snap(v).items())[:200]}
+    if isinstance(v, (list, tuple)):
+        return [_safe_copy(x, depth + 1)
+                for x in _rows(v)[:200]]
+    return None
+
+
 #: Evaluation outcomes (playbook_eval records).
 OUTCOMES = ("not_eligible", "no_setup", "candidate_emitted",
             "exception", "stamp_proceeding")
@@ -225,6 +348,17 @@ ORDERED_RESULTS = ("filled", "placed_pending", "layer_filled",
                    "layer_pending")
 
 
+def _norm_label(v):
+    """A label respelled only by case/whitespace/zero-width,
+    for REFUSAL-side recognition: a respelled refusal still
+    refuses, but a respelled fill never orders (census6b)."""
+    p = _plain(v)
+    if p is None:
+        return None
+    return p.replace("\u200b", "").replace("\ufeff", "") \
+        .strip().lower()
+
+
 def terminal_decision(decision: dict | None) -> dict | None:
     """Normalize a decision block to TERMINAL semantics.
 
@@ -245,20 +379,29 @@ def terminal_decision(decision: dict | None) -> dict | None:
     ``reason_category`` is dropped so the emitter recomputes it
     from the terminal code.
 
+    Census6b: the block is snapshotted from stored values and
+    deep-copied — a lying dict/str subclass or a later mutation
+    of the source cannot rewrite the terminal record, and a
+    respelled refusal (" Rejected ") still refuses.
+
     Observation-only in the Phase 1 sense: this normalizes the
     RECORD, never the trading decision itself.
     """
-    if not isinstance(decision, dict) or not decision:
-        return decision if isinstance(decision, dict) else None
-    ores = decision.get("order_result")
-    if ores in TERMINAL_ORDER_REFUSALS \
-            and decision.get("result") != "refused":
-        out = dict(decision)
-        out["analytical_result"] = decision.get("result")
+    if not isinstance(decision, dict):
+        return None
+    dec = _snap(decision)
+    out = {k: _safe_copy(v) for k, v in dec.items()}
+    ores = _norm_label(dec.get("order_result"))
+    result = _plain(dec.get("result"))
+    if ores in TERMINAL_ORDER_REFUSALS:
+        out["order_result"] = ores
+        if result != "refused":
+            out["analytical_result"] = result
+            out["result"] = "refused"
+            out.pop("reason_category", None)
+    elif _norm_label(dec.get("result")) == "refused":
         out["result"] = "refused"
-        out.pop("reason_category", None)
-        return out
-    return decision
+    return out
 
 
 def decision_bucket(decision: dict | None) -> str:
@@ -274,19 +417,36 @@ def decision_bucket(decision: dict | None) -> str:
     its trigger (path.setup_registered) or a PullbackWatch park
     (path.pullback_watch) — is a waiting state, not a rejection:
     it must never read as 'ineligible' again.
+
+    Census6b: ordered requires an EXACT ordered result with no
+    contradicting label (registered/watch/shadow/ineligible or
+    a mapped refusal code beside a fill is unresolved, never a
+    take); refusal recognition is respell-tolerant.
     """
-    dec = decision if isinstance(decision, dict) else {}
-    ores = dec.get("order_result")
+    dec = _snap(decision)
+    result = _plain(dec.get("result"))
+    ores = _plain(dec.get("order_result"))
+    code = _code(dec.get("reason_code"))
     # Exec5: refused+filled contradictory record bucketed
     # ordered, refusal erased.  Refusal is terminal.
-    if dec.get("result") == "refused" \
-            or ores in TERMINAL_ORDER_REFUSALS:
+    if _norm_label(dec.get("result")) == "refused" \
+            or _norm_label(dec.get("order_result")) \
+            in TERMINAL_ORDER_REFUSALS:
         return "refused"
     if ores in ORDERED_RESULTS:
+        if result not in (None, "accepted", "ordered") \
+                or dec.get("execution_eligible") is False \
+                or _norm_label(dec.get("reason_code")) in (
+                    "path.setup_registered",
+                    "path.pullback_watch") \
+                or (code is not None
+                    and _CODE_TO_CATEGORY.get(code)
+                    not in (None, CATEGORY_ACCEPTED)):
+            return "unresolved"
         return "ordered"
-    if dec.get("result") in ("registered", "watch") \
-            or dec.get("reason_code") in (
-                "path.setup_registered", "path.pullback_watch"):
+    if result in ("registered", "watch") \
+            or code in ("path.setup_registered",
+                        "path.pullback_watch"):
         return "shelf"
     if dec.get("execution_eligible") is False:
         return "ineligible"
@@ -324,17 +484,23 @@ def verdict_blocks(*, analytical: str,
     without a risk-layer code would be a defect.  Both are
     test-pinned (tests/test_phase2_fixes.py).
     """
+    # Census6b: canonical vocabulary only — a respelled
+    # " QUALIFIED " or a junk code/outcome is not a verdict.
+    verdict = _plain(analytical)
+    if verdict not in ("qualified", "not_qualified",
+                       "not_evaluated"):
+        verdict = "not_evaluated"
     return {
         "analytical_verdict": {
-            "verdict": analytical,
-            "reason_code": analytical_code},
+            "verdict": verdict,
+            "reason_code": _code(analytical_code)},
         "execution": {
             # is-True identity (geo4b): eligible="false" is a
             # truthy string and recorded an ineligible candidate
             # as execution-eligible.
             "eligible": eligible is True,
-            "outcome": outcome,
-            "reason_code": execution_code},
+            "outcome": _token(outcome, "not_attempted"),
+            "reason_code": _code(execution_code)},
     }
 
 
@@ -400,6 +566,18 @@ ASSESSMENT_CAPABILITY_MARKERS = {
 }
 
 
+def _census_section(census: dict, key: str):
+    """(recorded section snapshot or None, clean reason).  A
+    section that is absent/junk/not-recorded is unavailable —
+    its forged fields never render as a recorded read."""
+    sec = _snap(census.get(key))
+    if _plain(sec.get("status")) == "recorded":
+        return sec, ""
+    reason = _clean_text(sec.get("reason"), 200) \
+        or f"{key} produced no usable read"
+    return None, reason
+
+
 def _census_markers(census: dict) -> dict:
     """Per-record capability markers when the record carries a
     census-evidence snapshot (live/census_evidence.py): each
@@ -407,80 +585,167 @@ def _census_markers(census: dict) -> dict:
     flipped, truthful counterpart of the pre-wiring census
     facts.  A snapshot that is present but not recorded
     (warmup/replay, no frame in scope) marks every wired
-    capability not_recorded WITH its reason."""
+    capability not_recorded WITH its reason.
+
+    Census6b: each section is validated on its own status and
+    field shapes (taxonomy name/age, premium zone/EQ, block
+    counts, pattern kind/status, RS trend/percentile, engulfing
+    direction) — a forged "recorded" section with junk fields
+    reads unavailable, never as evidence, and duplicate rows
+    count once."""
+    census = _snap(census)
     keys = ("named_candlestick_taxonomy", "premium_discount",
             "legacy_smc_block", "chart_patterns",
             "relative_strength", "engulfing")
-    if census.get("status") != "recorded":
-        reason = census.get("reason") or "census unavailable"
+    if _plain(census.get("status")) != "recorded":
+        reason = _clean_text(census.get("reason"), 200) \
+            or "census unavailable"
         return {k: f"not_recorded — {reason}" for k in keys}
     out: dict[str, str] = {}
-    candles = census.get("candles") or {}
-    tax = candles.get("taxonomy") or []
-    names = ", ".join(
-        f"{p.get('name')} ({p.get('bars_ago')} bar(s) ago)"
-        for p in tax) or "none in the last 10 bars"
-    out["named_candlestick_taxonomy"] = (
-        "recorded — named candlestick patterns on this record: "
-        f"{names}; recorded only, no decision weight (failed "
-        "confirmation on the full inversion population)")
-    pd_read = census.get("premium_discount") or {}
-    if pd_read.get("status") == "recorded":
+    candles, candles_why = _census_section(census, "candles")
+    if candles is None:
+        out["named_candlestick_taxonomy"] = (
+            f"recorded as unavailable — {candles_why}")
+        out["engulfing"] = (
+            f"recorded as unavailable — {candles_why}")
+    else:
+        names, seen = [], set()
+        for hit in _rows(candles.get("taxonomy")):
+            hit = _snap(hit)
+            name = _token(hit.get("name"))
+            age = _exact_int(hit.get("bars_ago"), 0, 9)
+            if name is None or age is None \
+                    or (name, age) in seen:
+                continue
+            seen.add((name, age))
+            names.append(f"{name} ({age} bar(s) ago)")
+        out["named_candlestick_taxonomy"] = (
+            "recorded — named candlestick patterns on this "
+            "record: "
+            f"{', '.join(names) or 'none in the last 10 bars'}"
+            "; recorded only, no decision weight (failed "
+            "confirmation on the full inversion population)")
+        eng = _snap(candles.get("engulfing"))
+        direction = _exact_int(eng.get("direction"), -1, 1)
+        if direction is None:
+            out["engulfing"] = (
+                "recorded as unavailable — engulfing "
+                "direction is not a recorded read")
+        else:
+            out["engulfing"] = (
+                "recorded — engulfing direction "
+                f"{direction} on the last two bars of this "
+                "record's frame; recorded only, no decision "
+                "weight (too rare to measure)")
+    pd_read, pd_why = _census_section(
+        census, "premium_discount")
+    zone = _plain(pd_read.get("zone")) if pd_read else None
+    eq = _num(pd_read.get("eq")) if pd_read else None
+    if pd_read is not None and zone in ("premium", "discount") \
+            and eq is not None and eq > 0:
         out["premium_discount"] = (
             "recorded — premium/discount on this record: "
-            f"{pd_read.get('zone')} (EQ {pd_read.get('eq')}); "
+            f"{zone} (EQ {eq}); "
             "recorded only, no decision weight (failed "
             "confirmation on the full inversion population)")
     else:
         out["premium_discount"] = (
             "recorded as unavailable — "
-            f"{pd_read.get('reason') or 'no read'}")
-    brk = census.get("breaker_blocks") or {}
-    mit = census.get("mitigation_blocks") or {}
-    out["legacy_smc_block"] = (
-        "partially_integrated — breaker "
-        f"({brk.get('count', 0)}) + mitigation "
-        f"({mit.get('count', 0)}) blocks recorded on this "
-        "record from live/patterns.py helpers; the structure/"
-        "order-block/FVG helpers remain unconsumed legacy "
-        "duplicates (live SMC evidence comes from the "
-        "playbooks and live/zones.py); recorded only, no "
-        "decision weight (re-measured 2026-12-12, corrected "
-        "breaker definition: breaker below the 0.10R bar on "
-        "levels, mitigation failed confirmation)")
-    cp = census.get("chart_patterns") or {}
-    active = cp.get("active") or []
-    kinds = ", ".join(
-        f"{p.get('kind')} ({p.get('status') or 'active'})"
-        for p in active) or "none active"
-    out["chart_patterns"] = (
-        "recorded — classical chart patterns on this record: "
-        f"{kinds}; recorded only, no decision weight (active "
-        "patterns do not move expectancy)")
-    rs = census.get("relative_strength") or {}
-    if rs.get("status") == "recorded":
-        dol = rs.get("dollar") or {}
+            f"{pd_why or 'no usable premium/discount read'}")
+    counts = {}
+    for key in ("breaker_blocks", "mitigation_blocks"):
+        sec, _why = _census_section(census, key)
+        count = _exact_int(sec.get("count"), 0, 60) \
+            if sec is not None else None
+        freshest = sec.get("freshest") if sec else None
+        if count is not None and freshest is not None and (
+                not isinstance(freshest, (list, tuple))
+                or len(_rows(freshest)) > min(3, count)):
+            count = None
+        counts[key] = count
+    if counts["breaker_blocks"] is None \
+            or counts["mitigation_blocks"] is None:
+        out["legacy_smc_block"] = (
+            "recorded as unavailable — breaker/mitigation "
+            "block counts are not a recorded read; recorded "
+            "only, no decision weight")
+    else:
+        out["legacy_smc_block"] = (
+            "partially_integrated — breaker "
+            f"({counts['breaker_blocks']}) + mitigation "
+            f"({counts['mitigation_blocks']}) blocks recorded "
+            "on this record from live/patterns.py helpers; "
+            "the structure/order-block/FVG helpers remain "
+            "unconsumed legacy duplicates (live SMC evidence "
+            "comes from the playbooks and live/zones.py); "
+            "recorded only, no decision weight (re-measured "
+            "2026-12-12, corrected breaker definition: breaker "
+            "below the 0.10R bar on levels, mitigation failed "
+            "confirmation)")
+    cp, cp_why = _census_section(census, "chart_patterns")
+    if cp is None or not isinstance(cp.get("active"),
+                                     (list, tuple)):
+        out["chart_patterns"] = (
+            "recorded as unavailable — "
+            f"{cp_why or 'no usable chart-pattern read'}")
+    else:
+        kinds, seen = [], set()
+        for pat in _rows(cp.get("active")):
+            pat = _snap(pat)
+            kind = _plain(pat.get("kind"))
+            status = _plain(pat.get("status")) or "active"
+            if kind not in ("head_shoulders", "double_top",
+                            "inv_head_shoulders",
+                            "double_bottom") \
+                    or status not in ("active", "broken") \
+                    or (kind, status) in seen:
+                continue
+            seen.add((kind, status))
+            kinds.append(f"{kind} ({status})")
+        out["chart_patterns"] = (
+            "recorded — classical chart patterns on this "
+            f"record: {', '.join(kinds) or 'none active'}; "
+            "recorded only, no decision weight (active "
+            "patterns do not move expectancy)")
+    rs, rs_why = _census_section(census, "relative_strength")
+    dollar = _snap(rs.get("dollar")) if rs else {}
+    trend = _exact_int(dollar.get("trend"), -1, 1)
+    pct = _num(dollar.get("percentile"))
+    if rs is not None and dollar.get("available") is True \
+            and trend is not None and pct is not None \
+            and 0.0 <= pct <= 100.0:
         out["relative_strength"] = (
             "recorded — relative strength vs DXY (H1) on this "
-            f"record: trend {dol.get('trend')}, percentile "
-            f"{dol.get('percentile')}; recorded only, no "
-            "decision weight (unmeasured — no DXY peer in the "
-            "replay population)")
+            f"record: trend {trend}, percentile {pct}; "
+            "recorded only, no decision weight (unmeasured — "
+            "no DXY peer in the replay population)")
     else:
         out["relative_strength"] = (
             "recorded as unavailable — "
-            f"{rs.get('reason') or 'no peer read'}")
-    eng = candles.get("engulfing") or {}
-    out["engulfing"] = (
-        "recorded — engulfing direction "
-        f"{eng.get('direction')} on the last two bars of this "
-        "record's frame; recorded only, no decision weight "
-        "(too rare to measure)")
+            f"{rs_why or 'no usable relative-strength read'}")
     return out
+
 
 #: The owner's assessment verdict vocabulary (Amendment 3).
 ASSESSMENT_VERDICTS = ("signal", "watch", "no-setup", "rejected",
                        "expired")
+
+
+def _scenario_rows(value):
+    """Validated competing-scenario rows, or None for junk."""
+    if not isinstance(value, (list, tuple)):
+        return None
+    out = []
+    for row in _rows(value)[:20]:
+        row = _snap(row)
+        scenario = _clean_text(row.get("scenario"), 500)
+        if scenario is None:
+            continue
+        out.append({
+            "scenario": scenario,
+            "status": _clean_text(row.get("status"), 500)
+            or "status not recorded"})
+    return out
 
 
 def assessment_block(*, outcome: str,
@@ -508,16 +773,21 @@ def assessment_block(*, outcome: str,
     field is a silent gap; a marked field is a fact.  Nothing
     here invents a score or a read: every value is derived from
     the record's own evidence/decision blocks, or marked absent.
+
+    Census6b: inputs are snapshotted from stored values; junk
+    sections degrade to named absence (never crash, never
+    fabricate); duplicate evidence items count once; the
+    independent-group list is DERIVED from the evidence groups
+    (a forged list is ignored); an overlay may add richer
+    route fields but can never overwrite the verdict, reason,
+    evidence, groups or capability markers.
     """
-    # Exec5: junk evidence/reason shapes crashed assessment.
-    ev = evidence if isinstance(evidence, dict) else {}
-    dec = decision if isinstance(decision, dict) else {}
-    if not isinstance(reason, str):
-        reason = ""
-    if not isinstance(reason_code, str):
-        reason_code = None
+    ev = _snap(evidence)
+    dec = _snap(decision)
+    cand = _snap(candidate)
+    outcome = _plain(outcome)
+    code = _code(reason_code) or _code(dec.get("reason_code"))
     bucket = decision_bucket(dec) if dec else None
-    code = reason_code or dec.get("reason_code")
     # --- verdict, in the owner's vocabulary -------------------
     if outcome == "candidate_emitted":
         if bucket == "ordered":
@@ -525,11 +795,6 @@ def assessment_block(*, outcome: str,
         elif code in ("path.trigger_not_fired",
                       "path.setup_registered",
                       "path.shadow_route"):
-            # Observed-only records (roster sweep / §G shadow):
-            # a setup was seen and deliberately not acted on.
-            # WS3: a registered setup is still a watch from the
-            # scan's seat — its chain unfolds on the lifecycle
-            # records, not on this one.
             verdict = "watch"
         elif bucket == "ineligible":
             verdict = ("expired" if code in (
@@ -541,23 +806,16 @@ def assessment_block(*, outcome: str,
         else:  # no_order / unresolved: observed, not acted on
             verdict = "watch"
     elif outcome == "not_eligible":
-        # Stale/warmup provenance reads as expired; a disabled,
-        # paused or market-closed evaluation produced no setup —
-        # the precise cause rides in reason_text either way.
         verdict = ("expired" if code in (
             "gate.data", "path.warmup_ineligible")
             else "no-setup")
     elif outcome == "stamp_proceeding":
-        # Survey 4.3-remainder: the route read the candidate's
-        # eligibility stamp and handed it to the executor as
-        # evidence — observed-only from this record's seat, the
-        # action is on the executor's terminal record.
         verdict = "watch"
     else:  # no_setup / exception / skipped shapes
         verdict = "no-setup"
     # --- plain-language reason --------------------------------
-    _rt = dec.get("reason")
-    reason_text = (_rt if isinstance(_rt, str) else reason).strip()
+    reason_text = _clean_text(dec.get("reason")) \
+        or _clean_text(reason)
     if not reason_text:
         reason_text = {
             "signal": "setup qualified and the order was placed",
@@ -569,66 +827,87 @@ def assessment_block(*, outcome: str,
                        "never execution-eligible",
         }[verdict]
     # --- structure read + HTF context --------------------------
-    inferred = ev.get("inferred") or {}
-    observed = ev.get("observed") or {}
+    inferred = _snap(ev.get("inferred"))
+    observed = _snap(ev.get("observed"))
     structure_read: dict = {}
     for key in ("regime", "posture", "journey_state", "alignment"):
         if inferred.get(key) is not None:
-            structure_read[key] = inferred[key]
+            structure_read[key] = _safe_copy(inferred[key])
     if ev.get("structure") is not None:
-        structure_read["structure"] = ev["structure"]
+        structure_read["structure"] = _safe_copy(ev["structure"])
     if not structure_read:
         structure_read = {
             "status": "absent",
             "note": "this route produces no structure read"}
     htf_context: dict = {}
-    if ev.get("d1_bias_context") is not None:
-        htf_context["d1_bias_context"] = ev["d1_bias_context"]
-    if ev.get("hierarchy") is not None:
-        htf_context["hierarchy"] = ev["hierarchy"]
-    for key in ("bias_d1", "bias_h4"):
+    for key in ("d1_bias_context", "hierarchy"):
+        if ev.get(key) is not None:
+            htf_context[key] = _safe_copy(ev[key])
+    for key in ("bias_d1", "bias_h4", "session_bucket"):
         if observed.get(key) is not None:
-            htf_context[key] = observed[key]
-    if observed.get("session_bucket") is not None:
-        htf_context["session_bucket"] = observed["session_bucket"]
+            htf_context[key] = _safe_copy(observed[key])
     if not htf_context:
         htf_context = {
             "status": "absent",
             "note": "this route records no HTF context snapshot"}
     # --- detected evidence, itemized ---------------------------
-    # Correlation groups: evidence["evidence_groups"] maps a
-    # group name to the item texts that are ONE event; invert it
-    # so each item carries its group (correlated items must not
-    # read as independent confirmations).
     group_of: dict[str, str] = {}
-    groups = ev.get("evidence_groups")
-    if isinstance(groups, dict):
-        for gname, items in groups.items():
-            if not isinstance(items, (list, tuple)):
+    for gname, items in _snap(ev.get("evidence_groups")).items():
+        if _token(gname) is None:
+            continue
+        for text in _rows(items):
+            text = _clean_text(text, 1000)
+            if text is not None:
+                group_of.setdefault(text, gname)
+
+    def _texts(value):
+        out, seen = [], set()
+        for text in _rows(value):
+            text = _clean_text(text, 1000)
+            if text is None or text in seen:
                 continue
-            for text in items:
-                group_of[str(text)] = str(gname)
-    prov = ev.get("provenance") or {}
-    src_ts = (prov.get("evaluated_bar_ts") or prov.get("touch_ts")
-              or (str(last_bar_ts) if last_bar_ts is not None
-                  else None))
-    detector = ev.get("route") or "route_not_recorded"
+            seen.add(text)
+            out.append(text)
+            if len(out) >= 100:
+                break
+        return out
+
+    supporting = _texts(ev.get("supporting"))
+    contradictory = _texts(ev.get("contradictory"))
+    prov = _snap(ev.get("provenance"))
+
+    def _ts_text(v):
+        text = _clean_text(v, 100)
+        if text is not None:
+            return text
+        # A real timestamp object (datetime / pandas Timestamp):
+        # read its stored calendar fields, never a claimed str.
+        from datetime import datetime as _dt
+        if isinstance(v, _dt):
+            return _dt(
+                _dt.year.__get__(v), _dt.month.__get__(v),
+                _dt.day.__get__(v), _dt.hour.__get__(v),
+                _dt.minute.__get__(v),
+                _dt.second.__get__(v)).isoformat()
+        return None
+
+    src_ts = _ts_text(prov.get("evaluated_bar_ts")) \
+        or _ts_text(prov.get("touch_ts")) \
+        or _ts_text(last_bar_ts)
+    detector = _clean_text(ev.get("route"), 80) \
+        or "route_not_recorded"
 
     def _items(texts, stance):
-        return [{"item": str(t), "stance": stance,
+        return [{"item": t, "stance": stance,
                  "detector": detector,
                  "source_bar_ts": src_ts,
-                 "evidence_group": group_of.get(str(t))}
-                for t in (texts or [])]
+                 "evidence_group": group_of.get(t)}
+                for t in texts]
 
-    supporting = list(ev.get("supporting")) \
-        if isinstance(ev.get("supporting"), (list, tuple)) else []
-    contradictory = list(ev.get("contradictory")) \
-        if isinstance(ev.get("contradictory"), (list, tuple)) else []
     evidence_items = (_items(supporting, "supporting")
                       + _items(contradictory, "contradictory"))
     # --- competing scenarios ------------------------------------
-    scenarios = dec.get("competing_scenarios")
+    scenarios = _scenario_rows(dec.get("competing_scenarios"))
     if scenarios is None:
         scenarios = {
             "status": "not_produced",
@@ -637,55 +916,65 @@ def assessment_block(*, outcome: str,
     markers = dict(ASSESSMENT_CAPABILITY_MARKERS)
     census = ev.get("census")
     if isinstance(census, dict):
-        # Census-wiring pass: the record carries the wired
-        # detectors' snapshot — markers report THIS record's
-        # reads, flipped truthfully from the pre-wiring facts.
         markers.update(_census_markers(census))
     if not ev:
         markers["evidence"] = ("absent — this evaluation produced "
                                "no evidence block")
     elif not {k: v for k, v in ev.items() if k != "census"}:
-        # Census-wiring pass: a record whose evidence block is
-        # ONLY the census snapshot still produced no ROUTE
-        # evidence — this marker speaks about the route's own
-        # evidence; the census reads carry their own markers.
         markers["evidence"] = ("absent — this evaluation produced "
                                "no route evidence block (census "
                                "snapshot only)")
+    freshness = _num(data_freshness_s)
     if data_freshness_s is None:
         markers["data_freshness"] = ("not_recorded — no freshness "
                                      "measurement on this record")
+    elif freshness is None or freshness < 0 \
+            or freshness > 10 ** 7:
+        markers["data_freshness"] = (
+            "invalid — freshness measurement on this record "
+            "is not a sound age in seconds")
     elif code == "gate.data":
         markers["data_freshness"] = (
-            f"stale — freshness {data_freshness_s}s was refused "
+            f"stale — freshness {freshness}s was refused "
             "as gate.data")
+    floor_verdict = dec.get("floor_verdict") \
+        or cand.get("floor_verdict")
     block = {
         "verdict": verdict,
         "reason_text": reason_text,
-        # The below-floor / hard-line verdict, when the record
-        # carries one (decision or candidate): code, plain line
-        # and the numbers vs their floors, on the assessment
-        # itself.  Absent otherwise — never fabricated.
-        **({"floor_verdict": _fv}
-           if (_fv := (dec.get("floor_verdict")
-                       or (candidate or {}).get(
-                           "floor_verdict"))) else {}),
+        **({"floor_verdict": _safe_copy(floor_verdict)}
+           if isinstance(floor_verdict, dict)
+           and dict.__len__(floor_verdict) else {}),
         "structure_read": structure_read,
         "htf_context": htf_context,
         "evidence_items": evidence_items,
         "supporting_evidence": supporting,
         "contradictory_evidence": contradictory,
-        "independent_evidence_groups": (
-            ev.get("independent_evidence_groups")
-            if isinstance(ev.get("independent_evidence_groups"),
-                          list) else sorted(group_of)),
+        "independent_evidence_groups": sorted(
+            set(group_of.values())),
         "competing_scenarios": scenarios,
         "capability_markers": markers,
     }
-    if overlay:
-        for key, value in overlay.items():
-            if value is not None:
-                block[key] = value
+    # Overlay: richer route fields only.  Core fields are the
+    # derived truth and cannot be overwritten; competing
+    # scenarios from the overlay are validated like the
+    # decision's own.
+    protected = {"verdict", "reason_text", "floor_verdict",
+                 "structure_read", "htf_context",
+                 "evidence_items", "supporting_evidence",
+                 "contradictory_evidence",
+                 "independent_evidence_groups",
+                 "capability_markers"}
+    for key, value in _snap(overlay).items():
+        if value is None or key in protected \
+                or _token(key) is None:
+            continue
+        if key == "competing_scenarios":
+            rows = _scenario_rows(value)
+            if rows:
+                block[key] = rows
+            continue
+        block[key] = _safe_copy(value)
     return block
 
 
@@ -699,14 +988,38 @@ def category_for_code(code: str | None,
     (the §3 exit criterion), not the earlier stage it passed.
     With no mapped code, an accepted/ordered result is category
     10; an unmapped refusal returns None (the code itself still
-    carries the exact reason — a category is never invented)."""
-    if code:
-        mapped = _CODE_TO_CATEGORY.get(str(code))
+    carries the exact reason — a category is never invented).
+
+    Census6b: a present-but-noncanonical code (respelled,
+    homoglyph, zero-width, junk type) is a refusal-shaped
+    record whose category is unknown — it never falls through
+    to category 10 on an "accepted" label."""
+    if code is not None:
+        canonical = _code(code)
+        if canonical is None:
+            return None
+        mapped = _CODE_TO_CATEGORY.get(canonical)
         if mapped is not None:
             return mapped
-    if result in ("accepted", "ordered", "layered"):
+        # An unmapped canonical code beside an accepted label
+        # is not acceptance evidence either.
+        if _plain(result) in ("accepted", "ordered",
+                              "layered"):
+            return None
+        return None
+    if _plain(result) in ("accepted", "ordered", "layered"):
         return CATEGORY_ACCEPTED
     return None
+
+
+# Homoglyphs that respell a refusal reason past the classifier
+# (census6b): folded to Latin for classification only.
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0456": "i", "\u0458": "j", "\u04bb": "h",
+    "\u0442": "t", "\u043c": "m", "\u043a": "k",
+    "\u0432": "b", "\u043d": "h"})
 
 
 def classify_reason(reason: str) -> str:
@@ -715,56 +1028,83 @@ def classify_reason(reason: str) -> str:
     shared helper (hard lines, posture, journey); the primary call
     sites pass explicit codes, this is the fallback classifier —
     namespaced conservatively so a mis-map lands in the right
-    CLASS even when the exact code is generic."""
-    r = str(reason or "")
-    low = r.lower()
-    # Geometry floor (geo4b): its detail text classified as
-    # gate.location, conflating invalid geometry with the
-    # location class in every census built on this fallback.
-    if "geometry floor" in low or "risk.geometry" in low \
-            or "invalid geometry" in low \
-            or ("invalidation" in low and "noise" in low):
+    CLASS even when the exact code is generic.
+
+    Census6b: stored text only, zero-width/homoglyph respells
+    folded, word-boundary matching ("unpaused"/"exceptionless"
+    are not paused/exception), and a negated mention ("not
+    friction", "no exception", "market_closed=false") does not
+    classify as the thing it denies."""
+    r = _plain(reason) or ""
+    low = r.translate(_HOMOGLYPHS) \
+        .replace("\u200b", "").replace("\ufeff", "").lower()
+
+    def hit(*phrases):
+        for phrase in phrases:
+            for m in re.finditer(
+                    r"(?<![a-z0-9_])" + re.escape(phrase)
+                    + r"(?![a-z0-9_])", low):
+                before = low[max(0, m.start() - 24):m.start()]
+                after = low[m.end():m.end() + 8]
+                if re.search(
+                        r"\b(not|no|never|without|isnt|isn't|"
+                        r"non)[\s_-]*$", before) \
+                        or after.startswith(("=false",
+                                             "= false")):
+                    continue
+                return True
+        return False
+
+    if hit("geometry floor", "risk.geometry",
+           "invalid geometry") \
+            or (hit("invalidation") and hit("noise")):
         return "risk.geometry"
-    if r.startswith("asymmetry_floor") or "asymmetry_floor" in low \
-            or low.startswith("min_score"):
+    if hit("asymmetry_floor", "min_score"):
         return "floor.total"
-    if "cost_gate" in low or "friction" in low:
+    if hit("cost_gate", "friction"):
         return "gate.friction"
-    if "margin_shield" in low or low.startswith("margin") \
-            or "risk_guard" in low or "sizing_decline" in low:
+    if hit("margin_shield", "margin", "risk_guard",
+           "sizing_decline"):
         return "gate.solvency"
-    if "session_scope" in low or "session scope" in low:
+    if hit("session_scope", "session scope"):
         return "regime.session"
-    if "tripwire" in low:
-        # The required-context tripwire class: the XAUUSD vs
-        # XAUUSDm symbol mismatch is its canonical member.
+    if hit("tripwire"):
         return "gate.instrument"
-    if "hunting" in low or "zone_used_up" in low \
-            or "zone" in low and "used_up" in low:
+    if hit("hunting", "zone_used_up") \
+            or (hit("zone") and hit("used_up")):
         return "gate.location"
-    if "posture" in low or "shelved" in low or "churn" in low \
-            or "clock float" in low or "stand_aside" in low:
+    if hit("posture", "shelved", "churn", "clock float",
+           "stand_aside"):
         return "regime.scope"
-    if "flip" in low:
+    if hit("flip"):
         return "direction.flip"
-    if "bias" in low or "direction" in low:
+    if hit("bias", "direction"):
         return "direction.bias_conflict"
-    if "manipulation" in low:
+    if hit("manipulation"):
         return "path.manipulation_blocked"
-    if "paused" in low:
+    if hit("paused"):
         return "path.paused"
-    if "market_closed" in low or "market closed" in low:
+    if hit("market_closed", "market closed"):
         return "path.market_closed"
-    if "feed stale" in low or "feed degraded" in low:
+    if hit("feed stale", "feed degraded"):
         return "feed.stale"
-    if "playbook_error" in low or "exception" in low:
+    if hit("playbook_error", "exception"):
         return "path.exception"
     return "gate.location"
 
 
 def evaluation_records(records: list[dict]) -> list[dict]:
-    """All funnel evaluation records in a journal read."""
-    return [r for r in records if r.get("type") == "evaluation"]
+    """All funnel evaluation records in a journal read.
+
+    Census6b: junk containers/rows are absent, the type stamp
+    is exact, and rows are snapshots (mutating a returned row
+    never rewrites the journal record)."""
+    out = []
+    for rec in _rows(records):
+        snap = _snap(rec)
+        if _plain(snap.get("type")) == "evaluation":
+            out.append(snap)
+    return out
 
 
 def _new_funnel_slot() -> dict:
@@ -780,6 +1120,111 @@ def _new_funnel_slot() -> dict:
                      "no_order": 0, "unresolved": 0, "shelf": 0}}
 
 
+def _count_map(value, *, key_ok) -> dict | None:
+    """A {canonical key: exact positive count} map, or None
+    when any entry is junk (the map is then untrusted)."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for key, n in _snap(value).items():
+        count = _exact_int(n, 0, 10 ** 12)
+        if not key_ok(key) or count is None:
+            return None
+        if count:
+            out[key] = out.get(key, 0) + count
+    return out
+
+
+def _repair_slot(slot) -> dict:
+    """A funnel slot that reconciles, or a fresh slot: a
+    prefilled slot with impossible counts (negative,
+    candidates > evaluations, terminal sum != candidates,
+    qualified > candidates, junk maps) is corrupt state —
+    folding into it would launder forged counts into the
+    census, so it resets and only real records count."""
+    if not isinstance(slot, dict):
+        return _new_funnel_slot()
+    slot = _snap(slot)
+    ev = _exact_int(slot.get("evaluations"), 0, 10 ** 12)
+    cand = _exact_int(slot.get("candidates"), 0, 10 ** 12)
+    qualified = _exact_int(slot.get("qualified"), 0, 10 ** 12)
+    reached = _exact_int(slot.get("reached_execution"),
+                         0, 10 ** 12)
+    by_clock = _count_map(
+        slot.get("by_clock"),
+        key_ok=lambda k: k == "?" or _token(k) is not None)
+    outcomes = _count_map(
+        slot.get("outcomes"),
+        key_ok=lambda k: k == "?" or _token(k) is not None)
+    refusals = _count_map(
+        slot.get("refusals_by_code"),
+        key_ok=lambda k: _code(k) is not None)
+    orders = _count_map(
+        slot.get("orders"),
+        key_ok=lambda k: _token(k) is not None)
+    terminal_raw = _snap(slot.get("terminal"))
+    terminal = {}
+    for bucket in ("ordered", "refused", "ineligible",
+                   "no_order", "unresolved", "shelf"):
+        n = _exact_int(terminal_raw.get(bucket), 0, 10 ** 12)
+        if n is None:
+            return _new_funnel_slot()
+        terminal[bucket] = n
+    if set(terminal_raw) - set(terminal):
+        return _new_funnel_slot()
+    by_code_raw = _snap(slot.get("terminal_by_code"))
+    terminal_by_code = {}
+    for bucket, codes in by_code_raw.items():
+        if bucket not in terminal:
+            return _new_funnel_slot()
+        cmap = _count_map(
+            codes,
+            key_ok=lambda k: k == "no_code_recorded"
+            or _code(k) is not None)
+        if cmap is None \
+                or sum(cmap.values()) != terminal[bucket]:
+            return _new_funnel_slot()
+        if cmap:
+            terminal_by_code[bucket] = cmap
+    if any(terminal[b] and b not in terminal_by_code
+           for b in terminal):
+        return _new_funnel_slot()
+    categories = {}
+    cat_raw = slot.get("refusals_by_category")
+    if not isinstance(cat_raw, dict):
+        return _new_funnel_slot()
+    for key, n in dict.items(cat_raw):
+        # JSON-reloaded slots carry category keys as strings.
+        if isinstance(key, str) and _plain(key) in (
+                "1", "2", "3", "4", "5", "6", "7", "8", "9"):
+            key = int(_plain(key))
+        cat = _exact_int(key, 1, 9)
+        count = _exact_int(n, 0, 10 ** 12)
+        if cat is None or count is None:
+            return _new_funnel_slot()
+        if count:
+            categories[cat] = categories.get(cat, 0) + count
+    if None in (ev, cand, qualified, reached) \
+            or by_clock is None or outcomes is None \
+            or refusals is None or orders is None \
+            or cand > ev or qualified > cand or reached > cand \
+            or sum(outcomes.values()) != ev \
+            or sum(by_clock.values()) != ev \
+            or sum(terminal.values()) != cand \
+            or sum(refusals.values()) > terminal["refused"] \
+            or sum(categories.values()) > sum(refusals.values()) \
+            or sum(orders.values()) > cand:
+        return _new_funnel_slot()
+    return {"evaluations": ev, "by_clock": by_clock,
+            "outcomes": outcomes, "candidates": cand,
+            "refusals_by_code": refusals,
+            "refusals_by_category": categories,
+            "terminal_by_code": terminal_by_code,
+            "qualified": qualified,
+            "reached_execution": reached, "orders": orders,
+            "terminal": terminal}
+
+
 def funnel_fold_record(by_playbook: dict, state: dict,
                        rec: dict) -> None:
     """Fold ONE evaluation record into ``by_playbook`` + ``state``
@@ -789,68 +1234,96 @@ def funnel_fold_record(by_playbook: dict, state: dict,
     (``lifecycle_ledger.LedgerFold``) runs the SAME code one
     record at a time instead of a second copy that could
     drift.  Non-evaluation records are ignored; trigger-event
-    records count into ``state["trigger_events"]`` only."""
-    if rec.get("type") != "evaluation":
+    records count into ``state["trigger_events"]`` only.
+
+    Census6b: the record is snapshotted once from stored
+    values; playbook/outcome/clock/stage identities are
+    canonical tokens (a respelled identity is "?", never a
+    second playbook or a candidate); a respelled kind is
+    neither a trigger record nor evaluation presence; forged
+    reason_category values are recomputed from the code (the
+    judgment-abstain category, the one legitimate override,
+    is kept only as an exact 1-9 int); corrupt prefilled
+    slots/state reset instead of laundering forged counts."""
+    if not isinstance(by_playbook, dict) \
+            or not isinstance(state, dict):
         return
-    if rec.get("kind") == "trigger_event":
-        stage = str(rec.get("trigger_stage") or "?")
-        events = state.setdefault("trigger_events", {})
+    # Repair shared state in place (stored-value writes).
+    frame = _exact_int(dict.get(state, "frame_mismatches"),
+                       0, 10 ** 12)
+    dict.__setitem__(state, "frame_mismatches",
+                     frame if frame is not None else 0)
+    events = _count_map(
+        dict.get(state, "trigger_events"),
+        key_ok=lambda k: k == "?" or k in TRIGGER_STAGES)
+    dict.__setitem__(state, "trigger_events", events or {})
+    # Drop respelled/junk playbook keys already in the fold.
+    for key in list(dict.keys(by_playbook)):
+        if _plain(key) != "?" and _token(key) is None:
+            dict.__delitem__(by_playbook, key)
+    rec = _snap(rec)
+    if _plain(rec.get("type")) != "evaluation":
+        return
+    kind = _plain(rec.get("kind"))
+    if kind == "trigger_event":
+        stage = _plain(rec.get("trigger_stage"))
+        stage = stage if stage in TRIGGER_STAGES else "?"
+        events = dict.get(state, "trigger_events")
         events[stage] = events.get(stage, 0) + 1
         return
-    name = str(rec.get("playbook") or "?")
-    slot = by_playbook.setdefault(name, _new_funnel_slot())
+    if kind is not None and _token(kind) is None:
+        return  # respelled kind: neither trigger nor presence
+    name = _token(rec.get("playbook"), "?")
+    slot = _repair_slot(dict.get(by_playbook, name))
+    dict.__setitem__(by_playbook, name, slot)
     slot["evaluations"] += 1
-    clock = str(rec.get("evaluation_clock") or "?")
+    clock = _token(rec.get("evaluation_clock"), "?")
     slot["by_clock"][clock] = slot["by_clock"].get(clock, 0) + 1
-    outcome = str(rec.get("outcome") or "?")
-    slot["outcomes"][outcome] = slot["outcomes"].get(outcome, 0) + 1
-    if rec.get("intended_tf") and rec.get("actual_input_tf") \
-            and rec["intended_tf"] != rec["actual_input_tf"]:
-        state["frame_mismatches"] = state.get("frame_mismatches", 0) + 1
+    outcome = _token(rec.get("outcome"), "?")
+    slot["outcomes"][outcome] = \
+        slot["outcomes"].get(outcome, 0) + 1
+    intended = _plain(rec.get("intended_tf"))
+    actual = _plain(rec.get("actual_input_tf"))
+    if intended and actual and intended != actual:
+        dict.__setitem__(
+            state, "frame_mismatches",
+            dict.get(state, "frame_mismatches") + 1)
     if outcome == "candidate_emitted":
         slot["candidates"] += 1
         dec = terminal_decision(rec.get("decision")) or {}
-        # Terminal bucket: candidates reconcile in ONE view —
-        # candidates == sum(terminal.values()), always.
         bucket = decision_bucket(dec)
         slot["terminal"][bucket] += 1
-        # EVERY bucket's reason code (Runtime Truth item 2):
-        # the terminal decision's code wins; the record-level
-        # code is the fallback (the native routes stamp the
-        # eligibility code at record level).  A candidate with
-        # no code anywhere is counted under an explicit
-        # "no_code_recorded" key — visible, never silent.
-        code = dec.get("reason_code") or rec.get("reason_code") \
+        code = _code(dec.get("reason_code")) \
+            or _code(rec.get("reason_code")) \
             or "no_code_recorded"
-        if not isinstance(code, str):
-            code = "no_code_recorded"  # Exec5 unhashable crash
         by_code = slot["terminal_by_code"].setdefault(bucket, {})
         by_code[code] = by_code.get(code, 0) + 1
-        # Analytical layer (two-layer verdict law): how many
-        # candidates the STRATEGY layer qualified, whatever
-        # the risk layer then did with them.
-        av = dec.get("analytical_verdict") or {}
-        if isinstance(av, dict) \
-                and av.get("verdict") == "qualified":
+        av = _snap(dec.get("analytical_verdict"))
+        if _plain(av.get("verdict")) == "qualified":
             slot["qualified"] += 1
-        code = dec.get("reason_code")
-        if not isinstance(code, str):
-            code = None
-        if decision_bucket(dec) == "refused" and code:
+        if bucket == "refused" and code != "no_code_recorded":
             slot["refusals_by_code"][code] = \
                 slot["refusals_by_code"].get(code, 0) + 1
-            cat = dec.get("reason_category")
-            if cat is None:
-                cat = category_for_code(
-                    code, dec.get("result"))
+            mapped = _CODE_TO_CATEGORY.get(code)
+            claimed = _exact_int(dec.get("reason_category"),
+                                 1, 9)
+            if code == "judgment.abstain" \
+                    and claimed is not None:
+                cat = claimed
+            elif mapped is not None:
+                cat = mapped
+            else:
+                cat = claimed
             if cat is not None:
                 slot["refusals_by_category"][cat] = \
                     slot["refusals_by_category"].get(cat, 0) + 1
-        if dec.get("execution_eligible") is True:
+        if dec.get("execution_eligible") is True \
+                and bucket not in ("shelf", "ineligible"):
             slot["reached_execution"] += 1
-        ores = dec.get("order_result")
-        if isinstance(ores, str) and ores:
-            slot["orders"][ores] = slot["orders"].get(ores, 0) + 1
+        ores = _token(dec.get("order_result"))
+        if ores is not None:
+            slot["orders"][ores] = \
+                slot["orders"].get(ores, 0) + 1
 
 
 def summarize_evaluations(records: list[dict],
@@ -889,15 +1362,18 @@ def summarize_evaluations(records: list[dict],
     sum over buckets of sum(terminal_by_code[bucket].values()).
     """
     by_playbook: dict[str, dict] = {}
-    not_called: list[str] = []
     state: dict = {"frame_mismatches": 0, "trigger_events": {}}
-    for r in evaluation_records(records):
-        funnel_fold_record(by_playbook, state, r)
-    frame_mismatches = state["frame_mismatches"]
-    trigger_events = state["trigger_events"]
-    for name in registered_names:
+    for rec in _rows(records):
+        funnel_fold_record(by_playbook, state, rec)
+    not_called: list[str] = []
+    seen: set[str] = set()
+    for raw in _rows(registered_names):
+        name = _token(raw)
+        if name is None or name in seen:
+            continue
+        seen.add(name)
         if name not in by_playbook:
-            not_called.append(str(name))
+            not_called.append(name)
     totals = {"candidates": 0, "qualified": 0,
               "terminal": {"ordered": 0, "refused": 0,
                            "ineligible": 0, "no_order": 0,
@@ -914,6 +1390,6 @@ def summarize_evaluations(records: list[dict],
                 agg[code] = agg.get(code, 0) + n
     return {"by_playbook": by_playbook,
             "not_called": not_called,
-            "frame_mismatches": frame_mismatches,
-            "trigger_events": trigger_events,
+            "frame_mismatches": state["frame_mismatches"],
+            "trigger_events": state["trigger_events"],
             "totals": totals}

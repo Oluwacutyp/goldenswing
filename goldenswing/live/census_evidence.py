@@ -37,6 +37,8 @@ reason — never zeros, never invented values.
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pandas as pd
 
@@ -45,7 +47,7 @@ from ..features import relstrength as _relstrength
 from ..features.config import FeatureConfig
 from ..reader.reader import MarketReader
 from . import patterns as _live_patterns
-from .candle_taxonomy import PATTERN_NAMES, detect_named_patterns
+from .candle_taxonomy import detect_named_patterns
 from .revival import has_engulfing as _has_engulfing
 
 #: How many of the freshest blocks of each kind ride the record
@@ -62,19 +64,66 @@ _TAXONOMY_WINDOW = 10
 #: helpers 60 — so the window changes no last-bar read; it
 #: bounds the per-bar cost of the read on long frames.
 _EVIDENCE_WINDOW = 600
+#: Every taxonomy name's direction is fixed by its definition
+#: (live/candle_taxonomy.patterns_at): a hammer claiming -1 is
+#: forged evidence, not a read (census6a).
+_TAXONOMY_DIRECTIONS = {
+    "doji": 0, "dragonfly_doji": 1, "gravestone_doji": -1,
+    "long_legged_doji": 0, "hammer": 1, "hanging_man": -1,
+    "inverted_hammer": 1, "shooting_star": -1,
+    "pin_bar_bullish": 1, "pin_bar_bearish": -1,
+    "bullish_engulfing": 1, "bearish_engulfing": -1,
+    "piercing_line": 1, "dark_cloud_cover": -1,
+    "morning_star": 1, "evening_star": -1,
+    "spinning_top_bullish": 1, "spinning_top_bearish": -1,
+    "marubozu_bullish": 1, "marubozu_bearish": -1,
+    "bullish_harami": 1, "bearish_harami": -1,
+    "bullish_kicker": 1, "bearish_kicker": -1,
+    "tweezer_bottom": 1, "tweezer_top": -1,
+    "morning_doji_star": 1, "evening_doji_star": -1,
+    "three_white_soldiers": 1, "three_black_crows": -1,
+    "bullish_engulfing_sandwich": 1,
+    "bearish_engulfing_sandwich": -1,
+    "bullish_abandoned_baby": 1, "bearish_abandoned_baby": -1,
+    "rising_three_methods": 1, "falling_three_methods": -1,
+}
+#: Timeframes a census frame label may claim; a homoglyph or
+#: forged label ("PASS") records as unknown, never as a frame.
+_KNOWN_TFS = frozenset({"M1", "M5", "M15", "M30", "H1", "H4",
+                        "D1", "W1", "MN1"})
 
 
 def _num(v):
     """JSON-safe float or None.  Bool/string are corrupt, never
-    coerced into a recorded number; NaN/inf collapse to None."""
-    if isinstance(v, (bool, str, bytes, complex)) \
-            or type(v).__name__ == "bool_":
+    coerced into a recorded number; NaN/inf collapse to None.
+    Exact plain/numpy scalars only (census6a): a float subclass
+    can store one value and claim another via __float__, or
+    raise/mutate mid-validation."""
+    if type(v) is int and abs(v) > 10 ** 15:
         return None
-    try:
+    if type(v) in (int, float) or (
+            isinstance(v, (np.integer, np.floating))
+            and type(v).__module__ == "numpy"):
         f = float(v)
-    except (TypeError, ValueError, OverflowError):
+    else:
         return None
     return f if np.isfinite(f) and abs(f) <= 1e15 else None
+
+
+def _plain_dict(v) -> bool:
+    """Exact dict, exact-string keys: a dict subclass can claim
+    values it does not store (stored eq=999999, claimed eq=100
+    recorded as a premium read, census6a)."""
+    return type(v) is dict and len(v) <= 128 and all(
+        type(k) is str for k in v)
+
+
+def _exc_name(exc) -> str:
+    """Exception type name safe to render: a dynamically created
+    class name can carry newlines/fake card lines."""
+    name = type(exc).__name__
+    return name[:64] if re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_.]*", name) else "Error"
 
 
 def _bounded(v, lo, hi):
@@ -88,11 +137,11 @@ def _bounded(v, lo, hi):
 def _exact_int(v, allowed=None):
     """Exact integer or None: bool/float-fraction/string junk is
     absent, never truncated into a direction or bar index."""
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, (int, np.integer)) or (
-            isinstance(v, float) and np.isfinite(v)
-            and float(v).is_integer()):
+    if type(v) is int or (
+            isinstance(v, np.integer)
+            and type(v).__module__ == "numpy") or (
+            type(v) is float and np.isfinite(v)
+            and v.is_integer()):
         out = int(v)
     else:
         return None
@@ -107,7 +156,7 @@ def _str_or_none(v):
     """Clean one-line text or None: control characters,
     surrogates and unbounded strings never ride the record
     (a forged tf/detail could inject fake card lines)."""
-    if not isinstance(v, str) or not v or len(v) > 200:
+    if type(v) is not str or not v or len(v) > 200:
         return None
     if v != v.strip() or not all(ch.isprintable() for ch in v):
         return None
@@ -123,16 +172,36 @@ def _sound_frame(frame):
     present once, and corrupt bars (non-numeric / non-finite /
     non-positive / high<low) are absent — dropped, never read
     as evidence.  Clean frames pass through unchanged."""
-    if not isinstance(frame, pd.DataFrame) or len(frame) < 2:
+    # Exact DataFrame only: a subclass can lie about the bars
+    # it stores.  Era bound: 2999/1970 stamps are forged or
+    # stale evidence, never a live census bar (census6a).
+    if type(frame) is not pd.DataFrame or len(frame) < 2:
         return None
     if not isinstance(frame.index, pd.DatetimeIndex) \
             or frame.index.hasnans \
-            or not frame.index.is_monotonic_increasing:
+            or not frame.index.is_monotonic_increasing \
+            or frame.index[0].year < 2000 \
+            or frame.index[-1].year > 2100:
         return None
     cols = list(frame.columns)
     if any(cols.count(c) != 1
            for c in ("open", "high", "low", "close")):
         return None
+    if "time" in cols:
+        # Two clocks must agree: a time column naming a
+        # different bar than the index stamp spoofs the stamp.
+        if cols.count("time") != 1:
+            return None
+        try:
+            clock = pd.DatetimeIndex(pd.to_datetime(
+                frame["time"], errors="coerce", utc=True))
+            index_utc = frame.index.tz_convert("UTC") \
+                if frame.index.tz is not None \
+                else frame.index.tz_localize("UTC")
+        except Exception:  # noqa: BLE001 — corrupt clock
+            return None
+        if clock.hasnans or not clock.equals(index_utc):
+            return None
     out = frame[~frame.index.duplicated(keep="last")].copy()
     for c in ("open", "high", "low", "close"):
         dtype = out[c].dtype
@@ -147,9 +216,13 @@ def _sound_frame(frame):
     o, h, l, c = (out[k].to_numpy(dtype=float)
                   for k in ("open", "high", "low", "close"))
     tol = 1e-6 * np.maximum(h, 1.0)
+    # Scale sanity: epsilon-priced bars and a 1e12/1e-9
+    # high/low span are forged scale, not a gold/DXY bar; the
+    # relative tolerance below would wave them through.
     sound = (np.isfinite(o) & np.isfinite(h) & np.isfinite(l)
-             & np.isfinite(c) & (o > 0) & (h > 0) & (l > 0)
+             & np.isfinite(c) & (o > 0) & (h > 0) & (l >= 1e-4)
              & (c > 0) & (h >= l) & (h <= 1e12)
+             & (h <= 10.0 * l)
              & (o >= l - tol) & (o <= h + tol)
              & (c >= l - tol) & (c <= h + tol))
     if sound.sum() < 2:
@@ -171,8 +244,9 @@ def _section(fn, *args):
         out = fn(*args)
     except Exception as exc:  # noqa: BLE001 — benign: recorded evidence only
         return _unavailable(
-            f"detector failed ({type(exc).__name__})")
-    if not isinstance(out, dict) \
+            f"detector failed ({_exc_name(exc)})")
+    if not _plain_dict(out) \
+            or type(out.get("status")) is not str \
             or out.get("status") not in ("recorded",
                                          "unavailable"):
         return _unavailable("detector produced no usable read")
@@ -216,11 +290,13 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
     frame = _sound_frame(frame)
     if frame is None:
         return _unavailable("no sound bars to evaluate")
-    if not isinstance(cfg, FeatureConfig):
+    if type(cfg) is not FeatureConfig:
         cfg = FeatureConfig()
     states = MarketReader().read(frame)
     series = _feat_patterns.compute(frame, states, cfg)
-    last = series[-1] if series else None
+    if type(series) not in (list, tuple) or not series:
+        return _unavailable("no bars to evaluate")
+    last = series[-1]
     if last is None:
         return _unavailable("no bars to evaluate")
     active = getattr(last, "active", None)
@@ -237,12 +313,17 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
         if kinds.get(d["kind"]) != d["direction"] \
                 or d["status"] not in ("active", "broken") \
                 or any(d[k] is None or d[k] <= 0 for k in
-                       ("neckline", "extreme", "target")):
+                       ("neckline", "extreme", "target")) \
+                or max(d[k] for k in
+                       ("neckline", "extreme", "target")) \
+                > 10.0 * min(d[k] for k in
+                             ("neckline", "extreme",
+                              "target")):
             return None
         return d
 
     rows, seen = [], set()
-    if isinstance(active, (list, tuple)):
+    if type(active) in (list, tuple) and len(active) <= 512:
         for inst in active:
             d = _sound_pattern(inst)
             if d is None:
@@ -268,7 +349,7 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
     if frame is None:
         return _unavailable("no sound bars to evaluate")
     pd_read = _live_patterns.premium_discount(frame)
-    if not isinstance(pd_read, dict):
+    if not _plain_dict(pd_read):
         return _unavailable("premium_discount produced no read")
     eq = _num(pd_read.get("eq"))
     if eq is None or eq <= 0:
@@ -278,7 +359,7 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
             _str_or_none(pd_read.get("detail"))
             or "premium_discount produced no read")
     ote = pd_read.get("ote")
-    if not isinstance(ote, dict):
+    if not _plain_dict(ote):
         ote = {}
     zone = pd_read.get("zone")
     range_high = _num(pd_read.get("range_high"))
@@ -289,8 +370,10 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
     # stated twice, the OTE band and its midpoint lie inside
     # the dealing range.  A row breaking them is forged/corrupt
     # evidence, not a read (census5a).
+    ote_50 = _num(pd_read.get("ote_50"))
     if range_high is None or range_low is None \
             or range_low <= 0 \
+            or range_high > 10.0 * range_low \
             or not range_low <= eq <= range_high \
             or (zone, _exact_int(
                 pd_read.get("allowed_direction"),
@@ -299,9 +382,8 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
             or (ote_low is not None and ote_high is not None
                 and not range_low <= ote_low <= ote_high
                 <= range_high) \
-            or (_num(pd_read.get("ote_50")) is not None
-                and not range_low
-                <= _num(pd_read.get("ote_50")) <= range_high):
+            or (ote_50 is not None
+                and not range_low <= ote_50 <= range_high):
         return _unavailable("premium_discount produced no read")
     if ote_low is None or ote_high is None:
         # Auxiliary band absent/junk: nulled, never half-shown.
@@ -314,7 +396,7 @@ def premium_discount_snapshot(frame: pd.DataFrame) -> dict:
         "range_low": range_low,
         "ote_low": ote_low,
         "ote_high": ote_high,
-        "ote_50": _num(pd_read.get("ote_50")),
+        "ote_50": ote_50,
         "allowed_direction": _exact_int(
             pd_read.get("allowed_direction"), allowed=(-1, 1)),
         "detail": _str_or_none(pd_read.get("detail"))}
@@ -345,11 +427,12 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
     offset = len(frame) - window
 
     def _snap(blocks, kinds) -> dict:
-        if not isinstance(blocks, (list, tuple)):
+        if type(blocks) not in (list, tuple) \
+                or len(blocks) > 4096:
             return _unavailable("block detector produced no read")
         valid, seen = [], set()
         for b in blocks:
-            if not isinstance(b, dict):
+            if not _plain_dict(b):
                 continue
             top, bottom = _num(b.get("top")), _num(b.get("bottom"))
             level = _num(b.get("level"))
@@ -358,7 +441,9 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
                                    allowed=(-1, 1))
             idx = _exact_int(b.get("bar_index"))
             if top is None or bottom is None or bottom <= 0 \
-                    or top < bottom or kind not in kinds \
+                    or top < bottom or top > 10.0 * bottom \
+                    or type(kind) is not str \
+                    or kind not in kinds \
                     or direction is None \
                     or kinds[kind] not in (None, direction) \
                     or idx is None or not 0 <= idx < window \
@@ -372,12 +457,12 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
             if key in seen:  # duplicate row, counted once
                 continue
             seen.add(key)
-            valid.append(b)
-        valid.sort(key=lambda b: _exact_int(b.get("bar_index")),
-                   reverse=True)
+            valid.append((idx, b))
+        valid.sort(key=lambda pair: pair[0], reverse=True)
         return {"status": "recorded", "count": len(valid),
                 "freshest": [_block_dict(b, frame, offset)
-                             for b in valid[:_MAX_BLOCKS]]}
+                             for _idx, b in
+                             valid[:_MAX_BLOCKS]]}
     return (_section(lambda: _snap(
                 _live_patterns.breaker_blocks(positional),
                 {"breaker": None})),
@@ -395,14 +480,17 @@ def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
     if gold_h1 is None:
         return _unavailable(
             "no sound H1 frame in scope for the RS read")
-    if not isinstance(cfg, FeatureConfig):
+    if type(cfg) is not FeatureConfig:
         cfg = FeatureConfig()
     states = MarketReader().read(gold_h1)
     dxy_frame = _sound_frame(dxy_frame)
     peers = {"dollar": dxy_frame} if dxy_frame is not None \
         else None
     series = _relstrength.compute(gold_h1, states, cfg, peers)
-    last = series[-1] if series else None
+    if type(series) not in (list, tuple) or not series:
+        return _unavailable(
+            "relative strength produced no state")
+    last = series[-1]
     if last is None:
         return _unavailable(
             "relative strength produced no state")
@@ -427,13 +515,19 @@ def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
     # claiming it available is forged, never recorded.  Score
     # is a mean of peer trends, so it lives in [-1, 1] and
     # exists only when a peer actually read (census5a).
+    # Score is the mean of available peer trends; with silver
+    # feedless and dollar the one peer, it must equal the
+    # dollar trend — a +1 score over a -1 trend is forged.
+    score = _bounded(getattr(last, "score", None), -1.0, 1.0) \
+        if dollar["available"] else None
+    if score is not None and dollar["trend"] is not None \
+            and score != float(dollar["trend"]):
+        score = None
     out = {"frame": "H1",
            "dollar": dollar,
            "silver": {"available": False, "trend": None,
                       "percentile": None, "ratio": None},
-           "score": _bounded(getattr(last, "score", None),
-                             -1.0, 1.0)
-           if dollar["available"] else None}
+           "score": score}
     if dollar["available"]:
         out["status"] = "recorded"
     else:
@@ -457,11 +551,11 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
     l = frame["low"].to_numpy(dtype=float)
     c = frame["close"].to_numpy(dtype=float)
     t = len(frame) - 1
-    direction = 0
-    if _has_engulfing(o, h, l, c, t, 1):
-        direction = 1
-    elif _has_engulfing(o, h, l, c, t, -1):
-        direction = -1
+    bull = _has_engulfing(o, h, l, c, t, 1) is True
+    bear = _has_engulfing(o, h, l, c, t, -1) is True
+    # Both directions at once is corrupt geometry, not a long.
+    direction = 1 if bull and not bear else \
+        -1 if bear and not bull else 0
     return {
         "status": "recorded",
         "engulfing": {
@@ -474,11 +568,11 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
 
 def _taxonomy(frame) -> list:
     hits = detect_named_patterns(frame, window=_TAXONOMY_WINDOW)
-    if not isinstance(hits, (list, tuple)):
+    if type(hits) not in (list, tuple) or len(hits) > 512:
         return []
     out, seen = [], set()
     for hit in hits:
-        if not isinstance(hit, dict):
+        if not _plain_dict(hit):
             continue
         name = _str_or_none(hit.get("name"))
         direction = _exact_int(hit.get("direction"),
@@ -492,7 +586,8 @@ def _taxonomy(frame) -> list:
         # or an invented pattern is not census evidence), and
         # age must agree with the completing bar — a forged
         # bars_ago made an old pattern read fresh (census5a).
-        if name not in PATTERN_NAMES or direction is None \
+        if _TAXONOMY_DIRECTIONS.get(name) != direction \
+                or direction is None \
                 or bar_index is None \
                 or not 0 <= bar_index < len(frame) \
                 or bars_ago is None \
@@ -524,7 +619,7 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
     record.  Frame-derived sections read the record's own
     frame; relative strength reads the H1/DXY pair the engine
     tracks.  Sections fail independently and say so."""
-    if not isinstance(cfg, FeatureConfig):
+    if type(cfg) is not FeatureConfig:
         cfg = FeatureConfig()
     frame = _sound_frame(frame)
     if frame is None:
@@ -532,13 +627,14 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
             "no sound evaluation frame in scope at emit time")
     if len(frame) > _EVIDENCE_WINDOW:
         frame = frame.iloc[-_EVIDENCE_WINDOW:]
-    if isinstance(h1_frame, pd.DataFrame) \
+    if type(h1_frame) is pd.DataFrame \
             and len(h1_frame) > _EVIDENCE_WINDOW:
         h1_frame = h1_frame.iloc[-_EVIDENCE_WINDOW:]
     breakers, mitigation = blocks_snapshot(frame)
     return {
         "status": "recorded",
-        "frame": _str_or_none(tf) or "unknown",
+        "frame": tf if type(tf) is str and tf in _KNOWN_TFS
+        else "unknown",
         "bar_ts": str(frame.index[-1]),
         "basis": "detector reads on the frame as held at emit "
                  "time; recorded evidence only — no census "

@@ -56,6 +56,12 @@ Honesty mechanics (the category contract):
 from __future__ import annotations
 
 import json
+import math
+import os
+import re
+import stat
+import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -145,34 +151,118 @@ def new_state() -> dict:
 
 
 def _route_slot(state: dict, playbook: str) -> dict:
-    return state["routes"].setdefault(playbook, {
+    if type(state.get("routes")) is not dict:
+        state["routes"] = {}
+    slot = state["routes"].setdefault(playbook, {
         "takes": 0, "take_losses": 0, "abstains": 0,
         "abstain_wins": 0, "attempts": 0, "weak": 0})
+    if type(slot) is not dict:
+        slot = state["routes"][playbook] = {
+            "takes": 0, "take_losses": 0, "abstains": 0,
+            "abstain_wins": 0, "attempts": 0, "weak": 0}
+    for key in ("takes", "take_losses", "abstains",
+                "abstain_wins", "attempts", "weak"):
+        if _count(slot.get(key)) is None:
+            slot[key] = 0
+    return slot
+
+
+def _count(value):
+    return value if type(value) is int and 0 <= value <= 10 ** 12 \
+        else None
+
+
+def _exact_str(value, allowed=None) -> bool:
+    return type(value) is str and bool(value.strip()) and (
+        allowed is None or value in allowed)
+
+
+_SECRET_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api[-_ ]?key|"
+    r"authorization|auth|credential|cookie|jwt)\b\s*[:=]\s*\S+"
+    r"|\bBearer\s+\S+")
+
+
+def _clean(value) -> str:
+    text = _SECRET_RE.sub("[redacted]", str(value))
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    return " ".join(text.split())[:200]
+
+
+def _norm_key(key) -> str:
+    text = unicodedata.normalize("NFKC", str(key)).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _exact_dict(value) -> bool:
+    if type(value) is not dict:
+        return False
+    seen = set()
+    for key in value:
+        if type(key) is not str or _norm_key(key) in seen:
+            return False
+        seen.add(_norm_key(key))
+    return True
+
+
+def _materialize(value):
+    if value is None or type(value) in (str, bytes, dict):
+        return [], 1
+    try:
+        rows = list(value)
+    except Exception:  # noqa: BLE001 - junk evidence
+        return [], 1
+    exact = [r for r in rows if _exact_dict(r)]
+    return exact, len(rows) - len(exact)
+
+
+def _direction(value):
+    return value if type(value) is int and value in (1, -1) else None
+
+
+def _id_key(value):
+    """Carried-join key: exact str as-is, exact int namespaced,
+    None/blank/bool never join (every None once joined)."""
+    if type(value) is str and value.strip():
+        return value
+    if type(value) is int:
+        return f"int:{value}"
+    return None
 
 
 def route_feedback(state: dict) -> dict:
-    """Per-route rates from the standing counters — the named
-    evidence block judgment records cite (req: findings feed
-    back as evidence, never as a gate).  Routes with no graded
-    history are absent, never zero-filled."""
+    """Per-route rates from the standing counters — exact-int
+    counts only, and a rate past 1.0 (losses > takes) is
+    corrupt state, skipped rather than reported as 500%."""
     out: dict[str, Any] = {}
-    for playbook, slot in sorted(
-            (state.get("routes") or {}).items()):
-        takes = int(slot.get("takes") or 0)
-        abstains = int(slot.get("abstains") or 0)
-        attempts = int(slot.get("attempts") or 0)
+    routes = state.get("routes") if type(state) is dict else None
+    if type(routes) is not dict:
+        return out
+    for playbook, slot in sorted(routes.items(), key=lambda kv: str(kv[0])):
+        if not _exact_str(playbook) or not _exact_dict(slot):
+            continue
+        counts = {k: _count(slot.get(k, 0)) for k in (
+            "takes", "take_losses", "abstains", "abstain_wins",
+            "attempts", "weak")}
+        if any(v is None for v in counts.values()):
+            continue
+        if counts["take_losses"] > counts["takes"] \
+                or counts["abstain_wins"] > counts["abstains"] \
+                or counts["weak"] > counts["attempts"]:
+            continue
+        takes, abstains, attempts = (counts["takes"],
+                                     counts["abstains"],
+                                     counts["attempts"])
         if not (takes or abstains or attempts):
             continue
-        out[playbook] = {
+        out[_clean(playbook)] = {
             "wrong_take_rate": (round(
-                int(slot.get("take_losses") or 0) / takes, 4)
-                if takes else None),
+                counts["take_losses"] / takes, 4) if takes else None),
             "wrong_abstain_rate": (round(
-                int(slot.get("abstain_wins") or 0) / abstains, 4)
+                counts["abstain_wins"] / abstains, 4)
                 if abstains else None),
             "weak_setup_rate": (round(
-                int(slot.get("weak") or 0) / attempts, 4)
-                if attempts else None),
+                counts["weak"] / attempts, 4) if attempts else None),
             "takes": takes, "abstains": abstains,
             "attempts": attempts,
         }
@@ -182,23 +272,39 @@ def route_feedback(state: dict) -> dict:
 # ------------------------------------------------------------ journal window
 def read_window(path: str | Path,
                 offset: int) -> tuple[list[dict], int, int]:
-    """Read the journal bytes appended since ``offset``.
+    """Read journal bytes appended since ``offset``.
 
-    Returns (records, new_offset, damaged_lines).  Only
-    newline-terminated lines are consumed: a torn final line
-    (the writer was mid-append) is held — the offset stops
-    before it — and is not damage.  A complete line that does
-    not parse IS damage (counted); parsing continues so the
-    caller can still see the window's shape, but the cycle
-    contract treats a damaged window as unmeasurable.  A file
-    that shrank below the offset (replaced/rotated) restarts
-    at 0 with the loss counted as one damaged line."""
+    Strict JSON only: duplicate/respelled keys and NaN/Infinity
+    literals are damage, not records (last-wins once rewrote a
+    note into an evaluation).  Symlink/FIFO/directory paths are
+    damage, never opened — a FIFO read blocks forever.  Only
+    newline-terminated lines are consumed; a torn final line is
+    held, a shrunk file restarts at 0 with the loss counted."""
+    if type(offset) is not int or offset < 0:
+        return [], 0, 1
     p = Path(path)
-    if not p.exists():
-        return [], int(offset), 0
-    data = p.read_bytes()
+    try:
+        mode = os.lstat(p).st_mode
+    except FileNotFoundError:
+        return [], offset, 0
+    except OSError:
+        return [], offset, 1
+    if p.is_symlink() or not stat.S_ISREG(mode):
+        return [], offset, 1
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return [], offset, 1
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return [], offset, 1
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return [], offset, 1
     damaged = 0
-    start = int(offset)
+    start = offset
     if len(data) < start:
         damaged += 1
         start = 0
@@ -208,17 +314,38 @@ def read_window(path: str | Path,
         return [], start, damaged
     complete = chunk[:last_nl + 1]
     new_offset = start + len(complete)
+
+    def _strict_object(pairs):
+        obj = {}
+        seen = set()
+        for key, value in pairs:
+            norm = _norm_key(key)
+            if norm in seen:
+                raise ValueError("duplicate/respelled key")
+            seen.add(norm)
+            obj[key] = value
+        return obj
+
+    def _bad_constant(name):
+        raise ValueError(f"non-finite literal {name}")
+
     records: list[dict] = []
     for raw in complete.split(b"\n"):
         line = raw.strip()
         if not line:
             continue
-        try:
-            row = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        if len(line) > 10_000_000:
             damaged += 1
             continue
-        if isinstance(row, dict):
+        try:
+            row = json.loads(
+                line.decode("utf-8"),
+                object_pairs_hook=_strict_object,
+                parse_constant=_bad_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            damaged += 1
+            continue
+        if _exact_dict(row):
             records.append(row)
         else:
             damaged += 1
@@ -227,37 +354,45 @@ def read_window(path: str | Path,
 
 # ------------------------------------------------------------ helpers
 def _ts(value) -> Any:
-    """Tolerant timestamp parse (journal stamps are ISO with
-    offset; funnel stamps are pandas strings).  None when the
-    value cannot be read — an unreadable clock is a missing
-    fact, never a guessed one."""
-    if value is None:
+    """Exact-shape timestamp parse; NaT/epoch/bool are not
+    instants (NaT comparisons once read as fresh/pending)."""
+    if type(value) is str:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}", value.strip()):
+            return None
+    elif not isinstance(value, datetime):
+        # pd.Timestamp is a datetime subclass; anything else
+        # (epoch numbers, Timedelta, always-equal) is not one.
         return None
     try:
         import pandas as pd
 
         ts = pd.Timestamp(value)
-        return None if pd.isna(ts) else ts
-    except Exception:
+        return None if ts is pd.NaT or pd.isna(ts) else ts
+    except Exception:  # noqa: BLE001 - unreadable clock
         return None
 
 
 def _f(value) -> float | None:
-    try:
-        if value is None:
-            return None
-        out = float(value)
-        return out if out == out else None
-    except (TypeError, ValueError):
+    """Finite exact number or None (bool/inf/NaN/huge/str are
+    not prices or counts)."""
+    if type(value) not in (int, float):
         return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _category_of_decision(decision: dict) -> int | None:
     cat = decision.get("reason_category")
-    if isinstance(cat, int):
+    if type(cat) is int and 0 <= cat <= 99:
         return cat
-    return category_for_code(decision.get("reason_code"),
-                             decision.get("result"))
+    code = decision.get("reason_code")
+    result = decision.get("result")
+    return category_for_code(
+        code if type(code) is str else None,
+        result if type(result) is str else None)
 
 
 # ------------------------------------------------------------ categories
@@ -282,33 +417,40 @@ def _missed_opportunities(records: list[dict]) -> dict:
 
     for row in records:
         rtype = row.get("type")
-        if rtype == "judgment_audit_event" \
-                and row.get("kind") == "missed_opportunity":
+        if _exact_str(rtype, ("judgment_audit_event",)) \
+                and _exact_str(row.get("kind"),
+                               ("missed_opportunity",)):
+            if _direction(row.get("direction")) is None \
+                    or _f(row.get("move_atr")) is None \
+                    or not _exact_str(row.get("bar")):
+                unmeasurable += 1
+                continue
             found += 1
             bar_misses.append({
-                "bar": row.get("bar"),
+                "bar": _clean(row.get("bar")),
                 "direction": row.get("direction"),
-                "move_atr": row.get("move_atr"),
-                "reason_code": row.get("reason_code")})
+                "move_atr": _f(row.get("move_atr")),
+                "reason_code": _clean(row.get("reason_code") or "")})
             continue
-        if rtype != "evaluation":
+        if not _exact_str(rtype, ("evaluation",)):
             continue
         kind = row.get("kind")
-        if kind == "trigger_event":
-            if row.get("trigger_stage") in ("expired",
-                                            "invalidated"):
+        if _exact_str(kind, ("trigger_event",)):
+            if _exact_str(row.get("trigger_stage"),
+                          ("expired", "invalidated")):
                 found += 1
                 _note("__trigger__",
-                      str(row.get("reason_code")
-                          or "trigger_" + str(
-                              row.get("trigger_stage"))))
+                      _clean(row.get("reason_code")
+                             or "trigger_" + str(
+                                 row.get("trigger_stage"))))
             continue
-        if kind == "trigger_binding":
+        if _exact_str(kind, ("trigger_binding",)):
             continue
-        if row.get("outcome") != "candidate_emitted":
+        if not _exact_str(row.get("outcome"),
+                          ("candidate_emitted",)):
             continue
         decision = row.get("decision")
-        if not isinstance(decision, dict):
+        if not _exact_dict(decision):
             # A candidate with no decision block at all: it
             # died somewhere the funnel did not record — the
             # death is a fact, its reason is not measurable.
@@ -318,14 +460,14 @@ def _missed_opportunities(records: list[dict]) -> dict:
         if bucket == "ordered":
             continue
         found += 1
-        _note(str(row.get("playbook") or "?"),
-              str(decision.get("reason_code")
-                  or row.get("reason_code")
-                  or "no_code_recorded"))
+        _note(_clean(row.get("playbook") or "?"),
+              _clean(decision.get("reason_code")
+                     or row.get("reason_code")
+                     or "no_code_recorded"))
     items = [{"playbook": pb, "reason_code": code, "n": n}
              for (pb, code), n in sorted(
                  by_reason.items(), key=lambda kv: -kv[1])]
-    bar_misses.sort(key=lambda m: -(m.get("move_atr") or 0))
+    bar_misses.sort(key=lambda m: -abs(m["move_atr"]))
     return {"state": "measured", "found": found,
             "unmeasurable": unmeasurable,
             "items": items[:ITEM_LIMIT],
@@ -342,21 +484,27 @@ def _wrong_judgments(state: dict, records: list[dict],
     not landed yet are carried in the standing state across
     windows; a shadow older than JUDGMENT_MAX_AGE_H with no
     reconciliation is unmeasurable, not pending forever."""
-    pending = list(state.get("pending_shadows") or [])
+    pending_raw = state.get("pending_shadows")
+    pending = [s for s in pending_raw if _exact_dict(s)] \
+        if type(pending_raw) is list else []
     pending_keys = {(str(s.get("ts") or ""),
                      str(s.get("playbook") or ""))
                     for s in pending}
     fresh_shadows = []
     for row in records:
-        if row.get("type") not in ("judgment", "judgment_shadow"):
+        if not _exact_str(row.get("type"),
+                          ("judgment", "judgment_shadow")):
             continue
         key = (str(row.get("ts") or ""),
                str(row.get("playbook") or ""))
         if key not in pending_keys:
             fresh_shadows.append(row)
             pending_keys.add(key)
-    pairs = build_pairs(pending + fresh_shadows + list(records),
-                        horizon_h=4)
+    try:
+        pairs = build_pairs(pending + fresh_shadows + list(records),
+                            horizon_h=4)
+    except Exception:  # noqa: BLE001 - junk shadows unmeasurable
+        pairs = []
     resolved: dict[tuple[str, str], dict] = {}
     for pair in pairs:
         key = (pair["ts"], pair["playbook"])
@@ -383,7 +531,10 @@ def _wrong_judgments(state: dict, records: list[dict],
         if pair.get("r_excluded"):
             excluded += 1
             continue
-        realized = float(pair["realized_r"])
+        realized = _f(pair["realized_r"])
+        if realized is None:
+            unmeasurable += 1
+            continue
         playbook = pair["playbook"] or "?"
         slot = _route_slot(state, playbook)
         decision = pair.get("judgment_decision")
@@ -404,7 +555,7 @@ def _wrong_judgments(state: dict, records: list[dict],
                 "ts": pair["ts"], "playbook": playbook,
                 "decision": decision,
                 "realized_r": realized,
-                "expected_r": pair.get("expected_r")})
+                "expected_r": _f(pair.get("expected_r"))})
     # Shadows resolved this cycle leave the pending set;
     # anything in `resolved` that was never pending (both
     # halves landed in this same window) was graded above via
@@ -413,11 +564,12 @@ def _wrong_judgments(state: dict, records: list[dict],
     overflow = len(still_pending) - PENDING_SHADOW_CAP
     if overflow > 0:
         del still_pending[:overflow]
-        state["dropped"]["shadows"] += overflow
+        state["dropped"]["shadows"] = (
+            _count(state["dropped"].get("shadows")) or 0) + overflow
     state["pending_shadows"] = still_pending
-    state["wrong_judgments_excluded_degenerate_r"] = int(
-        state.get("wrong_judgments_excluded_degenerate_r") or 0) \
-        + excluded
+    state["wrong_judgments_excluded_degenerate_r"] = (
+        _count(state.get("wrong_judgments_excluded_degenerate_r"))
+        or 0) + excluded
     found_items.sort(key=lambda i: -abs(i["realized_r"]))
     return {"state": "measured", "found": found,
             "unmeasurable": unmeasurable,
@@ -443,35 +595,45 @@ def _weak_setups(state: dict, records: list[dict]) -> dict:
     unmeasurable = 0
     items: list[dict] = []
     for row in records:
-        if row.get("type") not in ("judgment", "judgment_shadow"):
+        if not _exact_str(row.get("type"),
+                          ("judgment", "judgment_shadow")):
             continue
         if gate_class(row) != GATE_EXECUTED:
             continue
-        playbook = str(row.get("playbook") or "?")
+        playbook = _clean(row.get("playbook") or "?")
         slot = _route_slot(state, playbook)
-        slot["attempts"] += 1
-        judgment = row.get("judgment") or {}
-        structure = judgment.get("structure") or {}
-        reads = structure.get("reads") if isinstance(
-            structure, dict) else None
-        if isinstance(reads, list):
+        slot["attempts"] = (_count(slot.get("attempts")) or 0) + 1
+        judgment = row.get("judgment")
+        if not _exact_dict(judgment):
+            unmeasurable += 1
+            continue
+        structure = judgment.get("structure")
+        reads = structure.get("reads") if _exact_dict(structure) \
+            else None
+        if type(reads) is list:
             known = set(KNOWN_READS)
-            present = {str(r.get("name") or "")
-                       for r in reads if isinstance(r, dict)}
-            present &= known
+            # A read with direction 0/None did not vote; counting
+            # it once dressed a thin vector as a strong one.
+            present = {r["name"] for r in reads
+                       if _exact_dict(r)
+                       and _exact_str(r.get("name"), tuple(known))
+                       and _direction(r.get("direction"))
+                       is not None}
         else:
-            # Legacy pre-rework record: the evidence_balance
-            # groups + the score channel.
             known = set(LEGACY_KNOWN_GROUPS)
             balance = judgment.get("evidence_balance")
-            if not isinstance(balance, dict):
+            if not _exact_dict(balance):
                 unmeasurable += 1
                 continue
-            present = set(balance.get("groups_for") or []) \
-                | set(balance.get("groups_against") or [])
-            score = judgment.get("score") or {}
-            if isinstance(score, dict) \
-                    and score.get("total") is not None:
+            present = set()
+            for key in ("groups_for", "groups_against"):
+                groups = balance.get(key)
+                if type(groups) is list:
+                    present |= {g for g in groups
+                                if _exact_str(g, tuple(known))}
+            score = judgment.get("score")
+            if _exact_dict(score) \
+                    and _f(score.get("total")) is not None:
                 present.add("asymmetry_score")
             present &= known
         engaged = present & known
@@ -479,13 +641,13 @@ def _weak_setups(state: dict, records: list[dict]) -> dict:
         confidence = _f(judgment.get("confidence"))
         if len(engaged) <= WEAK_MAX_GROUPS:
             found += 1
-            slot["weak"] += 1
+            slot["weak"] = (_count(slot.get("weak")) or 0) + 1
             items.append({
                 "ts": row.get("ts"), "playbook": playbook,
                 "engaged_groups": sorted(engaged),
                 "absent_groups": absent,
                 "confidence": confidence,
-                "expected_r": judgment.get("expected_r")})
+                "expected_r": _f(judgment.get("expected_r"))})
     items.sort(key=lambda i: (len(i["engaged_groups"]),
                               i["confidence"] or 0.0))
     return {"state": "measured", "found": found,
@@ -495,31 +657,51 @@ def _weak_setups(state: dict, records: list[dict]) -> dict:
 
 def _carry_opens(state: dict, records: list[dict],
                  now) -> None:
-    """Join material for premature exits: open records and
-    the signal records that carry their targets, keyed by
-    alert_id, carried across windows until the close lands
-    (or the entry ages out, counted as dropped)."""
+    """Join material for premature exits, keyed by exact
+    alert identity; duplicate identities are marked, never
+    last-wins overwritten."""
     opens = state["pending_opens"]
+    if type(opens) is not dict:
+        opens = state["pending_opens"] = {}
     for row in records:
         rtype = row.get("type")
-        if rtype == "signal":
-            targets = row.get("targets") or []
-            if targets:
-                slot = opens.setdefault(
-                    str(row.get("signal_id") or ""), {})
-                slot["targets"] = [_f(t) for t in targets]
-        elif rtype == "open":
-            slot = opens.setdefault(
-                str(row.get("alert_id") or ""), {})
+        if _exact_str(rtype, ("signal",)):
+            key = _id_key(row.get("signal_id"))
+            targets = row.get("targets")
+            if key is None or type(targets) not in (list, tuple):
+                continue
+            clean = [t for t in (_f(x) for x in targets)
+                     if t is not None and t > 0]
+            if not clean:
+                continue
+            slot = opens.setdefault(key, {})
+            if not _exact_dict(slot):
+                slot = opens[key] = {}
+            if "targets" in slot:
+                slot["duplicate"] = True
+            slot["targets"] = clean
+        elif _exact_str(rtype, ("open",)):
+            key = _id_key(row.get("alert_id"))
+            if key is None:
+                continue
+            slot = opens.setdefault(key, {})
+            if not _exact_dict(slot):
+                slot = opens[key] = {}
+            if "ts" in slot:
+                slot["duplicate"] = True
             slot.update({
                 "ts": row.get("ts"),
-                "ticket": row.get("ticket"),
-                "playbook": row.get("playbook"),
+                "ticket": row.get("ticket")
+                if type(row.get("ticket")) is int else None,
+                "playbook": _clean(row.get("playbook") or "?"),
                 "direction": row.get("direction"),
                 "entry": row.get("entry")})
     if now is not None:
         stale = []
         for key, slot in opens.items():
+            if not _exact_dict(slot):
+                stale.append(key)
+                continue
             ts = _ts(slot.get("ts"))
             if ts is not None and (
                     now - ts).total_seconds() \
@@ -527,12 +709,14 @@ def _carry_opens(state: dict, records: list[dict],
                 stale.append(key)
         for key in stale:
             del opens[key]
-            state["dropped"]["opens"] += 1
+            state["dropped"]["opens"] = (
+                _count(state["dropped"].get("opens")) or 0) + 1
     overflow = len(opens) - PENDING_OPEN_CAP
     if overflow > 0:
         for key in list(opens)[:overflow]:
             del opens[key]
-        state["dropped"]["opens"] += overflow
+        state["dropped"]["opens"] = (
+            _count(state["dropped"].get("opens")) or 0) + overflow
 
 
 def _register_closes(state: dict, records: list[dict]) -> int:
@@ -542,17 +726,21 @@ def _register_closes(state: dict, records: list[dict]) -> int:
     unmeasurable = 0
     opens = state["pending_opens"]
     for row in records:
-        if row.get("type") != "close":
+        if not _exact_str(row.get("type"), ("close",)):
             continue
-        alert_id = str(row.get("alert_id") or "")
-        opened = opens.pop(alert_id, None)
+        key = _id_key(row.get("alert_id"))
+        opened = opens.pop(key, None) if key is not None else None
         exit_ts = _ts(row.get("ts"))
-        if opened is None or opened.get("entry") is None \
-                or opened.get("direction") not in (1, -1):
+        if not _exact_dict(opened) or opened.get("duplicate") \
+                or _f(opened.get("entry")) is None \
+                or _f(opened.get("entry")) <= 0 \
+                or _direction(opened.get("direction")) is None:
             unmeasurable += 1
             continue
-        targets = [t for t in (opened.get("targets") or [])
-                   if t is not None]
+        raw_targets = opened.get("targets")
+        targets = [t for t in (_f(x) for x in raw_targets)
+                   if t is not None and t > 0] \
+            if type(raw_targets) is list else []
         if not targets:
             unmeasurable += 1
             continue
@@ -560,22 +748,24 @@ def _register_closes(state: dict, records: list[dict]) -> int:
             unmeasurable += 1
             continue
         state["pending_exits"].append({
-            "alert_id": alert_id,
-            "ticket": row.get("ticket"),
+            "alert_id": row.get("alert_id"),
+            "ticket": row.get("ticket")
+            if type(row.get("ticket")) is int else None,
             "playbook": opened.get("playbook"),
             "direction": int(opened["direction"]),
-            "entry": opened.get("entry"),
+            "entry": _f(opened.get("entry")),
             "open_ts": opened.get("ts"),
-            "exit_price": row.get("exit"),
+            "exit_price": _f(row.get("exit")),
             "exit_ts": row.get("ts"),
-            "r_net": row.get("r_net"),
-            "partial_taken": bool(row.get("partial_taken")),
+            "r_net": _f(row.get("r_net")),
+            "partial_taken": row.get("partial_taken") is True,
             "target": targets[0],
             "due_ts": str(exit_ts + _hours(PREMATURE_WINDOW_H))})
     overflow = len(state["pending_exits"]) - PENDING_EXIT_CAP
     if overflow > 0:
         del state["pending_exits"][:overflow]
-        state["dropped"]["exits"] += overflow
+        state["dropped"]["exits"] = (
+            _count(state["dropped"].get("exits")) or 0) + overflow
     return unmeasurable
 
 
@@ -603,11 +793,17 @@ def _measure_exits(state: dict, bars: list[dict],
     items: list[dict] = []
     still: list[dict] = []
     bar_rows = []
-    for b in bars or []:
+    junk_bars = 0
+    seen_ts = set()
+    for b in bars:
         ts = _ts(b.get("ts"))
-        if ts is None:
+        high, low = _f(b.get("high")), _f(b.get("low"))
+        if ts is None or high is None or low is None \
+                or high < low or low <= 0 or ts in seen_ts:
+            junk_bars += 1
             continue
-        bar_rows.append((ts, _f(b.get("high")), _f(b.get("low"))))
+        seen_ts.add(ts)
+        bar_rows.append((ts, high, low))
     bar_rows.sort(key=lambda r: r[0])
     one_h = _hours(1)
     for item in state["pending_exits"]:
@@ -621,11 +817,14 @@ def _measure_exits(state: dict, bars: list[dict],
             and exit_ts is not None \
             and bar_rows[0][0] <= open_ts \
             and bar_rows[-1][0] + one_h >= due
-        if not covered:
+        if not covered or junk_bars:
             unmeasurable += 1
             continue
-        direction = int(item["direction"])
-        target = float(item["target"])
+        direction = _direction(item.get("direction"))
+        target = _f(item.get("target"))
+        if direction is None or target is None or target <= 0:
+            unmeasurable += 1
+            continue
 
         def _touched(ts_lo, ts_hi) -> Any:
             for b_ts, high, low in bar_rows:
@@ -639,7 +838,7 @@ def _measure_exits(state: dict, bars: list[dict],
                     return b_ts
             return None
 
-        if item.get("partial_taken"):
+        if item.get("partial_taken") is True:
             continue  # measured, not premature — banked by design
         if _touched(open_ts, exit_ts) is not None:
             continue  # target reached while held — not premature
@@ -680,41 +879,45 @@ def _execution_failures(records: list[dict]) -> dict:
     items: list[dict] = []
     for row in records:
         rtype = row.get("type")
-        if rtype == "open":
+        if _exact_str(rtype, ("open",)):
             slippage = _f(row.get("slippage"))
             stop_distance = _f(row.get("stop_distance"))
             intended = _f(row.get("intended_entry"))
             if slippage is None or stop_distance is None \
                     or intended is None:
                 continue
-            if stop_distance > 0 and slippage \
+            if stop_distance > 0 and intended > 0 \
+                    and slippage >= 0 and slippage \
                     > SLIPPAGE_STOP_FRAC * stop_distance:
                 found += 1
                 items.append({
                     "kind": "fill_differs_from_intent",
-                    "ticket": row.get("ticket"),
-                    "alert_id": row.get("alert_id"),
-                    "playbook": row.get("playbook"),
+                    "ticket": row.get("ticket")
+                    if type(row.get("ticket")) is int else None,
+                    "alert_id": row.get("alert_id")
+                    if _id_key(row.get("alert_id")) else None,
+                    "playbook": _clean(row.get("playbook") or "?"),
                     "intended_entry": intended,
-                    "fill_entry": row.get("entry"),
+                    "fill_entry": _f(row.get("entry")),
                     "slippage": round(slippage, 4),
                     "slippage_frac_of_stop": round(
                         slippage / stop_distance, 4)})
             continue
-        if rtype != "evaluation" \
-                or row.get("kind") in ("trigger_event",
-                                       "trigger_binding"):
+        if not _exact_str(rtype, ("evaluation",)) \
+                or _exact_str(row.get("kind"), ("trigger_event",
+                                                "trigger_binding")):
             continue
-        if row.get("outcome") != "candidate_emitted":
+        if not _exact_str(row.get("outcome"),
+                          ("candidate_emitted",)):
             continue
         decision = row.get("decision")
-        if not isinstance(decision, dict):
+        if not _exact_dict(decision):
             continue
         bucket = decision_bucket(decision)
-        playbook = str(row.get("playbook") or "?")
-        code = str(decision.get("reason_code")
-                   or row.get("reason_code")
-                   or "no_code_recorded")
+        playbook = _clean(row.get("playbook") or "?")
+        code = _clean(decision.get("reason_code")
+                      or row.get("reason_code")
+                      or "no_code_recorded")
         if bucket == "unresolved":
             found += 1
             items.append({
@@ -750,6 +953,53 @@ _CONSUMED_TYPES = ("evaluation", "judgment",
                    "close")
 
 
+def _sanitize_state(state: dict) -> None:
+    for key, value in new_state().items():
+        state.setdefault(key, value)
+    if type(state.get("pending_shadows")) is not list:
+        state["pending_shadows"] = []
+    if type(state.get("pending_opens")) is not dict:
+        state["pending_opens"] = {}
+    if type(state.get("pending_exits")) is not list:
+        state["pending_exits"] = [
+            e for e in state["pending_exits"] if _exact_dict(e)] \
+            if type(state.get("pending_exits")) is list else []
+    else:
+        state["pending_exits"] = [
+            e for e in state["pending_exits"] if _exact_dict(e)]
+    if type(state.get("routes")) is not dict:
+        state["routes"] = {}
+    for slot in list(state["routes"].values()):
+        if type(slot) is dict:
+            for key in ("takes", "take_losses", "abstains",
+                        "abstain_wins", "attempts", "weak"):
+                if _count(slot.get(key)) is None:
+                    slot[key] = 0
+    if type(state.get("dropped")) is not dict:
+        state["dropped"] = {"shadows": 0, "opens": 0, "exits": 0}
+    totals = state.get("totals")
+    if type(totals) is not dict:
+        totals = state["totals"] = {}
+    for cat in CATEGORIES:
+        slot = totals.get(cat)
+        if type(slot) is not dict:
+            slot = totals[cat] = {"found": 0, "unmeasurable": 0}
+        for key in ("found", "unmeasurable"):
+            if _count(slot.get(key)) is None:
+                slot[key] = 0
+    for key in ("cycles", "damaged_cycles", "journal_offset",
+                "wrong_judgments_excluded_degenerate_r"):
+        if _count(state.get(key)) is None:
+            state[key] = 0
+
+
+def _totals_copy(state: dict) -> dict:
+    return {c: {"found": _count(state["totals"][c].get("found")) or 0,
+                "unmeasurable": _count(
+                    state["totals"][c].get("unmeasurable")) or 0}
+            for c in CATEGORIES}
+
+
 def audit_cycle(*, state: dict, records: list[dict],
                 bars: list[dict], now,
                 damaged_lines: int = 0,
@@ -758,43 +1008,50 @@ def audit_cycle(*, state: dict, records: list[dict],
                 bar: str | None = None) -> dict | None:
     """One unified self-audit cycle over one journal window.
 
-    Mutates ``state`` (the standing block) and returns the
-    ``self_audit`` journal record to append, or None when the
-    window carried nothing the audit consumes and nothing
-    came due — re-running over the same window therefore
-    adds nothing (idempotent by watermark + state)."""
-    for key, value in new_state().items():
-        state.setdefault(key, value)
-    now_ts = _ts(now) if not hasattr(now, "total_seconds") \
-        else now
-    if damaged_lines:
-        state["damaged_cycles"] = int(
-            state.get("damaged_cycles") or 0) + 1
-        state["cycles"] = int(state.get("cycles") or 0) + 1
+    Mutates ``state`` and returns the ``self_audit`` record, or
+    None when nothing consumed came due.  Degenerate evidence
+    fails closed: junk/generator-starved records, a non-int
+    damaged count ("false" is not zero damage), an unreadable
+    clock or a junk state degrade the cycle to unmeasurable —
+    never a clean measured zero."""
+    if type(state) is not dict:
+        state = new_state()
+        damaged_lines = 1
+    _sanitize_state(state)
+    records, junk_records = _materialize(records)
+    bars, junk_bars = _materialize(bars)
+    now_ts = _ts(now)
+    if type(damaged_lines) is not int or damaged_lines < 0:
+        damaged_lines = 1
+    damaged_lines += junk_records
+    clean_bar = _clean(bar) if _exact_str(bar) else None
+    clean_run = _clean(run_id) if _exact_str(run_id) else None
+    clean_window = window if _exact_dict(window) else None
+    if damaged_lines or (now_ts is None and records):
+        if not damaged_lines:
+            damaged_lines = 1
+        state["damaged_cycles"] += 1
+        state["cycles"] += 1
         record = {
-            "type": "self_audit", "bar": bar, "run_id": run_id,
-            "window": window,
-            "journal_damage": {"damaged_lines": int(
-                damaged_lines)},
+            "type": "self_audit", "bar": clean_bar,
+            "run_id": clean_run, "window": clean_window,
+            "journal_damage": {"damaged_lines": damaged_lines},
             "categories": {
                 cat: {"state": "unmeasurable", "found": None,
                       "unmeasurable": None,
                       "reason": "journal_damage_in_window"}
                 for cat in CATEGORIES},
             "route_feedback": route_feedback(state),
-            "totals": {c: dict(t) for c, t in
-                       state["totals"].items()},
+            "totals": _totals_copy(state),
         }
         state["last_cycle"] = record
         return record
     consumed = [r for r in records
-                if r.get("type") in _CONSUMED_TYPES]
-    # Carry joins first: opens/signals feed closes, closes
-    # register exits, exits measure when due.
+                if _exact_str(r.get("type"), _CONSUMED_TYPES)]
     _carry_opens(state, records, now_ts)
     close_unmeasurable = _register_closes(state, records)
     exits = _measure_exits(state, bars, now_ts)
-    exits["unmeasurable"] += close_unmeasurable
+    exits["unmeasurable"] += close_unmeasurable + junk_bars
     missed = _missed_opportunities(records)
     wrong = _wrong_judgments(state, records, now_ts)
     weak = _weak_setups(state, records)
@@ -810,22 +1067,18 @@ def audit_cycle(*, state: dict, records: list[dict],
         or wrong["found"] or wrong["unmeasurable"]
     if not consumed and not due_activity:
         return None
-    state["cycles"] = int(state.get("cycles") or 0) + 1
+    state["cycles"] += 1
     for cat, body in categories.items():
         slot = state["totals"][cat]
-        slot["found"] = int(slot.get("found") or 0) \
-            + int(body.get("found") or 0)
-        slot["unmeasurable"] = int(slot.get("unmeasurable")
-                                   or 0) \
-            + int(body.get("unmeasurable") or 0)
+        slot["found"] += _count(body.get("found")) or 0
+        slot["unmeasurable"] += _count(body.get("unmeasurable")) or 0
     record = {
-        "type": "self_audit", "bar": bar, "run_id": run_id,
-        "window": window,
+        "type": "self_audit", "bar": clean_bar,
+        "run_id": clean_run, "window": clean_window,
         "journal_damage": None,
         "categories": categories,
         "route_feedback": route_feedback(state),
-        "totals": {c: dict(t) for c, t in
-                   state["totals"].items()},
+        "totals": _totals_copy(state),
     }
     state["last_cycle"] = record
     return record
@@ -842,67 +1095,83 @@ _PLAIN = {
 
 
 def render_lines(state: dict) -> list[str]:
-    """The /status block, plain words first (the owner reads
-    this surface): last cycle's findings, the running totals,
-    and — always distinguished — what could not be measured."""
-    cycles = int(state.get("cycles") or 0)
+    """The /status block.  Junk state renders as no cycle /
+    unmeasurable — never raises, never prints a past-limit
+    rate or a secret-shaped name verbatim."""
+    if type(state) is not dict:
+        state = {}
+    cycles = _count(state.get("cycles")) or 0
     if not cycles:
         return ["self-audit: no cycle has run yet — the first "
                 "audited hour lands here (missed moves, wrong "
                 "calls, weak setups, early exits, execution "
                 "failures, each counted or named unmeasurable)"]
-    last = state.get("last_cycle") or {}
-    cats = last.get("categories") or {}
+    last = state.get("last_cycle")
+    if type(last) is not dict:
+        last = {}
+    cats = last.get("categories")
+    if type(cats) is not dict:
+        cats = {}
     lines = [f"self-audit: {cycles} cycle(s) run"
-             + (f", last on bar {last.get('bar')}"
-                if last.get("bar") else "")]
+             + (f", last on bar {_clean(last.get('bar'))}"
+                if _exact_str(last.get("bar")) else "")]
     if last.get("journal_damage"):
         lines.append(
             "  last cycle: journal damage in the window — "
             "every category read as unmeasurable rather than "
             "guessed")
+    totals = state.get("totals")
+    if type(totals) is not dict:
+        totals = {}
     for cat in CATEGORIES:
-        body = cats.get(cat) or {}
-        total = (state.get("totals") or {}).get(cat) or {}
-        if body.get("state") == "unmeasurable":
+        body = cats.get(cat)
+        if type(body) is not dict:
+            body = {}
+        total = totals.get(cat)
+        if type(total) is not dict:
+            total = {}
+        total_found = _count(total.get("found")) or 0
+        total_unmeas = _count(total.get("unmeasurable")) or 0
+        if body.get("state") == "unmeasurable" \
+                or _count(body.get("found")) is None:
             lines.append(
                 f"  {_PLAIN[cat]}: unmeasurable last cycle · "
-                f"running {total.get('found', 0)} found / "
-                f"{total.get('unmeasurable', 0)} unmeasurable")
+                f"running {total_found} found / "
+                f"{total_unmeas} unmeasurable")
         else:
             lines.append(
-                f"  {_PLAIN[cat]}: {body.get('found', 0)} last "
-                f"cycle ({body.get('unmeasurable', 0)} could "
-                f"not be measured) · running "
-                f"{total.get('found', 0)}")
-    damaged = int(state.get("damaged_cycles") or 0)
+                f"  {_PLAIN[cat]}: {body['found']} last "
+                f"cycle ({_count(body.get('unmeasurable')) or 0} "
+                f"could not be measured) · running {total_found}")
+    damaged = _count(state.get("damaged_cycles")) or 0
     if damaged:
         lines.append(
             f"  journal damage degraded {damaged} cycle(s) "
             "so far — those windows were reported unmeasurable, "
             "never cleaned up on paper")
-    excluded = int(state.get(
-        "wrong_judgments_excluded_degenerate_r") or 0)
+    excluded = _count(
+        state.get("wrong_judgments_excluded_degenerate_r")) or 0
     if excluded:
         lines.append(
             f"  degenerate-R records excluded from judgment "
             f"grading: {excluded} (direction counted, R never)")
     for playbook, fb in route_feedback(state).items():
         bits = []
-        if fb["wrong_take_rate"] is not None:
-            bits.append(
-                f"takes lost {round(fb['wrong_take_rate'] * fb['takes'])}"
-                f" of {fb['takes']}")
-        if fb["wrong_abstain_rate"] is not None:
-            bits.append(
-                f"abstains that would have won "
-                f"{round(fb['wrong_abstain_rate'] * fb['abstains'])}"
-                f" of {fb['abstains']}")
-        if fb["weak_setup_rate"] is not None:
-            bits.append(
-                f"weak setups {round(fb['weak_setup_rate'] * fb['attempts'])}"
-                f" of {fb['attempts']} attempts")
+        for rate_key, count_key, label in (
+                ("wrong_take_rate", "takes", "takes lost"),
+                ("wrong_abstain_rate", "abstains",
+                 "abstains that would have won"),
+                ("weak_setup_rate", "attempts", "weak setups")):
+            rate = fb.get(rate_key)
+            count = _count(fb.get(count_key)) or 0
+            if type(rate) in (int, float) \
+                    and math.isfinite(float(rate)) \
+                    and 0.0 <= float(rate) <= 1.0 and count:
+                bits.append(
+                    f"{label} {round(float(rate) * count)} "
+                    f"of {count}")
         if bits:
             lines.append(
-                f"  route `{playbook}`: " + " · ".join(bits))
+                f"  route `{_clean(playbook)}`: "
+                + " · ".join(bits))
     return lines

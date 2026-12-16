@@ -34,8 +34,22 @@ DEFAULT_M1_DIR = Path(
     "/home/hatch/workspace/gs-vertical-slice-verify/data")
 
 
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|passphrase|pwd|"
+    r"api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|"
+    r"authorization|auth|credential|cookie|session|jwt|"
+    r"signature|otp)\b\s*[:=]\s*\S+"
+    r"|\bBearer\s+\S+")
+
+
+def _redact_secret_values(text: str) -> str:
+    """A secret in a VALUE (detail/run_id/commit text) leaks
+    exactly like a secret-named key — redact both."""
+    return _SECRET_VALUE_RE.sub("[redacted]", text)
+
+
 def _one_line(value) -> str:
-    text = str(value)
+    text = _redact_secret_values(str(value))
     text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"\x1b.", "", text)
     text = "".join(
@@ -55,9 +69,35 @@ REQUIRED_CHECKS = (
     "provenance_complete")
 
 _SECRET_KEY_PARTS = ("token", "secret", "password", "passwd",
-                     "passphrase", "apikey", "authorization",
-                     "credential", "privatekey", "bearer",
-                     "cookie", "sessionid", "pwd")
+                     "passphrase", "apikey", "accesskey",
+                     "authorization", "auth", "credential",
+                     "privatekey", "bearer", "cookie", "session",
+                     "jwt", "signature", "otp", "pwd")
+
+#: Canonical record keys — a respelled twin (fullwidth/case/
+#: zero-width "Verdict") beside the real one is a second,
+#: contradictory verdict for any case-insensitive reader.
+_CANONICAL_KEYS = {"verdict": "verdict", "checks": "checks",
+                   "runid": "run_id", "commit": "commit",
+                   "dirtytree": "dirty_tree", "asof": "as_of"}
+
+
+def _norm_key(key) -> str:
+    text = unicodedata.normalize("NFKC", str(key))
+    text = text.translate(_HOMOGLYPHS).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _has_dup_keys(mapping) -> bool:
+    if type(mapping) is not dict:
+        return True
+    seen = set()
+    for key in mapping:
+        norm = _norm_key(key)
+        if norm in seen:
+            return True
+        seen.add(norm)
+    return False
 
 # Cyrillic/Greek lookalikes that respell a secret key past a
 # substring check ("t\u043eken" is not "token" to `in`).
@@ -89,11 +129,23 @@ def _redact(value, depth=0):
     if depth > 20:
         return "[truncated]"
     if type(value) is dict:
-        return {str(k): ("[redacted]" if _secret_key(k)
-                else _redact(v, depth + 1))
-                for k, v in value.items()}
+        out = {}
+        seen = set()
+        for k, v in value.items():
+            norm = _norm_key(k)
+            if norm in seen:
+                continue  # duplicate/respelled key: first wins
+            seen.add(norm)
+            if norm in _CANONICAL_KEYS \
+                    and str(k) != _CANONICAL_KEYS[norm]:
+                continue  # respelled canonical key: dropped
+            out[str(k)] = ("[redacted]" if _secret_key(k)
+                           else _redact(v, depth + 1))
+        return out
     if type(value) in (list, tuple):
         return [_redact(v, depth + 1) for v in value]
+    if type(value) is str:
+        return _redact_secret_values(value)
     return value
 
 
@@ -122,19 +174,36 @@ def _derive_verdict(verdict) -> tuple[str, dict]:
     """PASS is derived, never trusted: the claimed verdict must
     say PASS *and* checks must be a non-empty dict whose every
     ``ok`` is exactly True (the string "false" is not ok)."""
-    if type(verdict) is not dict:
+    if type(verdict) is not dict or _has_dup_keys(verdict):
         return "FAIL", {}
     checks = verdict.get("checks")
-    if type(checks) is not dict or not checks:
+    if type(checks) is not dict or not checks \
+            or _has_dup_keys(checks):
         return "FAIL", checks if type(checks) is dict else {}
     # Exact types: a lying str/dict subclass forged PASS over
-    # checks whose real ok was False.
-    all_ok = all(type(c) is dict and c.get("ok") is True
+    # checks whose real ok was False.  A bare PASS — no run,
+    # no commit, no instant, dirty as the string "false" — is
+    # a claim, not a baseline.
+    def _named(v):
+        return type(v) is str and bool(v.strip()) \
+            and not _SECRET_VALUE_RE.search(v)
+
+    provenance = (
+        _named(verdict.get("run_id"))
+        and _named(verdict.get("commit"))
+        and verdict["commit"].strip().casefold() != "unknown"
+        and type(verdict.get("dirty_tree")) is bool
+        and _named(verdict.get("as_of")))
+    all_ok = all(type(c) is dict and not _has_dup_keys(c)
+                 and c.get("ok") is True
+                 and type(c.get("detail")) is str
+                 and bool(c["detail"].strip())
                  for c in checks.values()) \
         and all(name in checks for name in REQUIRED_CHECKS)
     claimed = verdict.get("verdict")
     return ("PASS" if type(claimed) is str
-            and claimed == "PASS" and all_ok else "FAIL"), checks
+            and claimed == "PASS" and all_ok and provenance
+            else "FAIL"), checks
 
 
 def _write_record_atomic(out: Path, record: dict) -> None:
@@ -186,7 +255,18 @@ def _path_arg(value: str) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Abbreviated (--ou) and duplicated options are refused:
+    # argv identity is exact, last-wins is not a verdict input.
+    seen_options = set()
+    for token in (sys.argv[1:] if argv is None else argv):
+        if type(token) is str and token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if name in seen_options:
+                print(f"duplicate option refused: {_one_line(name)}")
+                raise SystemExit(2)
+            seen_options.add(name)
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description="GoldenSwing clean acceptance run (audit P0).")
     parser.add_argument("--m1-dir", type=_path_arg,
                         default=DEFAULT_M1_DIR,
@@ -215,6 +295,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.m1_dir.exists() and not args.m1_dir.is_dir():
         print(f"m1 dir is not a directory: {_one_line(args.m1_dir)}")
         return 2
+    if "--m1-dir" in seen_options and not args.m1_dir.is_dir():
+        print(f"m1 dir is not a directory: {_one_line(args.m1_dir)}")
+        return 2
     work_dir = args.work_dir or Path(
         tempfile.mkdtemp(prefix="gs-acceptance-"))
     out = args.out or (work_dir / "acceptance_verdict.json")
@@ -234,6 +317,25 @@ def main(argv: list[str] | None = None) -> int:
             print(f"--out aliases the cycle's {evidence}; "
                   "refusing to overwrite evidence")
             return 2
+    out_absolute = out if out.is_absolute() else Path.cwd() / out
+    out_bad = (
+        out.is_symlink() or out.is_dir()
+        or any(a.is_symlink() for a in out_absolute.parents)
+        or (out.parent.exists() and not out.parent.is_dir()))
+    if not out_bad:
+        try:
+            out_mode = os.lstat(out).st_mode
+        except FileNotFoundError:
+            out_mode = None
+        except OSError:
+            out_mode = -1
+        out_bad = out_mode is not None and (
+            out_mode == -1 or not stat.S_ISREG(out_mode))
+    if out_bad:
+        print(f"acceptance record not written: refusing "
+              f"symlink/non-regular out {_one_line(out)}")
+        print(f"ACCEPTANCE: FAIL — record: {_one_line(out)}")
+        return 1
     try:
         verdict = run_acceptance_cycle(
             data_dir=tree / "data", m1_dir=args.m1_dir,
