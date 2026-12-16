@@ -69,7 +69,10 @@ def exact_int(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
         return None
     try:
-        out = int(value)
+        # Exact underlying value for int subclasses: a lying
+        # __int__ once forged direction 0 into LONG (tg5a).
+        out = int.__int__(value) if isinstance(value, int) \
+            else int(value)
     except (TypeError, ValueError, OverflowError):
         return None
     return out if abs(out) <= MAX_EXACT_INT else None

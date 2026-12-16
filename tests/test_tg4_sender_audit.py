@@ -447,7 +447,9 @@ def test_recipients_capped_at_8(monkeypatch):
 
 
 @pytest.mark.parametrize("markup", [
-    {"inline_keyboard": [[{"text": "b", "callback_data": "x"}]] * 17},
+    # tg5c: row cap 16 -> 32 (real /status details hub is 19 rows);
+    # 33 rows is over the house cap and drops.
+    {"inline_keyboard": [[{"text": "b", "callback_data": "x"}]] * 33},
     {"inline_keyboard": [[{"text": "b", "callback_data": "x"}] * 9]},
     {"inline_keyboard": [[{"text": "b", "callback_data": "x"}] * 8
                          for _ in range(9)]},

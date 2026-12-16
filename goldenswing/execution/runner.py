@@ -2293,7 +2293,8 @@ class LiveRunner:
 
         if not _env_flag("GS_TELEGRAM_POLL", True):
             return  # cutover: the MT5 engine owns getUpdates now
-        token = os.environ.get("GS_TELEGRAM_BOT_TOKEN")
+        from ..alerts.telegram import _valid_token
+        token = _valid_token(os.environ.get("GS_TELEGRAM_BOT_TOKEN"))
         tg_call = os.path.expanduser(
             "~/workspace/skills/telegram/bin/tg-call")
         use_skill = not token and os.path.isfile(tg_call)
@@ -2308,7 +2309,8 @@ class LiveRunner:
                         r = requests.get(url, params=payload, timeout=10)
                     else:
                         r = requests.post(url, data=payload, timeout=10)
-                    return r.json()
+                    body = r.json()
+                    return body if isinstance(body, dict) else {}
                 except Exception:
                     return {}
             try:
@@ -2317,14 +2319,25 @@ class LiveRunner:
                      "--data", _json.dumps(payload)],
                     capture_output=True, text=True, timeout=40,
                 encoding="utf-8", errors="replace")
-                return _json.loads(proc.stdout or "{}")
+                body = _json.loads(proc.stdout or "{}")
+                return body if isinstance(body, dict) else {}
             except Exception:
                 return {}
 
         if not token and not use_skill:
             return
+        from ..alerts.commands import valid_update_offset
+        self._tg_offset = valid_update_offset(
+            getattr(self, "_tg_offset", 0))
         _res = _api("getUpdates", {"offset": self._tg_offset,
                                    "timeout": 0})
+        # Strict success shape (tg5c): ok:true / no-ok with a
+        # list result only — a junk/error body dispatches nothing.
+        if not isinstance(_res, dict) or not (
+                _res.get("ok") is True
+                or "ok" not in _res) \
+                or not isinstance(_res.get("result"), list):
+            return
         # Conc4b: sorted/deduped/confirmed-dropped/capped —
         # duplicate or out-of-order ids never dispatch twice
         # or rewind the offset into redelivery.
@@ -2352,16 +2365,24 @@ class LiveRunner:
                     except Exception:  # noqa: BLE001
                         _log.debug("callback refusal note failed",
                                    exc_info=True)
-                    _api("answerCallbackQuery",
-                         {"callback_query_id": query.get("id", ""),
-                          "text": "not authorized"})
+                    _qid = query.get("id")
+                    if isinstance(_qid, str) and _qid \
+                            and len(_qid) <= 128:
+                        _api("answerCallbackQuery",
+                             {"callback_query_id": _qid,
+                              "text": "not authorized"})
                     continue
                 result = self.registry.dispatch(query.get("data", ""),
                                                 self._alerts,
                                                 owner_ok=True)
-                _api("answerCallbackQuery",
-                     {"callback_query_id": query.get("id", ""),
-                      "text": (result.message or "")[:200]})
+                _qid = query.get("id")
+                if isinstance(_qid, str) and _qid \
+                        and len(_qid) <= 128:
+                    _msg = getattr(result, "message", "")
+                    _api("answerCallbackQuery",
+                         {"callback_query_id": _qid,
+                          "text": (_msg if isinstance(_msg, str)
+                                   else "")[:200]})
                 continue
             # Owner commands share this poller (one consumer, never two).
             try:
@@ -2369,8 +2390,10 @@ class LiveRunner:
             except Exception as exc:  # noqa: BLE001 — one junk
                 # update never kills the poll loop
                 try:
+                    from ..alerts.callbacks import _safe_exc
                     self.journal.log_note(
-                        f"oanda: command dispatch failed: {exc}")
+                        "oanda: command dispatch failed: "
+                        f"{_safe_exc(exc)}")
                 except Exception:  # noqa: BLE001
                     _log.debug("dispatch failure note failed",
                                exc_info=True)

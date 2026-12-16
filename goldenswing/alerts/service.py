@@ -325,6 +325,15 @@ class AlertService:
         # a sender that delivered is never duplicated by a retry.
         results: list[SendResult] = []
         dispatched: set[int] = set()
+        # Snapshot the alert's send-facing fields (tg5a aliasing):
+        # a sender mutating alert.text/chart/alert_id once made
+        # every later sender dispatch the mutated (owner-only or
+        # forged) content.  Restored before each sender.
+        _snap_text = alert.text
+        _snap_chart = bytes(alert.chart_png) \
+            if isinstance(alert.chart_png,
+                          (bytearray, memoryview)) else alert.chart_png
+        _snap_id = alert.alert_id
         # A senders attribute mutated to a string/dict/huge list
         # after construction must not flood dispatch: only a
         # bounded list/tuple of senders dispatches at all.
@@ -339,6 +348,9 @@ class AlertService:
             if id(sender) in dispatched:
                 continue
             dispatched.add(id(sender))
+            alert.text = _snap_text
+            alert.chart_png = _snap_chart
+            alert.alert_id = _snap_id
             send = _safe_attr(sender, "send")
             if not callable(send):
                 results.append(SendResult(
@@ -363,5 +375,8 @@ class AlertService:
                     _exc_detail(exc)))
                 continue
             results.append(_normalize_result(sender, result))
+        alert.text = _snap_text
+        alert.chart_png = _snap_chart
+        alert.alert_id = _snap_id
         alert.send_results = results
         return alert

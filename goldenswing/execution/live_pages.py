@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..alerts.markup import _is_header, render_messages
+from ..alerts.markup import _clean_text, _is_header, render_messages
 
 _CALLBACK_PREFIX = "mt5:page:"
 _CALLBACK_LIMIT = 64           # Telegram callback_data hard limit
@@ -63,9 +63,11 @@ def split_sections(text: str) -> list[_Section]:
     empty title.  Mirrors :func:`render_messages` grouping: a header
     line starts a new section only when the current one is non-empty.
     """
+    if not isinstance(text, str):
+        return []
     groups: list[list[str]] = []
     current: list[str] = []
-    for line in (text or "").split("\n"):
+    for line in text.split("\n"):
         if _is_header(line) and current:
             groups.append(current)
             current = []
@@ -106,8 +108,16 @@ def _fit_one_part(lines: list[str]) -> str | None:
 
 
 def _page_callback(command: str, page: int) -> str | None:
+    if not isinstance(command, str) or isinstance(page, bool) \
+            or not isinstance(page, int) or page < 0:
+        return None
     data = f"{_CALLBACK_PREFIX}{command}:{page}"
-    if len(data.encode("utf-8")) > _CALLBACK_LIMIT:
+    try:
+        if len(data.encode("utf-8")) > _CALLBACK_LIMIT:
+            return None
+    except UnicodeEncodeError:
+        return None
+    if _clean_text(data) != data:
         return None
     return data
 
@@ -119,9 +129,13 @@ def _section_rows(command: str, sections: list[_Section],
     rows: list = []
     row: list = []
     for idx, sec in enumerate(sections[1:], start=1):
-        label = sec.title
+        # Labels are cleaned (tg5c): a surrogate/control in a
+        # section title once rode into the button and made
+        # Telegram refuse the whole edit.
+        label = " ".join(_clean_text(sec.title).split()) \
+            or f"Section {idx}"
         if len(label) > _BUTTON_LABEL_LIMIT:
-            label = label[:_BUTTON_LABEL_LIMIT - 1] + "…"
+            label = label[:_BUTTON_LABEL_LIMIT - 1].rstrip() + "…"
         data = _page_callback(command, first_page[idx])
         if data is None:
             return None
@@ -163,6 +177,19 @@ def _nav_buttons(command: str, page: int, last: int) -> list | None:
     return [row]
 
 
+def _pages_valid(pages) -> bool:
+    """Every page is one sendable HTML part with a valid grid."""
+    from ..alerts.telegram import _markup_json
+    for page in pages:
+        if not isinstance(page.html, str) or not page.html \
+                or len(page.html) > 4096:
+            return False
+        if page.reply_markup is not None and \
+                _markup_json(page.reply_markup) is None:
+            return False
+    return bool(pages)
+
+
 def build_live_pages(text: str, *, command: str,
                      base_markup: dict | None = None,
                      ) -> list[LivePage] | None:
@@ -174,12 +201,28 @@ def build_live_pages(text: str, *, command: str,
     Returns ``None`` when no page view can be built (see the module
     docstring) — the caller falls back to the split send.
     """
-    command = (command or "").strip()
-    if not command or not (text or "").strip():
+    if not isinstance(text, str) or not isinstance(command, str):
         return None
-    base_rows = [list(row) for row in
-                 (base_markup or {}).get("inline_keyboard", [])]
+    command = command.strip()
+    if not command or not text.strip() \
+            or _clean_text(command) != command \
+            or " ".join(command.split()) != command:
+        return None
+    # Base markup is validated + deep-copied (tg5c): junk rows
+    # crashed the build, invalid buttons propagated to every
+    # page (refusing every edit), and shared button dicts let a
+    # mutation of one page rewrite the result/cached pages.
+    # Invalid base markup drops — the pages still land.
+    from ..alerts.telegram import _markup_json
+    base_rows: list = []
+    if isinstance(base_markup, dict) and base_markup \
+            and _markup_json(base_markup) is not None:
+        raw_rows = base_markup.get("inline_keyboard")
+        if isinstance(raw_rows, list):
+            base_rows = [[dict(b) for b in row] for row in raw_rows]
     sections = split_sections(text)
+    if not sections:
+        return None
     title = sections[0].title or _first_line(sections[0].body)
 
     if len(sections) < 2:
@@ -188,7 +231,7 @@ def build_live_pages(text: str, *, command: str,
         parts = render_messages(text)
         pages: list[LivePage] = []
         for i, part in enumerate(parts):
-            rows = [list(r) for r in base_rows]
+            rows = [[dict(b) for b in r] for r in base_rows]
             row: list = []
             if i > 0:
                 data = _page_callback(command, i - 1)
@@ -205,8 +248,14 @@ def build_live_pages(text: str, *, command: str,
             pages.append(LivePage(
                 html=part, title=title or "page",
                 reply_markup={"inline_keyboard": rows} if rows else None))
-        return pages
+        return pages if _pages_valid(pages) else None
 
+    # Hub grid bound (tg5c): base rows + section rows (2/row) +
+    # Refresh must fit the markup limits, else Telegram refuses
+    # the whole hub edit — fall back to the split send instead.
+    _section_rows_needed = (len(sections) - 1 + 1) // 2
+    if len(base_rows) + _section_rows_needed + 1 > 32:
+        return None
     # Flat section pages: hub is page 0, section pages are 1..last.
     html_pages: list[tuple[str, str]] = []  # (html, nav title)
     first_page: dict[int, int] = {}
@@ -240,20 +289,29 @@ def build_live_pages(text: str, *, command: str,
         picked = [ln for ln in
                   (_first_line(sec.body) for sec in sections[1:])
                   if ln]
-    hub_html = _fit_one_part(
+    hub_text = _fit_one_part(
         [title, ""] + picked + [
             "",
             (f"📑 {len(sections) - 1} sections — tap one to read it "
              "in place."),
         ])
-    if hub_html is None:
+    if hub_text is None:
         return None
+    # The hub is HTML like every other page (tg5c): it once
+    # shipped as raw plain text into parse_mode=HTML edits, so a
+    # ``<b>``/``&`` in a title or key line injected markup or
+    # broke the edit outright.  Fresh sends strip tags back to
+    # plain for the sender's re-render (see _send_live_page).
+    _hub_parts = render_messages(hub_text)
+    if len(_hub_parts) != 1:
+        return None
+    hub_html = _hub_parts[0]
     section_rows = _section_rows(command, sections, first_page)
     if section_rows is None:
         return None
 
     pages = []
-    hub_rows = [list(r) for r in base_rows]
+    hub_rows = [[dict(b) for b in r] for r in base_rows]
     hub_rows += section_rows
     if not _has_refresh(hub_rows):
         data = _page_callback(command, 0)
@@ -263,7 +321,7 @@ def build_live_pages(text: str, *, command: str,
     pages.append(LivePage(html=hub_html, title=title or "hub",
                           reply_markup={"inline_keyboard": hub_rows}))
     for n, (html, sec_title) in enumerate(html_pages, start=1):
-        rows = [list(r) for r in base_rows]
+        rows = [[dict(b) for b in r] for r in base_rows]
         nav = _nav_buttons(command, n, last)
         if nav is None:
             return None
@@ -271,4 +329,4 @@ def build_live_pages(text: str, *, command: str,
         pages.append(LivePage(
             html=html, title=sec_title or title or "page",
             reply_markup={"inline_keyboard": rows} if rows else None))
-    return pages
+    return pages if _pages_valid(pages) else None

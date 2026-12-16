@@ -76,13 +76,15 @@ def test_router_total_on_junk_updates():
     junk = CommandRouter(owner_chat_id="111",
                          registry={"/x": "junk"})
     res, _ = junk.dispatch(
-        {"message": {"text": "/x", "chat": {"id": 111}}}, ctx)
+        {"message": {"text": "/x", "from": {"id": 111},
+                     "chat": {"id": 111}}}, ctx)
     assert "malformed" in res.text
     bad = CommandRouter(
         owner_chat_id="111",
         registry={"/x": ("d", lambda c, a: "hi")})
     res, _ = bad.dispatch(
-        {"message": {"text": "/x", "chat": {"id": 111}}}, ctx)
+        {"message": {"text": "/x", "from": {"id": 111},
+                     "chat": {"id": 111}}}, ctx)
     assert "not a CommandResult" in res.text
     assert next_button_rows(None, "/status", "/" + "x" * 100)
 

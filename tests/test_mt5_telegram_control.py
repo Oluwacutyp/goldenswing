@@ -264,8 +264,11 @@ def _run_path(runner, verdict=None, stats=None, frame=None):
 
 
 def _update(text, chat_id=OWNER, update_id=1):
+    # Real Telegram DM updates always carry from.id (tg5b: a
+    # sender-less update no longer passes the legacy gate).
     return {"update_id": update_id,
             "message": {"message_id": 1,
+                        "from": {"id": chat_id, "is_bot": False},
                         "chat": {"id": chat_id, "type": "private"},
                         "text": text}}
 

@@ -39,11 +39,12 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 from . import outbox
-from .callbacks import AlertAction, make_callback_data
-from .model import Alert, SendResult
+from .callbacks import AlertAction, _redact_text, make_callback_data
+from .model import Alert, SendResult, direction_value
 
 _API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
 _API_MESSAGE = "https://api.telegram.org/bot{token}/sendMessage"
@@ -55,7 +56,7 @@ _PHOTO_LIMIT_BYTES = 10_000_000  # Telegram bot sendPhoto hard limit
 _MAX_TEXT_PARTS = 20           # refuse, never flood 100 messages
 _MAX_TEXT_CHARS = 200_000
 _MAX_RECIPIENTS = 8
-_MAX_MARKUP_ROWS = 16
+_MAX_MARKUP_ROWS = 32  # real /status details hub is 19 rows
 _MAX_MARKUP_PER_ROW = 8
 _MAX_MARKUP_BUTTONS = 64
 _MAX_MARKUP_TEXT = 64
@@ -288,6 +289,20 @@ MIRROR_PREFIXES = ("MT5 FILL", "MT5 CLOSE", "MT5 LAYER",
                    "GOLD · BUY", "GOLD · SELL")
 
 
+def _exact_str(value) -> str | None:
+    """The exact underlying str, else None (tg5a).
+
+    A str subclass whose startswith/strip/__eq__ lie once passed
+    mirror classification as a signal while rendering carried
+    its real owner-only value — classification and rendering
+    must read the same characters."""
+    if type(value) is str:
+        return value
+    if isinstance(value, str):
+        return str.__getitem__(value, slice(None))
+    return None
+
+
 def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
     """Content decides, never chart presence.
 
@@ -297,7 +312,13 @@ def mirror_worthy(text: str, *, has_chart: bool = False) -> bool:
     signature for callers, deliberately unused.
     """
     del has_chart
-    t = text if isinstance(text, str) else ""
+    t = _exact_str(text) or ""
+    # Status-list collision (tg5a): the /pending header shape
+    # ``MT5 PENDING ORDERS:`` is an owner status list, not the
+    # ``MT5 PENDING BUY_LIMIT …`` lifecycle line.
+    if t == "MT5 PENDING ORDERS" or t.startswith(
+            ("MT5 PENDING ORDERS ", "MT5 PENDING ORDERS:")):
+        return False
     for prefix in MIRROR_PREFIXES:
         if t == prefix:
             return True
@@ -322,13 +343,96 @@ _MIRROR_BLOCKED_HEADLINES = (
     "⚠️", "⛔", "📅", "🛑", "⚪", "status", "warning", "recap",
     "summary", "error", "gold · unknown", "unknown")
 
+#: Blocked headline words (tg5a): checked as TOKENS among the
+#: headline's first words after decoration stripping, so
+#: ``📊 MT5 ENGINE STATUS``, ``Daily recap`` and ``Direction:
+#: UNKNOWN`` block like bare ``Status:`` — the old startswith
+#: check let every emoji/qualifier-prefixed owner-only caption
+#: mirror.  Signal headlines (MT5 FILL/TAKE/LONG/GOLD BUY, chart
+#: panels, signal-view/reader captions) carry none of these as
+#: an early token.
+_MIRROR_BLOCKED_WORDS = frozenset({
+    "status", "warning", "recap", "summary", "error", "unknown",
+    "journal", "health", "config"})
+#: Owner-only marker emoji, with or without variation selector.
+_MIRROR_BLOCKED_MARKERS = frozenset({"⚠", "⛔", "📅", "🛑", "⚪"})
+#: Cyrillic/Greek homoglyphs of Latin letters (tg5a): a caption
+#: reading ``Stаtus`` to the recipient must classify as status.
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y",
+    "х": "x", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+    "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w"})
+
+
+def _fold_headline(head: str) -> str:
+    """Headline as the recipient reads it: markup-cleaned (the
+    same zero-width/bidi/BOM stripping rendering applies, so a
+    zero-width-prefixed warning cannot classify as neutral and
+    render as a warning), NFKC-folded (fullwidth), confusable-
+    folded, lowercased, variation selectors dropped."""
+    from .markup import _clean_text
+    folded = unicodedata.normalize("NFKC", _clean_text(head))
+    return folded.translate(_CONFUSABLES).replace(
+        "\ufe0f", "").lower()
+
 
 def _mirror_blocked_caption(caption) -> bool:
-    if not isinstance(caption, str) or not caption.strip():
+    exact = _exact_str(caption)
+    if exact is None or not exact.strip():
         return False
-    head = caption.strip().split("\n", 1)[0].strip().lower()
-    return any(head.startswith(marker)
-               for marker in _MIRROR_BLOCKED_HEADLINES)
+    # First non-empty line after cleaning: a zero-width-only
+    # first line once hid the warning headline on line two.
+    head = ""
+    first_line = ""
+    for line in exact[:8192].split("\n"):
+        folded = _fold_headline(line).strip()
+        if folded:
+            head = folded
+            first_line = line.strip()
+            break
+    if not head:
+        return False
+    # Leading decoration cluster (emoji/markdown/HTML/quote
+    # marks): an owner-only marker anywhere in it blocks, then
+    # the words behind the decoration decide.
+    idx = 0
+    while idx < len(head) and not head[idx].isalnum():
+        if head[idx] in _MIRROR_BLOCKED_MARKERS:
+            return True
+        if head[idx] == "<":
+            close = head.find(">", idx, idx + 32)
+            if close != -1:
+                idx = close + 1
+                continue
+        idx += 1
+    # A real signal/lifecycle headline mirrors even when it
+    # mentions status/error in passing (``MT5 FILL pb — status
+    # filled``); the marker check above already ran, so a
+    # warning-prefixed lifecycle line still blocks.
+    if mirror_worthy(first_line):
+        return False
+    tokens = re.findall(r"[a-z0-9]+", head[idx:])
+    if any(token in _MIRROR_BLOCKED_WORDS
+           for token in tokens[:4]):
+        return True
+    # Status-list phrases behind any qualifier.
+    return any(tokens[i:i + 2] in (["pending", "orders"],
+                                   ["open", "positions"])
+               for i in range(len(tokens) - 1))
+
+
+def _mirror_blocked_filename(name) -> bool:
+    """A document/photo whose FILENAME announces owner-only
+    content (daily_recap.pdf, journal.db, status.png) never
+    mirrors on a neutral caption (tg5a).  Signal-view/reader
+    names carry no blocked token."""
+    exact = _exact_str(name)
+    if exact is None:
+        return False
+    base = exact.replace("\\", "/").rsplit("/", 1)[-1]
+    tokens = re.findall(r"[a-z0-9]+", _fold_headline(base))
+    return any(token in _MIRROR_BLOCKED_WORDS for token in tokens)
 
 
 def _markup_json(reply_markup) -> str | None:
@@ -366,10 +470,13 @@ def _markup_json(reply_markup) -> str | None:
                 reply_markup[flag], bool):
             return None
     placeholder = reply_markup.get("input_field_placeholder")
-    if placeholder is not None and (
-            not isinstance(placeholder, str)
-            or len(placeholder) > 64):
-        return None
+    if placeholder is not None:
+        from .markup import _clean_text as _ct
+        if not isinstance(placeholder, str) \
+                or len(placeholder) > 64 \
+                or _ct(placeholder) != placeholder \
+                or _redact_text(placeholder) != placeholder:
+            return None
     total_buttons = 0
     saw_keyboard = False
     for key in ("inline_keyboard", "keyboard"):
@@ -407,6 +514,12 @@ def _markup_json(reply_markup) -> str | None:
                     # Lone surrogates serialize as \ud800 escapes
                     # the API refuses — with the whole message.
                     return None
+                from .markup import _clean_text as _ct2
+                if _ct2(text) != text \
+                        or _redact_text(text) != text:
+                    # Control/bidi chars or a secret shape in a
+                    # button label: refuse the markup, keep text.
+                    return None
                 data = btn.get("callback_data")
                 url = btn.get("url")
                 if key == "inline_keyboard" and (
@@ -428,11 +541,22 @@ def _markup_json(reply_markup) -> str | None:
                     if not isinstance(data, str) or not data \
                             or _size > 64:
                         return None
+                    from .markup import _clean_text as _ct3
+                    if _ct3(data) != data \
+                            or any(c in data for c in "\n\r\t") \
+                            or _redact_text(data) != data:
+                        return None
                 if url is not None and (
                         not isinstance(url, str) or not url.strip()
                         or len(url) > _MAX_MARKUP_URL
                         or any(c.isspace() or not c.isprintable()
-                               for c in url)):
+                               for c in url)
+                        or not url.lower().startswith(
+                            ("https://", "http://", "tg://"))
+                        or len(url.split("://", 1)[-1]) < 1):
+                    # javascript:/data: and friends are not
+                    # Telegram button URLs — the API refuses the
+                    # whole message for them.
                     return None
     if saw_keyboard and total_buttons == 0:
         return None
@@ -875,13 +999,20 @@ class TelegramSender:
         raw = _safe_attr(self, "extra_chat_ids")
         if not isinstance(raw, (list, tuple)):
             return []
+        # Exact snapshot, bounded scan (tg5a): a list subclass
+        # whose __iter__ lies once invented a recipient, and a
+        # mutated junk-flood list made fan-out walk it whole.
+        snapshot = (list.__getitem__(raw, slice(None, 256))
+                    if isinstance(raw, list)
+                    else tuple.__getitem__(raw, slice(None, 256)))
         from .commands import _valid_tg_id
+        owner = self._owner_chat()
         out: list = []
-        for value in raw:
+        for value in snapshot:
             valid = _valid_tg_id(value)
             # Recipients are positive user ids only (no groups).
             if valid is None or valid.startswith("-") \
-                    or valid == self._owner_chat() or valid in out:
+                    or valid == owner or valid in out:
                 continue
             out.append(valid)
             if len(out) >= _MAX_RECIPIENTS:
@@ -934,6 +1065,11 @@ class TelegramSender:
         # chat_id targets ONE chat (a command reply goes back to
         # the chat that asked — the alert recipient's /start
         # welcome included); an explicit target never fans out.
+        # Exact-str snapshot: owner leg, mirror gate and mirror
+        # leg all read the same characters (tg5a forged str).
+        exact = _exact_str(text)
+        if exact is not None:
+            text = exact
         result = self._primary_send_text(
             text, silent=silent, reply_markup=reply_markup,
             chat_id=chat_id)
@@ -954,12 +1090,19 @@ class TelegramSender:
                       reply_markup: dict | None = None,
                       mirror: bool = False,
                       chat_id: str | None = None) -> SendResult:
+        exact = _exact_str(caption)
+        if exact is not None:
+            caption = exact
         result = self._primary_send_document(
             path, caption=caption, reply_markup=reply_markup,
             chat_id=chat_id)
         if mirror is not True or chat_id is not None:
             return result
-        if _mirror_blocked_caption(caption):
+        if _mirror_blocked_caption(caption) \
+                or _mirror_blocked_filename(
+                    path if isinstance(path, str)
+                    else Path.__str__(path)
+                    if isinstance(path, Path) else None):
             return result
         return self._fan_out(result, "send_document", path,
                              caption=caption)
@@ -969,12 +1112,29 @@ class TelegramSender:
                    reply_markup: dict | None = None,
                    mirror: bool = False,
                    chat_id: str | None = None) -> SendResult:
+        exact = _exact_str(caption)
+        if exact is not None:
+            caption = exact
+        exact_name = _exact_str(filename)
+        if exact_name is not None:
+            filename = exact_name
+        # Snapshot mutable photo bytes (bounded by the photo
+        # limit the primary enforces): a bytearray mutated
+        # during the owner leg once mirrored a different chart
+        # than the owner saw (tg5a aliasing).
+        if isinstance(png, (bytearray, memoryview)) \
+                and len(png) <= _PHOTO_LIMIT_BYTES:
+            try:
+                png = bytes(png)
+            except (ValueError, BufferError):
+                pass    # released view: primary refuses honestly
         result = self._primary_send_photo(
             png, caption, filename=filename,
             reply_markup=reply_markup, chat_id=chat_id)
         if mirror is not True or chat_id is not None:
             return result
-        if _mirror_blocked_caption(caption):
+        if _mirror_blocked_caption(caption) \
+                or _mirror_blocked_filename(filename):
             return result
         return self._fan_out(result, "send_photo", png, caption,
                              filename=filename)
@@ -987,9 +1147,21 @@ class TelegramSender:
         # warning) to recipients, bypassing the mirror scope.
         # Snapshot text/chart/id ONCE: a flaky alert object once
         # showed the owner one thesis/chart and mirrored another.
-        text = _safe_attr(alert, "text")
+        text = _exact_str(_safe_attr(alert, "text"))
         chart = _safe_attr(alert, "chart_png", b"")
+        if isinstance(chart, (bytearray, memoryview)) \
+                and len(chart) <= _PHOTO_LIMIT_BYTES:
+            try:
+                chart = bytes(chart)
+            except (ValueError, BufferError):
+                pass
         alert_id = _safe_attr(alert, "alert_id", "alert")
+        # UNKNOWN never mirrors (tg5a): an alert whose direction
+        # is junk/0 is UNKNOWN whatever its (forged/mutated) text
+        # header claims.  Duck alerts with no direction attr at
+        # all keep the text-only gate.
+        _missing = object()
+        direction = _safe_attr(alert, "direction", _missing)
         if alert is None or not isinstance(text, str) \
                 or not text.strip():
             # No thesis, no send: a bare chart carrying
@@ -1014,6 +1186,9 @@ class TelegramSender:
         if not recipients or self.mode == "outbox":
             return result
         if not mirror_worthy(text):
+            return result
+        if direction is not _missing \
+                and direction_value(direction) is None:
             return result
         filename = _sanitize_filename(f"{alert_id}.png")
         self._fan_local.active = True

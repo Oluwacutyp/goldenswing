@@ -73,6 +73,25 @@ _COMMAND_NAME_RE = re.compile(r"^/[a-z0-9_]{1,32}$")
 #: Bot API getUpdates returns at most 100 updates per call.
 _MAX_UPDATES_PER_POLL = 100
 
+#: update_ids are int64-sequential (tg5c): an id outside
+#: [0, 2**63) is poison, not an update — dispatching it advanced
+#: the offset past every real id and wedged the poller forever.
+_MAX_UPDATE_ID = 2 ** 63 - 1
+
+
+def valid_update_offset(offset) -> int:
+    """A usable getUpdates offset, else 0 (confirms nothing).
+
+    Junk/huge/negative offsets confirm nothing; the pollers
+    re-sanitize their stored offset through here every poll so a
+    mutated ``_tg_offset`` (str/None/huge) recovers instead of
+    crashing ``max(offset, uid + 1)`` on the same batch forever.
+    ``2**63`` itself is valid: it is max-id + 1."""
+    if isinstance(offset, bool) or not isinstance(offset, int) \
+            or not 0 <= offset <= _MAX_UPDATE_ID + 1:
+        return 0
+    return offset
+
 
 def normalize_updates(updates, offset) -> list:
     """One getUpdates batch in dispatch order (conc4b).
@@ -85,9 +104,7 @@ def normalize_updates(updates, offset) -> list:
     the offset so Telegram redelivered — and re-dispatched —
     updates already answered.  A junk offset confirms nothing.
     """
-    if isinstance(offset, bool) or not isinstance(offset, int) \
-            or offset < 0:
-        offset = 0
+    offset = valid_update_offset(offset)
     if not isinstance(updates, list):
         return []
     seen: set[int] = set()
@@ -96,7 +113,8 @@ def normalize_updates(updates, offset) -> list:
         if not isinstance(upd, dict):
             continue
         uid = upd.get("update_id")
-        if isinstance(uid, bool) or not isinstance(uid, int):
+        if isinstance(uid, bool) or not isinstance(uid, int) \
+                or not 0 <= uid <= _MAX_UPDATE_ID:
             continue
         if uid < offset or uid in seen:
             continue
@@ -211,7 +229,7 @@ def _clean_reply_markup(markup) -> dict | None:
         if not isinstance(rows, list):
             return None
         clean_rows = []
-        for row in rows[:100]:
+        for row in rows[:32]:
             if not isinstance(row, list):
                 continue
             clean_row = []
@@ -232,7 +250,15 @@ def _clean_reply_markup(markup) -> dict | None:
                 clean_rows.append(clean_row)
         if not clean_rows:
             return None
-        out = {"keyboard": clean_rows}
+        bounded_kb: list = []
+        total_kb = 0
+        for row in clean_rows:
+            row = row[:max(0, 64 - total_kb)]
+            if not row:
+                break
+            bounded_kb.append(row)
+            total_kb += len(row)
+        out = {"keyboard": bounded_kb}
         for flag in ("resize_keyboard", "one_time_keyboard",
                      "is_persistent"):
             if isinstance(markup.get(flag), bool):
@@ -242,7 +268,7 @@ def _clean_reply_markup(markup) -> dict | None:
     if not isinstance(rows, list):
         return None
     clean_rows = []
-    for row in rows[:100]:
+    for row in rows[:32]:
         if not isinstance(row, list):
             continue
         clean_row = []
@@ -259,8 +285,9 @@ def _clean_reply_markup(markup) -> dict | None:
                     continue
             except UnicodeEncodeError:
                 continue
-            if _redact_text(data) != data:
-                continue      # a secret shape never rides a button
+            if _redact_text(data) != data \
+                    or _clean_text(data) != data:
+                continue      # secret/control shape never rides
             clean_btn = {"text": _redact_text(
                              _bounded_clean(text, 64)),
                          "callback_data": data}
@@ -270,7 +297,18 @@ def _clean_reply_markup(markup) -> dict | None:
             clean_row.append(clean_btn)
         if clean_row:
             clean_rows.append(clean_row)
-    return {"inline_keyboard": clean_rows} if clean_rows else None
+    # Bounded grid (tg5c): >32 rows / >64 buttons makes Telegram
+    # refuse the WHOLE message/edit; excess buttons drop, the
+    # message still lands.
+    bounded: list = []
+    total = 0
+    for row in clean_rows[:32]:
+        row = row[:max(0, 64 - total)]
+        if not row:
+            break
+        bounded.append(row)
+        total += len(row)
+    return {"inline_keyboard": bounded} if bounded else None
 
 
 @dataclass
@@ -567,6 +605,10 @@ def next_button_rows(*commands: str, back: bool = True) -> list:
             continue
         if nxt not in mapped:
             mapped.append(nxt)
+    # Bounded grid (tg5c): 24 next buttons = 12 rows, so even
+    # merged under the 3-row control keyboard + Back row the
+    # grid stays inside Telegram's refusal limits.
+    mapped = mapped[:24]
     _styles = {"/pause": "danger", "/cancel_pending": "danger",
                "/trim": "primary", "/resume": "success",
                "/status": "primary"}
@@ -664,11 +706,17 @@ def _valid_tg_id(value) -> str | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
-        if value == 0 or not _TG_ID_MIN <= value <= _TG_ID_MAX:
+        # Exact underlying value: an int subclass whose
+        # __str__/__int__ lie once canonicalized 999 to the
+        # mirror recipient's id (tg5a).
+        exact = int.__int__(value)
+        if exact == 0 or not _TG_ID_MIN <= exact <= _TG_ID_MAX:
             return None
-        return str(value)
+        return str(exact)
     if isinstance(value, str):
-        text = value.strip()
+        # Exact underlying value: a str subclass whose strip()
+        # lies once named a different chat than it carries.
+        text = str.__getitem__(value, slice(None)).strip()
         sign = ""
         if text[:1] in ("+", "-"):
             sign, text = text[0], text[1:]
@@ -694,12 +742,28 @@ def _parse_recipient_ids(raw) -> list[str]:
     silently dropped every id after a ``;``).  Recipients are
     people: a NEGATIVE id names a group room, and mirroring
     signals into a room leaks them to every member — refused.
-    Junk and duplicates drop out."""
+    Junk and duplicates drop out.  Bounded (tg5a): only a real
+    str/int config value parses — a junk object's ``__str__``
+    once invented recipients — and the scan/result are capped
+    (the sender mirrors to at most 8; a 5000-id env value once
+    made this quadratic in the duplicate check)."""
+    if isinstance(raw, str):
+        text = str.__getitem__(raw, slice(None))
+    elif isinstance(raw, int) and not isinstance(raw, bool):
+        text = str(int.__int__(raw))
+    else:
+        return []
     seen: list[str] = []
-    for chunk in re.split(r"[,;\s]+", str(raw or "")):
+    seen_set: set[str] = set()
+    for chunk in re.split(r"[,;\s]+", text[:65536],
+                          maxsplit=512):
         vid = _valid_tg_id(chunk)
-        if vid is not None and int(vid) > 0 and vid not in seen:
+        if vid is not None and int(vid) > 0 \
+                and vid not in seen_set:
             seen.append(vid)
+            seen_set.add(vid)
+            if len(seen) >= 64:
+                break
     return seen
 
 
@@ -756,17 +820,22 @@ def _msg_and_edited(update) -> tuple[dict, bool]:
     return {}, False
 
 
-def _norm_bot_username(value) -> str | None:
+def _norm_bot_username(value, *, strip_at: bool = True) -> str | None:
     """A configured bot username, canonical lowercase, else None.
 
     ``@Name`` and ``Name`` both name the bot; anything with
     whitespace, a second ``@`` or non-username characters is
     junk config and names nobody (suffixed commands then stay
     ignored rather than matching a spelling Telegram never
-    sends)."""
+    sends).  A command SUFFIX is judged with ``strip_at=False``:
+    the token was already split on its first ``@``, so a suffix
+    still carrying one (``/cmd@@BotName``) is a spelling
+    Telegram never sends, not this bot (tg5b)."""
     if not isinstance(value, str):
         return None
-    name = value.strip().removeprefix("@")
+    name = value.strip()
+    if strip_at:
+        name = name.removeprefix("@")
     if not name or not all(c.isascii() and (c.isalnum() or c == "_")
                            for c in name):
         return None
@@ -836,17 +905,20 @@ def _is_owner(update: dict, owner_chat_id: str | int | None,
         # from a group.
         return False
     # Positive chat id = the owner's 1:1 DM (only he can write
-    # there); an update NAMING a different sender is junk and
-    # refused, a sender-less DM update is the owner by chat.
-    # Legacy mode trusts the CHAT, so a chat.type that is present
-    # must say "private" — a group/supergroup/channel type with
-    # a DM-shaped id is a crafted update, not his DM.
+    # there) — but the sender must still NAME him exactly
+    # (tg5b): a missing/junk ``from`` canonicalizes to None, and
+    # accepting None let any sender shape Telegram never sends
+    # (absent, bool, float, non-ASCII digits, huge) pass the
+    # gate on the chat id alone.  Real DM updates always carry
+    # ``from.id``.  Legacy mode trusts the CHAT, so a chat.type
+    # that is present must say "private" — a group/supergroup/
+    # channel type with a DM-shaped id is a crafted update, not
+    # his DM.
     ctype = _chat_type(msg)
     if ctype is not None and ctype != "private":
         return False
-    sender = _sub_id(msg, "from")
     return _sub_id(msg, "chat") == chat \
-        and sender in (None, chat)
+        and _sub_id(msg, "from") == chat
 
 
 def is_owner_callback(update: dict, owner_chat_id: str | int | None,
@@ -935,11 +1007,17 @@ def reply_chat_for_command(name, chat_id, owner_chat_id,
     the asking chat; everything else goes to the owner's DM when
     his id is known (the router's routing, shared with ack/busy/
     callback paths so they cannot leak around it)."""
-    if name in _PUBLIC_COMMANDS:
-        return chat_id
     _chat, user, _source = effective_owner_gate(
         owner_chat_id, owner_user_id)
-    return user if user is not None else chat_id
+    asking = _valid_tg_id(chat_id)
+    if isinstance(name, str) and name in _PUBLIC_COMMANDS \
+            and asking is not None:
+        return asking
+    # Sensitive, junk-named, or junk-chat: the owner's DM when
+    # known, else the canonical asking chat (None when that is
+    # junk too) — never an unhashable-name raise, never the raw
+    # junk chat value handed to a sender (tg5b).
+    return user if user is not None else asking
 
 
 class CommandRouter:
@@ -1052,7 +1130,8 @@ class CommandRouter:
                 self.bot_username if self.bot_username is not None
                 else os.environ.get("GS_TELEGRAM_BOT_USERNAME"))
             if configured is None \
-                    or _norm_bot_username(suffix) != configured:
+                    or _norm_bot_username(suffix, strip_at=False) \
+                    != configured:
                 return None, None
         else:
             name = token

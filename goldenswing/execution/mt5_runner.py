@@ -26360,11 +26360,35 @@ class MT5Runner:
         layers.  One staging, one token, single-use — the second
         Confirm tap finds it consumed.  Tokens are 64-bit (the
         old 32-bit token was guessable-shaped and collided into
-        overwriting a live staging)."""
+        overwriting a live staging).
+
+        Only the actions confirm_pending can execute may stage
+        (tg5b: an unknown/junk action minted a live token whose
+        Confirm could only fail), and the duplicate-staging
+        dedupe is type-strict — ``False``/``0`` and
+        ``{"a": True}``/``{"a": 1}`` are different stagings,
+        not one token reused for the other."""
+        if action not in ("pause", "resume", "trim",
+                          "cancel_pending", "set"):
+            raise ValueError(
+                f"unknown confirm action: {str(action)[:32]!r}")
+
+        def _strict_eq(left, right) -> bool:
+            if type(left) is not type(right):
+                return False
+            if isinstance(left, dict):
+                return left.keys() == right.keys() and all(
+                    _strict_eq(left[k], right[k]) for k in left)
+            if isinstance(left, (list, tuple)):
+                return len(left) == len(right) and all(
+                    _strict_eq(a, b) for a, b in zip(left, right))
+            return left == right
+
         with _runner_lock(self, "_token_lock"):
             for existing, staged in self._confirm_tokens.items():
-                if staged.get("action") == action \
-                        and staged.get("arg") == arg:
+                if isinstance(staged, dict) \
+                        and staged.get("action") == action \
+                        and _strict_eq(staged.get("arg"), arg):
                     return existing
             token = secrets.token_hex(8)
             while token in self._confirm_tokens:
@@ -26389,11 +26413,20 @@ class MT5Runner:
     def _confirm_pending_locked(self, token: str,
                         stats: dict | None = None) -> tuple[bool, str]:
         """Execute a staged action (Confirm tap).  The token is
-        single-use: consumed whether the action succeeds or not."""
+        single-use: consumed whether the action succeeds or not.
+        A junk token/staging shape is expired/unknown, never a
+        raise into the poll loop (tg5b)."""
+        if not isinstance(token, str) or not token:
+            return False, ("confirmation expired — nothing acted. "
+                           "Send the command again.")
         with _runner_lock(self, "_token_lock"):
             staged = self._confirm_tokens.pop(token, None)
         if staged is None:
             return False, ("confirmation expired — nothing acted. "
+                           "Send the command again.")
+        if not isinstance(staged, dict) \
+                or not isinstance(staged.get("action"), str):
+            return False, ("unknown staged action — not acted. "
                            "Send the command again.")
         action, arg = staged["action"], staged.get("arg")
         try:
@@ -26423,6 +26456,8 @@ class MT5Runner:
         return ok, text
 
     def cancel_confirm(self, token: str) -> str:
+        if not isinstance(token, str) or not token:
+            return "nothing to cancel (confirmation already expired)"
         with _runner_lock(self, "_token_lock"):
             staged = self._confirm_tokens.pop(token, None)
         if staged is None:
@@ -36444,15 +36479,46 @@ class MT5Runner:
         except Exception:  # noqa: BLE001 - cache never breaks commands
             _log.debug("live-page cache clear failed", exc_info=True)
 
-    def _edit_live_page(self, chat_id, message_id, page) -> None:
-        """Edit a message to one already-built live page."""
+    @staticmethod
+    def _tg_delivered(res) -> bool:
+        """Did a Bot API call land?  ``ok:true`` yes; an explicit
+        error dict no — except "message is not modified", which
+        IS the desired end state.  A non-dict is a legacy fake's
+        unknown (the real transport always returns a dict)."""
+        if not isinstance(res, dict):
+            return True
+        if res.get("ok") is True:
+            return True
+        desc = res.get("description")
+        return isinstance(desc, str) \
+            and "message is not modified" in desc.lower()
+
+    def _edit_live_page(self, chat_id, message_id, page) -> bool:
+        """Edit a message to one already-built live page.
+
+        Returns whether the edit landed (tg5c: failures were
+        swallowed and the tap answered "refreshed" over a stale
+        page).  Invalid markup drops; the text still edits."""
+        from ..alerts.telegram import _markup_json
+        html = getattr(page, "html", None)
+        if _valid_tg_id(chat_id) is None \
+                or isinstance(message_id, bool) \
+                or not isinstance(message_id, int) \
+                or not 0 < message_id < 2 ** 63 \
+                or not isinstance(html, str) or not html \
+                or len(html) > 4096:
+            return False
         payload = {
             "chat_id": chat_id, "message_id": message_id,
-            "text": page.html, "parse_mode": "HTML",
+            "text": html, "parse_mode": "HTML",
         }
-        if page.reply_markup:
-            payload["reply_markup"] = json.dumps(page.reply_markup)
-        self._tg_api("editMessageText", payload)
+        markup = getattr(page, "reply_markup", None)
+        if markup:
+            serialized = _markup_json(markup)
+            if serialized is not None:
+                payload["reply_markup"] = serialized
+        return MT5Runner._tg_delivered(
+            self._tg_api("editMessageText", payload))
 
     def _edit_command_result(self, chat_id, message_id, result,
                              command=None, page=0,
@@ -36478,8 +36544,11 @@ class MT5Runner:
         from dataclasses import replace as _dc_replace
 
         from ..alerts.markup import render_messages
+        from ..alerts.telegram import _markup_json
         from .live_pages import build_live_pages
         markup = getattr(result, "reply_markup", None) or fallback_markup
+        if markup and _markup_json(markup) is None:
+            markup = None       # invalid grid drops, text still lands
         parts = render_messages(result.text or "")
         if len(parts) == 1:
             payload: dict = {
@@ -36487,9 +36556,16 @@ class MT5Runner:
                 "text": parts[0], "parse_mode": "HTML",
             }
             if markup:
-                payload["reply_markup"] = json.dumps(markup)
-            self._tg_api("editMessageText", payload)
-            return None
+                payload["reply_markup"] = _markup_json(markup)
+            if MT5Runner._tg_delivered(
+                    self._tg_api("editMessageText", payload)):
+                return None
+            # Edit refused (deleted message, 429, …): the owner
+            # still gets the content as a fresh message, and the
+            # answer says so instead of claiming a refresh.
+            self._reply_command(result, command=command,
+                                chat_id=chat_id)
+            return "sent as a new message (edit failed)"
         if command:
             try:
                 pages = build_live_pages(result.text or "",
@@ -36499,17 +36575,23 @@ class MT5Runner:
                 # failure falls back to the split send, never breaks
                 # the command path
                 self.journal.log_note(
-                    f"mt5: live pages failed: {exc}")
+                    f"mt5: live pages failed: {_safe_exc(exc)}")
                 pages = None
             if pages:
                 self._store_live_pages(command, pages)
                 # A page past the end (stale tap after the content
                 # shifted) lands on the hub, never on an arbitrary
-                # last section.
-                page = page if 0 <= page < len(pages) else 0
+                # last section.  Junk page shapes land there too.
+                if isinstance(page, bool) \
+                        or not isinstance(page, int) \
+                        or not 0 <= page < len(pages):
+                    page = 0
                 view = pages[page]
-                self._edit_live_page(chat_id, message_id, view)
-                return view.title
+                if self._edit_live_page(chat_id, message_id, view):
+                    return view.title
+                self._reply_command(result, command=command,
+                                    chat_id=chat_id)
+                return "sent as a new message (edit failed)"
         if markup is not getattr(result, "reply_markup", None):
             try:
                 result = _dc_replace(result, reply_markup=markup)
@@ -36596,7 +36678,7 @@ class MT5Runner:
                         sender, result, command=command,
                         chat_id=chat_id)
             except Exception as exc:  # noqa: BLE001 — reply failure surfaced as message
-                failure = f"command reply failed: {exc}"
+                failure = f"command reply failed: {_safe_exc(exc)}"
             if failure:
                 self.journal.log_note(f"mt5: {failure}")
                 self._send_failure_notice(sender, failure,
@@ -36648,7 +36730,7 @@ class MT5Runner:
                     # page-build failure falls back to the split
                     # send, never breaks the command path
                     self.journal.log_note(
-                        f"mt5: live pages failed: {exc}")
+                        f"mt5: live pages failed: {_safe_exc(exc)}")
                     pages = None
                 if pages:
                     self._store_live_pages(command, pages)
@@ -36667,14 +36749,26 @@ class MT5Runner:
     def _send_live_page(self, sender, page,
                         chat_id=None) -> str | None:
         """Send one live page (already exactly one rendered part)
-        via one sender; failure detail or None."""
+        via one sender; failure detail or None.
+
+        The sender re-renders plain text to HTML, so the page's
+        HTML is stripped back to plain first (tg5c: the hub once
+        shipped raw into HTML edits while section pages shipped
+        rendered into this re-render — literal tags either way).
+        Stripping real tags then unescaping restores literal
+        ``<b>`` content as text; the sender re-escapes it."""
+        import html as _html
+        raw = page.html if isinstance(
+            getattr(page, "html", None), str) else ""
+        plain = _html.unescape(re.sub(
+            r"</?(?:b|code|blockquote)(?:\s+expandable)?>", "", raw))
         if hasattr(sender, "send_text"):
             res = self._sender_call(
-                sender, "send_text", (page.html,),
+                sender, "send_text", (plain,),
                 {"silent": True,
                  "reply_markup": page.reply_markup}, chat_id)
         else:
-            res = sender.send(page.html)
+            res = sender.send(plain)
         detail = send_failure_detail(res)
         return f"message not delivered: {detail}" if detail else None
 
@@ -36710,7 +36804,7 @@ class MT5Runner:
                 'command failure notice send (owner not told the command failed)', exc)
 
     def _tg_api(self, method: str, payload: dict) -> dict:
-        """One Bot API call; returns the parsed JSON.
+        """One Bot API call; returns the parsed JSON dict.
 
         Transport: env token when configured, otherwise the telegram
         skill's tg-call CLI (vault-backed).  No token, no CLI, no
@@ -36718,11 +36812,28 @@ class MT5Runner:
         A transport failure returns an ok:false error dict, NEVER
         {}: the old {} made a dead poller indistinguishable from
         "no new commands" (lane-gs-pollfix).
+
+        tg5c hardening: junk method/payload/token shapes refuse
+        before any call (path injection), transport errors and
+        API descriptions are token-redacted + bounded (the token
+        rode request URLs into journals/alerts), a non-dict JSON
+        body is an error dict, and an explicit 429 on a
+        non-poll call retries ONCE honouring a sane retry_after
+        (<=5s; a huge wait is reported, never slept — it would
+        wedge the dispatch loop).  Ambiguous transport failures
+        never retry: the send may have landed.
         """
         import json as _json
         import subprocess as _sp
 
-        token = os.environ.get("GS_TELEGRAM_BOT_TOKEN")
+        if not isinstance(method, str) \
+                or not re.fullmatch(r"[A-Za-z]{1,64}", method) \
+                or not isinstance(payload, dict):
+            return {"ok": False, "error_code": "transport",
+                    "description": "invalid Bot API call shape — "
+                                   "refused, nothing sent"}
+        from ..alerts.telegram import _valid_token
+        token = _valid_token(os.environ.get("GS_TELEGRAM_BOT_TOKEN"))
         for cand in ("~/workspace/custom-connectors/custom.legacy-telegram/bin/tg-call",
                      "~/workspace/skills/telegram/bin/tg-call"):
             tg_call = os.path.expanduser(cand)
@@ -36733,36 +36844,74 @@ class MT5Runner:
         use_skill = not token and bool(tg_call)
         if not token and not use_skill:
             return {}
-        try:
-            if token:
-                import requests
-                url = f"https://api.telegram.org/bot{token}/{method}"
-                if method == "getUpdates":
-                    # The transport timeout must cover the
-                    # long-poll wait (command-latency lane): a
-                    # 25s getUpdates with a 10s requests timeout
-                    # would die as a transport failure on every
-                    # quiet poll — and three of those page the
-                    # owner.  The tg-call CLI path already
-                    # allows 40s.
-                    wait = payload.get("timeout", 0) or 0
-                    r = requests.get(url, params=payload,
-                                     timeout=float(wait) + 10.0)
-                else:
-                    r = requests.post(url, data=payload, timeout=10)
-                return r.json()
-            proc = _sp.run(
-                [tg_call, "--method", method,
-                 "--data", _json.dumps(payload)],
-                capture_output=True, text=True, timeout=40,
-                encoding="utf-8", errors="replace")
-            return _json.loads(proc.stdout or "{}")
-        except Exception as exc:  # noqa: BLE001 — transport failure surfaced as error dict
-            # Transport failure, surfaced as an error dict — never
-            # {} (see the docstring): a {} would read as success
-            # with no updates to a caller that only checks .get().
-            return {"ok": False, "error_code": "transport",
-                    "description": f"transport failure: {exc}"}
+
+        def _clean_body(body):
+            if not isinstance(body, dict):
+                return {"ok": False, "error_code": "transport",
+                        "description": "Bot API returned a "
+                                       "non-object body — "
+                                       "delivered-unconfirmed"}
+            desc = body.get("description")
+            if isinstance(desc, str):
+                body = dict(body)
+                body["description"] = _redact_text(
+                    " ".join(desc.split()))[:500]
+            elif desc is not None:
+                body = dict(body)
+                body["description"] = ""
+            return body
+
+        def _once():
+            try:
+                if token:
+                    import requests
+                    url = (f"https://api.telegram.org/"
+                           f"bot{token}/{method}")
+                    if method == "getUpdates":
+                        # The transport timeout must cover the
+                        # long-poll wait (command-latency lane).
+                        wait = payload.get("timeout", 0)
+                        if isinstance(wait, bool) or not isinstance(
+                                wait, (int, float)) \
+                                or not math.isfinite(wait):
+                            wait = 0
+                        wait = max(0.0, min(60.0, float(wait)))
+                        r = requests.get(url, params=payload,
+                                         timeout=wait + 10.0)
+                    else:
+                        r = requests.post(url, data=payload,
+                                          timeout=10)
+                    return _clean_body(r.json())
+                proc = _sp.run(
+                    [tg_call, "--method", method,
+                     "--data", _json.dumps(payload)],
+                    capture_output=True, text=True, timeout=40,
+                    encoding="utf-8", errors="replace")
+                return _clean_body(_json.loads(proc.stdout or "{}"))
+            except Exception as exc:  # noqa: BLE001 — surfaced, redacted
+                return {"ok": False, "error_code": "transport",
+                        "description": "transport failure: "
+                                       f"{_safe_exc(exc)}"}
+
+        res = _once()
+        if method != "getUpdates" and isinstance(res, dict) \
+                and res.get("ok") is not True:
+            code = res.get("error_code")
+            if isinstance(code, str) and code.strip().isdigit():
+                code = int(code.strip())
+            if code == 429:
+                params = res.get("parameters")
+                wait = params.get("retry_after") \
+                    if isinstance(params, dict) else None
+                if isinstance(wait, (int, float)) \
+                        and not isinstance(wait, bool) \
+                        and math.isfinite(wait) \
+                        and 0 <= wait <= 5:
+                    # Explicit 429 = not delivered; one retry
+                    # cannot duplicate the send/edit.
+                    time.sleep(float(wait))
+                    res = _once()
+        return res
 
     def _telegram_available(self) -> bool:
         """Can we call the Telegram Bot API at all?
@@ -36785,7 +36934,8 @@ class MT5Runner:
                 getattr(s, "mode", "live") != "outbox"
                 for s in self.senders):
             return True
-        if os.environ.get("GS_TELEGRAM_BOT_TOKEN"):
+        from ..alerts.telegram import _valid_token
+        if _valid_token(os.environ.get("GS_TELEGRAM_BOT_TOKEN")):
             return True
         for cand in (("~/workspace/custom-connectors/"
                       "custom.legacy-telegram/bin/tg-call"),
@@ -36798,23 +36948,33 @@ class MT5Runner:
         """Plain-words poll failure from a getUpdates response, or
         None when the poll succeeded.
 
+        Success is strict (tg5c): ``ok:true`` with a LIST result,
+        or the legacy proxy shape (no ``ok`` key, list result).
+        ``ok:true`` with a junk result, ``ok:1`` and friends once
+        read as success — resetting the failure streak and
+        masking a dead poller as "no new commands".
         A 409 Conflict is named for what it is: another process is
         polling this bot, so Telegram hands OUR updates to it and
-        this engine receives nothing — the prime suspect when
-        commands go dead while sends (forecasts, pings) still work.
+        this engine receives nothing.
         """
         if not isinstance(res, dict):
             return (f"unexpected Bot API response: "
                     f"{type(res).__name__}")
-        if res.get("ok") is True:
+        if res.get("ok") is True \
+                and isinstance(res.get("result"), list):
             return None
-        if "result" in res and res.get("ok") is not False:
-            # Success-shaped payload (a result list, no error) —
-            # Telegram always sends ok:true, but a proxy/fake may
-            # strip it; the result is what the poller reads.
+        if "ok" not in res \
+                and isinstance(res.get("result"), list):
             return None
         code = res.get("error_code")
-        desc = res.get("description") or ""
+        if isinstance(code, str) and code.strip().isdigit():
+            code = int(code.strip())
+        if isinstance(code, bool) or not isinstance(
+                code, (int, str)):
+            code = None
+        raw_desc = res.get("description")
+        desc = _redact_text(" ".join(raw_desc.split()))[:300] \
+            if isinstance(raw_desc, str) else ""
         if code == 409:
             return ("Telegram 409 Conflict — another process is "
                     "polling this bot (getUpdates is owned by "
@@ -36826,6 +36986,9 @@ class MT5Runner:
             return "empty response from the Bot API transport"
         if code is not None:
             return f"Bot API error {code}: {desc}"
+        if res.get("ok") is True or "result" in res:
+            return ("malformed Bot API success shape (result is "
+                    "not a list) — poll treated as failed")
         return desc or "unknown Bot API error"
 
     def _record_poll_failure(self, err: str) -> None:
@@ -37434,7 +37597,8 @@ class MT5Runner:
                 if getattr(router, "bot_username", None) is not None
                 else os.environ.get("GS_TELEGRAM_BOT_USERNAME"))
             if configured is None \
-                    or _norm_bot_username(suffix) != configured:
+                    or _norm_bot_username(suffix, strip_at=False) \
+                    != configured:
                 return None
         else:
             name = token
@@ -37636,8 +37800,8 @@ class MT5Runner:
                 # exception with the owner hearing silence.
                 try:
                     self.journal.log_note(
-                        f"mt5: command reply failed for "
-                        f"{command}: {type(exc).__name__}: {exc}")
+                        "mt5: command reply failed for "
+                        f"{command}: {_safe_exc(exc)}")
                 except Exception:  # noqa: BLE001 - never breaks
                     _log.debug("reply-failure note failed",
                                exc_info=True)
@@ -37657,7 +37821,7 @@ class MT5Runner:
             # spawn failure must answer, never eat the command.
             try:
                 self.journal.log_note(
-                    f"mt5: command worker failed to start: {exc}")
+                    f"mt5: command worker failed to start: {_safe_exc(exc)}")
             except Exception:  # noqa: BLE001
                 _log.debug("worker-start note failed",
                            exc_info=True)
@@ -37700,14 +37864,14 @@ class MT5Runner:
                     n_pending=len(
                         getattr(ctx, "pending_orders", []) or []))
                 text = ack_text(command, state)
-                if chat_id is not None:
-                    self._tg_api("sendMessage", {
-                        "chat_id": chat_id, "text": text})
+                if chat_id is not None and MT5Runner._tg_delivered(
+                        self._tg_api("sendMessage", {
+                            "chat_id": chat_id, "text": text})):
                     acked[0] = True
             except Exception as exc:  # noqa: BLE001 - ack never breaks
                 try:
                     self.journal.log_note(
-                        f"mt5: command ack failed: {exc}")
+                        f"mt5: command ack failed: {_safe_exc(exc)}")
                 except Exception:  # noqa: BLE001 - reporting never breaks
                     _log.debug("command ack failure note failed",
                                exc_info=True)
@@ -37813,10 +37977,24 @@ class MT5Runner:
         """
         if not self.cfg.poll_commands:
             return
+        # Mutated poll state recovers (tg5c): a junk _tg_offset /
+        # _last_poll / interval once crashed every poll on the
+        # same batch forever (poison wedge).
+        from ..alerts.commands import valid_update_offset
+        self._tg_offset = valid_update_offset(
+            getattr(self, "_tg_offset", 0))
         now = time.monotonic()
-        if (not long_poll
-                and now - self._last_poll
-                < self.cfg.poll_interval_seconds):
+        last_poll = getattr(self, "_last_poll", 0.0)
+        if isinstance(last_poll, bool) or not isinstance(
+                last_poll, (int, float)) \
+                or not math.isfinite(last_poll):
+            last_poll = 0.0
+        interval = getattr(self.cfg, "poll_interval_seconds", 0)
+        if isinstance(interval, bool) or not isinstance(
+                interval, (int, float)) \
+                or not math.isfinite(interval) or interval < 0:
+            interval = 0
+        if not long_poll and now - last_poll < interval:
             return
         self._last_poll = now
         if not self._telegram_available():
@@ -37842,7 +38020,8 @@ class MT5Runner:
                  "timeout": 25 if long_poll else 0})
         except Exception as exc:  # noqa: BLE001 — poll transport failure surfaced as error dict
             res = {"ok": False, "error_code": "transport",
-                   "description": f"transport failure: {exc}"}
+                   "description": "transport failure: "
+                                  f"{_safe_exc(exc)}"}
         err = self._tg_poll_error(res)
         if err is not None:
             self._record_poll_failure(err)
@@ -37905,7 +38084,7 @@ class MT5Runner:
                     # tap never kills the poll loop / later updates
                     try:
                         self.journal.log_note(
-                            f"mt5: callback tap failed: {exc}")
+                            f"mt5: callback tap failed: {_safe_exc(exc)}")
                     except Exception:  # noqa: BLE001
                         _log.debug("callback failure note failed",
                                    exc_info=True)
@@ -37914,7 +38093,8 @@ class MT5Runner:
                 self._dispatch_command_with_ack(upd, ctx, router)
             except Exception as exc:  # noqa: BLE001 — command dispatch logs and continues
                 self.journal.log_note(
-                    f"mt5: command dispatch failed: {exc}")
+                    "mt5: command dispatch failed: "
+                    f"{_safe_exc(exc)}")
                 continue
         # No trailing getUpdates "confirm" here either (see the drain
         # branch above): the offset is client-side state, and the
@@ -38075,17 +38255,22 @@ class MT5Runner:
             return None
 
         def _deliver_text(text, markup=None):
+            from ..alerts.telegram import _markup_json
+            serialized = _markup_json(markup) if markup else None
             if in_dm and message_id is not None:
                 payload = {"chat_id": chat_id,
                            "message_id": message_id, "text": text}
-                if markup:
-                    payload["reply_markup"] = _json.dumps(markup)
-                self._tg_api("editMessageText", payload)
-            elif target is not None:
+                if serialized is not None:
+                    payload["reply_markup"] = serialized
+                return MT5Runner._tg_delivered(
+                    self._tg_api("editMessageText", payload))
+            if target is not None:
                 payload = {"chat_id": target, "text": text}
-                if markup:
-                    payload["reply_markup"] = _json.dumps(markup)
-                self._tg_api("sendMessage", payload)
+                if serialized is not None:
+                    payload["reply_markup"] = serialized
+                return MT5Runner._tg_delivered(
+                    self._tg_api("sendMessage", payload))
+            return False
 
         try:
             if action in ("pause", "resume", "trim",
@@ -38099,13 +38284,18 @@ class MT5Runner:
                           "cancel_pending":
                               "❌ Cancel ALL pending orders"}
                 token = self.request_confirm(action)
-                self._tg_api("sendMessage", {
-                    "chat_id": target,
-                    "text": f"{labels[action]} — tap Confirm to act, "
-                            f"Cancel to abort.",
-                    "reply_markup": _json.dumps(
-                        mt5_confirm_keyboard(token))})
-                _answer(f"Confirm to {action}…")
+                sent = MT5Runner._tg_delivered(self._tg_api(
+                    "sendMessage", {
+                        "chat_id": target,
+                        "text": f"{labels[action]} — tap Confirm "
+                                f"to act, Cancel to abort.",
+                        "reply_markup": _json.dumps(
+                            mt5_confirm_keyboard(token))}))
+                # Never claim a confirmation is waiting when the
+                # staging message never landed (tg5c).
+                _answer(f"Confirm to {action}…" if sent else
+                        "could not send confirmation — "
+                        "tap again to retry")
                 return
             if action == "confirm":
                 ok, text = self.confirm_pending(
@@ -38204,18 +38394,25 @@ class MT5Runner:
                 if pages:
                     page = page if 0 <= page < len(pages) else 0
                     view = pages[page]
+                    landed = False
                     if in_dm and message_id is not None:
-                        self._edit_live_page(
+                        landed = self._edit_live_page(
                             chat_id, message_id, view)
                     elif target is not None:
+                        from ..alerts.telegram import _markup_json
                         payload = {"chat_id": target,
                                    "text": view.html,
                                    "parse_mode": "HTML"}
-                        if view.reply_markup:
-                            payload["reply_markup"] = _json.dumps(
-                                view.reply_markup)
-                        self._tg_api("sendMessage", payload)
-                    _answer(view.title or "refreshed")
+                        serialized = _markup_json(
+                            view.reply_markup) \
+                            if view.reply_markup else None
+                        if serialized is not None:
+                            payload["reply_markup"] = serialized
+                        landed = MT5Runner._tg_delivered(self._tg_api(
+                            "sendMessage", payload))
+                    _answer((view.title or "refreshed") if landed
+                            else "could not update — "
+                                 "send the command again")
                     return
                 if "/" + parts[0] in _WRITE_COMMANDS:
                     _answer("page expired — send the command again "
