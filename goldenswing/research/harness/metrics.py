@@ -131,7 +131,10 @@ def compute_relative_degradation(reference_exp: float,
 
     0.0 = no drop; 1.0 = expectancy fully gone; >1 = went negative.
     A non-positive reference has nothing to degrade from: returns
-    0.0 when later is no worse, 1.0 when it is.
+    1.0 (fully degraded / no edge), never 0.0 — the old shape
+    read a losing reference with a lucky tail as zero
+    degradation and the OOS gate passed it (bt5b).  Callers gate
+    on the reference itself being positive.
     """
     ref, later = finite_number(reference_exp), finite_number(later_exp)
     if ref is None or later is None:
@@ -139,7 +142,7 @@ def compute_relative_degradation(reference_exp: float,
             f"degradation inputs must be finite exact, got "
             f"{reference_exp!r} -> {later_exp!r}")
     if ref <= 0:
-        return 0.0 if later >= ref else 1.0
+        return 1.0
     out = (ref - later) / ref
     if not math.isfinite(out):
         raise ValueError("degradation overflowed to non-finite")

@@ -19,16 +19,20 @@ from goldenswing.live.multitf import PAPER_START_BALANCE_12, TimeframeConfig
 PRESET = TimeframeConfig("D1", "H4", "H1", swing_n=1)
 
 
-def _df(rows, start="2026-01-01"):
-    idx = pd.date_range(start, periods=len(rows), freq="h", tz="UTC")
+def _df(rows, start="2026-03-01", freq="h"):
+    idx = pd.date_range(start, periods=len(rows), freq=freq, tz="UTC")
     return pd.DataFrame(rows, columns=["open", "high", "low", "close"],
                         index=idx)
 
 
 # ------------------------------------------------------- synthetic series
 # One trigger frame: long pattern -> target exit -> flat -> short
-# pattern -> target exit -> flat.  Bias/zone frames carry the HTF
-# structure on the same hourly clock (separate frames, same index).
+# pattern -> target exit -> flat.  True spacing (bt5): the D1 bias
+# and H4 zone frames carry their structure on their own clocks,
+# starting before the trigger window so the bull/support patterns
+# are closed history by the long signal; a 19-day flat stretch on
+# the trigger between the trades lets the D1 bear pattern form in
+# real time before the short (19*24h preserves the session clock).
 def trigger_frame():
     flat_a = [(98.5, 100, 98, 99.5)] * 25
     long_pat = [
@@ -52,9 +56,10 @@ def trigger_frame():
     ]
     entry_short = [(97, 98, 79, 80)]
     flat_c = [(82.5, 84, 82, 83.5)] * 5
-    rows = flat_a + long_pat + entry_long + flat_b + short_pat \
-        + entry_short + flat_c
-    assert len(rows) == 72
+    rows = flat_a + long_pat + entry_long + flat_b \
+        + [(117.5, 119, 117, 118.5)] * (19 * 24) \
+        + short_pat + entry_short + flat_c
+    assert len(rows) == 72 + 19 * 24
     return _df(rows)
 
 
@@ -71,7 +76,9 @@ def bias_frame():
             (90, 95, 85, 90), (95, 100, 90, 95), (85, 90, 80, 85)]
     rows = flat * 25 + bull + flat * 15 + bear + flat * 10
     assert len(rows) == 72
-    return _df(rows)
+    # Daily bars: 36 bars of history (flat + bull) close before
+    # the trigger window opens 2026-03-01.
+    return _df(rows, start="2026-01-24", freq="D")
 
 
 def zone_frame():
@@ -98,7 +105,9 @@ def zone_frame():
                   (92, 97, 87, 92), (94, 99, 89, 94)]
     rows = flat * 28 + support + flat * 15 + resistance + flat_tail * 7
     assert len(rows) == 72
-    return _df(rows)
+    # H4 bars: the support pattern (39 bars) closes by the long
+    # signal at trigger +39h.
+    return _df(rows, start="2026-02-24 04:00", freq="4h")
 
 
 def frames():
@@ -149,7 +158,8 @@ def test_r_accounting_on_known_outcome():
         long["r_net"])
     assert res["by_direction"]["short"]["total_R"] == pytest.approx(
         short["r_net"])
-    # sessions from the UTC clock: +39h = 15:00 Overlap, +65h = 17:00 NY
+    # sessions from the UTC clock: long +39h = 15:00 Overlap;
+    # short +521h (19 flat days later) = 17:00 NY
     assert long["session"] == "Overlap"
     assert short["session"] == "NY"
 
@@ -198,8 +208,8 @@ def test_build_frames_refuses_finer_tf():
     out = build_tf_frames({"H1": h1}, TimeframeConfig("D1", "H4", "H1",
                                                        swing_n=1))
     assert set(out) == {"H1", "D1", "H4"}
-    assert len(out["H4"]) == 18  # 72 H1 bars -> 18 H4 bars
-    assert len(out["D1"]) == 3
+    assert len(out["H4"]) == 132  # 528 H1 bars -> 132 H4 bars
+    assert len(out["D1"]) == 22
 
 
 def test_report_mentions_feasible_subset_and_honesty():

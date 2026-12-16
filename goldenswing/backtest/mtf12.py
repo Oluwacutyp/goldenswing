@@ -73,6 +73,63 @@ _RESAMPLE_RULE: dict[str, str] = {
 TIME_STOP_BARS = 72          # trigger-TF bars, harness parity
 WINDOW = 300                 # rolling window per TF passed to evaluate
 
+#: Epsilon-risk floor: below one cent / 1e-5 of price a stop is
+#: floating dust (cost/risk booked -4.5e8 R).  Friction parity
+#: with the harness: round-trip cost may not exceed the risk.
+MIN_RISK_ABS = 0.01
+MIN_RISK_REL = 1e-5
+#: A POI band wider than a quarter of price is not a zone — the
+#: gap-out-of-POI check would pass any fill.
+MAX_BAND_REL = 0.25
+#: R multiples beyond this are forged rows, never aggregates.
+MAX_R = 1e6
+
+
+def _spacing_ok(frame, tf: str) -> bool:
+    """Median bar spacing matches the TF label (gaps/weekends
+    allowed, finer prints are not): an H1 frame of 1-minute bars
+    or a D1 frame of 15-minute bars is a mislabelled clock, and
+    every causal slice/hold computed from the label lies."""
+    if tf not in TF_MINUTES or not isinstance(frame, pd.DataFrame) \
+            or len(frame) < 2 \
+            or not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.isna().any() \
+            or not frame.index.is_monotonic_increasing \
+            or frame.index.has_duplicates:
+        return False
+    diffs = frame.index.to_series().diff().dropna()
+    label = TF_MINUTES[tf]
+    median_min = diffs.median().total_seconds() / 60.0
+    min_min = diffs.min().total_seconds() / 60.0
+    return 0.9 * label <= median_min <= 1.1 * label \
+        and min_min >= 0.9 * label
+
+
+def _geometry_ok(frame) -> bool:
+    """Every bar geometrically possible (finite positive OHLC,
+    body inside [low, high]) — an inverted bar minted fills."""
+    arrs = _frame_arrays(frame)
+    return arrs is not None and bool(arrs[4].all())
+
+
+def _check_tf_frame(tf: str, frame) -> None:
+    if not isinstance(frame, pd.DataFrame) or not len(frame) \
+            or not isinstance(frame.index, pd.DatetimeIndex):
+        raise ValueError(f"{tf} frame needs bars on a DatetimeIndex")
+    if not _spacing_ok(frame, tf):
+        raise ValueError(
+            f"{tf} frame spacing does not match its timeframe label")
+    if not _geometry_ok(frame):
+        raise ValueError(f"{tf} frame has impossible-geometry bars")
+
+
+def _check_tz(frames: dict) -> None:
+    tzs = {str(f.index.tz) for f in frames.values()
+           if isinstance(f, pd.DataFrame) and len(f)
+           and isinstance(f.index, pd.DatetimeIndex)}
+    if len(tzs) > 1:
+        raise ValueError(f"frames mix timezones: {sorted(tzs)}")
+
 
 # ---------------------------------------------------------------- helpers
 def session_of(ts: pd.Timestamp) -> str:
@@ -224,10 +281,20 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     step = _frame_duration(clock)
     if step is None or len(clock) < 2:
         return clock.iloc[0:0].copy()
-    if TF_MINUTES[tf] < step.total_seconds() / 60.0 - 1e-9:
+    step_min = step.total_seconds() / 60.0
+    if TF_MINUTES[tf] < step_min - 1e-9:
         raise ValueError(
             f"cannot resample {step} bars down to {tf}: finer bars "
             f"cannot be reconstructed from coarser ones")
+    if TF_MINUTES[tf] % step_min > 1e-9:
+        raise ValueError(
+            f"cannot resample {step} bars to {tf}: source step "
+            f"does not divide the target timeframe")
+    if step_min < 1440.0:
+        epoch_s = clock.index.asi8 // 1_000_000_000
+        if (epoch_s % int(step.total_seconds()) != 0).any():
+            raise ValueError(
+                "resample source bars are off the timeframe grid")
     # Corrupt bar = absent before aggregation, so an inf high
     # cannot become the HTF high.
     df = _clean_resample_source(df)
@@ -248,6 +315,16 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     if has_volume:
         out.loc[resampled["volume"].count() == 0, "volume"] = float("nan")
     out = out.dropna(subset=["open", "high", "low", "close"])
+    # Partial buckets are dropped: a bucket built from a minority
+    # of its bars (1 of 4 M15 bars dressed as an H1 bar, a Sunday
+    # stub dressed as D1) is not that timeframe's bar.  A majority
+    # bucket is honest (gold H4 buckets routinely miss the 21:00
+    # break bar; D1 buckets carry 23 of 24 hours).
+    expected = TF_MINUTES[tf] / step_min
+    if expected > 1:
+        counts = resampled["open"].count()
+        keep = counts >= math.ceil(expected / 2)
+        out = out[keep.reindex(out.index, fill_value=False)]
     # A bucket whose surviving bars are geometrically impossible
     # (e.g. open from one bar, close outside the range) is absent.
     arrs = _frame_arrays(out)
@@ -265,21 +342,35 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
     a preset needing a FINER frame than supplied raises ValueError.
     Veto TFs (``preset.veto_tf`` / ``preset.veto_tf2``) are
     best-effort: if no finer frame exists to resample from, the veto
-    TF is left missing and the engine treats it as fail-open (no
-    veto), never an error.
-    """
+    TF is left missing and the run labels the veto OFF (never an
+    error, never a false ON).  Junk frames/presets, mislabelled
+    spacing, impossible geometry and mixed timezones are named
+    refusals — they used to crash with AttributeError or slice
+    future bars as HTF context."""
+    if not isinstance(frames, dict) or not frames:
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "frames must be a dict of TF frames")
+    needed = [getattr(preset, a, None)
+              for a in ("bias_tf", "zone_tf", "trigger_tf")]
+    veto_tfs = [getattr(preset, a, None)
+                for a in ("veto_tf", "veto_tf2")]
+    if any(tf not in TF_MINUTES for tf in needed) \
+            or any(tf is not None and tf not in TF_MINUTES
+                   for tf in veto_tfs):
+        raise ValueError("preset names an unknown timeframe")
     have = {}
-    for tf, frame in (frames or {}).items():
+    for tf, frame in frames.items():
+        if tf not in TF_MINUTES:
+            raise ValueError(f"unknown timeframe frame {tf!r}")
+        _check_tf_frame(tf, frame)
         marked = frame.copy()
         marked.attrs.setdefault("stamp", "open")
         have[tf] = marked
-    for tf in (preset.bias_tf, preset.zone_tf, preset.trigger_tf):
+    _check_tz(have)
+    for tf in needed:
         if tf in have:
             continue
-        if tf not in TF_MINUTES:
-            raise ValueError(f"preset needs unknown TF {tf!r}")
-        finer = [t for t in have
-                 if t in TF_MINUTES and TF_MINUTES[t] < TF_MINUTES[tf]]
+        finer = [t for t in have if TF_MINUTES[t] < TF_MINUTES[tf]]
         if not finer:
             raise ValueError(
                 f"preset needs {tf} bars (or finer) but only "
@@ -287,14 +378,14 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
                 f"reconstructed from coarser ones")
         src = min(finer, key=lambda t: TF_MINUTES[t])
         have[tf] = resample_bars(have[src], tf)
-    for tf in (getattr(preset, "veto_tf", None),
-               getattr(preset, "veto_tf2", None)):
+        if not len(have[tf]):
+            raise ValueError(f"resampling {src} to {tf} left no bars")
+    for tf in veto_tfs:
         if not tf or tf in have:
             continue
-        finer = [t for t in have
-                 if t in TF_MINUTES and TF_MINUTES[t] < TF_MINUTES[tf]]
+        finer = [t for t in have if TF_MINUTES[t] < TF_MINUTES[tf]]
         if not finer:
-            continue  # veto unavailable -> fail-open, not an error
+            continue  # veto unavailable -> labelled OFF, not an error
         src = min(finer, key=lambda t: TF_MINUTES[t])
         have[tf] = resample_bars(have[src], tf)
     return have
@@ -308,18 +399,18 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
     rs = []
     for t in trades or []:
         r = _fin(t.get("r_net")) if isinstance(t, dict) else None
-        if r is not None:
-            rs.append(r)
+        if r is not None and abs(r) <= MAX_R:
+            rs.append(r)       # beyond MAX_R: forged, sums overflow
     if not rs:
         return {"total_trades": 0, "wins": 0, "win_rate": 0.0,
                 "total_R": 0.0, "avg_R": 0.0, "max_drawdown_R": 0.0,
                 "profit_factor": 0.0, "dollar_pnl": 0.0}
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r <= 0]
-    if losses and sum(losses) != 0:
-        pf = sum(wins) / abs(sum(losses))
+    if losses and math.fsum(losses) != 0:
+        pf = math.fsum(wins) / abs(math.fsum(losses))
     elif wins:
-        pf = float("inf")
+        pf = float("inf")      # no negative trade: honest infinity
     else:
         pf = 0.0
     # max drawdown on the cumulative-R curve (peak-to-trough, in R)
@@ -329,12 +420,16 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
         peak = max(peak, cum)
         max_dd = max(max_dd, peak - cum)
     risk_f = _fin(risk_money)
+    total = math.fsum(rs)
+    dollar = total * risk_f if risk_f is not None \
+        and 0 <= risk_f <= 1e12 else 0.0
+    if not math.isfinite(dollar):
+        dollar = 0.0
     return {"total_trades": len(rs), "wins": len(wins),
             "win_rate": 100.0 * len(wins) / len(rs),
-            "total_R": float(sum(rs)), "avg_R": float(sum(rs) / len(rs)),
+            "total_R": float(total), "avg_R": float(total / len(rs)),
             "max_drawdown_R": float(max_dd), "profit_factor": float(pf),
-            "dollar_pnl": float(sum(rs) * risk_f)
-            if risk_f is not None and risk_f >= 0 else 0.0}
+            "dollar_pnl": float(dollar)}
 
 
 def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
@@ -356,29 +451,51 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
     The result carries ``veto_blocked`` (signals killed by the hard
     veto) and ``veto_enabled``.
     """
-    missing = [tf for tf in (preset.bias_tf, preset.zone_tf,
-                             preset.trigger_tf) if tf not in df_by_tf]
+    if not isinstance(enable_veto, bool):
+        raise ValueError("enable_veto must be a bool")  # noqa: TRY004
+    if not isinstance(df_by_tf, dict):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "frames must be a dict of TF frames")
+    needed = [getattr(preset, a, None)
+              for a in ("bias_tf", "zone_tf", "trigger_tf")]
+    veto_tfs = [getattr(preset, a, None)
+                for a in ("veto_tf", "veto_tf2")]
+    if any(tf not in TF_MINUTES for tf in needed) \
+            or any(tf is not None and tf not in TF_MINUTES
+                   for tf in veto_tfs):
+        raise ValueError("preset names an unknown timeframe")
+    missing = [tf for tf in needed if tf not in df_by_tf]
     if missing:
         raise ValueError(f"missing frames for TFs {missing}; call "
                          f"build_tf_frames first")
+    # Spacing/geometry/tz are validated against the TF labels:
+    # mislabelled or mixed-tz frames sliced future bars as HTF
+    # context, and an inverted signal bar still traded.
+    for tf in dict.fromkeys(needed):
+        _check_tf_frame(tf, df_by_tf[tf])
     trigger = df_by_tf[preset.trigger_tf].sort_index()
     zone = df_by_tf[preset.zone_tf].sort_index()
     bias_df = df_by_tf[preset.bias_tf].sort_index()
-    for name, frame in (("trigger", trigger), ("zone", zone),
-                        ("bias", bias_df)):
-        if not isinstance(frame.index, pd.DatetimeIndex):
-            raise ValueError(f"{name} frame needs a DatetimeIndex "
-                             f"(got {type(frame.index).__name__})")
-    # veto frames, sorted once (not per bar)
+    # veto frames, sorted once (not per bar); a supplied veto
+    # frame is validated like any other, a missing one labels
+    # the veto OFF below — never a false ON.
     veto_dfs: dict[str, pd.DataFrame] = {}
-    for vtf in (getattr(preset, "veto_tf", None),
-                getattr(preset, "veto_tf2", None)):
+    for vtf in veto_tfs:
         if vtf and vtf in df_by_tf:
+            _check_tf_frame(vtf, df_by_tf[vtf])
             veto_dfs[vtf] = df_by_tf[vtf].sort_index()
+    _check_tz({preset.trigger_tf: trigger, preset.zone_tf: zone,
+               preset.bias_tf: bias_df, **veto_dfs})
+    veto_available = bool(veto_tfs) and all(
+        tf is None or tf in veto_dfs for tf in veto_tfs) and any(
+        tf is not None for tf in veto_tfs)
+    veto_on = enable_veto and veto_available
 
     n = len(trigger)
-    if n < 2:
-        raise ValueError("trigger frame too short")
+    if n < 32:
+        # Warmup is 30 bars and entry needs bar i+1: a shorter
+        # trigger evaluates nothing and must not report a book.
+        raise ValueError("trigger frame too short to evaluate")
 
     bal, rp = _pos(start_balance), _pos(risk_pct)
     cost_f, slip_f = _fin(cost_per_oz), _fin(slippage_per_oz)
@@ -418,8 +535,13 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         for vtf, vdf in veto_dfs.items():
             vpos = _closed_pos(vdf, decision, veto_durs.get(vtf))
             eval_frames[vtf] = vdf.iloc[max(0, vpos - WINDOW):vpos]
-        res = evaluate(eval_frames, preset, enable_veto=enable_veto)
+        res = evaluate(eval_frames, preset, enable_veto=veto_on)
         evaluated += 1
+        if not isinstance(res, dict) \
+                or not isinstance(res.get("signal"), bool):
+            skipped_bad_stop += 1
+            i += 1
+            continue
         if not res["signal"]:
             if res.get("reason") == "hard_veto":
                 veto_blocked += 1
@@ -427,9 +549,14 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
             continue
         # enter at the NEXT bar's open, only if still inside the POI band
         fill = _pos(opens[i + 1]) if valid[i + 1] else None
-        band = res.get("zone") or {}
+        band = res.get("zone") if isinstance(
+            res.get("zone"), dict) else {}
         band_lo, band_hi = _pos(band.get("bottom")), _pos(band.get("top"))
+        band_level = _pos(band.get("level"))
         if fill is None or band_lo is None or band_hi is None \
+                or band_level is None or band_lo > band_hi \
+                or not band_lo <= band_level <= band_hi \
+                or band_hi - band_lo > MAX_BAND_REL * fill \
                 or not (band_lo <= fill <= band_hi):
             skipped_gap += 1
             i += 1
@@ -442,14 +569,25 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
             continue
         d = int(d)
         risk = (fill - stop) * d
-        if not math.isfinite(risk) or risk <= 0:
+        if not math.isfinite(risk) \
+                or risk < max(MIN_RISK_ABS, fill * MIN_RISK_REL,
+                              cost_f + slip_f) \
+                or risk > fill:
+            # Epsilon stop / friction eats the risk: unmeasured.
             skipped_bad_stop += 1
             i += 1
             continue
         # target: evaluate()'s pool target, with the 2R floor
-        # re-measured from the actual fill (harness rule).
+        # re-measured from the actual fill (harness rule).  A pool
+        # BEHIND the fill means price already ran to target: the
+        # setup is spent, never re-armed with a fresh 2R target.
         pool = _pos(res.get("target"))
-        if pool is not None and (pool - fill) * d >= 2.0 * risk:
+        if pool is None or (pool - fill) * d <= 0 \
+                or (pool - fill) * d > fill:
+            skipped_bad_stop += 1
+            i += 1
+            continue
+        if (pool - fill) * d >= 2.0 * risk:
             target = pool
         else:
             target = fill + d * 2.0 * risk
@@ -510,13 +648,16 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
             or res.get("bias") == 0 else 0,
             "amd_phase": "unknown",
             "hold_bars": int(exit_idx - i),
-            "zone_level": _fin(band.get("level")) or 0.0,
-            "trigger": res["trigger"],
+            "zone_level": float(band_level),
+            "trigger": res.get("trigger")
+            if isinstance(res.get("trigger"), str) else None,
         })
         # resume at the exit bar: the next signal enters at exit+1,
         # so positions can never overlap.
         i = exit_idx
 
+    if evaluated == 0:
+        raise ValueError("no trigger bars evaluated")
     feasible = [t for t in trades if t["oanda_1unit_feasible"]]
     by_session = {}
     for key in ("Asia", "London", "Overlap", "NY"):
@@ -553,7 +694,8 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
         "skipped_gap_out_of_poi": skipped_gap,
         "skipped_bad_stop": skipped_bad_stop,
         "veto_blocked": veto_blocked,
-        "veto_enabled": bool(enable_veto),
+        "veto_enabled": veto_on,
+        "veto_available": veto_available,
         "trades": trades,
         "summary": _summarize(trades, risk_money),
         "feasible_1unit": _summarize(feasible, risk_money),
@@ -565,7 +707,35 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
 
 
 # ------------------------------------------------------------------ report
+def _check_summary(s) -> None:
+    """A summary slice that can be printed honestly: typed counts,
+    finite R (PF inf is the one honest infinity), win_rate in
+    [0, 100], avg = total/trades.  NaN/inf slices used to print
+    as results."""
+    if not isinstance(s, dict):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "report summary is not a summary")
+    n = s.get("total_trades")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        raise ValueError("report summary trades forged")
+    for key in ("win_rate", "total_R", "avg_R", "max_drawdown_R",
+                "dollar_pnl"):
+        if _fin(s.get(key)) is None:
+            raise ValueError(f"report summary {key} is not finite")
+    pf = s.get("profit_factor")
+    if _fin(pf) is None and pf != float("inf"):
+        raise ValueError("report summary profit_factor forged")
+    if pf is not None and _fin(pf) is not None and pf < 0:
+        raise ValueError("report summary profit_factor forged")
+    if not 0.0 <= s["win_rate"] <= 100.0 \
+            or s["max_drawdown_R"] < 0 \
+            or (n and abs(s["avg_R"] - s["total_R"] / n) > 1e-6) \
+            or (not n and (s["total_R"] != 0 or s["avg_R"] != 0)):
+        raise ValueError("report summary numbers inconsistent")
+
+
 def _row(label: str, s: dict) -> str:
+    _check_summary(s)
     pf = "inf" if math.isinf(s["profit_factor"]) else f"{s['profit_factor']:.2f}"
     return (f"| {label} | {s['total_trades']} | {s['win_rate']:.1f} | "
             f"{s['total_R']:+.2f} | {s['avg_R']:+.3f} | "
@@ -574,6 +744,32 @@ def _row(label: str, s: dict) -> str:
 
 
 def format_report(result: dict) -> str:
+    if not isinstance(result, dict) \
+            or not isinstance(result.get("preset"), dict) \
+            or any(not isinstance(result["preset"].get(k), str)
+                   for k in ("bias_tf", "zone_tf", "trigger_tf")) \
+            or any(_fin(result.get(k)) is None for k in
+                   ("start_balance", "risk_pct", "risk_money",
+                    "cost_per_oz", "slippage_per_oz")) \
+            or any(not isinstance(result.get(k), int)
+                   or isinstance(result.get(k), bool)
+                   or result[k] < 0 for k in
+                   ("n_trigger_bars", "evaluated_bars",
+                    "skipped_gap_out_of_poi", "skipped_bad_stop")):
+        raise ValueError("mtf12 report needs a measured result")
+    for key in ("summary", "feasible_1unit"):
+        _check_summary(result.get(key))
+    for group, keys in (("by_direction", ("long", "short")),
+                        ("by_half", ("first", "second")),
+                        ("by_session", ("Asia", "London", "Overlap",
+                                        "NY")),
+                        ("by_regime", ("trend", "range"))):
+        sub = result.get(group)
+        if not isinstance(sub, dict) or any(k not in sub
+                                            for k in keys):
+            raise ValueError(f"mtf12 report missing {group}")
+        for k in keys:
+            _check_summary(sub[k])
     p = result["preset"]
     lines = [
         "# GoldenSwing — Multi-TF $12 Backtest",

@@ -25,6 +25,13 @@ from __future__ import annotations
 #: own risk is measured on.
 STOP_BUFFER_ATR = 0.25
 
+#: Epsilon-risk floor: a stop distance below one cent / 1e-5 of
+#: price is floating dust — it divided excursions into ~1e10 R.
+MIN_RISK_ABS = 0.01
+MIN_RISK_REL = 1e-5
+#: R multiples beyond this are forged rows, never aggregates.
+MAX_R = 1e6
+
 
 def _harness_risk(*, fill: float, invalidation: float,
                   direction: int, atr: float) -> float | None:
@@ -44,8 +51,8 @@ def _harness_risk(*, fill: float, invalidation: float,
         return None  # invalidation already through the fill
     stop0 = inv_f - d * STOP_BUFFER_ATR * atr_f
     risk = (fill_f - stop0) * d
-    if risk <= 0:
-        return None
+    if risk < max(MIN_RISK_ABS, fill_f * MIN_RISK_REL):
+        return None        # epsilon risk: R multiples are dust
     return float(risk)
 
 
@@ -79,11 +86,16 @@ def measure_outcome(df, cand) -> dict | None:
             or realized is None or not _dir_ok(sig.direction):
         return None
     d = int(sig.direction)
-    if entry_idx <= sig_idx or exit_idx < entry_idx \
+    if sig_idx < 0 or entry_idx != sig_idx + 1 \
+            or exit_idx < entry_idx \
             or entry_idx >= len(df) or exit_idx >= len(df):
-        # Fill on/before the signal bar: the signal is known at that
-        # bar's close, so an open fill there is lookahead; a signal
-        # after the entry is a forged outcome.  Neither measures.
+        # Fill on/before the signal bar is lookahead (the signal is
+        # known at that bar's close); a stale fill bars later is
+        # not the harness outcome this measures (next-bar open);
+        # negative indices wrap.  None of them measure.
+        return None
+    if str(getattr(oc, "exit_reason", "")) not in (
+            "target", "stop", "trail", "timeout", "partial"):
         return None
     arrs = _frame_arrays(df)
     if arrs is None:
@@ -97,26 +109,43 @@ def measure_outcome(df, cand) -> dict | None:
                          direction=d, atr=sig.atr)
     if risk is None:
         return None
-    window_high = highs[entry_idx:exit_idx + 1]
-    window_low = lows[entry_idx:exit_idx + 1]
     # On a stop/trail exit bar the favourable extreme may post-date
     # the stop (intrabar sequence unknown): MFE/TP-reach read bars
     # BEFORE the exit bar only.  MAE keeps the exit bar — the
     # adverse excursion to the stop is guaranteed.  Banked-leg
     # flags from the simulator still count as reached.
-    stop_exit = str(getattr(oc, "exit_reason", "")) in ("stop", "trail")
+    reason = str(oc.exit_reason)
+    stop_exit = reason in ("stop", "trail")
     fav_end = exit_idx if stop_exit else exit_idx + 1
     fav_high = highs[entry_idx:fav_end]
     fav_low = lows[entry_idx:fav_end]
+    # Symmetric on target/partial exits: the adverse extreme of
+    # the exit bar may post-date the target fill (intrabar
+    # sequence unknown), so MAE reads bars BEFORE the exit bar.
+    adv_end = exit_idx if reason in ("target", "partial") \
+        else exit_idx + 1
+    adv_high = highs[entry_idx:adv_end]
+    adv_low = lows[entry_idx:adv_end]
     if d > 0:
         mfe = float(max(0.0, (fav_high.max() - fill) / risk)) \
             if len(fav_high) else 0.0
-        mae = float(max(0.0, (fill - window_low.min()) / risk))
+        mae = float(max(0.0, (fill - adv_low.min()) / risk)) \
+            if len(adv_low) else 0.0
     else:
         mfe = float(max(0.0, (fill - fav_low.min()) / risk)) \
             if len(fav_low) else 0.0
-        mae = float(max(0.0, (window_high.max() - fill) / risk))
-    targets = _targets(sig)
+        mae = float(max(0.0, (adv_high.max() - fill) / risk)) \
+            if len(adv_high) else 0.0
+    if mfe > MAX_R or mae > MAX_R:
+        return None
+    # Realized R cannot exceed the best excursion the trade ever
+    # offered, nor undercut the worst by more than cost/gap
+    # slack: a forged r_net (999R on a 0.8R MFE) is unmeasured.
+    if realized > mfe + 1e-9 or realized < -mae - 1.5:
+        return None
+    targets = _targets(sig, fill, d)
+    if targets is None:
+        return None        # pool behind/at the fill: spent setup
     tp1 = targets[0] if targets else None
     tp2 = targets[1] if len(targets) > 1 else None
     if tp1 is not None and tp2 is not None \
@@ -133,18 +162,37 @@ def measure_outcome(df, cand) -> dict | None:
             return bool((fav_high >= level).any())
         return bool((fav_low <= level).any())
 
+    tp1_reached, tp2_reached = _reached(tp1), _reached(tp2)
+    # Banked-leg flags must be corroborated by the bars (or by
+    # the planned leg price touching): a forged tp_taken on flat
+    # bars inflated reach rates.  TP2 without TP1 is corrupt.
+    for flag, price_attr, reached in (
+            ("tp1_taken", "tp1_price", tp1_reached),
+            ("tp2_taken", "tp2_price", tp2_reached)):
+        taken = getattr(oc, flag, False)
+        if taken is True and not reached:
+            leg = _fin(getattr(oc, price_attr, None))
+            if leg is None or not _reached(leg):
+                return None
+        elif taken not in (True, False):
+            return None
+    if getattr(oc, "tp2_taken", False) is True \
+            and getattr(oc, "tp1_taken", False) is not True:
+        return None
+    if tp2_reached and not tp1_reached:
+        return None
     return {
         "playbook": getattr(cand, "playbook", None),
         "signal_index": sig_idx,
         "entry_index": entry_idx,
         "exit_index": exit_idx,
-        "exit_reason": str(oc.exit_reason),
+        "exit_reason": reason,
         "risk": float(risk),
         "mfe_r": mfe,
         "mae_r": mae,
-        "tp1_reached": _reached(tp1)
+        "tp1_reached": tp1_reached
             or getattr(oc, "tp1_taken", False) is True,
-        "tp2_reached": _reached(tp2)
+        "tp2_reached": tp2_reached
             or getattr(oc, "tp2_taken", False) is True,
         "realized_r": realized,
         "potential_r": mfe,
@@ -154,30 +202,48 @@ def measure_outcome(df, cand) -> dict | None:
 def summarize_family(rows) -> dict:
     """Aggregate one family's per-trade measurements: mean
     MFE/MAE, TP1/TP2 reach rates, realized vs potential R.
-    Rows with non-finite measurements are unmeasured and excluded
-    (a NaN MFE used to poison every mean); empty input aggregates
-    to zeros, never a guess."""
-    from .harness import _fin
+    Rows with non-finite/forged measurements are unmeasured and
+    excluded (a NaN MFE used to poison every mean; realized R
+    above MFE, TP2 without TP1, non-bool TP flags, and R
+    multiples beyond MAX_R — whose sums overflowed to inf — are
+    forged geometry).  The same row object (or the same
+    playbook/signal identity) listed twice is one trade, not
+    two.  Empty input aggregates to zeros, never a guess."""
+    import math
+
+    from .harness import _fin, _int_ok
     if not isinstance(rows, (list, tuple)):
         rows = []  # forged container: unmeasured, never a crash
     clean = []
+    seen_ids: set[int] = set()
+    seen_keys: set = set()
     for r in rows:
-        if not isinstance(r, dict):
+        if not isinstance(r, dict) or id(r) in seen_ids:
             continue
+        seen_ids.add(id(r))
+        sig_idx = _int_ok(r.get("signal_index"))
+        if sig_idx is not None and "playbook" in r:
+            key = (str(r.get("playbook")), sig_idx,
+                   _int_ok(r.get("entry_index")))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
         vals = {k: _fin(r.get(k)) for k in
                 ("mfe_r", "mae_r", "realized_r", "potential_r")}
-        if any(v is None for v in vals.values()):
+        if any(v is None or abs(v) > MAX_R for v in vals.values()):
             continue
         if vals["mfe_r"] < 0 or vals["mae_r"] < 0 \
                 or vals["potential_r"] < 0 \
                 or abs(vals["potential_r"] - vals["mfe_r"]) > 1e-9 \
-                or (r.get("tp2_reached") is True
-                    and r.get("tp1_reached") is not True):
-            continue  # forged geometry: negative excursion, potential
-            # that is not the MFE, or TP2 reached without TP1
+                or vals["realized_r"] > vals["mfe_r"] + 1e-9 \
+                or vals["realized_r"] < -vals["mae_r"] - 1.5 \
+                or not isinstance(r.get("tp1_reached"), bool) \
+                or not isinstance(r.get("tp2_reached"), bool) \
+                or (r["tp2_reached"] and not r["tp1_reached"]):
+            continue
         clean.append({**vals,
-                      "tp1_reached": r.get("tp1_reached") is True,
-                      "tp2_reached": r.get("tp2_reached") is True})
+                      "tp1_reached": r["tp1_reached"],
+                      "tp2_reached": r["tp2_reached"]})
     n = len(clean)
     if n == 0:
         return {"n": 0, "mean_mfe_r": 0.0, "mean_mae_r": 0.0,
@@ -185,10 +251,10 @@ def summarize_family(rows) -> dict:
                 "realized_r": 0.0, "potential_r": 0.0}
     return {
         "n": n,
-        "mean_mfe_r": sum(r["mfe_r"] for r in clean) / n,
-        "mean_mae_r": sum(r["mae_r"] for r in clean) / n,
+        "mean_mfe_r": math.fsum(r["mfe_r"] for r in clean) / n,
+        "mean_mae_r": math.fsum(r["mae_r"] for r in clean) / n,
         "tp1_reach": sum(1 for r in clean if r["tp1_reached"]) / n,
         "tp2_reach": sum(1 for r in clean if r["tp2_reached"]) / n,
-        "realized_r": sum(r["realized_r"] for r in clean),
-        "potential_r": sum(r["potential_r"] for r in clean),
+        "realized_r": math.fsum(r["realized_r"] for r in clean),
+        "potential_r": math.fsum(r["potential_r"] for r in clean),
     }

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,10 @@ BAR_MIN_PAIRS = 60          # judged pairs with outcomes (eval segment)
 BAR_MIN_HOLDOUT = 20        # pairs with outcomes in the holdout
 BAR_CALIBRATION_GAP_R = 0.35
 BAR_CALIBRATION_MIN_N = 10
+#: Minimum arm size for any discrimination/protection bar: a
+#: take-vs-abstain gap carried by one abstain is an anecdote,
+#: however wide (bt5b; calibration's min-n precedent).
+BAR_MIN_ARM_N = 10
 
 HOLDOUT_FRAC = 0.30
 
@@ -112,6 +117,28 @@ def _prob01(v) -> float | None:
 
 def _word(v, limit: int = 256) -> str:
     return v.replace("\x00", "")[:limit] if isinstance(v, str) else ""
+
+
+def _instant(ts) -> datetime | None:
+    """A judged timestamp as a chronological instant (UTC), or
+    None when it is not one.  Lexicographic string order is NOT
+    chronological order across offsets ("2026-01-11T00:00+14:00"
+    is Jan 10 10:00Z yet sorts after every Jan-10 naive stamp),
+    and a date-only/junk stamp has no instant to place in a
+    holdout (bt5b).  Naive stamps are read as UTC — the journal's
+    own convention — aware stamps are converted."""
+    if not isinstance(ts, str) or ":" not in ts:
+        return None
+    text = ts.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def read_journal(path: str | Path) -> tuple[list[dict], int]:
@@ -360,7 +387,13 @@ def build_pairs(records: list[dict],
                 round(implied_stop, 4)
                 if implied_stop is not None else None),
         })
-    pairs.sort(key=lambda p: p["ts"])
+    # Chronological by instant, never by string; pairs with no
+    # parseable instant sort last and place in neither segment.
+    pairs.sort(key=lambda p: (
+        _instant(p["ts"]) is None,
+        _instant(p["ts"]) or datetime.min.replace(
+            tzinfo=timezone.utc),
+        p["ts"], p["playbook"]))
     return pairs
 
 
@@ -495,17 +528,22 @@ def validate(records: list[dict], *, horizon_h: int = 4,
         and malformed_f == int(malformed_f) else 0
     pairs = build_pairs(records, horizon_h=horizon_h) \
         if horizon_h else []
-    done = [p for p in pairs if p["realized_r"] is not None]
+    # Segment membership follows judged INSTANTS of the
+    # outcome-bearing pairs; pending pairs ride with the segment
+    # their instant falls in, for honest coverage counts.  Pairs
+    # whose stamp is not an instant place in NEITHER segment —
+    # unplaceable evidence funds no bar (bt5b).
+    placed = [(inst, p) for p in pairs
+              if (inst := _instant(p["ts"])) is not None]
+    done = [p for _inst, p in placed if p["realized_r"] is not None]
     split = int(len(done) * (1.0 - HOLDOUT_FRAC))
-    # Segment membership follows judged-time order of the
-    # OUTCOME-BEARING pairs; pending pairs ride with the segment
-    # their judged time falls in, for honest coverage counts.
     if split:
-        boundary = done[split - 1]["ts"]
-        eval_pairs = [p for p in pairs if p["ts"] <= boundary]
-        holdout_pairs = [p for p in pairs if p["ts"] > boundary]
+        boundary = _instant(done[split - 1]["ts"])
+        eval_pairs = [p for inst, p in placed if inst <= boundary]
+        holdout_pairs = [p for inst, p in placed if inst > boundary]
     else:
-        eval_pairs, holdout_pairs = [], list(pairs)
+        eval_pairs = []
+        holdout_pairs = [p for _inst, p in placed]
     evaluation = _segment_stats(eval_pairs)
     holdout = _segment_stats(holdout_pairs)
 
@@ -529,22 +567,29 @@ def validate(records: list[dict], *, horizon_h: int = 4,
         and (_fin(b.get("n")) or 0) >= BAR_CALIBRATION_MIN_N
         and _fin(b.get("mean_expected_r")) is not None
         and _fin(b.get("mean_realized_r")) is not None]
+    def _arms(judgment: dict) -> bool:
+        return (judgment["take_n"] >= BAR_MIN_ARM_N
+                and judgment["abstain_n"] >= BAR_MIN_ARM_N)
+
     bars = {
         "coverage": _bar(
             evaluation["with_outcome"] >= BAR_MIN_PAIRS
             if evaluation["with_outcome"] else False),
         "discrimination_eval": _bar(_gt(
-            ej["take_mean_r"], ej["abstain_mean_r"])),
+            ej["take_mean_r"], ej["abstain_mean_r"])
+            if _arms(ej) else None),
         "discrimination_holdout": _bar(_gt(
             hj["take_mean_r"], hj["abstain_mean_r"])
             if holdout["with_outcome"] >= BAR_MIN_HOLDOUT
-            else None),
+            and _arms(hj) else None),
         "left_on_table": _bar(_gt(
             cells["take_refused_weighed"]["mean_r"], 0.0)
-            if cells["take_refused_weighed"]["n"] else None),
+            if cells["take_refused_weighed"]["n"] >= BAR_MIN_ARM_N
+            else None),
         "protection": _bar(_lt(
             cells["abstain_executed"]["mean_r"], ej["take_mean_r"])
-            if cells["abstain_executed"]["n"] else None),
+            if cells["abstain_executed"]["n"] >= BAR_MIN_ARM_N
+            and ej["take_n"] >= BAR_MIN_ARM_N else None),
         "calibration": _bar(
             max(cal_gaps) <= BAR_CALIBRATION_GAP_R
             if cal_gaps else None),
@@ -564,6 +609,7 @@ def validate(records: list[dict], *, horizon_h: int = 4,
         "journal_records": len(records),
         "malformed_lines": malformed,
         "pairs_total": len(pairs),
+        "unplaced_pairs": len(pairs) - len(placed),
         "excluded_degenerate_r": (
             evaluation["excluded_degenerate_r"]
             + holdout["excluded_degenerate_r"]),

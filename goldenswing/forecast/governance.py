@@ -415,12 +415,17 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
     blockers = [name for name, g in gates.items()
                 if g["verdict"] != PASS]
     # Cross-field: the four measurements describe ONE holdout.
-    # Calibration/stability/friction sets are subsets of it —
-    # cal n=60 over an n=50 holdout, chunks summing past the
-    # holdout, or 999 signals fired from 60 rows are counts no
-    # single evaluation produces, however each gate reads
-    # alone. Pooled AUC pools the direction AUCs: 0.55 pooled
-    # over 0.99 chunks / 0.90 directions is not their pool.
+    # Every producer measures calibration over the WHOLE holdout
+    # and stability as a 3-chunk partition OF the holdout, so
+    # cal n and the chunk sum must COVER it exactly: cal n=60
+    # over an n=1000 holdout (or chunks summing to 60) is a
+    # cherry-picked subset passing gates the holdout never sat,
+    # and counts past the holdout are counts no single
+    # evaluation produces, however each gate reads alone
+    # (bt5b).  Friction signals are a genuine subset (fired
+    # rows only) and stay bounded, not covering.  Pooled AUC
+    # pools the direction AUCs: 0.55 pooled over 0.99 chunks /
+    # 0.90 directions is not their pool.
     def _m(name, key):
         return gates[name]["measured"].get(key)
     oos_n = _exact_count(_m("out_of_sample", "n_holdout"))
@@ -436,10 +441,11 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
         if _unit(_m("out_of_sample", "auc_up")) \
         and _unit(_m("out_of_sample", "auc_dn")) else None
     if oos_n is not None and (
-            (cal_n is not None and cal_n > oos_n)
+            (cal_n is not None and cal_n != oos_n)
             or (fric_n is not None and fric_n > oos_n)
             or (all(c is not None for c in chunk_ns)
-                and sum(chunk_ns) > oos_n)
+                and len(chunk_ns) == GATES.stability_chunks
+                and sum(chunk_ns) != oos_n)
             or (auc_min is not None and _unit(pooled)
                 and abs(pooled - auc_min) > 0.05)):
         blockers.append("cross_field")

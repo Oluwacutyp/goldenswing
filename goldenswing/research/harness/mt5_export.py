@@ -10,11 +10,16 @@ never assumed away.
 
 ``samples_from_candidates`` adapts playbook ``Candidate`` objects
 (the batch replay path's output) into ``TradeSample``s: decision at
-the entry/touch bar, outcome at the exit bar, gross R from the
-playbook's own simulator, risk = |entry_ref - invalidation|, and
-the entry bar's measured spread.  Candidates whose geometry cannot
-price friction (zero risk) are skipped and counted in the return's
-second element — never silently zero-costed.
+the SIGNAL bar (when the decision was knowable — the entry/touch
+bar can be later, and stamping the decision there understated the
+outcome horizon every purge downstream measures), outcome at the
+exit bar, gross R from the playbook's own simulator, risk =
+|entry_ref - invalidation| with the invalidation on the correct
+side of entry for the direction, and the entry bar's measured
+spread.  A signal stamped after its entry bar is lookahead and is
+skipped, as is any candidate whose geometry cannot price friction
+(zero/wrong-side risk); skips are counted in the return's second
+element — never silently zero-costed.
 """
 from __future__ import annotations
 
@@ -185,10 +190,30 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                            for ch in playbook):
                 skipped += 1
                 continue
+            # Stop side: a long's invalidation sits BELOW entry,
+            # a short's ABOVE.  abs() priced a wrong-side stop as
+            # honest risk and minted samples no simulator ran.
+            if (direction == 1 and not invalidation < entry_ref) \
+                    or (direction == -1
+                        and not invalidation > entry_ref):
+                skipped += 1
+                continue
             risk = abs(entry_ref - invalidation)
             if risk <= 0 or not math.isfinite(risk) or risk > 1e7:
                 skipped += 1
                 continue
+            # Signal causality + decision_ts: the decision was
+            # made at the signal bar.  A signal index after the
+            # entry bar decided with future bars; a junk index
+            # is not a decision time.  Candidates carrying no
+            # signal index (legacy fixtures) decide at entry.
+            decision_i = entry_i
+            if hasattr(sig, "index"):
+                sig_i = exact_int(sig.index)
+                if sig_i is None or not 0 <= sig_i <= entry_i:
+                    skipped += 1
+                    continue
+                decision_i = sig_i
             spread = None
             if has_spread:
                 spread = finite_number(
@@ -204,7 +229,7 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                 sample_id=sample_id,
                 playbook=playbook,
                 direction=direction,
-                decision_ts=bars.index[entry_i].to_pydatetime(),
+                decision_ts=bars.index[decision_i].to_pydatetime(),
                 outcome_ts=bars.index[exit_i].to_pydatetime(),
                 r_gross=r_gross,
                 risk_usd=risk,

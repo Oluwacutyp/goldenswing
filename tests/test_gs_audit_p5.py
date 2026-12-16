@@ -80,7 +80,7 @@ def _good_metrics():
     return {
         "oos": {"n_holdout": 120, "auc_up": 0.62, "auc_dn": 0.58,
                 "horizon": 24},
-        "calibration": {"n": 101, "ece": 0.07},
+        "calibration": {"n": 120, "ece": 0.07},
         "friction": {"n_signals": 40, "n_refused": 3,
                      "hit_rate": 0.60},
         "stability": {"chunks": [{"n": 40, "auc": 0.60},
@@ -93,7 +93,7 @@ def _good_metrics():
 def test_failing_calibration_gate_blocks_live_use():
     m = _good_metrics()
     # The audit's own number: ECE ~0.14 against the 0.10 ceiling.
-    m["calibration"] = {"n": 101, "ece": 0.14}
+    m["calibration"] = {"n": 120, "ece": 0.14}
     verdict = evaluate_gates(system="forecast-mtf-v1", **m)
     assert verdict["gate_set_version"] == GATE_SET_VERSION
     assert verdict["gates"]["calibration"]["verdict"] == "FAIL"

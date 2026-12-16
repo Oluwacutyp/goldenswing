@@ -228,6 +228,16 @@ class TripleBarrierLabeler:
 
         i = 0
         while i < n:
+            if i + cfg.max_holding_bars > n - 1:
+                # Truncated horizon: the full holding window is
+                # not in the data, so no label here is evaluated
+                # — a time-expiry/NO_TRADE read off a partial
+                # window (or a barrier hit that only looks final
+                # because the tape ends) is censored evidence
+                # dressed as an outcome (bt5b).  Every later bar
+                # is truncated too.
+                reasons[i] = "TRUNCATED_HORIZON"
+                break
             atr = atrs[i]
             if not np.isfinite(atr) or atr <= cfg.min_valid_atr:
                 reasons[i] = "INVALID_ATR"
@@ -250,9 +260,7 @@ class TripleBarrierLabeler:
                 reasons[i] = "FEASIBILITY_SKIPPED"
                 i += min(cfg.no_trade_stride_bars, max(1, n - 1 - i))
                 continue
-            horizon = min(cfg.max_holding_bars, n - 1 - i)
-            if horizon <= 0:
-                break
+            horizon = cfg.max_holding_bars
             evaluated[i] = True
             purged[i] = False
             label, reason = LABEL_NO_TRADE, "TIME_EXPIRY_NO_TRADE"
@@ -373,7 +381,7 @@ class TripleBarrierLabeler:
                 break
             if ev_mask and ev_mask[j] and reasons_all[j] in (
                     "NOT_EVALUATED", "INVALID_ATR",
-                    "FEASIBILITY_SKIPPED"):
+                    "FEASIBILITY_SKIPPED", "TRUNCATED_HORIZON"):
                 corrupt.append("evaluated row not evaluated")
                 break
             if labels[j] in (LABEL_BUY, LABEL_SELL) and (

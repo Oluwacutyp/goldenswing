@@ -58,6 +58,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,18 +78,25 @@ class HindsightError(RuntimeError):
     available_ts — the one unforgivable sin of this harness."""
 
 
+_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?"
+    r"(Z|[+-]\d{2}:?\d{2})?$")
+
+
 def _ts(value) -> pd.Timestamp:
-    """Strict stamp: Timestamp/datetime/ISO string only.  Epoch
-    numbers, bools, None/NaT and junk raise ValueError — a NaT
-    available_ts used to pass ``require`` (NaT comparisons are
-    False) and epoch 0 read as a 1970 record."""
+    """Strict stamp: Timestamp/datetime/full ISO datetime string
+    only.  Epoch numbers, bools, None/NaT, junk and RELATIVE
+    strings raise ValueError — "now" used to parse as the wall
+    clock (a tape record available whenever it was read), a
+    date-only string invented midnight, and a NaT available_ts
+    passed ``require`` (NaT comparisons are False)."""
     if isinstance(value, pd.Timestamp):
         t = value
     elif isinstance(value, datetime):
         t = pd.Timestamp(value)
-    elif isinstance(value, str) and value.strip():
+    elif isinstance(value, str) and _TS_RE.match(value.strip()):
         try:
-            t = pd.Timestamp(value)
+            t = pd.Timestamp(value.strip())
         except (ValueError, TypeError, OverflowError) as exc:
             raise ValueError(f"unreadable timestamp {value!r}") from exc
     else:
@@ -188,8 +196,9 @@ def forecast_records(ep: dict) -> list[dict]:
     timestamps separated (timestamp law).
 
     Corrupt records are absent, never graded: a string close, an
-    inf up-rank or alert_fired="false" (bool() reads True) used to
-    pass through as journal fact."""
+    inf/out-of-range up-rank, alert_fired="false" (bool() reads
+    True), an unparseable generated_at, or availability before
+    the input cutoff (bar close) used to pass as journal fact."""
     out = []
     if not isinstance(ep, dict):
         return out
@@ -211,13 +220,15 @@ def forecast_records(ep: dict) -> list[dict]:
         clean_horizons = {}
         bad = False
         for key, val in horizons.items():
-            if not isinstance(val, dict):
+            # horizon keys are hour counts; ranks are percentiles
+            if not isinstance(val, dict) \
+                    or not str(key).isdigit() or int(key) < 1:
                 bad = True
                 break
             entry = {}
             for k2, v2 in val.items():
                 num = _num(v2)
-                if num is None:
+                if num is None or not 0.0 <= num <= 100.0:
                     bad = True
                     break
                 entry[k2] = num
@@ -229,7 +240,14 @@ def forecast_records(ep: dict) -> list[dict]:
         try:
             bar = _ts(f.get("bar_time"))
             avail = _ts(f.get("journal_ts"))
+            generated = _ts(f.get("generated_at"))
         except ValueError:
+            continue
+        # Timestamp law ordering: inputs run through the bar close
+        # (cutoff), so availability before the cutoff is hindsight
+        # dressed as a journal fact; generation after availability
+        # is equally impossible.
+        if avail < bar + pd.Timedelta(hours=1) or generated > avail:
             continue
         out.append({
             "cadence": cadence,
@@ -583,6 +601,8 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
     from goldenswing.execution import setup_lifecycle as slc
 
     rows: list[dict] = []
+    if not isinstance(ep, dict):
+        return rows, {"finals": {}, "orders_placed": 0}
     runner = _replay_runner(workdir)
     store = runner._setup_store
     def _readable_cand(c):
@@ -604,11 +624,13 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
                 or (cand["direction"] == -1 and not stop > entry):
             return False
         try:
-            _ts(c.get("eval_ts"))
-            _ts(c.get("last_bar_ts"))
+            eval_ts = _ts(c.get("eval_ts"))
+            last_bar = _ts(c.get("last_bar_ts"))
         except ValueError:
             return False
-        return True
+        # the scan evaluates the CLOSED last bar: eval before that
+        # bar's close (last_bar + 1h) consumed a bar still forming
+        return eval_ts >= last_bar + pd.Timedelta(hours=1)
 
     def _readable_fact(f):
         if not isinstance(f, dict) or _pos_num(f.get("close")) is None:
@@ -629,7 +651,9 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
         [f for f in raw_tape if _readable_fact(f)]
         if isinstance(raw_tape, (list, tuple)) else [],
         key=lambda f: _ts(f["ts"]))
-    live = ep.get("live_setup") or {}
+    live = ep.get("live_setup")
+    if not isinstance(live, dict):
+        live = {}
     finals: dict[str, dict] = {}
     seen_stages: dict[str, str] = {}
 
@@ -638,7 +662,7 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
             if seen_stages.get(s.setup_id) != s.stage:
                 seen_stages[s.setup_id] = s.stage
                 rows.append(_row(
-                    ep["name"], s.setup_id, s.stage, step_ts,
+                    ep.get("name") or "?", s.setup_id, s.stage, step_ts,
                     "replay-derived",
                     f"{s.playbook} dir {s.direction} entry {s.entry_ref} "
                     f"stop {s.invalidation} — store stage after step"))
@@ -692,7 +716,8 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
             actual_tf="H1", source="live_close")
         registered.add(cand["playbook"])
         rows.append(_row(
-            ep["name"], cand["playbook"], "candidate_detected",
+            ep.get("name") or "?", cand["playbook"],
+            "candidate_detected",
             cand["eval_ts"], "journal",
             f"live disposition was {cand.get('live_order_result')} / "
             f"{cand.get('live_reason_code')} — the setup then vanished "
@@ -775,6 +800,10 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
 
     rows: list[dict] = []
     exhibits: list[dict] = []
+    if not isinstance(ep, dict):
+        return rows, {"exhibits": exhibits, "census": {},
+                      "geometry_blocked_by_direction": {},
+                      "geometry_blocked_total": None}
     raw_exhibits = ep.get("hot_scalp_exhibits")
     for i, ex in enumerate(
             raw_exhibits if isinstance(raw_exhibits, (list, tuple))
@@ -834,7 +863,7 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
                 result["headline_net_rr"] = cand.get("net_rr")
         exhibits.append(result)
         rows.append(_row(
-            ep["name"], ex["setup_id"],
+            ep.get("name") or "?", ex["setup_id"],
             str(result["event"] or "no_candidate_event"),
             ticks[-1]["time"] if ticks else ex["creation_end"],
             "replay-derived",
@@ -895,10 +924,23 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
         if pair_entry is None or abs(
                 pair_entry - float(sig["entry"])) > 2.0:
             return False
-        if _pos_num(pair.get("exit")) is None \
-                or _num(pair.get("r_net")) is None \
-                or (pair.get("pnl_money") is not None
-                    and _num(pair.get("pnl_money")) is None):
+        exit_f = _pos_num(pair.get("exit"))
+        r_net = _num(pair.get("r_net"))
+        pnl = _num(pair.get("pnl_money")) \
+            if pair.get("pnl_money") is not None else None
+        if exit_f is None or r_net is None or abs(r_net) > 1e6 \
+                or (pair.get("pnl_money") is not None and pnl is None):
+            return False
+        # sign honesty: R and money cannot contradict the price
+        # move (a long exiting 50pts below entry summed +10R with
+        # -999 money).  Cost can flip a small win negative, never
+        # a loss positive.
+        move = (exit_f - pair_entry) * sig["direction"]
+        if (move < 0 and r_net > 0) or (move == 0 and r_net > 0) \
+                or (pnl is not None and (
+                    (r_net > 0 and pnl < 0) or (r_net < 0 and pnl > 0)
+                    or (move < 0 and pnl > 0)
+                    or (move > 0 and pnl < 0 and r_net > 0))):
             return False
         try:
             open_ts = _ts(pair.get("open_ts"))
@@ -908,7 +950,43 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
         return sig_ts <= open_ts <= sig_ts + pd.Timedelta(seconds=1800) \
             and close_ts >= open_ts
 
-    for sig in signals:
+    # Best-match assignment, not first-match greed: a pair belongs
+    # to the signal whose entry it actually filled (smallest entry
+    # distance, then earliest open after the signal).  First-match
+    # let an earlier signal inside the 2pt tolerance steal a later
+    # signal's exact fill.
+    def _sig_ts(sig):
+        if not isinstance(sig, dict) \
+                or not isinstance(sig.get("playbook"), str) \
+                or isinstance(sig.get("direction"), bool) \
+                or sig.get("direction") not in (1, -1) \
+                or _pos_num(sig.get("entry")) is None \
+                or _num(sig.get("score")) is None \
+                or not isinstance(sig.get("decision"), str):
+            return None
+        try:
+            return _ts(sig.get("ts"))
+        except ValueError:
+            return None
+
+    candidates = []
+    for si, sig in enumerate(signals):
+        ts = _sig_ts(sig)
+        if ts is None or sig.get("decision") != "accepted":
+            continue
+        for pi, pair in enumerate(pairs):
+            if _pair_ok(pair, sig, ts):
+                candidates.append((
+                    abs(float(pair["entry"]) - float(sig["entry"])),
+                    (_ts(pair["open_ts"]) - ts).total_seconds(),
+                    si, pi))
+    assigned: dict[int, int] = {}
+    for _dist, _dt, si, pi in sorted(candidates):
+        if si not in assigned and pi not in used:
+            assigned[si] = pi
+            used.add(pi)
+
+    for si, sig in enumerate(signals):
         if not isinstance(sig, dict):
             chains.append({"playbook": None, "direction": None,
                            "entry": None, "score": None, "ts": None,
@@ -938,14 +1016,9 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
             continue
         chain["stages"].append(
             ("candidate_detected", sig["ts"], "journal"))
-        match = None
-        if sig["decision"] == "accepted":
-            for i, pair in enumerate(pairs):
-                if i not in used and _pair_ok(pair, sig, sig_ts):
-                    match = i
-                    break
+        match = assigned.get(si) \
+            if sig["decision"] == "accepted" else None
         if sig["decision"] == "accepted" and match is not None:
-            used.add(match)
             pair = pairs[match]
             chain["stages"] += [
                 ("trigger_fired", sig["ts"], "journal"),
@@ -1163,16 +1236,21 @@ def _verdicts(result: dict) -> dict:
         s = legs["signals"]
         total = (s["filled"] + s["rejected"]
                  + s["accepted_unfilled"] + s.get("unaccounted", 0))
+        unaccounted = s.get("unaccounted", 0)
         out[f"Signal chains ({result['name']})"] = {
-            "verdict": "ACCOUNTED",
+            # unaccounted chains downgrade the verdict: ACCOUNTED
+            # with unnamed chains was the accounting lying
+            "verdict": "ACCOUNTED" if not unaccounted else "PARTIAL",
             "evidence": (
                 f"{total} journaled signals: {s['filled']} completed "
                 f"chains (sum r_net {s['filled_r_sum']}), "
                 f"{s['accepted_unfilled']} accepted but never filled "
-                f"in the journal, {s.get('unaccounted', 0)} "
+                f"in the journal, {unaccounted} "
                 f"unaccounted, {s['rejected']} refused at the gate "
                 f"with reasons the current funnel taxonomy "
-                f"classifies — no chain ends unnamed")}
+                f"classifies"
+                + (" — no chain ends unnamed" if not unaccounted
+                   else " — unaccounted chains end unnamed"))}
     return out
 
 

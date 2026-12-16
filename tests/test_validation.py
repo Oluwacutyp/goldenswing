@@ -11,10 +11,15 @@ from goldenswing.features import FeatureEngine
 from goldenswing.reader.reader import MarketReader
 
 
+_WIN = ("2026-01-01 00:00:00+00:00", "2026-01-13 11:00:00+00:00",
+        300, "a" * 64)
+
+
 def _vr(ret: float, dd: float) -> ValResult:
-    return ValResult(name="x", n_signals=0,
-                     book60={"return_pct": ret, "max_dd_pct": dd},
-                     book50={}, shadow60={}, bands=[])
+    return ValResult(name="x", n_signals=199,
+                     book60={"return_pct": ret, "max_dd_pct": dd,
+                             "trades": 199},
+                     book50={}, shadow60={}, bands=[], window=_WIN)
 
 
 def test_winner_clear_return_gap():

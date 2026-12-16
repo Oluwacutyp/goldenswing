@@ -90,12 +90,12 @@ def test_friction_charged_in_units_of_trade_risk():
 def test_zero_friction_refused_everywhere():
     samples = _samples(30)
     with pytest.raises(ZeroFrictionError):
-        WalkForwardEngine(ExecutionAssumptions()).validate(samples, "t")
+        WalkForwardEngine(ExecutionAssumptions()).validate(samples, "test")
     with pytest.raises(ZeroFrictionError):
-        OOSGate(ExecutionAssumptions()).evaluate(samples, "t")
+        OOSGate(ExecutionAssumptions()).evaluate(samples, "test")
     # Explicit opt-out is the only way through.
     WalkForwardEngine(ExecutionAssumptions()).validate(
-        samples, "t", allow_zero_friction=True)
+        samples, "test", allow_zero_friction=True)
 
 
 def test_sample_without_risk_refused():
@@ -152,15 +152,15 @@ def test_embargo_drops_boundary_samples():
 # ------------------------------------------------------ walk-forward/OOS
 def test_walk_forward_pass_and_fail_shapes():
     good = _samples(50, r=1.0)          # net +0.976R every trade
-    res = WalkForwardEngine(ASSUMPTIONS).validate(good, "t")
+    res = WalkForwardEngine(ASSUMPTIONS).validate(good, "test")
     assert res.passed and all(f.status == "PASS" for f in res.folds)
     bad = _samples(50, r=-0.5)
-    res = WalkForwardEngine(ASSUMPTIONS).validate(bad, "t")
+    res = WalkForwardEngine(ASSUMPTIONS).validate(bad, "test")
     assert not res.passed
 
 
 def test_walk_forward_insufficient_population_is_explicit():
-    res = WalkForwardEngine(ASSUMPTIONS).validate(_samples(5), "t")
+    res = WalkForwardEngine(ASSUMPTIONS).validate(_samples(5), "test")
     assert not res.passed and "TOO_SMALL" in res.insufficient_reason
     assert res.folds == []
 
@@ -168,10 +168,10 @@ def test_walk_forward_insufficient_population_is_explicit():
 def test_oos_gate_economic_floor():
     # Gross +0.04R, risk 10, spread 0.24 -> net +0.016R: below the
     # 0.02R economic floor even though positive.
-    res = OOSGate(ASSUMPTIONS).evaluate(_samples(50, r=0.04), "t")
+    res = OOSGate(ASSUMPTIONS).evaluate(_samples(50, r=0.04), "test")
     assert not res.passed
     assert any("economic floor" in r for r in res.reasons)
-    res = OOSGate(ASSUMPTIONS).evaluate(_samples(50, r=1.0), "t")
+    res = OOSGate(ASSUMPTIONS).evaluate(_samples(50, r=1.0), "test")
     assert res.passed, res.summary()
 
 

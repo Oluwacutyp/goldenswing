@@ -136,8 +136,10 @@ def _frame_arrays(df):
         # String/bool/object prices are not prices: pd.to_numeric
         # would happily coerce "100" and True into fills.
         if not pd.api.types.is_numeric_dtype(df[c]) \
-                or pd.api.types.is_bool_dtype(df[c]):
-            return None
+                or pd.api.types.is_bool_dtype(df[c]) \
+                or pd.api.types.is_complex_dtype(df[c]):
+            return None  # complex prices: the imaginary part is not
+            # discarded into a fill
         try:
             arrs.append(pd.to_numeric(
                 df[c], errors="coerce").to_numpy(dtype=float))
@@ -172,6 +174,8 @@ def _signal_head(df, sig, horizon):
         return None  # corrupt signal/entry bar: no signal, no fill
     entry = float(open_[t + 1])
     last = min(t + hz, n - 1)
+    if not _clock_ok(df, sig, t, last):
+        return None
     return arrs, t, int(d), entry, inv, last
 
 
@@ -179,6 +183,53 @@ def _risk_ok(risk: float, entry: float) -> bool:
     """Risk distance is a real price distance, not floating dust:
     an epsilon stop divided cost/target into ~1e8 R."""
     return math.isfinite(risk) and risk > max(1e-7, abs(entry) * 1e-10)
+
+
+# Friction gate (live rule: spread/stop > 0.10 refuses at execution;
+# the backtest bound is looser but finite): round-trip cost may not
+# exceed the risk distance itself — cost/risk > 1 booked -46R on a
+# 0.01 stop against the $0.45 cost.
+MAX_COST_R = 1.0
+
+
+def _friction_ok(cost: float, risk: float) -> bool:
+    return cost <= MAX_COST_R * risk
+
+
+def _clock_ok(df, sig, t: int, last: int) -> bool:
+    """Signal stamp + bar spacing against the frame clock.
+
+    Only when the frame carries a DatetimeIndex: a signal timestamp
+    that is present must BE bar t's stamp (a 2030 stamp on a 2026
+    frame, or a stamp for another bar, is a different signal), and
+    consecutive bars inside the walk may not jump more than a long
+    weekend (4 days: Fri close -> Mon/Tue open on H1, holiday
+    weekends included) — a 6-week hole read as adjacent bars
+    fabricated next-bar entry and hold time.  Positional frames
+    and unstamped signals carry no clock claim."""
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return True
+    idx = df.index
+    stamp = getattr(sig, "timestamp", None)
+    if stamp is not None:
+        try:
+            ts = pd.Timestamp(stamp)
+        except (ValueError, TypeError, OverflowError):
+            return False
+        if isinstance(stamp, (bool, int, float)) or pd.isna(ts):
+            return False
+        bar = idx[t]
+        if ts.tzinfo is None and bar.tzinfo is not None:
+            ts = ts.tz_localize("UTC")
+        elif ts.tzinfo is not None and bar.tzinfo is None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        if ts != bar:
+            return False
+    if last > t:
+        gaps = idx[t + 1:last + 1] - idx[t:last]
+        if len(gaps) and gaps.max() > pd.Timedelta(days=4):
+            return False
+    return True
 
 
 # --------------------------------------------------------------- simulation
@@ -208,8 +259,8 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
         return None
     (open_, high, low, close, valid), t, d, entry, stop, last = head
     risk = (entry - stop) * d
-    if not _risk_ok(risk, entry):
-        return None  # gapped through the stop before entry: no trade
+    if not _risk_ok(risk, entry) or not _friction_ok(cost_f, risk):
+        return None  # gapped through the stop / friction eats risk
     # target: nearest pool beyond entry, 2R floor.  Pools that all sit
     # BEHIND the fill mean price already ran to target before entry —
     # the setup is spent, not re-armed with a fresh 2R target from the
@@ -384,7 +435,7 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     if stop0 <= 0:
         return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
-    if not _risk_ok(risk, entry):
+    if not _risk_ok(risk, entry) or not _friction_ok(exits.cost, risk):
         return None
     targets = _targets(sig, entry, d)
     if targets is None:
@@ -530,7 +581,7 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
     if stop0 <= 0:
         return None  # buffered stop at/below zero is not a price
     risk = (entry - stop0) * d
-    if not _risk_ok(risk, entry):
+    if not _risk_ok(risk, entry) or not _friction_ok(exits.cost, risk):
         return None
     targets = _targets(sig, entry, d)
     if targets is None:
@@ -587,6 +638,12 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
                 r_banked += exits.partial_frac * d * (fill - entry) / risk
                 rest_frac -= exits.partial_frac
                 partial_done = True
+                if rest_frac <= 0:
+                    # partial_frac=1 banked the whole position:
+                    # flat here — the book frees at this bar, not
+                    # at the horizon
+                    exit_price, exit_idx, reason = fill, k, "partial"
+                    break
         # 3. update best excursion / trailing level for the NEXT bar
         fav = high[k] if d == 1 else low[k]
         best_r = max(best_r, d * (fav - entry) / risk)
@@ -614,8 +671,8 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
 # ----------------------------------------------------------------- metrics
 def _geometry_ok(o) -> bool:
     """Signal/entry/exit ordering, when the outcome carries it:
-    0 <= signal <= entry <= exit.  An outcome that exits before it
-    enters is not a trade.  Bare R rows (no indices) stay measurable
+    0 <= signal < entry <= exit (entry ON the signal bar is
+    lookahead geometry).  Bare R rows (no indices) stay measurable
     for slice callers that only carry r_net."""
     sig = getattr(o, "signal", None)
     idx = _int_ok(getattr(sig, "index", None)) if sig is not None else None
@@ -627,29 +684,66 @@ def _geometry_ok(o) -> bool:
         or (hasattr(o, "exit_index") and exit_idx is None)
         or (idx is not None and idx < 0)
         or (entry is not None and entry < 0)
-        or (idx is not None and entry is not None and entry < idx)
+        or (idx is not None and entry is not None and entry <= idx)
         or (entry is not None and exit_idx is not None
             and exit_idx < entry)
         or (idx is not None and exit_idx is not None
             and exit_idx < idx))
 
 
+# A single trade's R is bounded by its geometry (target/stop
+# distances on real prices); 1e308 R overflowed equity/Sharpe into
+# inf/nan.  Beyond this bound the row is corrupt, not a trade.
+MAX_ABS_R = 1e6
+MAX_HOLD_BARS = 1e6
+
+
+def _outcome_key(o):
+    """Identity of a trade for dedupe: signal bar, entry, exit, R,
+    score.  An equal copy (deepcopy) is the same trade listed
+    twice; a different R on the same bars is a different outcome."""
+    sig = getattr(o, "signal", None)
+    return (_int_ok(getattr(sig, "index", None)),
+            _int_ok(getattr(o, "entry_index", None)),
+            _int_ok(getattr(o, "exit_index", None)),
+            _fin(getattr(o, "r_net", None)),
+            _fin(getattr(sig, "score", None)))
+
+
 def _measurable(outcomes) -> list[tuple[float, float | None]]:
-    """(r_net, hold_bars|None) for outcomes with a finite R — corrupt
-    outcomes never poison the aggregates (and never crash them).
-    The same outcome object listed twice (aliasing) counts once."""
+    """(r_net, hold_bars|None) for outcomes with a bounded finite R
+    — corrupt outcomes never poison the aggregates (and never
+    crash them).  Aliased AND equal-copy outcomes count once.
+    Hold is derived from signal->exit geometry when carried (a
+    forged hold_bars=99999 read as avg_hold); bare R rows keep a
+    bounded declared hold.  Rows sort chronologically by exit so
+    drawdown follows trade order, not list order."""
     out = []
-    seen: set[int] = set()
+    seen: set = set()
     for o in outcomes or []:
-        if id(o) in seen:
+        key = _outcome_key(o)
+        if key in seen or id(o) in seen:
             continue
+        seen.add(key)
         seen.add(id(o))
         r = _fin(getattr(o, "r_net", None))
-        if r is None or not _geometry_ok(o):
+        if r is None or abs(r) > MAX_ABS_R or not _geometry_ok(o):
             continue
-        hold = _fin(getattr(o, "hold_bars", None))
-        out.append((r, hold if hold is not None and hold >= 0 else None))
-    return out
+        sig = getattr(o, "signal", None)
+        idx = _int_ok(getattr(sig, "index", None)) \
+            if sig is not None else None
+        exit_idx = _int_ok(getattr(o, "exit_index", None))
+        if idx is not None and exit_idx is not None:
+            hold = float(exit_idx - idx)
+            order = (exit_idx, idx)
+        else:
+            declared = _fin(getattr(o, "hold_bars", None))
+            hold = declared if declared is not None \
+                and 0 <= declared <= MAX_HOLD_BARS else None
+            order = (float("inf"), len(out))
+        out.append((order, r, hold))
+    out.sort(key=lambda row: row[0])
+    return [(r, hold) for _order, r, hold in out]
 
 
 def _pf(rs: np.ndarray) -> float:
@@ -671,21 +765,33 @@ def book_metrics(outcomes: list[Outcome], years: float) -> dict:
     # Equity factor floored at zero: a trade worse than -100R at 1%
     # risk wipes the account (return -100%, drawdown 100%) — it does
     # not flip the equity curve negative and keep compounding.
-    equity = np.cumprod(np.maximum(0.0, 1.0 + RISK_PCT * rs))
-    curve = np.concatenate([[1.0], equity])
-    peak = np.maximum.accumulate(curve)
-    dd = (curve - peak) / peak
+    # Log-space curve: cumprod overflowed to inf (then inf/inf=nan
+    # drawdown) on long winning books; return is capped finite.
+    factors = np.maximum(0.0, 1.0 + RISK_PCT * rs)
+    with np.errstate(divide="ignore"):
+        log_curve = np.concatenate(
+            [[0.0], np.cumsum(np.log(factors))])
+    log_peak = np.maximum.accumulate(log_curve)
+    dd = 1.0 - np.exp(np.minimum(0.0, log_curve - log_peak))
+    final_log = float(log_curve[-1])
+    return_pct = -100.0 if final_log == -math.inf else float(
+        min(math.expm1(min(final_log, 30.0)) * 100.0, 1e15))
     yrs = _fin(years)
-    tpy = len(rs) / yrs if yrs is not None and yrs > 0 else 0.0
+    # bounded span: epsilon years minted Sharpe 3e6, absurd years
+    # are not a backtest window either — Sharpe reads absent (0)
+    tpy = len(rs) / yrs if yrs is not None \
+        and 1.0 / 366.0 <= yrs <= 200.0 else 0.0
     sharpe = float(rs.mean() / rs.std(ddof=1) * math.sqrt(tpy)) \
         if len(rs) > 1 and rs.std(ddof=1) > 0 and tpy > 0 else 0.0
+    if not math.isfinite(sharpe):
+        sharpe = 0.0
     holds = [h for _, h in rows if h is not None]
     return {
         "trades": int(len(rs)),
         "win_rate": float(np.mean(rs > 0) * 100.0),
         "pf": _pf(rs),
-        "return_pct": float((curve[-1] - 1.0) * 100.0),
-        "max_dd_pct": float(-dd.min() * 100.0),
+        "return_pct": return_pct,
+        "max_dd_pct": float(dd.max() * 100.0),
         "sharpe": sharpe,
         "avg_r": float(rs.mean()),
         "avg_hold": float(np.mean(holds)) if holds else 0.0,
@@ -703,18 +809,21 @@ def build_book(outcomes: list[Outcome], threshold: float) -> list[Outcome]:
     if th is None:
         return []
     usable = []
-    seen: set[int] = set()
+    seen: set = set()
     for o in outcomes or []:
-        if id(o) in seen:
-            continue  # aliased outcome is one trade, not two
+        key = _outcome_key(o)
+        if key in seen or id(o) in seen:
+            continue  # aliased/equal-copy outcome is one trade
+        seen.add(key)
         seen.add(id(o))
         sig = getattr(o, "signal", None)
         idx = _int_ok(getattr(sig, "index", None))
         score = _fin(getattr(sig, "score", None))
         exit_idx = _int_ok(getattr(o, "exit_index", None))
+        r_net = _fin(getattr(o, "r_net", None))
         if idx is None or idx < 0 or score is None \
-                or exit_idx is None or exit_idx < idx \
-                or _fin(getattr(o, "r_net", None)) is None \
+                or exit_idx is None or exit_idx <= idx \
+                or r_net is None or abs(r_net) > MAX_ABS_R \
                 or not _geometry_ok(o):
             continue
         usable.append((idx, score, exit_idx, o))
@@ -923,6 +1032,11 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
     if cw is None or cw < 0:
         raise ValueError("confirm_window must be a non-negative int")
     confirm_window = cw
+    if exits is not None and (not isinstance(exits, ExitConfig)
+                              or not exits.usable()):
+        raise ValueError(
+            "exits must be a usable ExitConfig (junk exits used to "
+            "silently run zero signals)")
     reader = MarketReader()
     states = reader.read(df)
     detector = GoldenSwingDetector(DetectorConfig(

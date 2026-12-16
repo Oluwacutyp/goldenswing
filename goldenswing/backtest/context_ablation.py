@@ -28,7 +28,15 @@ import pandas as pd
 
 from ..features import FeatureEngine
 from ..reader.reader import MarketReader
-from .ablation import check_peers, verdict_for
+from .ablation import (
+    check_anchor,
+    check_peers,
+    check_peers_available,
+    check_report_row,
+    peers_available,
+    peers_line,
+    verdict_for,
+)
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
 from .harness import _check_run_frame, _fin
 from .validation import COMBO_A, _fmt, run_config
@@ -41,6 +49,8 @@ FULL_STACK = COMBO_A | frozenset(ADDITIONS)
 
 def run_phase4(df: pd.DataFrame, peers: dict | None) -> dict:
     _check_run_frame(df, 60.0)
+    if len(df) < 60:
+        raise ValueError("phase4 frame too short to measure")
     check_peers(peers)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
@@ -60,6 +70,8 @@ def run_phase4(df: pd.DataFrame, peers: dict | None) -> dict:
 
 
 def _row(label: str, base, res, verdict: str) -> str:
+    check_report_row(base)
+    check_report_row(res)
     b = res.book60
     delta = None
     if _fin(res.shadow60.get("avg_r")) is not None \
@@ -114,8 +126,11 @@ def build_context_report(results: dict, df: pd.DataFrame,
             k not in results or results[k] is None for k in need):
         raise ValueError("context report needs phase2/combo_a/"
                          "additions/full_stack results")
+    check_peers_available(peers_available)
     base = results["combo_a"]
     anchor = results["phase2"]
+    check_anchor(anchor, 18.17, 1.16)
+    check_anchor(base, 25.62, 1.22)
     lines = [
         "# GoldenSwing — Context Gates + Trendlines (Phase 4)",
         "",
@@ -129,6 +144,8 @@ def build_context_report(results: dict, df: pd.DataFrame,
         f"{df.index[-1]}. Same Phase-2 entries/exits/costs as "
         "Phases 3/3.5; the ONLY change per row is the detector's "
         "feature-family set.",
+        "",
+        peers_line(peers_available),
         "",
         "**Anchors (must reproduce):** Phase-2 baseline "
         f"{_fmt(anchor.book60['return_pct'], '+.2f')}% / PF "
@@ -199,8 +216,7 @@ def main4(argv: list[str] | None = None) -> None:
     df = load_gold_h1(Path(args.cache), refresh=args.refresh_data)
     peers = load_peers(refresh=args.refresh_data)
     results = run_phase4(df, peers)
-    peers_avail = {k: bool(v is not None and len(v) > 100)
-                   for k, v in (peers or {}).items()}
+    peers_avail = peers_available(peers)
     report = build_context_report(results, df, peers_avail)
     out = REPO_ROOT / "CONTEXT.md"
     out.write_text(report, encoding="utf-8")

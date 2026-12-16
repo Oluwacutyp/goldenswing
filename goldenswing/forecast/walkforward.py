@@ -193,12 +193,34 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
         raise ValueError(
             "run_walk_forward: X/labels index mismatch — "
             "positional alignment cannot be trusted")
-    if isinstance(X.index, pd.DatetimeIndex) and (
-            not X.index.is_monotonic_increasing
-            or X.index.has_duplicates):
+    # The index IS the chronology claim, whatever its dtype: a
+    # reversed/shuffled integer index trains on the future just
+    # as surely as a reversed time index, and a string/object
+    # index states no verifiable order at all (bt5b).  Only a
+    # strictly increasing datetime or finite numeric index is
+    # a time order this engine will trust.
+    idx = X.index
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.hasnans or not idx.is_monotonic_increasing \
+                or idx.has_duplicates:
+            raise ValueError(
+                "run_walk_forward: time index must be strictly "
+                "increasing (unsorted/duplicated bars leak)")
+    elif pd.api.types.is_numeric_dtype(idx.dtype) \
+            and not pd.api.types.is_bool_dtype(idx.dtype) \
+            and not pd.api.types.is_complex_dtype(idx.dtype):
+        vals = idx.to_numpy(dtype=float)
+        if not np.all(np.isfinite(vals)) \
+                or (len(vals) > 1 and not np.all(np.diff(vals) > 0)):
+            raise ValueError(
+                "run_walk_forward: numeric index must be finite "
+                "and strictly increasing (reversed/shuffled rows "
+                "train on the future)")
+    else:
         raise ValueError(
-            "run_walk_forward: time index must be strictly "
-            "increasing (unsorted/duplicated bars leak)")
+            f"run_walk_forward: index dtype {idx.dtype} states "
+            "no verifiable chronology — datetime or strictly "
+            "increasing numeric index required")
     # Non-{0,1} labels are unknown, never a third class the
     # proba column then misreads.
     y = {"up": label_array(labels["y_up"].to_numpy()),

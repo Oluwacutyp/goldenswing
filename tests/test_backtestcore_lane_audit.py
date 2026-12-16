@@ -215,8 +215,10 @@ def test_loader_seam():
 
 
 def test_family_measurement_degenerates():
+    # True R: fill 100, buffered risk 11.25, target 120 ->
+    # 20/11.25 gross - 0.45/11.25 cost = 1.738R (MFE 21/11.25).
     oc = Outcome(signal=sig(), entry_index=1, exit_index=2,
-                 exit_reason="target", r_net=1.9, hold_bars=2)
+                 exit_reason="target", r_net=1.738, hold_bars=2)
     cand = NS(outcome=oc, playbook="p")
     clean = df([(100., 101., 99., 100.), (100., 105., 95., 102.),
                 (102., 121., 101., 120.)])
@@ -238,19 +240,25 @@ def test_family_measurement_degenerates():
 
 
 def test_verdict_and_winner_unmeasured():
+    win = ("2026-01-01 00:00:00+00:00",
+           "2026-01-13 11:00:00+00:00", 300, "a" * 64)
+
     def vr(ret, dd):
-        return ValResult(name="x", n_signals=1,
-                         book60={"return_pct": ret, "max_dd_pct": dd},
-                         book50={}, shadow60={})
+        return ValResult(name="x", n_signals=199,
+                         book60={"return_pct": ret, "max_dd_pct": dd,
+                                 "trades": 199},
+                         book50={}, shadow60={}, window=win)
     assert pick_winner(vr(float("nan"), 5), vr(10, 5)).book60[
         "return_pct"] == 10
     assert pick_winner(vr(20.0, 12.0), vr(25.0, 15.0)).book60[
         "return_pct"] == 25.0
 
     def cr(ret, avg):
-        return ConfigResult(name="x", n_signals=1,
-                            book60={"return_pct": ret}, book50={},
-                            shadow={}, shadow60={"avg_r": avg})
+        return ConfigResult(
+            name="x", n_signals=199,
+            book60={"return_pct": ret, "trades": 199}, book50={},
+            shadow={}, shadow60={"avg_r": avg, "n": 199},
+            window=win)
     assert verdict_for(cr(0, 0), cr(float("nan"), 0)) == "UNMEASURED"
     assert verdict_for(cr(0, 0), cr(float("inf"), 0)) == "UNMEASURED"
     assert verdict_for(cr(0, 0), cr(5, 0)) == "ADDS"

@@ -18,6 +18,8 @@ Verdicts are mechanical: ADDS / DILUTES / NEUTRAL by the thresholds in
 from __future__ import annotations
 
 import argparse
+import hashlib
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -47,9 +49,93 @@ MIN_VERDICT_TRADES = 15
 
 
 def window_key(df) -> tuple:
-    """Identity of the data a config ran on: (start, end, bars).
-    Verdicts compare only results carrying the same key."""
-    return (str(df.index[0]), str(df.index[-1]), len(df))
+    """Identity of the data a config ran on: (start, end, bars,
+    price digest).  Two frames sharing a clock but not prices are
+    different data — the old (start, end, bars) key collided them
+    and verdicts compared across instruments.  Verdicts compare
+    only results carrying the same key."""
+    if not isinstance(df, pd.DataFrame) or not len(df) \
+            or not isinstance(df.index, pd.DatetimeIndex) \
+            or any(c not in df.columns
+                   for c in ("open", "high", "low", "close")):
+        raise ValueError("window_key needs an OHLC frame on a clock")
+    h = hashlib.sha256()
+    h.update(df.index.asi8.tobytes())
+    for c in ("open", "high", "low", "close"):
+        h.update(pd.to_numeric(df[c], errors="coerce")
+                 .to_numpy(dtype=float).tobytes())
+    return (str(df.index[0]), str(df.index[-1]), len(df),
+            h.hexdigest())
+
+
+def window_ok(window) -> bool:
+    """A well-formed window identity (see :func:`window_key`).
+    Absent/malformed windows are unmeasured — the legacy bypass
+    let a result with no window at all verdict against any book."""
+    return (isinstance(window, tuple) and len(window) in (3, 4)
+            and isinstance(window[0], str)
+            and isinstance(window[1], str)
+            and _int_ok(window[2]) is not None and window[2] > 0
+            and (len(window) == 3 or isinstance(window[3], str)))
+
+
+PEER_NAMES = ("silver", "dollar")
+
+
+def _peer_frame_ok(frame) -> bool:
+    """A peer frame the RS leg can honestly read: sorted, deduped,
+    NaT-free clock and sound close (OHLC geometry when present)."""
+    if not isinstance(frame, pd.DataFrame):
+        return False
+    if not len(frame):
+        return True        # empty = unavailable, not forged
+    if not isinstance(frame.index, pd.DatetimeIndex) \
+            or frame.index.isna().any() \
+            or not frame.index.is_monotonic_increasing \
+            or frame.index.has_duplicates \
+            or "close" not in frame.columns \
+            or frame.columns.duplicated().any():
+        return False
+    from .harness import _frame_arrays
+    if all(c in frame.columns
+           for c in ("open", "high", "low", "close")):
+        arrs = _frame_arrays(frame)
+        return arrs is not None and bool(arrs[4].all())
+    close = frame["close"]
+    if close.dtype.kind not in "fiu":
+        return False
+    vals = close.to_numpy(dtype=float)
+    return bool(np.isfinite(vals).all() and (vals > 0).all())
+
+
+def peers_available(peers) -> dict:
+    """{silver, dollar} -> usable peer frame present (>100 sound
+    bars).  Always both keys: an absent peer reads UNAVAILABLE in
+    reports, never silently omitted."""
+    peers = peers if isinstance(peers, dict) else {}
+    return {name: bool(_peer_frame_ok(peers.get(name))
+                       and peers.get(name) is not None
+                       and len(peers[name]) > 100)
+            for name in PEER_NAMES}
+
+
+def check_peers_available(peers_avail) -> dict:
+    """Validate a peers_available mapping for a report; missing
+    peers read unavailable, junk values are a named refusal."""
+    if not isinstance(peers_avail, dict) or any(
+            k not in PEER_NAMES or not isinstance(v, bool)
+            for k, v in peers_avail.items()):
+        raise ValueError("peers_available must map silver/dollar "
+                         "to bools")
+    return {name: peers_avail.get(name, False) for name in PEER_NAMES}
+
+
+def peers_line(peers_avail) -> str:
+    avail = check_peers_available(peers_avail)
+    return ("**RS peers:** " + ", ".join(
+        f"{k} {'available' if v else 'UNAVAILABLE (degraded)'}"
+        for k, v in avail.items())
+        + ". RS rows are meaningful only for available peers.")
 
 
 def check_families(families, *, allow_none: bool = True):
@@ -74,33 +160,161 @@ def check_families(families, *, allow_none: bool = True):
 
 
 def check_peers(peers) -> None:
-    if peers is not None and not isinstance(peers, dict):
-        raise ValueError("peers must be a dict of frames or None")
+    """Peers are {silver, dollar} -> sound frame | None.  A junk
+    value (a 200-char string used to read "available" by len())
+    or an unknown peer name is a named refusal."""
+    if peers is None:
+        return
+    if not isinstance(peers, dict) or any(
+            k not in PEER_NAMES for k in peers):
+        raise ValueError("peers must map silver/dollar to frames")
+    for name, frame in peers.items():
+        if frame is not None and not _peer_frame_ok(frame):
+            raise ValueError(f"peer {name!r} is not a sound frame")
 
 
-def check_states(df, states) -> None:
-    """States must align 1:1 with the frame they were read from —
-    signals from another window simulated on this frame's bars is
-    a comparison of different data."""
-    try:
-        n = len(states)
-    except TypeError:
-        raise ValueError("states must align 1:1 with df bars") from None
-    if states is None or n != len(df):
+def check_states(df, states, families=None) -> None:
+    """States must BE the states read from this frame — identity,
+    not just length: each state's index/timestamp/close must match
+    its bar (bare/aliased namespaces and same-length states from
+    another window simulated signals on bars they never saw).
+    When feature ``families`` are scored, every state must carry
+    its FeatureSet — a combo run on plain states silently scored
+    as baseline and read as a measurement."""
+    if not isinstance(states, (list, tuple)) \
+            or len(states) != len(df):
         raise ValueError("states must align 1:1 with df bars")
+    closes = None
+    if "close" in getattr(df, "columns", []):
+        closes = pd.to_numeric(df["close"], errors="coerce") \
+            .to_numpy(dtype=float)
+    seen: set[int] = set()
+    for i, state in enumerate(states):
+        if id(state) in seen:
+            raise ValueError("states must align 1:1 with df bars")
+        seen.add(id(state))
+        if _int_ok(getattr(state, "index", None)) != i \
+                or getattr(state, "timestamp", None) != df.index[i]:
+            raise ValueError(
+                "states were not read from this frame (identity)")
+        if closes is not None:
+            close = _fin(getattr(state, "close", None))
+            if close is None or not math.isfinite(closes[i]) \
+                    or abs(close - closes[i]) > 1e-9 * max(
+                        1.0, abs(closes[i])):
+                raise ValueError(
+                    "states were not read from this frame (close)")
+        if families is not None:
+            feats = getattr(state, "features", None)
+            if feats is None or _int_ok(
+                    getattr(feats, "index", None)) != i:
+                raise ValueError(
+                    "feature families scored on unfeatured states")
 
 
 def count_measured(book, key: str) -> bool:
-    """True when a count field, WHEN PRESENT, is an exact int at
-    or above the verdict floor.  Absent counts are legacy results
-    (pre-window callers) and pass; present-but-tiny/forged counts
-    (bool/string/float/negative) are unmeasured."""
-    if not isinstance(book, dict):
+    """True when a count field is present, an exact int, and at or
+    above the verdict floor.  Absent counts are unmeasured — the
+    legacy pass let a 1-signal result with no trades/n/window
+    verdict ADDS against a measured book."""
+    if not isinstance(book, dict) or key not in book:
         return False
-    if key not in book:
-        return True
     n = _int_ok(book.get(key))
     return n is not None and n >= MIN_VERDICT_TRADES
+
+
+def book_consistent(book, count_key: str = "trades") -> bool:
+    """pf / win_rate / avg_r / return_pct / max_dd_pct that can
+    coexist in one book (book_metrics arithmetic): pf<1 iff avg<0,
+    pf=1 iff avg=0, pf inf iff every trade won, win_rate is
+    wins/count, avg<0 cannot compound to a positive return, and
+    drawdown is 0 only when the curve never fell.  Fields that
+    are present must agree; a forged pf=0/win=0/avg=-10 book
+    claiming +5% is unmeasured.  (Counts/window/n_signals are
+    checked by the caller — absent counts never reach here as
+    measured.)"""
+    if not isinstance(book, dict):
+        return False
+    count = _int_ok(book.get(count_key))
+    if count is not None and count < 0:
+        return False
+    pf_raw = book.get("pf")
+    pf = _fin(pf_raw)
+    pf_inf = pf_raw == float("inf") and not isinstance(pf_raw, bool)
+    if "pf" in book and pf is None and not pf_inf:
+        return False
+    if pf is not None and pf < 0:
+        return False
+    win = _fin(book.get("win_rate")) if "win_rate" in book else None
+    if "win_rate" in book and (win is None or not 0.0 <= win <= 100.0):
+        return False
+    avg = _fin(book.get("avg_r")) if "avg_r" in book else None
+    if "avg_r" in book and avg is None:
+        return False
+    ret = _fin(book.get("return_pct")) \
+        if "return_pct" in book else None
+    if "return_pct" in book and (ret is None or ret < -100.0):
+        return False
+    dd = _fin(book.get("max_dd_pct")) \
+        if "max_dd_pct" in book else None
+    if "max_dd_pct" in book and (dd is None or not 0.0 <= dd <= 100.0):
+        return False
+    sharpe = _fin(book.get("sharpe")) if "sharpe" in book else None
+    if sharpe is not None and avg is not None and (
+            (avg > 0 and sharpe < 0) or (avg < 0 and sharpe > 0)
+            or (avg == 0 and sharpe != 0)):
+        return False
+    if win is not None and count:
+        wins = round(win * count / 100.0)
+        if abs(win - 100.0 * wins / count) > 1e-6:
+            return False
+    if pf_inf:
+        if win is not None and win != 100.0:
+            return False
+        if avg is not None and avg <= 0:
+            return False
+    elif pf is not None:
+        if pf == 0 and win is not None and win != 0:
+            return False
+        if pf > 0 and win is not None and win == 0:
+            return False
+        if win is not None and win == 100.0:
+            return False       # no losses: pf is inf, never finite
+        if avg is not None and (
+                (pf < 1.0 and avg >= 0) or (pf > 1.0 and avg <= 0)
+                or (pf == 1.0 and avg != 0)):
+            return False
+    if win is not None and avg is not None and (
+            (win == 0 and avg > 0) or (win == 100.0 and avg <= 0)):
+        return False
+    if ret is not None:
+        if avg is not None and ((avg < 0 and ret >= 0)
+                                or (avg == 0 and ret > 0)):
+            return False
+        if win is not None and ((win == 0 and ret > 0)
+                                or (ret > 0 and win == 0)):
+            return False
+        if dd is not None and ((dd == 0 and ret < 0)
+                               or (ret == -100.0 and dd != 100.0)):
+            return False
+    return True
+
+
+def result_counts_ok(res) -> bool:
+    """n_signals is an exact int covering every sub-book count
+    (book trades and shadow n are subsets of the outcomes)."""
+    n = _int_ok(getattr(res, "n_signals", None))
+    if n is None or n < 0:
+        return False
+    for book, key in ((getattr(res, "book60", None), "trades"),
+                      (getattr(res, "book50", None), "trades"),
+                      (getattr(res, "shadow", None), "n"),
+                      (getattr(res, "shadow60", None), "n")):
+        if isinstance(book, dict) and key in book:
+            c = _int_ok(book.get(key))
+            if c is None or c < 0 or c > n:
+                return False
+    return True
 
 
 @dataclass
@@ -118,12 +332,12 @@ class ConfigResult:
 
 def _run_config(df: pd.DataFrame, states, years: float,
                 families: frozenset | None, name: str) -> ConfigResult:
-    _check_run_frame(df, 60.0)
-    check_states(df, states)
+    # Years are DERIVED from the frame span, never trusted from
+    # the caller: years=1e-9 inflated Sharpe by ~30000x.  The
+    # parameter stays for call-site compatibility and is ignored.
+    years = _check_run_frame(df, 60.0)
     families = check_families(families)
-    yrs = _fin(years)
-    if yrs is None or yrs <= 0:
-        raise ValueError("ablation years must be a positive number")
+    check_states(df, states, families=families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
         feature_families=families, **P2_FLAGS))
@@ -160,6 +374,8 @@ class AblationResult:
 def run_ablation(df: pd.DataFrame, peers: dict | None = None,
                  families: tuple = FAMILIES) -> AblationResult:
     years = _check_run_frame(df, 60.0)
+    if len(df) < 60:
+        raise ValueError("ablation frame too short to measure")
     check_peers(peers)
     check_families(families, allow_none=False)
     families = tuple(families)
@@ -176,9 +392,7 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
     all_res = _run_config(df, featured_states, years,
                           frozenset(families), "ALL families")
 
-    peers_avail = {}
-    for name, pdf in (peers or {}).items():
-        peers_avail[name] = bool(pdf is not None and len(pdf) > 100)
+    peers_avail = peers_available(peers)
     return AblationResult(
         bars=len(df), start=str(df.index[0]), end=str(df.index[-1]),
         years=years, peers_available=peers_avail, base=base,
@@ -191,35 +405,49 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
 
     UNMEASURED — never NEUTRAL/ADDS/DILUTES — when either side is
     non-finite, carries an impossible return (<-100%: equity is
-    floored), carries present-but-tiny/forged trade counts, or ran
-    on a different window than the other side."""
-    books = [getattr(res, "book60", None), getattr(base, "book60", None),
-             getattr(res, "shadow60", None),
-             getattr(base, "shadow60", None)]
-    if any(not isinstance(b, dict) for b in books):
-        return "UNMEASURED"
-    wa, wb = getattr(base, "window", None), getattr(res, "window", None)
-    if wa is not None and wb is not None and wa != wb:
-        return "UNMEASURED"  # different windows/data: no comparison
-    if not (count_measured(books[0], "trades")
-            and count_measured(books[1], "trades")
-            and count_measured(books[2], "n")
-            and count_measured(books[3], "n")):
-        return "UNMEASURED"
-    vals = [_fin(books[0].get("return_pct")),
-            _fin(books[1].get("return_pct")),
-            _fin(books[2].get("avg_r")),
-            _fin(books[3].get("avg_r"))]
-    if any(v is None for v in vals) or vals[0] < -100.0 \
-            or vals[1] < -100.0:
-        return "UNMEASURED"  # never NEUTRAL/ADDS on non-finite deltas
-    d_ret = vals[0] - vals[1]
-    d_shadow = vals[2] - vals[3]
-    if d_ret > 1.0 and d_shadow >= -0.005:
-        return "ADDS"
-    if d_ret < -1.0 or d_shadow < -0.010:
-        return "DILUTES"
-    return "NEUTRAL"
+    floored), has absent/tiny/forged trade counts or window, has
+    n_signals below its own book counts, carries pf/win/avg that
+    cannot coexist, or ran on different data than the other side.
+    Forged containers read UNMEASURED, never a crash."""
+    try:
+        books = [getattr(res, "book60", None),
+                 getattr(base, "book60", None),
+                 getattr(res, "shadow60", None),
+                 getattr(base, "shadow60", None)]
+        if any(not isinstance(b, dict) for b in books):
+            return "UNMEASURED"
+        wa, wb = getattr(base, "window", None), \
+            getattr(res, "window", None)
+        if not window_ok(wa) or not window_ok(wb) or wa != wb:
+            return "UNMEASURED"  # absent/different data: no comparison
+        if not (count_measured(books[0], "trades")
+                and count_measured(books[1], "trades")
+                and count_measured(books[2], "n")
+                and count_measured(books[3], "n")):
+            return "UNMEASURED"
+        if not (result_counts_ok(base) and result_counts_ok(res)):
+            return "UNMEASURED"
+        if not (book_consistent(books[0])
+                and book_consistent(books[1])
+                and book_consistent(books[2], "n")
+                and book_consistent(books[3], "n")):
+            return "UNMEASURED"
+        vals = [_fin(books[0].get("return_pct")),
+                _fin(books[1].get("return_pct")),
+                _fin(books[2].get("avg_r")),
+                _fin(books[3].get("avg_r"))]
+        if any(v is None for v in vals) or vals[0] < -100.0 \
+                or vals[1] < -100.0:
+            return "UNMEASURED"
+        d_ret = vals[0] - vals[1]
+        d_shadow = vals[2] - vals[3]
+        if d_ret > 1.0 and d_shadow >= -0.005:
+            return "ADDS"
+        if d_ret < -1.0 or d_shadow < -0.010:
+            return "DILUTES"
+        return "NEUTRAL"
+    except Exception:  # noqa: BLE001 - verdict crash guard
+        return "UNMEASURED"      # forged shape: unmeasured, no crash
 
 
 def _fmt(v, spec: str) -> str:
@@ -229,7 +457,54 @@ def _fmt(v, spec: str) -> str:
     return "inf" if v == float("inf") else "—"
 
 
+def check_anchor(res, return_pct: float, pf: float,
+                 trades: int = 199) -> None:
+    """An anchor row must reproduce its documented numbers or the
+    whole comparison is invalid — a drifted anchor (-50% / 3
+    trades) used to print under a "must reproduce" heading."""
+    book = getattr(res, "book60", None)
+    if not isinstance(book, dict) \
+            or _int_ok(book.get("trades")) != trades \
+            or _fin(book.get("return_pct")) is None \
+            or abs(book["return_pct"] - return_pct) > 0.05 \
+            or _fin(book.get("pf")) is None \
+            or abs(book["pf"] - pf) > 0.005 \
+            or not result_counts_ok(res) \
+            or not book_consistent(book):
+        raise ValueError(
+            f"anchor does not reproduce {return_pct:+.2f}% / "
+            f"PF {pf:.2f} / {trades} trades — comparison invalid")
+
+
+def check_report_row(res) -> None:
+    """A report row's books must be complete, typed, internally
+    consistent numbers — forged/missing fields are a named
+    refusal, never a KeyError or a printed nan."""
+    books = [getattr(res, "book60", None),
+             getattr(res, "book50", None),
+             getattr(res, "shadow60", None)]
+    if any(not isinstance(b, dict) for b in books) \
+            or _int_ok(getattr(res, "n_signals", None)) is None \
+            or not result_counts_ok(res):
+        raise ValueError("report row is not a measured result")
+    for key in ("trades", "pf", "return_pct", "max_dd_pct", "avg_r"):
+        if key not in books[0]:
+            raise ValueError(f"report row book60 missing {key}")
+    if _int_ok(books[0]["trades"]) is None \
+            or _int_ok(books[2].get("n")) is None \
+            or _fin(books[0]["return_pct"]) is None \
+            or _fin(books[0]["max_dd_pct"]) is None \
+            or _fin(books[0]["avg_r"]) is None \
+            or _fin(books[2].get("avg_r")) is None \
+            or _fin(books[1].get("return_pct")) is None \
+            or not book_consistent(books[0]) \
+            or not book_consistent(books[2], "n"):
+        raise ValueError("report row numbers are forged/inconsistent")
+
+
 def _row(label: str, base: ConfigResult, res: ConfigResult) -> str:
+    check_report_row(base)
+    check_report_row(res)
     b, r = res.book60, res.book50
     delta = None
     if _fin(res.shadow60.get("avg_r")) is not None \
@@ -249,9 +524,22 @@ def _row(label: str, base: ConfigResult, res: ConfigResult) -> str:
 
 def build_features_report(r: AblationResult) -> str:
     base = getattr(r, "base", None)
-    if base is None or getattr(r, "all_features", None) is None:
-        raise ValueError("ablation report needs base + all-features "
-                         "results")
+    if not isinstance(r, AblationResult) or base is None \
+            or getattr(r, "all_features", None) is None \
+            or not isinstance(getattr(r, "families", None), dict) \
+            or set(r.families) != set(FAMILIES) \
+            or any(not isinstance(v, ConfigResult)
+                   for v in r.families.values()) \
+            or not isinstance(base, ConfigResult) \
+            or not isinstance(r.all_features, ConfigResult) \
+            or _int_ok(getattr(r, "bars", None)) is None \
+            or r.bars <= 0 or _fin(getattr(r, "years", None)) is None \
+            or r.years <= 0 or not isinstance(r.start, str) \
+            or not isinstance(r.end, str):
+        raise ValueError("ablation report needs base + every family "
+                         "+ all-features results")
+    check_peers_available(r.peers_available)
+    check_anchor(base, 18.17, 1.16)
     lines = [
         "# GoldenSwing — Feature Layer (Phase 3)",
         "",
@@ -261,10 +549,7 @@ def build_features_report(r: AblationResult) -> str:
         "ONLY change per row is which feature families add score "
         "backing in the detector.",
         "",
-        "**RS peers:** " + ", ".join(
-            f"{k} {'available' if v else 'UNAVAILABLE (degraded)'}"
-            for k, v in sorted(r.peers_available.items()))
-        + ". RS rows below are meaningful only for available peers.",
+        peers_line(r.peers_available),
         "",
         f"## Baseline (Phase 2, features off) — book @ ≥60",
         "",
@@ -294,8 +579,7 @@ def build_features_report(r: AblationResult) -> str:
             verdict_for(base, base), "—"),
     ]
     for fam in FAMILIES:
-        if fam in r.families:
-            lines.append(_row(fam, base, r.families[fam]))
+        lines.append(_row(fam, base, r.families[fam]))
     lines.append(_row("ALL families", base, r.all_features))
     lines += [
         "",

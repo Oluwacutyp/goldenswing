@@ -134,8 +134,9 @@ def daily_pools(trigger: pd.DataFrame) -> dict:
     it before 06:00 on D is lookahead, so the run loop uses
     :func:`causal_asia_arrays` for Asia and this only for PDH/PDL.
     Corrupt bars are absent (an inf high used to become PDH and the
-    Asia pool for the next day); a frame without a datetime clock
-    has no pools."""
+    Asia pool for the next day); a missing/corrupt previous
+    calendar day yields no PDH/PDL (never an older day's); a frame
+    without a datetime clock has no pools."""
     idx = _utc_index(trigger)
     if idx is None or not len(trigger):
         return {}
@@ -145,21 +146,29 @@ def daily_pools(trigger: pd.DataFrame) -> dict:
     _o, highs, lows, _c, valid = arrs
     out: dict = {}
     dates = sorted(set(idx.date))
-    prev_high = prev_low = None
+    # PDH/PDL is the PREVIOUS CALENDAR day only: a missing day
+    # (weekend/holiday gap in the frame) or a fully corrupt day
+    # means no previous day — carrying an older day's high forward
+    # pooled a stale level as if it were yesterday's.
+    day_high: dict = {}
+    day_low: dict = {}
+    for d in dates:
+        mask = (idx.date == d) & valid
+        if mask.any():
+            day_high[d] = float(highs[mask].max())
+            day_low[d] = float(lows[mask].min())
     for d in dates:
         mask = (idx.date == d) & valid
         asia_mask = mask & (idx.hour >= 0) & (idx.hour < 6)
+        prev = d - pd.Timedelta(days=1)
         out[d] = {
-            "pdh": prev_high,
-            "pdl": prev_low,
+            "pdh": day_high.get(prev),
+            "pdl": day_low.get(prev),
             "asia_high": float(highs[asia_mask].max())
             if asia_mask.any() else None,
             "asia_low": float(lows[asia_mask].min())
             if asia_mask.any() else None,
         }
-        if mask.any():
-            prev_high = float(highs[mask].max())
-            prev_low = float(lows[mask].min())
     return out
 
 
@@ -355,6 +364,15 @@ def limit_fill_scan(opens, highs, lows, valid, *, start, last,
     for j in range(start_i, last_i + 1):
         if not valid[j]:
             continue
+        # the mask is a claim, not proof: a "valid" bar whose
+        # prices are non-finite, non-positive or geometrically
+        # impossible (high < low, open outside [low, high]) is
+        # corrupt input — refuse the scan, never fill through it
+        if not (math.isfinite(opens[j]) and math.isfinite(highs[j])
+                and math.isfinite(lows[j]) and opens[j] > 0
+                and highs[j] > 0 and lows[j] > 0
+                and lows[j] <= opens[j] <= highs[j]):
+            return None, True
         if direction == 1 and opens[j] < poi_bottom:
             return None, True
         if direction == -1 and opens[j] > poi_top:
@@ -462,6 +480,35 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
     zone_dur, bias_dur = _frame_duration(zone), _frame_duration(bias_df)
     veto_durs = {vtf: _frame_duration(vdf)
                  for vtf, vdf in veto_dfs.items()}
+    # HTF freshness + spacing.  Freshness refuses: an HTF clock
+    # that does not overlap the trigger window (stale a year back,
+    # or wholly in the future) cannot bias these trades — it used
+    # to run and trade on ancient structure.  Spacing is surfaced:
+    # a frame labelled H1 whose bars are 5 minutes apart is not
+    # an H1 bias, but supplied-frame callers (and this module's
+    # own suite) feed window frames whose spacing is derived
+    # from the data for causality; the mismatch is named in the
+    # result instead of silently pretending the label is true.
+    htf_spacing_warnings: list[str] = []
+
+    def _check_htf(frame, label, tf_name, dur):
+        expected = TF_MINUTES.get(tf_name)
+        if expected is not None and dur is not None:
+            spacing = dur.total_seconds() / 60.0
+            if abs(spacing - expected) > max(1.0, 0.25 * expected):
+                htf_spacing_warnings.append(
+                    f"{label} frame labelled {tf_name} has "
+                    f"{spacing:.1f}min bar spacing")
+        if len(frame) and (frame.index[-1] < trigger.index[0]
+                           or frame.index[0] > trigger.index[-1]):
+            raise ValueError(
+                f"{label} frame clock does not overlap the "
+                "trigger window (stale/future HTF)")
+
+    _check_htf(bias_df, "bias", preset.bias_tf, bias_dur)
+    _check_htf(zone, "zone", preset.zone_tf, zone_dur)
+    for vtf, vdf in veto_dfs.items():
+        _check_htf(vdf, f"veto {vtf}", vtf, veto_durs.get(vtf))
 
     trades: list[dict] = []
     blocked_trades: list[dict] = []
@@ -800,6 +847,7 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         "n_trigger_bars": n,
         "evaluated_bars": evaluated,
         "rejects": dict(rejects),
+        "htf_spacing_warnings": htf_spacing_warnings,
         "veto_blocked": int(rejects.get("hard_veto", 0)),
         "veto_enabled": bool(enable_veto),
         "veto_blocked_by_direction": dict(veto_blocked_by_direction),

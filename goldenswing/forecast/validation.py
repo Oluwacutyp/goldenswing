@@ -83,13 +83,15 @@ n; a metric under ``REPORT_MIN_N`` renders as
 
 **Verdicts.**  Per horizon × method, from the holdout segment
 when its n is verdict-grade (``VERDICT_MIN_N``), else from all
-scored rows and marked provisional.  A cell is WITHIN BAND when
-every applicable stated bar passes: interval coverage within
-``COVERAGE_TOL`` of nominal, ECE at or under ``ECE_MAX`` (the
-same bar F2's graduation uses), direction hit rate above the
-chance line, point skill better than the naive.  Components
-with insufficient n neither pass nor fail — they are named as
-unmeasured.  The battery NEVER promotes anything: no order,
+scored rows and marked provisional.  A cell is WITHIN BAND only
+when ALL FOUR stated bars were measured and pass: interval
+coverage within ``COVERAGE_TOL`` of nominal, ECE at or under
+``ECE_MAX`` (the same bar F2's graduation uses), direction hit
+rate above the chance line, point skill better than the naive.
+A component with insufficient n is named unmeasured and the
+cell reads INSUFFICIENT DATA, never within band on the strength
+of the components that happened to be measured (bt5b).  The
+battery NEVER promotes anything: no order,
 sizing, risk or graduation path reads this module.  It reports;
 promotion stays a separate owner decision.
 
@@ -854,8 +856,10 @@ def _splits(rows: list[dict],
 def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
     """One cell's verdict, from the holdout when the holdout is
     verdict-grade, else from all scored rows (provisional —
-    stated, never hidden).  Components with insufficient n are
-    unmeasured: they neither pass nor fail."""
+    stated, never hidden).  ``within_band`` requires every
+    component measured AND passing; an unmeasured component
+    makes the cell insufficient_data (named in ``unmeasured``),
+    unless a measured component already failed it."""
     hold = scored["holdout"]
     pooled = scored["pooled"]
     if hold["point"]["n"] >= VERDICT_MIN_N:
@@ -894,14 +898,18 @@ def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
                                  "n": po["n"]}
         if not ok:
             fails.append("point_skill")
-    if po["n"] < REPORT_MIN_N or not checks:
-        state = "insufficient_data"
-    elif fails:
+    unmeasured = [name for name in
+                  ("coverage", "ece", "direction", "point_skill")
+                  if name not in checks]
+    if fails:
         state = "outside_band"
+    elif po["n"] < REPORT_MIN_N or unmeasured:
+        state = "insufficient_data"
     else:
         state = "within_band"
     return {"state": state, "segment": seg_name, "firm": firm,
             "n": po["n"], "checks": checks, "fails": fails,
+            "unmeasured": unmeasured,
             "mae_usd": po["mae_usd"], "coverage": iv["coverage"],
             "hit_rate": di["hit_rate"], "ece": pr["ece"]}
 
@@ -1080,12 +1088,26 @@ def _verdict_slice(verdict) -> dict | None:
         return None
     if not firm and segment != "pooled":
         return None
-    if state == "within_band" and (fails or n < REPORT_MIN_N):
+    unmeasured = verdict.get("unmeasured")
+    if unmeasured is not None and (
+            not isinstance(unmeasured, list)
+            or not all(isinstance(u, str) and u in _VERDICT_FAILS
+                       for u in unmeasured)
+            or len(set(unmeasured)) != len(unmeasured)
+            or set(unmeasured) & set(fails)):
+        return None
+    # within_band is earned by ALL components: a slice that does
+    # not state its unmeasured set empty (legacy/forged shape)
+    # wins nothing.  outside_band legacy slices stay readable —
+    # a named fail blocks regardless of what else was unmeasured.
+    if state == "within_band" and (fails or n < REPORT_MIN_N
+                                   or unmeasured != []):
         return None
     if state == "outside_band" and not fails:
         return None
     return {"state": state, "firm": firm, "segment": segment,
-            "n": n, "fails": list(fails)}
+            "n": n, "fails": list(fails),
+            "unmeasured": list(unmeasured or [])}
 
 
 def battery_summary(result: dict[str, Any], *,
@@ -1213,8 +1235,11 @@ def _verdict_line(cell: dict) -> str:
     tag = tag_for(cell["horizon"])
     seg = v["segment"] + ("" if v["firm"] else ", provisional")
     if v["state"] == "insufficient_data":
+        unmeasured = v.get("unmeasured") or []
+        tail = (f" — unmeasured: {', '.join(unmeasured)}"
+                if unmeasured else "")
         return (f"- {tag} {cell['method']}: — INSUFFICIENT "
-                f"DATA (n={v['n']})")
+                f"DATA (n={v['n']}){tail}")
     parts = [f"point MAE {_usd(v['mae_usd'])} (n={v['n']})"]
     if v["coverage"] is not None:
         parts.append(f"coverage {_num(v['coverage'])}")

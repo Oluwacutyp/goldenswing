@@ -18,7 +18,9 @@ GOOD = {
          "horizon": 24},
     "calibration": {"n": 100, "ece": 0.05},
     "friction": {"n_signals": 50, "n_refused": 2, "hit_rate": 0.60},
-    "stability": {"chunks": [{"n": 30, "auc": 0.60}] * 3,
+    "stability": {"chunks": [{"n": 34, "auc": 0.60},
+                             {"n": 33, "auc": 0.60},
+                             {"n": 33, "auc": 0.60}],
                   "pooled_auc": 0.60}}
 
 
@@ -39,7 +41,9 @@ def test_nan_measurements_never_pass():
             {"oos": {**GOOD["oos"], "auc_dn": NAN}},
             {"calibration": {"n": 100, "ece": NAN}},
             {"friction": {**GOOD["friction"], "hit_rate": NAN}},
-            {"stability": {"chunks": [{"n": 30, "auc": NAN}] * 3,
+            {"stability": {"chunks": [{"n": 34, "auc": NAN},
+                                          {"n": 33, "auc": NAN},
+                                          {"n": 33, "auc": NAN}],
                            "pooled_auc": NAN}}):
         v = _verdict(**over)
         assert v["live_allowed"] is False, over
@@ -53,7 +57,9 @@ def test_impossible_measurements_never_pass():
             {"friction": {**GOOD["friction"], "hit_rate": 1.5}},
             {"friction": {"n_signals": 10, "n_refused": 50,
                           "hit_rate": 0.9}},
-            {"stability": {"chunks": [{"n": 30, "auc": 9.0}] * 3,
+            {"stability": {"chunks": [{"n": 34, "auc": 9.0},
+                                          {"n": 33, "auc": 9.0},
+                                          {"n": 33, "auc": 9.0}],
                            "pooled_auc": 9.0}}):
         assert _verdict(**over)["live_allowed"] is False, over
 

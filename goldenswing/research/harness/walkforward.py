@@ -10,7 +10,16 @@ Ported shapes: Nexus ``research/walkforward.py`` and
   ``insufficient_reason`` — never a silent pass/fail on zeroed metrics;
 - the OOS gate's economic floor: OOS expectancy must clear 0.02R
   (below that, an edge is inside execution-cost noise), and relative
-  degradation from in-sample is capped.
+  degradation from in-sample is capped;
+- evidence floors (bt5b): every window/fold side needs at least
+  ``MIN_WINDOW_N`` samples, train AND validation expectancy must
+  be positive (a non-positive reference has nothing to degrade
+  from — it fails, it does not pass at degradation 0), the
+  walk-forward verdict pools every fold's OOS samples and holds
+  the pooled expectancy to the same 0.02R floor (an unweighted
+  fold average let a small winning fold outvote a large losing
+  one), and the playbook label is bound to the samples: a verdict
+  stamped with a playbook the samples do not carry is refused.
 
 This is measurement infrastructure.  Nothing here gates live trades,
 demotes a playbook, or creates a shadow tier — verdicts are evidence
@@ -44,6 +53,11 @@ MIN_PASS_FRACTION = 0.5
 #: the friction model's own noise band.
 MIN_ECONOMIC_OOS_EXPECTANCY_R = 0.02
 MAX_OOS_DEGRADATION = 1.0
+#: Minimum samples per window (OOS gate) / per fold side
+#: (walk-forward).  Below five trades a window's expectancy is
+#: one trade's opinion; both engines fail closed under it.
+MIN_WINDOW_N = 5
+MIN_FOLD_N = MIN_WINDOW_N
 
 
 @dataclass(frozen=True)
@@ -67,6 +81,8 @@ class WalkForwardResult:
     degradation: float
     assumptions_provenance: str
     insufficient_reason: str = ""
+    pooled_oos_n: int = 0
+    pooled_oos_expectancy_r: float = 0.0
 
     def summary(self) -> str:
         if self.insufficient_reason:
@@ -75,6 +91,8 @@ class WalkForwardResult:
                  f"{'PASS' if self.passed else 'FAIL'} "
                  f"avg_val={self.avg_val_expectancy_r:+.3f}R "
                  f"avg_oos={self.avg_oos_expectancy_r:+.3f}R "
+                 f"pooled_oos={self.pooled_oos_expectancy_r:+.3f}R"
+                 f"(n={self.pooled_oos_n}) "
                  f"degradation={self.degradation:.2f} "
                  f"[{self.assumptions_provenance}]")]
         for f in self.folds:
@@ -128,6 +146,19 @@ def _ensure_sample_friction(samples, assumptions, allow, context):
             "frictionless analytics")
 
 
+def _bind_playbook(samples, playbook: str, context: str) -> None:
+    """The verdict's playbook label must be the samples' own:
+    mixed pools and relabeled evidence are refused, never
+    stamped.  An empty pool binds nothing (insufficiency is
+    reported by the caller)."""
+    carried = {s.playbook for s in samples}
+    if carried and carried != {playbook}:
+        raise ValueError(
+            f"{context}: playbook label {playbook!r} does not "
+            f"match the samples' playbook(s) {sorted(carried)} — "
+            "a verdict is bound to the population it measured")
+
+
 class WalkForwardEngine:
     def __init__(self, assumptions: ExecutionAssumptions,
                  min_pass_fraction: float = MIN_PASS_FRACTION) -> None:
@@ -157,6 +188,7 @@ class WalkForwardEngine:
         samples = validate_samples(samples)
         if not isinstance(playbook, str) or not playbook:
             raise ValueError("playbook must be a non-empty string")
+        _bind_playbook(samples, playbook, "WalkForwardEngine.validate")
         n_splits_i = exact_int(n_splits)
         if n_splits_i is None or n_splits_i < 1:
             raise ValueError(f"n_splits must be int >= 1, got {n_splits!r}")
@@ -190,34 +222,48 @@ class WalkForwardEngine:
                     f"NO_FOLDS: {len(samples)} samples cannot form "
                     f"{n_splits} purged folds"))
         results: list[FoldResult] = []
+        pooled_oos_samples: list[TradeSample] = []
         for fold in folds:
             val = compute_backtest(fold.validation, self.assumptions)
             oos = compute_backtest(fold.oos, self.assumptions)
+            pooled_oos_samples.extend(fold.oos)
             ok = (val.expectancy_r > MIN_FOLD_EXPECTANCY_R
                   and oos.expectancy_r >= MIN_FOLD_EXPECTANCY_R
-                  and len(fold.train) > 0
-                  and val.n > 0 and oos.n > 0)
+                  and len(fold.train) >= MIN_FOLD_N
+                  and val.n >= MIN_FOLD_N and oos.n >= MIN_FOLD_N)
             results.append(FoldResult(
                 fold=fold.fold, train_n=len(fold.train), val=val, oos=oos,
                 purged=fold.purged, embargoed=fold.embargoed,
                 status="PASS" if ok else "FAIL"))
         avg_val = sum(f.val.expectancy_r for f in results) / len(results)
         avg_oos = sum(f.oos.expectancy_r for f in results) / len(results)
+        pooled_oos = compute_backtest(pooled_oos_samples,
+                                      self.assumptions)
         passes = sum(1 for f in results if f.status == "PASS")
-        # Fewer folds than requested, or a fold emptied on any
-        # side by purge/embargo, is missing evidence — it can
-        # never average into a pass.
+        # Fewer folds than requested, or a fold thinned below the
+        # evidence floor on any side by purge/embargo, is missing
+        # evidence — it can never average into a pass.  The pooled
+        # OOS expectancy (every fold's OOS trades, trade-weighted)
+        # must clear the same 0.02R economic floor as the OOS
+        # gate; the unweighted fold average alone let small
+        # winning folds outvote large losing ones (bt5b).
         complete = (len(results) == n_splits and all(
-            f.train_n > 0 and f.val.n > 0 and f.oos.n > 0
+            f.train_n >= MIN_FOLD_N and f.val.n >= MIN_FOLD_N
+            and f.oos.n >= MIN_FOLD_N
             for f in results))
         passed = (complete
                   and passes / len(results) >= self.min_pass_fraction
-                  and avg_oos >= MIN_FOLD_EXPECTANCY_R)
+                  and avg_oos >= MIN_ECONOMIC_OOS_EXPECTANCY_R
+                  and pooled_oos.n >= MIN_FOLD_N
+                  and pooled_oos.expectancy_r
+                  >= MIN_ECONOMIC_OOS_EXPECTANCY_R)
         return WalkForwardResult(
             playbook=playbook, folds=results, passed=passed,
             avg_val_expectancy_r=avg_val, avg_oos_expectancy_r=avg_oos,
             degradation=compute_relative_degradation(avg_val, avg_oos),
-            assumptions_provenance=self.assumptions.provenance)
+            assumptions_provenance=self.assumptions.provenance,
+            pooled_oos_n=pooled_oos.n,
+            pooled_oos_expectancy_r=pooled_oos.expectancy_r)
 
 
 class OOSGate:
@@ -259,6 +305,7 @@ class OOSGate:
         samples = validate_samples(samples)
         if not isinstance(playbook, str) or not playbook:
             raise ValueError("playbook must be a non-empty string")
+        _bind_playbook(samples, playbook, "OOSGate.evaluate")
         ensure_not_zero_friction(self.assumptions,
                                 allow=allow_zero_friction,
                                 context="OOSGate.evaluate")
@@ -275,13 +322,24 @@ class OOSGate:
         degradation = compute_relative_degradation(train.expectancy_r,
                                                    oos.expectancy_r)
         reasons: list[str] = []
-        if train.n == 0:
-            reasons.append("train window empty after purge/embargo")
-        if val.n == 0:
+        for name, window in (("train", train), ("validation", val),
+                             ("OOS", oos)):
+            if window.n < MIN_WINDOW_N:
+                reasons.append(
+                    f"{name} window n={window.n} below evidence "
+                    f"floor {MIN_WINDOW_N} after purge/embargo")
+        # A non-positive train reference has nothing to degrade
+        # from: it fails outright (degradation reads 1.0, never
+        # the old 0.0 that waved losing in-sample books through
+        # on a lucky OOS tail).  Validation must earn too.
+        if train.expectancy_r <= 0:
             reasons.append(
-                "validation window empty after purge/embargo")
-        if oos.n == 0:
-            reasons.append("OOS window empty after purge/embargo")
+                f"train expectancy {train.expectancy_r:+.3f}R not "
+                "positive — no in-sample edge to validate")
+        if val.expectancy_r <= 0:
+            reasons.append(
+                f"validation expectancy {val.expectancy_r:+.3f}R "
+                "not positive")
         if oos.expectancy_r < self.min_oos_expectancy_r:
             reasons.append(
                 f"OOS expectancy {oos.expectancy_r:+.3f}R below "

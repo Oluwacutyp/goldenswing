@@ -100,6 +100,11 @@ def _forecast_pair(bar: pd.Timestamp, method: str, *,
     endpoint = close * (1.0 + ret / 100.0)
     ho = {"method": method, "direction": direction,
           "point_price": endpoint,
+          # Stated calibrated probabilities matching the
+          # fixture's always-up realization (ECE ~0.03): the
+          # battery verdict needs ECE measured, not absent.
+          "probabilities": {"state": "calibrated", "up": 0.95,
+                            "dn": 0.03, "neutral": 0.02},
           "interval": {"low": close * 0.99, "high": close * 1.01,
                        "coverage": 0.8}}
     bar_s = str(bar)
@@ -207,7 +212,7 @@ def _cell(state: str, firm: bool, n: int = 80) -> dict:
             "verdict": {"state": state, "firm": firm,
                         "segment": "holdout" if firm else "pooled",
                         "n": n, "fails": [] if state == "within_band"
-                        else ["direction"]}}
+                        else ["direction"], "unmeasured": []}}
 
 
 def _result(cells: dict, h2h: dict) -> dict:

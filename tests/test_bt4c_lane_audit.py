@@ -39,7 +39,11 @@ def _df(n=300, start="2026-01-01", freq="1h"):
                          "close": 100.0, "volume": 1.0}, index=idx)
 
 
-def _cr(ret, avg, trades=199, n=199, window=None):
+_WIN = ("2026-01-01 00:00:00+00:00", "2026-01-13 11:00:00+00:00",
+        300, "a" * 64)
+
+
+def _cr(ret, avg, trades=199, n=199, window=_WIN):
     return ConfigResult(
         name="x", n_signals=n,
         book60={"return_pct": ret, "trades": trades},
@@ -47,7 +51,7 @@ def _cr(ret, avg, trades=199, n=199, window=None):
         window=window)
 
 
-def _vr(ret, dd, trades=199, window=None):
+def _vr(ret, dd, trades=199, window=_WIN):
     return ValResult(
         name="x", n_signals=trades,
         book60={"return_pct": ret, "max_dd_pct": dd, "trades": trades},
@@ -67,7 +71,9 @@ def test_verdict_tiny_or_forged_counts_unmeasured():
     # Impossible return (equity floored at -100%) is forged, not a delta.
     assert verdict_for(_cr(-150, 0), _cr(5, 0.1)) == "UNMEASURED"
     # Different windows/data must never be compared.
-    w1, w2 = ("a", "b", 100), ("c", "d", 100)
+    w1 = _WIN
+    w2 = ("2026-02-01 00:00:00+00:00", "2026-02-13 11:00:00+00:00",
+          300, "b" * 64)
     assert verdict_for(_cr(0, 0, window=w1),
                        _cr(5, 0.1, window=w2)) == "UNMEASURED"
     # Clean measured comparison still verdicts.
@@ -89,12 +95,14 @@ def test_pick_winner_tiny_forged_or_cross_window():
     assert pick_winner(_vr(-150, 100),
                        _vr(0, 5)).book60["return_pct"] == 0
     # Cross-window: no winner invented (keeps a, like both-unmeasured).
-    a = _vr(50, 1, window=("a", "b", 1))
-    b = _vr(25, 5, window=("c", "d", 1))
+    a = _vr(50, 1)
+    b = _vr(25, 5, window=("2026-02-01 00:00:00+00:00",
+                            "2026-02-13 11:00:00+00:00", 300,
+                            "b" * 64))
     assert pick_winner(a, b) is a
     # Non-dict book60 is unmeasured, never a crash.
     bad = ValResult(name="x", n_signals=1, book60=None, book50={},
-                    shadow60={})
+                    shadow60={}, window=_WIN)
     assert pick_winner(bad, _vr(10, 5)).book60["return_pct"] == 10
     # Clean rule unchanged.
     assert pick_winner(_vr(20, 12), _vr(25, 15)).book60[
@@ -206,13 +214,16 @@ def test_gate_hits_forged_factors(monkeypatch):
         aoc_ablation, "GoldenSwingDetector",
         lambda cfg: NS(scan=lambda states: [sig, NS(factors=None),
                                             NS()]))
-    assert aoc_ablation._gate_hits(_df(), [NS()] * 300, None,
+    from goldenswing.reader.reader import MarketReader
+    df = _df()
+    states = MarketReader().read(df)
+    assert aoc_ablation._gate_hits(df, states, None,
                                 "concentration") \
         == (1, 3)
     with pytest.raises(ValueError):
-        aoc_ablation._gate_hits(_df(), [NS()] * 300, None, "")
+        aoc_ablation._gate_hits(df, states, None, "")
     with pytest.raises(ValueError):
-        aoc_ablation._gate_hits(_df(), [NS()] * 300, None, 42)
+        aoc_ablation._gate_hits(df, states, None, 42)
 
 
 # --------------------------------------------------- family measurement

@@ -26,7 +26,17 @@ import pandas as pd
 from ..features import FeatureEngine
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
-from .ablation import P2_FLAGS, check_families, check_peers, check_states
+from .ablation import (
+    P2_FLAGS,
+    check_anchor,
+    check_families,
+    check_peers,
+    check_peers_available,
+    check_report_row,
+    check_states,
+    peers_available,
+    peers_line,
+)
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
 from .harness import _check_run_frame, _fin, _int_ok
 from .validation import COMBO_A, ValResult, _fmt, run_config
@@ -50,8 +60,8 @@ def _gate_hits(df: pd.DataFrame, states, families,
     if not isinstance(needle, str) or not needle:
         raise ValueError("gate needle must be a non-empty string")
     _check_run_frame(df, 60.0)
-    check_states(df, states)
     families = check_families(families)
+    check_states(df, states, families=families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
         feature_families=families, **P2_FLAGS))
@@ -67,6 +77,8 @@ def _gate_hits(df: pd.DataFrame, states, families,
 
 def run_aoc(df: pd.DataFrame, peers: dict | None) -> dict:
     _check_run_frame(df, 60.0)
+    if len(df) < 60:
+        raise ValueError("aoc frame too short to measure")
     check_peers(peers)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
@@ -81,13 +93,17 @@ def run_aoc(df: pd.DataFrame, peers: dict | None) -> dict:
     diag = {}
     diag["aoc_gate_hits"], diag["n_signals"] = _gate_hits(
         df, featured_states, COMBO_A | {"aoc"}, "concentration")
-    diag["patterns_gate_hits"], _ = _gate_hits(
-        df, featured_states, COMBO_A | {"patterns_ctx"}, "pivot zone")
-    return {"results": results, "diag": diag}
+    diag["patterns_gate_hits"], diag["patterns_n_signals"] = \
+        _gate_hits(df, featured_states, COMBO_A | {"patterns_ctx"},
+                   "pivot zone")
+    return {"results": results, "diag": diag,
+            "peers_available": peers_available(peers)}
 
 
 def _row(label: str, base: ValResult, res: ValResult,
          verdict: str) -> str:
+    check_report_row(base)
+    check_report_row(res)
     b = res.book60
     delta = None
     if _fin(res.shadow60.get("avg_r")) is not None \
@@ -116,12 +132,18 @@ def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
            for k, _ in CONFIGS):
         raise ValueError("aoc report is missing config results")
     counts = [_int_ok(diag.get(k)) for k in
-              ("aoc_gate_hits", "n_signals", "patterns_gate_hits")]
+              ("aoc_gate_hits", "n_signals", "patterns_gate_hits",
+               "patterns_n_signals")]
     if any(c is None or c < 0 for c in counts) \
-            or counts[0] > counts[1]:
+            or counts[0] > counts[1] or counts[2] > counts[3] \
+            or counts[1] > len(df) or counts[3] > len(df):
         raise ValueError("aoc gate diagnostics are forged counts")
+    peers_avail = check_peers_available(
+        bundle.get("peers_available") or {})
     base = results["combo_a"]
     anchor = results["phase2"]
+    check_anchor(anchor, 18.17, 1.16)
+    check_anchor(base, 25.62, 1.22)
     lines = [
         "# GoldenSwing — AOC: Area of Concentration (Phase 4.5)",
         "",
@@ -172,6 +194,8 @@ def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
         f"**Data:** GC=F hourly, {len(df):,} bars, {df.index[0]} → "
         f"{df.index[-1]}. Same Phase-2 entries/exits/costs; the ONLY "
         "change per row is the detector's feature-family set.",
+        "",
+        peers_line(peers_avail),
         "",
         "**Anchors (must reproduce):** Phase-2 baseline "
         f"{_fmt(anchor.book60['return_pct'], '+.2f')}% / PF "

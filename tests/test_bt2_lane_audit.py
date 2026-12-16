@@ -136,9 +136,11 @@ def test_mtf12_summary_has_both_halves():
     flat = pd.DataFrame(
         {"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0},
         index=idx)
-    frames = {"H4": flat.copy(), "H1": flat.copy(),
-              "M15": flat.copy()}
-    res = run_mtf12_backtest(
-        frames, TimeframeConfig("H4", "H1", "M15", swing_n=3))
+    from goldenswing.backtest.mtf12 import build_tf_frames
+    preset = TimeframeConfig("H4", "H1", "M15", swing_n=3)
+    # True spacing: H1/H4 derived from the M15 frame, not the
+    # same 15-minute bars relabelled.
+    frames = build_tf_frames({"M15": flat}, preset)
+    res = run_mtf12_backtest(frames, preset)
     assert set(res["by_half"]) == {"first", "second"}
     assert res["by_half"]["first"]["total_trades"] == 0

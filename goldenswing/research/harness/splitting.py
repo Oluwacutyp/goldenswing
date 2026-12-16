@@ -2,11 +2,35 @@
 
 Ported shape: Nexus ``research/splitting.py`` (MIT) — temporal
 TRAIN | VALIDATION | OOS splits and expanding-window walk-forward
-folds; purge drops train samples whose outcome horizon crosses the
-boundary, embargo drops samples decided within the embargo window
-after a boundary (and, as in Nexus, train samples decided within the
-embargo before it).  Negative purge/embargo raise: they would
-silently disable the guard (Nexus BUG-244).  Explicit 0.0 stays legal.
+folds.  Negative purge/embargo raise: they would silently disable
+the guard (Nexus BUG-244).  Explicit 0.0 stays legal.
+
+ONE boundary convention, both splitters (bt5b): the boundary
+instant ``B`` between two blocks is the FIRST decision timestamp
+of the later block.  Against that one instant:
+
+- PURGE (earlier block, ``purge_seconds > 0``): a sample is purged
+  when its outcome is not knowable before ``B`` —
+  ``outcome_ts >= B`` (an exit stamped on the next segment's
+  first bar prices off that bar) —
+  or when it was decided inside the assumed label horizon before
+  ``B`` (``B - decision_ts < purge_seconds``).  ``purge_seconds``
+  is therefore honored as a horizon length, not an on/off flag:
+  a larger purge drops strictly more.  Explicit 0.0 disables the
+  purge entirely (the shared-timestamp drop below still applies).
+- EMBARGO (``embargo_seconds > 0``): earlier samples decided in
+  ``(B - embargo, B]`` and later samples decided in
+  ``[B, B + embargo)`` are embargoed — one symmetric zone around
+  ``B``, the same in ``split_temporal`` and ``walk_forward_folds``
+  (before bt5b the two splitters measured embargo from different
+  instants, so the first validation sample survived one and not
+  the other).
+
+Segment ``*_start`` / ``*_end`` fields are TRUE segment bounds:
+the first/last KEPT sample's decision timestamp in that segment
+(falling back to the pre-guard block's bounds, then the population
+edge, when the segment kept nothing) — never the neighbouring
+segment's boundary dressed as this segment's start.
 
 GS defaults differ from Nexus's M1-scalp defaults (300s/60s): GS
 playbooks hold up to 16 M15 bars (4h), so the default purge horizon
@@ -91,33 +115,52 @@ def _sorted(samples: list[TradeSample]) -> list[TradeSample]:
     return sorted(samples, key=lambda s: (s.decision_ts, s.sample_id))
 
 
-def _purge_embargo_train(block: list[TradeSample], boundary: datetime,
-                         purge_seconds: float,
-                         embargo_seconds: float) -> tuple[list, int, int]:
+def _guard_boundary(earlier: list[TradeSample],
+                    later_block: list[TradeSample],
+                    purge_seconds: float,
+                    embargo_seconds: float,
+                    boundary_block: list[TradeSample] | None = None,
+                    ) -> tuple[list, list, int, int]:
+    """Apply the one boundary convention at B = first decision
+    of ``boundary_block`` (default ``later_block``; pass the
+    pre-guard block when ``later_block`` already survived the
+    next boundary's guard, so B does not drift).  Returns
+    (earlier_kept, later_kept, purged, embargoed)."""
+    ref = boundary_block if boundary_block is not None \
+        else later_block
+    if not ref:
+        return list(earlier), list(later_block), 0, 0
+    boundary = min(s.decision_ts for s in ref)
     kept, purged, embargoed = [], 0, 0
-    for s in block:
-        # Outcome horizon crosses into the next window: the label was
-        # not knowable at the boundary — purge.  (Nexus shape; the
-        # purge_seconds>0 gate keeps explicit 0.0 a true opt-out.)
-        if purge_seconds > 0 and s.decision_ts <= boundary <= s.outcome_ts \
-                and s.outcome_ts > boundary:
+    for s in earlier:
+        gap = (boundary - s.decision_ts).total_seconds()
+        if purge_seconds > 0 and (s.outcome_ts >= boundary
+                                  or gap < purge_seconds):
             purged += 1
             continue
-        if embargo_seconds > 0 and \
-                (boundary - s.decision_ts).total_seconds() <= embargo_seconds:
+        if embargo_seconds > 0 and gap < embargo_seconds:
             embargoed += 1
             continue
         kept.append(s)
-    return kept, purged, embargoed
+    later_kept = []
+    for s in later_block:
+        if embargo_seconds > 0 and \
+                (s.decision_ts - boundary).total_seconds() \
+                < embargo_seconds:
+            embargoed += 1
+            continue
+        later_kept.append(s)
+    return kept, later_kept, purged, embargoed
 
 
-def _embargo_after(block: list[TradeSample], boundary: datetime,
-                   embargo_seconds: float) -> tuple[list, int]:
-    if embargo_seconds <= 0:
-        return list(block), 0
-    kept = [s for s in block
-            if (s.decision_ts - boundary).total_seconds() > embargo_seconds]
-    return kept, len(block) - len(kept)
+def _span(kept: list[TradeSample], block: list[TradeSample],
+          fallback: datetime) -> tuple[datetime, datetime]:
+    """True segment bounds: first/last kept decision, else the
+    pre-guard block's, else the population edge."""
+    rows = kept or block
+    if not rows:
+        return fallback, fallback
+    return rows[0].decision_ts, rows[-1].decision_ts
 
 
 def _drop_shared_boundary_ts(block, next_block):
@@ -167,35 +210,38 @@ def split_temporal(samples: list[TradeSample],
     val_n = min(val_n, max(0, remaining - 1))
     train_end = max(0, remaining - val_n)
     val_end = train_end + val_n
-    boundary_tv = (ordered[train_end - 1].decision_ts if train_end > 0
-                   else ordered[0].decision_ts)
-    boundary_vo = (ordered[val_end - 1].decision_ts if val_end > 0
-                   else boundary_tv)
-    train, purged, emb_tr = _purge_embargo_train(
-        ordered[:train_end], boundary_tv, purge_seconds, embargo_seconds)
-    validation, emb_val = _embargo_after(
-        ordered[train_end:val_end], boundary_tv, embargo_seconds)
-    # Validation outcomes crossing into OOS leak the same way train
-    # outcomes crossing into validation do — purge them too (GS
-    # tightening over the Nexus shape, which purged train only).
-    if purge_seconds > 0:
-        before = len(validation)
-        validation = [s for s in validation
-                      if not (s.decision_ts <= boundary_vo < s.outcome_ts)]
-        purged += before - len(validation)
-    oos, emb_oos = _embargo_after(ordered[val_end:], boundary_vo,
-                                  embargo_seconds)
-    train, shared_tr = _drop_shared_boundary_ts(
-        train, ordered[train_end:])
+    train_block = ordered[:train_end]
+    val_block = ordered[train_end:val_end]
+    oos_block = ordered[val_end:]
+    # Validation|OOS guard first: a validation sample that both
+    # sits in the train-boundary embargo zone and leaks into OOS
+    # is counted purged (the stronger reason); the kept set is
+    # the same intersection either way.  Validation outcomes
+    # crossing into OOS leak the same way train outcomes
+    # crossing into validation do — same guard, same convention.
+    validation, oos, purged, embargoed = _guard_boundary(
+        val_block, oos_block, purge_seconds, embargo_seconds)
+    train, validation, purged_tv, embargoed_tv = _guard_boundary(
+        train_block, validation, purge_seconds, embargo_seconds,
+        boundary_block=val_block)
+    purged += purged_tv
+    embargoed += embargoed_tv
+    train, shared_tr = _drop_shared_boundary_ts(train, val_block)
     validation, shared_val = _drop_shared_boundary_ts(
-        validation, ordered[val_end:])
+        validation, oos_block)
     purged += shared_tr + shared_val
+    train_start, train_last = _span(train, train_block,
+                                    ordered[0].decision_ts)
+    val_start, val_last = _span(validation, val_block,
+                                ordered[-1].decision_ts)
+    oos_start, oos_last = _span(oos, oos_block,
+                                ordered[-1].decision_ts)
     return TemporalSplit(
         train=train, validation=validation, oos=oos,
-        train_start=ordered[0].decision_ts, train_end=boundary_tv,
-        val_start=boundary_tv, val_end=boundary_vo,
-        oos_start=boundary_vo, oos_end=ordered[-1].decision_ts,
-        purged=purged, embargoed=emb_tr + emb_val + emb_oos)
+        train_start=train_start, train_end=train_last,
+        val_start=val_start, val_end=val_last,
+        oos_start=oos_start, oos_end=oos_last,
+        purged=purged, embargoed=embargoed)
 
 
 def walk_forward_folds(samples: list[TradeSample], n_splits: int = 3,
@@ -227,38 +273,40 @@ def walk_forward_folds(samples: list[TradeSample], n_splits: int = 3,
         val_end_idx = val_start_idx + block
         if val_end_idx > n:
             break
-        oos_end_idx = min(n, val_end_idx + block)
+        # The last fold's OOS block extends to the newest sample:
+        # floor-division remainder must not leave the freshest
+        # tail ungraded by every fold (bt5b).
+        oos_end_idx = n if k == n_splits - 1 \
+            else min(n, val_end_idx + block)
         train_block = ordered[:val_start_idx]
         val_block = ordered[val_start_idx:val_end_idx]
         oos_block = ordered[val_end_idx:oos_end_idx]
         if len(train_block) < block or not val_block:
             break
-        boundary = val_block[0].decision_ts
-        boundary_oos = oos_block[0].decision_ts if oos_block else boundary
-        train, purged, emb_tr = _purge_embargo_train(
-            train_block, boundary, purge_seconds, embargo_seconds)
-        validation, emb_val = _embargo_after(val_block, boundary,
-                                             embargo_seconds)
-        if purge_seconds > 0 and oos_block:
-            before = len(validation)
-            validation = [s for s in validation
-                          if not (s.decision_ts <= boundary_oos
-                                  < s.outcome_ts)]
-            purged += before - len(validation)
-        oos, emb_oos = _embargo_after(oos_block, boundary_oos,
-                                      embargo_seconds)
+        validation, oos, purged, embargoed = _guard_boundary(
+            val_block, oos_block, purge_seconds, embargo_seconds)
+        train, validation, purged_tv, embargoed_tv = \
+            _guard_boundary(train_block, validation,
+                            purge_seconds, embargo_seconds,
+                            boundary_block=val_block)
+        purged += purged_tv
+        embargoed += embargoed_tv
         train, shared_tr = _drop_shared_boundary_ts(train, val_block)
         validation, shared_val = _drop_shared_boundary_ts(
             validation, oos_block)
         purged += shared_tr + shared_val
+        train_start, train_last = _span(train, train_block,
+                                        ordered[0].decision_ts)
+        val_start, val_last = _span(validation, val_block,
+                                    ordered[-1].decision_ts)
+        oos_start, oos_last = _span(oos, oos_block,
+                                    ordered[-1].decision_ts)
         folds.append(WalkForwardFoldSplit(
             fold=k + 1, train=train, validation=validation, oos=oos,
-            train_start=ordered[0].decision_ts, train_end=boundary,
-            val_start=boundary, val_end=boundary_oos,
-            oos_start=boundary_oos,
-            oos_end=(oos_block[-1].decision_ts if oos_block
-                     else boundary_oos),
-            purged=purged, embargoed=emb_tr + emb_val + emb_oos))
+            train_start=train_start, train_end=train_last,
+            val_start=val_start, val_end=val_last,
+            oos_start=oos_start, oos_end=oos_last,
+            purged=purged, embargoed=embargoed))
     return folds
 
 

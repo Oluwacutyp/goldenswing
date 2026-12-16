@@ -43,17 +43,25 @@ from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.reader import MarketReader
 from .ablation import (
     P2_FLAGS,
+    book_consistent,
     check_families,
     check_peers,
+    check_peers_available,
     check_states,
     count_measured,
+    peers_available,
+    peers_line,
+    result_counts_ok,
     window_key,
+    window_ok,
 )
 from .data import REPO_ROOT, fetch_series_h1, load_gold_h1, load_peer_h1, load_peers
 from .harness import (
     BANDS,
     _check_run_frame,
     _fin,
+    _frame_arrays,
+    _int_ok,
     book_metrics,
     build_book,
     simulate_signal_v2,
@@ -88,6 +96,7 @@ class SuiteResult:
     years: float
     peers_note: str
     results: dict = field(default_factory=dict)   # config name -> ValResult
+    peers_available: dict = field(default_factory=dict)
 
 
 def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
@@ -98,8 +107,8 @@ def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
     are named refusals — they used to crash with IndexError or run
     on a negative span and report it as a measurement."""
     years = _check_run_frame(df, 60.0)
-    check_states(df, states)
     families = check_families(families)
+    check_states(df, states, families=families)
     detector = GoldenSwingDetector(DetectorConfig(
         emit_floor=35.0, golden_threshold=60.0,
         feature_families=families, **P2_FLAGS))
@@ -128,6 +137,11 @@ def run_config(df: pd.DataFrame, states, families, name: str) -> ValResult:
 def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
               instrument: str, peers_note: str) -> SuiteResult:
     years = _check_run_frame(df, 60.0)
+    if len(df) < 60:
+        raise ValueError("suite frame too short to measure")
+    if not all(isinstance(x, str)
+               for x in (label, instrument, peers_note)):
+        raise ValueError("suite label/instrument/peers_note are text")
     check_peers(peers)
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
@@ -139,33 +153,43 @@ def run_suite(df: pd.DataFrame, peers: dict | None, label: str,
     return SuiteResult(
         label=label, instrument=instrument, bars=len(df),
         start=str(df.index[0]), end=str(df.index[-1]), years=years,
-        peers_note=peers_note, results=results)
+        peers_note=peers_note, results=results,
+        peers_available=peers_available(peers))
 
 
 def _measured(r: ValResult):
     """(return_pct, max_dd_pct) when ``r`` is a measured book, else
-    None: non-finite numbers, an impossible return (<-100%) or
-    drawdown (outside [0, 100]), or present-but-tiny/forged trade
-    counts are unmeasured and cannot win."""
-    book = getattr(r, "book60", None)
-    if not isinstance(book, dict) or not count_measured(book, "trades"):
+    None: absent window/counts, n_signals below its own trades,
+    non-finite numbers, an impossible return (<-100%) or
+    drawdown (outside [0, 100]), pf/win/avg that cannot coexist,
+    or tiny/forged trade counts are unmeasured and cannot win."""
+    try:
+        book = getattr(r, "book60", None)
+        if not isinstance(book, dict) \
+                or not count_measured(book, "trades") \
+                or not window_ok(getattr(r, "window", None)) \
+                or not result_counts_ok(r) \
+                or not book_consistent(book):
+            return None
+        ret, dd = _fin(book.get("return_pct")), \
+            _fin(book.get("max_dd_pct"))
+        if ret is None or dd is None or ret < -100.0 \
+                or not 0.0 <= dd <= 100.0:
+            return None
+        return ret, dd
+    except Exception:  # noqa: BLE001 - forged shape: unmeasured
         return None
-    ret, dd = _fin(book.get("return_pct")), _fin(book.get("max_dd_pct"))
-    if ret is None or dd is None or ret < -100.0 \
-            or not 0.0 <= dd <= 100.0:
-        return None
-    return ret, dd
 
 
 def pick_winner(a: ValResult, b: ValResult) -> ValResult:
     """Pre-declared rule: higher book-@60 return; within 1.0pp, lower
-    MaxDD wins.  A config whose numbers are non-finite is unmeasured
-    and cannot win (NaN return used to win by comparison-false);
-    both unmeasured keeps ``a`` — no winner is invented.  A 1-trade
-    book cannot beat a measured one, and configs from different
+    MaxDD wins.  A config whose numbers are absent/non-finite/
+    inconsistent is unmeasured and cannot win; both unmeasured
+    keeps ``a`` — no winner is invented.  A 1-trade book cannot
+    beat a measured one, and configs from different (or absent)
     windows are never compared (keeps ``a``)."""
     wa, wb = getattr(a, "window", None), getattr(b, "window", None)
-    if wa is not None and wb is not None and wa != wb:
+    if not window_ok(wa) or not window_ok(wb) or wa != wb:
         return a
     ma, mb = _measured(a), _measured(b)
     if ma is None:
@@ -179,13 +203,27 @@ def pick_winner(a: ValResult, b: ValResult) -> ValResult:
 
 
 def _usable_h1(df) -> bool:
-    """A frame a suite can honestly run on: >1000 bars on a sorted,
-    deduplicated, NaT-free DatetimeIndex."""
-    return (isinstance(df, pd.DataFrame) and len(df) > 1000
+    """A frame a suite can honestly run on: >1000 sound OHLC bars
+    at hourly spacing on a sorted, deduplicated, NaT-free,
+    tz-aware DatetimeIndex.  Daily/1-minute/30-day spacing, inf
+    or geometrically impossible bars, and missing OHLC all read
+    unusable — they used to pass on bar count alone."""
+    if not (isinstance(df, pd.DataFrame) and len(df) > 1000
             and isinstance(df.index, pd.DatetimeIndex)
+            and df.index.tz is not None
             and not df.index.isna().any()
             and df.index.is_monotonic_increasing
-            and not df.index.has_duplicates)
+            and not df.index.has_duplicates):
+        return False
+    diffs = df.index.to_series().diff().dropna()
+    if not len(diffs):
+        return False
+    median_min = diffs.median().total_seconds() / 60.0
+    min_min = diffs.min().total_seconds() / 60.0
+    if not (54.0 <= median_min <= 66.0 and min_min >= 54.0):
+        return False
+    arrs = _frame_arrays(df)
+    return arrs is not None and bool(arrs[4].all())
 
 
 def load_btc_h1(refresh: bool = False) -> pd.DataFrame:
@@ -216,11 +254,21 @@ def _fmt(v, spec: str) -> str:
 
 
 def _suite_tables(s: SuiteResult) -> list[str]:
+    if not isinstance(s, SuiteResult) \
+            or not isinstance(s.results, dict) \
+            or _int_ok(s.bars) is None or s.bars < 0 \
+            or not all(isinstance(x, str) for x in
+                       (s.label, s.instrument, s.start, s.end,
+                        s.peers_note)):
+        raise ValueError("suite result is not a measured suite")
+    peers_avail = check_peers_available(s.peers_available)
     lines = [
         f"### {s.label}",
         "",
         f"**{s.instrument}** — {s.bars:,} bars, {s.start} → {s.end} "
         f"({_fmt(s.years, '.2f')} years). {s.peers_note}",
+        "",
+        peers_line(peers_avail),
         "",
         "| Config | Signals | Book trades | Win% | PF | Return | MaxDD | "
         "Sharpe | Book avg R | Shadow @≥60 avg R | Book@50 return |",
@@ -232,6 +280,18 @@ def _suite_tables(s: SuiteResult) -> list[str]:
                              f"{name!r}")
         r = s.results[name]
         b = r.book60
+        if not isinstance(b, dict) or not isinstance(
+                getattr(r, "book50", None), dict) or not isinstance(
+                getattr(r, "shadow60", None), dict) \
+                or _int_ok(getattr(r, "n_signals", None)) is None \
+                or _int_ok(b.get("trades")) is None \
+                or not result_counts_ok(r) or any(
+                    k not in b for k in ("win_rate", "pf",
+                                         "return_pct", "max_dd_pct",
+                                         "sharpe", "avg_r")) \
+                or "avg_r" not in r.shadow60 or "n" not in r.shadow60 \
+                or "return_pct" not in r.book50:
+            raise ValueError(f"suite config {name!r} is forged")
         lines.append(
             f"| {name} | {r.n_signals} | {b['trades']} | "
             f"{_fmt(b['win_rate'], '.1f')} | {_fmt(b['pf'], '.2f')} | "
@@ -246,6 +306,13 @@ def _suite_tables(s: SuiteResult) -> list[str]:
               "better avg R):", ""]
     for name, _ in CONFIGS:
         r = s.results[name]
+        if not isinstance(r.bands, (list, tuple)) or any(
+                not isinstance(bd, dict)
+                or _fin(bd.get("lo")) is None
+                or _fin(bd.get("hi")) is None
+                or "avg_r" not in bd or "n" not in bd
+                for bd in r.bands):
+            raise ValueError(f"suite config {name!r} bands forged")
         cells = " · ".join(
             f"{bd['lo']:.0f}–{bd['hi']:.0f}: "
             f"{_fmt(bd['avg_r'], '+.3f')}R "
@@ -269,9 +336,15 @@ def _jsonable(v):
 
 
 def suite_to_json(s: SuiteResult) -> dict:
+    if not isinstance(s, SuiteResult) \
+            or not isinstance(s.results, dict) or any(
+                not isinstance(r, ValResult)
+                for r in s.results.values()):
+        raise ValueError("suite result is not a measured suite")
     return _jsonable({
         "label": s.label, "instrument": s.instrument, "bars": s.bars,
         "start": s.start, "end": s.end, "years": s.years,
+        "peers_available": check_peers_available(s.peers_available),
         "results": {
             name: {
                 "n_signals": r.n_signals, "book60": r.book60,

@@ -22,32 +22,37 @@ from goldenswing.live.multitf import atr14, find_swings
 
 
 # ------------------------------------------------------------------ builders
-def _idx(n, start="2026-01-01"):
-    return pd.date_range(start, periods=n, freq="h", tz="UTC")
+def _idx(n, start="2026-01-01", freq="h"):
+    return pd.date_range(start, periods=n, freq=freq, tz="UTC")
 
 
-def _frame(prices, start="2026-01-01"):
-    """OHLC frame from closes: open = prev close, high/low = close ±0.25."""
+def _frame(prices, start="2026-01-01", freq="h"):
+    """OHLC frame from closes: open = prev close, high/low =
+    close ±0.25 expanded only as far as the open (true
+    geometry: the body sits inside the range even when the
+    trend step exceeds the wick; swing points unchanged)."""
     rows = []
     prev = prices[0]
     for c in prices:
-        rows.append((prev, c + 0.25, c - 0.25, c))
+        rows.append((prev, max(c + 0.25, prev),
+                     min(c - 0.25, prev), c))
         prev = c
     return pd.DataFrame(rows, columns=["open", "high", "low", "close"],
-                        index=_idx(len(prices), start))
+                        index=_idx(len(prices), start, freq))
 
 
 def zigzag(direction, n=40, start=100.0, slope=0.3, amp=1.5,
-           start_ts="2026-01-01"):
+           start_ts="2026-01-01", freq="h"):
     """Trending zigzag: strict fractal swings (period-7 sine) on top
     of a linear trend.  ``direction`` +1 rises (bias +1), -1 falls."""
     prices = [start + direction * slope * t
               + amp * math.sin(2 * math.pi * t / 7.0)
               for t in range(n)]
-    return _frame(prices, start_ts)
+    return _frame(prices, start_ts, freq)
 
 
-def event_frame(base=100.0, direction=1, n=40, start_ts="2026-01-01"):
+def event_frame(base=100.0, direction=1, n=40, start_ts="2026-01-01",
+                freq="h"):
     """40 bars whose LAST bar fires a BOS event in ``direction``.
 
     Prior bars zigzag gently around ``base`` (small bodies, no event);
@@ -56,16 +61,18 @@ def event_frame(base=100.0, direction=1, n=40, start_ts="2026-01-01"):
     """
     prices = [base + 0.3 * math.sin(2 * math.pi * t / 7.0)
               for t in range(n - 1)]
-    df = _frame(prices, start_ts)
+    df = _frame(prices, start_ts, freq)
     last_open = df["close"].iloc[-1]
     if direction == 1:
         last = (base - 2.0, base + 1.5, base - 3.0, base + 1.0)
     else:
         last = (base + 2.0, base + 3.0, base - 1.5, base - 1.0)
+    step = pd.Timedelta(minutes={"5min": 5, "15min": 15,
+                                 "30min": 30, "h": 60}[freq])
     last_row = pd.DataFrame([last], columns=["open", "high", "low", "close"],
-                            index=_idx(1, start_ts) + pd.Timedelta(hours=n - 1))
+                            index=_idx(1, start_ts, freq) + step * (n - 1))
     out = pd.concat([df, last_row])
-    assert out.index[-1] == _idx(n, start_ts)[-1]
+    assert out.index[-1] == _idx(n, start_ts, freq)[-1]
     return out
 
 
@@ -383,18 +390,23 @@ def _synthetic_frames(n_h1=120):
     """Long synthetic stack: H1 zigzag (no trigger anywhere), other
     TFs trending.  M15 extends past the H1 window to prove causal
     slicing excludes future bars on both paths."""
-    d1 = zigzag(+1, 60, start=90.0, slope=0.5, amp=3.0)
-    h4 = zigzag(+1, 60, start=95.0, slope=0.3, amp=1.5)
+    # True spacing (bt5): each TF on its own clock, HTF history
+    # starting before the H1 window (2026-01-01 + 120h) and the
+    # entry frames extending past its end.
+    d1 = zigzag(+1, 60, start=90.0, slope=0.5, amp=3.0,
+                start_ts="2025-11-07", freq="D")
+    h4 = zigzag(+1, 60, start=95.0, slope=0.3, amp=1.5,
+                start_ts="2025-12-26 04:00", freq="4h")
     poi, _lo, _hi = _h4_poi(h4)
     h1_prices = [poi + 0.3 * math.sin(2 * math.pi * t / 7.0)
                  for t in range(n_h1)]
     h1 = _frame(h1_prices)
     m15 = event_frame(base=100.0, direction=1, n=200,
-                      start_ts="2026-01-01")
+                      start_ts="2026-01-04", freq="15min")
     m30 = event_frame(base=100.0, direction=1, n=200,
-                      start_ts="2026-01-01")
+                      start_ts="2026-01-02", freq="30min")
     m5 = event_frame(base=100.0, direction=1, n=200,
-                     start_ts="2026-01-01")
+                     start_ts="2026-01-05 08:00", freq="5min")
     return {"D1": d1, "H4": h4, "H1": h1, "M15": m15, "M30": m30,
             "M5": m5}
 
@@ -434,11 +446,16 @@ def test_multi_oanda_feed_interface(monkeypatch):
     import goldenswing.feed.oanda as oanda_mod
     from goldenswing.feed import MultiOandaFeed
 
-    def _candles(base, n=3):
+    def _candles(base, gran, n=3):
         # Recent timestamps: the feed's staleness check runs on real
         # wall-clock time, so fixed 2026-01-01 bars would read stale.
+        # True spacing per granularity (bt5): D candles a day apart,
+        # M5 five minutes apart — not hourly bars under every label.
+        step = pd.Timedelta(minutes={"D": 1440, "H4": 240, "H1": 60,
+                                     "M30": 30, "M15": 15,
+                                     "M5": 5}[gran])
         now = pd.Timestamp.now(tz="UTC").floor("h")
-        return [{"time": (now - pd.Timedelta(hours=n - 1 - i)).isoformat(),
+        return [{"time": (now - step * (n - 1 - i)).isoformat(),
                  "complete": True,
                  "mid": {"o": base, "h": base + 1, "l": base - 1,
                          "c": base + 0.05},
@@ -452,7 +469,8 @@ def test_multi_oanda_feed_interface(monkeypatch):
             # the cross-check must pass for poll_status to be ok.
             return {"prices": [{"bids": [{"price": "102.00"}],
                                 "asks": [{"price": "102.10"}],
-                                "time": "2026-01-01T03:00:00Z"}]}
+                                "time": pd.Timestamp.now(
+                                    tz="UTC").isoformat()}]}
         # candles: granularity-specific base so TFs are distinguishable.
         # Keys are OANDA tokens: the D1 feed requests "D" (OANDA's
         # CandlestickGranularity enum has no "D1").
@@ -460,7 +478,7 @@ def test_multi_oanda_feed_interface(monkeypatch):
         requested.append(gran)
         base = {"D": 100.0, "H4": 101.0, "H1": 102.0, "M15": 103.0,
                 "M30": 104.0, "M5": 105.0}[gran]
-        return {"candles": _candles(base)}
+        return {"candles": _candles(base, gran)}
 
     requested: list = []
     monkeypatch.setattr(oanda_mod, "_get", _fake_get)

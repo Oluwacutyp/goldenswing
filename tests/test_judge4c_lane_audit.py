@@ -26,7 +26,9 @@ GOOD = {
             "horizon": 24},
     "calibration": {"n": 100, "ece": 0.05},
     "friction": {"n_signals": 50, "n_refused": 2, "hit_rate": 0.60},
-    "stability": {"chunks": [{"n": 30, "auc": 0.60}] * 3,
+    "stability": {"chunks": [{"n": 34, "auc": 0.60},
+                             {"n": 33, "auc": 0.60},
+                             {"n": 33, "auc": 0.60}],
                   "pooled_auc": 0.60}}
 
 
@@ -207,7 +209,7 @@ def _cell(state, firm, n=80, fails=None):
     return {"horizon": 24, "method": "fake",
             "verdict": {"state": state, "firm": firm,
                         "segment": "holdout" if firm else "pooled",
-                        "n": n,
+                        "n": n, "unmeasured": [],
                         "fails": [] if fails is None else fails}}
 
 
