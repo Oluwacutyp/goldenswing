@@ -84,8 +84,12 @@ EARLY_BREAKEVEN_R = 0.5
 def _num(value) -> float | None:
     """Finite float or None; bool/np.bool_/string is not an ATR
     read (finite_or parsed "5" and np.True_ as measurements)."""
-    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)) \
-            or value is None:
+    # Exact plain / numpy scalars only: a float subclass
+    # whose __float__ claims 10 while its value is 999 is
+    # not a measurement (intel6b).
+    if type(value) not in (int, float) and not (
+            isinstance(value, (np.integer, np.floating))
+            and type(value).__module__ == "numpy"):
         return None
     try:
         out = float(value)
@@ -121,9 +125,21 @@ def wilder_atr_series(frame) -> pd.Series:
     # outside) carry no ATR: NaN them so they cannot mint a
     # baseline. Wilder recursion over NaN stays NaN-honest via
     # atr_series' own finite handling; dropna() then excludes.
+    if isinstance(frame.index, pd.DatetimeIndex) and (
+            frame.index.hasnans
+            or frame.index.has_duplicates
+            or not frame.index.is_monotonic_increasing
+            or (len(frame) > 1
+                and (frame.index[-128:][1:]
+                     - frame.index[-128:][:-1]).max()
+                > pd.Timedelta(days=14))):
+        # Reversed/duplicate/spliced clocks: ATR over bars in
+        # no order minted a baseline (intel6b).
+        return pd.Series(dtype=float)
     sound = (np.isfinite(h) & np.isfinite(l) & np.isfinite(c)
              & (h > 0) & (l > 0) & (c > 0) & (h >= l)
-             & (c >= l) & (c <= h))
+             & (c >= l) & (c <= h)
+             & (l >= 0.01) & (h <= 1e7))
     if not sound.all():
         h = np.where(sound, h, np.nan)
         l = np.where(sound, l, np.nan)
@@ -135,10 +151,16 @@ def wilder_atr_series(frame) -> pd.Series:
 
 def baseline_atr(h4_frame) -> float:
     """Rolling median H4 ATR14 over the last 100 H4 bars (Wilder)."""
-    s = wilder_atr_series(h4_frame).dropna()
-    if len(s) == 0:
+    s = wilder_atr_series(h4_frame)
+    window = s.tail(BASELINE_BARS).dropna()
+    # Coverage: the baseline is a median over the last 100
+    # H4 bars. One ATR sample (14 bars) or a dropna reaching
+    # far behind the window counted partial coverage whole
+    # (intel6b); under 80 measured values in the window the
+    # baseline is unmeasured (0 -> HIGH, never NORMAL).
+    if len(window) < 80:
         return 0.0
-    return float(s.tail(BASELINE_BARS).median())
+    return float(window.median())
 
 
 def atr_regime(current_atr: float, baseline: float) -> dict:
@@ -150,12 +172,16 @@ def atr_regime(current_atr: float, baseline: float) -> dict:
     # proves otherwise. Ratio stays None — no measurement was
     # made, and a sentinel number would be journaled as one.
     cur_v, base_v = _num(current_atr), _num(baseline)
-    if cur_v is None or base_v is None or cur_v <= 0 \
-            or base_v <= 0:
+    # Absurd magnitudes (1e308 vs 1e308, 1e-300 vs 1e-300)
+    # ratioed to a fabricated NORMAL calm (intel6b).
+    if cur_v is None or base_v is None \
+            or not 1e-4 <= cur_v <= 1e6 \
+            or not 1e-4 <= base_v <= 1e6:
         return {"ratio": None, "regime": "HIGH",
-                "current": cur_v if cur_v and cur_v > 0 else None,
-                "baseline": base_v if base_v and base_v > 0
-                else None,
+                "current": cur_v if cur_v
+                and 1e-4 <= cur_v <= 1e6 else None,
+                "baseline": base_v if base_v
+                and 1e-4 <= base_v <= 1e6 else None,
                 "log": "ATR regime: HIGH (unmeasured ATR/baseline"
                        " — treated HIGH, never NORMAL)"}
     current_atr, baseline = cur_v, base_v
@@ -182,7 +208,8 @@ def scaled_thresholds(regime: str) -> dict:
     # Unknown regime is not NORMAL: junk read the loosest
     # thresholds (1.5/1.5/no fast path). Unmeasured volatility
     # demands the HIGH bar until it proves otherwise.
-    high = regime not in ("NORMAL", "ELEVATED")
+    high = type(regime) is not str \
+        or regime not in ("NORMAL", "ELEVATED")
     return {"disp_min_atr": DISP_MIN_HIGH if high
             else DISP_MIN_NORMAL,
             "volume_spike_min": VOLUME_SPIKE_HIGH if high
@@ -198,7 +225,7 @@ def scaled_time_stop(baseline_h1: int, ratio: float) -> int:
     if base_v is None or base_v != int(base_v):
         return 0
     baseline_h1 = int(base_v)
-    if baseline_h1 <= 0:
+    if baseline_h1 <= 0 or baseline_h1 > 1000:
         return 0
     # Unmeasured ratio (nan/inf/str/bool/<=0) is not ratio 1.0:
     # volatility nobody measured gets the SHORTEST stop, never
@@ -224,11 +251,15 @@ def remaining_time_stop(elapsed_h1: int, new_total_h1: int) -> int:
     # handed back the full stop (battery13).  Corrupt elapsed
     # means the stop is treated as already passed.
     elapsed_v = _num(elapsed_h1)
-    if elapsed_v is None:
+    total_v = _num(new_total_h1)
+    # Negative/fractional elapsed is corrupt, not zero
+    # elapsed handing back the full stop (intel6b).
+    if elapsed_v is None or total_v is None \
+            or elapsed_v < 0 or elapsed_v != int(elapsed_v) \
+            or total_v != int(total_v) or total_v > 1000:
         return 0
     elapsed_h1 = elapsed_v
-    new_total_h1 = _num(new_total_h1) or 0
-    elapsed_h1 = max(elapsed_h1, 0.0)
+    new_total_h1 = total_v
     if new_total_h1 <= 0:
         return 0
     if elapsed_h1 >= new_total_h1:
@@ -257,8 +288,10 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     unmeasured = ratio_v is None or ratio_v <= 0
     ratio = ratio_v if not unmeasured else None
     current_r = _num(current_r) or 0.0
+    if abs(current_r) > 1e4:
+        current_r = 0.0
     elapsed_v = _num(elapsed_h1)
-    if not isinstance(plan, dict):
+    if type(plan) is not dict:
         # A junk plan is not a plan to fabricate defaults into:
         # nothing is locked, and the trade exits — the wrapper
         # cannot state a stop it was never given.
@@ -269,7 +302,7 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     # adjusting the returned plan mutated the caller's.
     out = copy.deepcopy(plan)
     sl_v = _num(entry_sl)
-    if sl_v is not None and sl_v > 0:
+    if sl_v is not None and 0.01 <= sl_v <= 1e7:
         out["sl_locked"] = True
         out["sl"] = sl_v
     else:
@@ -286,7 +319,7 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     if jumped:
         stop_v = _num(out.get("time_stop_h1"))
         if stop_v is None or stop_v != int(stop_v) \
-                or stop_v <= 0:
+                or stop_v <= 0 or stop_v > 1000:
             # No stated baseline stop: shortest, never a
             # fabricated 12-bar default.
             new_total = TIME_STOP_MIN_H1

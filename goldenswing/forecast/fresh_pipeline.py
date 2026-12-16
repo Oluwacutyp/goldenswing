@@ -46,6 +46,8 @@ exists, and frozen in code:
 """
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pandas as pd
 
@@ -80,7 +82,7 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     minted trend=1/vol=0; a NaN ATR read vol=calm. EMA200
     needs its 200 bars before it states a trend."""
     def _series(value, index):
-        if isinstance(value, pd.Series) \
+        if type(value) is pd.Series \
                 and value.dtype.kind in "fiu" \
                 and not value.index.has_duplicates:
             return value.astype(float).reindex(index)
@@ -88,24 +90,39 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
         # corrupt stamps are unknown, never a crash.
         return pd.Series(np.nan, index=index, dtype=float)
 
-    if isinstance(close, pd.Series):
+    if type(close) is pd.Series:
         index = close.index
     else:
         index = pd.RangeIndex(len(close)) \
             if hasattr(close, "__len__") else pd.RangeIndex(0)
     if index.has_duplicates or not index.is_monotonic_increasing:
-        # Duplicate/reversed stamps are bars in no order: EMA
-        # over them minted trend=up from a shuffled series.
+        # Duplicate/reversed stamps are bars in no order:
+        # EMA over them minted trend=up from a shuffled series.
         return pd.DataFrame(
             {"trend": pd.Series(0, index=index, dtype=int),
              "vol": pd.Series(-1, index=index, dtype=int)})
     close = _series(close, index)
     atr = _series(atr, index)
+    if isinstance(index, pd.DatetimeIndex) and len(index) > 1 \
+            and (index[1:] - index[:-1]).max() \
+            > pd.Timedelta(days=14):
+        # Spliced clock (intel6b): labels are computed per
+        # contiguous segment — EMA/median never carry across
+        # a >14d missing-coverage gap, and monthly-spaced
+        # rows (segments of one) stay unknown. An old outage
+        # does not blind every later segment.
+        cuts = [0] + [i + 1 for i, gap in enumerate(
+            index[1:] - index[:-1])
+            if gap > pd.Timedelta(days=14)] + [len(index)]
+        parts = [regime_labels(close.iloc[a:b], atr.iloc[a:b])
+                 for a, b in itertools.pairwise(cuts)]
+        return pd.concat(parts)
     # Corrupt bars are absent, never a fabricated downtrend /
     # calm-vol read: non-finite or non-positive close/ATR rows
     # carry the unknown label in both regimes, and do not
     # poison the EMA/median for later bars.
-    sound = np.isfinite(close) & (close > 0)
+    sound = np.isfinite(close) & (close >= 0.01) \
+        & (close <= 1e7)
     clean_close = close.where(sound)
     ema = clean_close.ewm(span=200, adjust=False,
                           ignore_na=True, min_periods=200).mean()
@@ -113,7 +130,8 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     # up: >= minted trend=1 on a dead-flat tape.
     trend = np.where(sound & np.isfinite(ema) & (close != ema),
                      np.where(close > ema, 1, -1), 0)
-    atr_pct = (atr.where(np.isfinite(atr) & (atr > 0))
+    atr_pct = (atr.where(np.isfinite(atr) & (atr >= 1e-4)
+                         & (atr <= 1e6))
                / clean_close)
     median = atr_pct.rolling(500, min_periods=50).median()
     vol = np.where(np.isfinite(atr_pct) & np.isfinite(median),
@@ -137,7 +155,9 @@ def _clean_regimes(regimes, index) -> pd.DataFrame:
          "vol": np.full(len(index), -1, dtype=int)}, index=index)
     if regimes is None:
         return unknown
-    if not isinstance(regimes, pd.DataFrame) \
+    if type(regimes) is not pd.DataFrame \
+            or any(type(c) is not str
+                   for c in regimes.columns) \
             or regimes.columns.duplicated().any() \
             or not {"trend", "vol"} <= set(regimes.columns) \
             or len(regimes) != len(index) \
@@ -160,7 +180,9 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
     """Complete blocks of fresh labelled row positions, in
     time order. The partial tail is never graded — it waits
     for bars, it does not get a verdict early."""
-    bb = pos_int(block_bars)
+    bb = pos_int(block_bars) if type(block_bars) is int \
+        or (isinstance(block_bars, np.integer)
+            and type(block_bars).__module__ == "numpy") else None
     if bb is None:
         raise ValueError(
             f"plan_blocks: block_bars {block_bars!r} is not a "
@@ -168,7 +190,9 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
     block_bars = bb
     if isinstance(fresh_start, (bool, int, float, np.bool_,
                                 np.integer, np.floating)) \
-            or fresh_start is None:
+            or fresh_start is None \
+            or (isinstance(fresh_start, str)
+                and type(fresh_start) is not str):
         raise ValueError(
             "plan_blocks: fresh_start is not a timestamp")
     try:
@@ -215,9 +239,22 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
             "plan_blocks: fresh_start timezone disagrees with "
             "times — refused, never guessed")
     fresh = np.flatnonzero(known & (times >= start))
-    n_blocks = len(fresh) // block_bars
-    return [fresh[i * block_bars:(i + 1) * block_bars]
-            for i in range(n_blocks)]
+    # Coverage: a block is BLOCK_BARS H1 rows of one
+    # contiguous tape. Sparse (monthly) rows or a tail
+    # carried across a >14d missing-coverage gap counted
+    # partial coverage as a graded week (intel6b). Blocks
+    # form only inside contiguous runs.
+    blocks = []
+    run_start = 0
+    for i in range(1, len(fresh) + 1):
+        if i == len(fresh) or times[fresh[i]] \
+                - times[fresh[i - 1]] > pd.Timedelta(days=14):
+            run = fresh[run_start:i]
+            blocks.extend(
+                run[j * block_bars:(j + 1) * block_bars]
+                for j in range(len(run) // block_bars))
+            run_start = i
+    return blocks
 
 
 def due_blocks(state: dict | None, n_blocks: int) -> bool:
@@ -248,8 +285,9 @@ def _exact_count(value) -> int | None:
     """Exact int count. A float count (168.0 rows) was typed,
     not counted — the honest payload's counts are ints, and
     JSON round-trips preserve them."""
-    if isinstance(value, bool) or not isinstance(
-            value, (int, np.integer)):
+    if type(value) is not int and not (
+            isinstance(value, np.integer)
+            and type(value).__module__ == "numpy"):
         return None
     v = int(value)
     return v if 0 <= v <= 10 ** 9 else None
@@ -633,6 +671,26 @@ def _default_fit_predict(X, y_up, y_dn):
     return fit_predict
 
 
+def _exact_prob_array(values):
+    """prob_array with lying-subclass elements absent: a
+    float subclass claiming 0.9 is not a stated probability."""
+    if isinstance(values, np.ndarray) \
+            and values.dtype.kind in "fiu":
+        return prob_array(values)
+    try:
+        raw = np.asarray(values, dtype=object)
+    except (TypeError, ValueError):
+        return prob_array(values)
+    if raw.ndim == 0:
+        return prob_array(values)
+    cleaned = np.array(
+        [v if type(v) in (int, float) or (
+            isinstance(v, (np.integer, np.floating))
+            and type(v).__module__ == "numpy") else np.nan
+         for v in raw.ravel()], dtype=float).reshape(raw.shape)
+    return prob_array(cleaned)
+
+
 def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                    regimes=None, fit_predict=None,
                    fresh_start=FRESH_START,
@@ -641,6 +699,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
     returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
     if not isinstance(X, pd.DataFrame) or len(X.columns) == 0 \
+            or any(type(c) is not str for c in X.columns) \
             or X.columns.duplicated().any() \
             or any(X[c].dtype.kind not in "fiu" for c in X.columns) \
             or not isinstance(X.index, pd.DatetimeIndex) \
@@ -649,7 +708,8 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         raise ValueError(
             "evaluate_fresh: X is not a clean numeric frame "
             "on a chronological index")
-    if np.isinf(X.to_numpy(dtype=float)).any():
+    if np.isinf(X.to_numpy(dtype=float)).any() \
+            or (np.abs(X.to_numpy(dtype=float)) > 1e12).any():
         raise ValueError(
             "evaluate_fresh: X carries infinite features — "
             "corrupt magnitudes are not measurements")
@@ -660,7 +720,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         # positionally: values in X order under reversed
         # stamps graded labels against the wrong bars and
         # still went live. Non-Series arrays are positional.
-        if isinstance(values, pd.Series):
+        if type(values) is pd.Series:
             if values.index.has_duplicates:
                 return np.full(len(X), np.nan)
             return values.reindex(X.index)
@@ -686,6 +746,13 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         atr_arr = np.full(len(X), np.nan)
     if len(spread_arr) != len(X):
         spread_arr = np.full(len(X), np.nan)
+    # Absurd ATR/spread magnitudes are unmeasurable friction
+    # (refused), never a ratio that survives by scale.
+    atr_arr = np.where((atr_arr >= 1e-4) & (atr_arr <= 1e6),
+                       atr_arr, np.nan)
+    spread_arr = np.where(
+        (spread_arr >= 0) & (spread_arr <= 1e6),
+        spread_arr, np.nan)
     if fit_predict is None:
         fit_predict = _default_fit_predict(X, y_up, y_dn)
     Xv = X.to_numpy(dtype=float)
@@ -739,8 +806,9 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                     continue
                 # A scorer emitting inf / >1 / wrong-length
                 # probs states nothing on those rows.
-                up, dn, cal = (prob_array(up), prob_array(dn),
-                               prob_array(cal))
+                up, dn, cal = (_exact_prob_array(up),
+                               _exact_prob_array(dn),
+                               _exact_prob_array(cal))
                 if any(a.ndim != 1 for a in (up, dn, cal)) \
                         or not (len(up) == len(dn) == len(cal)
                                 == len(rows)):
@@ -874,9 +942,24 @@ def evaluate_frames(frames: dict, now=None) -> dict:
     from . import mtf as mtf_mod
     from .labels import build_labels_for_horizon
     from .mtf import TF_MINUTES, build_mtf_frame
+    # Input shape first (intel6b): junk frames crashed with
+    # TypeError, and a selective-equality TF key answered
+    # for "H1". Exact mapping, exact TF vocabulary, frames
+    # are DataFrames or absent.
+    # Unknown exact TFs (MN1) are skipped downstream, never
+    # merged; lying keys / junk frames are refused here.
+    if type(frames) is not dict or any(
+            type(tf) is not str
+            or (frame is not None
+                and not isinstance(frame, pd.DataFrame))
+            for tf, frame in frames.items()):
+        raise ValueError(
+            "evaluate_frames: frames is not a TF mapping")
     if now is not None:
         if isinstance(now, (bool, int, float, np.bool_,
-                            np.integer, np.floating)):
+                            np.integer, np.floating)) \
+                or (isinstance(now, str)
+                    and type(now) is not str):
             raise ValueError(
                 "evaluate_frames: now is not a timestamp")
         try:
@@ -889,9 +972,6 @@ def evaluate_frames(frames: dict, now=None) -> dict:
                 "evaluate_frames: now is not a timestamp")
         if cap.tzinfo is None:
             cap = cap.tz_localize("UTC")
-        if not isinstance(frames, dict):
-            raise ValueError(
-                "evaluate_frames: frames is not a mapping")
         capped = {}
         for tf, frame in frames.items():
             minutes = TF_MINUTES.get(tf)
@@ -962,6 +1042,17 @@ def fresh_block_count(h1_index, now=None) -> int:
         if cap.tzinfo is None:
             cap = cap.tz_localize("UTC")
         times = times[times <= cap]
-    fresh = int((times >= FRESH_START).sum())
-    labelled = max(0, fresh - HORIZON)
-    return labelled // BLOCK_BARS
+    fresh_times = times[times >= FRESH_START]
+    # Same coverage rule as plan_blocks: sparse rows are
+    # not H1 coverage; count labelled blocks per contiguous
+    # run only (intel6b).
+    total = 0
+    run = 1 if len(fresh_times) else 0
+    for i in range(1, len(fresh_times) + 1):
+        if i == len(fresh_times) or fresh_times[i] \
+                - fresh_times[i - 1] > pd.Timedelta(days=14):
+            total += max(0, run - HORIZON) // BLOCK_BARS
+            run = 1
+        else:
+            run += 1
+    return total

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .data import TF_MINUTES, valid_tf
+from .data import TF_MINUTES, clean_text, plain_str, plain_tf
 
 
 @dataclass(frozen=True)
@@ -37,31 +37,36 @@ class TimeframeRoleMap:
     expected_horizon: str
 
     def __post_init__(self):
-        # Exact clocks only: a list/W1 entry_tf crashed or silently
-        # disabled closed-bar filtering downstream.
+        # Exact clocks only, stored plain: a list/W1 entry_tf
+        # crashed or silently disabled closed-bar filtering, and
+        # a lying str subclass claiming "M5" over another value
+        # serialized as that other clock (intel6a).
         for name in ("context_tf", "formation_tf", "trigger_tf",
                      "entry_tf", "management_tf"):
-            if not valid_tf(getattr(self, name)):
+            plain = plain_tf(getattr(self, name))
+            if plain is None:
                 raise ValueError(
                     f"role map {name} must be a known timeframe, "
                     f"got {getattr(self, name)!r}")
-        if self.refinement_tf is not None \
-                and not valid_tf(self.refinement_tf):
-            raise ValueError(
-                f"role map refinement_tf {self.refinement_tf!r}")
-        inv = self.invalidation_tf
+            object.__setattr__(self, name, plain)
+        if self.refinement_tf is not None:
+            plain = plain_tf(self.refinement_tf)
+            if plain is None:
+                raise ValueError(
+                    f"role map refinement_tf {self.refinement_tf!r}")
+            object.__setattr__(self, "refinement_tf", plain)
+        inv = plain_str(self.invalidation_tf)
         parts = [p.strip() for p in inv.split(",")] \
-            if isinstance(inv, str) else []
-        if not parts or not all(valid_tf(p) for p in parts) \
+            if inv is not None else []
+        if not parts or not all(plain_tf(p) for p in parts) \
                 or len(set(parts)) != len(parts):
             raise ValueError(f"role map invalidation_tf {inv!r}")
-        if not isinstance(self.expected_horizon, str) \
-                or not self.expected_horizon.strip() \
-                or len(self.expected_horizon) > 128 or any(
-                    ord(c) < 32 or ord(c) == 127
-                    for c in self.expected_horizon):
+        object.__setattr__(self, "invalidation_tf", ",".join(parts))
+        horizon = clean_text(self.expected_horizon, 128)
+        if horizon is None or not horizon.strip():
             raise ValueError(
                 "role map expected_horizon must be bounded text")
+        object.__setattr__(self, "expected_horizon", horizon)
         # Clock coherence (every registered map satisfies it):
         # context is the broadest clock, formation inside it,
         # trigger inside formation, entry assessed on the

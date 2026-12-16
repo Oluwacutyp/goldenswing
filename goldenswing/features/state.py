@@ -193,15 +193,18 @@ class MTFState:
     alignment: float = 0.0             # mean of (d1, h4, h1) biases, -1..1
 
     def aligned_count(self, direction: int) -> int:
-        if direction not in (1, -1):
-            return 0
-        return sum(1 for b in (self.d1_bias, self.h4_bias) if b == direction)
-
-    def opposed_count(self, direction: int) -> int:
-        if direction not in (1, -1):
+        # Exact direction/biases only: bool/float/lying-int
+        # biases counted as HTF alignment (intel6b).
+        if type(direction) is not int or direction not in (1, -1):
             return 0
         return sum(1 for b in (self.d1_bias, self.h4_bias)
-                   if b == -direction and b != 0)
+                   if type(b) is int and b == direction)
+
+    def opposed_count(self, direction: int) -> int:
+        if type(direction) is not int or direction not in (1, -1):
+            return 0
+        return sum(1 for b in (self.d1_bias, self.h4_bias)
+                   if type(b) is int and b == -direction)
 
 
 # -------------------------------------------------------------- trendlines
@@ -290,12 +293,42 @@ class AOCState:
         within ``tol``, or None.  This is the patterns gate's
         "major level" test (Phase 4.5 repair)."""
         import math
-        if not (math.isfinite(price) and math.isfinite(tol) and tol >= 0):
+        if type(price) not in (int, float) \
+                or type(tol) not in (int, float) \
+                or not (math.isfinite(price)
+                        and math.isfinite(tol) and tol >= 0):
+            return None
+        if not isinstance(self.zones, (tuple, list)):
             return None
         best: AOCZone | None = None
         best_score = -1.0
         for z in self.zones:
-            if len(z.families) < 3:
+            # MAJOR means >= 3 DISTINCT families actually
+            # present as members, in a geometrically coherent
+            # zone: ("pool","pool","pool"), a claimed family
+            # list with no members, and NaN-center/inf-score
+            # zones all read major (intel6b).
+            fams = getattr(z, "families", None)
+            members = getattr(z, "members", None)
+            if not isinstance(fams, (tuple, list)) \
+                    or not isinstance(members, (tuple, list)) \
+                    or len(set(fams)) < 3 \
+                    or any(type(f) is not str for f in fams) \
+                    or {getattr(m, "family", None)
+                        for m in members} != set(fams) \
+                    or any(type(getattr(m, "family", None))
+                           is not str for m in members):
+                continue
+            vals = [getattr(z, k, None) for k in
+                    ("center", "top", "bottom", "width", "score")]
+            if any(type(v) not in (int, float)
+                   or not math.isfinite(v) for v in vals):
+                continue
+            center, top, bottom, width, score = vals
+            if not bottom <= center <= top or width < 0 \
+                    or abs(width - (top - bottom)) \
+                    > 1e-6 * max(1.0, abs(top)) \
+                    or not 0.0 <= score <= 1e6:
                 continue
             if z.bottom - tol <= price <= z.top + tol \
                     or abs(z.center - price) <= tol:

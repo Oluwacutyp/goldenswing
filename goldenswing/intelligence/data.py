@@ -24,9 +24,9 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
-import operator
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +50,75 @@ MAX_PRICE = 1e7
 MAX_VOLUME = 1e15
 
 
+def plain_str(v) -> str | None:
+    """``v`` as its underlying plain str, or None.  A str subclass
+    whose __eq__/__hash__/__str__ claim another value (a timeframe,
+    a structure, a playbook) is read as what it IS, never the lie:
+    the lie serialized downstream as a different fact than the
+    check that admitted it (intel6a)."""
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def clean_text(v, cap: int, *, allow_empty: bool = False,
+               multiline: bool = False) -> str | None:
+    """Bounded plain text or None: no controls, no bidi/format
+    (Cf) or surrogate characters — a label that renders as a
+    different label is a fabricated label."""
+    plain = plain_str(v)
+    if plain is None or len(plain) > cap:
+        return None
+    if not allow_empty and not plain:
+        return None
+    for c in plain:
+        if ord(c) < 32 or ord(c) == 127:
+            if not (multiline and c in "\n\t"):
+                return None
+        elif unicodedata.category(c) in ("Cf", "Cs"):
+            return None
+    return plain
+
+
+def plain_dict(v) -> dict | None:
+    """Underlying dict with plain-str keys, or None.  A dict
+    subclass whose get/items/contains invent content reads as
+    its underlying storage; duplicate keys after plain-str
+    canonicalization (respelled duplicates) are absent, never
+    last-wins."""
+    if not isinstance(v, dict):
+        return None
+    out: dict = {}
+    for k, val in dict.items(v):
+        pk = plain_str(k) if isinstance(k, str) else k
+        try:
+            if pk in out:
+                return None
+        except TypeError:
+            return None
+        out[pk] = val
+    return out
+
+
+def plain_list(v) -> list | None:
+    """Underlying items of a real list/tuple, or None.  A list
+    subclass whose __iter__/__len__ invent sound content reads
+    as its underlying storage."""
+    if isinstance(v, list):
+        return list.__getitem__(v, slice(None))
+    if isinstance(v, tuple):
+        return list(tuple.__getitem__(v, slice(None)))
+    return None
+
+
+def plain_seq(v) -> list | None:
+    """``plain_list`` plus real set/frozenset underlying items."""
+    out = plain_list(v)
+    if out is not None:
+        return out
+    if isinstance(v, (set, frozenset)):
+        return list(set.__iter__(v))
+    return None
+
+
 def default_m1_dir() -> Path:
     """Where real Dukascopy bid M1 lives.
 
@@ -64,20 +133,35 @@ def default_m1_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "data" / "m1"
 
 
+def plain_tf(tf) -> str | None:
+    """``tf`` as a plain known timeframe string, or None.  Every
+    TF_MINUTES lookup goes through the plain value: a lying
+    subclass hash/eq could otherwise mint another clock's
+    duration for this clock's bars."""
+    plain = plain_str(tf)
+    return plain if plain in TF_MINUTES else None
+
+
 def valid_tf(tf) -> bool:
     """Exact known timeframe string (unhashable junk is absent)."""
-    return isinstance(tf, str) and tf in TF_MINUTES
+    return plain_tf(tf) is not None
 
 
 def finite_number(v) -> float | None:
     """``v`` as a finite float, or None.  Exact types only: bool,
     Decimal/str/complex are not measurements, and a huge int is
     absent rather than an OverflowError from math.isfinite."""
-    if isinstance(v, (bool, np.bool_)) or not isinstance(
-            v, (int, float, np.integer, np.floating)):
+    if isinstance(v, (bool, np.bool_)):
         return None
     try:
-        f = float(v)
+        if isinstance(v, int):
+            f = float(int.__int__(v))
+        elif isinstance(v, float):
+            f = float.__float__(v)
+        elif isinstance(v, (np.integer, np.floating)):
+            f = float(v.item())
+        else:
+            return None
     except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
@@ -89,17 +173,24 @@ def exact_int(v, lo: int, hi: int) -> int | None:
     truncated/wrapped into a count."""
     if isinstance(v, (bool, np.bool_)):
         return None
-    try:
-        n = operator.index(v)
-    except TypeError:
+    # A bare __index__ object invents its integer (and can flip
+    # it between checks); only a real int / numpy integer counts,
+    # read at its underlying value.
+    if isinstance(v, int):
+        n = int.__int__(v)
+    elif isinstance(v, np.integer):
+        n = int(v.item())
+    else:
         return None
     return n if lo <= n <= hi else None
 
 
+# ASCII digits only: \d also matches fullwidth/Arabic-Indic
+# digits, and a respelled instant is not an instant (intel6a).
 _INSTANT_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
-    r"(:\d{2}(\.\d{1,9})?)?"
-    r"\s*(Z|[+-]\d{2}:?\d{2}(:?\d{2})?)?$")
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
+    r"\s*(Z|[+-][0-9]{2}:?[0-9]{2}(:?[0-9]{2})?)?$")
 
 
 def to_utc(ts) -> pd.Timestamp:
@@ -111,11 +202,12 @@ def to_utc(ts) -> pd.Timestamp:
     through pd.Timestamp.  Only a full date+time instant (or a
     datetime) is a decision instant."""
     if isinstance(ts, str):
+        ts = plain_str(ts)
         if not _INSTANT_RE.match(ts.strip()):
             raise ValueError(f"unusable timestamp {ts!r}")
     elif not isinstance(ts, _dt.datetime):
         # date objects included: midnight is a guess.
-        raise ValueError(f"unusable timestamp {ts!r}")  # noqa: TRY004 - named refusal, not TypeError
+        raise ValueError(f"unusable timestamp {ts!r}")  # noqa: TRY004
     try:
         ts = pd.Timestamp(ts)
     except Exception as e:
@@ -138,7 +230,8 @@ def is_stale(last_ts, tf, as_of) -> bool:
     """Last closed bar too old for its clock: its close is more
     than three bar durations before ``as_of``.  Unknown TF /
     unreadable stamps are stale (absent), never fresh."""
-    if not valid_tf(tf):
+    tf = plain_tf(tf)
+    if tf is None:
         return True
     try:
         last, as_of = to_utc(last_ts), to_utc(as_of)
@@ -157,7 +250,8 @@ def grid_defects(frame, tf) -> int:
     M5), is not a bar of that clock.  0 = clean clock."""
     if not isinstance(frame, pd.DataFrame) or not len(frame):
         return 0
-    if not valid_tf(tf) \
+    tf = plain_tf(tf)
+    if tf is None \
             or not isinstance(frame.index, pd.DatetimeIndex) \
             or frame.index.tz is None or frame.index.hasnans:
         # An unsound clock is never a clean clock (0 defects).
@@ -185,7 +279,8 @@ def closed_bars(frame, tf, as_of) -> pd.DataFrame:
     absent (empty) — it never disables the closed-bar filter."""
     empty = pd.DataFrame(
         columns=["open", "high", "low", "close", "volume"])
-    if not valid_tf(tf):
+    tf = plain_tf(tf)
+    if tf is None:
         return empty
     try:
         as_of = to_utc(as_of)
@@ -205,7 +300,8 @@ def dropped_closed(raw, frame, timeframe, as_of):
     missing rows are not counted (a spacing gap is the daily
     break / weekend without a market calendar)."""
     empty = pd.DatetimeIndex([], tz="UTC")
-    if not valid_tf(timeframe) or not isinstance(raw, pd.DataFrame) \
+    timeframe = plain_tf(timeframe)
+    if timeframe is None or not isinstance(raw, pd.DataFrame) \
             or not len(raw) \
             or not isinstance(raw.index, pd.DatetimeIndex) \
             or raw.index.tz is None \
@@ -215,7 +311,7 @@ def dropped_closed(raw, frame, timeframe, as_of):
     try:
         as_of = to_utc(as_of)
         index = raw.index.tz_convert("UTC")
-    except Exception:  # noqa: BLE001 — unconvertible clock absent
+    except Exception:  # noqa: BLE001
         return empty, 0
     closed_idx = index[index + pd.Timedelta(
         minutes=TF_MINUTES[timeframe]) <= as_of]
@@ -248,22 +344,29 @@ def sound_bars(frame) -> pd.DataFrame:
             or not frame.index.is_monotonic_increasing \
             or frame.index.has_duplicates or frame.index.isna().any():
         return pd.DataFrame(columns=cols + ["volume"])
-    if any(c not in frame.columns for c in cols) \
-            or frame.columns.has_duplicates:
+    # Column labels are their underlying plain strings: a lying
+    # label claiming "open" over an "evil_open" column is absent,
+    # never renamed into a price column downstream.
+    plain_cols = [plain_str(c) if isinstance(c, str) else None
+                  for c in frame.columns]
+    if any(c is None for c in plain_cols) \
+            or len(set(plain_cols)) != len(plain_cols) \
+            or any(c not in plain_cols for c in cols):
         return pd.DataFrame(columns=cols + ["volume"])
     # Bool/str/object/complex OHLCV is corrupt, not a price:
     # to_numeric coerced True->1.0 and "5"->5.0, fabricating bars,
     # and math.isfinite(complex) crashed.  Only a real int/float
     # dtype kind is a measurement.
-    for c in cols + (["volume"] if "volume" in frame.columns else []):
-        if frame[c].dtype.kind not in "fiu":
+    for c in cols + (["volume"] if "volume" in plain_cols else []):
+        if frame.iloc[:, plain_cols.index(c)].dtype.kind \
+                not in "fiu":
             return pd.DataFrame(columns=cols + ["volume"])
     # Explicit UTC: a non-UTC aware clock was accepted as-is,
     # and _aggregate's start_day resample then aligned D1 to
     # NY midnight.  Instants are preserved; the clock is UTC.
     try:
         index = frame.index.tz_convert("UTC")
-    except Exception:  # noqa: BLE001 — unconvertible clock absent
+    except Exception:  # noqa: BLE001
         return pd.DataFrame(columns=cols + ["volume"])
     if index.year.min() < 2000 or index.year.max() > 2100:
         return pd.DataFrame(columns=cols + ["volume"])
@@ -272,9 +375,11 @@ def sound_bars(frame) -> pd.DataFrame:
     # clean finite non-negative measurements; every other
     # extra is dropped, never handed downstream.
     keep = cols + [c for c in ("volume", "real_volume", "spread")
-                   if c in frame.columns
-                   and frame[c].dtype.kind in "fiu"]
-    out = frame[keep].copy()
+                   if c in plain_cols
+                   and frame.iloc[:, plain_cols.index(c)]
+                   .dtype.kind in "fiu"]
+    out = frame.iloc[:, [plain_cols.index(c) for c in keep]].copy()
+    out.columns = keep
     out.index = index
     try:
         for c in keep:
@@ -317,10 +422,27 @@ def _closed(frame: pd.DataFrame, as_of: pd.Timestamp, tf: str) -> pd.DataFrame:
 
 def _path_or_error(value, what: str) -> Path:
     if isinstance(value, bool) \
-            or not isinstance(value, (str, Path)) \
-            or (isinstance(value, str) and not value.strip()):
+            or not isinstance(value, (str, Path)):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            f"{what} must be a path, got {value!r}")
+    # Canonical plain path: a str/Path subclass whose __str__ /
+    # __fspath__ disagree is checked and used as ONE path.
+    raw = plain_str(value) if isinstance(value, str) \
+        else os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip() \
+            or "\x00" in raw:
         raise ValueError(f"{what} must be a path, got {value!r}")
-    return Path(value)
+    return Path(raw)
+
+
+def _regular_csv(path: Path) -> None:
+    """A csv input is a regular file: symlink/FIFO/device/dir
+    refused by name (a FIFO read hangs the loader forever).
+    A missing file stays the honest FileNotFoundError."""
+    if path.is_symlink():
+        raise ValueError(f"{path}: symlink csv refused")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"{path}: not a regular csv file")
 
 
 def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
@@ -367,8 +489,7 @@ def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _load_oanda(path: Path) -> pd.DataFrame:
     path = _path_or_error(path, "oanda csv path")
-    if path.is_symlink():
-        raise ValueError(f"{path}: symlink csv refused")
+    _regular_csv(path)
     try:
         df = pd.read_csv(path)
     except pd.errors.EmptyDataError as e:
@@ -425,8 +546,7 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     last = pd.Timestamp(end.year, end.month, 1, tz="UTC")
     while month <= last:
         path = m1_dir / f"xauusd_bid_m1_{month.year}_{month.month:02d}.csv"
-        if path.is_symlink():
-            raise ValueError(f"{path}: symlink csv refused")
+        _regular_csv(path)
         if path.exists():
             try:
                 d = pd.read_csv(path)
@@ -494,7 +614,8 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     allowed = {"3min": 3, "30min": 30, "2h": 120, "4h": 240,
                "24h": 1440}
     mins = exact_int(minutes, 1, 1440)
-    if mins is None or not isinstance(rule, str) \
+    rule = plain_str(rule)
+    if mins is None or rule is None \
             or allowed.get(rule) != mins:
         raise ValueError(f"unusable aggregate rule/minutes: "
                          f"{rule!r}/{minutes!r}")
@@ -627,7 +748,8 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     or after the horizon end.  These are never used for the
     decision; the replay records what happened after it."""
     as_of = to_utc(as_of)
-    if not valid_tf(tf):
+    tf = plain_tf(tf)
+    if tf is None:
         raise ValueError(f"no forward loader for {tf!r}")
     hrs = finite_number(hours)
     if hrs is None or not 0 < hrs <= 24 * 366:

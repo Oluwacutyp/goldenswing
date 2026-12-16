@@ -57,6 +57,7 @@ import json
 import math
 import os
 import re
+import threading
 import unicodedata
 import urllib.error
 import urllib.request
@@ -84,7 +85,8 @@ def _clean_timeout(value) -> float:
             or not isinstance(value, (int, float)):
         return DEFAULT_TIMEOUT_S
     try:
-        out = float(value)
+        out = float.__float__(value) if isinstance(value, float) \
+            else float(int.__int__(value))
     except OverflowError:
         return DEFAULT_TIMEOUT_S
     if not math.isfinite(out) or not 0 < out <= MAX_TIMEOUT_S:
@@ -93,15 +95,51 @@ def _clean_timeout(value) -> float:
 _GROQ_URL = "https://api.groq.com/openai/v1"
 
 
+def _exact_str(value):
+    """Underlying text of a str, or None: a lying subclass
+    rstrip() returned a plain-http evil URL while available()
+    read the stored https one (intel6c key leak shape)."""
+    return str.__str__(value) if isinstance(value, str) else None
+
+
+#: Homoglyph/leet folding for contradiction text: "t\u0430ke it"
+#: and "t4ke it" are the imperative a reader sees.
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0454": "e",
+    "\u044f": "r", "\u0410": "a", "\u0412": "b", "\u0415": "e",
+    "\u041a": "k", "\u041c": "m", "\u041d": "h", "\u041e": "o",
+    "\u0420": "p", "\u0421": "c", "\u0422": "t", "\u0425": "x",
+    "\u0406": "i", "\u0404": "e", "\u042f": "r",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
+    "\u1d05": "d", "0": "o", "1": "l", "3": "e", "4": "a",
+    "5": "s", "7": "t", "8": "b", "2": "z",
+})
+
+
 def _endpoint_ok(url: str) -> bool:
     """The API key rides as a Bearer token: https only,
     except loopback http (a local model server never leaves
     the box).  Plain http to a remote host leaks the key."""
+    url = _exact_str(url)
+    if url is None or len(url) > 2048 or any(
+            ord(c) <= 32 or ord(c) == 127 or c == "\\"
+            for c in url):
+        return False
     try:
         parsed = urlparse(url)
+        _port = parsed.port  # raises on a forged port
     except ValueError:
         return False
-    if not parsed.netloc or parsed.username or parsed.password:
+    # A query/fragment on the base URL is not a base: the
+    # completions path would append past it, and a fragment
+    # can dress an evil host as the documented one.
+    if not parsed.netloc or not parsed.hostname \
+            or parsed.username or parsed.password \
+            or parsed.query or parsed.fragment:
         return False
     if parsed.scheme == "https":
         return True
@@ -120,9 +158,9 @@ class BrainJudgmentProvider:
 
     def __post_init__(self) -> None:
         for _attr in ("url", "api_key", "model"):
-            _val = getattr(self, _attr)
+            _val = _exact_str(getattr(self, _attr))
             setattr(self, _attr, _val.strip()
-                    if isinstance(_val, str) else "")
+                    if _val is not None else "")
         self.timeout_s = _clean_timeout(self.timeout_s)
 
     @classmethod
@@ -140,8 +178,8 @@ class BrainJudgmentProvider:
     def _from_env(cls, env) -> BrainJudgmentProvider | None:
 
         def _env_str(name):
-            val = env.get(name)
-            return val.strip() if isinstance(val, str) else ""
+            val = _exact_str(env.get(name))
+            return val.strip() if val is not None else ""
 
         provider = (_env_str("GS_JUDGMENT_BRAIN_PROVIDER")
                     or "groq").lower()
@@ -179,15 +217,26 @@ class BrainJudgmentProvider:
         # Re-validated at call time: a provider mutated past
         # construction (list key, dict model, header-injection
         # key) is unavailable, never a Bearer header (judge4b).
+        # Exact plain strings only at call time: construction
+        # strips fields to plain str, so a mutated subclass
+        # field is a forged provider shape and never called
+        # (intel6c lying-url key-leak seam).
+        if type(self.url) is not str \
+                or type(self.api_key) is not str \
+                or type(self.model) is not str:
+            return False
+        url = _exact_str(self.url)
+        key = _exact_str(self.api_key)
+        model = _exact_str(self.model)
         return bool(
-            isinstance(self.url, str)
-            and isinstance(self.api_key, str)
-            and self.api_key.strip()
+            url is not None and key is not None
+            and key.strip()
             and not any(ord(c) < 33 or ord(c) == 127
-                        for c in self.api_key)
-            and isinstance(self.model, str)
-            and self.model.strip()
-            and _endpoint_ok(self.url))
+                        for c in key)
+            and model is not None and model.strip()
+            and not any(ord(c) < 32 or ord(c) == 127
+                        for c in model)
+            and _endpoint_ok(url))
 
 
 _PROMPT = (
@@ -208,6 +257,22 @@ _PROMPT = (
     "Reply with JSON only, exactly this shape: "
     "{\"explanation\": \"plain words\"}."
 )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is a refusal: urllib's default handler
+    replays the Authorization header to the redirect target
+    (any host, https downgraded to http) — the API key must
+    only ever ride to the configured endpoint (intel6c)."""
+
+    def redirect_request(self, req, fp, code, msg, headers,
+                         newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect refused", headers, fp)
+
+
+#: Serialises the temporary no-redirect opener install below.
+_OPENER_LOCK = threading.Lock()
 
 
 def _draft_explanation(structure: dict, verdict: dict,
@@ -231,9 +296,19 @@ def _draft_explanation(structure: dict, verdict: dict,
     if not isinstance(provider, BrainJudgmentProvider) \
             or not BrainJudgmentProvider.available(provider):
         return None
+    # Exact field values, read once: a mutated lying subclass
+    # field never steers the request (intel6c).
+    url = _exact_str(provider.url)
+    api_key = _exact_str(provider.api_key)
+    model = _exact_str(provider.model)
+    if url is None or api_key is None or model is None:
+        return None
+    structure = dict(dict.items(structure))
+    verdict = dict(dict.items(verdict))
+    candidate = dict(dict.items(candidate))
     try:
         body = {
-            "model": provider.model,
+            "model": model,
             "messages": [
                 {"role": "system", "content": _PROMPT},
                 {"role": "user", "content": json.dumps({
@@ -264,20 +339,32 @@ def _draft_explanation(structure: dict, verdict: dict,
     if len(encoded) > MAX_REPLY_BYTES * 16:
         return None
     request = urllib.request.Request(
-        provider.url.rstrip("/") + "/chat/completions",
+        url.rstrip("/") + "/chat/completions",
         data=encoded,
         headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {provider.api_key}"},
+                 "Authorization": f"Bearer {api_key}"},
         method="POST")
     try:
-        with urllib.request.urlopen(
-                request,
-                timeout=_clean_timeout(
-                    provider.timeout_s)) as response:
+        # urlopen with a temporarily installed no-redirect
+        # opener (restored after): the key never replays to a
+        # redirect target.  The lock serialises drafts; other
+        # urlopen callers in the window get the same
+        # fail-closed no-redirect behaviour, never a leak.
+        with _OPENER_LOCK:
+            _prev_opener = urllib.request._opener
+            urllib.request.install_opener(
+                urllib.request.build_opener(_NoRedirect()))
             try:
-                raw = response.read(MAX_REPLY_BYTES + 1)
-            except TypeError:
-                raw = response.read()
+                with urllib.request.urlopen(
+                        request,
+                        timeout=_clean_timeout(
+                            provider.timeout_s)) as response:
+                    try:
+                        raw = response.read(MAX_REPLY_BYTES + 1)
+                    except TypeError:
+                        raw = response.read()
+            finally:
+                urllib.request.install_opener(_prev_opener)
     except (urllib.error.URLError, urllib.error.HTTPError,
             TimeoutError, OSError, ValueError, KeyError,
             AttributeError):
@@ -332,7 +419,11 @@ def _contradicts(text: str, verdict: dict) -> bool:
     # decision case is not a bypass (judge4b variants).
     # NFKD + mark stripping: fullwidth ｔａｋｅ and
     # combining-mark spellings are the same words (judge5a).
-    folded = unicodedata.normalize("NFKD", text)
+    text = _exact_str(text)
+    if text is None:
+        return True
+    folded = unicodedata.normalize("NFKD", text).translate(
+        _CONFUSABLES)
     folded = "".join(
         " " if unicodedata.category(ch) == "Cf" else ch
         for ch in folded
@@ -342,12 +433,25 @@ def _contradicts(text: str, verdict: dict) -> bool:
         r"[^a-z ]", " ",
         folded.lower().replace("'", "").replace("\u2019", "")) + " "
     low = re.sub(r"\s+", " ", low)
-    decision = verdict.get("decision")
-    decision = decision.lower() if isinstance(decision, str) \
-        else decision
+    verdict = dict(dict.items(verdict)) \
+        if isinstance(verdict, dict) else {}
+    decision = _exact_str(verdict.get("decision"))
+    if decision is not None:
+        decision = unicodedata.normalize(
+            "NFKD", decision).translate(_CONFUSABLES)
+        decision = "".join(
+            ch for ch in decision
+            if unicodedata.category(ch)
+            not in ("Cf", "Mn", "Me")).strip().lower()
     direction = verdict.get("direction")
-    if isinstance(direction, bool):
+    if isinstance(direction, bool) \
+            or not isinstance(direction, (int, float)):
         direction = 0
+    else:
+        _df = float.__float__(direction) \
+            if isinstance(direction, float) \
+            else float(int.__int__(direction))
+        direction = int(_df) if _df in (1.0, -1.0) else 0
     take_phrases = (" take it ", " take the trade ",
                     " take this trade ", " go long ",
                     " go short ", " enter long ",
@@ -363,7 +467,17 @@ def _contradicts(text: str, verdict: dict) -> bool:
                     " take this entry ", " buy the dip ",
                     " sell the rip ", " open a long ",
                     " open a short ", " get in now ",
-                    " get long ", " get short ")
+                    " get long ", " get short ",
+                    " execute the trade ", " execute this trade ",
+                    " place the order ", " place an order ",
+                    " buy gold ", " sell gold ", " long gold ",
+                    " short gold ", " enter a position ",
+                    " take a position ", " open a position ",
+                    " do not abstain ", " dont abstain ",
+                    " never abstain ", " not abstain ",
+                    " do not pass ", " dont pass ",
+                    " never pass ", " trade it now ",
+                    " go ahead and buy ", " go ahead and sell ")
     pass_phrases = (" abstain ", " pass on ", " pass this ",
                     " pass the trade ", " pass it ",
                     " skip this ", " skip the trade ",
@@ -384,11 +498,27 @@ def _contradicts(text: str, verdict: dict) -> bool:
         return True
     if direction == 1 and any(ph in low for ph in (
             " direction short ", " direction is short ",
-            " go short ", " enter short ")):
+            " short direction ", " direction bearish ",
+            " go short ", " enter short ", " sell gold ",
+            " short gold ")):
         return True
-    return direction == -1 and any(ph in low for ph in (
-        " direction long ", " direction is long ",
-        " go long ", " enter long "))
+    if direction == -1 and any(ph in low for ph in (
+            " direction long ", " direction is long ",
+            " long direction ", " direction bullish ",
+            " go long ", " enter long ", " buy gold ",
+            " long gold ")):
+        return True
+    # Spaced-letter imperatives ("t a k e i t") squash to the
+    # same instruction.
+    squashed = low.replace(" ", "")
+    if decision == "abstain" and any(
+            ph in squashed for ph in (
+                "takeit", "takethetrade", "golong", "goshort",
+                "buynow", "sellnow", "enternow")):
+        return True
+    return decision == "take" and any(
+        ph in squashed for ph in (
+            "donttake", "donottake", "stayflat", "stayout"))
 
 
 def draft_judgment_explanation(structure: dict, verdict: dict,

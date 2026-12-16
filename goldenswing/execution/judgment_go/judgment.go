@@ -179,9 +179,44 @@ func pyInt(v any) (int, error) {
 // zero-width/format and combining marks drop, case folds,
 // punctuation/spacing drops. A variant spelling is the
 // same piece/TF — never a second vote (intel5c).
+// confusableFold mirrors judgment._CONFUSABLES: Cyrillic/
+// Greek/Armenian/small-cap glyphs that render as Latin
+// letters are the same identity (intel6c homoglyph pieces).
+var confusableFold = map[rune]rune{
+	'\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u043a': 'k',
+	'\u043c': 'm', '\u043d': 'h', '\u0442': 't', '\u0432': 'b',
+	'\u0456': 'i', '\u0458': 'j', '\u0455': 's', '\u0454': 'e',
+	'\u044f': 'r', '\u0433': 'r', '\u0434': 'd', '\u0437': 'e',
+	'\u0410': 'a', '\u0412': 'b', '\u0415': 'e', '\u041a': 'k',
+	'\u041c': 'm', '\u041d': 'h', '\u041e': 'o', '\u0420': 'p',
+	'\u0421': 'c', '\u0422': 't', '\u0425': 'x', '\u0406': 'i',
+	'\u0408': 'j', '\u0405': 's', '\u0404': 'e', '\u042f': 'r',
+	'\u03b1': 'a', '\u03bf': 'o', '\u03c1': 'p', '\u03c4': 't',
+	'\u03c5': 'u', '\u03c7': 'x', '\u03ba': 'k', '\u03bd': 'v',
+	'\u03b5': 'e', '\u03b9': 'i', '\u03bc': 'u', '\u03c9': 'w',
+	'\u0391': 'a', '\u0392': 'b', '\u0395': 'e', '\u0397': 'h',
+	'\u0399': 'i', '\u039a': 'k', '\u039c': 'm', '\u039d': 'n',
+	'\u039f': 'o', '\u03a1': 'p', '\u03a4': 't', '\u03a7': 'x',
+	'\u0396': 'z', '\u0585': 'o', '\u0578': 'n', '\u057d': 'u',
+	'\u0251': 'a', '\u025b': 'e', '\u0261': 'g', '\u0269': 'i',
+	'\u0280': 'r', '\u029f': 'l', '\u1d00': 'a', '\u1d04': 'c',
+	'\u1d05': 'd', '\u1d07': 'e', '\u1d0a': 'j', '\u1d0b': 'k',
+	'\u1d0d': 'm', '\u1d0f': 'o', '\u1d18': 'p', '\u1d1b': 't',
+	'\u1d1c': 'u', '\u1d20': 'v', '\u1d21': 'w', '\u1d22': 'z',
+	'\u028f': 'y', '\u029c': 'h', '\u0262': 'g', '\u0493': 'f',
+	'\u0452': 'h', '\u0453': 'r', '\u04bb': 'h', '\u0451': 'e',
+}
+
 func canonLabel(s string) string {
+	if len([]rune(s)) > 4096 {
+		return ""
+	}
 	var b strings.Builder
 	for _, r := range s {
+		if folded, ok := confusableFold[r]; ok {
+			r = folded
+		}
 		switch {
 		case r >= 0xFF01 && r <= 0xFF5E:
 			r -= 0xFEE0
@@ -1086,7 +1121,7 @@ func tfAgreementVotes(tfAg map[string]any, majority, direction int) bool {
 	}
 	side := func(key string) (map[string]bool, bool) {
 		raw, ok := tfAg[key].([]any)
-		if !ok {
+		if !ok || len(raw) > 64 {
 			return nil, false
 		}
 		out := map[string]bool{}
@@ -1154,7 +1189,7 @@ func confluenceVotes(conf map[string]any, direction int) int {
 			return map[string]bool{}, true
 		}
 		list, ok := raw.([]any)
-		if !ok {
+		if !ok || len(list) > 256 {
 			return nil, false
 		}
 		out := map[string]bool{}
@@ -1163,7 +1198,12 @@ func confluenceVotes(conf map[string]any, direction int) int {
 			if !ok {
 				return nil, false
 			}
-			piece := canonLabel(str)
+			// Leet digit spellings are the same piece
+			// ("0b" = "ob"), mirroring judgment._LEET.
+			piece := strings.NewReplacer(
+				"0", "o", "1", "l", "3", "e", "4", "a",
+				"5", "s", "7", "t", "8", "b", "2", "z",
+			).Replace(canonLabel(str))
 			if piece == "" {
 				return nil, false
 			}
@@ -1175,6 +1215,15 @@ func confluenceVotes(conf map[string]any, direction int) int {
 	against, okA := piecesOf("against")
 	if !okP || !okA {
 		return 0
+	}
+	for piece := range pieces {
+		if against[piece] {
+			// A piece on BOTH sides is a contradictory
+			// aggregate, never a vote through its own
+			// opposition (judgment.py judge5a; the Go
+			// mirror lacked the check — intel6c).
+			return 0
+		}
 	}
 	if len(pieces) > 0 {
 		if hasScore && int(score) != len(pieces) {

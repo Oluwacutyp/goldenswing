@@ -32,8 +32,9 @@ from .data import (
     finite_number,
     grid_defects,
     is_stale,
+    plain_dict,
+    plain_tf,
     to_utc,
-    valid_tf,
 )
 
 
@@ -52,12 +53,12 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
 
     as_of = to_utc(as_of)
     per_tf: dict[str, dict] = {}
-    if not isinstance(frames, dict):
-        frames = {}
+    frames = plain_dict(frames) or {}
     for tf, raw in frames.items():
         # Unknown TF is absent — it never disables the closed-bar
         # filter and reads future bars.
-        if not valid_tf(tf):
+        tf = plain_tf(tf)
+        if tf is None:
             continue
         frame = closed_bars(raw, tf, as_of)
         absent = {"volatility": {"atr": 0.0, "atr_ratio": None,
@@ -91,7 +92,7 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
             baseline = (finite_number(series.tail(100).median())
                         if len(series) else None)
             atr = finite_number(series.iloc[-1]) if len(series) else None
-        except Exception:  # noqa: BLE001 - absent read, not a crash
+        except Exception:  # noqa: BLE001
             baseline = atr = None
         atr_state = None
         ratio = None
@@ -109,7 +110,7 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
                 atr = None
         try:
             phase = classify_regime(frame).structure
-        except Exception:  # noqa: BLE001 - absent read, not a crash
+        except Exception:  # noqa: BLE001
             phase = None
         if phase not in ("uptrend", "downtrend", "range", "unclear"):
             phase = None

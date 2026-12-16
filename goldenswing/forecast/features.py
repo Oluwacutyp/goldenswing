@@ -23,7 +23,23 @@ import pandas as pd
 
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.state import MarketState
-from ._guard import fin as _fin
+from ._guard import fin as _guard_fin
+
+
+def _fin(value):
+    """Exact-scalar finite float: a lying float/int subclass
+    (__float__ claiming a tame value) is absent (intel6b)."""
+    if type(value) not in (int, float) and not (
+            isinstance(value, (np.integer, np.floating))
+            and type(value).__module__ == "numpy"):
+        return None
+    return _guard_fin(value)
+
+
+def _is(value, target) -> bool:
+    """Exact vocabulary match: selective-equality str
+    subclasses storing junk never read as the label."""
+    return type(value) is str and value == target
 
 #: The validated detector configuration (VALIDATION.md): Phase-2
 #: flags + combo A families {relstr, volume, phases}.
@@ -46,12 +62,18 @@ def detector_opinions(states: list[MarketState],
                       ) -> pd.DataFrame:
     """The detector's raw per-bar opinion: score (0 when it emits
     nothing at the bar), direction (+1/-1/0), sweep-reversal flag."""
+    if not isinstance(states, (list, tuple)):
+        raise ValueError(  # noqa: TRY004 — guard channel
+            "detector_opinions: states not a list")
     det = detector or GoldenSwingDetector(combo_a_config())
     n = len(states)
     score = np.zeros(n)
     direction = np.zeros(n, dtype=int)
     is_sweep = np.zeros(n)
     for t, s in enumerate(states):
+        if s is None:
+            continue  # no state, no opinion — whatever a
+            # detector would claim about None
         try:
             sig = det.evaluate(s)
         except Exception:  # noqa: BLE001,S112 — corrupt state
@@ -65,8 +87,9 @@ def detector_opinions(states: list[MarketState],
             if d != 0.0 and np.isfinite(sc):
                 score[t] = sc
                 direction[t] = int(d)
-                is_sweep[t] = 1.0 if getattr(
-                    sig, "kind", None) == "sweep_reversal" else 0.0
+                is_sweep[t] = 1.0 if _is(
+                    getattr(sig, "kind", None),
+                    "sweep_reversal") else 0.0
     return pd.DataFrame({"det_score": score, "det_dir": direction,
                          "det_sweep": is_sweep})
 
@@ -85,15 +108,16 @@ def _clip_fin(value, lo, hi):
 
 
 def _dir(value) -> float:
-    return float(value) if value in (1, -1) \
-        and not isinstance(value, (bool, np.bool_)) else 0.0
+    # Exact -1/+1 only: EvilInt(999) == 1 stored det_dir=999.
+    v = _fin(value)
+    return v if v in (1.0, -1.0) else 0.0
 
 
 def _ord(mapping: dict, value, default: float) -> float:
     """Ordinal for a categorical field; unhashable/junk values
     (a list trend crashed dict.get) read as the default."""
     return mapping.get(value, default) \
-        if isinstance(value, str) else default
+        if type(value) is str else default
 
 
 def _pct100(value) -> float:
@@ -131,11 +155,12 @@ def _nearest_dist_atr(state: MarketState, direction: int, which: str,
     state_idx = _fin(getattr(state, "index", None))
     best = np.inf
     for it in items:
-        d = getattr(it, "direction", None)
-        # True == 1: a bool direction is not a bullish zone.
-        if isinstance(d, (bool, np.bool_)) or d != direction:
+        if _dir(getattr(it, "direction", None)) != direction:
             continue
-        created = _fin(getattr(it, "created_at", None))
+        created_raw = getattr(it, "created_at", None)
+        created = _fin(created_raw)
+        if created_raw is not None and created is None:
+            continue  # corrupt stamp: zone provenance unknown
         if created is not None and state_idx is not None \
                 and created > state_idx:
             continue  # zone from a future bar: look-ahead
@@ -179,6 +204,53 @@ def build_feature_frame(states: list[MarketState],
             or not hasattr(s, "features") for s in states):
         raise ValueError(
             "build_feature_frame: states carry a corrupt entry")
+    # Index alignment: shuffled / duplicated / gapped state
+    # indices silently misaligned rows with labels and
+    # opinions (intel6b). States carrying an index must be
+    # consecutive exact ints (a slice is honest); a
+    # FeatureSet stamped for another bar is refused; state
+    # timestamps, when present, must strictly increase
+    # without a spliced-clock gap.
+    prev_index = None
+    prev_stamp = None
+    for t, s in enumerate(states):
+        s_index = getattr(s, "index", None)
+        if s_index is not None:
+            if type(s_index) is not int and not (
+                    isinstance(s_index, np.integer)
+                    and type(s_index).__module__ == "numpy"):
+                raise ValueError(
+                    "build_feature_frame: state index corrupt")
+            if prev_index is not None \
+                    and int(s_index) != prev_index + 1:
+                raise ValueError(
+                    "build_feature_frame: states do not align")
+            prev_index = int(s_index)
+        fs_index = getattr(getattr(s, "features", None),
+                           "index", None)
+        if fs_index is not None:
+            want = int(s_index) if s_index is not None else t
+            if type(fs_index) is not int \
+                    or fs_index != want:
+                raise ValueError(
+                    "build_feature_frame: features misaligned")
+        stamp = getattr(s, "timestamp", None)
+        if stamp is not None:
+            try:
+                stamp_ts = pd.Timestamp(stamp)
+            except Exception:  # noqa: BLE001 — corrupt clock
+                stamp_ts = None
+            if stamp_ts is None or pd.isna(stamp_ts) \
+                    or isinstance(stamp, (bool, int, float, str)):
+                raise ValueError(
+                    "build_feature_frame: state clock corrupt")
+            if prev_stamp is not None and (
+                    stamp_ts <= prev_stamp
+                    or stamp_ts - prev_stamp
+                    > pd.Timedelta(days=14)):
+                raise ValueError(
+                    "build_feature_frame: states do not align")
+            prev_stamp = stamp_ts
     if as_of is not None:
         from .lookahead import states_cutoff
 
@@ -187,9 +259,16 @@ def build_feature_frame(states: list[MarketState],
         opinions = detector_opinions(states)
     if not isinstance(opinions, pd.DataFrame) \
             or len(opinions) != len(states) \
+            or any(type(c) is not str
+                   for c in opinions.columns) \
             or opinions.columns.duplicated().any() or not {
             "det_score", "det_dir", "det_sweep"} <= set(
                 opinions.columns):
+        raise ValueError(
+            "detector opinions do not align with states")
+    if opinions.index.dtype.kind not in "iu":
+        # Bool/float stamps equal 0/1 by coercion, not by
+        # alignment (intel6b).
         raise ValueError(
             "detector opinions do not align with states")
     if not opinions.index.equals(pd.RangeIndex(len(states))):
@@ -216,11 +295,14 @@ def build_feature_frame(states: list[MarketState],
         r["struct_age"] = _age(s.structure_event_age, 150.0)
         ev = s.last_structure_event
         r["last_event_dir"] = _dir(getattr(ev, "direction", None))
-        r["last_event_choch"] = 1.0 if getattr(
-            ev, "kind", None) == "CHOCH" else 0.0
+        r["last_event_choch"] = 1.0 if _is(
+            getattr(ev, "kind", None), "CHOCH") else 0.0
         since_v = _fin(s.trend_since)
+        s_idx = getattr(s, "index", None)
         r["trend_age"] = _age(
-            None if since_v is None else t - since_v, 300.0)
+            None if since_v is None else
+            (int(s_idx) if type(s_idx) is int else t) - since_v,
+            300.0)
 
         # ---- reader: liquidity / sweeps
         r["sweep_age"] = _age(s.sweep_age, 50.0)
@@ -252,8 +334,9 @@ def build_feature_frame(states: list[MarketState],
 
         # ---- reader: premium/discount + regime
         r["eq_position"] = _clip_fin(s.eq_position, -1.0, 2.0)
-        r["zone_premium"] = 1.0 if s.zone == "premium" else 0.0
-        r["zone_discount"] = 1.0 if s.zone == "discount" else 0.0
+        r["zone_premium"] = 1.0 if _is(s.zone, "premium") else 0.0
+        r["zone_discount"] = 1.0 if _is(
+            s.zone, "discount") else 0.0
         rh, rl = _fin(s.range_high), _fin(s.range_low)
         # Inverted/non-positive range clipped to range_atr=0 —
         # a fabricated tight range. Corrupt range is absent.
@@ -275,7 +358,8 @@ def build_feature_frame(states: list[MarketState],
             if _fin(s.daily_bias) in (-1.0, 0.0, 1.0) else 0.0
         r["daily_trend_ord"] = _ord({"up": 1.0, "down": -1.0}, s.daily_trend, 0.0)
         for sess in _SESSIONS:
-            r[f"sess_{sess}"] = 1.0 if s.session == sess else 0.0
+            r[f"sess_{sess}"] = 1.0 if _is(
+                s.session, sess) else 0.0
         r["killzone"] = 1.0 if s.killzone is True else 0.0
         sh, sl = _fin(s.session_high), _fin(s.session_low)
         if sh is not None and sl is not None and sh > sl > 0 \
@@ -302,8 +386,8 @@ def build_feature_frame(states: list[MarketState],
             # ---- phases (AMD) — one-hot + age + event direction
             ph = getattr(_g("phase"), "phase", None)
             for p in _PHASES:
-                r[f"phase_{p}"] = 1.0 if ph == p else 0.0
-            if ph not in _PHASES:
+                r[f"phase_{p}"] = 1.0 if _is(ph, p) else 0.0
+            if type(ph) is not str or ph not in _PHASES:
                 r["phase_unknown"] = 1.0
             r["phase_age"] = _age(
                 getattr(_g("phase"), "phase_age", None), 200.0)

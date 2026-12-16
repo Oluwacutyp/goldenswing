@@ -49,6 +49,16 @@ from __future__ import annotations
 import math
 
 
+def _exact_dir(d) -> bool:
+    """Exact trade direction: True / lying-int(999) read as
+    long in every regime gate (intel6b)."""
+    return type(d) is int and d in (1, -1)
+
+
+def _is(value, target) -> bool:
+    return type(value) is str and value == target
+
+
 def _near(price: float | None, target: float, tol: float) -> bool:
     return price is not None and math.isfinite(price) \
         and math.isfinite(target) and math.isfinite(tol) and tol >= 0 \
@@ -194,31 +204,33 @@ def ichimoku_gate(s, fs, d: int, kind: str) -> list:
     """Ichimoku speaks as CONTEXT: the D1 cloud is the bias vote; the
     H1 cloud may confirm entries only in an expansion phase — never
     inside a base/consolidation."""
-    if d not in (1, -1) or fs is None:
+    if not _exact_dir(d) or fs is None:
         return []
     i = fs.ichimoku
     out = []
     # (a) regime vote from the DAILY cloud
-    if i.d1_position == "above" and d == 1:
+    if _is(i.d1_position, "above") and d == 1:
         out.append((3.0, "above the DAILY Ichimoku cloud — HTF regime "
                          "supports longs"))
-    elif i.d1_position == "below" and d == -1:
+    elif _is(i.d1_position, "below") and d == -1:
         out.append((3.0, "below the DAILY Ichimoku cloud — HTF regime "
                          "supports shorts"))
-    elif i.d1_position in ("above", "below"):
+    elif _is(i.d1_position, "above") \
+            or _is(i.d1_position, "below"):
         out.append((-4.0, "trade fights the DAILY cloud regime"))
     else:
         return []                       # inside/unknown D1 cloud: the
                                         # family has no context — silent
     # (b) H1 entry confirmation, expansion phases only
     phase = fs.phase.phase
-    if phase in ("expansion_up", "expansion_down"):
-        aligned_phase = (phase == "expansion_up") == (d == 1)
+    if _is(phase, "expansion_up") \
+            or _is(phase, "expansion_down"):
+        aligned_phase = _is(phase, "expansion_up") == (d == 1)
         if aligned_phase:
-            if i.position == ("above" if d == 1 else "below"):
+            if _is(i.position, "above" if d == 1 else "below"):
                 out.append((3.0, "H1 cloud confirms the expansion "
                                  "direction"))
-            if i.tk_cross == d:
+            if type(i.tk_cross) is int and i.tk_cross == d:
                 out.append((2.0, "fresh TK cross inside the expansion"))
     return out
 
@@ -313,12 +325,20 @@ def footprints_gate(s, fs, d: int, kind: str) -> list:
 
 
 # --------------------------------------------------------------------- MTF
+def _mtf_count(fs, d: int, sign: int) -> int:
+    """HTF biases read directly, exact ints only — a lying
+    aligned_count method is not evidence (intel6b)."""
+    m = getattr(fs, "mtf", None)
+    return sum(1 for b in (getattr(m, "d1_bias", None),
+                           getattr(m, "h4_bias", None))
+               if type(b) is int and b == sign * d)
+
+
 def mtf_gate(s, fs, d: int, kind: str) -> list:
     """MTF confirms modestly — it never re-buys trend points."""
-    if d not in (1, -1) or fs is None:
+    if not _exact_dir(d) or fs is None:
         return []
-    m = fs.mtf
-    if m.aligned_count(d) == 2:
+    if _mtf_count(fs, d, 1) == 2:
         return [(3.0, "D1 + H4 both aligned (MTF confirmation)")]
     return []
 
@@ -327,10 +347,9 @@ def mtf_cap(s, fs, d: int) -> float | None:
     """The veto half of MTF: both HTFs strongly opposed caps the
     score below the golden threshold — the trade may still be seen,
     it may not be called a Golden Swing."""
-    if d not in (1, -1) or fs is None:
+    if not _exact_dir(d) or fs is None:
         return None
-    m = fs.mtf
-    if m.opposed_count(d) == 2:
+    if _mtf_count(fs, d, -1) == 2:
         return 59.0
     return None
 

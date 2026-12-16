@@ -61,7 +61,10 @@ def _exact_f(value):
             or not isinstance(value, (int, float)):
         return None
     try:
-        out = float(value)
+        # Underlying stored number: a lying float/int subclass
+        # __float__/__int__ must not forge an outcome (intel6c).
+        out = float.__float__(value) if isinstance(value, float) \
+            else float(int.__int__(value))
     except OverflowError:
         return None
     return out if math.isfinite(out) else None
@@ -79,7 +82,30 @@ _PRICE_MAX = 1e12
 def _exact_count(value):
     if isinstance(value, bool) or not isinstance(value, int):
         return None
+    value = int.__int__(value)
     return value if 0 <= value <= 10_000_000 else None
+
+
+def _dict(value):
+    """Plain copy of underlying dict storage, or {}."""
+    if not isinstance(value, dict) \
+            or dict.__len__(value) > 10000:
+        return {}
+    return dict(dict.items(value))
+
+
+def _clean_slot(slot):
+    """Exact slot values, or None when impossible."""
+    if not _slot_ok(slot):
+        return None
+    slot = _dict(slot)
+    return {
+        "n": _exact_count(slot.get("n")),
+        "hits": _exact_count(slot.get("hits")),
+        "expected_n": _exact_count(slot.get("expected_n")),
+        "sum_expected_r": _exact_f(slot.get("sum_expected_r")),
+        "sum_realized_r": _exact_f(slot.get("sum_realized_r")),
+    }
 
 
 def degenerate_stop(entry: float, stop: float,
@@ -120,16 +146,15 @@ def forward_outcome(direction: int, entry_price: float,
     session move are never averaged into the same story.
     Degenerate inputs are NO outcome (hit/move None), never a
     fabricated miss; a degenerate ATR only absents move_atr."""
-    direction_ok = (not isinstance(direction, bool)
-                    and isinstance(direction, (int, float))
-                    and direction in (1, -1))
+    _dir_f = _exact_f(direction)
+    direction_ok = _dir_f in (1.0, -1.0)
     entry_f = _exact_f(entry_price)
     exit_f = _exact_f(exit_price)
     if not direction_ok or entry_f is None or exit_f is None \
             or entry_f <= 0 or exit_f <= 0 \
             or entry_f > _PRICE_MAX or exit_f > _PRICE_MAX:
         return {"move": None, "move_atr": None, "hit": None}
-    move = (exit_f - entry_f) * int(direction)
+    move = (exit_f - entry_f) * int(_dir_f)
     if not math.isfinite(move):
         return {"move": None, "move_atr": None, "hit": None}
     atr_f = _exact_f(atr)
@@ -162,6 +187,7 @@ def band_for(confidence: float) -> str:
 def _slot_ok(slot) -> bool:
     if not isinstance(slot, dict):
         return False
+    slot = _dict(slot)
     n = _exact_count(slot.get("n"))
     hits = _exact_count(slot.get("hits"))
     expected_n = _exact_count(slot.get("expected_n"))
@@ -176,6 +202,12 @@ def _slot_ok(slot) -> bool:
     # hits => positive sum; no hits => non-positive).
     if abs(sum_real) > n * _R_MAX \
             or abs(sum_exp) > expected_n * _R_MAX:
+        return False
+    # Wins/non-wins bound the realized sum separately: one
+    # win (<= +1e6R) and one non-win (<= 0) cannot sum to
+    # +2e6R, however clean the total bound looks (intel6c).
+    if sum_real > hits * _R_MAX \
+            or sum_real < -(n - hits) * _R_MAX:
         return False
     return not (n and ((hits == n and sum_real <= 0)
                        or (hits == 0 and sum_real > 0)))
@@ -205,11 +237,12 @@ def calibration_add(buckets: dict, *, confidence: float,
     expected = _exact_f(expected_r)
     if expected is not None and abs(expected) > _R_MAX:
         expected = None
-    slot = buckets.get(band)
+    slot = dict.get(buckets, band)
     if slot is None:
         slot = {"n": 0, "hits": 0, "sum_expected_r": 0.0,
                 "sum_realized_r": 0.0, "expected_n": 0}
-    elif not _slot_ok(slot) or slot["n"] >= 10_000_000:
+    elif (slot := _clean_slot(slot)) is None \
+            or slot["n"] >= 10_000_000:
         # A fold past the count cap made the whole bucket
         # unreadable in the view (judge4b): refuse the fold.
         return buckets
@@ -220,7 +253,6 @@ def calibration_add(buckets: dict, *, confidence: float,
     if not math.isfinite(new_realized) \
             or not math.isfinite(new_expected):
         return buckets
-    slot = dict(slot)
     slot["n"] += 1
     if realized > 0:
         slot["hits"] += 1
@@ -231,7 +263,7 @@ def calibration_add(buckets: dict, *, confidence: float,
     if expected is not None:
         slot["expected_n"] += 1
         slot["sum_expected_r"] = new_expected
-    buckets[band] = slot
+    dict.__setitem__(buckets, band, slot)
     return buckets
 
 
@@ -243,11 +275,13 @@ def calibration_view(buckets: dict) -> dict:
     if not isinstance(buckets, dict):
         return out
     known = {f"{lo:.2f}-{hi:.2f}" for lo, hi in CONFIDENCE_BANDS}
-    for band, slot in sorted(
-            buckets.items(),
-            key=lambda kv: kv[0] if isinstance(kv[0], str)
-            else ""):
-        if band not in known or not _slot_ok(slot):
+    for band, raw_slot in sorted(
+            dict.items(buckets),
+            key=lambda kv: str.__str__(kv[0])
+            if isinstance(kv[0], str) else ""):
+        band = str.__str__(band) if isinstance(band, str) else band
+        slot = _clean_slot(raw_slot)
+        if band not in known or slot is None:
             continue
         n = slot["n"]
         if not n:

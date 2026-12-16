@@ -160,6 +160,10 @@ def _fin(v) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _exact_str(v):
+    return str.__str__(v) if isinstance(v, str) else None
+
+
 def _dget(mapping, key, default=None):
     """dict.get on the underlying storage: a lying dict
     subclass get() never crashes or forges a state read."""
@@ -434,28 +438,41 @@ def _per_tf(situation: dict | None) -> dict:
     return per_tf if isinstance(per_tf, dict) else {}
 
 
-def _state_usable(state) -> bool:
+#: Explicit freshness caps by timeframe: a six-day-old M5
+#: state is stale evidence, however ready it claims to be,
+#: while HTF anchor states legitimately span weekends
+#: (intel6c stale trigger/freshness planning).
+_FRESHNESS_CAP_S = {
+    "M1": 3600, "M3": 2 * 3600, "M5": 4 * 3600,
+    "M15": 12 * 3600, "M30": 24 * 3600, "H1": 72 * 3600,
+    "H2": 96 * 3600, "H4": 7 * 86400, "D1": 14 * 86400,
+}
+
+
+def _state_usable(state, tf: str | None = None) -> bool:
     """A TF state the desk may vote with.  An EXPLICIT
     readiness other than "ready" (not_ready/collecting) or an
     explicit freshness that is junk, negative (a future-dated
-    state) or absurdly stale is absent evidence (judge5b:
-    not-ready anchor/trigger states planned identically to
-    ready ones).  Absent fields stay absent — older fixtures
-    and producers without the fields are not gated on them."""
+    state) or stale for its timeframe is absent evidence
+    (judge5b/intel6c).  Absent fields stay absent — older
+    fixtures and producers without the fields are not gated
+    on them."""
     if not isinstance(state, dict):
         return False
-    if dict.__contains__(state, "readiness") and _dget(state, "readiness") != "ready":
+    if dict.__contains__(state, "readiness") \
+            and _exact_str(_dget(state, "readiness")) != "ready":
         return False
     if _dget(state, "freshness_s") is not None:
         fresh = _fin(_dget(state, "freshness_s"))
-        if fresh is None or not 0 <= fresh <= 7 * 86400:
+        cap = _FRESHNESS_CAP_S.get(tf, 7 * 86400)
+        if fresh is None or not 0 <= fresh <= cap:
             return False
     return True
 
 
 def _tf_state(situation: dict | None, tf: str) -> dict | None:
     state = _dget(_per_tf(situation), tf)
-    return state if _state_usable(state) else None
+    return state if _state_usable(state, tf) else None
 
 
 def _bias(state: dict | None) -> int | None:
@@ -525,7 +542,7 @@ def _event_label(event: dict) -> str:
     """A structure event named only in the desk's vocabulary:
     a junk kind/direction string (secret-bearing, huge) never
     rides the reason verbatim (web5c)."""
-    kind = _dget(event, "kind")
+    kind = _exact_str(_dget(event, "kind"))
     kind = kind if kind in ("bos", "choch", "msch") else "unknown"
     edir = _fin(_dget(event, "direction"))
     return f"{kind} {int(edir):+d}" if edir in (1.0, -1.0) else kind
@@ -646,8 +663,12 @@ def _build_plan(desk: str, direction: int, price: float, sl: float,
         trigger_time = None
     if as_of is not None and trigger_time is not None:
         try:
-            trig_ts = pd.Timestamp(trigger_time)
+            trig_ts = pd.Timestamp(trigger_time, unit="s") \
+                if isinstance(trigger_time, float) \
+                else pd.Timestamp(trigger_time)
             asof_ts = pd.Timestamp(as_of)
+            if pd.isna(trig_ts) or pd.isna(asof_ts):
+                raise ValueError("unparseable stamp")
             if trig_ts.tzinfo is None and asof_ts.tzinfo is not None:
                 trig_ts = trig_ts.tz_localize("UTC")
             elif trig_ts.tzinfo is not None \
@@ -657,19 +678,33 @@ def _build_plan(desk: str, direction: int, price: float, sl: float,
                 return DeskEvaluation(
                     None, f"{desk} desk: trigger close is in "
                           "the future — no plan")
-        except Exception:  # noqa: BLE001,S110 — unparseable stamp
-            pass  # not provably future; stamp rides as-is
+            # A trigger older than the desk's own max hold is
+            # stale evidence: a 2020 last_close planned on
+            # every desk in 2026 (intel6c).
+            age_s = (asof_ts - trig_ts).total_seconds()
+            if age_s > _DESK_MAX_HOLD_SECS[desk]:
+                return DeskEvaluation(
+                    None, f"{desk} desk: trigger close is stale "
+                          f"({age_s:.0f}s old, max hold "
+                          f"{_DESK_MAX_HOLD_SECS[desk]}s) — no plan")
+        except Exception:  # noqa: BLE001 — unparseable stamp
+            # With an evaluation clock, an unparseable trigger
+            # stamp cannot prove freshness: no plan.
+            return DeskEvaluation(
+                None, f"{desk} desk: trigger close is stale/"
+                      "unreadable — no plan")
     # Exact direction + executor price envelope (geo4b):
     # direction=True planned as long with dir=True on the
     # record; price/sl at 1e12 planned off a corrupt universe.
-    if _pos(price) is None or _pos(sl) is None \
-            or not (1e-4 <= float(price) <= 1e7) \
-            or not (1e-4 <= float(sl) <= 1e7) \
+    price_f, sl_f = _pos(price), _pos(sl)
+    if price_f is None or sl_f is None \
+            or not (1e-4 <= price_f <= 1e7) \
+            or not (1e-4 <= sl_f <= 1e7) \
             or type(direction) is not int \
             or direction not in (1, -1):
         return DeskEvaluation(
             None, "desk geometry unreadable — no plan")
-    price, sl = _pos(price), _pos(sl)
+    price, sl = price_f, sl_f
     # Signed risk (geo4b): abs() planned a full ladder off a
     # wrong-side stop (long sl above entry) as if protective;
     # a stop ~100% from entry sized off a fiction.
@@ -799,7 +834,7 @@ def _h2_state(situation: dict | None, frames: dict,
     if len(derived) == 0:
         return None, "derived H2 frame is empty — no closed H2 bars"
     derived_state = build_tf_state("H2", derived, asof=as_of)
-    if not _state_usable(derived_state):
+    if not _state_usable(derived_state, "H2"):
         return None, "derived H2 state is not ready"
     return derived_state, "derived"
 

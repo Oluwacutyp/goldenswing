@@ -211,7 +211,29 @@ _CONFUSABLES = str.maketrans({
     "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
     "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
     "\u0396": "Z",
+    # Small-cap / IPA / Armenian / Cyrillic variants that
+    # render as Latin letters (intel6c: small-cap RED,
+    # R\u0404D and \u042fED demoted to opposing_unknown).
+    "\u0454": "e", "\u0404": "E", "\u044f": "r",
+    "\u042f": "R", "\u0433": "r", "\u0434": "d",
+    "\u0437": "e", "\u0451": "e", "\u0493": "f",
+    "\u0452": "h", "\u0453": "r", "\u04bb": "h",
+    "\u0251": "a", "\u025b": "e", "\u0261": "g",
+    "\u0269": "i", "\u0280": "r", "\u029f": "l",
+    "\u028f": "y", "\u029c": "h", "\u0262": "g",
+    "\u1d00": "a", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\u1d0a": "j", "\u1d0b": "k",
+    "\u1d0d": "m", "\u1d0f": "o", "\u1d18": "p",
+    "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+    "\u1d21": "w", "\u1d22": "z", "\u0585": "o",
+    "\u0578": "n", "\u057d": "u",
 })
+
+#: Leet digit spellings for word identities (zone names):
+#: "R3D" is RED.  Never applied where digits are significant.
+_LEET = str.maketrans({
+    "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "2": "z"})
 
 
 def _canon_label(v) -> str:
@@ -239,11 +261,43 @@ def _visible_text(v) -> str:
     v = _exact_str(v)
     if v is None:
         return ""
-    text = unicodedata.normalize("NFKC", v[:8192])
+    text = unicodedata.normalize("NFKC", v[:8192]).translate(
+        _CONFUSABLES)
     text = "".join(
         ch for ch in text
-        if unicodedata.category(ch) != "Cf")
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     return text.strip()
+
+
+def _invalidation_rule_ok(v) -> bool:
+    """A stated invalidation RULE, not the absence of one.
+
+    "no invalidation" / "none" / "n/a" / "x" / "0" /
+    "never invalidated" proposed LOW because any alphanumeric
+    character passed (intel6c invisible invalidation).  A
+    rule must name a structural break in words; negated or
+    meaningless text is no rule.
+    """
+    text = _visible_text(v).lower().translate(_LEET)
+    tokens = re.findall(r"[a-z]+", text.replace("'", ""))
+    if not tokens:
+        return False
+    absent = {
+        "no", "none", "never", "not", "na", "n", "a", "x",
+        "invalidation", "invalidated", "rule", "applicable",
+        "absent", "missing", "without", "nil", "null",
+        "unknown", "tbd", "pending"}
+    if all(t in absent for t in tokens):
+        return False
+    joined = " " + " ".join(tokens) + " "
+    if any(phrase in joined for phrase in (
+            " no invalidation ", " not applicable ",
+            " never invalidated ", " no rule ",
+            " invalidation none ", " invalidation absent ",
+            " without invalidation ")):
+        return False
+    # One short token states no break condition.
+    return not (len(tokens) == 1 and len(tokens[0]) < 4)
 
 
 def _identity(v) -> str | None:
@@ -745,7 +799,8 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
     # Canonical zone: padding/NULs/zero-width/fullwidth/
     # spacing never demote RED to "unknown" MEDIUM
     # ("RED\u200b", "ＲＥＤ", "R E D", "RED." all did — intel5c).
-    _zone = _canon_label(proposal.opposing_zone).upper()
+    _zone = _canon_label(proposal.opposing_zone).translate(
+        _LEET).upper()
     if _zone == "RED":
         high.append("opposing_red")
     _att = _fin(proposal.attainable_r)
@@ -1070,7 +1125,14 @@ class OpportunityLedger:
                     rid = rid if isinstance(rid, str) else ""
                     entry = by_id.get(rid) if rid else None
                     verdict = rec.get("verdict")
+                    # Missed review judges only non-proposed
+                    # entries; a forged review on a PROPOSE
+                    # entry manufactured missed coverage
+                    # (intel6c ledger restore).
                     if entry is not None and not entry.reviewed \
+                            and entry.decision in (
+                                "REJECT", "ABSORBED", "HOLD",
+                                "CONFLICT_LOST") \
                             and verdict in self._verdict_counts:
                         entry.reviewed = True
                         entry.review_verdict = verdict
@@ -1143,7 +1205,9 @@ class OpportunityLedger:
             oid = rec.get("outcome_id", "")
             if not isinstance(oid, str) or len(oid) > _LABEL_MAX:
                 raise ValueError("unreadable outcome id")
-            if oid and oid in self._seen_outcome_ids:
+            # Empty id is still one identity for replay:
+            # two empty-id outcomes counted twice (intel6c).
+            if oid in self._seen_outcome_ids:
                 return  # replayed append, already folded
             # Validate first: a corrupt outcome must not consume
             # its id and block the valid replay behind it.
@@ -1169,8 +1233,7 @@ class OpportunityLedger:
                 outcome = TradeOutcome(
                     _label(_identity(playbook)), risk_class, r, derived,
                     _session(rec.get("session")))
-            if oid:
-                self._seen_outcome_ids.add(oid)
+            self._seen_outcome_ids.add(oid)
         except (KeyError, TypeError, ValueError):
             self.restore_bad_lines += 1
             return
@@ -1729,6 +1792,30 @@ def _expectancy_split(outcomes, key) -> dict:
     return out
 
 
+def _deduped_pieces(pieces) -> list:
+    """Confluence pieces deduplicated by canonical identity
+    (homoglyph/leet twins are one piece) before assessment."""
+    if isinstance(pieces, list):
+        rows = [list.__getitem__(pieces, i)
+                for i in range(min(list.__len__(pieces), 256))]
+    elif isinstance(pieces, tuple):
+        rows = [tuple.__getitem__(pieces, i)
+                for i in range(min(tuple.__len__(pieces), 256))]
+    else:
+        return []
+    out = []
+    seen = set()
+    for piece in rows:
+        key = _canon_label(piece).translate(_LEET)
+        if not key or not key.isascii() or key in seen:
+            continue
+        seen.add(key)
+        out.append(_label(piece))
+        if len(out) >= 64:
+            break
+    return out
+
+
 class ConsolidatedDesk:
     """The consolidated desk: one trading intelligence over all
     playbooks.  Every playbook keeps its identity; the desk
@@ -1830,11 +1917,8 @@ class ConsolidatedDesk:
                          if t is not None],
                 session=_session(proposal.session),
                 regime=_label(proposal.regime),
-                confluence_pieces=(
-                    [_label(x) for x in
-                     proposal.confluence_pieces[:64]]
-                    if isinstance(proposal.confluence_pieces,
-                                  (list, tuple)) else []),
+                confluence_pieces=_deduped_pieces(
+                    proposal.confluence_pieces),
                 first_touch_declared=(
                     proposal.first_touch_declared is True),
                 lower_tf_confirmed=(
@@ -1856,8 +1940,7 @@ class ConsolidatedDesk:
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
-        if not any(ch.isalnum() for ch in _visible_text(
-                proposal.invalidation)):
+        if not _invalidation_rule_ok(proposal.invalidation):
             decision = DeskDecision(
                 "REJECT",
                 "no invalidation rule — unacceptable regardless of score",
@@ -2532,7 +2615,11 @@ class SetupLifecycle:
         for raw_bar in _rows:
             bar = _parsed_bar(raw_bar)
             if bar is None:
-                continue  # corrupt bar books nothing
+                # A corrupt bar in the sequence may have
+                # crossed the stop/invalidation: skipping it
+                # and booking a later target manufactures a
+                # win (intel6c).  Book nothing.
+                return {"reason": "open", "r": 0.0}
             low = float(bar["low"])
             high = float(bar["high"])
             close = float(bar["close"])

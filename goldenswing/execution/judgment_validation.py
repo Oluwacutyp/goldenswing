@@ -94,10 +94,53 @@ def _fin(v) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        f = float(v)
+        f = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
     except OverflowError:
         return None
     return f if math.isfinite(f) else None
+
+
+def _exact_str(v):
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def _dict(v):
+    if not isinstance(v, dict) or dict.__len__(v) > 10000:
+        return {}
+    return dict(dict.items(v))
+
+
+def _seq(v, cap):
+    if isinstance(v, list):
+        if list.__len__(v) > cap:
+            return None
+        return [list.__getitem__(v, i)
+                for i in range(list.__len__(v))]
+    if isinstance(v, tuple):
+        if tuple.__len__(v) > cap:
+            return None
+        return [tuple.__getitem__(v, i)
+                for i in range(tuple.__len__(v))]
+    return None
+
+
+#: Homoglyph gate words are the words a reader sees:
+#: "rej\u0435cted" is a hard refusal, never unclassified
+#: (intel6c homoglyph risk demotion).
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0454": "e",
+    "\u044f": "r", "\u0410": "a", "\u0412": "b", "\u0415": "e",
+    "\u041a": "k", "\u041c": "m", "\u041d": "h", "\u041e": "o",
+    "\u0420": "p", "\u0421": "c", "\u0422": "t", "\u0425": "x",
+    "\u0406": "i", "\u0404": "e", "\u042f": "r",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
+    "\u1d05": "d",
+})
 
 
 def _horizon(v) -> int | None:
@@ -118,7 +161,11 @@ def _prob01(v) -> float | None:
 
 
 def _word(v, limit: int = 256) -> str:
-    return v.replace("\x00", "")[:limit] if isinstance(v, str) else ""
+    v = _exact_str(v)
+    if v is None or len(v) > 100000:
+        return ""
+    return v.translate(_CONFUSABLES).replace(
+        "\x00", "")[:limit]
 
 
 def _canon_label(v) -> str:
@@ -127,9 +174,11 @@ def _canon_label(v) -> str:
     Punctuation stays significant ("a-b" is not "ab"); a
     label past 512 chars carries a hash of the FULL label
     so truncation never collides two identities (judge5c)."""
-    if not isinstance(v, str):
+    v = _exact_str(v)
+    if v is None or len(v) > 100000:
         return ""
-    text = unicodedata.normalize("NFKD", v.replace("\x00", ""))
+    text = unicodedata.normalize(
+        "NFKD", v.replace("\x00", "")).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -144,9 +193,10 @@ def _canon_label(v) -> str:
 def _display_name(v) -> str:
     """A playbook name for the pair record: exact when short,
     hash-suffixed when truncation would collide (judge5c)."""
-    if not isinstance(v, str):
+    v = _exact_str(v)
+    if v is None or len(v) > 100000:
         return ""
-    text = v.replace("\x00", "").strip()
+    text = v.translate(_CONFUSABLES).replace("\x00", "").strip()
     if len(text) <= 256:
         return text
     digest = hashlib.sha256(
@@ -177,7 +227,8 @@ def _instant(ts) -> datetime | None:
     and a date-only/junk stamp has no instant to place in a
     holdout (bt5b).  Naive stamps are read as UTC — the journal's
     own convention — aware stamps are converted."""
-    if not isinstance(ts, str) or ":" not in ts:
+    ts = _exact_str(ts)
+    if ts is None or len(ts) > 128 or ":" not in ts:
         return None
     text = ts.strip()
     if text.endswith(("Z", "z")):
@@ -196,9 +247,11 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     A torn final line (the runner was mid-append at a crash) is
     counted, never fatal — the journal is evidence, and evidence
     with a torn edge still testifies."""
+    if isinstance(path, str):
+        path = str.__str__(path)
     if not isinstance(path, (str, Path)) or (
             isinstance(path, str) and not path.strip()):
-        raise ValueError(f"journal path {path!r} is not a file path")
+        raise ValueError("journal path is not a file path")
     records: list[dict] = []
     malformed = 0
     text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -210,8 +263,18 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
         if not line:
             continue
         try:
-            row = json.loads(line)
-        except ValueError:
+            def _no_dup_keys(pairs):
+                obj = {}
+                for key, value in pairs:
+                    if key in obj:
+                        raise ValueError("duplicate JSON key")
+                    obj[key] = value
+                return obj
+            row = json.loads(
+                line, object_pairs_hook=_no_dup_keys,
+                parse_constant=lambda name: (_ for _ in ()).throw(
+                    ValueError(name)))
+        except (ValueError, RecursionError):
             malformed += 1
             continue
         if isinstance(row, dict):
@@ -224,10 +287,11 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
 def _category_of(shadow: dict) -> int | None:
     if not isinstance(shadow, dict):
         return None
-    code = shadow.get("gate_reason_code")
+    code = _dict(shadow).get("gate_reason_code")
     if isinstance(code, bool):
         return None
     if isinstance(code, int):
+        code = int.__int__(code)
         return code if 1 <= code <= 10 else None
     # Respelled category numbers are the same category:
     # 8.0 / "8" waved a hard-risk refusal through as an
@@ -235,9 +299,11 @@ def _category_of(shadow: dict) -> int | None:
     _f = _fin(code)
     if _f is not None and _f == int(_f) and 1 <= _f <= 10:
         return int(_f)
-    if isinstance(code, str) and code:
+    code = _exact_str(code)
+    if code:
         text = _canon_label(code)
-        if text.isdigit() and 1 <= int(text) <= 10:
+        if text.isascii() and text.isdigit() \
+                and 1 <= int(text) <= 10:
             return int(text)
         return _CODE_TO_CATEGORY.get(code) \
             or _CODE_TO_CATEGORY.get(text)
@@ -248,6 +314,7 @@ def gate_class(shadow: dict) -> str:
     """What the gate stack actually did with this candidate."""
     if not isinstance(shadow, dict):
         return GATE_UNCLASSIFIED
+    shadow = _dict(shadow)
     order = _canon_label(shadow.get("gate_order_result"))
     category = _category_of(shadow)
     # Contradictory record (filled + hard-risk code): hard

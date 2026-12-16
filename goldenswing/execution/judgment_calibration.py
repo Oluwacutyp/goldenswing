@@ -183,10 +183,76 @@ def _fin(v) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        f = float(v)
+        # Underlying stored number (intel6c lying subclasses).
+        f = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
     except OverflowError:
         return None
     return f if math.isfinite(f) else None
+
+
+def _exact_str(v):
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def _dict(v):
+    if not isinstance(v, dict) or dict.__len__(v) > 10000:
+        return {}
+    return dict(dict.items(v))
+
+
+def _seq(v, cap):
+    if isinstance(v, list):
+        if list.__len__(v) > cap:
+            return None
+        return [list.__getitem__(v, i)
+                for i in range(list.__len__(v))]
+    if isinstance(v, tuple):
+        if tuple.__len__(v) > cap:
+            return None
+        return [tuple.__getitem__(v, i)
+                for i in range(tuple.__len__(v))]
+    return None
+
+
+def _plain(v, _depth=0):
+    """Plain underlying copy of JSON-shaped bodies, bounded."""
+    if _depth > 32:
+        return None
+    if v is None or type(v) is bool:
+        return v
+    if isinstance(v, str):
+        return str.__str__(v)[:100000]
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return _fin(v)
+    if isinstance(v, dict):
+        if dict.__len__(v) > 10000:
+            return {}
+        return {str.__str__(k): _plain(val, _depth + 1)
+                for k, val in dict.items(v)
+                if isinstance(k, str)}
+    rows = _seq(v, 10000)
+    if rows is not None:
+        return [_plain(x, _depth + 1) for x in rows]
+    return None
+
+
+#: Homoglyphs are the Latin letters they render as: one
+#: episode/cell identity, never a manufactured second
+#: observation (intel6c).
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0454": "e",
+    "\u044f": "r", "\u0410": "a", "\u0412": "b", "\u0415": "e",
+    "\u041a": "k", "\u041c": "m", "\u041d": "h", "\u041e": "o",
+    "\u0420": "p", "\u0421": "c", "\u0422": "t", "\u0425": "x",
+    "\u0406": "i", "\u0404": "e", "\u042f": "r",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
+    "\u1d05": "d",
+})
 
 
 def _prob(v) -> float | None:
@@ -200,6 +266,7 @@ def _priors(v) -> dict | None:
     {0.9, 0.9, 0.9} were served as "measured priors"."""
     if not isinstance(v, dict):
         return None
+    v = _dict(v)
     out = {}
     for name in OUTCOMES:
         p = _prob(v.get(name))
@@ -215,11 +282,13 @@ def _priors(v) -> dict | None:
 
 
 def _word(v, limit: int = 256) -> str:
-    if not isinstance(v, str):
+    v = _exact_str(v)
+    if v is None or len(v) > 100000:
         return ""
     # NFKC + invisible-format strip: label variants are
     # one label, never a second cell/episode (intel5c).
-    text = unicodedata.normalize("NFKC", v)
+    text = unicodedata.normalize("NFKC", v).translate(
+        _CONFUSABLES)
     text = "".join(ch for ch in text
                    if unicodedata.category(ch) != "Cf")
     return text.replace("\x00", "").strip()[:limit]
@@ -231,10 +300,11 @@ def _canon_label(v) -> str:
     ("a-b" pooled into "ab"'s family sub-cell and dedupe
     identity, judge5c); a label past 512 chars carries a
     hash of the FULL label so truncation never collides."""
-    if not isinstance(v, str):
+    v = _exact_str(v)
+    if v is None or len(v) > 100000:
         return ""
     text = unicodedata.normalize(
-        "NFKD", v.replace("\x00", ""))
+        "NFKD", v.replace("\x00", "")).translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -316,14 +386,16 @@ def episode_key(pair: dict) -> str:
     space separators (and a Z suffix) as the same hour."""
     if not isinstance(pair, dict):
         return "hour:"
+    pair = _dict(pair)
     sit = pair.get("situation_id")
     if isinstance(sit, bool):
         pass
-    elif isinstance(sit, int) and abs(sit) <= 10 ** 18:
-        return f"sit:{sit}"
-    elif isinstance(sit, float) and math.isfinite(sit) \
-            and sit == int(sit) and abs(sit) <= 10 ** 18:
-        return f"sit:{int(sit)}"
+    elif isinstance(sit, int) and abs(int.__int__(sit)) <= 10 ** 18:
+        return f"sit:{int.__int__(sit)}"
+    elif isinstance(sit, float) and _fin(sit) is not None \
+            and _fin(sit) == int(_fin(sit)) \
+            and abs(_fin(sit)) <= 10 ** 18:
+        return f"sit:{int(_fin(sit))}"
     elif isinstance(sit, str) and _word(sit, 128):
         # Separator spellings are one episode ("sit_1" /
         # "situation_1" split from 1), and a signed id keeps
@@ -354,7 +426,7 @@ def episode_key(pair: dict) -> str:
 
 
 def _bounded_expected_r(judgment: dict):
-    f = _fin(judgment.get("expected_r"))
+    f = _fin(_dict(judgment).get("expected_r"))
     return f if f is not None and abs(f) <= _R_MAX else None
 
 
@@ -364,16 +436,17 @@ def _scenarios_of(judgment: dict) -> dict:
     forged probabilities by duplication, judge4a)."""
     out: dict = {}
     seen: set = set()
-    raw = judgment.get("scenarios")
-    for scen in raw if isinstance(raw, (list, tuple)) else []:
-        if isinstance(scen, dict) \
-                and scen.get("name") in OUTCOMES:
-            if scen["name"] in seen:
+    raw = _seq(_dict(judgment).get("scenarios"), 64) or []
+    for raw_scen in raw:
+        scen = _dict(raw_scen)
+        name = _exact_str(scen.get("name"))
+        if name in OUTCOMES:
+            if name in seen:
                 return {}
-            seen.add(scen["name"])
+            seen.add(name)
             p = _prob(scen.get("p"))
             if p is not None:
-                out[scen["name"]] = p
+                out[name] = p
     return out
 
 
@@ -757,6 +830,7 @@ def _cell_servable(cell) -> tuple:
     aggregate and never serves measured priors (judge4a)."""
     if not isinstance(cell, dict):
         return None, None
+    cell = _dict(cell)
     priors = _priors(cell.get("priors"))
     eff_n = _eff_n(cell.get("eff_n"))
     if priors is None or not eff_n or eff_n < 1 \
@@ -817,20 +891,28 @@ class PriorsProvider:
                  verdict: dict | None = None,
                  mode: str = "stated",
                  version: Any = None):
-        try:
-            self._calibration = copy.deepcopy(calibration) \
-                if isinstance(calibration, dict) else {}
-            self._verdict = copy.deepcopy(verdict) \
-                if isinstance(verdict, dict) else {}
-        except Exception:  # noqa: BLE001 - uncopyable = stated
-            self._calibration, self._verdict = {}, {}
+        # Plain underlying copies: lying dict/str/number
+        # subclasses never steer the provider (intel6c).
+        self._calibration = _plain(calibration) \
+            if isinstance(calibration, dict) else {}
+        self._verdict = _plain(verdict) \
+            if isinstance(verdict, dict) else {}
+        if not isinstance(self._calibration, dict):
+            self._calibration = {}
+        if not isinstance(self._verdict, dict):
+            self._verdict = {}
+        mode = _exact_str(mode)
         self._mode = mode if mode in ("stated", "calibrated") \
             else "stated"
-        self._version = (
-            version[:128] if isinstance(version, str)
-            else version if isinstance(version, int)
-            and not isinstance(version, bool)
-            and abs(version) <= 10 ** 18 else None)
+        if isinstance(version, str):
+            version = str.__str__(version)[:128]
+        elif isinstance(version, int) \
+                and not isinstance(version, bool) \
+                and abs(int.__int__(version)) <= 10 ** 18:
+            version = int.__int__(version)
+        else:
+            version = None
+        self._version = version
 
     def _body_consistent(self) -> bool:
         """A calibration/verdict body that contradicts itself
@@ -842,19 +924,18 @@ class PriorsProvider:
         calibrate()/compare_prior_sets() bodies always carry
         are checked when present; a bare verdict word from
         the caller remains the caller's assertion."""
-        verdict = self._verdict
+        verdict = _dict(self._verdict)
         if any(k in verdict for k in
                ("holdout_n", "stated", "measured")):
-            holdout_n = verdict.get("holdout_n")
-            if not isinstance(holdout_n, int) \
-                    or isinstance(holdout_n, bool) \
-                    or holdout_n < BAR_MIN_HOLDOUT:
+            holdout_f = _fin(verdict.get("holdout_n"))
+            if holdout_f is None or holdout_f != int(holdout_f) \
+                    or holdout_f < BAR_MIN_HOLDOUT:
                 return False
+            holdout_n = int(holdout_f)
             losses = []
             for side in ("stated", "measured"):
-                body = verdict.get(side)
-                if not isinstance(body, dict) \
-                        or body.get("n") != holdout_n:
+                body = _dict(verdict.get(side))
+                if not body or _fin(body.get("n")) != holdout_n:
                     return False
                 loss = _fin(body.get("log_loss"))
                 if loss is None or loss < 0:
@@ -862,7 +943,7 @@ class PriorsProvider:
                 losses.append(loss)
             if not losses[1] < losses[0]:
                 return False
-        cal = self._calibration
+        cal = _dict(self._calibration)
         stated = cal.get("stated_priors")
         if stated is not None:
             priors = _priors(stated)
@@ -874,6 +955,7 @@ class PriorsProvider:
         if window is not None:
             if not isinstance(window, dict):
                 return False
+            window = _dict(window)
             for key, expect in (("n0", PRIOR_STRENGTH_N0),
                                 ("horizon_h", HORIZON_H),
                                 ("trailing_days", TRAILING_DAYS),
@@ -881,24 +963,27 @@ class PriorsProvider:
                                  OUTCOME_BAND_R),
                                 ("subcell_eff_n_floor",
                                  SUBCELL_EFF_N_FLOOR)):
-                if key in window and window[key] != expect:
+                if key in window and _fin(window.get(key)) != expect:
                     return False
         universe = cal.get("universe")
         if universe is not None:
             if not isinstance(universe, dict):
                 return False
-            n_classed = universe.get("n_classed")
+            universe = _dict(universe)
+            n_classed_f = _fin(universe.get("n_classed"))
             cells = cal.get("cells")
-            if not isinstance(n_classed, int) \
-                    or isinstance(n_classed, bool) \
-                    or n_classed < 0 \
+            if n_classed_f is None \
+                    or n_classed_f != int(n_classed_f) \
+                    or n_classed_f < 0 \
                     or not isinstance(cells, dict):
                 return False
+            n_classed = int(n_classed_f)
             total_n = 0.0
             total_eff = 0.0
-            for cell in cells.values():
+            for cell in dict.values(cells):
                 if not isinstance(cell, dict):
                     return False
+                cell = _dict(cell)
                 cell_n = _eff_n(cell.get("n"))
                 cell_eff = _eff_n(cell.get("eff_n"))
                 if cell_n is None or cell_eff is None:
@@ -911,12 +996,12 @@ class PriorsProvider:
 
     @property
     def in_force(self) -> str:
-        cells = self._calibration.get("cells")
+        cells = _dict(self._calibration).get("cells")
         if self._mode == "calibrated" \
                 and isinstance(cells, dict) and any(
                     _cell_servable(c)[0] is not None
-                    for c in cells.values()) \
-                and self._verdict.get("verdict") \
+                    for c in dict.values(cells)) \
+                and _exact_str(_dict(self._verdict).get("verdict")) \
                 == VERDICT_MEASURED_WINS \
                 and self._body_consistent():
             return "measured"
@@ -929,16 +1014,13 @@ class PriorsProvider:
         # cleared=True under the eff-n floor, junk shapes)
         # resolves to the stated constants, fail-closed.
         base_key = cell_key(structure, rel_dir)
-        cells = self._calibration.get("cells")
-        cells = cells if isinstance(cells, dict) else {}
-        base = cells.get(base_key)
-        base = base if isinstance(base, dict) else {}
+        cells = _dict(_dict(self._calibration).get("cells"))
+        base = _dict(dict.get(cells, base_key))
         base_priors, base_n = _cell_servable(base)
         if base_n is None:
             base_n = _eff_n(base.get("eff_n"))
         if self.in_force == "measured":
-            subs = self._calibration.get("sub_cells")
-            subs = subs if isinstance(subs, dict) else {}
+            subs = _dict(_dict(self._calibration).get("sub_cells"))
             for dim, value in (("family", playbook),
                                ("tf", intended_tf),
                                ("regime", volatility)):
@@ -947,10 +1029,10 @@ class PriorsProvider:
                     value = value.upper()
                 if not value:
                     continue
-                sub = subs.get(
-                    f"{base_key}@{dim}={_escape_key_part(value)}")
-                if not isinstance(sub, dict) \
-                        or sub.get("cleared") is not True:
+                sub = _dict(dict.get(
+                    subs,
+                    f"{base_key}@{dim}={_escape_key_part(value)}"))
+                if not sub or sub.get("cleared") is not True:
                     continue
                 # A sub-cell is a subset of its parent
                 # (intel5c forged sub-cell: eff_n 1000 under
@@ -959,7 +1041,8 @@ class PriorsProvider:
                 # itself serve, pooled_into must name THIS
                 # base, and sub eff/raw n cannot exceed it.
                 if base_priors is None or not base_n \
-                        or sub.get("pooled_into") != base_key:
+                        or _exact_str(sub.get("pooled_into")) \
+                        != base_key:
                     continue
                 sub_priors, sub_n = _cell_servable(sub)
                 if sub_priors is None or sub_n is None \
@@ -1391,20 +1474,128 @@ def cycle(state: dict, records: list[dict], *, now=None,
     return out
 
 
+def _strict_state_body(calibration, verdict) -> bool:
+    """Full calibrate()/compare_prior_sets() bodies only.
+
+    State is data, not a caller assertion: a bare
+    {cells, sub_cells} calibration beside a bare
+    measured_wins verdict self-certified measured priors
+    (intel6c).  Direct PriorsProvider construction keeps the
+    documented caller-assertion seam; state loading does not.
+    """
+    cal = _dict(calibration)
+    ver = _dict(verdict)
+    if not cal or not ver:
+        return False
+    if _exact_str(ver.get("verdict")) != VERDICT_MEASURED_WINS:
+        return False
+    stated = _priors(cal.get("stated_priors"))
+    if stated is None or any(
+            abs(stated[name] - STATED_PRIORS[name]) > 0.002
+            for name in OUTCOMES):
+        return False
+    window = _dict(cal.get("window"))
+    for key, expect in (("n0", PRIOR_STRENGTH_N0),
+                        ("horizon_h", HORIZON_H),
+                        ("trailing_days", TRAILING_DAYS),
+                        ("outcome_band_r", OUTCOME_BAND_R),
+                        ("subcell_eff_n_floor",
+                         SUBCELL_EFF_N_FLOOR)):
+        if _fin(window.get(key)) != expect:
+            return False
+    universe = _dict(cal.get("universe"))
+    counts = {}
+    for key in ("n_judged", "n_with_outcome", "n_classed",
+                "n_unclassed"):
+        value = _fin(universe.get(key))
+        if value is None or value != int(value) or value < 0:
+            return False
+        counts[key] = int(value)
+    if counts["n_unclassed"] != counts["n_judged"] \
+            - counts["n_classed"] \
+            or counts["n_with_outcome"] < counts["n_classed"] \
+            or counts["n_judged"] < counts["n_classed"]:
+        return False
+    cells = cal.get("cells")
+    sub_cells = cal.get("sub_cells")
+    if not isinstance(cells, dict) or not cells \
+            or not isinstance(sub_cells, dict):
+        return False
+    total_n = 0.0
+    total_eff = 0.0
+    servable = False
+    for raw_cell in dict.values(cells):
+        cell = _dict(raw_cell)
+        priors, eff_n = _cell_servable(cell)
+        cell_n = _eff_n(cell.get("n"))
+        if priors is None or eff_n is None or cell_n is None \
+                or _eff_n(cell.get("episodes")) != eff_n \
+                or _priors(cell.get("measured")) is None:
+            return False
+        servable = True
+        total_n += cell_n
+        total_eff += eff_n
+    if not servable or total_n != counts["n_classed"] \
+            or total_eff > counts["n_classed"]:
+        return False
+    for raw_sub in dict.values(sub_cells):
+        sub = _dict(raw_sub)
+        pooled = _exact_str(sub.get("pooled_into"))
+        base = _dict(dict.get(cells, pooled)) if pooled else {}
+        if not sub or not base \
+                or not isinstance(sub.get("cleared"), bool):
+            return False
+        if sub.get("cleared") is True:
+            priors, eff_n = _cell_servable(sub)
+            base_priors, base_eff = _cell_servable(base)
+            if priors is None or eff_n is None \
+                    or eff_n < SUBCELL_EFF_N_FLOOR \
+                    or base_priors is None or base_eff is None \
+                    or eff_n > base_eff \
+                    or (_eff_n(sub.get("n")) or 0) \
+                    > (_eff_n(base.get("n")) or 0):
+                return False
+    holdout_f = _fin(ver.get("holdout_n"))
+    if holdout_f is None or holdout_f != int(holdout_f) \
+            or holdout_f < BAR_MIN_HOLDOUT:
+        return False
+    holdout_n = int(holdout_f)
+    losses = []
+    for side in ("stated", "measured"):
+        body = _dict(ver.get(side))
+        if _fin(body.get("n")) != holdout_n:
+            return False
+        loss = _fin(body.get("log_loss"))
+        if loss is None or loss < 0:
+            return False
+        brier = body.get("brier")
+        if brier is not None:
+            brier_f = _fin(brier)
+            if brier_f is None or not 0 <= brier_f <= 2:
+                return False
+        losses.append(loss)
+    return losses[1] < losses[0]
+
+
 def provider_from_state(state: dict, *, mode: str) -> PriorsProvider:
     """The live provider over the standing state."""
     if not isinstance(state, dict):
         return PriorsProvider(mode=mode)
-    calibration = None
+    state = _dict(state)
     last = state.get("last_calibration")
-    if isinstance(last, dict):
-        calibration = last
+    verdict = state.get("last_verdict")
+    calibration = last if isinstance(last, dict) else None
+    verdict = verdict if isinstance(verdict, dict) else {}
+    version = _dict(last).get("version") \
+        if isinstance(last, dict) else None
+    if not _strict_state_body(calibration, verdict):
+        # Forged/bare state bodies resolve to stated priors.
+        return PriorsProvider(
+            calibration=None, verdict={}, mode=mode,
+            version=version)
     return PriorsProvider(
-        calibration=calibration,
-        verdict=state.get("last_verdict")
-        if isinstance(state.get("last_verdict"), dict) else {},
-        mode=mode,
-        version=(last or {}).get("version"))
+        calibration=calibration, verdict=verdict, mode=mode,
+        version=version)
 
 
 def evaluate_records(records: list[dict]) -> dict:

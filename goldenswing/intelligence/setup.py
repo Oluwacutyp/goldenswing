@@ -16,7 +16,16 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from .data import MAX_PRICE, exact_int, finite_number, to_utc
+from .data import (
+    MAX_PRICE,
+    clean_text,
+    exact_int,
+    finite_number,
+    plain_dict,
+    plain_list,
+    plain_str,
+    to_utc,
+)
 from .roles import TimeframeRoleMap
 
 LIFECYCLE = (
@@ -65,10 +74,11 @@ def _validate_geometry(direction, entry, stop, targets):
     if risk < e * 1e-6 or risk > e * 0.5:
         raise ValueError(
             "setup risk distance implausible vs entry")
-    if not isinstance(targets, (list, tuple)):
-        raise ValueError("setup targets must be a list")  # noqa: TRY004 - named refusal, not TypeError
+    raw_targets = plain_list(targets)
+    if raw_targets is None or len(raw_targets) > 64:
+        raise ValueError("setup targets must be a bounded list")
     ts = []
-    for t in targets:
+    for t in raw_targets:
         ft = finite_number(t)
         if ft is None or not 0 < ft <= MAX_PRICE \
                 or (ft - e) * d <= 0 \
@@ -88,18 +98,16 @@ def validate_setup(setup) -> None:
     """Re-validate a Setup's fields (post-construction mutation is
     forgery, not a new setup).  Raises ValueError named."""
     if not isinstance(setup, Setup):
-        raise ValueError(f"not a Setup: {type(setup).__name__}")  # noqa: TRY004 - named refusal, not TypeError
+        raise ValueError(f"not a Setup: {type(setup).__name__}")  # noqa: TRY004
     for name in ("setup_id", "playbook", "playbook_version"):
-        v = getattr(setup, name)
-        if not isinstance(v, str) or not v.strip() \
-                or len(v) > 128 or any(
-                    ord(c) < 32 or ord(c) == 127 for c in v):
+        v = clean_text(getattr(setup, name), 128)
+        if v is None or not v.strip():
             raise ValueError(
                 f"setup {name} must be bounded clean text")
     _validate_geometry(setup.direction, setup.entry, setup.stop,
                        setup.targets)
     if not isinstance(setup.role_map, TimeframeRoleMap):
-        raise ValueError("setup role_map must be a TimeframeRoleMap")  # noqa: TRY004 - named refusal, not TypeError
+        raise ValueError("setup role_map must be a TimeframeRoleMap")  # noqa: TRY004
     # Role map fields may have been forged past frozen=True.
     TimeframeRoleMap(**setup.role_map.as_dict())
     if not isinstance(setup.formed_ts, pd.Timestamp) \
@@ -109,18 +117,21 @@ def validate_setup(setup) -> None:
         # was two answers for one field.
         raise ValueError("setup formed_ts must be a timestamp")
     formed = to_utc(setup.formed_ts)
-    if setup.state not in LIFECYCLE:
+    if plain_str(setup.state) not in LIFECYCLE:
         raise ValueError(f"unknown lifecycle state {setup.state!r}")
-    if not isinstance(setup.history, list) or not setup.history:
+    history = plain_list(setup.history)
+    if not history:
         raise ValueError("setup history must be a non-empty list")
     prev_state = None
     prev_ts = None
-    for i, h in enumerate(setup.history):
-        if not isinstance(h, dict) or set(h) != {"state", "ts",
-                                                 "reason"}:
+    for i, raw_h in enumerate(history):
+        h = plain_dict(raw_h)
+        if h is None or set(h) != {"state", "ts", "reason"}:
             raise ValueError(f"setup history[{i}] is malformed")
-        if h["state"] not in LIFECYCLE or not isinstance(
-                h["reason"], str) or not h["reason"].strip():
+        h = {"state": plain_str(h["state"]), "ts": h["ts"],
+             "reason": clean_text(h["reason"], 1024)}
+        if h["state"] not in LIFECYCLE or h["reason"] is None \
+                or not h["reason"].strip():
             raise ValueError(f"setup history[{i}] is malformed")
         ts = to_utc(h["ts"])
         if ts < formed:
@@ -144,12 +155,9 @@ def validate_setup(setup) -> None:
             raise ValueError(
                 "setup history ts runs backwards at "
                 f"{h['state']!r}")
-        if not isinstance(h["reason"], str) \
-                or len(h["reason"]) > 1024:
-            raise ValueError(f"setup history[{i}] reason unbounded")
         prev_state = h["state"]
         prev_ts = ts
-    if prev_state != setup.state:
+    if prev_state != plain_str(setup.state):
         raise ValueError("setup state does not match its history")
 
 
@@ -171,16 +179,26 @@ class Setup:
     def __post_init__(self):
         # A setup is born observed; a filled/closed initial state
         # (or junk history) is forgery, not a lifecycle.
-        if self.state != "observed":
+        if plain_str(self.state) != "observed":
             raise ValueError(
                 f"setup initial state must be 'observed', "
                 f"got {self.state!r}")
-        if not isinstance(self.history, list):
-            raise ValueError("setup history must be a list")  # noqa: TRY004 - named refusal, not TypeError
-        # Copy: caller mutating the list/dicts it passed must
-        # not rewrite the setup's auditable lifecycle.
-        self.history = [dict(h) if isinstance(h, dict) else h
-                        for h in self.history]
+        self.state = "observed"
+        for name in ("setup_id", "playbook", "playbook_version"):
+            plain = clean_text(getattr(self, name), 128)
+            if plain is not None:
+                setattr(self, name, plain)
+        raw_history = plain_list(self.history)
+        if raw_history is None:
+            raise ValueError("setup history must be a list")
+        # Copy plain: caller mutating the list/dicts it passed
+        # (or a lying container inventing entries) must not
+        # rewrite the setup's auditable lifecycle.
+        self.history = [
+            ({"state": plain_str(h.get("state")), "ts": h.get("ts"),
+              "reason": clean_text(h.get("reason"), 1024)}
+             if (h := plain_dict(raw)) is not None else raw)
+            for raw in raw_history]
         (self.direction, self.entry, self.stop,
          self.targets) = _validate_geometry(
             self.direction, self.entry, self.stop, self.targets)
@@ -205,11 +223,11 @@ class Setup:
         freeform.  Atomic: everything is validated before any
         mutation, so a junk ts cannot half-move the setup."""
         validate_setup(self)
-        if not isinstance(new_state, str) \
-                or new_state not in LIFECYCLE:
+        new_state = plain_str(new_state)
+        if new_state not in LIFECYCLE:
             raise ValueError(f"unknown lifecycle state {new_state!r}")
-        if not isinstance(reason, str) or not reason.strip() \
-                or len(reason) > 1024:
+        reason = clean_text(reason, 1024)
+        if reason is None or not reason.strip():
             raise ValueError(
                 "transition reason must be bounded non-empty text")
         allowed = _AFTER.get(self.state, ())
@@ -240,16 +258,25 @@ class Setup:
 
     def as_dict(self) -> dict:
         validate_setup(self)
+        _d, _e, _st, _ts = _validate_geometry(
+            self.direction, self.entry, self.stop, self.targets)
         return {
-            "setup_id": self.setup_id,
-            "playbook": self.playbook,
-            "playbook_version": self.playbook_version,
-            "direction": self.direction,
-            "entry": self.entry,
-            "stop": self.stop,
-            "targets": list(self.targets),
+            "setup_id": plain_str(self.setup_id),
+            "playbook": plain_str(self.playbook),
+            "playbook_version": plain_str(self.playbook_version),
+            "direction": _d,
+            "entry": _e,
+            "stop": _st,
+            "targets": _ts,
             "role_map": self.role_map.as_dict(),
             "formed_ts": to_utc(self.formed_ts).isoformat(),
-            "state": self.state,
-            "history": [dict(h) for h in self.history],
+            "state": plain_str(self.state),
+            "history": [
+                {"state": plain_str(h["state"]),
+                 "ts": plain_str(h["ts"])
+                 if isinstance(h["ts"], str)
+                 else to_utc(h["ts"]).isoformat(),
+                 "reason": clean_text(h["reason"], 1024)}
+                for h in (plain_dict(x) for x in
+                          plain_list(self.history))],
         }

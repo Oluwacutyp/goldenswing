@@ -17,12 +17,15 @@ from .data import (
     MAX_PRICE,
     TF_MINUTES,
     closed_bars,
+    dropped_closed,
     exact_int,
     finite_number,
     grid_defects,
+    plain_dict,
+    plain_str,
+    plain_tf,
     sound_bars,
     to_utc,
-    valid_tf,
 )
 from .setup import Setup, _validate_geometry, validate_setup
 
@@ -41,6 +44,7 @@ class SimulatedOutcome:
     bars_held: int = 0
 
     def __post_init__(self):
+        self.exit = plain_str(self.exit)
         if not isinstance(self.filled, bool) or self.exit not in _EXITS:
             raise ValueError("outcome filled/exit malformed")
         for name in ("fill_price", "exit_price"):
@@ -90,6 +94,11 @@ class SimulatedOutcome:
         if self.exit == "target" and self.r_net is not None \
                 and self.r_net < 0:
             raise ValueError("target outcome cannot pay negative R")
+        if self.exit == "invalidated" and self.r_net is not None \
+                and self.r_net > 0:
+            # Invalidation is a close through the stop: loss side.
+            raise ValueError(
+                "invalidated outcome cannot pay positive R")
 
     def as_dict(self) -> dict:
         # Re-validate: forged fields are refused, not serialized.
@@ -98,15 +107,15 @@ class SimulatedOutcome:
             "exit_ts", "r_net", "bars_held")})
         return {
             "filled": self.filled,
-            "fill_price": self.fill_price,
+            "fill_price": finite_number(self.fill_price),
             "fill_ts": (to_utc(self.fill_ts).isoformat()
                         if self.fill_ts is not None else None),
-            "exit": self.exit,
-            "exit_price": self.exit_price,
+            "exit": plain_str(self.exit),
+            "exit_price": finite_number(self.exit_price),
             "exit_ts": (to_utc(self.exit_ts).isoformat()
                         if self.exit_ts is not None else None),
-            "r_net": self.r_net,
-            "bars_held": self.bars_held,
+            "r_net": finite_number(self.r_net),
+            "bars_held": exact_int(self.bars_held, 0, 100000),
         }
 
 
@@ -145,11 +154,13 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     if bars is None:
         raise ValueError("max_bars must be an exact count 1..100000")
     max_bars = bars
-    if not isinstance(frames, dict):
-        raise ValueError("frames must be a dict of timeframe frames")  # noqa: TRY004 - named refusal, not TypeError
-    entry_tf = setup.role_map.entry_tf
-    if not valid_tf(entry_tf):
-        raise ValueError(f"unknown entry timeframe {entry_tf!r}")
+    frames = plain_dict(frames)
+    if frames is None:
+        raise ValueError("frames must be a dict of timeframe frames")
+    entry_tf = plain_tf(setup.role_map.entry_tf)
+    if entry_tf is None:
+        raise ValueError(
+            f"unknown entry timeframe {setup.role_map.entry_tf!r}")
     if setup.state in ("rejected", "invalidated", "expired"):
         # A dead setup has no execution to simulate; recording
         # an "expired, unfilled" outcome for it fabricates one.
@@ -169,6 +180,7 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     if forward is None:
         from .data import load_forward
         forward = load_forward(as_of, entry_tf, hours=8.0)
+    forward_raw = forward
     forward = sound_bars(forward)
     if len(forward):
         # Pre-as_of bars supplied as forward are lookahead into
@@ -189,6 +201,46 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
         raise ValueError(
             f"replay bars are not a sound {entry_tf} clock "
             "(off-grid/overlapping/sparse)")
+    # A corrupt bar dropped from the replay window compresses
+    # time: the stop bar vanishes and the next bar's target
+    # pays a fabricated R (intel6a).  Closed part and forward
+    # part alike — a known-corrupt bar in the examined horizon
+    # is refused, never silently skipped.  (A genuinely missing
+    # bar is a market gap; a present-but-corrupt bar is not.)
+    horizon_end = formed + pd.Timedelta(
+        minutes=TF_MINUTES[entry_tf]) * (2 * max_bars + 1)
+    raw_closed = frames.get(entry_tf)
+    dropped, _recent = dropped_closed(
+        raw_closed, closed_bars(raw_closed, entry_tf, as_of),
+        entry_tf, as_of)
+    corrupt = [ts for ts in dropped
+               if formed <= ts <= horizon_end]
+    if isinstance(forward_raw, pd.DataFrame) \
+            and isinstance(forward_raw.index, pd.DatetimeIndex) \
+            and forward_raw.index.tz is not None \
+            and forward_raw.index.is_monotonic_increasing \
+            and not forward_raw.index.has_duplicates:
+        try:
+            fwd_idx = forward_raw.index.tz_convert("UTC")
+        except Exception:  # noqa: BLE001
+            fwd_idx = None
+        if fwd_idx is not None:
+            sound_idx = sound_bars(forward_raw).index
+            corrupt += [
+                ts for ts in fwd_idx.difference(sound_idx)
+                if max(formed, as_of) <= ts <= horizon_end]
+    # Only a corrupt bar bridged by a later sound replay bar
+    # compresses a decision; a corrupt tail with no sound bar
+    # after it decides nothing (honest expiry stands).
+    corrupt = [ts for ts in corrupt
+               if len(replay) and bool(
+                   ((replay.index > ts)
+                    & (replay.index <= horizon_end)).any())]
+    if corrupt:
+        raise ValueError(
+            f"corrupt {entry_tf} bar(s) dropped in the replay "
+            f"window at {corrupt[0]} — time compressed, outcome "
+            "cannot be recorded honestly")
     direction, entry, stop, targets = _validate_geometry(
         setup.direction, setup.entry, setup.stop, setup.targets)
     # A setup may carry no targets (some detector signals have no

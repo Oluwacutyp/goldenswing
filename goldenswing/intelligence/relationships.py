@@ -37,11 +37,15 @@ import pandas as pd
 from .data import (
     MAX_PRICE,
     TF_MINUTES,
+    clean_text,
     exact_int,
     finite_number,
     is_stale,
+    plain_dict,
+    plain_list,
+    plain_str,
+    plain_tf,
     to_utc,
-    valid_tf,
 )
 from .timeframe import REGIMES, STRUCTURES, TimeframeState
 
@@ -64,19 +68,22 @@ class Relationship:
     expiry: pd.Timestamp | None = None
 
     def __post_init__(self):
+        object.__setattr__(self, "kind", plain_str(self.kind))
+        object.__setattr__(self, "from_tf", plain_tf(self.from_tf))
+        object.__setattr__(self, "to_tf", plain_tf(self.to_tf))
         if self.kind not in KINDS:
             raise ValueError(f"unknown relationship kind {self.kind!r}")
-        if not valid_tf(self.from_tf) or not valid_tf(self.to_tf) \
+        if self.from_tf is None or self.to_tf is None \
                 or TF_MINUTES[self.from_tf] <= TF_MINUTES[self.to_tf]:
             raise ValueError(
                 "relationship must run higher -> lower timeframe")
         for name in ("description", "evidence"):
-            v = getattr(self, name)
-            if not isinstance(v, str) or not v or len(v) > 2000 \
-                    or any(ord(c) < 32 and c != "\n"
-                           or ord(c) == 127 for c in v):
+            v = clean_text(getattr(self, name), 2000,
+                           multiline=True)
+            if v is None:
                 raise ValueError(
                     f"relationship {name} must be bounded text")
+            object.__setattr__(self, name, v)
         conf = finite_number(self.confidence)
         if conf is None or not 0 <= conf <= 1:
             raise ValueError("relationship confidence must be 0..1")
@@ -96,12 +103,12 @@ class Relationship:
             confidence=self.confidence, timestamp=self.timestamp,
             expiry=self.expiry)
         return {
-            "kind": self.kind,
-            "from_tf": self.from_tf,
-            "to_tf": self.to_tf,
-            "description": self.description,
-            "evidence": self.evidence,
-            "confidence": self.confidence,
+            "kind": plain_str(self.kind),
+            "from_tf": plain_tf(self.from_tf),
+            "to_tf": plain_tf(self.to_tf),
+            "description": plain_str(self.description),
+            "evidence": plain_str(self.evidence),
+            "confidence": finite_number(self.confidence),
             "timestamp": pd.Timestamp(self.timestamp).isoformat(),
             "expiry": (pd.Timestamp(self.expiry).isoformat()
                        if self.expiry is not None else None),
@@ -114,10 +121,9 @@ class RelationshipExplanation:
     plain_language: str = ""
 
     def __post_init__(self):
-        if not isinstance(self.relationships, (list, tuple)) \
-                or len(self.relationships) > 64 or not all(
-                    isinstance(r, Relationship)
-                    for r in self.relationships):
+        rels = plain_list(self.relationships)
+        if rels is None or len(rels) > 64 or not all(
+                isinstance(r, Relationship) for r in rels):
             raise ValueError(
                 "explanation relationships must be Relationships")
         # Copy + re-validate each: caller aliasing / forged
@@ -126,11 +132,13 @@ class RelationshipExplanation:
             Relationship(**{k: getattr(r, k) for k in (
                 "kind", "from_tf", "to_tf", "description",
                 "evidence", "confidence", "timestamp",
-                "expiry")}) for r in self.relationships]
-        if not isinstance(self.plain_language, str) \
-                or len(self.plain_language) > 20000:
+                "expiry")}) for r in rels]
+        plain = clean_text(self.plain_language, 20000,
+                           allow_empty=True, multiline=True)
+        if plain is None:
             raise ValueError(
                 "explanation plain_language must be bounded text")
+        self.plain_language = plain
 
     def as_dict(self) -> dict:
         # Forged relationships/plain_language are refused by
@@ -151,13 +159,13 @@ def _valid_state(tf, state):
     the frozen dataclass) is an absent read, never a conflict.
     A last close after its own as_of is future evidence."""
     if not isinstance(state, TimeframeState) \
-            or state.timeframe != tf \
-            or not isinstance(state.symbol, str) \
-            or not state.symbol.strip() \
-            or state.structure not in STRUCTURES \
-            or state.regime not in REGIMES \
-            or state.data_quality not in ("ok", "stale", "missing",
-                                          "gap"):
+            or plain_tf(state.timeframe) != plain_tf(tf) \
+            or clean_text(state.symbol, 64) is None \
+            or not clean_text(state.symbol, 64).strip() \
+            or plain_str(state.structure) not in STRUCTURES \
+            or plain_str(state.regime) not in REGIMES \
+            or plain_str(state.data_quality) not in (
+                "ok", "stale", "missing", "gap"):
         return None
     try:
         as_of = to_utc(state.as_of)
@@ -188,7 +196,7 @@ def _coherent(hi, lo) -> bool:
     own clock.  A 2020 H4 beside a 2026 M5, an EURUSD H4
     beside an XAUUSD M5, or a stale last close dressed ok
     claims nothing."""
-    return (hi.symbol == lo.symbol
+    return (plain_str(hi.symbol) == plain_str(lo.symbol)
             and to_utc(hi.as_of) == to_utc(lo.as_of)
             and not is_stale(hi.last_close_ts, hi.timeframe,
                              hi.as_of)
@@ -209,15 +217,19 @@ def _pair_relation(hi: TimeframeState, lo: TimeframeState,
                    as_of: pd.Timestamp) -> Relationship:
     """Classify the relationship between a higher and a lower
     timeframe state from their OWN structures (never a vote)."""
-    hi_s, lo_s = hi.structure, lo.structure
+    hi_s = plain_str(hi.structure)
+    lo_s = plain_str(lo.structure)
     def _last(s):
         v = finite_number(s.last_close)
         return f"{v:.2f}" if v is not None else "n/a"
-    ev = (f"{hi.timeframe} {hi_s}/{hi.regime} (last "
+    ev = (f"{plain_tf(hi.timeframe)} {hi_s}/"
+          f"{plain_str(hi.regime)} (last "
           f"{_last(hi)} @ {hi.last_close_ts}); "
-          f"{lo.timeframe} {lo_s}/{lo.regime} (last "
+          f"{plain_tf(lo.timeframe)} {lo_s}/"
+          f"{plain_str(lo.regime)} (last "
           f"{_last(lo)} @ {lo.last_close_ts})")
-    if hi.data_quality != "ok" or lo.data_quality != "ok" \
+    if plain_str(hi.data_quality) != "ok" \
+            or plain_str(lo.data_quality) != "ok" \
             or hi_s not in STRUCTURES or lo_s not in STRUCTURES \
             or hi_s == "unclear" or lo_s == "unclear":
         # Absent/unclear/forged reads claim nothing — in
@@ -225,56 +237,56 @@ def _pair_relation(hi: TimeframeState, lo: TimeframeState,
         return Relationship(
             kind="stale_or_missing", from_tf=hi.timeframe,
             to_tf=lo.timeframe,
-            description=(f"{hi.timeframe} or {lo.timeframe} read is "
+            description=(f"{plain_tf(hi.timeframe)} or {plain_tf(lo.timeframe)} read is "
                          "stale/missing/unclear — no relationship "
                          "is claimed from an absent read"),
             evidence=ev, confidence=0.5, timestamp=as_of)
     if hi_s in ("uptrend", "downtrend") and lo_s == hi_s:
         return Relationship(
             kind="alignment", from_tf=hi.timeframe, to_tf=lo.timeframe,
-            description=(f"{lo.timeframe} agrees with {hi.timeframe}: "
+            description=(f"{plain_tf(lo.timeframe)} agrees with {plain_tf(hi.timeframe)}: "
                          f"both {hi_s}"),
             evidence=ev, confidence=0.8, timestamp=as_of)
     if hi_s == "range" and lo_s == "range":
         return Relationship(
             kind="alignment", from_tf=hi.timeframe, to_tf=lo.timeframe,
-            description=(f"{lo.timeframe} agrees with {hi.timeframe}: "
+            description=(f"{plain_tf(lo.timeframe)} agrees with {plain_tf(hi.timeframe)}: "
                          f"both ranging — no disagreement to name"),
             evidence=ev, confidence=0.8, timestamp=as_of)
     if hi_s == "range" and lo_s in ("uptrend", "downtrend"):
         return Relationship(
             kind="range_test", from_tf=hi.timeframe, to_tf=lo.timeframe,
-            description=(f"{lo.timeframe} is {lo_s} inside the "
-                         f"{hi.timeframe} range — the lower timeframe "
+            description=(f"{plain_tf(lo.timeframe)} is {lo_s} inside the "
+                         f"{plain_tf(hi.timeframe)} range — the lower timeframe "
                          f"is testing the range, not yet a breakout "
                          f"and not a conflict"),
             evidence=ev, confidence=0.6, timestamp=as_of)
     if hi_s in ("uptrend", "downtrend") and lo_s == "range":
         return Relationship(
             kind="pullback", from_tf=hi.timeframe, to_tf=lo.timeframe,
-            description=(f"{lo.timeframe} is ranging inside the "
-                         f"{hi.timeframe} {hi_s} — a pullback / "
+            description=(f"{plain_tf(lo.timeframe)} is ranging inside the "
+                         f"{plain_tf(hi.timeframe)} {hi_s} — a pullback / "
                          f"consolidation inside the larger move"),
             evidence=ev, confidence=0.7, timestamp=as_of)
     if hi_s == "uptrend" and lo_s == "downtrend":
         return Relationship(
             kind="reversal_attempt", from_tf=hi.timeframe,
             to_tf=lo.timeframe,
-            description=(f"{lo.timeframe} is downtrending against the "
-                         f"{hi.timeframe} uptrend — a reversal attempt "
+            description=(f"{plain_tf(lo.timeframe)} is downtrending against the "
+                         f"{plain_tf(hi.timeframe)} uptrend — a reversal attempt "
                          f"or a deeper pullback; not an auto-reject"),
             evidence=ev, confidence=0.6, timestamp=as_of)
     if hi_s == "downtrend" and lo_s == "uptrend":
         return Relationship(
             kind="reversal_attempt", from_tf=hi.timeframe,
             to_tf=lo.timeframe,
-            description=(f"{lo.timeframe} is uptrending against the "
-                         f"{hi.timeframe} downtrend — a reversal attempt "
+            description=(f"{plain_tf(lo.timeframe)} is uptrending against the "
+                         f"{plain_tf(hi.timeframe)} downtrend — a reversal attempt "
                          f"or a deeper pullback; not an auto-reject"),
             evidence=ev, confidence=0.6, timestamp=as_of)
     return Relationship(
         kind="conflict", from_tf=hi.timeframe, to_tf=lo.timeframe,
-        description=(f"{hi.timeframe} ({hi_s}) and {lo.timeframe} "
+        description=(f"{plain_tf(hi.timeframe)} ({hi_s}) and {plain_tf(lo.timeframe)} "
                      f"({lo_s}) disagree with no pullback shape — "
                      f"a genuine conflict to name, not average away"),
         evidence=ev, confidence=0.6, timestamp=as_of)
@@ -287,7 +299,8 @@ def explain_relationships(
     compared down the nine-ladder (D1→H4→H2→H1→M30→M15→M5→M3→M1)
     plus the H4→M5 sequence (formation → trigger).  Pairs are only
     built for timeframes present in ``states``."""
-    if not isinstance(states, dict) or not states:
+    states = plain_dict(states)
+    if not states:
         return RelationshipExplanation(
             relationships=[],
             plain_language="No timeframe states — no relationship "
@@ -326,20 +339,24 @@ def explain_relationships(
     # Range/range and opposite trends are not a sequence.
     h4, m5 = valid.get("H4"), valid.get("M5")
     seq_shape = h4 is not None and m5 is not None and (
-        (h4.structure in ("uptrend", "downtrend")
-         and m5.structure in (h4.structure, "range"))
-        or (h4.structure == "range"
-            and m5.structure in ("uptrend", "downtrend")))
+        (plain_str(h4.structure) in ("uptrend", "downtrend")
+         and plain_str(m5.structure) in (
+             plain_str(h4.structure), "range"))
+        or (plain_str(h4.structure) == "range"
+            and plain_str(m5.structure) in ("uptrend", "downtrend")))
     if seq_shape and _coherent(h4, m5) \
-            and h4.data_quality == "ok" and m5.data_quality == "ok":
+            and plain_str(h4.data_quality) == "ok" and plain_str(m5.data_quality) == "ok":
         rels.append(Relationship(
             kind="sequence", from_tf="H4", to_tf="M5",
-            description=(f"H4 {h4.structure} provides the context; "
-                         f"M5 {m5.structure} carries the trigger — "
+            description=(f"H4 {plain_str(h4.structure)} provides the "
+                         f"context; M5 {plain_str(m5.structure)} "
+                         "carries the trigger — "
                          f"the lower timeframe is acting inside the "
                          f"higher timeframe's move"),
-            evidence=(f"H4 {h4.structure}/{h4.regime}; "
-                      f"M5 {m5.structure}/{m5.regime}"),
+            evidence=(f"H4 {plain_str(h4.structure)}/"
+                      f"{plain_str(h4.regime)}; M5 "
+                      f"{plain_str(m5.structure)}/"
+                      f"{plain_str(m5.regime)}"),
             confidence=0.7, timestamp=as_of))
     elif "H4" in states and "M5" in states and not any(
             r.from_tf == "H4" and r.to_tf == "M5" for r in rels):

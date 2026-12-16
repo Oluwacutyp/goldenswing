@@ -31,11 +31,47 @@ import subprocess
 import sys
 
 from .judgment import (
+    _KNOWN_READ_NAMES,
     CHART_BARS,
     CONFIDENCE_UNCALIBRATED_CAP,
     EXPECTED_R_CAP,
     evaluate_judgment,
 )
+
+
+def _exact_str(v):
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def _dict(v):
+    if not isinstance(v, dict) or dict.__len__(v) > 10000:
+        return {}
+    return dict(dict.items(v))
+
+
+def _seq(v, cap):
+    if isinstance(v, list):
+        if list.__len__(v) > cap:
+            return None
+        return [list.__getitem__(v, i)
+                for i in range(list.__len__(v))]
+    if isinstance(v, tuple):
+        if tuple.__len__(v) > cap:
+            return None
+        return [tuple.__getitem__(v, i)
+                for i in range(tuple.__len__(v))]
+    return None
+
+
+def _fin(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 __all__ = [
     "JudgmentGoError",
@@ -94,11 +130,15 @@ def _jsonable(value, _seen=None, _depth=0):
     circular refs -> None (never RecursionError into the
     fallback), dict keys stringified with FIRST voice winning
     on collision (1/'1'/True must not silently overwrite)."""
-    if value is None or isinstance(value, (bool, str)):
+    if value is None or type(value) is bool:
         return value
+    if isinstance(value, str):
+        return str.__str__(value)
     if isinstance(value, float):
-        return value if math.isfinite(value) else None
+        f = float.__float__(value)
+        return f if math.isfinite(f) else None
     if isinstance(value, int):
+        value = int.__int__(value)
         return value if abs(value) <= 2 ** 63 - 1 else None
     if _depth > 64:
         return None
@@ -107,9 +147,20 @@ def _jsonable(value, _seen=None, _depth=0):
         if id(value) in _seen:
             return None
         _seen = _seen | {id(value)}
+        if dict.__len__(value) > 10000:
+            return None
         out = {}
-        for k, v in value.items():
-            key = k if isinstance(k, str) else str(k)
+        for k, v in dict.items(value):
+            if isinstance(k, str):
+                key = str.__str__(k)
+            elif type(k) is bool:
+                key = str(k)
+            elif isinstance(k, int):
+                key = str(int.__int__(k))
+            elif isinstance(k, float):
+                key = str(float.__float__(k))
+            else:
+                continue
             if key in out:
                 continue
             out[key] = _jsonable(v, _seen, _depth + 1)
@@ -118,7 +169,16 @@ def _jsonable(value, _seen=None, _depth=0):
         if id(value) in _seen:
             return None
         _seen = _seen | {id(value)}
-        items = [_jsonable(v, _seen, _depth + 1) for v in value]
+        if isinstance(value, (set, frozenset)):
+            if len(value) > 10000:
+                return None
+            raw_items = list(value)
+        else:
+            raw_items = _seq(value, 10000)
+            if raw_items is None:
+                return None
+        items = [_jsonable(v, _seen, _depth + 1)
+                 for v in raw_items]
         if isinstance(value, (set, frozenset)):
             items.sort(key=lambda v: (str(type(v)), repr(v)))
         return items
@@ -129,7 +189,8 @@ def _jsonable(value, _seen=None, _depth=0):
             return None
         # A forged isoformat returning a dict / huge string
         # is absent, never request payload (judge5a).
-        return stamp if isinstance(stamp, str) \
+        stamp = _exact_str(stamp)
+        return stamp if stamp is not None \
             and len(stamp) <= 128 else None
     if hasattr(value, "item"):
         try:
@@ -197,24 +258,20 @@ def _num_or_none(value):
         if isinstance(value, bool) or not isinstance(
                 value, (int, float)):
             return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return f if math.isfinite(f) else None
+    return _fin(value)
 
 
 def _select_entry_frame(frames, entry_tf, candidate):
     """The entry clock, exactly like measure_decision_structure:
     entry_tf, else the candidate's intended_tf; no clock, or no
     frame for it, means no frame — never substituted."""
-    if not isinstance(frames, dict) or not frames:
+    if not isinstance(frames, dict) or not dict.__len__(frames):
         return None, None
-    cand = candidate if isinstance(candidate, dict) else {}
-    tf = entry_tf or cand.get("intended_tf")
-    if not isinstance(tf, str) or not tf:
+    cand = _dict(candidate)
+    tf = _exact_str(entry_tf) or _exact_str(cand.get("intended_tf"))
+    if not tf:
         return None, None
-    frame = frames.get(tf)
+    frame = dict.get(frames, tf)
     if frame is None:
         return None, None
     return tf, frame
@@ -224,14 +281,14 @@ def _reader_plain(reader):
     """The Paul reader's measurement as plain data: ChartRead
     objects become their dicts (the same to_dict() the Python
     measurement applies); the aggregates ride as-is."""
-    if not isinstance(reader, dict) or not reader:
+    if not isinstance(reader, dict) or not dict.__len__(reader):
         return {}
-    chart_reads = reader.get("chart_reads")
-    chart_reads = chart_reads if isinstance(
-        chart_reads, dict) else {}
+    reader = _dict(reader)
+    chart_reads = _dict(reader.get("chart_reads"))
     plain_reads = {}
-    for tf, read in chart_reads.items():
-        if not isinstance(tf, str):
+    for raw_tf, read in chart_reads.items():
+        tf = _exact_str(raw_tf)
+        if tf is None:
             continue
         to_dict = getattr(read, "to_dict", None)
         try:
@@ -239,12 +296,10 @@ def _reader_plain(reader):
                                else read)
         except Exception:  # noqa: BLE001 - junk read absent
             plain_reads.pop(tf, None)
-    tf_ag = reader.get("tf_agreement")
-    conf = reader.get("confluence")
     return {
         "chart_reads": plain_reads,
-        "tf_agreement": tf_ag if isinstance(tf_ag, dict) else {},
-        "confluence": conf if isinstance(conf, dict) else {},
+        "tf_agreement": _dict(reader.get("tf_agreement")),
+        "confluence": _dict(reader.get("confluence")),
     }
 
 
@@ -276,8 +331,7 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
         "context": _plain_dict(context),
         "decision": _plain_dict(decision),
         "reader": _jsonable(_reader_plain(reader)),
-        "entry_tf": entry_tf if isinstance(entry_tf, str)
-        and entry_tf else None,
+        "entry_tf": _exact_str(entry_tf) or None,
         "chart_tf": chart_tf,
         "bars": _frame_bars(frame),
     }
@@ -315,10 +369,8 @@ def evaluate_judgment_go(*, candidate, decision, evidence,
     except (ValueError, RecursionError) as exc:
         raise JudgmentGoError(
             f"Go rung returned unparseable output: {exc}") from exc
-    cand_direction = candidate.get("direction") \
-        if isinstance(candidate, dict) else None
-    if isinstance(cand_direction, bool) \
-            or cand_direction not in (1, -1, 1.0, -1.0):
+    cand_direction = _fin(_dict(candidate).get("direction"))
+    if cand_direction not in (1.0, -1.0):
         cand_direction = None
     _validate_go_verdict(
         verdict,
@@ -332,98 +384,82 @@ def _reject_constant(name):
 
 
 def _validate_go_verdict(verdict, candidate_direction=None) -> None:
-    """Schema, not just a decision key: NaN confidence /
-    1e308 expected_r / junk direction from the Go rung is a
-    rung failure -> Python fallback, never a verdict."""
+    """Schema + take-evidence consistency, not just a decision
+    key: a forged take with no reads/confidence 0 is a rung
+    failure -> Python fallback, never a verdict (intel6c)."""
     def bad(msg):
         raise JudgmentGoError(f"Go rung verdict invalid: {msg}")
     if not isinstance(verdict, dict):
         bad("not an object")
-    # The full verdict shape the Python rung emits (intel5c:
-    # a minimal {decision, direction, reason, confidence,
-    # expected_r} dict with mode/reason_category "evil"
-    # validated as a verdict).  floor_result is the one
-    # optional extra.
+    verdict = _dict(verdict)
     required = {"mode", "rung", "decision", "direction",
                 "expected_r", "confidence", "confidence_basis",
                 "expected_r_basis", "market_state", "structure",
                 "reason", "reason_category"}
-    if not required <= set(verdict) \
-            or set(verdict) - required - {"floor_result"}:
+    keys = [_exact_str(k) for k in verdict]
+    if any(k is None for k in keys) \
+            or not required <= set(keys) \
+            or set(keys) - required - {"floor_result"}:
         bad("shape")
-    if verdict.get("mode") != "live" \
-            or verdict.get("rung") != "code":
+    if _exact_str(verdict.get("mode")) != "live" \
+            or _exact_str(verdict.get("rung")) != "code":
         bad("mode/rung")
-    category = verdict.get("reason_category")
-    if isinstance(category, bool) \
-            or category not in (3, 4, 5, 6):
+    category_f = _fin(verdict.get("reason_category"))
+    if category_f not in (3.0, 4.0, 5.0, 6.0):
         bad("reason_category")
-    if verdict.get("decision") not in ("take", "abstain"):
+    category = int(category_f)
+    decision = _exact_str(verdict.get("decision"))
+    if decision not in ("take", "abstain"):
         bad("decision")
-    direction = verdict.get("direction")
-    if isinstance(direction, bool) \
-            or direction not in (1, -1, 0):
+    direction_f = _fin(verdict.get("direction"))
+    if direction_f not in (1.0, -1.0, 0.0):
         bad("direction")
-    # The Python rung never emits these shapes (judge4b): a
-    # take with no direction, or a reasonless verdict, is a
-    # rung failure -> Python fallback, never a take.
-    if verdict["decision"] == "take" and direction not in (1, -1):
+    direction = int(direction_f)
+    cand_f = _fin(candidate_direction)
+    candidate_direction = int(cand_f) \
+        if cand_f in (1.0, -1.0) else None
+    if decision == "take" and direction not in (1, -1):
         bad("take without direction")
-    if verdict["decision"] == "take" \
+    if decision == "take" and category != 4:
+        # Python takes are CATEGORY_QUALITY (4) by construction.
+        bad("take reason_category")
+    if decision == "take" \
             and candidate_direction in (1, -1) \
             and direction != candidate_direction:
-        # The Python rung only takes the candidate's own
-        # scenario; a Go take against it is a rung failure
-        # (judge5a).  An abstain may name the other side.
         bad("take against candidate direction")
-    reason = verdict.get("reason")
-    if not isinstance(reason, str) or not reason.strip():
+    reason = _exact_str(verdict.get("reason"))
+    if reason is None or not reason.strip():
         bad("reason")
-    conf = verdict.get("confidence")
-    if isinstance(conf, bool) \
-            or not isinstance(conf, (int, float)) \
-            or not math.isfinite(float(conf)) \
-            or not 0.0 <= float(conf) \
+    conf = _fin(verdict.get("confidence"))
+    if conf is None or not 0.0 <= conf \
             <= CONFIDENCE_UNCALIBRATED_CAP:
-        # The read-share confidence is capped at 0.75 by
-        # construction; 1.0 is a forged certainty.
         bad("confidence")
     exp = verdict.get("expected_r")
-    if exp is not None and (isinstance(exp, bool)
-                            or not isinstance(exp, (int, float))
-                            or not math.isfinite(float(exp))
-                            or not 0.0 < float(exp)
-                            <= EXPECTED_R_CAP):
-        # Geometric payoff is positive and capped at 20R;
-        # a negative/zero expected_r (even on an abstain)
-        # is a shape the Python rung never emits.
-        bad("expected_r")
+    if exp is not None:
+        exp_f = _fin(exp)
+        if exp_f is None or not 0.0 < exp_f <= EXPECTED_R_CAP:
+            bad("expected_r")
     for key in ("reason", "confidence_basis",
                 "expected_r_basis"):
-        if not isinstance(verdict[key], str) \
-                or not verdict[key].strip() \
-                or len(verdict[key]) > 8192:
+        text = _exact_str(verdict.get(key))
+        if text is None or not text.strip() or len(text) > 8192:
             bad(key)
     for key in ("market_state", "structure"):
-        if not isinstance(verdict[key], dict):
+        if not isinstance(verdict.get(key), dict):
             bad(key)
-    # Nested blocks are journaled verbatim: 1e999 parses to
-    # inf past parse_constant, a 10**40 int and a 100k-char
-    # note are shapes the Python rung never emits (its own
-    # records are _deep-sanitised and field-bounded), and
-    # floor_result was not validated at all (judge5a).
     floor_result = verdict.get("floor_result")
     if floor_result is not None:
-        if not isinstance(floor_result, dict) \
-                or set(floor_result) != {"floor", "total"}:
+        if not isinstance(floor_result, dict):
+            bad("floor_result shape")
+        floor_result = _dict(floor_result)
+        if {_exact_str(k) for k in floor_result} \
+                != {"floor", "total"}:
             bad("floor_result shape")
         for value in floor_result.values():
-            if value is not None and (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not math.isfinite(float(value))
-                    or abs(float(value)) > 1e6):
-                bad("floor_result value")
+            if value is not None:
+                value_f = _fin(value)
+                if value_f is None or abs(value_f) > 1e6:
+                    bad("floor_result value")
     _field_bounds = {
         "displacement_atr": (0.0, 1e4),
         "retracement_frac": (0.0, 100.0),
@@ -436,19 +472,80 @@ def _validate_go_verdict(verdict, candidate_direction=None) -> None:
         "target_level": (1e-4, 1e7),
     }
     for block_name in ("market_state", "structure"):
-        block = verdict[block_name]
+        block = _dict(verdict.get(block_name))
         for field_name, (lo, hi) in _field_bounds.items():
             if field_name not in block:
                 continue
             value = block[field_name]
-            if value is not None and (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not math.isfinite(float(value))
-                    or not lo <= float(value) <= hi):
-                bad(f"{block_name}.{field_name}")
+            if value is not None:
+                value_f = _fin(value)
+                if value_f is None or not lo <= value_f <= hi:
+                    bad(f"{block_name}.{field_name}")
         _scan_journalable(block, bad, block_name)
-
+    # Take-evidence consistency.  When the structure carries
+    # its reads (every real Python/Go verdict does), a take
+    # must be the verdict those reads produce: >=2 counted
+    # reads, supported majority = take direction (reaction
+    # tie-break over htf_bias dissent included), a reaction
+    # read for the direction, and confidence = capped
+    # read-share.  A take with reads=[] / confidence 0
+    # self-certified before intel6c.
+    structure = _dict(verdict.get("structure"))
+    if decision == "take" and conf <= 0:
+        bad("take confidence")
+    if "reads" in structure:
+        raw_reads = _seq(structure.get("reads"), 256)
+        if raw_reads is None:
+            bad("structure.reads")
+        reads = []
+        seen = set()
+        for raw_read in raw_reads:
+            read = _dict(raw_read)
+            name = _exact_str(read.get("name"))
+            read_dir_f = _fin(read.get("direction"))
+            note = _exact_str(read.get("note"))
+            if name not in _KNOWN_READ_NAMES or name in seen \
+                    or read_dir_f not in (1.0, -1.0) \
+                    or note is None or len(note) > 512:
+                bad("structure.reads entry")
+            seen.add(name)
+            reads.append((name, int(read_dir_f)))
+        present = len(reads)
+        long_support = sum(1 for _n, d in reads if d == 1)
+        short_support = sum(1 for _n, d in reads if d == -1)
+        supported = (1 if long_support > short_support else
+                     -1 if short_support > long_support else 0)
+        if supported == 0 and direction in (1, -1):
+            for_reads = [r for r in reads if r[1] == direction]
+            against = [r for r in reads if r[1] == -direction]
+            if any(n in ("displacement", "acceptance",
+                         "follow_through") for n, _d in for_reads) \
+                    and against and all(
+                        n == "htf_bias" for n, _d in against):
+                supported = direction
+        agreeing = long_support if supported == 1 else \
+            short_support if supported == -1 else 0
+        expect_conf = round(
+            min(agreeing / present,
+                CONFIDENCE_UNCALIBRATED_CAP), 4) if present else 0.0
+        if abs(conf - expect_conf) > 0.0011:
+            bad("confidence/read-share")
+        if decision == "take":
+            if present < 2:
+                bad("take reads")
+            if supported != direction:
+                bad("take supported direction")
+            if not any(n in ("displacement", "acceptance",
+                             "follow_through") and d == direction
+                       for n, d in reads):
+                bad("take reaction read")
+        elif present and direction != supported and not (
+                direction == 0 and supported == 0):
+            # Abstain direction is the supported side (0 on a
+            # split/no reads) in the Python verdict shape.
+            # Reversal abstains can name supported != candidate,
+            # but never a direction the reads do not support.
+            bad("abstain supported direction")
 
 def _scan_journalable(value, bad, path, _depth=0, _budget=None):
     """Bounded deep scan of a journaled block: finite floats,
@@ -458,29 +555,35 @@ def _scan_journalable(value, bad, path, _depth=0, _budget=None):
     _budget[0] -= 1
     if _budget[0] < 0 or _depth > 32:
         bad(f"{path} oversized")
-    if value is None or isinstance(value, bool):
+    if value is None or type(value) is bool:
         return
     if isinstance(value, int):
-        if abs(value) > 10 ** 18:
+        if abs(int.__int__(value)) > 10 ** 18:
             bad(f"{path} int magnitude")
         return
     if isinstance(value, float):
-        if not math.isfinite(value):
+        if not math.isfinite(float.__float__(value)):
             bad(f"{path} non-finite")
         return
     if isinstance(value, str):
-        if len(value) > 16384:
+        if len(str.__str__(value)) > 16384:
             bad(f"{path} string length")
         return
     if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str) or len(key) > 256:
+        if dict.__len__(value) > 10000:
+            bad(f"{path} oversized")
+        for key, item in dict.items(value):
+            key = _exact_str(key)
+            if key is None or len(key) > 256:
                 bad(f"{path} key")
             _scan_journalable(item, bad, path, _depth + 1,
                               _budget)
         return
     if isinstance(value, list):
-        for item in value:
+        rows = _seq(value, 10000)
+        if rows is None:
+            bad(f"{path} oversized")
+        for item in rows:
             _scan_journalable(item, bad, path, _depth + 1,
                               _budget)
         return

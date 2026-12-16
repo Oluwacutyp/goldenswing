@@ -287,7 +287,8 @@ def _fin(v) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        f = float(v)
+        f = float.__float__(v) if isinstance(v, float) \
+            else float(int.__int__(v))
     except OverflowError:
         return None
     return f if math.isfinite(f) else None
@@ -323,13 +324,32 @@ def _direction(v) -> int:
     return int(f) if f in (1.0, -1.0) else 0
 
 
+#: Homoglyph folding for word identity: "n\u043et defensive"
+#: is the negation a reader sees, never funding text
+#: (intel6c negated-text funding).
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0454": "e",
+    "\u044f": "r", "\u0410": "a", "\u0412": "b", "\u0415": "e",
+    "\u041a": "k", "\u041c": "m", "\u041d": "h", "\u041e": "o",
+    "\u0420": "p", "\u0421": "c", "\u0422": "t", "\u0425": "x",
+    "\u0406": "i", "\u0404": "e", "\u042f": "r",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03b5": "e", "\u0280": "r", "\u1d07": "e",
+    "\u1d05": "d",
+})
+
+
 def _word(v, limit: int = 128) -> str | None:
     if not isinstance(v, str):
         return None
+    v = str.__str__(v)
     # NFKC + invisible-format strip: "defensive\u200b" and
     # fullwidth spellings are the same word; a word made
     # only of invisibles is absent.
-    s = unicodedata.normalize("NFKC", v)
+    s = unicodedata.normalize("NFKC", v).translate(_CONFUSABLES)
     s = "".join(ch for ch in s
                 if unicodedata.category(ch) != "Cf")
     s = s.replace("\x00", "").strip()
@@ -352,11 +372,59 @@ def _name(v) -> str:
     return s[:512 - 17] + "~" + digest[:16]
 
 
+def _exact_str(v):
+    return str.__str__(v) if isinstance(v, str) else None
+
+
+def _dict(v):
+    if not isinstance(v, dict) or dict.__len__(v) > 10000:
+        return {}
+    return dict(dict.items(v))
+
+
+def _seq(v, cap):
+    if isinstance(v, list):
+        if list.__len__(v) > cap:
+            return None
+        return [list.__getitem__(v, i)
+                for i in range(list.__len__(v))]
+    if isinstance(v, tuple):
+        if tuple.__len__(v) > cap:
+            return None
+        return [tuple.__getitem__(v, i)
+                for i in range(tuple.__len__(v))]
+    return None
+
+
+def _plain(v, _depth=0):
+    """Plain underlying copy of JSON-shaped state, bounded."""
+    if _depth > 32:
+        return None
+    if v is None or type(v) is bool:
+        return v
+    if isinstance(v, str):
+        return str.__str__(v)[:100000]
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = _fin(v)
+        return f
+    if isinstance(v, dict):
+        if dict.__len__(v) > 10000:
+            return {}
+        return {str.__str__(k): _plain(val, _depth + 1)
+                for k, val in dict.items(v)
+                if isinstance(k, str)}
+    rows = _seq(v, 10000)
+    if rows is not None:
+        return [_plain(x, _depth + 1) for x in rows]
+    return None
+
+
 def _parse_regime_label(label) -> dict:
     out = {"direction": None, "structure": None,
            "volatility": None, "phase": None, "session": None}
     if not isinstance(label, str) or not label:
         return out
+    label = str.__str__(label).translate(_CONFUSABLES)
     parts = label.replace("\x00", "")[:256].split("/")
     for key, part in zip(out, parts):
         out[key] = part.strip().lower() or None
@@ -381,8 +449,10 @@ def assess_market(*, context: dict | None,
        "qualified_long": n, "qualified_short": n}`` — the desk's
     own engines voting with their feet.  Absent inputs abstain.
     """
-    context = context if isinstance(context, dict) else {}
-    flow = flow if isinstance(flow, dict) else {}
+    context = dict(dict.items(context)) \
+        if isinstance(context, dict) else {}
+    flow = dict(dict.items(flow)) \
+        if isinstance(flow, dict) else {}
     regime = _parse_regime_label(context.get("regime"))
     direction_word = regime.get("direction")
     regime_dir = {"up": 1, "down": -1}.get(direction_word or "")
@@ -454,36 +524,65 @@ def assess_market(*, context: dict | None,
     # token sits within three tokens before it and no
     # absence token within three after it; a prefixed
     # token (un-/dis-/non-) is not the needle at all.
-    def _tokens(text):
-        return re.findall(r"[a-z]+", text.replace("'", ""))
+    _LEET = str.maketrans({
+        "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+        "7": "t", "8": "b", "2": "z"})
 
-    _NEG_BEFORE = {"no", "not", "never", "without", "isnt",
-                   "dont", "non", "none", "lack", "lacking",
-                   "absent", "missing", "fails", "failed"}
-    _NEG_AFTER = {"absent", "missing", "none", "ruled",
-                  "denied", "lacking", "not", "never", "isnt",
-                  "fails", "failed"}
+    def _tokens(text):
+        # Leet spellings are the words a reader sees:
+        # "n0 divergence" is "no divergence" (intel6c).
+        return re.findall(
+            r"[a-z]+", text.translate(_LEET).replace("'", ""))
+
+    _NEG_BEFORE = {
+        "no", "not", "never", "without", "isnt", "dont", "non",
+        "none", "lack", "lacking", "absent", "missing", "fails",
+        "failed", "absence", "anti", "unlikely", "doubtful",
+        "questionable", "false", "fake", "invalid", "gone",
+        "vanished", "disappeared", "cleared", "resolved",
+        "ended", "over", "free", "denied", "ruled", "cannot",
+        "cant", "wont", "hardly", "barely"}
+    _NEG_AFTER = {
+        "absent", "missing", "none", "ruled", "denied",
+        "lacking", "not", "never", "isnt", "fails", "failed",
+        "no", "unlikely", "doubtful", "questionable", "false",
+        "fake", "invalid", "gone", "vanished", "disappeared",
+        "cleared", "resolved", "ended", "over", "free",
+        "absence", "anti"}
+    _NEG_ANSWER = {
+        "no", "none", "not", "never", "absent", "missing",
+        "denied", "unlikely", "doubtful", "vanished", "gone",
+        "free", "longer", "way"}
 
     def _funded(text, stems):
-        """The first un-negated needle stem in text, or
-        None.  ``stems`` are token prefixes; a ("risk",
-        "off") pair is handled by the caller as one stem
-        "riskoff" over the joined tokens.  Negation AFTER
-        the needle ("divergence not present", "confirmation
-        fails to appear", "in no way present") negates just
-        as negation before it does, at clause scope: a
-        negated occurrence never funds, and never blocks a
-        later honest occurrence in another clause
-        (judge5c)."""
-        for clause in re.split(r"[.;:!?]|\bbut\b|\bhowever\b",
-                               text):
-            toks = _tokens(clause)
+        """The first un-negated needle stem in text, or None.
+
+        Negation is clause-scoped, but a pure negation answer
+        in the next clause ("divergence? no",
+        "confirmation: none") negates the needle it answers;
+        absence/anti/unlikely/vanished/free shapes negate just
+        as no/not do (intel6c negated-text funding).  A later
+        honest occurrence in another clause still funds.
+        """
+        parts = re.split(
+            r"([.;:!?]|\bbut\b|\bhowever\b)", text)
+        clauses = []
+        seps = []
+        for i, part in enumerate(parts):
+            if i % 2 == 0:
+                clauses.append(_tokens(part))
+            else:
+                seps.append(part)
+        for ci, toks in enumerate(clauses):
             for i, tok in enumerate(toks):
                 for stem in stems:
                     if not tok.startswith(stem):
                         continue
-                    before = toks[max(0, i - 6):i]
-                    after = toks[i + 1:i + 5]
+                    if tok != stem and tok.endswith(
+                            ("free", "absent", "less")):
+                        continue
+                    before = toks[max(0, i - 10):i]
+                    after = toks[i + 1:i + 7]
                     negated = (
                         any(t in _NEG_BEFORE for t in before)
                         or any(t in _NEG_AFTER for t in after)
@@ -491,6 +590,25 @@ def assess_market(*, context: dict | None,
                                and after[j + 1] in (
                                    "way", "longer")
                                for j, t in enumerate(after)))
+                    if not negated and ci + 1 < len(clauses):
+                        nxt = clauses[ci + 1]
+                        sep = seps[ci] if ci < len(seps) else ""
+                        if sep in ("?", ":", ";") and nxt and (
+                                all(t in _NEG_ANSWER
+                                    for t in nxt[:4])
+                                or (sep in ("?", ":")
+                                    and nxt[0] in (
+                                        "no", "none", "not",
+                                        "never"))):
+                            negated = True
+                    if not negated and ci > 0:
+                        prev = clauses[ci - 1]
+                        sep = seps[ci - 1] \
+                            if ci - 1 < len(seps) else ""
+                        if sep in ("?", ":") and prev and all(
+                                t in _NEG_ANSWER
+                                for t in prev[:4]):
+                            negated = True
                     if not negated:
                         return stem
         return None
@@ -808,15 +926,16 @@ def build_plan(*, assessment: dict, candidate: dict | None,
 
 def _scenario_probs(assessment: dict) -> dict:
     """Scenario name -> probability from one assessment."""
-    if not isinstance(assessment, dict):
-        return {}
-    rows = assessment.get("scenarios")
+    assessment = _dict(assessment)
+    rows = _seq(assessment.get("scenarios"), 64) or []
     out = {}
-    for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, dict) and row.get("name") in SCENARIOS:
+    for raw_row in rows:
+        row = _dict(raw_row)
+        name = _exact_str(row.get("name"))
+        if name in SCENARIOS:
             p = _prob(row.get("p"))
             if p is not None:
-                out[row["name"]] = p
+                out[name] = p
     return out
 
 
@@ -824,9 +943,9 @@ def _standing_snapshot(assessment: dict) -> dict:
     """The keeper's per-cycle standing read of the market: what
     the fresh assessment says, kept on the thesis so the NEXT
     cycle's revision evidence can quote before/after exactly."""
-    inputs = assessment.get("inputs")
-    inputs = inputs if isinstance(inputs, dict) else {}
-    winner = assessment.get("winner")
+    assessment = _dict(assessment)
+    inputs = _dict(assessment.get("inputs"))
+    winner = _exact_str(assessment.get("winner"))
     return {"scenarios": _scenario_probs(assessment),
             "winner": winner if winner in SCENARIOS else None,
             "margin": _prob(assessment.get("margin")),
@@ -846,27 +965,38 @@ def _valid_assessment(a) -> bool:
     assess_market's own output (4dp-rounded) passes."""
     if not isinstance(a, dict):
         return False
-    winner = a.get("winner")
+    a = _dict(a)
+    winner = _exact_str(a.get("winner"))
     if winner not in SCENARIOS:
         return False
-    direction = a.get("direction")
-    if isinstance(direction, bool) or direction not in (1, -1, 0):
+    _dir_f = _fin(a.get("direction"))
+    if _dir_f not in (1.0, -1.0, 0.0):
         return False
+    direction = int(_dir_f)
     expect = {"bullish": (1,), "bearish": (-1,), "range": (0,),
               "continuation": (1, -1, 0), "reversal": (1, -1, 0)}
     if direction not in expect[winner]:
         return False
     probs = _scenario_probs(a)
-    rows = a.get("scenarios")
-    if isinstance(rows, list) and any(
-            not isinstance(r, dict)
-            or not isinstance(r.get("why"), list)
-            or len(r["why"]) > 16
-            or any(not isinstance(w, str) or len(w) > 512
-                   for w in r["why"]) for r in rows):
+    rows = _seq(a.get("scenarios"), 64)
+    if rows is None:
         return False
-    if not isinstance(rows, list) or len(rows) != len(SCENARIOS) \
-            or set(probs) != set(SCENARIOS):
+    clean_rows = []
+    for raw_row in rows:
+        row = _dict(raw_row)
+        why = _seq(row.get("why"), 16)
+        if not row or why is None or any(
+                _exact_str(w) is None or len(_exact_str(w)) > 512
+                for w in why):
+            return False
+        clean_rows.append({
+            "name": _exact_str(row.get("name")),
+            "p": _prob(row.get("p")),
+            "why": [_exact_str(w) for w in why]})
+    rows = clean_rows
+    if len(rows) != len(SCENARIOS) \
+            or set(probs) != set(SCENARIOS) \
+            or len({r["name"] for r in rows}) != len(SCENARIOS):
         return False
     if abs(sum(probs.values()) - 1.0) > 0.01:
         return False
@@ -885,7 +1015,9 @@ def _valid_assessment(a) -> bool:
             return False
     # Scenario rows are ranked: an unsorted set quoted the
     # wrong scenario's why as the thesis reason (judge5c).
-    row_ps = [_prob(r.get("p")) for r in rows]
+    row_ps = [r["p"] for r in rows]
+    if any(v is None for v in row_ps):
+        return False
     if any(row_ps[i] < row_ps[i + 1] - 0.001
            for i in range(len(row_ps) - 1)):
         return False
@@ -896,14 +1028,18 @@ def _valid_assessment(a) -> bool:
     if _conf is not None and _conf > min(
             1.0, 0.25 + 0.6 * margin + 0.05 * 9) + 0.001:
         return False
-    conds = a.get("invalidation")
-    if not isinstance(conds, list) or not conds \
-            or len(conds) > 16 or any(
-            not isinstance(c, dict)
-            or not isinstance(c.get("text"), str)
-            or not c["text"].strip() or len(c["text"]) > 512
-            or c.get("trigger") not in _TRIGGERS for c in conds):
+    raw_conds = _seq(a.get("invalidation"), 16)
+    if not raw_conds:
         return False
+    conds = []
+    for raw_cond in raw_conds:
+        cond = _dict(raw_cond)
+        text = _exact_str(cond.get("text"))
+        trigger = _exact_str(cond.get("trigger"))
+        if text is None or not text.strip() or len(text) > 512 \
+                or trigger not in _TRIGGERS:
+            return False
+        conds.append({"text": text, "trigger": trigger})
     # Invalidation must be the winner's own: empty/mismatched
     # triggers created a thesis nothing could invalidate.
     expected = {(c["text"], c["trigger"])
@@ -911,22 +1047,28 @@ def _valid_assessment(a) -> bool:
     stated = {(c["text"], c["trigger"]) for c in conds}
     if stated != expected:
         return False
-    inputs = a.get("inputs")
-    if not isinstance(inputs, dict):
+    if not isinstance(a.get("inputs"), dict):
         return False
-    if set(inputs) - {"regime", "posture", "day_type",
-                      "adr_pct", "adr_state", "smt", "flow"}:
+    inputs = _dict(a.get("inputs"))
+    input_keys = [_exact_str(k) for k in inputs]
+    if any(k is None for k in input_keys) or set(input_keys) - {
+            "regime", "posture", "day_type", "adr_pct",
+            "adr_state", "smt", "flow"}:
         return False
     for _k in ("regime", "posture", "day_type",
                "adr_state", "smt"):
-        if inputs.get(_k) is not None and (
-                not isinstance(inputs.get(_k), str)
-                or len(inputs[_k]) > 256):
+        value = inputs.get(_k)
+        if value is not None and (
+                _exact_str(value) is None
+                or len(_exact_str(value)) > 256):
             return False
-    _adr = inputs.get("adr_pct")
-    if _adr is not None and (_fin(_adr) is None
-                             or not 0 <= _adr <= 1000):
+        inputs[_k] = _exact_str(value)
+    _adr = _fin(inputs.get("adr_pct")) \
+        if inputs.get("adr_pct") is not None else None
+    if inputs.get("adr_pct") is not None and (
+            _adr is None or not 0 <= _adr <= 1000):
         return False
+    inputs["adr_pct"] = _adr
     # Inputs regime must not contradict the winner: a bullish
     # winner stamped on a down/reversal regime is forged.
     # (assess_market can flip on flow, but then winner_p/margin
@@ -943,19 +1085,54 @@ def _valid_assessment(a) -> bool:
         if winner == "continuation" and regime_dir != direction:
             return False
     flow = inputs.get("flow")
-    if flow is not None:
-        if not isinstance(flow, dict):
+    if not isinstance(flow, dict):
+        return False
+    flow = _dict(flow)
+    counts = {k: _count(flow.get(k)) for k in (
+        "evaluated_long", "evaluated_short",
+        "qualified_long", "qualified_short")}
+    if any(v is None for v in counts.values()):
+        return False
+    if counts["qualified_long"] > counts["evaluated_long"] \
+            or counts["qualified_short"] \
+            > counts["evaluated_short"]:
+        return False
+    # Recompute from the stated inputs: a forged assessment
+    # with stripped/zeroed inputs must not self-certify the
+    # probabilities it carries (intel6c).  assess_market's own
+    # output reproduces itself exactly (4dp rounding).
+    expected = assess_market(
+        context={k: inputs.get(k) for k in (
+            "regime", "posture", "day_type", "adr_pct",
+            "adr_state", "smt")},
+        flow=counts)
+    if expected["winner"] != winner \
+            or expected["direction"] != direction:
+        return False
+    expected_probs = _scenario_probs(expected)
+    if set(expected_probs) != set(SCENARIOS) or any(
+            abs(probs[name] - expected_probs[name]) > 0.0011
+            for name in SCENARIOS):
+        return False
+    for key in ("winner_p", "margin", "analytical_confidence",
+                "evidence_quality"):
+        stated = _prob(a.get(key))
+        if stated is None or abs(
+                stated - expected[key]) > 0.0011:
             return False
-        counts = {k: _count(flow.get(k)) for k in (
-            "evaluated_long", "evaluated_short",
-            "qualified_long", "qualified_short")}
-        if any(v is None for v in counts.values()):
+    expected_why = {row["name"]: row["why"]
+                    for row in expected["scenarios"]}
+    if any(row["why"] != expected_why.get(row["name"])
+           for row in rows):
+        return False
+    expected_inputs = expected["inputs"]
+    for key in ("regime", "posture", "day_type", "adr_state",
+                "smt"):
+        if inputs.get(key) != expected_inputs.get(key):
             return False
-        if counts["qualified_long"] > counts["evaluated_long"] \
-                or counts["qualified_short"] \
-                > counts["evaluated_short"]:
-            return False
-    return True
+    if inputs.get("adr_pct") != expected_inputs.get("adr_pct"):
+        return False
+    return counts == expected_inputs.get("flow")
 
 
 def _active_ok(active) -> bool:
@@ -964,23 +1141,26 @@ def _active_ok(active) -> bool:
     must never flow at the order boundary or crash a cycle."""
     if not isinstance(active, dict):
         return False
-    tid = active.get("id")
-    if not isinstance(tid, str) or not tid.startswith(
-            "thesis-") or not tid[7:].isdigit():
+    active = _dict(active)
+    tid = _exact_str(active.get("id"))
+    if tid is None or not tid.startswith(
+            "thesis-") or not tid[7:].isascii() \
+            or not tid[7:].isdigit():
         return False
-    scenario = active.get("scenario")
+    scenario = _exact_str(active.get("scenario"))
     if scenario not in DIRECTIONAL:
         return False
     expect = {"bullish": (1,), "bearish": (-1,),
               "continuation": (1, -1), "reversal": (1, -1)}
-    if active.get("direction") not in expect[scenario] \
-            or isinstance(active.get("direction"), bool):
+    if _fin(active.get("direction")) not in tuple(
+            float(v) for v in expect[scenario]):
         return False
-    return (active.get("state") in ("intact", "weakened")
-            and _count(active.get("version")) is not None
-            and active["version"] >= 1
-            and isinstance(active.get("children"), list)
-            and isinstance(active.get("revisions"), list)
+    version = _count(active.get("version"))
+    return (_exact_str(active.get("state"))
+            in ("intact", "weakened")
+            and version is not None and version >= 1
+            and _seq(active.get("children"), 10000) is not None
+            and _seq(active.get("revisions"), 10000) is not None
             and isinstance(active.get("standing"), dict)
             and _epoch(active.get("created_ts")) is not None
             and _epoch(active.get("updated_ts")) is not None)

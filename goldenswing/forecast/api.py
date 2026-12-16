@@ -27,11 +27,26 @@ import numpy as np
 import pandas as pd
 
 from ..backtest.data import REPO_ROOT
-from ._guard import _numeric_array, pos_int, prob_array, proba_ok, rank100
+from ._guard import _numeric_array, prob_array, proba_ok, rank100
 from ._guard import fin as _fin
 from .labels import HORIZONS, spec_for
 
 DEFAULT_BUNDLE = REPO_ROOT / "data" / "forecast_models.joblib"
+
+
+def _exact_int(value) -> bool:
+    return type(value) is int or (
+        isinstance(value, np.integer)
+        and type(value).__module__ == "numpy")
+
+
+def _exact_fin(value):
+    """Exact-scalar finite float (lying subclasses absent)."""
+    if type(value) not in (int, float) and not (
+            isinstance(value, (np.integer, np.floating))
+            and type(value).__module__ == "numpy"):
+        return None
+    return _fin(value)
 
 
 def rank_series(values: np.ndarray) -> np.ndarray:
@@ -41,6 +56,16 @@ def rank_series(values: np.ndarray) -> np.ndarray:
     below the value).  NaN in, NaN out."""
     # Bool/string elements are not measurements: dtype=float
     # coerced True->1.0 and "0.9"->0.9 into fabricated ranks.
+    # Lying float/int subclass elements are absent, never
+    # their __float__ claim (intel6b).
+    raw = np.asarray(values, dtype=object) \
+        if not (isinstance(values, np.ndarray)
+                and values.dtype.kind in "fiu") else None
+    if raw is not None and raw.ndim > 0:
+        values = np.array(
+            [_exact_fin(v) if _exact_fin(v) is not None
+             else np.nan for v in raw.ravel()],
+            dtype=float).reshape(raw.shape)
     values = _numeric_array(values)
     if values.ndim != 1:
         return np.full(values.shape, np.nan)
@@ -65,14 +90,16 @@ class HorizonScores:
     rank_dn: np.ndarray
 
     def rank(self, direction: int, t: int) -> float:
-        if direction not in (1, -1) or isinstance(direction, bool):
+        if not _exact_int(direction) \
+                or int(direction) not in (1, -1):
             return float("nan")
-        if isinstance(t, bool) or not isinstance(t, (int, np.integer)):
+        if not _exact_int(t):
             return float("nan")
+        direction, t = int(direction), int(t)
         series = self.rank_up if direction == 1 else self.rank_dn
         if not 0 <= t < len(series):
             return float("nan")
-        v = rank100(series[t])
+        v = rank100(_exact_fin(series[t]))
         return v if v is not None else float("nan")
 
 
@@ -83,13 +110,17 @@ class ForecastTable:
 
     @property
     def horizons(self) -> tuple[int, ...]:
+        # Only exact registered horizon keys vote: a lying
+        # int key (999 claiming 1) minted a horizon (intel6b).
         return tuple(sorted(
-            h for h in self.scores if pos_int(h) is not None))
+            int(h) for h in self.scores
+            if _exact_int(h) and int(h) in HORIZONS))
 
     def ranks_at(self, direction: int, t: int) -> list[tuple[int, float]]:
         """(horizon, rank) pairs at bar ``t``, best rank first."""
         pairs = [(h, self.scores[h].rank(direction, t))
-                 for h in self.horizons]
+                 for h in self.horizons
+                 if isinstance(self.scores[h], HorizonScores)]
         pairs = [(h, r) for h, r in pairs if np.isfinite(r)]
         return sorted(pairs, key=lambda p: -p[1])
 
@@ -99,7 +130,7 @@ class ForecastTable:
         at bar ``t`` sits in the top ``top_pct`` of their history,
         e.g. ``big-move rank high @1d (top 8%), @3d (top 4%)``.
         None when no horizon qualifies — silence over decoration."""
-        top = None if isinstance(top_pct, np.bool_) else _fin(top_pct)
+        top = _exact_fin(top_pct)
         if top is None or not 0.0 < top <= 100.0:
             return None
         hits = [(h, r) for h, r in self.ranks_at(direction, t)
@@ -108,9 +139,9 @@ class ForecastTable:
             return None
         hits.sort()                      # cite short -> long horizon
         def _tag(h):
-            tag = self.scores[h].tag
-            return tag if isinstance(tag, str) and tag.isalnum() \
-                else f"{h}b"
+            # The registered spec's tag, never a stored label
+            # a forged table supplied ("banana" cited @banana).
+            return spec_for(h).tag
         parts = [f"@{_tag(h)} "
                  f"(top {max(1.0, 100.0 - r):.0f}%)" for h, r in hits]
         return "Forecaster: big-move rank high " + ", ".join(parts)
@@ -126,14 +157,16 @@ class MultiHorizonScorer:
     def __init__(self, bundle: dict, states):
         from .features import build_feature_frame
         X = build_feature_frame(states)
-        if not isinstance(bundle, dict) \
-                or not isinstance(bundle.get("features"), list) \
+        if type(bundle) is not dict \
+                or type(bundle.get("features")) is not list \
                 or not bundle["features"] \
-                or not all(isinstance(c, str) and c
+                or not all(type(c) is str and c
                            for c in bundle["features"]) \
                 or len(set(bundle["features"])) \
                 != len(bundle["features"]):
             raise ValueError("bundle has no clean feature list")
+        if any(type(k) is not str for k in bundle):
+            raise ValueError("bundle keys malformed")
         cols = list(bundle["features"])
         for c in cols:
             if c not in X.columns or X[c].dtype.kind not in "fiu":
@@ -141,13 +174,24 @@ class MultiHorizonScorer:
         Xv = X[cols].to_numpy(dtype=float)
 
         entries: dict[int, dict] = {}
-        if isinstance(bundle.get("horizons"), dict):
+        if "horizons" in bundle \
+                and type(bundle.get("horizons")) is not dict:
+            raise ValueError("bundle horizons malformed")
+        if type(bundle.get("horizons")) is dict:
             for key, entry in bundle["horizons"].items():
-                h = pos_int(key)
-                if h is None and isinstance(key, str) \
-                        and key.isdigit():
+                # Exact int, or the exact ASCII digit string a
+                # JSON bundle carries. Unicode digits / leading
+                # zeros / lying subclasses respelled a horizon
+                # into existence (intel6b).
+                if _exact_int(key) or (
+                        type(key) is str and key.isascii()
+                        and key.isdigit()
+                        and str(int(key)) == key):
                     h = int(key)
-                if h is None or not isinstance(entry, dict):
+                else:
+                    raise ValueError(
+                        f"bundle horizon key {key!r} malformed")
+                if type(entry) is not dict:
                     continue
                 if h not in HORIZONS:
                     # Unregistered horizon has no label geometry;
@@ -166,10 +210,14 @@ class MultiHorizonScorer:
             probs: dict[str, np.ndarray] = {}
             for dname in ("up", "dn"):
                 models = entry.get("models")
-                models = models.get(dname) \
-                    if isinstance(models, dict) else None
+                # Exact key only: a selective-equality "up"
+                # key storing junk must not answer for "up".
+                models = next(
+                    (v for k, v in models.items()
+                     if type(k) is str and k == dname), None) \
+                    if type(models) is dict else None
                 ps = []
-                if isinstance(models, dict):
+                if type(models) is dict:
                     for m in models.values():
                         try:
                             raw = np.asarray(m.predict_proba(Xv))
@@ -183,6 +231,9 @@ class MultiHorizonScorer:
                                 m, "classes_", [0, 1]))
                         except TypeError:
                             continue
+                        if not all(_exact_int(c) for c in classes):
+                            continue  # lying class labels
+                        classes = [int(c) for c in classes]
                         if len(proba) == len(Xv) and proba_ok(
                                 proba, classes):
                             ps.append(prob_array(
@@ -257,7 +308,7 @@ class MultiHorizonScorer:
                 return None
             h, r = pairs[0]
             line = (f"Forecaster: big-move rank best "
-                    f"@{self._table.scores[h].tag} "
+                    f"@{spec_for(h).tag} "
                     f"(top {max(1.0, 100.0 - r):.0f}%)")
         return ForecastNote(text=line)
 
@@ -270,6 +321,9 @@ def forecast(df: pd.DataFrame, peers: dict | None = None,
     Returns per-horizon rank scores (see :class:`ForecastTable`), or
     None when no usable bundle exists on this host — callers that
     need the reason should use ``MultiHorizonScorer.try_load``."""
+    if not isinstance(df, pd.DataFrame) \
+            or (peers is not None and type(peers) is not dict):
+        return None
     from ..features import FeatureEngine
     from ..reader.reader import MarketReader
     states = MarketReader().read(df)

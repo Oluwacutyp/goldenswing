@@ -25,15 +25,20 @@ import pandas as pd
 from .data import (
     MAX_PRICE,
     NINE_TFS,
+    clean_text,
     closed_bars,
     dropped_closed,
     exact_int,
     finite_number,
     grid_defects,
     is_stale,
+    plain_dict,
+    plain_list,
+    plain_seq,
+    plain_str,
+    plain_tf,
     sound_bars,
     to_utc,
-    valid_tf,
 )
 
 STRUCTURES = ("uptrend", "downtrend", "range", "unclear")
@@ -75,16 +80,25 @@ class TimeframeState:
     provenance: str = ""     # feature parameters + data version
 
     def __post_init__(self):
-        if not isinstance(self.symbol, str) \
-                or not self.symbol.strip() or len(self.symbol) > 64 \
-                or any(ord(c) < 32 or ord(c) == 127
-                       for c in self.symbol):
+        # Stored plain: lying subclasses claiming a symbol /
+        # timeframe / structure over another underlying value
+        # serialized as that other fact (intel6a).
+        symbol = clean_text(self.symbol, 64)
+        if symbol is None or not symbol.strip():
             raise ValueError("state symbol must be bounded clean text")
-        if not valid_tf(self.timeframe):
+        object.__setattr__(self, "symbol", symbol)
+        timeframe = plain_tf(self.timeframe)
+        if timeframe is None:
             raise ValueError(f"unknown timeframe {self.timeframe!r}")
+        object.__setattr__(self, "timeframe", timeframe)
         object.__setattr__(self, "as_of", to_utc(self.as_of))
         object.__setattr__(self, "last_close_ts",
                            to_utc(self.last_close_ts))
+        object.__setattr__(self, "structure",
+                           plain_str(self.structure))
+        object.__setattr__(self, "regime", plain_str(self.regime))
+        object.__setattr__(self, "data_quality",
+                           plain_str(self.data_quality))
         if self.structure not in STRUCTURES:
             raise ValueError(f"unknown structure {self.structure!r}")
         if self.regime not in REGIMES:
@@ -122,17 +136,19 @@ class TimeframeState:
                 f"{self.data_quality} state with no bars")
         for name, kinds in (("swings", ("high", "low")),
                             ("levels", ("support", "resistance"))):
-            v = getattr(self, name)
-            if not isinstance(v, (list, tuple)) or len(v) > 64:
+            v = plain_list(getattr(self, name))
+            if v is None or len(v) > 64:
                 raise ValueError(f"state {name} must be a bounded tuple")
             cleaned = []
-            for item in v:
+            for raw_item in v:
+                item = plain_dict(raw_item)
                 # Exact shape: a string ts / junk extra keys
                 # stored verbatim crashed or rode downstream.
-                if not isinstance(item, dict) \
+                if item is None \
                         or set(item) != {"ts", "price", "kind"} \
-                        or item.get("kind") not in kinds:
+                        or plain_str(item.get("kind")) not in kinds:
                     raise ValueError(f"state {name} entry malformed")
+                item = {**item, "kind": plain_str(item["kind"])}
                 price = finite_number(item.get("price"))
                 if price is None or not 0 < price <= MAX_PRICE:
                     raise ValueError(f"state {name} price malformed")
@@ -149,11 +165,11 @@ class TimeframeState:
             # rewrite the frozen state's swings/levels.
             object.__setattr__(self, name, tuple(cleaned))
         for name in ("source", "provenance"):
-            v = getattr(self, name)
-            if not isinstance(v, str) or len(v) > 2000 or any(
-                    ord(c) < 32 and c not in "\n\t" or ord(c) == 127
-                    for c in v):
+            v = clean_text(getattr(self, name), 2000,
+                           allow_empty=True, multiline=True)
+            if v is None:
                 raise ValueError(f"state {name} must be bounded text")
+            object.__setattr__(self, name, v)
 
     def summary(self) -> str:
         # Re-validate: forged fields are refused by name, and
@@ -172,9 +188,12 @@ class TimeframeState:
                 "state last_close_ts after as_of (future evidence)")
         last = finite_number(self.last_close)
         if last is None:
-            return (f"{self.timeframe}: {self.data_quality} — "
+            return (f"{plain_tf(self.timeframe)}: "
+                    f"{plain_str(self.data_quality)} — "
                     "no sound closed bars")
-        return (f"{self.timeframe}: {self.structure}/{self.regime}, "
+        return (f"{plain_tf(self.timeframe)}: "
+                f"{plain_str(self.structure)}/"
+                f"{plain_str(self.regime)}, "
                 f"last {last:.2f} @ {self.last_close_ts}, "
                 f"ATR {finite_number(self.atr):.2f}, "
                 f"{len(self.swings)} swings")
@@ -273,13 +292,30 @@ def _structure(frame: pd.DataFrame, swings: list[dict],
     + rising swing lows = uptrend; falling = downtrend; else range
     or unclear."""
     clean = []
-    for s in swings if isinstance(swings, (list, tuple)) else []:
-        if not isinstance(s, dict) or s.get("kind") not in (
+    seen = set()
+    for raw in plain_list(swings) or []:
+        s = plain_dict(raw)
+        if s is None or plain_str(s.get("kind")) not in (
                 "high", "low"):
             continue
         price = finite_number(s.get("price"))
-        if price is not None and price > 0:
-            clean.append({"kind": s["kind"], "price": price})
+        if price is None or not 0 < price <= MAX_PRICE:
+            continue
+        try:
+            ts = to_utc(s["ts"]) if "ts" in s else None
+        except ValueError:
+            continue
+        key = (plain_str(s["kind"]), ts)
+        if ts is not None and key in seen:
+            continue  # duplicate/conflicting swing at one bar
+        seen.add(key)
+        clean.append({"kind": plain_str(s["kind"]),
+                      "price": price, "ts": ts})
+    if clean and all(s["ts"] is not None for s in clean):
+        # Order is time, not list position: chronological input
+        # read inverted (rising swings called downtrend) when
+        # position was guessed as most-recent-first (intel6a).
+        clean.sort(key=lambda s: s["ts"], reverse=True)
     highs = [s for s in clean if s["kind"] == "high"]
     lows = [s for s in clean if s["kind"] == "low"]
     if len(highs) >= 2 and len(lows) >= 2:
@@ -314,6 +350,7 @@ def _regime(frame: pd.DataFrame, atr: float, structure: str,
     if not _clean:
         frame = sound_bars(frame)
     atr_f = finite_number(atr)
+    structure = plain_str(structure)
     if not len(frame) or atr_f is None or atr_f <= 0 \
             or structure not in STRUCTURES:
         return "unclear"
@@ -335,14 +372,17 @@ def _regime(frame: pd.DataFrame, atr: float, structure: str,
 
 def _levels(swings: list[dict]) -> list[dict]:
     levels: list[dict] = []
-    for s in swings if isinstance(swings, (list, tuple)) else []:
-        if not isinstance(s, dict) or s.get("kind") not in (
+    for raw in plain_list(swings) or []:
+        s = plain_dict(raw)
+        if s is None or plain_str(s.get("kind")) not in (
                 "high", "low"):
             continue
         price = finite_number(s.get("price"))
-        if price is None or price <= 0 or "ts" not in s:
+        if price is None or not 0 < price <= MAX_PRICE \
+                or "ts" not in s:
             continue
-        kind = "resistance" if s["kind"] == "high" else "support"
+        kind = ("resistance" if plain_str(s["kind"]) == "high"
+                else "support")
         levels.append({"price": price, "kind": kind, "ts": s["ts"]})
     return levels
 
@@ -360,14 +400,18 @@ def get_timeframe_snapshot(
     """Independent snapshot of one timeframe at ``as_of`` (blueprint
     §4.1).  Reads ONLY that timeframe's own closed bars."""
     as_of = to_utc(as_of)
-    if not isinstance(symbol, str) or not symbol.strip():
+    symbol = clean_text(symbol, 64)
+    if symbol is None or not symbol.strip():
         raise ValueError(f"symbol must be non-empty text: {symbol!r}")
-    if not valid_tf(timeframe):
+    timeframe = plain_tf(timeframe)
+    if timeframe is None:
         raise ValueError(f"unknown timeframe {timeframe!r}")
     if frames is None:
         from .data import load_frames
         frames = load_frames(as_of, data_dir=data_dir, m1_dir=m1_dir)
-    raw = frames.get(timeframe) if isinstance(frames, dict) else None
+    plain_frames = plain_dict(frames)
+    raw = plain_frames.get(timeframe) \
+        if plain_frames is not None else None
     # Lookahead dead by construction: bars not closed by as_of are
     # excluded, never read and never an assert crash.  A naive or
     # corrupt clock is absent (sound_bars), not a TypeError here.
@@ -433,12 +477,13 @@ def evaluate_timeframe(
         # of known analysis names, or a named error.
         known = ("structure", "regime", "swings", "levels",
                  "volatility")
-        if not isinstance(requested_analyses, (list, tuple, set)) \
-                or not all(isinstance(a, str) and a in known
-                           for a in requested_analyses):
+        requested = plain_seq(requested_analyses)
+        if requested is None or not all(
+                plain_str(a) in known for a in requested):
             raise ValueError(
                 f"requested_analyses must name analyses from "
                 f"{known}, got {requested_analyses!r}")
+        requested_analyses = [plain_str(a) for a in requested]
     state = get_timeframe_snapshot(symbol, timeframe, as_of, frames,
                                    data_dir, m1_dir)
     if requested_analyses is None:
@@ -473,6 +518,9 @@ def get_timeframe_chart_spec(
     if frames is None:
         from .data import load_frames
         frames = load_frames(as_of, data_dir=data_dir, m1_dir=m1_dir)
-    frame = frames.get(timeframe) if isinstance(frames, dict) else None
+    plain_frames = plain_dict(frames)
+    timeframe = plain_tf(timeframe)
+    frame = plain_frames.get(timeframe) \
+        if plain_frames is not None and timeframe else None
     return build_chart_spec(symbol, timeframe, as_of, frame, state,
                             overlays)

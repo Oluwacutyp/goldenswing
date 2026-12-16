@@ -402,7 +402,14 @@ def test_feat_opinions_index_aligned():
     opin = pd.DataFrame(
         {"det_score": [10.0, 90.0], "det_dir": [1, -1],
          "det_sweep": [0.0, 1.0]}, index=[1, 0])
-    out = build_feature_frame([_state(), _state(index=1)], opin)
+    # intel6b stale pin: both states carried the helper's
+    # identical timestamp — a duplicate clock, now refused.
+    # Distinct stamps keep the opinions-alignment assertion.
+    out = build_feature_frame(
+        [_state(), _state(
+            index=1,
+            timestamp=pd.Timestamp("2026-12-01 01:00",
+                                   tz="UTC"))], opin)
     assert out[["det_score", "det_dir"]].values.tolist() == [
         [90.0, -1.0], [10.0, 1.0]]
 

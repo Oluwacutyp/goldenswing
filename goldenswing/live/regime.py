@@ -102,6 +102,10 @@ class Regime:
     long_bias: int = 0
 
     def __post_init__(self):
+        # Exact types only: a selective-equality str subclass
+        # whose value is "banana" but which claims equality
+        # with "up"/"clean_trend"/... manufactured a
+        # TRADEABLE Regime storing junk axes (intel6b).
         # A Regime is bedrock's word: junk vocabulary, a
         # confidence outside [0, 1], or a route/tradeable pair
         # the router would never emit (unclear structure
@@ -120,24 +124,30 @@ class Regime:
                         "offhours", "unknown"),
         }
         for name, allowed in vocab.items():
-            if getattr(self, name) not in allowed:
+            if type(getattr(self, name)) is not str \
+                    or getattr(self, name) not in allowed:
                 raise ValueError(
                     f"Regime {name} {getattr(self, name)!r} "
                     "is not bedrock vocabulary")
         conf = self.confidence
-        if isinstance(conf, (bool, np.bool_)) or not isinstance(
-                conf, (int, float, np.integer, np.floating)) \
+        if type(conf) not in (int, float) and not (
+                isinstance(conf, (np.integer, np.floating))
+                and type(conf).__module__ == "numpy") \
                 or not np.isfinite(conf) \
                 or not 0.0 <= float(conf) <= 1.0:
             raise ValueError(
                 f"Regime confidence {conf!r} is not in [0, 1]")
-        if not isinstance(self.reason, str) \
+        if type(self.reason) is not str \
+                or type(self.route) is not str \
                 or not isinstance(self.tradeable, bool):
-            raise ValueError(  # noqa: TRY004 — guard channel
+            raise ValueError(
                 "Regime reason/tradeable malformed")
         for name in ("short_bias", "long_bias"):
             v = getattr(self, name)
-            if isinstance(v, bool) or v not in (-1, 0, 1):
+            if not (type(v) is int or (
+                    isinstance(v, np.integer)
+                    and type(v).__module__ == "numpy")) \
+                    or int(v) not in (-1, 0, 1):
                 raise ValueError(f"Regime {name} {v!r} invalid")
         route, tradeable, _ = route_for_regime(
             self.direction, self.structure, self.volatility,
@@ -318,7 +328,12 @@ def route_for_regime(direction: str, structure: str, volatility: str,
     # 0. Unknown vocabulary is not a regime: junk axes
     # ("sideways"/"banana"/"mars") routed TREND_PULLBACK
     # tradeable because only exact sit-out labels matched.
-    if direction not in ("up", "down", "flat") \
+    if type(direction) is not str \
+            or type(structure) is not str \
+            or type(volatility) is not str \
+            or type(phase) is not str \
+            or type(session) is not str \
+            or direction not in ("up", "down", "flat") \
             or structure not in ("clean_trend", "range",
                                  "compression", "breakout",
                                  "reversal", "choppy", "unclear") \
@@ -417,6 +432,14 @@ def _bars_sound(bars) -> bool:
                 or not idx.is_monotonic_increasing \
                 or idx.duplicated().any():
             return False
+        if len(idx) > 1 and (idx[1:] - idx[:-1]).max() \
+                > pd.Timedelta(days=14):
+            # A spliced / monthly-spaced clock is not the
+            # contiguous intraday tape bedrock reads: two
+            # segments years apart classified a confident
+            # trend across the seam (intel6b). Weekend and
+            # holiday gaps sit far inside 14 days.
+            return False
         last = idx[-1]
         aware = last if last.tzinfo is not None \
             else last.tz_localize("UTC")
@@ -435,6 +458,10 @@ def _bars_sound(bars) -> bool:
         and np.all(np.isfinite(l)) and np.all(np.isfinite(c))
         and np.all(o > 0) and np.all(h > 0)
         and np.all(l > 0) and np.all(c > 0)
+        # Absurd scale (1e300 / 1e-12 gold) is corrupt data,
+        # not a trend: ratios alone read it tradeable.
+        and np.all(o >= 0.01) and np.all(h <= 1e7)
+        and np.all(l >= 0.01) and np.all(c <= 1e7)
         and np.all(h >= l) and np.all(h >= c)
         and np.all(l <= c)
         # Open outside the range by >1% of price is corrupt
@@ -471,6 +498,22 @@ def classify_regime(bars: pd.DataFrame, *, now=None,
         )
     if now is not None:
         try:
+            if isinstance(now, (bool, int, float, np.bool_,
+                                np.integer, np.floating)) \
+                    or (isinstance(now, str)
+                        and type(now) is not str):
+                raise ValueError("now is not a timestamp")
+            # A corrupt freshness bound (NaN/inf/"9999"/True)
+            # disabled the stale gate: age > NaN is False, so
+            # month-old bars read live (intel6b).
+            if type(max_age_hours) not in (int, float) and not (
+                    isinstance(max_age_hours,
+                               (np.integer, np.floating))
+                    and type(max_age_hours).__module__ == "numpy"):
+                raise ValueError("max_age_hours is not a number")
+            if not np.isfinite(float(max_age_hours)) \
+                    or not 0.0 <= float(max_age_hours) <= 24.0 * 366:
+                raise ValueError("max_age_hours out of bounds")
             now_ts = pd.Timestamp(now)
             last = bars.index[-1]
             last_ts = last if last.tzinfo is not None \
@@ -624,7 +667,7 @@ def classify_regime(bars: pd.DataFrame, *, now=None,
 
 def describe(regime: Regime) -> str:
     """One-line human summary for logs / paper journal."""
-    if not isinstance(regime, Regime):
+    if type(regime) is not Regime:
         return "[SIT_OUT] unknown regime — no bedrock read"
     flag = "TRADEABLE" if regime.tradeable else "SIT_OUT"
     return (

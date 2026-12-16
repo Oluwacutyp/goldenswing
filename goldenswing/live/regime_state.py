@@ -180,13 +180,13 @@ _SWEEP_KEYS = {"edge", "wick_price", "wick_ts", "wick_age_m15",
 
 
 def _exact_int(value, lo: int, hi: int) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) \
-        and lo <= value <= hi
+    return type(value) is int and lo <= value <= hi
 
 
 def _pos_num(value) -> bool:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float)):
+    # Exact plain numbers: a lying float subclass / selective
+    # str vocabulary is not a producer value (intel6b).
+    if type(value) not in (int, float):
         return False
     try:
         v = float(value)
@@ -198,7 +198,7 @@ def _pos_num(value) -> bool:
 def _stamp(value):
     """Parsed aware datetime in [2000, now + 1d], else None.
     None input also returns None — callers distinguish."""
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         return None
     try:
         stamp = _dt.datetime.fromisoformat(
@@ -218,11 +218,21 @@ def _stamp_ok(value) -> bool:
     return value is None or _stamp(value) is not None
 
 
+def _saved_at_ok(value: str) -> bool:
+    """Runner writes HH:MM:SS; older payloads an ISO stamp.
+    Anything else is bookkeeping nobody wrote."""
+    try:
+        _dt.datetime.strptime(value, "%H:%M:%S")
+        return True
+    except ValueError:
+        return _stamp(value) is not None
+
+
 def validate_payload(d) -> str | None:
     """Reason string when a payload is impossible, else None."""
-    if not isinstance(d, dict):
+    if type(d) is not dict:
         return "regime state is not a JSON object"
-    if any(not isinstance(k, str) for k in d):
+    if any(type(k) is not str for k in d):
         return "regime state keys are not strings"
     keys = set(d) - {"checksum"}
     if keys != _PAYLOAD_KEYS:
@@ -230,7 +240,7 @@ def validate_payload(d) -> str | None:
                 f"expected payload keys")
     if not _exact_int(d["version"], STATE_VERSION, STATE_VERSION):
         return f"regime state version {d['version']!r} invalid"
-    if d["regime"] not in _REGIMES:
+    if type(d["regime"]) is not str or d["regime"] not in _REGIMES:
         return f"regime state regime {d['regime']!r} unknown"
     if not _exact_int(d["lock_remaining_h1"], 0, _MAX_LOCK_H1):
         return "regime state lock_remaining_h1 out of bounds"
@@ -238,8 +248,9 @@ def validate_payload(d) -> str | None:
         return "regime state breakout_confirm_count out of bounds"
     if not _exact_int(d["breakout_direction"], -1, 1):
         return "regime state breakout_direction invalid"
-    if d["breakout_edge"] is not None \
-            and d["breakout_edge"] not in _EDGES:
+    if d["breakout_edge"] is not None and (
+            type(d["breakout_edge"]) is not str
+            or d["breakout_edge"] not in _EDGES):
         return "regime state breakout_edge unknown"
     if d["breakout_confirm_count"] > 0 \
             and d["breakout_edge"] is None:
@@ -259,19 +270,23 @@ def validate_payload(d) -> str | None:
     # producer shape: the runner persists the setup regime
     # with a default state when no tracker exists.
     cooldowns = d["cooldown_remaining_h1"]
-    if not isinstance(cooldowns, dict) or any(
-            k not in _EDGES
+    if type(cooldowns) is not dict or any(
+            type(k) is not str or k not in _EDGES
             or not _exact_int(v, 0, _MAX_COOLDOWN_H1)
             for k, v in cooldowns.items()):
         return "regime state cooldown_remaining_h1 invalid"
     pending = d["sweep_pending"]
-    if not isinstance(pending, list) or len(pending) > len(_EDGES):
+    if type(pending) is not list or len(pending) > len(_EDGES):
         return "regime state sweep_pending invalid"
     seen_edges = set()
     for entry in pending:
-        if not isinstance(entry, dict) \
+        if type(entry) is not dict \
+                or any(type(k) is not str for k in entry) \
                 or set(entry) != _SWEEP_KEYS \
+                or type(entry.get("edge")) is not str \
                 or entry.get("edge") not in _EDGES \
+                or (entry.get("confirmed") is True
+                    and entry.get("reclaim_bars_confirmed") == 0) \
                 or entry["edge"] in seen_edges \
                 or not _pos_num(entry.get("wick_price")) \
                 or not isinstance(entry.get("confirmed"), bool) \
@@ -295,6 +310,15 @@ def validate_payload(d) -> str | None:
         # Producer mid is (high + low) / 2 exactly.
         if abs(mid - (high + low) / 2.0) > 1e-6 * max(high, 1.0):
             return "regime state last range mid incoherent"
+        # ATR larger than the price, or a sweep wick orders of
+        # magnitude from the range it swept, is not a state the
+        # tracker can emit (intel6b).
+        if _atr > high:
+            return "regime state last range atr incoherent"
+        for entry in pending:
+            wick = float(entry["wick_price"])
+            if not low / 10.0 <= wick <= high * 10.0:
+                return "regime state sweep wick incoherent"
     for key in ("regime_since_ts", "regime_since_bar",
                 "breakout_first_close_time",
                 "last_processed_bar_close",
@@ -310,8 +334,9 @@ def validate_payload(d) -> str | None:
         return "regime state M15 cursor ahead of H1 cursor"
     # saved_at is bookkeeping (the runner writes a time-of-day);
     # type-check only, never a clock the counts depend on.
-    if d["saved_at"] is not None \
-            and not isinstance(d["saved_at"], str):
+    if d["saved_at"] is not None and (
+            type(d["saved_at"]) is not str
+            or not _saved_at_ok(d["saved_at"])):
         return "regime state saved_at invalid"
     return None
 

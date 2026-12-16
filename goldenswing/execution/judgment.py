@@ -137,7 +137,11 @@ def _f(value, default=None):
             or not isinstance(value, (int, float)):
         return default
     try:
-        out = float(value)
+        # Underlying value: a float/int subclass __float__
+        # override lies about the stored number (intel6c:
+        # F(1.0) read as a 3900 entry and took).
+        out = float.__float__(value) if isinstance(value, float) \
+            else float(int.__int__(value))
     except OverflowError:
         return default
     return out if math.isfinite(out) else default
@@ -152,7 +156,8 @@ def _exact_f(value):
             or not isinstance(value, (int, float)):
         return None
     try:
-        out = float(value)
+        out = float.__float__(value) if isinstance(value, float) \
+            else float(int.__int__(value))
     except OverflowError:
         return None
     return out if math.isfinite(out) else None
@@ -189,13 +194,8 @@ def _geometry_ok(entry, stop, direction) -> bool:
 def _direction(value) -> int:
     """Exactly +1/-1 (integral float ok); 1.9, True, "1", NaN
     are no direction — int() truncation fabricated a side."""
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int) and value in (1, -1):
-        return value
-    if isinstance(value, float) and value in (1.0, -1.0):
-        return int(value)
-    return 0
+    f = _exact_f(value)
+    return int(f) if f in (1.0, -1.0) else 0
 
 
 def _bias(value):
@@ -204,7 +204,75 @@ def _bias(value):
 
 
 def _dict(value) -> dict:
-    return value if isinstance(value, dict) else {}
+    # Plain copy of the underlying storage: a dict subclass
+    # whose get() forges candidate/evidence fields is read
+    # as what it actually holds (intel6c lying-dict take).
+    # An oversized mapping is absent, never a truncated read
+    # that could drop a dissent.
+    if not isinstance(value, dict) or dict.__len__(value) > 10000:
+        return {}
+    return dict(dict.items(value))
+
+
+#: Cyrillic/Greek/Armenian/small-cap glyphs that render as
+#: Latin letters: a homoglyph spelling ("\u043eb", "\u0280\u1d07\u1d05")
+#: is the same word a reader sees, so it is the same
+#: piece/TF/read identity here (intel6c: "ob" + its Cyrillic
+#: twin counted as two confluence pieces and voted; the twin
+#: on the against side voted through its own opposition).
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+    "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0454": "e",
+    "\u044f": "r", "\u0433": "r", "\u0434": "d", "\u0437": "e",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+    "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0422": "T", "\u0425": "X", "\u0406": "I",
+    "\u0408": "J", "\u0405": "S", "\u0404": "E", "\u042f": "R",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03c5": "u", "\u03c7": "x", "\u03ba": "k", "\u03bd": "v",
+    "\u03b5": "e", "\u03b9": "i", "\u03bc": "u", "\u03c9": "w",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+    "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+    "\u0396": "Z", "\u0585": "o", "\u0578": "n", "\u057d": "u",
+    "\u0251": "a", "\u025b": "e", "\u0261": "g", "\u0269": "i",
+    "\u0280": "r", "\u029f": "l", "\u1d00": "a", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\u1d0a": "j", "\u1d0b": "k",
+    "\u1d0d": "m", "\u1d0f": "o", "\u1d18": "p", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
+    "\u028f": "y", "\u029c": "h", "\u0262": "g", "\u0493": "f",
+    "\u0452": "h", "\u0453": "r", "\u04bb": "h", "\u0451": "e",
+})
+
+#: Leet digit spellings of letters, for WORD identities only
+#: (confluence pieces): "0b" is "ob".  Never applied where
+#: digits are significant (TF names, counts).
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "8": "b", "2": "z"})
+
+
+def _exact_str(value):
+    """Underlying text of a str, or None: subclass overrides
+    of strip/eq/__str__ never forge an identity."""
+    return str.__str__(value) if isinstance(value, str) else None
+
+
+def _seq_items(value, cap):
+    """Underlying items of a list/tuple, or None: a lying
+    list subclass __iter__/__len__ never forges evidence."""
+    if isinstance(value, list):
+        n = list.__len__(value)
+        if n > cap:
+            return None
+        return [list.__getitem__(value, i) for i in range(n)]
+    if isinstance(value, tuple):
+        n = tuple.__len__(value)
+        if n > cap:
+            return None
+        return [tuple.__getitem__(value, i) for i in range(n)]
+    return None
 
 
 def _canon_label(value) -> str:
@@ -213,9 +281,11 @@ def _canon_label(value) -> str:
     stripped (ob\\u200b, o\\u0301b, ob\\ufe0f = ob), casefolded,
     punctuation/spacing dropped.  A variant spelling is the
     same piece/TF/read — never a second vote (intel5c)."""
-    if not isinstance(value, str):
+    value = _exact_str(value)
+    if value is None or len(value) > 4096:
         return ""
-    text = unicodedata.normalize("NFKD", value)
+    text = unicodedata.normalize("NFKD", value).translate(
+        _CONFUSABLES)
     text = "".join(
         ch for ch in text
         if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
@@ -247,7 +317,8 @@ def _bounded_f(value, lo: float, hi: float):
 def _note_text(value, default: str) -> str:
     """A read's note is plain text or the default: str() of a
     forged note object crashed the measurement (judge5a)."""
-    if isinstance(value, str) and value.strip():
+    value = _exact_str(value)
+    if value is not None and value.strip():
         return value[:512]
     return default
 
@@ -259,13 +330,15 @@ def _clean_reads(reads) -> list:
     An oversized aggregate is forged outright (the known
     names bound a real read list to a dozen) — no evidence,
     never a scan that misses a late dissent."""
-    if not isinstance(reads, (list, tuple)) or len(reads) > 256:
+    rows = _seq_items(reads, 256)
+    if rows is None:
         return []
     out, seen = [], set()
-    for r in reads:
-        if not isinstance(r, (list, tuple)) or len(r) != 3:
+    for r in rows:
+        parts = _seq_items(r, 3)
+        if parts is None or len(parts) != 3:
             continue
-        name, d, note = r
+        name, d, note = parts
         if not isinstance(name, str):
             continue
         name = _canon_label(name)
@@ -275,7 +348,8 @@ def _clean_reads(reads) -> list:
         if not d:
             continue
         seen.add(name)
-        out.append((name, d, note[:512] if isinstance(note, str)
+        note = _exact_str(note)
+        out.append((name, d, note[:512] if note is not None
                     else ""))
     return out
 
@@ -283,10 +357,9 @@ def _clean_reads(reads) -> list:
 def _islice_items(value):
     # Bounded scan without materialising a huge container
     # first (list(value.items())[:1000] copied it whole).
-    try:
-        return list(_islice(value.items(), 1000))
-    except Exception:  # noqa: BLE001 - forged mapping: absent
+    if not isinstance(value, dict):
         return []
+    return list(_islice(dict.items(value), 1000))
 
 
 def _deep(value, _depth=0, _seen=None):
@@ -298,11 +371,13 @@ def _deep(value, _depth=0, _seen=None):
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
+        value = int.__int__(value)
         return value if abs(value) <= 10 ** 18 else None
     if isinstance(value, float):
+        value = float.__float__(value)
         return value if math.isfinite(value) else None
     if isinstance(value, str):
-        return value.replace("\x00", "")[:4096]
+        return str.__str__(value).replace("\x00", "")[:4096]
     if _depth > 12:
         return {} if isinstance(value, dict) else []
     _seen = set() if _seen is None else _seen
@@ -317,7 +392,7 @@ def _deep(value, _depth=0, _seen=None):
             # Sanitised-key collision ("a\\x00b" vs "ab", or a
             # 256-char truncation twin): first voice wins,
             # never a silent overwrite (intel5c).
-            key = k.replace("\x00", "")[:256]
+            key = str.__str__(k).replace("\x00", "")[:256]
             if key not in out:
                 out[key] = _deep(v, _depth + 1, _seen)
         return out
@@ -325,8 +400,13 @@ def _deep(value, _depth=0, _seen=None):
         if id(value) in _seen:
             return []
         _seen = _seen | {id(value)}
-        return [_deep(v, _depth + 1, _seen)
-                for v in _islice(value, 1000)]
+        if isinstance(value, list):
+            rows = [list.__getitem__(value, i) for i in
+                    range(min(list.__len__(value), 1000))]
+        else:
+            rows = [tuple.__getitem__(value, i) for i in
+                    range(min(tuple.__len__(value), 1000))]
+        return [_deep(v, _depth + 1, _seen) for v in rows]
     return None
 
 
@@ -336,7 +416,8 @@ def _clean_chart_reads(chart_reads) -> dict:
     never a crash and never an unjournalable record."""
     out = {}
     for tf, read in _islice(_dict(chart_reads).items(), 64):
-        if not isinstance(tf, str) or not tf.strip():
+        tf = _exact_str(tf)
+        if tf is None or not tf.strip():
             continue
         try:
             plain = read.to_dict() \
@@ -363,12 +444,13 @@ _FT = ("absent", "held", "failed", "returned")
 
 
 def _enum(value, allowed, default):
-    return value if isinstance(value, str) \
-        and value in allowed else default
+    value = _exact_str(value)
+    return value if value in allowed else default
 
 
 def _word_or_none(value):
-    if isinstance(value, str) and value.strip():
+    value = _exact_str(value)
+    if value is not None and value.strip():
         return value.strip()[:128]
     return None
 
@@ -379,7 +461,8 @@ def _parse_regime_label(label) -> dict:
     there; absent parts stay None — never guessed."""
     out = {"direction": None, "structure": None,
            "volatility": None, "phase": None, "session": None}
-    if not isinstance(label, str) or not label:
+    label = _exact_str(label)
+    if not label:
         # str() of a forged label object crashed the
         # measurement; a non-string label is absent.
         return out
@@ -390,10 +473,9 @@ def _parse_regime_label(label) -> dict:
 
 
 def _structure_class(regime: dict, inferred: dict) -> str:
-    structure = regime.get("structure") \
-        or (inferred or {}).get("regime") or ""
-    structure = structure.lower() \
-        if isinstance(structure, str) else ""
+    structure = _dict(regime).get("structure") \
+        or _dict(inferred).get("regime") or ""
+    structure = _canon_label(structure)
     if structure in ("clean_trend", "breakout", "trend"):
         return "trend"
     if structure in ("range", "compression", "choppy",
@@ -449,12 +531,18 @@ def _tf_agreement_votes(tf_agreement, majority: int,
     if not isinstance(tf_agreement, dict) \
             or not majority or not direction:
         return False
+    tf_agreement = _dict(tf_agreement)
 
     def _side(key):
         vals = tf_agreement.get(key)
-        if not isinstance(vals, (list, tuple, set)) \
-                or len(vals) > 64:
-            return None
+        if isinstance(vals, (set, frozenset)):
+            if len(vals) > 64:
+                return None
+            vals = list(vals)
+        else:
+            vals = _seq_items(vals, 64)
+            if vals is None:
+                return None
         out = set()
         for v in vals:
             tf = _canon_label(v).upper() \
@@ -505,12 +593,17 @@ def _confluence_votes(confluence, direction: int) -> int:
         raw = conf.get(key)
         if raw is None:
             return set()
-        if not isinstance(raw, (list, tuple)) or len(raw) > 256:
+        rows = _seq_items(raw, 256)
+        if rows is None:
             return None
         out = set()
-        for a in raw:
-            piece = _canon_label(a)
-            if not piece:
+        for a in rows:
+            piece = _canon_label(a).translate(_LEET)
+            # A piece identity that still carries non-ASCII
+            # letters is an unreadable spelling, not a second
+            # piece: stated evidence in a shape we cannot
+            # canonicalise never votes (intel6c).
+            if not piece or not piece.isascii():
                 return None
             out.add(piece)
         return out
@@ -688,13 +781,13 @@ class DecisionStructure:
             "acceptance": _enum(self.acceptance, _ACC, "absent"),
             "acceptance_direction": _direction(
                 self.acceptance_direction),
-            "acceptance_closes": (self.acceptance_closes
-                                  if isinstance(
-                                      self.acceptance_closes, int)
-                                  and not isinstance(
-                                      self.acceptance_closes, bool)
-                                  and 0 <= self.acceptance_closes
-                                  <= 1000 else 0),
+            "acceptance_closes": (
+                int(_exact_f(self.acceptance_closes))
+                if _exact_f(self.acceptance_closes) is not None
+                and _exact_f(self.acceptance_closes)
+                == int(_exact_f(self.acceptance_closes))
+                and 0 <= _exact_f(self.acceptance_closes) <= 1000
+                else 0),
             "follow_through": _enum(self.follow_through, _FT,
                                     "absent"),
             "follow_through_direction": _direction(
@@ -799,11 +892,9 @@ def measure_decision_structure(*, candidate: dict,
         stop_dist = abs(entry - stop)
     else:
         stop_dist = _f(observed.get("stop_dist"))
-    targets = candidate.get("targets")
-    if not isinstance(targets, (list, tuple)):
-        targets = []
+    targets = _seq_items(candidate.get("targets"), 64) or []
     target_level = None
-    for raw in targets[:64]:
+    for raw in targets:
         t = _price_f(raw)
         # First target AHEAD of entry: a behind-entry level is
         # not the payoff, and must not mask a real target.
@@ -903,9 +994,10 @@ def measure_decision_structure(*, candidate: dict,
     entry_frame = None
     chart_tf = None
     if isinstance(frames, dict):
-        tf = entry_tf or candidate.get("intended_tf")
-        if isinstance(tf, str) and tf:
-            entry_frame = frames.get(tf)
+        tf = _exact_str(entry_tf) \
+            or _exact_str(candidate.get("intended_tf"))
+        if tf:
+            entry_frame = dict.get(frames, tf)
             if entry_frame is not None:
                 chart_tf = tf
     # The chart the record carries: the recent entry-clock
@@ -1118,25 +1210,26 @@ def _anchor_ok(anchor, direction) -> bool:
     forged side/action crashed the abstain reason (intel4c)."""
     if not isinstance(anchor, dict):
         return False
-    side = anchor.get("side")
-    if isinstance(side, bool) or side not in (1, -1, 0):
+    anchor = _dict(anchor)
+    side = _exact_f(anchor.get("side"))
+    if side not in (1.0, -1.0, 0.0):
         return False
-    action = anchor.get("action")
+    side = int(side)
+    action = _exact_str(anchor.get("action"))
     if action not in ("with", "against", "no_anchor",
                       "independent", "no_direction"):
         return False
     for key in ("d1_bias", "h4_bias"):
         v = anchor.get(key)
-        if v is not None and (isinstance(v, bool)
-                              or v not in (1, -1)):
+        if v is not None and _exact_f(v) not in (1.0, -1.0):
             return False
     strength = anchor.get("strength")
     if strength is not None:
         sf = _exact_f(strength)
         if sf is None or not 0.0 <= sf <= 1.0 or side == 0:
             return False
-    if side != 0 and not (anchor.get("d1_bias") == side
-                          and anchor.get("h4_bias") == side):
+    if side != 0 and not (_exact_f(anchor.get("d1_bias")) == side
+                          and _exact_f(anchor.get("h4_bias")) == side):
         return False
     if action == "against":
         return side != 0 and direction in (1, -1) \
@@ -1247,16 +1340,17 @@ def verdict_from_structure(structure: DecisionStructure,
         # reasons) rides the structure.  A reader of the
         # verdict's top level sees which relationships were
         # used / ignored / irrelevant without digging.
-        mc = structure.market_context
+        mc = _dict(structure.market_context)
         # Sanitised like every other journaled block: raw
         # copies aliased the caller's dict (mutation rewrote
         # a verdict already made), carried NaN/huge ints into
         # the journal, and str() of a forged htf crashed the
         # verdict (judge5a).
         def _pair(u):
-            htf = u.get("htf")
-            ltf = u.get("ltf")
-            if isinstance(htf, str) and isinstance(ltf, str):
+            u = _dict(u)
+            htf = _exact_str(u.get("htf"))
+            ltf = _exact_str(u.get("ltf"))
+            if htf is not None and ltf is not None:
                 return f"{htf[:16]}->{ltf[:16]}"
             return None
 
@@ -1273,12 +1367,11 @@ def verdict_from_structure(structure: DecisionStructure,
             "bias_h4_source": _word_or_none(
                 mc.get("bias_h4_source")),
             **{status: [p for p in (
-                    _pair(u) for u in _islice(
-                        mc.get("use")
-                        if isinstance(mc.get("use"), list)
-                        else [], 256)
+                    _pair(u) for u in (
+                        _seq_items(mc.get("use"), 256) or [])
                     if isinstance(u, dict)
-                    and u.get("status") == status)
+                    and _exact_str(_dict(u).get("status"))
+                    == status)
                 if p is not None]
                for status in ("used", "ignored", "irrelevant")},
         }
@@ -1287,9 +1380,12 @@ def verdict_from_structure(structure: DecisionStructure,
     # no anchor — derive it here from the structure's own biases +
     # the snapshot it carries, so the block is always present and
     # always the same reading the structure records.
-    anchor = structure.anchor
+    anchor = _dict(structure.anchor) \
+        if isinstance(structure.anchor, dict) else None
     if not _anchor_ok(anchor, direction):
         anchor = None
+    else:
+        anchor["side"] = int(_exact_f(anchor.get("side")))
     if anchor is None:
         from .market_context import compute_anchor as _compute_anchor
         mc = _dict(structure.market_context)

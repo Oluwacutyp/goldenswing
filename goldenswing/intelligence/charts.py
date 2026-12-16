@@ -40,14 +40,19 @@ from .data import (
     MAX_PRICE,
     MAX_VOLUME,
     TF_MINUTES,
+    clean_text,
     closed_bars,
+    dropped_closed,
     exact_int,
     finite_number,
     grid_defects,
     is_stale,
+    plain_dict,
+    plain_list,
+    plain_str,
+    plain_tf,
     sound_bars,
     to_utc,
-    valid_tf,
 )
 from .timeframe import TimeframeState
 
@@ -88,20 +93,17 @@ MAX_OVERLAYS = 200
 MAX_SWING_OVERLAYS = 32
 _MAX_LIB_BYTES = 5 * 1024 * 1024
 
+# ASCII digits only (see data._INSTANT_RE, intel6a).
 _CANDLE_TS_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
-    r"(:\d{2}(\.\d{1,9})?)?"
-    r"\s*(Z|[+-]\d{2}:?\d{2}(:?\d{2})?)$")
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(:[0-9]{2}(\.[0-9]{1,9})?)?"
+    r"\s*(Z|[+-][0-9]{2}:?[0-9]{2}(:?[0-9]{2})?)$")
 
 
 def _text_ok(v, cap: int, *, allow_empty: bool = False,
              multiline: bool = False) -> bool:
-    if not isinstance(v, str) or len(v) > cap:
-        return False
-    if not allow_empty and not v:
-        return False
-    return all(ord(c) >= 32 and ord(c) != 127
-               or (multiline and c in "\n\t") for c in v)
+    return clean_text(v, cap, allow_empty=allow_empty,
+                      multiline=multiline) is not None
 
 
 def _price_ok(v) -> float | None:
@@ -141,9 +143,15 @@ def copy_library(out_dir: Path) -> Path:
     hash equals the vendored library's: a planted script or a
     symlink at that name is refused by name, never silently
     loaded by the page (the old exists() check served both)."""
-    if not isinstance(out_dir, (str, Path)) or not str(out_dir):
+    if not isinstance(out_dir, (str, Path)):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            f"out_dir must be a path: {out_dir!r}")
+    raw_dir = plain_str(out_dir) if isinstance(out_dir, str) \
+        else os.fspath(out_dir)
+    if not isinstance(raw_dir, str) or not raw_dir \
+            or "\x00" in raw_dir:
         raise ValueError(f"out_dir must be a path: {out_dir!r}")
-    out_dir = Path(out_dir)
+    out_dir = Path(raw_dir)
     _probe = out_dir.absolute()
     while True:
         if _probe.is_symlink():
@@ -219,12 +227,14 @@ def _clean_overlay(o, as_of=None):
     """A validated Overlay built from ``o``'s fields, or None.
     Forged kind/price-True/future-ts/inverted-zone overlays are
     absent, never drawn."""
-    kind = getattr(o, "kind", None)
+    kind = plain_str(getattr(o, "kind", None))
     if kind not in OVERLAY_KINDS:
         return None
     ts = _aware_ts(getattr(o, "timestamp", None))
     price = _price_ok(getattr(o, "price", None))
-    label, source = getattr(o, "label", None), getattr(o, "source", None)
+    label = clean_text(getattr(o, "label", None), MAX_LABEL_CHARS)
+    source = clean_text(getattr(o, "source", None),
+                        MAX_LABEL_CHARS)
     if ts is None or price is None \
             or not _text_ok(label, MAX_LABEL_CHARS) \
             or not _text_ok(source, MAX_LABEL_CHARS):
@@ -247,13 +257,15 @@ def _candle_ts(c):
     full ISO instant with an offset (or an aware datetime) in
     [2000, 2100] is a clock — relative/partial/ancient strings
     are fabricated, never parsed into a bar time."""
-    raw = c.get("ts") if isinstance(c, dict) else None
+    plain_c = plain_dict(c)
+    raw = plain_c.get("ts") if plain_c is not None else None
     if isinstance(raw, str):
+        raw = plain_str(raw)
         if not _CANDLE_TS_RE.match(raw.strip()):
             return None
         try:
             ts = pd.Timestamp(raw.strip())
-        except Exception:  # noqa: BLE001 - junk clock absent
+        except Exception:  # noqa: BLE001
             return None
         if pd.isna(ts) or ts.tzinfo is None:
             return None
@@ -266,26 +278,30 @@ def _candle_ts(c):
 
 
 def _normalize_candle(c) -> dict:
-    """Canonical candle dict: extras stripped, exact floats."""
+    """Canonical candle dict: exact floats from underlying data."""
+    plain_c = plain_dict(c) or {}
     return {
-        "ts": _candle_ts(c).isoformat(),
-        "open": finite_number(c.get("open")),
-        "high": finite_number(c.get("high")),
-        "low": finite_number(c.get("low")),
-        "close": finite_number(c.get("close")),
-        "volume": finite_number(c.get("volume")) or 0.0,
+        "ts": _candle_ts(plain_c).isoformat(),
+        "open": finite_number(plain_c.get("open")),
+        "high": finite_number(plain_c.get("high")),
+        "low": finite_number(plain_c.get("low")),
+        "close": finite_number(plain_c.get("close")),
+        "volume": finite_number(plain_c.get("volume")) or 0.0,
     }
 
 
 def _candle_error(c, timeframe, as_of):
     """Why candle ``c`` is not a sound closed bar, or None."""
-    if not isinstance(c, dict):
+    plain_c = plain_dict(c)
+    if plain_c is None:
         return "candle is not an object"
+    c = plain_c
     ts = _candle_ts(c)
     if ts is None:
         return (f"candle ts {c.get('ts')!r} is not an aware ISO "
                 "instant in [2000, 2100]")
-    if valid_tf(timeframe):
+    timeframe = plain_tf(timeframe)
+    if timeframe is not None:
         # A bar opens on its timeframe grid: an M5 candle at
         # :03 — or at 11:50:00.500, which second-truncation
         # dressed as on-grid — is not an M5 bar.
@@ -327,6 +343,7 @@ class Overlay:
     price_end: float | None = None
 
     def __post_init__(self):
+        self.kind = plain_str(self.kind)
         if self.kind not in OVERLAY_KINDS:
             raise ValueError(f"unknown overlay kind {self.kind!r}")
         ts = _aware_ts(self.timestamp)
@@ -338,8 +355,9 @@ class Overlay:
             raise ValueError(
                 f"overlay price must be finite in (0, {MAX_PRICE:g}]")
         self.price = price
-        if not _text_ok(self.label, MAX_LABEL_CHARS) \
-                or not _text_ok(self.source, MAX_LABEL_CHARS):
+        self.label = clean_text(self.label, MAX_LABEL_CHARS)
+        self.source = clean_text(self.source, MAX_LABEL_CHARS)
+        if self.label is None or self.source is None:
             raise ValueError(
                 "overlay label/source must be bounded clean text")
         if self.kind == "zone":
@@ -382,12 +400,14 @@ class ChartSpec:
     stale: bool = False
 
     def __post_init__(self):
-        if not valid_tf(self.timeframe):
+        self.timeframe = plain_tf(self.timeframe)
+        if self.timeframe is None:
             raise ValueError(f"unknown timeframe {self.timeframe!r}")
         self.as_of = to_utc(self.as_of)
-        if not isinstance(self.candles, list) \
-                or not isinstance(self.overlays, list):
-            raise ValueError("spec candles/overlays must be lists")  # noqa: TRY004 - named refusal, not TypeError
+        self.candles = plain_list(self.candles)
+        self.overlays = plain_list(self.overlays)
+        if self.candles is None or self.overlays is None:
+            raise ValueError("spec candles/overlays must be lists")
         if len(self.candles) > MAX_CANDLES \
                 or len(self.overlays) > MAX_OVERLAYS:
             raise ValueError(
@@ -428,14 +448,19 @@ class ChartSpec:
                 raise ValueError("spec overlay invalid/forged")
             cleaned.append(clean)
         self.overlays = cleaned
-        if not _text_ok(self.title, MAX_TITLE_CHARS, allow_empty=True) \
-                or not _text_ok(self.provenance, MAX_PROVENANCE_CHARS,
-                                allow_empty=True, multiline=True):
+        self.title = clean_text(self.title, MAX_TITLE_CHARS,
+                                allow_empty=True)
+        self.provenance = clean_text(
+            self.provenance, MAX_PROVENANCE_CHARS,
+            allow_empty=True, multiline=True)
+        if self.title is None or self.provenance is None:
             raise ValueError(
                 "spec title/provenance must be bounded clean text")
-        if self.image_path is not None and not _text_ok(
-                self.image_path, 4096):
-            raise ValueError("spec image_path must be text or None")
+        if self.image_path is not None:
+            self.image_path = clean_text(self.image_path, 4096)
+            if self.image_path is None:
+                raise ValueError(
+                    "spec image_path must be text or None")
         last_ts = _candle_ts(self.candles[-1]) if self.candles else None
         self.stale = bool(
             self.stale is True or last_ts is None
@@ -478,21 +503,25 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     (W1/m5 used to include future candles); forged overlays /
     swings are absent; a missing state is a named error."""
     as_of = to_utc(as_of)
-    if not _text_ok(symbol, 64) or not symbol.strip():
+    symbol = clean_text(symbol, 64)
+    if symbol is None or not symbol.strip():
         raise ValueError(f"symbol must be bounded clean text: {symbol!r}")
-    if not valid_tf(timeframe):
+    timeframe = plain_tf(timeframe)
+    if timeframe is None:
         raise ValueError(f"unknown timeframe {timeframe!r}")
     if not isinstance(state, TimeframeState):
-        raise ValueError("chart spec needs a TimeframeState state")  # noqa: TRY004 - named refusal, not TypeError
-    if state.timeframe != timeframe:
+        raise ValueError("chart spec needs a TimeframeState state")  # noqa: TRY004
+    if plain_tf(state.timeframe) != timeframe:
         raise ValueError(
             f"state timeframe {state.timeframe!r} != chart "
             f"timeframe {timeframe!r}")
     n = exact_int(n_candles, 1, MAX_CANDLES)
     if n is None:
         n = 60
-    if overlays is not None and not isinstance(overlays, (list, tuple)):
+    overlays = plain_list(overlays) if overlays is not None else []
+    if overlays is None:
         raise ValueError("overlays must be a list")
+    raw_frame = frame
     frame = closed_bars(frame, timeframe, as_of)
     if len(frame) and grid_defects(frame.tail(max(n, 30)),
                                     timeframe):
@@ -534,15 +563,16 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
         ovs.append(clean)
         return True
 
-    swings = state.swings if isinstance(
-        state.swings, (list, tuple)) else []
+    swings = plain_list(state.swings) or []
     kept_swings = 0
-    for sw in swings[:256]:
+    for raw_sw in swings[:256]:
         if kept_swings >= MAX_SWING_OVERLAYS:
             break
-        if not isinstance(sw, dict) or sw.get("kind") not in (
+        sw = plain_dict(raw_sw)
+        if sw is None or plain_str(sw.get("kind")) not in (
                 "high", "low"):
             continue
+        sw = {**sw, "kind": plain_str(sw["kind"])}
         price = _price_ok(sw.get("price"))
         ts = _aware_ts(sw.get("ts"))
         # A swing marker outside the visible candles is invisible
@@ -561,12 +591,13 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
                 label=f"{timeframe} swing {sw['kind']} {price:.2f}",
                 source=f"{timeframe} reader pivot-window 3"), as_of)):
             kept_swings += 1
-    levels = state.levels if isinstance(
-        state.levels, (list, tuple)) else []
-    for lv in list(levels)[:4]:
-        if not isinstance(lv, dict) or lv.get("kind") not in (
+    levels = plain_list(state.levels) or []
+    for raw_lv in levels[:4]:
+        lv = plain_dict(raw_lv)
+        if lv is None or plain_str(lv.get("kind")) not in (
                 "support", "resistance"):
             continue
+        lv = {**lv, "kind": plain_str(lv["kind"])}
         price = _price_ok(lv.get("price"))
         if price is None or _aware_ts(lv.get("ts")) is None:
             continue
@@ -576,7 +607,7 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
             kind="level", timestamp=lv["ts"], price=price,
             label=f"{timeframe} {lv['kind']} {price:.2f}",
             source=f"{timeframe} reader swing levels"), as_of))
-    for o in (overlays or [])[:MAX_OVERLAYS]:
+    for o in overlays[:MAX_OVERLAYS]:
         clean = _clean_overlay(o, as_of)
         # A marker outside the visible candle window cannot be
         # drawn on this timeframe (a touch inside the
@@ -590,11 +621,19 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
                         minutes=TF_MINUTES[timeframe]))):
             continue
         _add(clean)
-    structure = state.structure if state.structure in (
-        "uptrend", "downtrend", "range", "unclear") else "unclear"
-    regime = state.regime if state.regime in (
-        "trend", "range", "compression", "transition",
-        "unclear") else "unclear"
+    structure = plain_str(state.structure)
+    if structure not in ("uptrend", "downtrend", "range",
+                         "unclear"):
+        structure = "unclear"
+    regime = plain_str(state.regime)
+    if regime not in ("trend", "range", "compression",
+                      "transition", "unclear"):
+        regime = "unclear"
+    # Another symbol's state never titles this chart with its
+    # read: the read is absent (unclear) and the spec stale.
+    symbol_match = plain_str(state.symbol) == symbol
+    if not symbol_match:
+        structure = regime = "unclear"
     # Stale is flagged in the title itself: a spec built from an
     # old frame / stale state / mismatched state instant must
     # never read as a fresh chart "as of" now.
@@ -602,18 +641,20 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
         state_as_of = to_utc(state.as_of)
     except ValueError:
         state_as_of = None
+    _dropped, corrupt_recent = dropped_closed(
+        raw_frame, frame, timeframe, as_of)
     stale = bool(
-        getattr(state, "data_quality", "ok") != "ok"
+        plain_str(getattr(state, "data_quality", "ok")) != "ok"
+        or not symbol_match
+        or corrupt_recent > 0
         or state_as_of != as_of
         or not candles
         or is_stale(_candle_ts(candles[-1]), timeframe, as_of))
     title = (f"{symbol} {timeframe} — {structure}/{regime} "
              f"as of {as_of}" + (" [STALE]" if stale else ""))
-    provenance = state.provenance if isinstance(
-        state.provenance, str) else ""
-    provenance = "".join(
-        c for c in provenance[:MAX_PROVENANCE_CHARS]
-        if ord(c) >= 32 or c in "\n\t")
+    provenance = clean_text(
+        state.provenance, MAX_PROVENANCE_CHARS,
+        allow_empty=True, multiline=True) or ""
     return ChartSpec(
         timeframe=timeframe, as_of=as_of, candles=candles, overlays=ovs,
         title=title[:MAX_TITLE_CHARS], provenance=provenance,
@@ -652,15 +693,12 @@ def _fmt(v) -> str:
 
 def session_markers(spec: ChartSpec) -> list[dict]:
     """Session-open markers for an intraday chart (bar time + label)."""
-    if getattr(spec, "timeframe", None) not in SESSION_TFS:
+    if plain_tf(getattr(spec, "timeframe", None)) not in SESSION_TFS:
         return []
-    candles = spec.candles if isinstance(
-        getattr(spec, "candles", None), list) else []
+    candles = plain_list(getattr(spec, "candles", None)) or []
     out = []
     seen = set()
     for c in candles[:MAX_CANDLES]:
-        if not isinstance(c, dict):
-            continue
         ts = _candle_ts(c)
         if ts is None:
             continue
@@ -859,8 +897,9 @@ def _chart_data(spec: ChartSpec, symbol: str) -> dict:
     spec is a named ValueError, never a KeyError crash or a
     silently drawn junk candle."""
     if not isinstance(spec, ChartSpec):
-        raise ValueError("chart data needs a ChartSpec")  # noqa: TRY004 - named refusal, not TypeError
-    if not _text_ok(symbol, 64) or not symbol.strip():
+        raise ValueError("chart data needs a ChartSpec")  # noqa: TRY004
+    symbol = clean_text(symbol, 64)
+    if symbol is None or not symbol.strip():
         raise ValueError(f"symbol must be bounded clean text: {symbol!r}")
     spec = spec._revalidated()
     has_volume = any(c["volume"] not in (None, 0.0)
@@ -915,16 +954,19 @@ def _overlay_data(spec: ChartSpec) -> list[dict]:
 
 def _legend_html(spec: ChartSpec, data: dict) -> str:
     """One legend line naming only what this chart actually shows."""
-    raw = data.get("overlays") if isinstance(data, dict) else None
-    if isinstance(raw, list):
-        overlays = [SimpleNamespace(**o) for o in raw
-                    if isinstance(o, dict)]
+    plain_data = plain_dict(data)
+    raw = plain_data.get("overlays") \
+        if plain_data is not None else None
+    raw_list = plain_list(raw)
+    if raw_list is not None:
+        overlays = [SimpleNamespace(**o) for o in
+                    (plain_dict(x) for x in raw_list) if o]
     else:
-        overlays = [o for o in spec.overlays
-                    if _clean_overlay(o) is not None] \
-            if isinstance(getattr(spec, "overlays", None),
-                          list) else []
-    kinds = {ov.kind for ov in overlays}
+        overlays = [o for o in
+                    (plain_list(getattr(spec, "overlays", None))
+                     or []) if _clean_overlay(o) is not None]
+    kinds = {plain_str(getattr(ov, "kind", None))
+             for ov in overlays}
     parts = []
     if "swing_high" in kinds or "swing_low" in kinds:
         parts.append(
@@ -933,7 +975,8 @@ def _legend_html(spec: ChartSpec, data: dict) -> str:
     if "level" in kinds:
         parts.append('<span class="lvl">- - -</span> reader S/R level')
     if "touch" in kinds:
-        touch = next(ov for ov in overlays if ov.kind == "touch")
+        touch = next(ov for ov in overlays
+                     if plain_str(ov.kind) == "touch")
         parts.append(
             f'<span class="tgt">&#9679; TOUCH</span> '
             f'{_esc(touch.label)}')
@@ -943,35 +986,39 @@ def _legend_html(spec: ChartSpec, data: dict) -> str:
             '<span class="stp">STOP</span> &nbsp;'
             '<span class="tgt">TARGET</span> (price-axis labels)')
     if "zone" in kinds:
-        zone = next(ov for ov in overlays if ov.kind == "zone")
+        zone = next(ov for ov in overlays
+                    if plain_str(ov.kind) == "zone")
         parts.append(
             f'<span class="tgt">shaded band</span> = '
             f'{_esc(zone.label)}')
     for note in [ov for ov in overlays
-                 if ov.kind == "annotation"][:3]:
+                 if plain_str(ov.kind) == "annotation"][:3]:
         parts.append(
             f'<span class="lvl">&#9679; NOTE</span> {_esc(note.label)}')
-    if isinstance(data, dict) and data.get("sessions"):
+    if plain_data is not None and plain_data.get("sessions"):
         parts.append('<span class="lvl">&#9679; LDN / NY / ASIA</span> '
                      'session open')
-    if not (isinstance(data, dict) and data.get("has_volume")):
+    if not (plain_data is not None
+            and plain_data.get("has_volume") is True):
         parts.append('volume: n/a (bid feed carries no volume)')
     return " &nbsp;&middot;&nbsp; ".join(parts)
 
 
 def _chart_head_html(spec: ChartSpec, data: dict) -> str:
-    title = data.get("title") if isinstance(data, dict) else None
-    if not isinstance(title, str):
-        title = spec.title if isinstance(spec.title, str) else ""
+    plain_data = plain_dict(data)
+    title = plain_str(plain_data.get("title")) \
+        if plain_data is not None else None
+    if title is None:
+        title = plain_str(spec.title) or ""
     subtitle = title.split(" — ", 1)[1] if " — " in title else title
-    if isinstance(data, dict) and data.get("stale") \
+    if plain_data is not None and plain_data.get("stale") is True \
             and "[STALE]" not in subtitle:
         subtitle = f"{subtitle} [STALE]".strip()
     return (
-        f'<div class="chart-head"><b>{_esc(data.get("symbol"))} '
-        f'{_esc(spec.timeframe)}</b> &nbsp; '
+        f'<div class="chart-head"><b>{_esc(plain_data.get("symbol") if plain_data else "")} '
+        f'{_esc(plain_tf(spec.timeframe))}</b> &nbsp; '
         f'<span class="dim">{_esc(subtitle)} &middot; '
-        f'{_esc(data.get("session"))} (UTC)</span></div>'
+        f'{_esc(plain_data.get("session") if plain_data else "")} (UTC)</span></div>'
         f'<div class="legend">{_legend_html(spec, data)}</div>')
 
 
@@ -981,10 +1028,15 @@ def _write_page(path, html: str, what: str) -> str:
     script is not standalone), the write is atomic, a symlink
     target is refused, and every filesystem failure is a named
     ValueError — never a bare OSError/KeyError crash."""
-    if not isinstance(path, (str, Path)) or not str(path) \
-            or "\x00" in str(path):
+    if not isinstance(path, (str, Path)):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            f"{what} path must be a file path: {path!r}")
+    raw_path = plain_str(path) if isinstance(path, str) \
+        else os.fspath(path)
+    if not isinstance(raw_path, str) or not raw_path \
+            or "\x00" in raw_path:
         raise ValueError(f"{what} path must be a file path: {path!r}")
-    target = Path(path)
+    target = Path(raw_path)
     parent = target.parent if str(target.parent) else Path(".")
     # Symlinked parent component: the write (and the library
     # copy beside it) would land in the link's target tree.
@@ -1040,8 +1092,9 @@ def render_chart_html(spec: ChartSpec, path: str, symbol: str = "XAUUSD") -> str
     """Render one chart spec to a standalone HTML page (Lightweight
     Charts, vendored library copied beside it, no CDN).
     Sets ``spec.image_path``."""
-    if not isinstance(path, (str, Path)) or not str(path):
-        raise ValueError(f"path must be a file path: {path!r}")
+    if not isinstance(path, (str, Path)):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            f"path must be a file path: {path!r}")
     data = _chart_data(spec, symbol)
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1083,12 +1136,13 @@ def render_bundle_page(bundle, path: str) -> str:
     (hovering one chart moves the crosshair on the others).
     Every interpolated value is escaped — symbol/title/labels/
     thesis/reason are data, never markup."""
-    if not isinstance(path, (str, Path)) or not str(path):
-        raise ValueError(f"path must be a file path: {path!r}")
-    charts = getattr(bundle, "charts", None)
-    if not isinstance(charts, dict):
-        raise ValueError("bundle charts must be a dict")  # noqa: TRY004 - named refusal, not TypeError
-    symbol = getattr(bundle, "symbol", "")
+    if not isinstance(path, (str, Path)):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            f"path must be a file path: {path!r}")
+    charts = plain_dict(getattr(bundle, "charts", None))
+    if charts is None:
+        raise ValueError("bundle charts must be a dict")
+    symbol = plain_str(getattr(bundle, "symbol", "")) or ""
     # A chart filed under the wrong timeframe (or an unknown
     # one, silently dropped before) is a named refusal: the
     # page must never label H1 candles as M5.
@@ -1101,10 +1155,10 @@ def render_bundle_page(bundle, path: str) -> str:
                 "bundle as_of is unusable — cannot render charts"
             ) from None
         for tf, spec in charts.items():
-            if not valid_tf(tf):
+            if plain_tf(tf) is None:
                 raise ValueError(f"bundle chart timeframe {tf!r} unknown")
             if not isinstance(spec, ChartSpec):
-                raise ValueError(f"bundle chart {tf} is not a ChartSpec")  # noqa: TRY004 - named refusal, not TypeError
+                raise ValueError(f"bundle chart {tf} is not a ChartSpec")  # noqa: TRY004
             if spec.timeframe != tf:
                 raise ValueError(
                     f"bundle chart filed as {tf} is a "
@@ -1159,10 +1213,9 @@ def render_bundle_page(bundle, path: str) -> str:
     rel = getattr(bundle, "relationships", None)
     rel_text = _esc(getattr(rel, "plain_language", ""))
     role = getattr(setup, "role_map", None)
-    targets = getattr(setup, "targets", None)
+    targets = plain_list(getattr(setup, "targets", None))
     target_text = ", ".join(
-        _fmt(t) for t in targets[:20]) if isinstance(
-            targets, (list, tuple)) else ""
+        _fmt(t) for t in targets[:20]) if targets else ""
     thesis = getattr(bundle, "thesis", None)
     direction = exact_int(getattr(setup, "direction", None), -1, 1)
     html = f"""<!DOCTYPE html>
@@ -1255,11 +1308,12 @@ class VisualQAReport:
     failures: list = field(default_factory=list)
 
     def as_dict(self) -> dict:
-        failures = self.failures if isinstance(
-            self.failures, (list, tuple)) else []
+        failures = plain_list(self.failures) or []
         return {"passed": self.passed is True and not failures,
                 "checked": exact_int(self.checked, 0, 10**9) or 0,
-                "failures": [str(f)[:500] for f in failures[:100]]}
+                "failures": [
+                    (plain_str(f) or type(f).__name__)[:500]
+                    for f in failures[:100]]}
 
 
 def visual_qa(bundle) -> VisualQAReport:
@@ -1290,22 +1344,25 @@ def visual_qa(bundle) -> VisualQAReport:
         return VisualQAReport(
             passed=False, checked=0,
             failures=["bundle as_of is unusable — cannot QA"])
-    charts = getattr(bundle, "charts", None)
-    frames = getattr(bundle, "frames", None)
-    if not isinstance(charts, dict) or not charts:
+    charts = plain_dict(getattr(bundle, "charts", None))
+    frames = plain_dict(getattr(bundle, "frames", None))
+    if not charts:
         return VisualQAReport(passed=False, checked=0,
                               failures=["bundle has no charts to QA"])
     if len(charts) > 32:
         failures.append("bundle has an implausible chart count")
-    if not isinstance(frames, dict):
+    if frames is None:
         frames = {}
     setup = getattr(bundle, "setup", None)
     for tf, spec in list(charts.items())[:32]:
-        if not valid_tf(tf):
+        tf = plain_tf(tf)
+        if tf is None:
             failures.append(f"{tf!r}: unknown timeframe chart")
             continue
-        spec_tf = getattr(spec, "timeframe", None)
-        if spec_tf is not None and spec_tf != tf:
+        spec_tf = plain_tf(getattr(spec, "timeframe", None)) \
+            if getattr(spec, "timeframe", None) is not None else None
+        if getattr(spec, "timeframe", None) is not None \
+                and spec_tf != tf:
             failures.append(
                 f"{tf}: spec timeframe {spec_tf!r} mismatched")
         spec_as_of = getattr(spec, "as_of", None)
@@ -1318,20 +1375,21 @@ def visual_qa(bundle) -> VisualQAReport:
                 failures.append(
                     f"{tf}: spec as_of {spec_as_of!r} != bundle "
                     f"as_of {as_of} (stale/mismatched spec)")
-        candles = getattr(spec, "candles", None)
-        overlays = getattr(spec, "overlays", None)
-        if not isinstance(candles, list) or not candles:
+        candles = plain_list(getattr(spec, "candles", None))
+        overlays = plain_list(getattr(spec, "overlays", None))
+        if not candles:
             failures.append(f"{tf}: no candles/frame to QA against")
             continue
         if len(candles) > MAX_CANDLES:
             failures.append(f"{tf}: candle count exceeds cap")
             candles = candles[:MAX_CANDLES]
-        if not isinstance(overlays, list):
+        if overlays is None:
             failures.append(f"{tf}: overlays is not a list")
             overlays = []
         if len(overlays) > MAX_OVERLAYS:
             failures.append(f"{tf}: overlay count exceeds cap")
             overlays = overlays[:MAX_OVERLAYS]
+        candles = [plain_dict(c) or {} for c in candles]
         # Candle soundness + ordered clock.
         seen_ts = set()
         prev_ts = None
@@ -1418,7 +1476,7 @@ def visual_qa(bundle) -> VisualQAReport:
         kind_counts: dict = {}
         for ov in overlays:
             checked += 1
-            kind = getattr(ov, "kind", None)
+            kind = plain_str(getattr(ov, "kind", None))
             tag = f"{tf}:{kind}@{getattr(ov, 'timestamp', None)}"
             clean = _clean_overlay(ov, as_of)
             if clean is None:
@@ -1485,9 +1543,9 @@ def visual_qa(bundle) -> VisualQAReport:
                         f"[{lo:.2f}, {hi:.2f}]")
                     continue
                 stop = _price_ok(getattr(setup, "stop", None))
-                targets = getattr(setup, "targets", None)
+                targets = plain_list(getattr(setup, "targets", None))
                 target = (_price_ok(targets[0])
-                          if isinstance(targets, (list, tuple))
+                          if targets is not None
                           and targets else None)
                 if stop is None or target is None:
                     failures.append(
@@ -1525,9 +1583,9 @@ def visual_qa(bundle) -> VisualQAReport:
                             f"{tag} touch time != setup formed_ts "
                             f"{formed}")
                 else:
-                    targets = getattr(setup, "targets", None)
+                    targets = plain_list(getattr(setup, "targets", None))
                     want = None
-                    if isinstance(targets, (list, tuple)):
+                    if targets is not None:
                         for t in targets[:16]:
                             if _price_ok(t) is not None and abs(
                                     _price_ok(t) - clean.price) <= 0.01:
@@ -1591,10 +1649,10 @@ def visual_qa(bundle) -> VisualQAReport:
                     ("entry", getattr(setup, "entry", None)),
                     ("stop", getattr(setup, "stop", None))):
                 prices[kind] = _price_ok(val)
-            targets = getattr(setup, "targets", None)
+            targets = plain_list(getattr(setup, "targets", None))
             prices["target"] = (
                 _price_ok(targets[0])
-                if isinstance(targets, (list, tuple)) and targets
+                if targets is not None and targets
                 else None)
             expected = {k for k, v in prices.items()
                         if v is not None
