@@ -10,6 +10,21 @@ when they are older than the cutoff. Evaluations, signals, trades,
 candidate records, notes and everything else are kept untouched, so the
 restart-idempotency lookup still sees every routed instance.
 
+Seq integrity (round6): journal seqs derive from the non-blank line
+count, so silently deleting dropped lines shrank the seq space and
+the next append collided with a kept record's seq (and its
+seq-derived trade_id) — compaction laundering the chain.  When any
+record carries a seq, each dropped slot is replaced in position by
+a tiny ``compaction_pad`` record carrying the dropped seq, so
+order, line count and next-seq are preserved exactly.  A duplicate
+or decreasing seq chain is tampering: compaction refuses, original
+untouched.  Damaged lines (garbage, duplicate keys, NaN/1e999,
+non-UTF8) are kept verbatim in position and reported loudly —
+never dropped, never silent.  The source is hashed on a first
+pass and re-verified on the writing pass; a source that changes
+mid-compaction (engine still running) refuses instead of writing
+a torn snapshot under a "done".
+
 Usage (engine STOPPED):
     python compact_journal.py data\\mt5_journal.jsonl data\\mt5_journal.compact.jsonl
     python compact_journal.py SRC DST --keep-days 3
@@ -35,10 +50,12 @@ for _stream in (_sys.stdout, _sys.stderr):
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 import unicodedata
@@ -51,11 +68,39 @@ DROP_TYPES = {
     b"scenario_scores",
     b"scenario_book",
 }
+DROP_TYPE_STRS = {t.decode() for t in DROP_TYPES}
 TYPE_RE = re.compile(rb'"type":\s*"([^"]+)"')
+TS_RE = re.compile(rb'"ts":\s*"([0-9]{4}-[0-9]{2}-[0-9]{2})')
 # A single journal line past this is streamed verbatim and
 # never dropped: loading a multi-GB torn line whole to decide
 # its fate is the memory failure compaction exists to avoid.
+# It is still strict-parsed for validity while it fits the
+# validation cap; past that it is damaged/unverifiable, kept
+# verbatim and reported — "{"-prefixed garbage is not a record.
 _MAX_LINE_BYTES = 16_000_000
+_VALIDATE_CAP = 64_000_000
+
+_BLANK, _KEEP, _DROP, _DAMAGED = 0, 1, 2, 3
+_RESERVED_STEMS = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)}
+
+
+class _Refuse(Exception):
+    """Compaction refused; message is operator-facing, rc 2."""
+
+
+class _OnceAction(argparse.Action):
+    """A flag given twice is two different drop windows; the
+    last silently winning drops records the first said keep."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
 
 
 def _label(raw: bytes) -> str:
@@ -100,61 +145,76 @@ def _strict_loads(line: bytes):
             raise ValueError("non-finite float")
         return value
 
-    return json.loads(line.decode("utf-8-sig"),
-                      parse_constant=reject_constant,
-                      object_pairs_hook=no_duplicates,
-                      parse_float=bounded_float)
+    def bounded_int(token):
+        if len(token.lstrip("-")) > 30:
+            raise ValueError("integer out of range")
+        return int(token)
 
-TS_RE = re.compile(rb'"ts":\s*"(\d{4}-\d{2}-\d{2})')
+    # Depth prescan (only when brackets could nest that deep):
+    # json.loads recursion behaviour varies with the caller's
+    # stack; a deeply nested line is damaged, never dropped on
+    # a parse that may crash elsewhere.
+    if line.count(b"{") + line.count(b"[") > 64:
+        depth = 0
+        in_str = False
+        escaped = False
+        for byte in line:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif byte == 0x5C:  # backslash
+                    escaped = True
+                elif byte == 0x22:  # quote
+                    in_str = False
+            elif byte == 0x22:
+                in_str = True
+            elif byte in (0x5B, 0x7B):  # [ {
+                depth += 1
+                if depth > 64:
+                    raise ValueError("nesting too deep")
+            elif byte in (0x5D, 0x7D):  # ] }
+                depth -= 1
+    rec = json.loads(line.decode("utf-8-sig"),
+                     parse_constant=reject_constant,
+                     object_pairs_hook=no_duplicates,
+                     parse_float=bounded_float,
+                     parse_int=bounded_int)
+    # Lone surrogates (\ud800) survive json.loads, crash
+    # typ.encode() and every UTF-8 consumer downstream: the
+    # line is damaged, kept verbatim, never a valid record.
+    # Raw UTF-8 cannot carry a surrogate; only a \u escape can.
+    stack = [rec] if b"\\u" in line else []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in node):
+                raise ValueError("lone surrogate")
+        elif isinstance(node, dict):
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return rec
 
 
-def _is_droppable(line: bytes, cutoff: str) -> bool:
-    """Strict top-level check for a regex drop candidate."""
-    # Depth prescan: json.loads recursion behaviour varies
-    # with the caller's stack; a deeply nested line is kept,
-    # never dropped on a parse that may crash elsewhere.
-    depth = 0
-    in_str = False
-    escaped = False
-    for byte in line:
-        if in_str:
-            if escaped:
-                escaped = False
-            elif byte == 0x5C:  # backslash
-                escaped = True
-            elif byte == 0x22:  # quote
-                in_str = False
-        elif byte == 0x22:
-            in_str = True
-        elif byte in (0x5B, 0x7B):  # [ {
-            depth += 1
-            if depth > 64:
-                return False
-        elif byte in (0x5D, 0x7D):  # ] }
-            depth -= 1
-    try:
-        # 1e999 is inf without spelling Infinity: a record
-        # carrying it is kept, never dropped on a parse that
-        # silently manufactured a non-finite value.
-        rec = _strict_loads(line)
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        return False
+def _droppable_rec(rec, cutoff: str) -> bool:
     if not isinstance(rec, dict):
         return False
     typ = rec.get("type")
     ts = rec.get("ts")
-    if not isinstance(typ, str) or typ.encode() not in DROP_TYPES:
+    if not isinstance(typ, str) or typ not in DROP_TYPE_STRS:
         return False
     if not isinstance(ts, str) or len(ts) < 10:
         return False
     # The whole stamp must be a real instant: "2020-01-01T99:99"
     # and "2020-01-01garbage" have a valid date prefix but are
     # not dates — dropping on the prefix destroys records whose
-    # age was never proven.
+    # age was never proven.  ASCII digits only: a respelled
+    # stamp is not the stamp the writer wrote.
     if not re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}"
-            r"([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?"
-            r"(Z|[+-]\d{2}:?\d{2})?)?", ts):
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+            r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?"
+            r"(Z|[+-][0-9]{2}:?[0-9]{2})?)?", ts):
         return False
     try:
         parsed = dt.datetime.fromisoformat(
@@ -171,15 +231,363 @@ def _is_droppable(line: bytes, cutoff: str) -> bool:
     return day < cutoff
 
 
+def _is_droppable(line: bytes, cutoff: str) -> bool:
+    """Strict top-level check for a drop candidate.  The parsed
+    top-level type/ts decide — a nested "type":"book_judgment"
+    before the top-level "type":"open" must never drop a trade,
+    and a type past any head window or respelled as \\u0074ype
+    is still the record's type."""
+    try:
+        # 1e999 is inf without spelling Infinity: a record
+        # carrying it is kept, never dropped on a parse that
+        # silently manufactured a non-finite value.
+        rec = _strict_loads(line)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False
+    return _droppable_rec(rec, cutoff)
+
+
+def _dst_name_refusal(dst: Path) -> str | None:
+    """Device/ADS/trailing-dot spellings write somewhere other
+    than the name the operator typed (Win32), or collide with
+    another spelling of the source.  Refuse on every platform,
+    like every other journal seam."""
+    for part in dst.parts:
+        if part in ("/", "\\", ".", "..") or part.endswith(":\\"):
+            continue
+        if ":" in part:
+            return f"destination carries an ADS colon: {dst}"
+        if part != part.rstrip(". "):
+            return f"destination has a trailing dot/space: {dst}"
+        stem = part.split(".", 1)[0].upper()
+        if stem in _RESERVED_STEMS:
+            return f"destination is a reserved device name: {dst}"
+    return None
+
+
+def _open_source(src: Path) -> int:
+    # O_NONBLOCK + fstat: a source swapped for a FIFO between
+    # the is_file check and the open must refuse, never hang.
+    fd = os.open(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise _Refuse(f"source is not a regular file: {src}")
+    return fd
+
+
+def _create_dst(dst: Path) -> tuple[int, int]:
+    """Create DST exclusively, never through a symlinked
+    ancestor.  POSIX walks ancestors with O_NOFOLLOW dir fds,
+    so an ancestor swapped after the pre-check cannot redirect
+    the write.  Returns (fd, parent_dir_fd or -1)."""
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        # 0o600 from creation: a compacted journal carries the
+        # same account facts as the original; umask-default
+        # 0o644 would widen who can read it.
+        return os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                       0o600), -1
+    parts = dst.parts
+    if dst.is_absolute():
+        dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        parts = parts[1:]
+    else:
+        dir_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1],
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW,
+                     0o600, dir_fd=dir_fd)
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return fd, dir_fd
+
+
+def _unlink_dst(dst: Path, fd: int, dir_fd: int) -> None:
+    """Remove the DST we created — verified by inode, through
+    the parent fd we created it in, so a swapped ancestor or a
+    replaced name cannot make cleanup delete someone else's
+    file."""
+    try:
+        mine = os.fstat(fd)
+        if dir_fd >= 0:
+            there = os.stat(dst.name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+            if (there.st_dev, there.st_ino) == \
+                    (mine.st_dev, mine.st_ino):
+                os.unlink(dst.name, dir_fd=dir_fd)
+        else:
+            there = os.lstat(dst)
+            if (there.st_dev, there.st_ino) == \
+                    (mine.st_dev, mine.st_ino):
+                os.unlink(dst)
+    except OSError:
+        pass
+
+
+def _scan(src: Path, cutoff: str, total: int) -> dict:
+    """Pass 1: hash + strict-parse every line, decide each
+    line's fate, verify the seq chain.  No DST exists yet, so
+    every refusal here leaves nothing behind."""
+    fd = _open_source(src)
+    try:
+        before = os.fstat(fd)
+        decisions = bytearray()
+        drop_info: dict[int, tuple] = {}
+        kept_n = dropped_n = blank_n = damaged_n = valid_kept = 0
+        dropped_b = 0
+        drop_by_type: Counter = Counter()
+        keep_by_type: Counter = Counter()
+        last_seq = 0
+        seq_seen = False
+        digest = hashlib.sha256()
+        read = 0
+        t0 = time.monotonic()
+        next_report = 200_000_000
+
+        def note_seq(rec, lineno):
+            nonlocal last_seq, seq_seen
+            if "seq" not in rec:
+                return None
+            seq = rec["seq"]
+            if type(seq) is not int or not 1 <= seq <= 10 ** 15:
+                raise _Refuse(
+                    f"tampered journal: seq {seq!r} at line "
+                    f"{lineno} is not a valid sequence number")
+            if seq <= last_seq:
+                raise _Refuse(
+                    f"tampered journal: seq {seq} at line "
+                    f"{lineno} does not follow seq {last_seq} "
+                    f"(duplicate/decreasing chain); refusing to "
+                    f"compact it into a clean-looking journal")
+            last_seq = seq
+            seq_seen = True
+            return seq
+
+        with os.fdopen(os.dup(fd), "rb") as fin:
+            while True:
+                line = fin.readline(_MAX_LINE_BYTES + 1)
+                if not line:
+                    break
+                lineno = len(decisions) + 1
+                if len(line) > _MAX_LINE_BYTES \
+                        and not line.endswith(b"\n"):
+                    # Oversized: stream in chunks, never dropped,
+                    # buffered only to the validation cap.
+                    buf = bytearray()
+                    size = 0
+                    while True:
+                        digest.update(line)
+                        read += len(line)
+                        size += len(line)
+                        if len(buf) <= _VALIDATE_CAP:
+                            buf += line
+                        if line.endswith(b"\n"):
+                            break
+                        line = fin.readline(1_000_000)
+                        if not line:
+                            break
+                    rec = None
+                    if size <= _VALIDATE_CAP:
+                        try:
+                            rec = _strict_loads(bytes(buf))
+                        except (ValueError, UnicodeDecodeError,
+                                RecursionError):
+                            rec = None
+                    if isinstance(rec, dict):
+                        note_seq(rec, lineno)
+                        decisions.append(_KEEP)
+                        valid_kept += 1
+                        label = _label(str(rec.get("type", "?"))
+                                       .encode("utf-8", "replace"))
+                    else:
+                        decisions.append(_DAMAGED)
+                        damaged_n += 1
+                        m = TYPE_RE.search(bytes(buf[:160]))
+                        label = _label(m.group(1) if m else b"?")
+                    kept_n += 1
+                    keep_by_type[label] += size
+                    continue
+                digest.update(line)
+                read += len(line)
+                if not line.strip():
+                    decisions.append(_BLANK)
+                    blank_n += 1
+                    continue
+                try:
+                    rec = _strict_loads(line)
+                except (ValueError, UnicodeDecodeError,
+                        RecursionError):
+                    rec = None
+                if not isinstance(rec, dict):
+                    decisions.append(_DAMAGED)
+                    damaged_n += 1
+                    kept_n += 1
+                    m = TYPE_RE.search(line[:160])
+                    keep_by_type[_label(m.group(1) if m else b"?")] \
+                        += len(line)
+                    continue
+                seq = note_seq(rec, lineno)
+                typ = rec.get("type")
+                label = _label(typ.encode("utf-8", "replace")
+                               if isinstance(typ, str) else b"?")
+                if _droppable_rec(rec, cutoff):
+                    decisions.append(_DROP)
+                    drop_info[len(decisions) - 1] = (seq, typ)
+                    dropped_n += 1
+                    dropped_b += len(line)
+                    drop_by_type[label] += len(line)
+                else:
+                    decisions.append(_KEEP)
+                    kept_n += 1
+                    valid_kept += 1
+                    keep_by_type[label] += len(line)
+                if read >= next_report:
+                    next_report += 200_000_000
+                    print(f"  {read/1e6:,.0f}/{total/1e6:,.0f} MB "
+                          f"read, {time.monotonic()-t0:.0f}s")
+        after = os.fstat(fd)
+        if read != before.st_size or after.st_size != before.st_size \
+                or after.st_mtime_ns != before.st_mtime_ns \
+                or (after.st_dev, after.st_ino) != \
+                (before.st_dev, before.st_ino):
+            raise _Refuse(
+                f"source changed during compaction: {src} "
+                f"(engine still running?); refusing a torn "
+                f"snapshot")
+        return {
+            "decisions": decisions, "drop_info": drop_info,
+            "kept_n": kept_n, "dropped_n": dropped_n,
+            "blank_n": blank_n, "damaged_n": damaged_n,
+            "valid_kept": valid_kept, "dropped_b": dropped_b,
+            "drop_by_type": drop_by_type,
+            "keep_by_type": keep_by_type, "seq_seen": seq_seen,
+            "digest": digest.digest(), "size": before.st_size,
+            "identity": (before.st_dev, before.st_ino),
+        }
+    finally:
+        os.close(fd)
+
+
+def _write(src: Path, dst: Path, scan: dict) -> tuple[int, int]:
+    """Pass 2: create DST, apply pass-1 decisions verbatim,
+    re-hash the source.  Any divergence removes DST."""
+    decisions = scan["decisions"]
+    fd, dir_fd = _create_dst(dst)
+    pads = 0
+    written = 0
+    last_byte = b""
+    try:
+        src_fd = _open_source(src)
+        try:
+            info = os.fstat(src_fd)
+            if (info.st_dev, info.st_ino) != scan["identity"]:
+                raise _Refuse(
+                    f"source was replaced during compaction: {src}")
+            digest = hashlib.sha256()
+            read = 0
+            idx = 0
+            with os.fdopen(os.dup(src_fd), "rb") as fin, \
+                    os.fdopen(os.dup(fd), "wb") as fout:
+                while True:
+                    line = fin.readline(_MAX_LINE_BYTES + 1)
+                    if not line:
+                        break
+                    if idx >= len(decisions):
+                        raise _Refuse(
+                            f"source grew during compaction: {src}")
+                    decision = decisions[idx]
+                    idx += 1
+                    if len(line) > _MAX_LINE_BYTES \
+                            and not line.endswith(b"\n"):
+                        while True:
+                            digest.update(line)
+                            read += len(line)
+                            fout.write(line)
+                            written += len(line)
+                            last_byte = line[-1:]
+                            if line.endswith(b"\n"):
+                                break
+                            line = fin.readline(1_000_000)
+                            if not line:
+                                break
+                        continue
+                    digest.update(line)
+                    read += len(line)
+                    if decision == _DROP:
+                        if scan["seq_seen"]:
+                            seq, typ = scan["drop_info"][idx - 1]
+                            pad = {"type": "compaction_pad",
+                                   "dropped_type": typ}
+                            if seq is not None:
+                                pad = {"type": "compaction_pad",
+                                       "seq": seq,
+                                       "dropped_type": typ}
+                            blob = (json.dumps(pad) + "\n").encode()
+                            fout.write(blob)
+                            written += len(blob)
+                            last_byte = b"\n"
+                            pads += 1
+                    else:
+                        fout.write(line)
+                        written += len(line)
+                        last_byte = line[-1:]
+                if idx != len(decisions) or read != scan["size"] \
+                        or digest.digest() != scan["digest"]:
+                    raise _Refuse(
+                        f"source changed during compaction: {src} "
+                        f"(engine still running?); refusing a "
+                        f"torn snapshot")
+                if written and last_byte != b"\n":
+                    # A final record without its newline reads
+                    # as a torn tail to the next append, which
+                    # truncates it: terminate it, keep it.
+                    fout.write(b"\n")
+                    written += 1
+                fout.flush()
+                os.fsync(fout.fileno())
+        finally:
+            os.close(src_fd)
+        # The result name itself must survive a crash.
+        if dir_fd >= 0:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+        return written, pads
+    except BaseException:
+        # A partial compact file must not stand as the result
+        # (and block every rerun as "already exists").
+        _unlink_dst(dst, fd, dir_fd)
+        raise
+    finally:
+        os.close(fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawTextHelpFormatter)
+    # allow_abbrev=False: --keep/--cut are not --keep-days/
+    # --cutoff; an abbreviated flag silently choosing a drop
+    # window is a respelling, refused like every other.
+    ap = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--keep-days", type=_keep_days_arg, default=None,
+    ap.add_argument("--keep-days", action=_OnceAction,
+                    type=_keep_days_arg, default=None,
                     help="keep bulky types newer than this many days (default 3)")
-    ap.add_argument("--cutoff", default=None,
+    ap.add_argument("--cutoff", action=_OnceAction, default=None,
                     help="YYYY-MM-DD: bulky types strictly older than this are dropped")
+    if argv is not None and any(type(a) is not str for a in argv):
+        ap.error("arguments must be exact strings")
     args = ap.parse_args(argv)
     if args.cutoff is not None and args.keep_days is not None:
         # One silently winning over the other drops records the
@@ -192,6 +600,10 @@ def main(argv: list[str] | None = None) -> int:
     src, dst = Path(args.src), Path(args.dst)
     if not src.is_file():
         print(f"source not found: {src}")
+        return 2
+    refusal = _dst_name_refusal(dst)
+    if refusal:
+        print(refusal)
         return 2
     dst_absolute = dst if dst.is_absolute() else Path.cwd() / dst
     if any(a.is_symlink() for a in dst_absolute.parents):
@@ -221,13 +633,15 @@ def main(argv: list[str] | None = None) -> int:
         # drops bulky records from today — refuse, never guess.
         print(f"--keep-days must be >= 0, got {args.keep_days}")
         return 2
-    if args.cutoff:
+    if args.cutoff is not None:
         # The cutoff is compared lexically against record dates;
-        # garbage ("abc", "9999-99-99") sorts after every real
-        # date and would drop ALL bulky records.  Only a real
-        # ISO calendar date is a cutoff.
+        # garbage ("abc", "9999-99-99", "") sorts after every
+        # real date and would drop ALL bulky records, and an
+        # empty cutoff used to fall back to the default window.
+        # Only a real ISO calendar date is a cutoff.
         try:
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.cutoff):
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
+                                args.cutoff):
                 raise ValueError("not YYYY-MM-DD")
             cutoff = dt.date.fromisoformat(args.cutoff).isoformat()
         except ValueError:
@@ -243,144 +657,56 @@ def main(argv: list[str] | None = None) -> int:
         # is refused for, spelled as a date.
         print(f"--cutoff {cutoff} is in the future; refusing")
         return 2
-    cutoff_b = cutoff.encode()
 
     total = src.stat().st_size
     print(f"source {src}  {total/1e6:,.0f} MB; dropping bulky types older than {cutoff}")
-    kept_n = dropped_n = blank_n = 0
-    valid_kept = False
-    kept_b = dropped_b = 0
-    drop_by_type: Counter = Counter()
-    keep_by_type: Counter = Counter()
-    read = 0
     t0 = time.monotonic()
-    next_report = 200_000_000
-
     try:
-        # 0o600 from creation: a compacted journal carries the
-        # same account facts as the original; umask-default
-        # 0o644 would widen who can read it.
-        dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                         0o600)
-        with open(src, "rb") as fin, os.fdopen(dst_fd, "wb") as fout:
-            while True:
-                line = fin.readline(_MAX_LINE_BYTES + 1)
-                if not line:
-                    break
-                if len(line) > _MAX_LINE_BYTES \
-                        and not line.endswith(b"\n"):
-                    # Oversized line: stream it verbatim in
-                    # chunks, never loaded whole, never dropped
-                    # (its type/ts were never proven).
-                    head = line[:160]
-                    m = TYPE_RE.search(head)
-                    label = _label(m.group(1) if m else b"?")
-                    if line.strip():
-                        kept_n += 1
-                        if line.lstrip().startswith(b"{"):
-                            valid_kept = True
-                    while True:
-                        read += len(line)
-                        kept_b += len(line)
-                        keep_by_type[label] += len(line)
-                        fout.write(line)
-                        if line.endswith(b"\n"):
-                            break
-                        line = fin.readline(1_000_000)
-                        if not line:
-                            break
-                    continue
-                read += len(line)
-                if not line.strip():
-                    blank_n += 1
-                head = line[:160]
-                m = TYPE_RE.search(head)
-                typ = m.group(1) if m else b"?"
-                drop = False
-                if typ in DROP_TYPES:
-                    d = TS_RE.search(head)
-                    # unparseable/invalid ts -> keep (never drop what
-                    # we cannot date: "2020-99-99" sorts before the
-                    # cutoff lexically but is not a date at all)
-                    if d and d.group(1) < cutoff_b:
-                        try:
-                            dt.date.fromisoformat(d.group(1).decode())
-                        except ValueError:
-                            pass
-                        else:
-                            # Regex head-match is only a candidate:
-                            # a NESTED "type":"book_judgment" before
-                            # the top-level "type":"open" dropped a
-                            # trade record (journal4a).  Verify the
-                            # top-level type/ts by strict parse
-                            # before dropping anything; unparseable
-                            # lines are kept.
-                            drop = _is_droppable(line, cutoff)
-                label = _label(typ)
-                if drop:
-                    dropped_n += 1
-                    dropped_b += len(line)
-                    drop_by_type[label] += len(line)
-                else:
-                    fout.write(line)
-                    if line.strip():
-                        kept_n += 1
-                        if not valid_kept:
-                            try:
-                                valid_kept = isinstance(
-                                    _strict_loads(line), dict)
-                            except (ValueError, UnicodeDecodeError,
-                                    RecursionError):
-                                valid_kept = False
-                    kept_b += len(line)
-                    keep_by_type[label] += len(line)
-                if read >= next_report:
-                    next_report += 200_000_000
-                    print(f"  {read/1e6:,.0f}/{total/1e6:,.0f} MB read, "
-                          f"{time.monotonic()-t0:.0f}s")
-            fout.flush()
-            os.fsync(fout.fileno())
-        if kept_n == 0 or not valid_kept:
+        scan = _scan(src, cutoff, total)
+        if scan["kept_n"] == 0 or scan["valid_kept"] == 0:
             # Blank/garbage-only source, or every record
             # droppable: an empty (or record-free) result
             # renamed over the journal erases it under a
-            # "done" success.  Refuse all of them.
-            os.unlink(dst)
-            if dropped_n and kept_n == 0:
+            # "done" success.  Refuse all of them — before
+            # DST is ever created.
+            if scan["dropped_n"] and scan["kept_n"] == 0:
                 print("every record is droppable; refusing to "
                       f"write an empty journal: {src}")
-            elif not valid_kept:
+            elif scan["valid_kept"] == 0:
                 print("source holds no valid records "
                       f"(blank/garbage lines only): {src}")
             else:
                 print("source holds no records (blank lines "
                       f"only): {src}")
             return 2
-        # The result name itself must survive a crash.
-        try:
-            dir_fd = os.open(dst.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
-    except BaseException:
-        # A partial compact file must not stand as the result
-        # (and block every rerun as "already exists").
-        try:
-            os.unlink(dst)
-        except OSError:
-            pass
-        raise
+        written, pads = _write(src, dst, scan)
+    except _Refuse as exc:
+        print(str(exc))
+        return 2
+    except OSError as exc:
+        # A traceback rc1 is not an operator answer; the
+        # refusal is rc2 with the reason, DST already removed.
+        print(f"error: {exc}")
+        return 2
 
     print(f"\ndone in {time.monotonic()-t0:.0f}s")
-    print(f"kept    {kept_n:,} records  {kept_b/1e6:,.1f} MB -> {dst}")
-    print(f"dropped {dropped_n:,} records  {dropped_b/1e6:,.1f} MB")
+    print(f"kept    {scan['kept_n']:,} records  {written/1e6:,.1f} MB -> {dst}")
+    print(f"dropped {scan['dropped_n']:,} records  {scan['dropped_b']/1e6:,.1f} MB")
+    if pads:
+        print(f"compaction_pad records written: {pads:,} "
+              f"(dropped seq slots preserved in position; "
+              f"next seq unchanged)")
+    if scan["damaged_n"]:
+        print(f"WARNING: {scan['damaged_n']} damaged line"
+              f"{'s' if scan['damaged_n'] != 1 else ''} kept "
+              f"verbatim (not validated) — repair the journal; "
+              f"compaction did not drop or launder them")
     print("dropped bytes by type (MB):",
-          {k: round(v / 1e6, 1) for k, v in drop_by_type.most_common()})
+          {k: round(v / 1e6, 1)
+           for k, v in scan["drop_by_type"].most_common()})
     print("biggest kept types (MB):",
-          {k: round(v / 1e6, 1) for k, v in keep_by_type.most_common(8)})
+          {k: round(v / 1e6, 1)
+           for k, v in scan["keep_by_type"].most_common(8)})
     print("\nOriginal untouched. Next: stop the engine, rename the original "
           "to an archive name, rename the compact file to mt5_journal.jsonl.")
     return 0

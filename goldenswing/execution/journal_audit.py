@@ -43,8 +43,11 @@ carry so the renderer can print them truthfully:
 """
 from __future__ import annotations
 
+import datetime
 import heapq
 import math
+import re
+import unicodedata
 
 #: Bar period in seconds per timeframe (MT5 clock: a bar's
 #: close is its open timestamp + one period).
@@ -75,6 +78,45 @@ NON_LIVE_SOURCE_NOTES = {
 }
 
 
+def _clean_text(value, cap: int) -> str:
+    """Plain text snapshot: no subclass lie, no lone surrogate,
+    no control / bidi / zero-width formatting characters."""
+    plain = str.encode(
+        value, "utf-8", "replace").decode("utf-8", "replace")
+    return "".join(
+        c if ord(c) >= 32 and ord(c) != 127
+        and unicodedata.category(c) not in ("Cf", "Zl", "Zp")
+        else " " for c in plain[:cap])
+
+
+def _fact_key_ok(key) -> bool:
+    # Exact str, bounded, no control/formatting respelling, and
+    # never the reserved generated "<name>_idx_ts" twin namespace:
+    # a supplied twin overwrote the frame-mapped timestamp.
+    return (type(key) is str and len(key) <= 128
+            and not key.endswith("_idx_ts")
+            and not any(ord(c) < 32 or ord(c) == 127
+                        or 0xD800 <= ord(c) <= 0xDFFF
+                        or unicodedata.category(c)
+                        in ("Cf", "Zl", "Zp") for c in key))
+
+
+def _measurable_ts(value) -> bool:
+    """A timestamp shape carrying a time of day.  Epoch numbers
+    read as nanoseconds and date-only stamps as midnight — both
+    rendered an unmeasured feed 0.0s fresh (journal6b)."""
+    if isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, datetime.date) and not isinstance(
+            value, datetime.datetime):
+        return False
+    if isinstance(value, str):
+        return re.search(
+            r"\d{1,2}:\d{2}|T\d{2}(?::|Z|[+-]|$)",
+            _clean_text(value, 128)) is not None
+    return True
+
+
 def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
     """Seconds from the last closed bar's close to ``now``.
 
@@ -88,14 +130,17 @@ def freshness_seconds(now, last_bar_ts, timeframe) -> float | None:
         return None
     period = TF_PERIOD_SECONDS.get(timeframe.upper())
     if period is None or now is None or last_bar_ts is None \
-            or isinstance(now, bool) \
-            or isinstance(last_bar_ts, bool):
+            or not _measurable_ts(now) \
+            or not _measurable_ts(last_bar_ts):
         return None
     try:
         import pandas as pd
 
-        now_ts = pd.Timestamp(now)
-        bar_ts = pd.Timestamp(last_bar_ts)
+        now_ts = pd.Timestamp(
+            _clean_text(now, 128) if isinstance(now, str) else now)
+        bar_ts = pd.Timestamp(
+            _clean_text(last_bar_ts, 128)
+            if isinstance(last_bar_ts, str) else last_bar_ts)
         # NaT arithmetic yields NaN and max(0.0, nan) read as
         # 0.0 — an unmeasured feed rendered "just now".
         if pd.isna(now_ts) or pd.isna(bar_ts):
@@ -133,14 +178,20 @@ def source_note(source) -> str | None:
 
 def _clean_facts(ctx, frame=None) -> dict:
     """Scalar journal facts from a mapping, injection-safe."""
+    if not isinstance(ctx, dict):
+        return {}
+    # dict.items reads real storage: a lying subclass __iter__ /
+    # __getitem__ / items() fabricated facts (journal6b).
+    # Non-scalar values are filtered BEFORE the cap: 64 nested
+    # junk keys alphabetically first hid every real fact.
+    candidates = {
+        key: value for key, value in dict.items(ctx)
+        if _fact_key_ok(key) and (
+            value is None
+            or isinstance(value, (bool, int, float, str)))}
     facts: dict = {}
-    # Non-str / huge / control-carrying keys are dropped, not
-    # journaled; NaN/inf/huge values read None (absent).
-    keys = [k for k in ctx
-            if type(k) is str and len(k) <= 128
-            and not any(ord(c) < 32 or ord(c) == 127 for c in k)]
-    for key in heapq.nsmallest(64, keys):
-        value = ctx[key]
+    for key in heapq.nsmallest(64, candidates):
+        value = candidates[key]
         if isinstance(value, bool):
             facts[key] = value
         elif isinstance(value, int):
@@ -152,19 +203,18 @@ def _clean_facts(ctx, frame=None) -> dict:
             plain = float.__float__(value)
             facts[key] = plain if math.isfinite(plain) else None
         elif isinstance(value, str):
-            plain = str.encode(
-                value, "utf-8", "surrogatepass").decode(
-                "utf-8", "surrogatepass")
-            facts[key] = "".join(
-                c if ord(c) >= 32 and ord(c) != 127 else " "
-                for c in plain[:512])
+            facts[key] = _clean_text(value, 512)
         elif value is None:
             facts[key] = None
         if isinstance(value, int) and not isinstance(value, bool) \
-                and key.endswith("_idx") and frame is not None:
+                and key.endswith("_idx") and frame is not None \
+                and len(facts) < 32:
             try:
                 if 0 <= int.__int__(value) < len(frame):
-                    facts[key + "_ts"] = str(frame.index[int.__int__(value)])
+                    # Index labels are data too: a forged frame
+                    # label carried newlines/huge text raw.
+                    facts[key + "_ts"] = _clean_text(
+                        str(frame.index[int.__int__(value)]), 512)
             except Exception:
                 pass
         if len(facts) >= 32:
@@ -182,7 +232,12 @@ def detector_facts(signal, frame=None) -> dict:
     journal fact must be readable, not a dump.  Returns {} when
     the signal carries no live_context.
     """
-    ctx = getattr(signal, "live_context", None) or {}
+    try:
+        # No `or {}`: a lying __bool__ hid real facts, and a
+        # raising property crashed the scan (journal6b).
+        ctx = getattr(signal, "live_context", None)
+    except Exception:  # noqa: BLE001 — degenerate property
+        return {}
     if not isinstance(ctx, dict):
         return {}
     return _clean_facts(ctx, frame)
@@ -207,13 +262,7 @@ def trigger_decision_block(*, route: str, source: str,
     def _text(value):
         if not isinstance(value, str):
             return None
-        # Plain snapshot bypassing a subclass __str__ lie.
-        plain = str.encode(
-            value, "utf-8", "surrogatepass").decode(
-            "utf-8", "surrogatepass")
-        return "".join(
-            c if ord(c) >= 32 and ord(c) != 127 else " "
-            for c in plain[:256])
+        return _clean_text(value, 256)
 
     authority = ("none — scheduled scan: the scan observes, "
                  "journals and registers the candidate as a live "

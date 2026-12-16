@@ -81,9 +81,12 @@ def test_compact_drops_old_bulky_keeps_rest(tmp_path):
     assert hashlib.sha256(src.read_bytes()).hexdigest() == before
 
     kept = _types(dst)
-    # 4 old bulky dropped; everything else (4 boundary + 4 new + 1
-    # undated bulky + 10 other) kept.
-    assert len(kept) == 4 + 4 + 1 + 10
+    # 4 old bulky dropped, each replaced in-position by a compaction_pad
+    # carrying its seq (seq derives from line count, so omission would
+    # make the next append collide); everything else (4 boundary + 4 new
+    # + 1 undated bulky + 10 other) kept.
+    assert len(kept) == 4 + 4 + 4 + 1 + 10
+    assert kept.count("compaction_pad") == 4
     assert kept.count("book_judgment") == 3  # boundary + new + undated
     for typ in ("scenario_relationship", "scenario_scores", "scenario_book"):
         assert kept.count(typ) == 2, typ  # boundary + new

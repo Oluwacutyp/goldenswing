@@ -431,7 +431,8 @@ def test_composed_write_crash_recover_audit_compact(tmp_path):
     assert CJ.main([jpath, dst, "--cutoff", "2026-01-01"]) == 0
     with open(dst) as fh:
         kept = [json.loads(line) for line in fh if line.strip()]
-    assert [r["type"] for r in kept] == ["open"]
+    assert [r["type"] for r in kept] == ["open", "compaction_pad"]
+    assert kept[1]["seq"] == 2  # pad holds dropped seq; next append is 3
     # Corrupt a middle byte: never reads clean again.
     with open(path, "rb") as fh:
         raw = bytearray(fh.read())

@@ -30,6 +30,9 @@ Rules (all enforced here, nowhere else):
 from __future__ import annotations
 
 import copy
+import datetime
+import decimal
+import fractions
 import hashlib
 import hmac
 import json
@@ -41,7 +44,6 @@ import threading
 import unicodedata
 import zlib
 
-from ..finite import sanitize_finite
 from ..state_io import fsync_dir, validate_state_path
 
 MAGIC = b"GSJ1"
@@ -130,13 +132,39 @@ class IdempotencyConflict(JournalError):
         self.committed_seq = committed_seq
 
 
+def _has_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
+def _check_leader_id(leader_id) -> str:
+    # A surrogate leader_id passed construction then crashed
+    # token()'s utf-8 encode untyped (journal6a).
+    if type(leader_id) is not str or not leader_id \
+            or _has_surrogate(leader_id):
+        raise TypeError(
+            "leader_id must be a non-empty str without surrogates")
+    return leader_id
+
+
+def _canonical_key(key) -> str:
+    """One identity per idempotency key: exact str, NFC.
+
+    A respelled (NFD) key appended a second frame instead of
+    replaying, and a surrogate key was stored cleaned but
+    indexed raw, duplicating after reload (journal6a)."""
+    if type(key) is not str or not key or _has_surrogate(key):
+        raise TypeError(
+            "idempotency_key must be a non-empty str "
+            "without surrogates")
+    return unicodedata.normalize("NFC", key)
+
+
 def fencing_token(secret: bytes, epoch: int, term: int, leader_id: str,
                   token_version: int) -> str:
     """HMAC fencing token for one (epoch, term, leader, version)."""
     if type(secret) not in (bytes, bytearray) or not secret:
         raise TypeError("secret must be non-empty bytes")
-    if type(leader_id) is not str or not leader_id:
-        raise TypeError("leader_id must be a non-empty str")
+    leader_id = _check_leader_id(leader_id)
     epoch = _exact_int(epoch, "epoch")
     term = _exact_int(term, "term")
     token_version = _exact_int(token_version, "token_version",
@@ -170,15 +198,104 @@ def _check_str_keys(value) -> None:
                 stack.append((sub, depth + 1))
         elif isinstance(node, (list, tuple)):
             seen.add(id(node))
-            stack.extend((sub, depth + 1) for sub in node)
+            stored = list.__getitem__(node, slice(None)) \
+                if isinstance(node, list) \
+                else tuple.__getitem__(node, slice(None))
+            stack.extend((sub, depth + 1) for sub in stored)
+
+
+def _snapshot_data(value, _depth: int = 0,
+                   _seen: frozenset = frozenset()):
+    """Exact, plain-JSON snapshot of payload data, or TypeError.
+
+    sanitize_finite dispatched to subclass overrides: a lying
+    dict/list was stored at its CLAIMED value and a lying
+    int/float/str rode into the returned meta, so the claimed
+    payload replayed a frame storing something else (journal6a).
+    It also laundered distinct payloads into one hash — NaN/inf
+    became None, bytes/set/cycle/deep subtrees silently
+    transformed.  The journal of record refuses what it cannot
+    store exactly: subclasses read at their STORED value, keys
+    NFC-normalize (duplicates after normalization refuse),
+    non-finite numbers and unrepresentable types refuse."""
+    if _depth > 64:
+        raise TypeError("payload nesting too deep")
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, int):
+        exact = int.__int__(value)
+        if exact.bit_length() > 14284:  # past the int<->str digit cap
+            raise TypeError("payload int too large")
+        return exact
+    if isinstance(value, float):
+        exact = float.__float__(value)
+        if not math.isfinite(exact):
+            raise TypeError("payload numbers must be finite")
+        return exact
+    if isinstance(value, str):
+        exact = str.__str__(value)
+        if _has_surrogate(exact):
+            raise TypeError("payload strings must not carry surrogates")
+        return exact
+    if isinstance(value, dict):
+        if id(value) in _seen:
+            raise TypeError("payload must not contain cycles")
+        seen = _seen | {id(value)}
+        out = {}
+        for key, sub in dict.items(value):
+            if type(key) is not str:
+                raise TypeError(
+                    "payload keys must be exact str, got "
+                    f"{type(key).__name__}")
+            if _has_surrogate(key):
+                raise TypeError(
+                    "payload keys must not carry surrogates")
+            canon = unicodedata.normalize("NFC", key)
+            if canon in out:
+                raise TypeError(
+                    f"duplicate payload key after NFC: {canon!r}")
+            out[canon] = _snapshot_data(sub, _depth + 1, seen)
+        return out
+    if isinstance(value, (list, tuple)):
+        if id(value) in _seen:
+            raise TypeError("payload must not contain cycles")
+        seen = _seen | {id(value)}
+        if isinstance(value, list):
+            stored = list.__getitem__(value, slice(None))
+        else:
+            stored = tuple.__getitem__(value, slice(None))
+        return [_snapshot_data(sub, _depth + 1, seen)
+                for sub in stored]
+    if isinstance(value, decimal.Decimal):
+        exact = float(decimal.Decimal.__str__(value))
+        if not math.isfinite(exact):
+            raise TypeError("payload numbers must be finite")
+        return exact
+    if type(value) is fractions.Fraction:
+        exact = value.numerator / value.denominator
+        if not math.isfinite(exact):
+            raise TypeError("payload numbers must be finite")
+        return exact
+    if isinstance(value, datetime.datetime):
+        return datetime.datetime.isoformat(value)
+    if isinstance(value, datetime.date):
+        return datetime.date.isoformat(value)
+    if isinstance(value, datetime.time):
+        return datetime.time.isoformat(value)
+    if type(value).__module__ == "numpy":
+        item = value.item()
+        if type(item) in (int, float, str, bool) or item is None:
+            return _snapshot_data(item, _depth + 1, _seen)
+    raise TypeError(
+        f"payload value of type {type(value).__name__} "
+        "has no exact JSON form")
 
 
 def payload_hash(payload: dict) -> str:
     """Canonical payload hash — same payload, same hash."""
     if not isinstance(payload, dict):
         raise TypeError("payload must be a dict")
-    _check_str_keys(payload)
-    blob = json.dumps(sanitize_finite(payload), sort_keys=True,
+    blob = json.dumps(_snapshot_data(payload), sort_keys=True,
                       separators=(",", ":"),
                       allow_nan=False).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
@@ -214,8 +331,12 @@ def _parse_payload(raw: bytes) -> dict:
             raise ValueError(f"non-finite JSON number {token!r}")
         return value
 
+    if raw[:3] == b"\xef\xbb\xbf":
+        # utf-8-sig decoding blessed a BOM-respelled payload
+        # this journal never writes (journal6a).
+        raise CorruptionError("frame payload carries a BOM")
     try:
-        payload = json.loads(raw.decode("utf-8-sig"),
+        payload = json.loads(raw.decode("utf-8"),
                              parse_constant=reject_constant,
                              parse_float=finite_float,
                              object_pairs_hook=no_duplicates)
@@ -229,6 +350,9 @@ def _parse_payload(raw: bytes) -> dict:
         # Unsigned extra fields rode a forged frame clean.
         raise CorruptionError("frame payload has extra fields")
     try:
+        # Snapshot canonicalizes respelled keys; a duplicate
+        # after NFC (or a surrogate string) is corruption.
+        payload["data"] = _snapshot_data(payload["data"])
         actual_hash = payload_hash(payload["data"])
     except (TypeError, ValueError, RecursionError) as exc:
         raise CorruptionError(
@@ -237,9 +361,13 @@ def _parse_payload(raw: bytes) -> dict:
         raise CorruptionError(
             "frame payload_hash does not match its data")
     key = payload.get("idempotency_key")
-    if key is not None and not (type(key) is str and key):
-        raise CorruptionError(
-            "frame idempotency_key is not a non-empty str")
+    if key is not None:
+        try:
+            payload["idempotency_key"] = _canonical_key(key)
+        except TypeError as exc:
+            raise CorruptionError(
+                "frame idempotency_key is not a canonical str") \
+                from exc
     return payload
 
 
@@ -257,11 +385,16 @@ def encode_frame(seq: int, epoch: int, term: int, token_version: int,
                                _U32_MAX)
     if not isinstance(payload, (bytes, bytearray)):
         raise TypeError("payload must be bytes")
-    if not isinstance(prev_chain, (bytes, bytearray)) \
-            or len(prev_chain) != _CHAIN_LEN:
-        raise ValueError("prev_chain must be 32 bytes")
+    if not isinstance(prev_chain, (bytes, bytearray)):
+        raise TypeError("prev_chain must be 32 bytes")
+    # Convert BEFORE measuring: a bytearray subclass lying
+    # about __len__ emitted a frame failing its own chain.
     prev_chain = bytes(prev_chain)
     payload = bytes(payload)
+    if len(prev_chain) != _CHAIN_LEN:
+        raise ValueError("prev_chain must be 32 bytes")
+    if len(payload) > _U32_MAX:
+        raise ValueError("payload too large")
     header = _HEADER.pack(MAGIC, len(payload), seq, epoch, term,
                           token_version, len(payload))
     crc = _crc(header + payload)
@@ -280,8 +413,9 @@ def decode_frame(buf: bytes, offset: int):
     if not isinstance(buf, (bytes, bytearray)):
         raise CorruptionError("frame buffer must be bytes")
     buf = bytes(buf)
-    if isinstance(offset, bool) or not isinstance(offset, int) \
-            or offset < 0 or offset > len(buf):
+    # Exact int: a subclass with lying __add__ crashed the
+    # header slice untyped / returned a lying next offset.
+    if type(offset) is not int or offset < 0 or offset > len(buf):
         raise CorruptionError(f"bad frame offset {offset!r}")
     if len(buf) - offset < _HEADER.size + _CRC_LEN + _CHAIN_LEN:
         return None, offset  # torn tail: not enough bytes for any frame
@@ -321,9 +455,7 @@ class FencedAuthority:
                  token_version: int, secret: bytes):
         self.epoch = _exact_int(epoch, "epoch")
         self.term = _exact_int(term, "term")
-        if type(leader_id) is not str or not leader_id:
-            raise TypeError("leader_id must be a non-empty str")
-        self.leader_id = leader_id
+        self.leader_id = _check_leader_id(leader_id)
         self.token_version = _exact_int(token_version,
                                         "token_version", _U32_MAX)
         if type(secret) not in (bytes, bytearray) or not secret:
@@ -355,12 +487,14 @@ class FencedAuthority:
             raise FencingError(str(exc)) from exc
         if type(self.leader_id) is not str \
                 or not self.leader_id \
+                or _has_surrogate(self.leader_id) \
                 or type(self.secret) not in (bytes, bytearray) \
                 or not self.secret:
             raise FencingError("authority is corrupt")
-        if type(leader_id) is not str:
+        if type(leader_id) is not str or _has_surrogate(leader_id):
             # A str subclass with lying __eq__ read as the
-            # leader while naming someone else (journal5a).
+            # leader while naming someone else (journal5a);
+            # a surrogate crashed the token encode (journal6a).
             raise FencingError("leader_id must be an exact str")
         if term < cur_term or epoch < cur_epoch:
             raise FencingError(
@@ -375,8 +509,10 @@ class FencedAuthority:
                 f"stale token_version: {token_version} < {cur_version}")
         expected = fencing_token(self.secret, epoch, term,
                                  leader_id, token_version)
+        # compare_digest on str rejects non-ASCII untyped.
         if type(token) is not str or not hmac.compare_digest(
-                token, expected):
+                token.encode("utf-8", "surrogatepass"),
+                expected.encode("ascii")):
             raise FencingError("fencing token HMAC mismatch")
 
 
@@ -384,7 +520,9 @@ class DeterministicJournal:
     """Append-only journal file with fencing + idempotency + chain."""
 
     def __init__(self, path: str, authority: FencedAuthority):
-        if not isinstance(authority, FencedAuthority):
+        # Exact type: a subclass overriding validate() to a
+        # no-op bypassed fencing entirely (journal6a).
+        if type(authority) is not FencedAuthority:
             raise TypeError(
                 "authority must be a FencedAuthority")
         # Same device/ADS refusal as the legacy journal: a
@@ -399,32 +537,82 @@ class DeterministicJournal:
         self._file_size = 0
         self._fingerprint: tuple | None = None
         self._poisoned: str | None = None
+        self._tail_bytes = b""
         os.makedirs(os.path.dirname(os.path.abspath(self.path)),
                     exist_ok=True)
+        # Pin the parent directory's identity: an ancestor
+        # swapped for a symlink after init redirected creation
+        # into another tree (journal6a).  A symlinked ancestor
+        # present AT init is the pinned spelling; its target
+        # identity is what creation must still see.
+        dir_st = os.stat(os.path.dirname(os.path.abspath(self.path)))
+        self._dir_identity = (dir_st.st_dev, dir_st.st_ino)
         with _lock_for_path(self.path):
             self._load()
+
+    def _open_regular(self, flags: int) -> tuple[int, os.stat_result]:
+        """Open the journal path as a regular file, or refuse.
+
+        O_NONBLOCK so a FIFO swapped in after the stat cannot
+        hang the open; fstat on the FD (not the path) so the
+        inode checked is the inode used (journal6a TOCTOU)."""
+        fd = os.open(self.path, flags | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise CorruptionError(
+                    f"journal path is not a regular file: {self.path}")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, st
 
     # ---------------------------------------------------------- load / verify
     def _load(self) -> None:
         """Load + verify; truncate ONLY a torn final frame."""
         if not os.path.lexists(self.path):
             self._fingerprint = None
+            self._frames = []
+            self._head_chain = _ZERO_CHAIN
+            self._file_size = 0
+            self._tail_bytes = b""
+            self._idempotency = {}
             return
         try:
-            mode = os.stat(self.path).st_mode
+            path_st = os.stat(self.path)
         except FileNotFoundError:
             # Dangling symlink (win6c): append would create the
             # target wherever it points.  A symlink to an
             # existing regular file is the pinned alias spelling.
             raise CorruptionError(
                 f"journal path is a dangling symlink: {self.path}")
-        if not stat.S_ISREG(mode):
+        if not stat.S_ISREG(path_st.st_mode):
             # FIFO/device at the journal path hung the open
             # forever instead of failing closed (journal5a).
             raise CorruptionError(
                 f"journal path is not a regular file: {self.path}")
-        with open(self.path, "rb") as fh:
-            buf = fh.read()
+        # One FD for read + torn-tail truncate: reopening by
+        # path let a swapped symlink redirect the truncate
+        # into a victim file (journal6a).
+        writable = True
+        try:
+            fd, fd_st = self._open_regular(os.O_RDWR)
+        except PermissionError:
+            writable = False
+            fd, fd_st = self._open_regular(os.O_RDONLY)
+        if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev,
+                                            path_st.st_ino):
+            os.close(fd)
+            raise CorruptionError(
+                "journal path changed during load")
+        try:
+            with os.fdopen(os.dup(fd), "rb") as fh:
+                buf = fh.read()
+            return self._load_buf(buf, fd, writable)
+        finally:
+            os.close(fd)
+
+    def _load_buf(self, buf: bytes, fd: int, writable: bool) -> None:
         offset = 0
         prev_chain = _ZERO_CHAIN
         frames: list[dict] = []
@@ -467,15 +655,21 @@ class DeterministicJournal:
             prev_chain = frame["chain"]
             offset = nxt
         if offset < len(buf):
-            # Torn tail: truncate to the last valid frame boundary.
-            with open(self.path, "r+b") as fh:
-                fh.truncate(offset)
-                fh.flush()
-                os.fsync(fh.fileno())
+            # Torn tail: truncate to the last valid frame
+            # boundary, on the SAME fd that was read.
+            if not writable:
+                raise CorruptionError(
+                    "journal has a torn tail but is not writable")
+            os.ftruncate(fd, offset)
+            os.fsync(fd)
         self._frames = frames
         self._head_chain = prev_chain if frames else _ZERO_CHAIN
         self._file_size = offset
-        self._fingerprint = self._stat_fingerprint()
+        self._tail_bytes = buf[frames[-1]["offset"]:offset] \
+            if frames else b""
+        st = os.fstat(fd)
+        self._fingerprint = (st.st_dev, st.st_ino, st.st_size,
+                             st.st_mtime_ns)
         self._rebuild_idempotency()
 
     def _stat_fingerprint(self) -> tuple | None:
@@ -521,7 +715,8 @@ class DeterministicJournal:
 
     @property
     def head_chain_hex(self) -> str:
-        return self._head_chain.hex()
+        with _lock_for_path(self.path):
+            return self._head_chain.hex()
 
     def frames(self) -> list[dict]:
         with _lock_for_path(self.path):
@@ -533,7 +728,9 @@ class DeterministicJournal:
     def idempotency_lookup(self, key: str):
         """Committed-only lookup: None, or the committed record."""
         with _lock_for_path(self.path):
-            if type(key) is not str:
+            try:
+                key = _canonical_key(key)
+            except TypeError:
                 return None
             rec = self._idempotency.get(key)
             return copy.deepcopy(rec) if rec is not None else None
@@ -544,8 +741,7 @@ class DeterministicJournal:
         action: "new" | "replay" | "conflict".  Conflict raises
         :class:`IdempotencyConflict` (409).
         """
-        if type(key) is not str or not key:
-            raise TypeError("idempotency key must be a non-empty str")
+        key = _canonical_key(key)
         # win5b: public callers raced append's dict mutation;
         # the path lock is an RLock, append's internal call
         # re-enters freely.
@@ -580,10 +776,17 @@ class DeterministicJournal:
             raise TypeError("items must be a list of dicts")
         items = list(items)
         if not items:
+            # An empty flush on a vanished/poisoned journal
+            # reported success (journal6a).
+            with _lock_for_path(self.path), self._lock:
+                self._adopt_external_locked()
             return []
         for _idx, item in enumerate(items):
             if not isinstance(item, dict):
                 raise TypeError("batch items must be dicts")
+            # Stored items, not claimed: a dict subclass's
+            # __contains__/keys lies must not shape the batch.
+            item = dict(dict.items(item))
             missing = [f for f in ("epoch", "term", "leader_id",
                                    "token_version", "token",
                                    "data") if f not in item]
@@ -592,18 +795,15 @@ class DeterministicJournal:
                     f"batch item missing fields: {missing}")
             if not isinstance(item.get("data"), dict):
                 raise TypeError("batch item data must be a dict")
-            _check_str_keys(item["data"])
-            # win5b: snapshot ONCE.  Hash, payload and meta each
-            # re-read the caller's live dict — a concurrent (or
-            # dict-subclass) mutation between reads wrote a frame
-            # whose payload_hash lied about its data, i.e.
-            # permanent CorruptionError on reload.
-            item = {**item, "data": sanitize_finite(item["data"])}
-            items[_idx] = item
+            # Snapshot ONCE, exactly (win5b/journal6a): hash,
+            # payload and meta all read this plain snapshot, at
+            # stored values, or the frame's payload_hash lies
+            # about its data.
+            item["data"] = _snapshot_data(item["data"])
             key = item.get("idempotency_key")
-            if key is not None and not (type(key) is str and key):
-                raise TypeError(
-                    "idempotency_key must be a non-empty str or None")
+            if key is not None:
+                item["idempotency_key"] = _canonical_key(key)
+            items[_idx] = item
         with _lock_for_path(self.path), self._lock:
             self._adopt_external_locked()
             # 1. Validate fencing for EVERY item before ANY durability.
@@ -625,7 +825,6 @@ class DeterministicJournal:
                 key = item.get("idempotency_key")
                 if not key:
                     continue
-                key = str(key)
                 ph = payload_hash(item["data"])
                 if key in batch_keys:
                     first_hash, first_idx = batch_keys[key]
@@ -648,7 +847,7 @@ class DeterministicJournal:
                                      committed["token_version"],
                                  "payload": committed["payload"],
                                  "chain": committed["chain"],
-                                 "data": copy.deepcopy(sanitize_finite(item["data"])),
+                                 "data": copy.deepcopy(item["data"]),
                                  "idempotency_key": key,
                                  "replayed": True}
                 batch_keys[key] = (ph, idx)
@@ -665,10 +864,10 @@ class DeterministicJournal:
                     "payload_hash": payload_hash(item["data"]),
                 }
                 if item.get("idempotency_key"):
-                    payload_obj["idempotency_key"] = str(
-                        item["idempotency_key"])
+                    payload_obj["idempotency_key"] = \
+                        item["idempotency_key"]
                 payload = json.dumps(
-                    sanitize_finite(payload_obj), sort_keys=True,
+                    payload_obj, sort_keys=True,
                     separators=(",", ":"),
                     allow_nan=False).encode("utf-8")
                 blob = encode_frame(seq, int(item["epoch"]),
@@ -684,49 +883,68 @@ class DeterministicJournal:
                         "term": int(item["term"]),
                         "token_version": int(item["token_version"]),
                         "payload": payload, "chain": prev_chain,
-                        "data": copy.deepcopy(
-                            sanitize_finite(item["data"]))}
+                        "data": copy.deepcopy(item["data"])}
                 if item.get("idempotency_key"):
-                    meta["idempotency_key"] = str(item["idempotency_key"])
+                    meta["idempotency_key"] = item["idempotency_key"]
                 plan[idx] = meta
             if blobs:
-                # A write/fsync failure mid-batch (disk full,
-                # crash) must not leave complete orphan frames
-                # the in-memory head never adopted: the next
-                # append would reuse their seq/chain and the
-                # file would fail chain verification forever.
-                # Roll the file back to its pre-batch size.
-                existed = os.path.lexists(self.path)
-                size_before = (os.path.getsize(self.path)
-                               if existed and os.path.exists(self.path)
-                               and stat.S_ISREG(
-                                   os.stat(self.path).st_mode)
-                               else 0)
-                if existed and (not os.path.exists(self.path)
-                                or not stat.S_ISREG(
-                                    os.stat(self.path).st_mode)):
-                    raise CorruptionError(
-                        "journal path is not a regular file: "
-                        f"{self.path}")
+                # Write through ONE fd pinned to the identity
+                # adopt verified (journal6a TOCTOU): reopening
+                # by path let a symlink swapped in after the
+                # adopt check redirect frames into a victim
+                # file, and creation followed a planted symlink
+                # or a swapped ancestor directory.  A write /
+                # fsync failure rolls back on the same fd, so
+                # no orphan frames outlive the in-memory head.
+                created = self._fingerprint is None
+                size_before = self._file_size
+                if created:
+                    dir_st = os.stat(os.path.dirname(
+                        os.path.abspath(self.path)))
+                    if (dir_st.st_dev, dir_st.st_ino) != \
+                            self._dir_identity:
+                        raise CorruptionError(
+                            "journal directory changed since open")
+                    try:
+                        fd, _st = self._open_regular(
+                            os.O_CREAT | os.O_EXCL | os.O_RDWR
+                            | os.O_APPEND)
+                    except FileExistsError as exc:
+                        raise CorruptionError(
+                            "journal path appeared during append") \
+                            from exc
+                else:
+                    fd, fd_st = self._open_regular(
+                        os.O_RDWR | os.O_APPEND)
+                    if (fd_st.st_dev, fd_st.st_ino) != \
+                            self._fingerprint[:2] \
+                            or fd_st.st_size != size_before:
+                        os.close(fd)
+                        raise CorruptionError(
+                            "journal path changed during append")
                 try:
-                    with open(self.path, "ab") as fh:
-                        for blob in blobs:
-                            fh.write(blob)
-                        fh.flush()
-                        os.fsync(fh.fileno())
+                    for blob in blobs:
+                        view = memoryview(blob)
+                        while view:
+                            written = os.write(fd, view)
+                            view = view[written:]
+                    os.fsync(fd)
                 except BaseException:
                     try:
-                        with open(self.path, "r+b") as fh:
-                            fh.truncate(size_before)
-                            fh.flush()
-                            os.fsync(fh.fileno())
+                        os.ftruncate(fd, size_before)
+                        os.fsync(fd)
                     except OSError:
                         pass
                     raise
+                finally:
+                    st = os.fstat(fd)
+                    os.close(fd)
                 self._file_size = size_before + sum(
                     len(b) for b in blobs)
-                self._fingerprint = self._stat_fingerprint()
-                if not existed:
+                self._tail_bytes = blobs[-1]
+                self._fingerprint = (st.st_dev, st.st_ino,
+                                     st.st_size, st.st_mtime_ns)
+                if created:
                     fsync_dir(os.path.dirname(
                         os.path.abspath(self.path)))
             for meta in plan:
@@ -742,19 +960,60 @@ class DeterministicJournal:
                 self._frames.append(frame)
                 key = meta.get("idempotency_key")
                 if key:
+                    # Deepcopy: the returned meta's data aliased
+                    # this record, so mutating the return
+                    # rewrote what the key replays (journal6a).
                     self._idempotency[key] = {
                         "payload_hash": payload_hash(meta["data"]),
                         "seq": meta["seq"],
-                        "payload": {"data": meta["data"]},
+                        "payload": {
+                            "data": copy.deepcopy(meta["data"]),
+                            "payload_hash":
+                                payload_hash(meta["data"]),
+                            "idempotency_key": key},
                     }
             self._head_chain = prev_chain
             # Resolve intra-batch replays to the frame their
-            # first occurrence committed (same seq, replayed).
+            # first occurrence committed (same seq, replayed),
+            # deepcopied so the two metas never alias.
             for idx, meta in enumerate(plan):
                 if meta is not None and "replay_of" in meta:
                     first = plan[meta["replay_of"]]
-                    plan[idx] = {**first, "replayed": True}
+                    plan[idx] = {**copy.deepcopy(first),
+                                 "replayed": True}
             return plan
+
+    def _check_disk_tail_locked(self) -> None:
+        """The fingerprint matched; prove the bytes did too.
+
+        A same-inode overwrite restoring size and mtime matched
+        the fingerprint exactly, and the next append laundered
+        the forged prefix under this handle's head (journal6a).
+        The last frame's bytes commit the whole prefix through
+        the chain, so comparing the tail suffices."""
+        if self._fingerprint is None:
+            return
+        try:
+            fd, fd_st = self._open_regular(os.O_RDONLY)
+        except (OSError, CorruptionError) as exc:
+            self._poisoned = f"journal tail unreadable: {exc}"
+            raise CorruptionError(self._poisoned) from exc
+        try:
+            ok = (fd_st.st_dev, fd_st.st_ino) == \
+                self._fingerprint[:2] \
+                and fd_st.st_size == self._file_size
+            if ok and self._tail_bytes:
+                disk_tail = os.pread(
+                    fd, len(self._tail_bytes),
+                    self._file_size - len(self._tail_bytes))
+                ok = disk_tail == self._tail_bytes
+        finally:
+            os.close(fd)
+        if not ok:
+            self._poisoned = (
+                "journal bytes diverged under a matching "
+                "fingerprint")
+            raise CorruptionError(self._poisoned)
 
     def _adopt_external_locked(self) -> None:
         """Reconcile with the file before appending.
@@ -780,11 +1039,12 @@ class DeterministicJournal:
         # invisible to the size check and the next append
         # forked onto it.
         if fingerprint == self._fingerprint:
+            self._check_disk_tail_locked()
             return
         old_head, old_chain = self.head, self._head_chain
         snapshot = (self._frames, self._head_chain,
                     self._idempotency, self._file_size,
-                    self._fingerprint)
+                    self._fingerprint, self._tail_bytes)
         self._load()  # truncates only a torn tail; raises on rot
         if self.head < old_head or (old_head and (
                 self._frames[old_head - 1]["chain"] != old_chain)):
@@ -794,7 +1054,8 @@ class DeterministicJournal:
             # the chain this handle committed (journal5a).
             diverged_head = self.head
             (self._frames, self._head_chain, self._idempotency,
-             self._file_size, self._fingerprint) = snapshot
+             self._file_size, self._fingerprint,
+             self._tail_bytes) = snapshot
             self._poisoned = (
                 f"journal head regressed/diverged externally: "
                 f"{old_head} -> {diverged_head}")
@@ -808,20 +1069,15 @@ class DeterministicJournal:
 
     def _verify_locked(self) -> bool:
         try:
-            other = DeterministicJournal.__new__(DeterministicJournal)
-            other.path = self.path
-            other._frames = []
-            other._head_chain = _ZERO_CHAIN
-            other._idempotency = {}
-            other._lock = threading.RLock()
-            other.authority = self.authority
-            # Bypass __init__ load (which truncates); do a pure
-            # verify.  lstat first: a FIFO swapped in after init
-            # blocked verify's open forever (win6c).
-            if not stat.S_ISREG(os.stat(self.path).st_mode):
-                return False
-            with open(self.path, "rb") as fh:
-                buf = fh.read()
+            # Pure verify (no truncating load).  FD-based with
+            # O_NONBLOCK: a FIFO swapped in after init blocked
+            # verify's open forever (win6c/journal6a).
+            fd, _st = self._open_regular(os.O_RDONLY)
+            try:
+                with os.fdopen(os.dup(fd), "rb") as fh:
+                    buf = fh.read()
+            finally:
+                os.close(fd)
             offset = 0
             prev = _ZERO_CHAIN
             expect_seq = 1
