@@ -215,6 +215,23 @@ def _broker_rows(raw):
 
 
 
+def _aware_utc(value):
+    """Aware UTC datetime, or None for junk/NaT/evil-tzinfo
+    stamps (data5b audit: a tzinfo whose utcoffset raises
+    crashed bars_range/ticks_range raw).  Naive reads as UTC
+    (the frame convention)."""
+    if not isinstance(value, datetime):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001 - degenerate stamp absent
+        return None
+
+
 def _connected(info) -> bool:
     """Terminal connected flag: exactly True (or the C int 1).
     A truthy string "false" read connected and let connect /
@@ -733,10 +750,20 @@ class MT5Feed:
                 or any(c.isspace() or ord(c) < 32
                        for c in requested):
             return False, f"invalid symbol {requested!r}"
-        try:
-            selected = mt5.symbol_select(requested, True) is True
-        except Exception as exc:  # noqa: BLE001 - named refusal
-            return False, f"symbol_select({requested}) raised: {exc}"
+        if not self.cfg.symbol_explicit \
+                and not _gold_symbol_name(requested):
+            # A non-explicit foreign symbol that merely exists
+            # on the terminal (EURUSD) became the gold feed
+            # (data5b audit): only an explicit override may
+            # name a non-gold series.  Fall through to gold
+            # auto-detect below.
+            selected = False
+        else:
+            try:
+                selected = mt5.symbol_select(requested, True) is True
+            except Exception as exc:  # noqa: BLE001 - named refusal
+                return False, \
+                    f"symbol_select({requested}) raised: {exc}"
         if selected:
             return True, "MT5 connected"
         if self.cfg.symbol_explicit:
@@ -822,9 +849,14 @@ class MT5Feed:
             bid = _fin(_attr(tick, "bid"))
             ask = _fin(_attr(tick, "ask"))
             raw_time = _fin(_attr(tick, "time"))
+            _cal_symbol = _attr(tick, "symbol")
             if tick is not None and raw_time is not None \
                     and bid is not None and ask is not None \
-                    and bid > 0 and ask >= bid:
+                    and bid >= _MIN_PRICE and ask > bid \
+                    and ask <= _MAX_PRICE \
+                    and not _spread_degenerate(bid, ask) \
+                    and (_cal_symbol is None
+                         or _cal_symbol == self.cfg.symbol):
                 raw = raw_time - time.time()
                 # A stale tick (weekend / dead feed) makes raw =
                 # offset - tick_age: calibrating from it shifts
@@ -1026,7 +1058,7 @@ class MT5Feed:
             stamps = stamps - pd.Timedelta(seconds=self._utc_offset_seconds)
         return df.assign(_ts=stamps).set_index("_ts").sort_index()
 
-    def _frame(self, rates) -> pd.DataFrame:
+    def _frame(self, rates, expected_symbol=None) -> pd.DataFrame:
         """MT5 rates array -> OHLC frame (UTC index).
 
         ``volume`` is MT5 ``tick_volume`` (the old bots' convention);
@@ -1051,6 +1083,17 @@ class MT5Feed:
             raise MT5Unavailable(
                 "MT5 rates missing time/OHLC columns: "
                 f"{sorted(map(str, df.columns))}")
+        if expected_symbol is not None and "symbol" in df.columns:
+            # Foreign rows are absent, never relabeled as the
+            # requested symbol (data5b audit; ticks_range
+            # already enforced this, bars did not).  An
+            # all-foreign reply is loud, not an empty window.
+            _mine = df["symbol"] == expected_symbol
+            if len(df) and not bool(_mine.any()):
+                raise MT5Unavailable(
+                    f"MT5 rates all foreign-symbol rows "
+                    f"(requested {expected_symbol})")
+            df = df[_mine]
         if "tick_volume" in df.columns:
             df = df.drop(columns=["volume"], errors="ignore") \
                 .rename(columns={"tick_volume": "volume"})
@@ -1225,6 +1268,8 @@ class MT5Feed:
         healthy (feed4a audit)."""
         if frame is None or len(frame) == 0:
             return "no bars"
+        if not frame.index.is_monotonic_increasing:
+            return "bar stamps out of order"
         latest = frame.index[-1].to_pydatetime()
         age = now - latest
         if age > self._freshness_allowance(tf, now):
@@ -1243,6 +1288,17 @@ class MT5Feed:
                             f"is not {tf} ({period:.0f}s)")
                 if bool((diffs < period - 1.0).any()):
                     return f"sub-{tf} bar spacing (off-grid)"
+                # Splice gap (data5b audit): ancient bars
+                # welded to recent ones (median spacing still
+                # exact) warmed healthy with a month-long
+                # hole in the zone book.  Bound mirrors the
+                # web-terminal gap check: a week / four bar
+                # durations (weekend+holiday closures stay
+                # well inside it).
+                if float(diffs.max()) > max(7 * 86400.0,
+                                            4.0 * period):
+                    return (f"gap {float(diffs.max()):.0f}s in "
+                            f"{tf} series (spliced history)")
         return None
 
     def _note_tf_ok(self, tf: str, frame) -> None:
@@ -1317,7 +1373,7 @@ class MT5Feed:
                         "requested %d — short history, zone book "
                         "will be thinner than 3 years",
                         symbol, tf, len(rates), count)
-                frame = self._frame(rates)
+                frame = self._frame(rates, expected_symbol=symbol)
                 # Over-return cap: count=5 returning 1000 bars
                 # served all 1000; latest `count` clean bars
                 # is the deal (cap after cleaning so corrupt/
@@ -1387,19 +1443,12 @@ class MT5Feed:
         if not isinstance(symbol, str) or not symbol.strip() \
                 or any(c.isspace() or ord(c) < 32 for c in symbol):
             raise MT5Unavailable(f"invalid symbol {symbol!r}")
-        if not isinstance(start, datetime) \
-                or not isinstance(end, datetime) \
-                or pd.isna(start) or pd.isna(end):
+        start, end = _aware_utc(start), _aware_utc(end)
+        if start is None or end is None:
             return pd.DataFrame(
                 columns=["open", "high", "low", "close", "volume",
                          "real_volume", "spread"],
                 index=pd.DatetimeIndex([], tz="UTC"))
-        # Mixed tz start/end TypeError'd the compare; naive
-        # reads as UTC (the frame convention).
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
         if end <= start:
             # An inverted window is an empty window, never a
             # terminal call with garbage datetimes.
@@ -1467,7 +1516,7 @@ class MT5Feed:
             raise MT5Unavailable(
                 f"copy_rates_range({symbol} {tf}) over-return: "
                 f"{len(rates)} bars > {_MAX_RANGE_BARS} cap")
-        frame = self._frame(rates)
+        frame = self._frame(rates, expected_symbol=symbol)
         # The naive-datetime retry is read by the terminal in
         # SERVER time: without a window filter it leaks bars from
         # outside [start, end) into export chunks / backfills
@@ -1517,6 +1566,13 @@ class MT5Feed:
         if info is None:
             raise MT5Unavailable(
                 f"symbol_info({symbol}) returned nothing")
+        _info_name = _attr(info, "name")
+        if _info_name is not None and _info_name != symbol:
+            # Another symbol's point/digits converting this
+            # symbol's spread (data5b audit).
+            raise MT5Unavailable(
+                f"symbol_info({symbol}) foreign identity: "
+                f"{_info_name!r}")
         # inf/NaN point or junk digits poisoned the export
         # manifest's spread conversion silently.
         point = _fin(_attr(info, "point"))
@@ -2112,6 +2168,21 @@ class MT5Feed:
                         frame = frame.sort_index()
                         frame = frame[
                             ~frame.index.duplicated(keep="last")]
+                        # Interior hole (data5b audit): first
+                        # and last chunks present with a month
+                        # missing between them passed the
+                        # endpoint checks and read healthy.
+                        if backfill_error is None \
+                                and len(frame) > 2:
+                            _gaps = frame.index.to_series() \
+                                .diff().dt.total_seconds()
+                            if float(_gaps.max()) > max(
+                                    7 * 86400.0,
+                                    4.0 * period.total_seconds()):
+                                backfill_error = (
+                                    "gap backfill partial; "
+                                    "interior hole in bars "
+                                    "since cursor")
                 except Exception:  # noqa: BLE001 - loud, not fatal
                     _log.warning(
                         "MT5 %s gap backfill failed; bars since "
@@ -2218,12 +2289,20 @@ class MT5Feed:
             now = datetime.now(timezone.utc)
             for tf in sorted(last_ok):
                 stamp = _fin(last_ok[tf])
-                if stamp is None or now_mono - stamp > 7 * 86400.0:
+                # A future monotonic stamp read fresh for its
+                # whole lead time (data5b audit).
+                if stamp is None or stamp > now_mono + 60.0 \
+                        or now_mono - stamp > 7 * 86400.0:
                     return {"ok": False,
                             "reason": f"{tf} last successful "
                                       "fetch is stale"}
                 last_bar = getattr(self, "_tf_last_bar", {}) \
                     .get(tf)
+                if last_bar is None:
+                    # Success stamp with no bar evidence is
+                    # not health (data5b audit).
+                    return {"ok": False,
+                            "reason": f"{tf} no bar evidence"}
                 if last_bar is not None:
                     try:
                         bar_dt = pd.Timestamp(last_bar) \
@@ -2235,8 +2314,9 @@ class MT5Feed:
                     if bar_dt.tzinfo is None:
                         bar_dt = bar_dt.replace(
                             tzinfo=timezone.utc)
-                    if now - bar_dt > self._freshness_allowance(
-                            tf, now):
+                    if bar_dt > now + timedelta(seconds=60) \
+                            or now - bar_dt > \
+                            self._freshness_allowance(tf, now):
                         return {"ok": False,
                                 "reason": f"{tf} latest bar "
                                           f"stale: {last_bar}"}
@@ -2272,12 +2352,26 @@ class MT5Feed:
                 "MT5 invalid tick ignored: bid=%r ask=%r",
                 _attr(t, "bid"), _attr(t, "ask"))
             return None
+        # Foreign-symbol print (data5b audit): a tick carrying
+        # another symbol's name was relabeled as this feed's
+        # symbol and managed positions on a foreign price.
+        _tick_symbol = _attr(t, "symbol")
+        if _tick_symbol is not None \
+                and _tick_symbol != self.cfg.symbol:
+            self._tick_warn(
+                "foreign",
+                "MT5 foreign tick ignored: %r != %r",
+                _tick_symbol, self.cfg.symbol)
+            return None
         # Invalid quote (zero / inverted / non-finite): not a tick.
         # Management on a negative spread or zero mid is trading
         # on air; the pump idles until a real quote prints.
         # inf passes bid>0 and NaN-only checks (feed lane
-        # 2026-12-12) — finiteness is the real gate.
-        if not (bid >= _MIN_PRICE and ask >= bid
+        # 2026-12-12) — finiteness is the real gate.  Locked
+        # bid==ask (data5b audit) is a degenerate spread: zero
+        # friction passes every spread gate and orders on a
+        # quote that cannot fill.
+        if not (bid >= _MIN_PRICE and ask > bid
                 and ask <= _MAX_PRICE
                 and not _spread_degenerate(bid, ask)):
             self._tick_warn(
@@ -2377,14 +2471,9 @@ class MT5Feed:
         mt5 = self._lib()
         empty = pd.DataFrame(
             columns=["time", "bid", "ask", "volume", "flags"])
-        if not isinstance(start, datetime) \
-                or not isinstance(end, datetime) \
-                or pd.isna(start) or pd.isna(end):
+        start, end = _aware_utc(start), _aware_utc(end)
+        if start is None or end is None:
             return empty
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
         if end <= start:
             return empty
         if (end - start).total_seconds() > _MAX_TICKS_RANGE_S:
@@ -2497,6 +2586,13 @@ class MT5Feed:
         if info is None:
             return False, ("symbol_info returned None (market closed "
                             "or symbol unavailable)")
+        _info_name = _attr(info, "name")
+        if _info_name is not None \
+                and _info_name != self.cfg.symbol:
+            # A foreign symbol's FULL trade mode opened this
+            # feed's order gate (data5b audit).
+            return False, (f"symbol_info foreign identity: "
+                           f"{_info_name!r} != {self.cfg.symbol!r}")
         mode = _exact_int(_attr(info, "trade_mode"))
         if mode is None:
             return False, "symbol_info trade_mode unreadable — refusing"
@@ -2525,9 +2621,15 @@ class MT5Feed:
         if vol is None or px is None or vol <= 0 or px <= 0:
             return None
         mt5 = self._lib()
+        # Canonical order-type consts only (BUY=0, SELL=1): a
+        # junk const priced a different order type's margin
+        # under this direction's name (data5b audit).
+        order_type = _exact_int(_attr(
+            mt5, "ORDER_TYPE_BUY" if direction > 0
+            else "ORDER_TYPE_SELL"))
+        if order_type != (0 if direction > 0 else 1):
+            return None
         try:
-            order_type = mt5.ORDER_TYPE_BUY if direction > 0 \
-                else mt5.ORDER_TYPE_SELL
             margin = mt5.order_calc_margin(order_type, self.cfg.symbol,
                                            vol, px)
         except Exception:
@@ -2555,7 +2657,11 @@ class MT5Feed:
                           ("margin", "margin"),
                           ("free_margin", "margin_free")):
             v = _fin(_attr(info, attr))
-            if v is None:
+            if v is None or (key == "margin" and v < 0):
+                # Used margin cannot be negative (balance/
+                # equity/free margin legitimately can in a
+                # margin call); a negative margin is corrupt
+                # account state served into sizing (data5b).
                 raise MT5Unavailable(
                     f"account_info corrupt {attr}: "
                     f"{_attr(info, attr)!r}")
@@ -2612,10 +2718,15 @@ class MT5Feed:
             if ticket is None or ticket <= 0 or ptype not in (0, 1) \
                     or volume is None or not 0 < volume <= _MAX_VOLUME \
                     or entry is None or not 0 < entry <= _MAX_PRICE \
-                    or not isinstance(sym, str) or not sym:
+                    or not isinstance(sym, str) or not sym \
+                    or (symbol is not None and sym != symbol):
+                # A foreign row in a symbol-scoped read is
+                # loud (data5b audit): managing it as this
+                # symbol's position is unmanaged money.
                 raise MT5Unavailable(
                     f"positions_get corrupt row: ticket={ticket!r} "
-                    f"type={ptype!r} volume={volume!r}")
+                    f"type={ptype!r} volume={volume!r} "
+                    f"symbol={sym!r}")
             def _level(name, p=p, ticket=ticket):
                 v = _fin(_attr(p, name, 0))
                 if v is None or v < 0 or v > _MAX_PRICE:
@@ -2668,16 +2779,34 @@ class MT5Feed:
         agrees (dayroll lane 2026-12-13).  H2/M3 are derived
         engine frames on UTC alignment and keep UTC floors.
         """
+        # Only a real datetime / datetime string is a tick
+        # stamp (data5b audit): a numeric epoch read as
+        # nanoseconds landed in 1970 and a date-only string
+        # guessed midnight.
+        if isinstance(tick_time, bool) or not isinstance(
+                tick_time, (datetime, str)) \
+                or (isinstance(tick_time, str)
+                    and ":" not in tick_time):
+            raise ValueError(
+                f"closed_bar_close junk tick_time {tick_time!r}")
         try:
             ts = pd.Timestamp(tick_time)
+            if pd.isna(ts) or not 2000 <= ts.year <= 2100:
+                raise ValueError("degenerate stamp")
+            # Evil tzinfo must surface as the named ValueError,
+            # never a raw crash from inside the calendar math.
+            _aware = _aware_utc(ts.to_pydatetime())
+            if _aware is None:
+                raise ValueError("degenerate stamp")
+            ts = pd.Timestamp(_aware)
+        except ValueError:
+            raise
         except Exception as exc:
             raise ValueError(
                 f"closed_bar_close junk tick_time {tick_time!r}"
             ) from exc
-        if pd.isna(ts):
-            raise ValueError("closed_bar_close NaT tick_time")
         if tf in ("H4", "D1", "W1", "MN1"):
-            from datetime import datetime, time, timedelta, timezone
+            from datetime import time as _time_cls
             from zoneinfo import ZoneInfo
             ny_tz = ZoneInfo("America/New_York")
             aware = ts.to_pydatetime()
@@ -2698,12 +2827,12 @@ class MT5Feed:
                     raise ValueError(
                         "closed_bar_close D1 degenerate clock")
                 session_day = last.astimezone(ny_tz).date()
-                close = datetime.combine(session_day, time(17, 0),
+                close = datetime.combine(session_day, _time_cls(17, 0),
                                          tzinfo=ny_tz)
             elif tf == "W1":
                 sunday = ny.date() - timedelta(
                     days=(ny.weekday() + 1) % 7)
-                close = datetime.combine(sunday, time(17, 0),
+                close = datetime.combine(sunday, _time_cls(17, 0),
                                          tzinfo=ny_tz)
                 if close > ny:
                     close -= timedelta(days=7)
@@ -2711,11 +2840,11 @@ class MT5Feed:
                 import calendar as _cal
                 last_day = _cal.monthrange(ny.year, ny.month)[1]
                 close = datetime.combine(
-                    ny.date().replace(day=last_day), time(17, 0),
+                    ny.date().replace(day=last_day), _time_cls(17, 0),
                     tzinfo=ny_tz)
                 if close > ny:
                     prev = ny.date().replace(day=1) - timedelta(days=1)
-                    close = datetime.combine(prev, time(17, 0),
+                    close = datetime.combine(prev, _time_cls(17, 0),
                                              tzinfo=ny_tz)
             return pd.Timestamp(close.astimezone(timezone.utc))
         if not isinstance(tf, str) or tf not in TF_MINUTES:
@@ -2750,7 +2879,9 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
         return False
     # Future stamp (data4b audit): one 2099 print delivered,
     # then every real tick read out-of-order and the pump was
-    # blind forever.  Same 60s skew bound as tick().
+    # blind forever.  Same 60s skew bound as tick(): broker
+    # clock residual after offset calibration is real, and a
+    # tighter bound blinds the pump on an honest stream.
     try:
         stamp = ts.timestamp() if isinstance(ts, datetime) \
             else _fin(ts)
@@ -2763,8 +2894,9 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
             or stamp < now_s - _MAX_TICK_AGE_S:
         return False
     bid, ask = _fin(tick.get("bid")), _fin(tick.get("ask"))
+    # Locked bid==ask is a degenerate spread (data5b audit).
     if bid is None or ask is None or bid < _MIN_PRICE \
-            or ask < bid or ask > _MAX_PRICE \
+            or ask <= bid or ask > _MAX_PRICE \
             or _spread_degenerate(bid, ask):
         return False
     if "mid" in tick and tick["mid"] is not None:

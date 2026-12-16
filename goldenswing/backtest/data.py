@@ -57,8 +57,8 @@ def _strict_numeric(series: pd.Series) -> pd.Series:
         return pd.Series(np.nan, index=series.index, dtype=float)
 
     def _one(v):
-        if isinstance(v, (bool, np.bool_, str, complex,
-                          np.complexfloating)) or v is None:
+        if isinstance(v, (bool, np.bool_, str, bytes, bytearray,
+                          complex, np.complexfloating)) or v is None:
             return np.nan
         try:
             return float(v)
@@ -91,11 +91,64 @@ def _strict_times(index) -> pd.DatetimeIndex:
                        utc=True, errors="coerce", format="mixed"))
 
 
+def _drop_divergent_dupes(out: pd.DataFrame) -> pd.DataFrame:
+    """Duplicate stamps: identical prints dedupe (keep last); a
+    stamp with two different sound OHLC prints is corrupt tape —
+    neither print is trustworthy, so the stamp is absent rather
+    than keep-last letting a corrupt print overwrite the real
+    bar. A corrupt (non-finite) print beside a sound one is
+    simply absent; the sound print stands."""
+    if not out.index.duplicated().any():
+        return out
+    ohlc = out[OHLCV[:4]].to_numpy(dtype=float)
+    finite = np.isfinite(ohlc).all(axis=1)
+    divergent = set()
+    for ts in out.index[out.index.duplicated(keep=False)].unique():
+        rows = ohlc[(out.index == ts) & finite]
+        if len({tuple(r) for r in rows}) > 1:
+            divergent.add(ts)
+    if divergent:
+        out = out[~out.index.isin(divergent)]
+        finite = np.isfinite(
+            out[OHLCV[:4]].to_numpy(dtype=float)).all(axis=1)
+    # Prefer the sound print when a corrupt one shares its stamp.
+    out = out.assign(_finite=finite).sort_values(
+        "_finite", kind="stable")
+    out = out[~out.index.duplicated(keep="last")]
+    return out.drop(columns=["_finite"]).sort_index()
+
+
+def _h1_spacing(df: pd.DataFrame) -> bool:
+    """True iff bar spacing proves H1: no sub-hour prints and
+    (with enough bars to judge) a median step of one hour. An
+    M1/D1 frame in an H1 cache/fetch is a granularity mismatch
+    served as requested, never H1 history."""
+    if len(df) < 2:
+        return False
+    diffs = df.index.to_series().diff().dropna().dt.total_seconds()
+    if (diffs < 0.9 * 3600).any():
+        return False
+    return len(df) < 10 or bool(diffs.median() <= 1.5 * 3600)
+
+
+def _write_cache(df: pd.DataFrame, cache_path: Path) -> None:
+    """Cache write that never follows a planted symlink: the
+    fetched bars are still returned by the caller, but a
+    symlinked cache path must not redirect the write onto an
+    unrelated file (e.g. the vendored feed)."""
+    if cache_path.is_symlink():
+        logger.warning("refusing to write cache through symlink %s",
+                       cache_path)
+        return
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(cache_path)
+
+
 def clean_bars(df) -> pd.DataFrame:
     """One loader gate for every bar source in this module family.
 
     Corrupt bar = absent: non-datetime/NaT stamps dropped, sorted,
-    deduplicated (keep last), OHLC numeric and geometrically
+    deduplicated (divergent prints absent), OHLC numeric and geometrically
     possible (``sound_bars``), volume invalid -> 0.0 (unmeasured,
     never a reason to lose a sound price bar, never inf/negative).
     Missing OHLC columns or a non-frame read is an absent frame,
@@ -113,10 +166,15 @@ def clean_bars(df) -> pd.DataFrame:
     out = pd.DataFrame({c: df[cols[c]] for c in OHLCV[:4]})
     out["volume"] = df[cols["volume"]] if "volume" in cols else 0.0
     out.index = _strict_times(df.index)
-    out = out[out.index.notna()].sort_index()
-    out = out[~out.index.duplicated(keep="last")]
+    # Per-bar clock band: one 2200/1970 print is absent, it does
+    # not nuke the whole frame (sound_bars rejects the frame
+    # wholesale when any stamp is out of band).
+    out = out[out.index.notna()
+              & (out.index >= pd.Timestamp("2000-01-01", tz="UTC"))
+              & (out.index <= _TIME_CEIL)].sort_index()
     for c in OHLCV:
         out[c] = _strict_numeric(out[c])
+    out = _drop_divergent_dupes(out)
     vol = out["volume"]
     out["volume"] = vol.where(vol.map(
         lambda v: pd.notna(v) and abs(v) != float("inf") and v >= 0), 0.0)
@@ -130,7 +188,7 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     duplicated, inf/negative/inverted bars and all — while the fetch
     path only dropped NaNs.  Corrupt bar = absent (finite positive
     OHLC, body inside [low, high]); duplicate stamps keep the last
-    read; the clock is UTC, sorted.  Clean frames pass through with
+    read (divergent prints absent); the clock is UTC, sorted.  Clean frames pass through with
     identical values.  Raises ValueError when the shape is unusable
     so callers fall back instead of simulating on junk."""
     cols = ["open", "high", "low", "close"]
@@ -157,7 +215,7 @@ def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
         out["volume"] = np.where(
             np.isfinite(vol) & (vol >= 0) & (vol <= _MAX_VOLUME),
             vol, np.nan)
-    out = out[~out.index.duplicated(keep="last")].sort_index()
+    out = _drop_divergent_dupes(out.sort_index())
     keep = cols + (["volume"] if "volume" in out.columns else [])
     return out[keep]
 
@@ -170,6 +228,10 @@ def _load_oanda_h1() -> pd.DataFrame:
     df = df.drop(columns=["ts"])
     df.columns = [str(c).lower() for c in df.columns]
     df = clean_bars(df)
+    if not _h1_spacing(df):
+        raise RuntimeError(
+            "vendored OANDA feed is not H1-spaced — refusing to "
+            "serve a granularity mismatch as H1")
     df.attrs["feed"] = "oanda_vendored"
     return df
 
@@ -186,10 +248,10 @@ def fetch_gold_h1(cache_path: Path = DEFAULT_CACHE) -> pd.DataFrame:
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = raw.columns.get_level_values(0)
     df = clean_bars(raw.rename(columns=str.lower))
-    if not len(df):
-        raise RuntimeError("yfinance returned no sound GC=F bars")
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(cache_path)
+    if not len(df) or not _h1_spacing(df):
+        raise RuntimeError(
+            "yfinance returned no sound H1-spaced GC=F bars")
+    _write_cache(df, Path(cache_path))
     return df
 
 
@@ -207,7 +269,9 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
     "oanda_vendored") so a caller can tell spot bars from
     futures bars.  The OANDA data is never written into the GCF
     cache path."""
-    if cache_path.exists() and not refresh:
+    cache_path = Path(cache_path)
+    if cache_path.exists() and not cache_path.is_symlink() \
+            and not refresh:
         # A corrupt/wrong-shaped cache is not data: clean_bars
         # drops corrupt bars and an absent-shaped cache falls
         # through to fetch/fallback instead of being served.
@@ -216,7 +280,7 @@ def load_gold_h1(cache_path: Path = DEFAULT_CACHE,
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("GC=F cache unusable (%s); refetching", exc)
             df = pd.DataFrame(columns=OHLCV)
-        if len(df) > 1000:
+        if len(df) > 1000 and _h1_spacing(df):
             df.attrs["feed"] = "gcf_cache"
             return df
     try:
@@ -253,10 +317,9 @@ def fetch_series_h1(symbol: str, cache_path: Path) -> pd.DataFrame | None:
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
         df = clean_bars(raw.rename(columns=str.lower))
-        if len(df) == 0:
+        if len(df) == 0 or not _h1_spacing(df):
             return None
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(cache_path)
+        _write_cache(df, Path(cache_path))
         return df
     except (ValueError, TypeError, OverflowError, ImportError,
             OSError):
@@ -274,7 +337,9 @@ def load_peer_h1(name: str, refresh: bool = False) -> pd.DataFrame | None:
     if symbol is None:
         return None  # unknown peer is unavailable data, not a crash
     cache_path = REPO_ROOT / "data" / f"{name.upper()}_H1_2y.csv"
-    if cache_path.exists() and not refresh:
+    cache_path = Path(cache_path)
+    if cache_path.exists() and not cache_path.is_symlink() \
+            and not refresh:
         try:
             df = clean_bars(pd.read_csv(cache_path, index_col=0))
             if len(df) > 100:

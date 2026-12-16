@@ -134,9 +134,18 @@ class FeedConfig:
         _sym = self.symbol.strip() \
             if isinstance(self.symbol, str) else ""
         self.symbol = _sym or "GC=F"
-        _int = self.interval.strip() \
+        # PollingFeed is the H1 feed (data5b audit): a 5m/junk
+        # interval silently served a different clock under
+        # the H1 name.  "60m" is yfinance's H1 alias.
+        _int = self.interval.strip().lower() \
             if isinstance(self.interval, str) else ""
-        self.interval = _int or "1h"
+        if _int == "60m":
+            _int = "1h"
+        if _int != "1h":
+            _log.warning("FeedConfig interval=%r invalid — "
+                         "'1h' stands", self.interval)
+            _int = "1h"
+        self.interval = _int
         _num("poll_seconds", 300.0, 0.0, 86400.0,
              lo_exclusive=True)
         if isinstance(self.recent_days, bool) \
@@ -267,10 +276,29 @@ def fetch_recent(symbol: str, days: int = 5,
     if not isinstance(symbol, str) or not symbol.strip() \
             or not isinstance(interval, str) or not interval.strip():
         raise ValueError("invalid fetch symbol/interval")
+    symbol = symbol.strip()
     import yfinance as yf
 
     raw = yf.download(symbol, period=f"{days}d", interval=interval,
                       auto_adjust=False, progress=False, threads=False)
+    # Foreign-ticker identity (data5b audit): yfinance's
+    # MultiIndex columns carry the ticker level, and
+    # normalize_bars dropped it — EURUSD bars were served as
+    # the requested GC=F series.  A present ticker level must
+    # name exactly the requested symbol.
+    if isinstance(raw, pd.DataFrame) \
+            and isinstance(raw.columns, pd.MultiIndex):
+        _price_names = {"open", "high", "low", "close",
+                        "volume", "adj close"}
+        for _lvl in range(raw.columns.nlevels):
+            _vals = {str(v) for v in
+                     raw.columns.get_level_values(_lvl)}
+            if _vals and not ({v.lower() for v in _vals}
+                              & _price_names) \
+                    and _vals != {symbol}:
+                raise ValueError(
+                    f"yfinance ticker mismatch: requested "
+                    f"{symbol}, payload {sorted(_vals)}")
     return normalize_bars(raw)
 
 
@@ -332,6 +360,13 @@ class PollingFeed:
         self._last_bar_time: pd.Timestamp | None = None
         self._last_error: str | None = None
 
+    @staticmethod
+    def _interval() -> str:
+        # The H1 clock, re-asserted at use: a mutated
+        # cfg.interval="5m" served a different clock under
+        # the H1 name (data5b audit).
+        return "1h"
+
     # ------------------------------------------------------------ iface
     @property
     def poll_interval(self) -> float:
@@ -360,7 +395,7 @@ class PollingFeed:
         try:
             recent = drop_forming_bar(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
-                             self.cfg.interval))
+                             self._interval()))
             df = pd.concat([history, recent])
             df = df[~df.index.duplicated(keep="last")].sort_index()
             if len(recent) == 0:
@@ -385,7 +420,7 @@ class PollingFeed:
         try:
             recent = drop_forming_bar(
                 fetch_recent(self.cfg.symbol, self.cfg.recent_days,
-                             self.cfg.interval))
+                             self._interval()))
         except Exception as exc:
             self._note_failure(str(exc))
             return _empty_bars()
@@ -454,10 +489,12 @@ class PollingFeed:
         if isinstance(df, pd.DataFrame) and len(df) \
                 and isinstance(df.index, pd.DatetimeIndex):
             ts = _since_or_none(df.index[-1])
+            # Mutated junk _last_bar_time crashed the compare
+            # into the loop (data5b audit).
+            prev = _since_or_none(self._last_bar_time)
             if ts is not None \
                     and ts <= pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW \
-                    and (self._last_bar_time is None
-                         or ts > self._last_bar_time):
+                    and (prev is None or ts > prev):
                 self._last_bar_time = ts
 
     def _note_failure(self, error: str) -> None:
@@ -529,6 +566,11 @@ class ReplayFeed:
     def poll_status(self) -> dict:
         if self._cursor_error:
             return {"ok": False, "reason": self._cursor_error,
+                    "exhausted": self.exhausted}
+        if len(self._df) == 0:
+            # An empty/corrupt rehearsal frame read healthy
+            # forever (data5b audit): no bars is not a feed.
+            return {"ok": False, "reason": "no bars in replay frame",
                     "exhausted": self.exhausted}
         return {"ok": True, "reason": None,
                 "exhausted": self.exhausted}

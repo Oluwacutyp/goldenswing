@@ -360,7 +360,12 @@ class TickLogger:
             return None
         row = dict(zip(cols, fields))
         if "symbol" in row and self.symbol \
-                and row["symbol"] not in ("", self.symbol):
+                and row["symbol"] != self.symbol:
+            # An explicit empty label in a current-shape file
+            # is an unattributable series (data5b audit): it
+            # seeded the tail and the next append was judged
+            # against a foreign print.  Legacy files have no
+            # symbol column and are unaffected.
             return None
         key = _tick_ts_key(None, row.get("time", ""))
         if key is None or key.strftime("%Y%m%d") != day \
@@ -473,14 +478,17 @@ class TickLogger:
             # ask-bid was warehoused verbatim.
             spread = ask - bid
             tick_symbol = tick.get("symbol")
-            if tick_symbol is not None and tick_symbol != "" \
+            if tick_symbol is not None \
                     and not isinstance(tick_symbol, str):
                 # False/0 bypassed the foreign check (falsy)
                 # and mixed an unlabeled series into the file.
                 self.dropped_foreign += 1
                 return False
-            if self.symbol and tick_symbol \
+            if self.symbol and "symbol" in tick \
                     and tick_symbol != self.symbol:
+                # An explicit empty label is unattributable
+                # (data5b audit), distinct from a missing
+                # symbol field on a generic tick dict.
                 self.dropped_foreign += 1
                 return False
             self._open_day(day)
@@ -915,7 +923,22 @@ def export_tick_history(feed, start: datetime, end: datetime,
             f"export_tick_history out_path must be a path, "
             f"got {out_path!r}")
     out_path = Path(out_path)
+    if out_path.is_dir():
+        raise ValueError(
+            f"export_tick_history out_path is a directory: "
+            f"{out_path}")
+    absolute = out_path if out_path.is_absolute() \
+        else Path.cwd() / out_path
+    if out_path.is_symlink() or any(
+            p.is_symlink() for p in absolute.parents):
+        raise ValueError(
+            f"export_tick_history path {out_path} is under a "
+            "symlink; refusing to write through it")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.parent.is_symlink():
+        raise ValueError(
+            f"export_tick_history path {out_path} is under a "
+            "symlink; refusing to write through it")
     df = feed.ticks_range(start_utc, end_utc)
     try:
         symbol = getattr(getattr(feed, "cfg", None), "symbol", "") \
@@ -928,11 +951,31 @@ def export_tick_history(feed, start: datetime, end: datetime,
                                 errors="coerce")
         norm = norm[(stamps >= pd.Timestamp(start_utc))
                     & (stamps < pd.Timestamp(end_utc))]
-    if not len(norm) and out_path.exists() \
-            and out_path.stat().st_size > 0:
-        return out_path, 0  # prior export preserved, never wiped
-    # Atomic: a failed export never truncates the prior file.
-    tmp = out_path.with_suffix(out_path.suffix + f".{os.getpid()}.tmp")
-    norm.to_csv(tmp, index=False)
-    os.replace(tmp, out_path)
+    if not len(norm):
+        if out_path.exists() and out_path.stat().st_size > 0:
+            return out_path, 0  # prior preserved, never wiped
+        raise ValueError(
+            "export_tick_history found no ticks in window — "
+            "empty export refused")
+    # Atomic via mkstemp: a predictable tmp name could be a
+    # planted symlink written through; a failed export never
+    # truncates the prior file.
+    import tempfile
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent), prefix=out_path.name + ".",
+        suffix=".tmp")
+    os.close(fd)
+    try:
+        norm.to_csv(tmp_name, index=False)
+        if out_path.is_symlink():
+            raise ValueError(
+                f"export_tick_history path {out_path} became "
+                "a symlink; refusing to write through it")
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return out_path, len(norm)

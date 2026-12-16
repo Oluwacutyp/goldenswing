@@ -139,12 +139,16 @@ def validate_assumptions(assumptions) -> None:
             f"{type(assumptions).__name__}")
     for name in ("spread_usd", "slippage_usd"):
         v = finite_number(getattr(assumptions, name, None))
-        if v is None or v < 0:
+        if v is None or not 0 <= v <= 1e7:
             raise ValueError(
                 f"{name} must be finite and >= 0, got "
                 f"{getattr(assumptions, name, None)!r}")
     if not isinstance(assumptions.provenance, str) \
-            or not assumptions.provenance:
+            or not assumptions.provenance.strip() \
+            or len(assumptions.provenance) > 200 \
+            or any(not ch.isprintable()
+                   or ch in "\u2028\u2029"
+                   for ch in assumptions.provenance):
         raise ValueError("provenance must be a non-empty string")
 
 
@@ -225,9 +229,17 @@ def validate_trade_sample(sample) -> None:
     if not isinstance(sample, TradeSample):
         raise ValueError(  # noqa: TRY004 - domain validation
             f"expected TradeSample, got {type(sample).__name__}")
-    if not isinstance(sample.sample_id, str) or not sample.sample_id:
-        raise ValueError("sample_id must be a non-empty string")
-    if not isinstance(sample.playbook, str) or not sample.playbook:
+    if not isinstance(sample.sample_id, str) \
+            or not sample.sample_id.strip() \
+            or len(sample.sample_id) > 500 \
+            or any(not ch.isprintable() or ch in "\u2028\u2029"
+                   for ch in sample.sample_id):
+        raise ValueError("sample_id must be a clean string")
+    if not isinstance(sample.playbook, str) \
+            or not sample.playbook.strip() \
+            or len(sample.playbook) > 200 \
+            or any(not ch.isprintable() or ch in "\u2028\u2029"
+                   for ch in sample.playbook):
         raise ValueError(
             f"sample {sample.sample_id}: playbook must be a string")
     direction = exact_int(sample.direction)
@@ -247,17 +259,24 @@ def validate_trade_sample(sample) -> None:
         raise ValueError(
             f"sample {sample.sample_id}: outcome before decision "
             f"({sample.outcome_ts} < {sample.decision_ts})")
-    if finite_number(sample.r_gross) is None:
+    # 1970/9999 clocks are epoch/fabrication artifacts, never a
+    # measured decision (the bar loaders' clock band).
+    if not 1980 <= sample.decision_ts.year <= 2100 \
+            or not 1980 <= sample.outcome_ts.year <= 2100:
+        raise ValueError(
+            f"sample {sample.sample_id}: timestamps out of band")
+    r_gross = finite_number(sample.r_gross)
+    if r_gross is None or abs(r_gross) > 1e6:
         raise ValueError(
             f"sample {sample.sample_id}: r_gross not finite exact")
     risk = finite_number(sample.risk_usd)
-    if risk is None or risk <= 0:
+    if risk is None or not 0 < risk <= 1e7:
         raise ValueError(
             f"sample {sample.sample_id}: risk_usd must be > 0 to "
             f"charge friction, got {sample.risk_usd!r}")
     if sample.spread_usd is not None:
         spread = finite_number(sample.spread_usd)
-        if spread is None or spread < 0:
+        if spread is None or not 0 <= spread <= 1e7:
             raise ValueError(
                 f"sample {sample.sample_id}: spread_usd must be "
                 f"finite and >= 0, got {sample.spread_usd!r}")

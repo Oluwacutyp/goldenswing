@@ -22,6 +22,11 @@ from numbers import Real
 from pathlib import Path
 
 TELEGRAM_MESSAGE_LIMIT = 4096
+#: Rendered magnitudes past this are corrupt, not measurements
+#: (the reporting module's bound): a 1e308 R/PnL formats as a
+#: 309-digit lie and poisons every aggregate it touches.
+_MAX_ABS = 1e15
+_MAX_COUNT = 10 ** 12
 
 
 def _finite(v, what: str) -> float:
@@ -33,13 +38,20 @@ def _finite(v, what: str) -> float:
         f = float(v)
     except OverflowError:
         raise ValueError(f"{what} must be finite, got {v!r}") from None
-    if not math.isfinite(f):
-        raise ValueError(f"{what} must be finite, got {v!r}")
+    if not math.isfinite(f) or abs(f) > _MAX_ABS:
+        raise ValueError(f"{what} must be finite and bounded, "
+                         f"got {v!r}")
     return f
 
 
 def _one_line(v) -> str:
-    return " ".join(str(v).splitlines()).strip()
+    """One printable line, capped: control/escape chars and
+    backticks (code-fence forgery) never ride a label into the
+    report, and a 100k label never floods it."""
+    text = "".join(
+        ch if ch.isprintable() and ch not in "\u2028\u2029`"
+        else " " for ch in str(v))
+    return " ".join(text.split())[:200]
 
 
 def _refuse_symlinked_ancestors(path: Path) -> None:
@@ -53,6 +65,39 @@ def _refuse_symlinked_ancestors(path: Path) -> None:
                 f"{ancestor}")
 
 
+def _check_raw(value, depth: int = 0) -> None:
+    """A trade row's extra columns ride into the report's raw
+    JSON: non-str keys, nested NaN/Infinity, absurd magnitudes,
+    cycles and unbounded strings are corrupt, never exported
+    (a tuple key crashed json.dumps with a bare TypeError)."""
+    if depth > 8:
+        raise ValueError("trade row nested too deep")
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        if len(value) > 10000:
+            raise ValueError("trade row string too long")
+        return
+    if isinstance(value, Real):
+        _finite(value, "trade row value")
+        return
+    if isinstance(value, dict):
+        for k, sub in value.items():
+            if not isinstance(k, str):
+                raise ValueError(  # noqa: TRY004 - domain validation
+                    f"trade row keys must be str, got {k!r}")
+            _check_raw(sub, depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        if len(value) > 10000:
+            raise ValueError("trade row list too long")
+        for sub in value:
+            _check_raw(sub, depth + 1)
+        return
+    raise ValueError(
+        f"trade row value is not exportable: {value!r}")
+
+
 def _rows(trades) -> list[dict]:
     if not isinstance(trades, (list, tuple)):
         raise ValueError("trades must be a list of trade rows")  # noqa: TRY004 - domain validation
@@ -60,6 +105,7 @@ def _rows(trades) -> list[dict]:
     for t in trades:
         if not isinstance(t, dict):
             raise ValueError(f"trade row must be a dict, got {t!r}")  # noqa: TRY004 - domain validation
+        _check_raw(t)
         rows.append(dict(t))  # snapshot: no aliasing the caller
     return rows
 
@@ -78,7 +124,7 @@ def summarize(trades: list[dict], *, period: str = "",
         raise ValueError("period must be a string")  # noqa: TRY004 - domain validation
     if d1_bars is not None and (isinstance(d1_bars, bool)
                                 or not isinstance(d1_bars, int)
-                                or d1_bars < 0):
+                                or not 0 <= d1_bars <= _MAX_COUNT):
         raise ValueError(f"d1_bars must be a count or None, "
                          f"got {d1_bars!r}")
     if not isinstance(d1_stale, bool):
@@ -123,6 +169,12 @@ def summarize(trades: list[dict], *, period: str = "",
     if out["profit_factor"] != float("inf") \
             and not math.isfinite(out["profit_factor"]):
         raise ValueError("summary profit_factor is not finite")
+    # PF inf is ONLY the no-losses convention: a division that
+    # overflowed (huge win / microscopic loss) or a finite PF
+    # past the render bound is corrupt, not a result.
+    if gross_loss > 0 and (out["profit_factor"] == float("inf")
+                           or out["profit_factor"] > _MAX_ABS):
+        raise ValueError("summary profit_factor overflowed")
     return out
 
 
@@ -139,9 +191,11 @@ def format_summary(summary: dict) -> str:
     pf = summary.get("profit_factor")
     if pf != float("inf"):
         pf = _finite(pf, "profit_factor")
+    if pf != float("inf") and pf > _MAX_ABS:
+        raise ValueError("summary profit_factor out of band")
     trades = summary.get("trades")
     if isinstance(trades, bool) or not isinstance(trades, int) \
-            or trades < 0:
+            or not 0 <= trades <= _MAX_COUNT:
         raise ValueError("summary trades must be a count")
     pnl_unknown = summary.get("pnl_unknown", 0)
     if isinstance(pnl_unknown, bool) \
@@ -155,7 +209,7 @@ def format_summary(summary: dict) -> str:
     d1_bars = summary.get("d1_bars")
     if d1_bars is not None and (isinstance(d1_bars, bool)
                                 or not isinstance(d1_bars, int)
-                                or d1_bars < 0):
+                                or not 0 <= d1_bars <= _MAX_COUNT):
         raise ValueError("summary d1_bars must be a count or None")
     for flag in ("d1_stale", "d1_coverage_ok"):
         if flag in summary and not isinstance(summary[flag], bool):
@@ -188,6 +242,35 @@ def format_summary(summary: dict) -> str:
         if values["max_drawdown_r"] + tol < max(0.0, -total_r):
             raise ValueError("summary max_drawdown_r is smaller "
                              "than the loss it must contain")
+        # Wins/total/PF must be jointly possible: all-win is
+        # total>0 with PF inf and zero drawdown; no-win is
+        # total<=0 with PF 0; PF inf means no losing trade, so
+        # the equity curve never fell.
+        n_wins = round(wins)
+        if n_wins == trades and (total_r <= tol
+                                 or pf != float("inf")
+                                 or values["max_drawdown_r"] > tol):
+            raise ValueError("all-win summary must have total R "
+                             "> 0, PF inf, zero drawdown")
+        if n_wins == 0 and (total_r > tol or pf != 0):
+            raise ValueError("no-win summary must have total R "
+                             "<= 0 and PF 0")
+        if pf == float("inf") and (
+                total_r <= tol or n_wins == 0
+                or values["max_drawdown_r"] > tol):
+            raise ValueError("PF inf summary must have wins, "
+                             "total R > 0, zero drawdown")
+        if pf == 0 and n_wins != 0:
+            raise ValueError("PF 0 summary cannot have wins")
+        # Drawdown cannot exceed gross loss, which PF + total
+        # determine: GL = total/(PF-1) for PF != 1.
+        if pf != float("inf") and pf != 1:
+            gross_loss = total_r / (pf - 1) if pf > 1 \
+                else -total_r / (1 - pf)
+            if gross_loss >= 0 and values["max_drawdown_r"] \
+                    > gross_loss + tol:
+                raise ValueError(
+                    "summary max_drawdown_r exceeds gross loss")
     lines = [
         "GoldenSwing backtest",
         f"period: {_one_line(period) or '(unspecified)'}",

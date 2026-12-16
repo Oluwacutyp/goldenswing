@@ -518,7 +518,7 @@ def test_over_return_capped_to_count(monkeypatch):
                           3705.0, 10, 24) for i in range(1000)])
     assert len(_feed(fake).bars("H1", 5)) == 5
     past = NOW - timedelta(days=2)
-    candles = [_candle((past + timedelta(minutes=i)).isoformat())
+    candles = [_candle((past + timedelta(hours=i)).isoformat())
                for i in range(1000)]
     monkeypatch.setattr(oanda, "_get",
                         lambda path, params, timeout=15.0:

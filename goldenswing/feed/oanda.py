@@ -64,13 +64,34 @@ OANDA_GRANULARITY: dict[str, str] = {
 }
 
 
+#: OANDA's full CandlestickGranularity enum plus the internal
+#: D1/W1/MN1 spellings.  Anything else ("XYZ", "", "h1") is not
+#: a clock this feed can request: it was passed through raw and
+#: the API's refusal (or a defaulted series) wore the requested
+#: name (data5b audit).
+VALID_GRANULARITIES = frozenset({
+    "S5", "S10", "S15", "S30", "M1", "M2", "M4", "M5", "M10",
+    "M15", "M30", "H1", "H2", "H3", "H4", "H6", "H8", "H12",
+    "D", "W", "M", "D1", "W1", "MN1"})
+
+#: Fixed bar period per granularity (seconds); monthly "M"/"MN1"
+#: is calendar-variable and carries no spacing verdict.
+_GRANULARITY_PERIOD_S = {
+    "S5": 5, "S10": 10, "S15": 15, "S30": 30, "M1": 60,
+    "M2": 120, "M4": 240, "M5": 300, "M10": 600, "M15": 900,
+    "M30": 1800, "H1": 3600, "H2": 7200, "H3": 10800,
+    "H4": 14400, "H6": 21600, "H8": 28800, "H12": 43200,
+    "D": 86400, "D1": 86400, "W": 604800, "W1": 604800}
+
+
 def to_oanda_granularity(tf: str) -> str:
     """Translate an internal TF name to OANDA's granularity token.
 
     Tokens already in OANDA's enum pass through unchanged; only the
-    internal D1/W1/MN1 spellings need translation.
+    internal D1/W1/MN1 spellings need translation.  A token
+    outside the enum is refused, never sent raw.
     """
-    if not isinstance(tf, str):
+    if not isinstance(tf, str) or tf not in VALID_GRANULARITIES:
         raise TypeError(f"invalid granularity {tf!r}")
     return OANDA_GRANULARITY.get(tf, tf)
 
@@ -272,7 +293,11 @@ class OandaFeedConfig:
         _clean_instrument(self)
         _gran = self.granularity.strip() \
             if isinstance(self.granularity, str) else ""
-        self.granularity = _gran or "H1"
+        if _gran not in VALID_GRANULARITIES:
+            _log.warning("feed config granularity=%r invalid — "
+                         "'H1' stands", self.granularity)
+            _gran = "H1"
+        self.granularity = _gran
         _clean_feed_int(self, "warm_bars", 2000, 1, 5000)
         _clean_feed_num(self, "poll_seconds", 300.0, 0.0,
                         86400.0, lo_exclusive=True)
@@ -379,12 +404,17 @@ def normalize_oanda_candles(payload: dict,
         if not isinstance(c, dict):
             continue
         # Exactly True: a truthy "false" string must never admit
-        # the forming bar (lookahead).
-        if complete_only and c.get("complete") is not True:
+        # the forming bar (lookahead).  Only an explicit False
+        # complete_only admits it — junk falsy (0/""/[]) is not
+        # consent to lookahead (data5b audit).
+        if complete_only is not False \
+                and c.get("complete") is not True:
             continue
         m = c.get("mid") or {}
         if not isinstance(m, dict) or not isinstance(
-                c.get("time"), str):
+                c.get("time"), str) or ":" not in c["time"]:
+            # A date-only stamp is not an instant: midnight is
+            # never guessed for a candle open.
             continue
         raw_vals = [m.get(k) for k in ("o", "h", "l", "c")]
 
@@ -483,7 +513,26 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
         payload, complete_only=complete_only is not False)
     # Over-return cap: count=5 returning 1000 candles served
     # all 1000; the latest `count` is the contract.
-    return df.tail(count) if len(df) > count else df
+    if len(df) > count:
+        df = df.tail(count)
+    # Spacing identity (data5b audit): a payload with no
+    # granularity field carrying M5-spaced candles was served
+    # as the requested H1 series and read healthy.  The bars
+    # themselves must sit on the requested clock (median
+    # spacing; weekend/holiday gaps are multiples, never
+    # sub-period).
+    period = _GRANULARITY_PERIOD_S.get(granularity)
+    if period is not None and len(df) >= 2:
+        diffs = df.index.to_series().diff() \
+            .dt.total_seconds().dropna()
+        if bool((diffs < period - 1.0).any()) or (
+                len(df) >= 3
+                and float(diffs.median()) != float(period)):
+            raise RuntimeError(
+                f"OANDA candles spacing is not {granularity} "
+                f"(median {float(diffs.median()):.0f}s, "
+                f"expected {period}s) — wrong series")
+    return df
 
 
 def fetch_pricing_mid(instrument: str = INSTRUMENT,
@@ -627,7 +676,25 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
                       & (ref["low"] <= ref["close"])
                       & (ref["close"] <= ref["high"])]
             if isinstance(ref.index, pd.DatetimeIndex):
-                ref = ref.sort_index()
+                # Stamp identity (data5b audit): a future- or
+                # candidate-overlapping ref is lookahead
+                # context — its close anchored the gap gate
+                # and rejected the legitimate series (or waved
+                # a poison cluster aligned with it).  Only
+                # bars strictly before the candidate, inside
+                # the sane epoch band, deduped, are context.
+                if ref.index.tz is None:
+                    ref.index = ref.index.tz_localize("UTC")
+                ref = ref[ref.index.notna()
+                          & (ref.index >= _EPOCH_FLOOR)
+                          & (ref.index <= now + _FUTURE_SKEW)
+                          & (ref.index < df.index.min())]
+                ref = ref[~ref.index.duplicated(keep="last")] \
+                    .sort_index()
+            else:
+                # A non-datetime index is not bar time: the
+                # shuffled rows are no context at all.
+                ref = ref.iloc[0:0]
             atr = None
             if len(ref) >= 14:
                 tr = pd.concat([
@@ -646,7 +713,13 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
                     close_v = float(work["close"].iloc[pos])
                     if abs(close_v - pc) > gap_mult * atr:
                         bad_gap.iloc[pos] = True
-                    pc = close_v
+                    # Only an ACCEPTED bar advances the anchor
+                    # (data5b audit): a rejected poison bar
+                    # ratcheted pc onto its own level and the
+                    # rest of its cluster passed as a regime.
+                    if not bad_gap.iloc[pos] \
+                            and not bad_range.iloc[pos]:
+                        pc = close_v
                 bad = bad_range | bad_gap
                 if bad.any():
                     reasons.append(
@@ -757,7 +830,10 @@ class OandaFeed:
                     f"sanity gate rejected {rej} bars: "
                     + "; ".join(why))
                 return _empty_bars()
-            if self.cfg.cross_check is True:
+            # Only an explicit False disables the cross-check:
+            # a mutated junk value silently switched it off
+            # and the feed read healthy unchecked (data5b).
+            if self.cfg.cross_check is not False:
                 self._cross_check()
             if len(gated):
                 if self._ref is not None and len(self._ref):
@@ -768,7 +844,16 @@ class OandaFeed:
                     self._ref = merged.iloc[-2000:]
                 else:
                     self._ref = gated.copy()
-            self._note_success(df)
+            # Freshness stamp from bars actually accepted
+            # (overlap + gated), never from a rejected
+            # candidate: its stamp advanced _last_bar_time
+            # and the feed read healthy on a bar it refused
+            # to deliver (data5b audit).
+            accepted = df[df.index <= cursor]
+            if len(gated):
+                accepted = pd.concat([accepted, gated]) \
+                    .sort_index()
+            self._note_success(accepted)
         except Exception as exc:
             self._note_failure(str(exc))
             return _empty_bars()
@@ -831,16 +916,23 @@ class OandaFeed:
                 and isinstance(df.index, pd.DatetimeIndex):
             ts = _stamp_or_none(df.index[-1])
             # Monotonic: an older frame regressed the bar
-            # clock; a future stamp read fresh forever.
+            # clock; a future stamp read fresh forever.  A
+            # mutated junk _last_bar_time crashed the compare
+            # into the loop (data5b audit) — unreadable state
+            # is absent state.
+            prev = _stamp_or_none(self._last_bar_time)
             if ts is not None \
                     and ts <= pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW \
-                    and (self._last_bar_time is None
-                         or ts > self._last_bar_time):
+                    and (prev is None or ts > prev):
                 self._last_bar_time = ts
 
     def _note_failure(self, error: str) -> None:
-        self._failures += 1
-        self._last_error = error
+        failures = getattr(self, "_failures", 0)
+        self._failures = (failures + 1
+                          if isinstance(failures, int)
+                          and not isinstance(failures, bool)
+                          and 0 <= failures < 10 ** 6 else 1)
+        self._last_error = str(error)
 
     def _note_gate(self, rejected: int, reasons: list[str]) -> None:
         self._gate_rejections = rejected
@@ -862,6 +954,27 @@ class OandaFeed:
                 self._account_id = self._discover_account()
             mid, _ts = fetch_pricing_mid(self.cfg.instrument,
                                          self._account_id)
+            # The pricing stamp is evidence, not decoration
+            # (data5b audit): a stale/future quote agreeing
+            # by coincidence proved nothing about "right
+            # now".  An unparseable stamp is likewise not
+            # current evidence.
+            _pts = _stamp_or_none(_ts) \
+                if isinstance(_ts, str) and ":" in _ts else None
+            _age = None if _pts is None else (
+                datetime.now(timezone.utc)
+                - _pts.to_pydatetime()).total_seconds()
+            _allow = 900.0
+            if self.cfg.weekend_grace is True \
+                    and market_closed_now():
+                # Friday's last quote is the honest "now"
+                # all weekend, bounded like the bar grace.
+                _allow = 120.0 * 3600.0
+            if _age is None or _age > _allow or _age < -60.0:
+                self._xcheck_note = (
+                    "pricing cross-check failed: pricing stamp "
+                    f"not current ({_ts!r})")
+                return
             forming = fetch_oanda(self.cfg.instrument,
                                   self.cfg.granularity,
                                   count=2, complete_only=False)
@@ -945,7 +1058,8 @@ class MultiOandaFeedConfig:
         try:
             _items = tuple(dict.fromkeys(
                 t.strip() for t in _val
-                if isinstance(t, str) and t.strip()))
+                if isinstance(t, str)
+                and t.strip() in VALID_GRANULARITIES))
         except TypeError:
             _items = ()
         # granularities="H1" used to build feeds 'H' and '1'.
@@ -1000,7 +1114,8 @@ class MultiOandaFeed:
         try:
             _grans = tuple(dict.fromkeys(
                 t.strip() for t in _grans
-                if isinstance(t, str) and t.strip()))
+                if isinstance(t, str)
+                and t.strip() in VALID_GRANULARITIES))
         except TypeError:
             _grans = ()
         self.cfg.granularities = _grans or STACK_TFS

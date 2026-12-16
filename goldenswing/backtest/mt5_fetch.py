@@ -50,6 +50,7 @@ import importlib
 import json
 import math
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -417,14 +418,22 @@ def _bar_covers(first: pd.Timestamp, last: pd.Timestamp, tf: str,
 
 
 
-def _sound_cache_span(path: Path, kind: str):
+_NUMERIC_STR = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+
+
+def _sound_cache_span(path: Path, kind: str, tf: str | None = None):
     """(first, last) iff the cache file's rows are all sound.
 
     Cover is not just a time span: a cache whose times cover the
     window but whose OHLC/bid-ask rows are corrupt (inf, negative,
     impossible geometry, junk stamps) must not satisfy ensure —
     it would be served as mt5_cache and explode in the loader
-    instead of refetching. Any unsound row -> None (no cover)."""
+    instead of refetching. Any unsound row -> None (no cover).
+    Endpoints alone are also a lie: unsorted/duplicate bar stamps
+    or an interior hole (two bars spanning two years) is not
+    cover, and a symlinked cache file is never served."""
+    if path.is_symlink():
+        return None
     need = ("time", "open", "high", "low", "close") if kind == "bars" \
         else ("time", "bid", "ask")
     try:
@@ -436,10 +445,26 @@ def _sound_cache_span(path: Path, kind: str):
         return None
     if getattr(df["time"].dtype, "kind", "O") in "fiu":
         return None  # epoch-int stamps are fabrications, not ISO
+    if df["time"].map(
+            lambda v: isinstance(v, str)
+            and bool(_NUMERIC_STR.match(v.strip()))).any():
+        return None  # epoch-unit stamps in string clothing
     ts = pd.to_datetime(df["time"], utc=True, errors="coerce")
     if ts.isna().any() or ts.min() < _EPOCH_FLOOR \
             or ts.max() > _TIME_CEIL:
         return None
+    if not ts.is_monotonic_increasing:
+        return None  # unsorted tape is not cover
+    if kind == "bars" and ts.duplicated().any():
+        return None  # duplicate bar stamps (divergent or not)
+    if len(ts) > 1:
+        hole = pd.Timedelta(days=14)
+        if tf in TF_MINUTES:
+            hole = max(hole, pd.Timedelta(
+                minutes=TF_MINUTES[tf] * 3))
+        if (ts.iloc[1:].to_numpy() - ts.iloc[:-1].to_numpy()) \
+                .max() > hole.to_timedelta64():
+            return None  # interior hole: endpoints lie
     import numpy as _np
     for c in need[1:]:
         if getattr(df[c].dtype, "kind", "O") not in "fiu":
@@ -486,7 +511,7 @@ def _cache_covers(cache_dir: Path, symbol: str, start: pd.Timestamp,
         path = _rates_file(cache_dir, symbol, tf)
         if path is None:
             return False
-        span = _sound_cache_span(path, "bars")
+        span = _sound_cache_span(path, "bars", tf)
         if span is None or not _bar_covers(span[0], span[1], tf,
                                            start, end):
             return False
@@ -522,7 +547,7 @@ def _cache_covers_tick_window(cache_dir: Path, symbol: str
         path = _rates_file(cache_dir, symbol, tf)
         if path is None:
             return None
-        fspan = _sound_cache_span(path, "bars")
+        fspan = _sound_cache_span(path, "bars", tf)
         if fspan is None or not _bar_covers(fspan[0], fspan[1], tf,
                                             tick_start, tick_end):
             return None
@@ -579,7 +604,19 @@ def _sound_terminal_frame(raw, kind: str) -> pd.DataFrame:
                 df[c] = 0.0
     df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
     df = df.sort_values("time", kind="stable")
-    if kind == "rates":
+    if kind == "rates" and df["time"].duplicated().any():
+        # Identical prints dedupe; divergent prints at one stamp
+        # are corrupt tape — the stamp is absent, never
+        # keep-last written into the cache as native bars.
+        ohlc = df[["open", "high", "low", "close"]] \
+            .to_numpy(dtype=float)
+        times = df["time"].to_numpy()
+        divergent = {
+            t for t in df.loc[df["time"].duplicated(keep=False),
+                              "time"].unique()
+            if len({tuple(r) for r in ohlc[times == t]}) > 1}
+        if divergent:
+            df = df[~df["time"].isin(divergent)]
         df = df[~df["time"].duplicated(keep="last")]
     return df.reset_index(drop=True)
 
@@ -600,6 +637,20 @@ def _fetch_with_module(mt5, symbol: str, start: pd.Timestamp,
                 f"MT5 symbol_select({symbol}) failed — check the "
                 f"symbol on this terminal, then rerun.")
         cache_dir.mkdir(parents=True, exist_ok=True)
+        # A planted symlink at any cache target would redirect
+        # the fetch write onto an unrelated file. Refuse loud
+        # before any write, never write through it.
+        targets = [_ticks_filename(symbol), "manifest.json"] + [
+            _rates_filename(tf, symbol) for tf in REQUIRED_TFS] + [
+            _from_ticks_filename(tf, symbol)
+            for tf in REQUIRED_TFS]
+        linked = [t for t in targets
+                  if (cache_dir / t).is_symlink()]
+        if linked:
+            raise MT5Unavailable(
+                f"cache target(s) {linked} in {cache_dir} are "
+                f"symlinks — refusing to write through them; "
+                f"remove the link(s) and rerun")
         manifest: dict = {"symbol": symbol,
                           "start": str(start), "end": str(end),
                           "source": "mt5_terminal_live_fetch",

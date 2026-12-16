@@ -203,7 +203,8 @@ def pnl_or_none(value) -> float | None:
         v = float(value)
     except OverflowError:
         return None
-    return v if math.isfinite(v) else None
+    # 1e308 money is corrupt, not a measurement (render bound).
+    return v if math.isfinite(v) and abs(v) <= 1e15 else None
 
 
 def r_or_none(value) -> float | None:
@@ -218,7 +219,7 @@ def r_or_none(value) -> float | None:
         v = float(value)
     except OverflowError:
         return None
-    return v if math.isfinite(v) else None
+    return v if math.isfinite(v) and abs(v) <= 1e15 else None
 
 
 def known_pnl(rows, key="pnl_money") -> tuple[float, int]:
@@ -1230,6 +1231,18 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
     # open the FUTURE open's features — lookahead samples a
     # retrain then learned from.  A close with no joined open
     # has no features and exports no sample.
+    if isinstance(records, (str, bytes, dict)) or records is None:
+        raise ValueError("records must be an iterable of journal "
+                         "records")
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        raise ValueError("training export path must be a path")
+    out_path = Path(path)
+    absolute = out_path if out_path.is_absolute() \
+        else Path.cwd() / out_path
+    if any(p.is_symlink() for p in absolute.parents) \
+            or out_path.is_symlink():
+        raise ValueError(
+            f"training export path {path} is under a symlink")
     fold = TradeBookFold()
     lines = []
     for r in records:
@@ -1247,10 +1260,25 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
         features = o.get("features")
         features = dict(features) if isinstance(features, dict) \
             else {}
+        if features:
+            # Absurd-magnitude features read absent (None, the
+            # sanitize_finite convention for NaN), never a
+            # 1e308 training value a retrain learns from.
+            features = {
+                k: (None if isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and (not math.isfinite(float(v))
+                         or abs(float(v)) > 1e15) else v)
+                for k, v in features.items()}
         if not features:
             direction = o.get("direction")
+            score = o.get("score")
             features = {
-                "score": _to_float(o.get("score")),
+                "score": (float(score)
+                          if not isinstance(score, bool)
+                          and isinstance(score, (int, float))
+                          and math.isfinite(float(score))
+                          and abs(float(score)) <= 1e15 else 0.0),
                 "direction": (direction
                               if direction in (1, -1)
                               and not isinstance(direction, bool)
@@ -1258,14 +1286,26 @@ def export_training_data(records: list[dict], path: str | Path) -> int:
                 "phase": _label(o.get("phase")),
                 "playbook": _label(o.get("playbook")),
                 "mode": _label(o.get("mode"))}
+        aid = r.get("alert_id")
+        if isinstance(aid, bool) or not (
+                (isinstance(aid, str) and len(aid) <= 200)
+                or (isinstance(aid, int)
+                    and abs(aid) <= 10 ** 18)):
+            aid = None
         lines.append(json.dumps(sanitize_finite({
-            "alert_id": r.get("alert_id"), "features": features,
+            "alert_id": aid, "features": features,
             "label": 1 if r_net > 0 else 0,
             "r_net": r_net,
             "pnl_money": pnl_or_none(r.get("pnl_money")),
         }), allow_nan=False, default=str))
+    if not lines:
+        # Empty export is not success and must not truncate a
+        # previous complete export to zero rows.
+        raise ValueError(
+            "no labelled training rows to export — empty "
+            "export refused")
     # Atomic: a crash mid-export never leaves a torn file
     # where the previous complete export stood.
-    atomic_write_text(Path(path),
+    atomic_write_text(out_path,
                       "".join(line + "\n" for line in lines))
     return len(lines)

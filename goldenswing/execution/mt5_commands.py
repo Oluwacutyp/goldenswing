@@ -2005,25 +2005,35 @@ def _export_all_parse_args(args: list[str]):
     so the whole ``to`` day is covered; tick_days is clamped to
     the /ticks cap of 7.
     """
-    if len(args) > 3:
-        raise ValueError("too many /export_all args")
+    if isinstance(args, (str, bytes)) \
+            or not isinstance(args, (list, tuple)) or len(args) > 3 \
+            or any(not isinstance(a, str) for a in args):
+        raise ValueError("bad /export_all args")
     from_s = args[0] if len(args) > 0 else EXPORT_ALL_DEFAULT_FROM
     to_s = args[1] if len(args) > 1 else None
     tick_s = args[2] if len(args) > 2 else None
-    try:
-        from_dt = datetime.strptime(from_s, "%Y-%m-%d").replace(
-            tzinfo=timezone.utc)
-    except ValueError:
-        raise ValueError("bad from date (YYYY-MM-DD)")
-    if to_s is None:
-        to_date = datetime.now(timezone.utc).replace(
-            hour=0, minute=0, second=0, microsecond=0)
-    else:
+
+    def _date(s, what):
+        # Canonical YYYY-MM-DD only: strptime also accepted
+        # 2026-1-5, and 1970/2099 ranges exported epoch/future
+        # windows as if they were history.
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            raise ValueError(f"bad {what} date (YYYY-MM-DD)")
         try:
-            to_date = datetime.strptime(to_s, "%Y-%m-%d").replace(
+            dt = datetime.strptime(s, "%Y-%m-%d").replace(
                 tzinfo=timezone.utc)
         except ValueError:
-            raise ValueError("bad to date (YYYY-MM-DD)")
+            raise ValueError(f"bad {what} date (YYYY-MM-DD)")
+        if not 1980 <= dt.year <= 2100:
+            raise ValueError(f"bad {what} date (out of band)")
+        return dt
+
+    from_dt = _date(from_s, "from")
+    today = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    to_date = today if to_s is None else _date(to_s, "to")
+    if to_date > today:
+        raise ValueError("to date is in the future")
     if from_dt > to_date:
         raise ValueError("from is after to")
     if tick_s is None:
@@ -2048,9 +2058,33 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
     time, and the ZIP is written from disk — the whole dataset is
     never held in memory at once (a 2GB box OOMs on that).
     """
+    # Degenerate args refuse before anything is written (the
+    # /export_fx discipline): exact tz-aware window in band,
+    # exact-int tick_days, no symlinked out/work/zip path.
+    for what, dt in (("from_dt", from_dt), ("to_dt", to_dt),
+                     ("now", now)):
+        if dt is not None and (not isinstance(dt, datetime)
+                               or dt.tzinfo is None
+                               or dt.utcoffset() is None
+                               or not 1980 <= dt.year <= 2100):
+            raise ExportAllError(
+                f"export_all {what} must be a tz-aware datetime "
+                "in band")
+    if from_dt is None or to_dt is None or to_dt <= from_dt:
+        raise ExportAllError("export_all needs from_dt < to_dt")
+    if isinstance(tick_days, bool) \
+            or not isinstance(tick_days, int) \
+            or not 1 <= tick_days <= EXPORT_ALL_MAX_TICK_DAYS:
+        raise ExportAllError(
+            f"export_all tick_days {tick_days!r} is not an "
+            f"exact int 1-{EXPORT_ALL_MAX_TICK_DAYS}")
     now = now or datetime.now(timezone.utc)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if to_dt > now + timedelta(days=1):
+        raise ExportAllError("export_all window ends in the future")
+    try:
+        out_dir = _prepare_out_dir(Path(out_dir))
+    except (ValueError, TypeError) as exc:
+        raise ExportAllError(str(exc)) from exc
     estimate = _export_all_estimate_bytes(from_dt, to_dt, tick_days)
     if estimate > EXPORT_ALL_TARGET_BYTES:
         raise ExportAllError(
@@ -2064,9 +2098,17 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
     stamp = now.strftime("%Y%m%d-%H%M%S")
     tag = (f"{from_dt.strftime('%Y%m%d')}-"
            f"{(to_dt - timedelta(days=1)).strftime('%Y%m%d')}")
-    work = out_dir / f"export_all_{stamp}"
-    work.mkdir(parents=True, exist_ok=True)
+    # mkdtemp work dir: a pre-planted symlinked name is never
+    # followed (CSVs were written through it, then left behind).
+    work = Path(tempfile.mkdtemp(
+        dir=str(out_dir), prefix=".export_all_work_"))
     zip_path = out_dir / f"mt5-export-{tag}-{stamp}.zip"
+    if zip_path.is_symlink() or (zip_path.exists()
+                                 and not zip_path.is_file()):
+        shutil.rmtree(work, ignore_errors=True)
+        raise ExportAllError(
+            f"export target {zip_path.name} is a symlink or not "
+            "a regular file; refusing to write through it")
     manifest: dict = {
         "from": from_dt.date().isoformat(),
         "to": (to_dt - timedelta(days=1)).date().isoformat(),
@@ -2081,10 +2123,12 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
             for tf in EXPORT_ALL_DERIVED_SOURCE}
         derived_first = {tf: True for tf in derived_csv}
         derived_total = {tf: 0 for tf in derived_csv}
+        derived_seen: dict = {tf: None for tf in derived_csv}
         for tf in EXPORT_ALL_NATIVE_TFS:
             csv_path = work / f"mt5-{tf}-{tag}.csv"
             first = True
             total = 0
+            last_seen = None
             for (cs, ce) in _export_all_month_chunks(from_dt, to_dt):
                 try:
                     frame = feed.bars_range(tf, cs, ce)
@@ -2093,8 +2137,15 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                         f"{tf} export failed: "
                         f"{type(exc).__name__}: {exc}")
                 frame = MT5Feed._closed_only(frame, tf, now)
-                if len(frame) == 0:
+                if frame is None or len(frame) == 0:
                     continue
+                # Same bar gate as /export_fx: corrupt bars
+                # (NaN/string/bool cells, impossible geometry,
+                # dup/unsorted/out-of-window stamps, negative
+                # spread) refuse named — never written into the
+                # ZIP as measured history.
+                last_seen = _export_fx_validate_frame(
+                    frame, "export_all", tf, cs, ce, last_seen)
                 _export_all_write_bars(frame, csv_path, first=first)
                 first = False
                 total += len(frame)
@@ -2103,22 +2154,21 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 # derivation, per-chunk exact (chunks split at
                 # midnight, and no H2/M3 bar spans a midnight
                 # boundary).
-                if tf == "H1":
-                    derived = derive_h2(frame, as_of=now)
-                    if len(derived):
+                derived_tf = {"H1": "H2", "M1": "M3"}.get(tf)
+                if derived_tf is not None:
+                    derived = (derive_h2(frame, as_of=now)
+                               if tf == "H1"
+                               else derive_m3(frame, as_of=now))
+                    if derived is not None and len(derived):
+                        derived_seen[derived_tf] = \
+                            _export_fx_validate_frame(
+                                derived, "export_all", derived_tf,
+                                cs, ce, derived_seen[derived_tf])
                         _export_all_write_bars(
-                            derived, derived_csv["H2"],
-                            first=derived_first["H2"])
-                        derived_first["H2"] = False
-                        derived_total["H2"] += len(derived)
-                elif tf == "M1":
-                    derived = derive_m3(frame, as_of=now)
-                    if len(derived):
-                        _export_all_write_bars(
-                            derived, derived_csv["M3"],
-                            first=derived_first["M3"])
-                        derived_first["M3"] = False
-                        derived_total["M3"] += len(derived)
+                            derived, derived_csv[derived_tf],
+                            first=derived_first[derived_tf])
+                        derived_first[derived_tf] = False
+                        derived_total[derived_tf] += len(derived)
             if total == 0:
                 raise ExportAllError(
                     f"{tf} export failed: no closed bars in "
@@ -2169,13 +2219,22 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
         manifest["ticks"] = tick_total
         csvs[f"mt5-ticks-{tick_days}d-{now.strftime('%Y%m%d')}.csv"] = \
             tick_csv
-        # ZIP from disk (streaming), then the real size check.
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
-                             compresslevel=6) as zf:
-            for arc, path in csvs.items():
-                zf.write(path, arc)
-        size = zip_path.stat().st_size
+        # ZIP from disk (streaming) via mkstemp + replace: a
+        # symlinked target is never written through and a failed
+        # build never truncates a prior export at the same name.
+        def _build(tmp_path: Path) -> None:
+            with zipfile.ZipFile(tmp_path, "w",
+                                 zipfile.ZIP_DEFLATED,
+                                 compresslevel=6) as zf:
+                for arc, path in csvs.items():
+                    zf.write(path, arc)
+
+        try:
+            size = _atomic_zip_write(out_dir, zip_path, _build)
+        except ValueError as exc:
+            raise ExportAllError(str(exc)) from exc
         if size > EXPORT_ALL_HARD_CAP_BYTES:
+            zip_path.unlink(missing_ok=True)
             raise ExportAllError(
                 f"export too large: the built ZIP is "
                 f"{size / 1e6:.0f}MB, over the "
@@ -2184,11 +2243,6 @@ def build_export_all(feed, out_dir, *, from_dt: datetime,
                 f"tick_days")
         manifest["zip_bytes"] = size
         return zip_path, manifest
-    except BaseException:
-        # Never leave a partial ZIP behind.
-        if zip_path.exists():
-            zip_path.unlink(missing_ok=True)
-        raise
     finally:
         # The ZIP is the deliverable; the per-TF CSVs are removed.
         shutil.rmtree(work, ignore_errors=True)
@@ -2267,6 +2321,10 @@ def _export_fx_parse_args(args: list[str]):
     integer is months; the rest are pair names (EURUSD, EUR/USD,
     eurusdm all accepted, canonicalized to the 6-letter pair)."""
     months = EXPORT_FX_DEFAULT_MONTHS
+    if isinstance(args, (str, bytes)) \
+            or not isinstance(args, (list, tuple)) \
+            or any(not isinstance(a, str) for a in args):
+        raise ValueError("bad /export_fx args")
     rest = list(args)
     if rest and isinstance(rest[0], str) and rest[0] \
             and all("0" <= c <= "9" for c in rest[0]):
@@ -2288,9 +2346,14 @@ def _export_fx_parse_args(args: list[str]):
         if group == "all":
             symbols.extend(EXPORT_FX_SYMBOLS)
             continue
-        s = "".join(c for c in raw
-                    if c.isascii() and c.isalpha()).upper()
-        if len(s) == 7 and s[:6] in EXPORT_FX_SYMBOLS:
+        # Exact pair shapes only: stripping junk characters
+        # canonicalized EURUSD123 / EUR-USD! into a real pair
+        # the owner never asked for.
+        if not re.fullmatch(
+                r"[A-Za-z]{6}[mM]?|[A-Za-z]{3}/[A-Za-z]{3}", raw):
+            raise ValueError(f"bad pair {raw!r}")
+        s = raw.replace("/", "").upper()
+        if len(s) == 7:
             s = s[:6]
         if len(s) != 6:
             raise ValueError(f"bad pair {raw!r}")
@@ -2360,13 +2423,19 @@ def _export_fx_validate_point_digits(broker, point, digits):
     except OverflowError:
         raise ExportAllError(
             f"{broker}: point {point!r} is not finite") from None
-    if not math.isfinite(point_f) or point_f <= 0:
+    if not math.isfinite(point_f) \
+            or not 1e-7 <= point_f <= 1.0:
         raise ExportAllError(
-            f"{broker}: point {point!r} is not finite positive")
+            f"{broker}: point {point!r} is not a measured "
+            "increment in [1e-7, 1]")
     if isinstance(digits, bool) or not isinstance(digits, int) \
             or not 0 <= digits <= 10:
         raise ExportAllError(
             f"{broker}: digits {digits!r} is not an exact int 0-10")
+    if not math.isclose(point_f, 10.0 ** -digits, rel_tol=1e-9):
+        raise ExportAllError(
+            f"{broker}: point {point!r} disagrees with "
+            f"digits {digits!r}")
     return point_f, digits
 
 
@@ -2386,6 +2455,11 @@ def _export_fx_validate_frame(frame, broker, tf, chunk_start,
         return last_seen
     required = ("open", "high", "low", "close", "volume",
                 "real_volume", "spread")
+    if frame.columns.duplicated().any() \
+            or set(frame.columns) - set(required):
+        raise ExportAllError(
+            f"{broker} {tf}: bars carry duplicate/junk columns "
+            f"{list(frame.columns)!r}")
     for col in required:
         if col not in frame.columns:
             if col in ("real_volume", "spread"):
@@ -2402,67 +2476,74 @@ def _export_fx_validate_frame(frame, broker, tf, chunk_start,
         cs = cs.tz_localize("UTC")
     if ce.tzinfo is None:
         ce = ce.tz_localize("UTC")
-    prev = last_seen
-    cols = {c: list(frame[c]) if c in frame.columns
-            else [0] * len(frame) for c in required}
-    for i, ts in enumerate(index):
-        if pd.isna(ts):
-            raise ExportAllError(
-                f"{broker} {tf}: bar with missing timestamp")
-        ts_utc = ts.tz_convert("UTC") if ts.tzinfo else \
-            ts.tz_localize("UTC")
-        if not cs <= ts_utc < ce:
-            raise ExportAllError(
-                f"{broker} {tf}: bar at {ts_utc.isoformat()} is "
-                "outside its export window")
-        if prev is not None and ts_utc <= prev:
-            raise ExportAllError(
-                f"{broker} {tf}: bars unsorted or duplicated at "
-                f"{ts_utc.isoformat()}")
-        prev = ts_utc
-        vals = {}
-        for col in required:
-            v = cols[col][i]
-            if isinstance(v, bool) \
-                    or not isinstance(v, (int, float)):
-                # numpy scalars are not int/float subclasses on
-                # every platform; accept real numeric types via
-                # numbers.Real but never str/bool/object cells.
-                import numbers
+    # Vectorized gate (a year of M1 is ~375k bars; a per-bar
+    # Python loop made /export_all crawl).  Same refusals, first
+    # bad bar named.
+    import numbers
+
+    import numpy as np
+    if index.hasnans:
+        raise ExportAllError(
+            f"{broker} {tf}: bar with missing timestamp")
+    idx = index.tz_localize("UTC") if index.tz is None \
+        else index.tz_convert("UTC")
+    if idx.min() < cs or idx.max() >= ce:
+        bad = idx[(idx < cs) | (idx >= ce)][0]
+        raise ExportAllError(
+            f"{broker} {tf}: bar at {bad.isoformat()} is "
+            "outside its export window")
+    if not idx.is_monotonic_increasing or idx.has_duplicates \
+            or (last_seen is not None and idx[0] <= last_seen):
+        raise ExportAllError(
+            f"{broker} {tf}: bars unsorted or duplicated")
+    vals = {}
+    for col in required:
+        if col not in frame.columns:
+            vals[col] = np.zeros(len(frame))
+            continue
+        series = frame[col]
+        if series.dtype.kind in "fiu":
+            arr = series.to_numpy(dtype=float)
+        else:
+            # Object/bool/complex cells: exact numerics only,
+            # never str/bool/formula cells.
+            out = []
+            for v in series:
                 if isinstance(v, bool) \
                         or not isinstance(v, numbers.Real):
                     raise ExportAllError(
-                        f"{broker} {tf}: {col} cell {v!r} at "
-                        f"{ts_utc.isoformat()} is not a number")
-            try:
-                fv = float(v)
-            except (OverflowError, ValueError):
-                raise ExportAllError(
-                    f"{broker} {tf}: {col} at "
-                    f"{ts_utc.isoformat()} is not finite") from None
-            if not math.isfinite(fv):
-                raise ExportAllError(
-                    f"{broker} {tf}: {col} at "
-                    f"{ts_utc.isoformat()} is not finite")
-            vals[col] = fv
-        for col in ("open", "high", "low", "close"):
-            if vals[col] <= 0:
-                raise ExportAllError(
-                    f"{broker} {tf}: {col} {vals[col]} at "
-                    f"{ts_utc.isoformat()} is not positive")
-        if vals["high"] < max(vals["open"], vals["close"]) \
-                or vals["low"] > min(vals["open"], vals["close"]) \
-                or vals["high"] < vals["low"]:
+                        f"{broker} {tf}: {col} cell {v!r} "
+                        "is not a number")
+                try:
+                    out.append(float(v))
+                except (OverflowError, ValueError):
+                    raise ExportAllError(
+                        f"{broker} {tf}: {col} is not finite"
+                    ) from None
+            arr = np.asarray(out, dtype=float)
+        if not np.all(np.isfinite(arr)):
             raise ExportAllError(
-                f"{broker} {tf}: OHLC inconsistent at "
-                f"{ts_utc.isoformat()}")
-        for col in ("volume", "real_volume", "spread"):
-            if vals[col] < 0:
-                raise ExportAllError(
-                    f"{broker} {tf}: {col} {vals[col]} at "
-                    f"{ts_utc.isoformat()} is negative")
-    return prev
-
+                f"{broker} {tf}: {col} is not finite")
+        vals[col] = arr
+    for col in ("open", "high", "low", "close"):
+        if np.any(vals[col] <= 0) or np.any(vals[col] > 1e7):
+            raise ExportAllError(
+                f"{broker} {tf}: {col} is not positive/in band")
+    if np.any(vals["high"] < np.maximum(vals["open"],
+                                        vals["close"])) \
+            or np.any(vals["low"] > np.minimum(vals["open"],
+                                               vals["close"])) \
+            or np.any(vals["high"] < vals["low"]):
+        raise ExportAllError(
+            f"{broker} {tf}: OHLC inconsistent")
+    for col in ("volume", "real_volume"):
+        if np.any(vals[col] < 0) or np.any(vals[col] > 1e15):
+            raise ExportAllError(
+                f"{broker} {tf}: {col} is negative/out of band")
+    if np.any(vals["spread"] < 0) or np.any(vals["spread"] > 1e6):
+        raise ExportAllError(
+            f"{broker} {tf}: spread is out of band")
+    return idx[-1]
 
 def build_export_fx(feed, out_dir, *, months: int,
                     symbols: tuple[str, ...] = EXPORT_FX_SYMBOLS,
@@ -2487,7 +2568,9 @@ def build_export_fx(feed, out_dir, *, months: int,
     """
     months, symbols = _export_fx_validate_args(months, symbols)
     if now is not None and (not isinstance(now, datetime)
-                            or now.tzinfo is None):
+                            or now.tzinfo is None
+                            or now.utcoffset() is None
+                            or not 1980 <= now.year <= 2100):
         raise ExportAllError("export_fx now must be tz-aware")
     now = now or datetime.now(timezone.utc)
     try:
@@ -2577,6 +2660,14 @@ def build_export_fx(feed, out_dir, *, months: int,
                 if total:
                     csvs[csv_path.name] = csv_path
             manifest["symbols"][canonical] = entry
+        if not any(b["count"] for e in manifest["symbols"].values()
+                   for b in e["bars"].values()):
+            # Depth per symbol/TF may be empty; an export with
+            # NO bars at all is not a success ZIP carrying only
+            # a manifest.
+            raise ExportAllError(
+                "export_fx found no bars for any symbol/timeframe "
+                "in range — nothing to export")
         manifest_path = work / "manifest.json"
         manifest_path.write_text(
             json.dumps(manifest, indent=1, allow_nan=False),

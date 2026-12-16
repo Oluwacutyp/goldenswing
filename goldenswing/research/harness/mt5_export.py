@@ -21,6 +21,7 @@ from __future__ import annotations
 import csv
 import math
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,10 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     if not isinstance(export_dir, (str, Path)):
         raise ValueError("export_dir must be a path")  # noqa: TRY004 - domain validation
     export_dir = Path(export_dir)
+    if export_dir.is_symlink():
+        raise ValueError(
+            f"export dir {export_dir} is a symlink; refusing "
+            "to read through it")
     if not export_dir.is_dir():
         raise FileNotFoundError(f"export dir {export_dir} not found")
     matches = sorted(
@@ -58,7 +63,8 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     path = matches[-1]
     with path.open(newline="", encoding="utf-8") as fh:
         header = next(csv.reader(fh), [])
-    if len(header) != len(set(header)):
+    if len(header) != len(set(header)) or len(
+            {h.lower() for h in header}) != len(header):
         raise ValueError(f"{path.name}: duplicate columns {header}")
     missing = [c for c in _REQUIRED if c not in header]
     if missing:
@@ -74,8 +80,12 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         raise ValueError(f"{path.name}: timestamps must carry a time")
     df = df[list(_REQUIRED)]
     times = pd.to_datetime(df["time"], utc=True, errors="coerce")
+    # A future bar is not measured data (2099 stamps entered
+    # the harness as history); one day of clock slack only.
+    horizon = pd.Timestamp(
+        datetime.now(timezone.utc) + timedelta(days=1))
     if times.isna().any() or (times.dt.year < 2000).any() \
-            or (times.dt.year > 2100).any():
+            or (times > horizon).any():
         raise ValueError(f"{path.name}: unparseable timestamps")
     index = pd.DatetimeIndex(times)
     if index.has_duplicates:
@@ -94,8 +104,13 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
         if col in ("open", "high", "low", "close") \
                 and (np.any(values <= 0) or np.any(values > 1e7)):
             raise ValueError(f"{path.name}: {col} out of band")
-        if col in ("volume", "real_volume", "spread") \
+        if col in ("volume", "real_volume") \
                 and (np.any(values < 0) or np.any(values > 1e15)):
+            raise ValueError(f"{path.name}: {col} out of band")
+        # Spread in points: gold medians 240; 1e15 points is
+        # $1e12/oz of fabricated friction, not a measurement.
+        if col == "spread" and (np.any(values < 0)
+                                or np.any(values > 1e6)):
             raise ValueError(f"{path.name}: {col} out of band")
     o, h, lo, c = (df[k].to_numpy(dtype=float)
                    for k in ("open", "high", "low", "close"))
@@ -127,7 +142,14 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             or not isinstance(bars.index, pd.DatetimeIndex) \
             or bars.index.tz is None or bars.index.hasnans \
             or bars.index.has_duplicates \
-            or not bars.index.is_monotonic_increasing:
+            or not bars.index.is_monotonic_increasing \
+            or bars.columns.duplicated().any() \
+            or (len(bars) and (
+                bars.index.min() < pd.Timestamp(
+                    "1980-01-01", tz="UTC")
+                or bars.index.max() > pd.Timestamp(
+                    datetime.now(timezone.utc)
+                    + timedelta(days=1)))):
         raise ValueError(
             "bars must be a DataFrame with a valid DatetimeIndex")
     if not isinstance(candidates, (list, tuple)):
@@ -150,21 +172,28 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             if entry_i is None or exit_i is None \
                     or not (0 <= entry_i <= exit_i < len(bars)) \
                     or direction not in (1, -1) \
-                    or entry_ref is None or entry_ref <= 0 \
-                    or invalidation is None or invalidation <= 0 \
-                    or r_gross is None \
-                    or not isinstance(playbook, str) or not playbook:
+                    or entry_ref is None \
+                    or not 0 < entry_ref <= 1e7 \
+                    or invalidation is None \
+                    or not 0 < invalidation <= 1e7 \
+                    or r_gross is None or abs(r_gross) > 1e6 \
+                    or not isinstance(playbook, str) \
+                    or not playbook.strip() \
+                    or len(playbook) > 200 \
+                    or any(not ch.isprintable()
+                           or ch in "\u2028\u2029"
+                           for ch in playbook):
                 skipped += 1
                 continue
             risk = abs(entry_ref - invalidation)
-            if risk <= 0 or not math.isfinite(risk):
+            if risk <= 0 or not math.isfinite(risk) or risk > 1e7:
                 skipped += 1
                 continue
             spread = None
             if has_spread:
                 spread = finite_number(
                     bars["spread_usd"].iloc[entry_i])
-                if spread is None or spread < 0:
+                if spread is None or not 0 <= spread <= 1e7:
                     skipped += 1
                     continue
             sample_id = f"{playbook}-{entry_i}"

@@ -40,6 +40,30 @@ _GRANULARITIES = {"M1", "M5", "M15", "M30", "H1", "H2", "H3", "H4",
 _INSTRUMENT_OK = re.compile(r"^[A-Za-z0-9]+(_[A-Za-z0-9]+)*$")
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
 _TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
+_GRAN_MINUTES = {"S5": 5 / 60, "S10": 10 / 60, "S15": 0.25,
+                 "S30": 0.5, "M1": 1, "M2": 2, "M4": 4, "M5": 5,
+                 "M10": 10, "M15": 15, "M30": 30, "H1": 60,
+                 "H2": 120, "H3": 180, "H4": 240, "H6": 360,
+                 "H8": 480, "H12": 720, "D1": 1440, "W1": 10080,
+                 "MN1": 43200}
+#: Interior gap above this is a data hole, not calendar
+#: (native loader's HOLE_DAYS doctrine).
+_HOLE = pd.Timedelta(days=14)
+
+
+def _spacing_proves(df: pd.DataFrame, granularity: str) -> bool:
+    """Bar spacing proves the requested granularity: no prints
+    finer than the granularity, and (with enough bars to judge)
+    a median step of one granularity unit. H4 bars returned /
+    cached for an H1 request are a mismatch served as requested."""
+    if len(df) < 2:
+        return True  # too few bars to prove or disprove
+    minutes = _GRAN_MINUTES[granularity]
+    diffs = df.index.to_series().diff().dropna() \
+        .dt.total_seconds() / 60.0
+    if (diffs < 0.9 * minutes).any():
+        return False
+    return len(df) < 10 or bool(diffs.median() <= 1.5 * minutes)
 
 
 def _strict_ts(value, what: str) -> pd.Timestamp:
@@ -131,6 +155,11 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
         out = out[out.index < end_ts]
     if start_ts is not None:
         out = out[out.index >= start_ts]
+    if not _spacing_proves(out, granularity):
+        raise ValueError(
+            f"OANDA returned bars whose spacing does not prove "
+            f"{granularity} for {instrument} — granularity "
+            f"mismatch refused")
     return out
 
 
@@ -151,7 +180,7 @@ def load_oanda(granularity: str, start: str, end: str,
     end_ts = _strict_ts(end, "end")
     if end_ts <= start_ts:
         raise ValueError(f"unusable range {start!r}..{end!r}")
-    if cp.exists() and not refresh:
+    if cp.exists() and not cp.is_symlink() and not refresh:
         try:
             df = clean_bars(pd.read_csv(cp, index_col=0))
         except (OSError, ValueError, KeyError, TypeError):
@@ -164,13 +193,25 @@ def load_oanda(granularity: str, start: str, end: str,
         # gap (weekend/holiday), else refetch.
         df = df[(df.index >= start_ts) & (df.index < end_ts)]
         tol = pd.Timedelta(days=4)
+        # Endpoints alone are a coverage lie: a cache clustered
+        # at both ends with a multi-year interior hole, or
+        # another granularity's bars, must refetch — not serve
+        # as this window's history.
+        max_gap = (df.index[1:] - df.index[:-1]).max() \
+            if len(df) > 1 else _HOLE + tol
         if len(df) > 100 and df.index[0] <= start_ts + tol \
-                and df.index[-1] >= end_ts - tol:
+                and df.index[-1] >= end_ts - tol \
+                and max_gap <= _HOLE \
+                and _spacing_proves(df, granularity):
             return df
     df = fetch_oanda_range(INSTRUMENT, granularity, start, end)
     if len(df) == 0:
         raise RuntimeError(
             f"OANDA returned no {granularity} candles for {start}..{end}")
+    if cp.is_symlink():
+        # Never write through a planted symlink; the fetched
+        # bars are still returned, just not cached there.
+        return df
     cp.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(cp)
     return df

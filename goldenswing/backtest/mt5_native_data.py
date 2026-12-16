@@ -116,16 +116,17 @@ def _clean_numeric(series: pd.Series) -> pd.Series:
         return pd.Series(np.nan, index=series.index, dtype=float)
 
     def _one(v):
-        if isinstance(v, (bool, np.bool_, complex,
-                          np.complexfloating)):
+        if isinstance(v, (bool, np.bool_, bytes, bytearray,
+                          complex, np.complexfloating)):
             return np.nan
         if isinstance(v, str):
             # feed4: one corrupt CSV cell ("True") turns the whole
             # column object/str; numeric strings are real data,
-            # bool/junk strings are absent, never 1.0.
+            # bool/junk strings are absent, never 1.0. Strict
+            # numeric shape only: float() also accepts "1_000"
+            # and "infinity", which no MT5 export prints.
             t = v.strip()
-            if not t or t.lower() in ("true", "false", "nan",
-                                      "inf", "-inf", "+inf"):
+            if not _NUMERIC_STR.match(t):
                 return np.nan
             v = t
         try:
@@ -452,11 +453,29 @@ def _normalize_bars(df: pd.DataFrame, source: str) -> pd.DataFrame:
     if len(df) and not len(out):
         raise ValueError(f"{source}: no sound timestamps")
     out = out.set_index("timestamp").sort_index()
-    out = out[~out.index.duplicated(keep="first")]
     for col in ("open", "high", "low", "close"):
         if col not in out.columns:
             raise ValueError(f"{source}: missing {col} column")
         out[col] = _clean_numeric(out[col])
+    if out.index.duplicated().any():
+        # Identical duplicate prints dedupe; a stamp with two
+        # different sound OHLC prints is corrupt tape (neither
+        # print trustworthy) — loud, like an OHLC violation,
+        # never keep-first serving one of them as native bars.
+        ohlc = out[["open", "high", "low", "close"]] \
+            .to_numpy(dtype=float)
+        finite = np.isfinite(ohlc).all(axis=1)
+        for ts in out.index[out.index.duplicated(keep=False)] \
+                .unique():
+            rows = ohlc[(out.index == ts) & finite]
+            if len({tuple(r) for r in rows}) > 1:
+                raise ValueError(
+                    f"{source}: divergent duplicate bars at {ts}")
+        # Prefer a sound print over a corrupt one at its stamp.
+        out = out.assign(_finite=finite).sort_values(
+            "_finite", kind="stable")
+        out = out[~out.index.duplicated(keep="last")] \
+            .drop(columns=["_finite"]).sort_index()
     # NaN comparisons are False: finiteness/positivity explicit, or
     # NaN/inf/negative bars sail through the geometry check.
     bad = (~out[["open", "high", "low", "close"]].map(
@@ -563,7 +582,8 @@ def coverage_report(data_dir: Path | None = None,
         for pattern in candidates.get(tf, ()):  # pragma: no branch
             matches = sorted(
                 p for p in base.glob(pattern)
-                if p.resolve().parent == base.resolve())
+                if not p.is_symlink()
+                and p.resolve().parent == base.resolve())
             if not matches:
                 continue
             # Concatenate all matching files for the TF (same TF
@@ -580,6 +600,23 @@ def coverage_report(data_dir: Path | None = None,
                 cov.error = f"{pattern}: no sound bars"
                 continue
             frame = pd.concat(frames)
+            divergent_ts = None
+            if frame.index.duplicated().any():
+                # Same stamp, different sound prints across
+                # files: corrupt tape, this candidate does not
+                # serve (next candidate may).
+                ohlc = frame[["open", "high", "low", "close"]] \
+                    .to_numpy(dtype=float)
+                for ts in frame.index[
+                        frame.index.duplicated(keep=False)].unique():
+                    rows = ohlc[frame.index == ts]
+                    if len({tuple(r) for r in rows}) > 1:
+                        divergent_ts = ts
+                        break
+            if divergent_ts is not None:
+                cov.error = (f"{pattern}: divergent duplicate "
+                             f"bars at {divergent_ts}")
+                continue
             frame = frame[~frame.index.duplicated(keep="first")].sort_index()
             cov.source = ", ".join(p.name for p in matches)
             cov.built_from_ticks = "_from_ticks" in pattern
@@ -887,7 +924,8 @@ def load_native_ticks(data_dir: Path | None = None,
     for pattern in _tick_candidates(symbol):
         matches = sorted(
             q for q in base.glob(pattern)
-            if q.resolve().parent == base.resolve())
+            if not q.is_symlink()
+            and q.resolve().parent == base.resolve())
         if not matches:
             continue
         frames = []
@@ -956,14 +994,34 @@ def ticks_from_m1(m1: pd.DataFrame) -> list[dict]:
     # Proxy ticks are a tape: sorted, one bar per stamp (keep
     # last), never unsorted/duplicated lookahead fodder.
     m1 = m1[m1.index.notna()].sort_index()
+    if m1.index.duplicated().any() and all(
+            c in m1.columns
+            for c in ("open", "high", "low", "close")):
+        # A stamp with two different prints mints no proxy
+        # ticks; identical duplicates dedupe.
+        divergent = set()
+        for ts in m1.index[m1.index.duplicated(keep=False)] \
+                .unique():
+            try:
+                prints = {
+                    tuple(row.get(c) for c in
+                          ("open", "high", "low", "close"))
+                    for _, row in m1.loc[[ts]].iterrows()}
+            except TypeError:  # unhashable junk print
+                prints = {(), (1,)}
+            if len(prints) > 1:
+                divergent.add(ts)
+        if divergent:
+            m1 = m1[~m1.index.isin(divergent)]
     m1 = m1[~m1.index.duplicated(keep="last")]
     for ts, row in m1.iterrows():
         if pd.isna(ts) or ts < floor or ts > ceil:
             continue
         raw = [row.get(c) for c in ("open", "high", "low", "close")]
-        if any(isinstance(v, (bool, np.bool_, complex,
+        if any(isinstance(v, (bool, np.bool_, str, bytes,
+                              bytearray, complex,
                               np.complexfloating)) for v in raw):
-            continue  # bool bar mints no proxy ticks
+            continue  # bool/string bar mints no proxy ticks
         try:
             prices = [float(v) for v in raw]
         except (TypeError, ValueError, OverflowError):

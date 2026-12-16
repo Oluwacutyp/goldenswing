@@ -237,6 +237,17 @@ def _check_spacing(frame, tf: str, symbol: str, *,
         raise MT5Unavailable(
             f"web-terminal {symbol} {tf}: sub-{tf} bar spacing "
             "(wrong timeframe reply)")
+    if not median and len(frame) >= 3 \
+            and float(diffs.median()) > period \
+            and bool((diffs == diffs.iloc[0]).all()):
+        # Regular coarser spacing (data5b audit): daily bars
+        # wearing an H1 range request served as H1 history.
+        # A sparse-but-honest range has irregular gaps; an
+        # exactly regular coarser grid is another timeframe.
+        raise MT5Unavailable(
+            f"web-terminal {symbol} {tf}: spacing "
+            f"{float(diffs.median()):.0f}s is not {tf} "
+            f"({period}s) (wrong timeframe reply)")
     if median and len(frame) >= 3 \
             and float(diffs.median()) != period:
         raise MT5Unavailable(
@@ -389,7 +400,15 @@ def candles_to_frame(candles: Sequence[CandleLike],
             residues[r["time"] % step] = \
                 residues.get(r["time"] % step, 0) + 1
         grid = max(residues, key=lambda k: residues[k])
+        _before = len(rows)
         rows = [r for r in rows if r["time"] % step == grid]
+        if _before >= 6 and len(rows) * 2 < _before:
+            # A finer timeframe's records (M5 wearing H1):
+            # the grid filter silently kept an hourly subset
+            # and served it as H1 history (data5b audit).
+            # Dropping most of the reply is a wrong series,
+            # not off-grid corruption.
+            return empty
     # Duplicate stamps: divergent re-print dropped against the
     # first print at that stamp; non-divergent keeps the last.
     deduped = []
@@ -477,7 +496,9 @@ def tick_to_dict(tick: TickLike,
         if counts[name] is None:
             raise ValueError(
                 f"corrupt web-terminal tick: {type(tick).__name__}")
-    if bid is None or ask is None or bid < MIN_PRICE or ask < bid \
+    # Locked bid==ask is a degenerate spread (data5b audit):
+    # zero friction passes every spread gate downstream.
+    if bid is None or ask is None or bid < MIN_PRICE or ask <= bid \
             or ask > MAX_PRICE \
             or ask - bid > max(0.05 * bid, 1.0) \
             or stamp is None \
@@ -535,6 +556,8 @@ class WebTerminalFeed:
         self._last_tick_ts: datetime | None = None
         self._last_tick_bid: float | None = None
         self._anchor_bid: float | None = None
+        self._jump_anchor: float | None = None
+        self._jump_count = 0
         self._last_tick_received = 0.0
         # The push callback runs on the client's thread while
         # tick() reads on the engine's: unguarded, two pushes
@@ -569,22 +592,50 @@ class WebTerminalFeed:
                 self._last_tick_ts = None
                 self._last_tick_bid = None
                 self._anchor_bid = None
+                self._jump_anchor = None
+                self._jump_count = 0
             now = datetime.now(timezone.utc)
-            if (now - parsed["time"]).total_seconds() \
-                    > MAX_TICK_AGE_SECONDS:
-                return  # delayed/replayed print is not a live quote
+            _age = (now - parsed["time"]).total_seconds()
+            if _age > MAX_TICK_AGE_SECONDS \
+                    or _age < -MAX_FUTURE_SKEW_SECONDS:
+                # Delayed/replayed print is not a live quote;
+                # beyond the documented future-skew bound a
+                # print is corrupt, never cached to out-order
+                # every real tick behind it.
+                return
             if self._last_tick_ts is not None:
                 if parsed["time"] < self._last_tick_ts:
                     return
-                dt = (parsed["time"]
-                      - self._last_tick_ts).total_seconds()
-                if 0 < dt <= MAX_JUMP_WINDOW_SECONDS \
-                        and self._last_tick_bid is not None \
-                        and abs(parsed["bid"] - self._last_tick_bid) \
+                if self._last_tick_bid is not None \
+                        and abs(parsed["bid"]
+                                - self._last_tick_bid) \
                         > max(DIVERGENT_DUPLICATE_FLOOR,
                               DIVERGENT_DUPLICATE_FRACTION
                               * abs(self._last_tick_bid)):
-                    return  # instant jump: not this series
+                    # Jump print (data5b audit): the old 10s
+                    # window let a single print 11s later jump
+                    # 50% straight into the served quote.
+                    # Held until a sustained cluster at the
+                    # new level confirms (MT5 pump shape);
+                    # the expired-cache reset above bounds
+                    # this to a live stream's silence window.
+                    if self._jump_anchor is not None and abs(
+                            parsed["bid"] - self._jump_anchor) \
+                            <= max(
+                                DIVERGENT_DUPLICATE_FLOOR,
+                                DIVERGENT_DUPLICATE_FRACTION
+                                * abs(self._jump_anchor)):
+                        self._jump_count += 1
+                    else:
+                        self._jump_anchor = parsed["bid"]
+                        self._jump_count = 1
+                    if self._jump_count < 3:
+                        return
+                    self._jump_anchor = None
+                    self._jump_count = 0
+                else:
+                    self._jump_anchor = None
+                    self._jump_count = 0
                 if parsed["time"] == self._last_tick_ts:
                     # Same-timestamp divergent print is not this
                     # series (4000 -> 4600 inside one stamp).
@@ -728,18 +779,44 @@ class WebTerminalFeed:
         none arrived or the cached print has expired (stream
         died — a hours-old quote is not a live price)."""
         with self._tick_lock:
-            if self._last_tick is None \
+            if not isinstance(self._last_tick, dict) \
                     or self._last_tick_ts is None:
                 return None
-            stamp_age = (datetime.now(timezone.utc)
-                         - self._last_tick_ts).total_seconds()
+            try:
+                stamp_age = (datetime.now(timezone.utc)
+                             - self._last_tick_ts).total_seconds()
+            except Exception:  # noqa: BLE001 - corrupt cache
+                stamp_age = None
             receipt_age = time.monotonic() \
-                - self._last_tick_received
-            if stamp_age > MAX_TICK_AGE_SECONDS \
-                    or receipt_age > MAX_TICK_AGE_SECONDS:
+                - self._last_tick_received \
+                if isinstance(self._last_tick_received,
+                              (int, float)) else None
+            # Revalidate the cached quote itself (data5b
+            # audit): a mutated degenerate/future cache was
+            # served verbatim as a live price.
+            bid = _fin(self._last_tick.get("bid"))
+            ask = _fin(self._last_tick.get("ask"))
+            mid = _fin(self._last_tick.get("mid"))
+            spread = _fin(self._last_tick.get("spread"))
+            sound = (
+                bid is not None and ask is not None
+                and MIN_PRICE <= bid < ask <= MAX_PRICE
+                and ask - bid <= max(0.05 * bid, 1.0)
+                and mid is not None and bid <= mid <= ask
+                and spread is not None
+                and abs(spread - (ask - bid)) <= max(
+                    1e-9, 1e-9 * ask))
+            if not sound or stamp_age is None \
+                    or stamp_age > MAX_TICK_AGE_SECONDS \
+                    or stamp_age < -MAX_FUTURE_SKEW_SECONDS \
+                    or receipt_age is None \
+                    or receipt_age > MAX_TICK_AGE_SECONDS \
+                    or receipt_age < -60.0:
                 self._last_tick = None
                 self._last_tick_ts = None
                 self._last_tick_bid = None
                 self._anchor_bid = None
+                self._jump_anchor = None
+                self._jump_count = 0
                 return None
             return dict(self._last_tick)

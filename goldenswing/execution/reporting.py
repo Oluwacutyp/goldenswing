@@ -499,9 +499,34 @@ def load_measured_oos(path: str | Path | None = None) -> list[dict]:
     except (TypeError, ValueError):
         return []
     try:
-        if not p.is_file() or p.stat().st_size > 10_000_000:
+        if p.is_symlink() or not p.is_file() \
+                or p.stat().st_size > 10_000_000:
             return []
-        rows = json.loads(p.read_text(encoding="utf-8-sig")).get("rows", [])
+
+        def _strict(text):
+            def _bad(token):
+                raise ValueError(f"non-strict JSON {token}")
+
+            def _float(s):
+                v = float(s)
+                if not math.isfinite(v):
+                    raise ValueError("non-finite JSON number")
+                return v
+
+            def _pairs(pairs):
+                obj = {}
+                for k, v in pairs:
+                    if k in obj:
+                        raise ValueError(f"duplicate key {k!r}")
+                    obj[k] = v
+                return obj
+
+            return json.loads(text, parse_constant=_bad,
+                              parse_float=_float,
+                              object_pairs_hook=_pairs)
+
+        rows = _strict(p.read_text(encoding="utf-8-sig")).get(
+            "rows", [])
     except (ValueError, AttributeError, OSError):
         # ValueError covers JSONDecodeError and UnicodeDecodeError:
         # a corrupt records file is absent records, never a crash.
@@ -651,6 +676,10 @@ def _parse_ts(value) -> datetime | None:
         return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
+    # 1970/9999 stamps are epoch/fabrication artifacts, never a
+    # journal close that belongs in a recap window.
+    if not 1980 <= ts.year <= 2100:
+        return None
     return ts
 
 
@@ -947,7 +976,16 @@ def build_report_file(journal: TradeJournal, *,
     outside ``out_dir``; the write is atomic."""
     root = Path(__file__).resolve().parents[2]
     out = Path(out_dir) if out_dir else root / "data" / REPORTS_DIRNAME
+    # Never write the report through a symlinked out_dir or
+    # ancestor: it must land where the caller named.
+    absolute = out if out.is_absolute() else Path.cwd() / out
+    if any(p.is_symlink()
+           for p in (absolute, *absolute.parents)):
+        raise ValueError(
+            f"report out_dir {out} is under a symlink")
     out.mkdir(parents=True, exist_ok=True)
+    if out.is_symlink() or not out.is_dir():
+        raise ValueError(f"report out_dir {out} is not a directory")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     safe_name = Path(str(name)).name if name else ""
     if safe_name in ("", ".", "..") or any(
@@ -955,6 +993,9 @@ def build_report_file(journal: TradeJournal, *,
             or len(safe_name) > 200:
         safe_name = f"goldenswing-report-{stamp}.md"
     path = out / safe_name
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(
+            f"report path {path} is a symlink/not a file")
     from ..live.market_hours import trading_day
     _tday = trading_day()
     bundle = report_bundle(

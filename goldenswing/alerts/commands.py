@@ -3072,7 +3072,7 @@ def _backtest_rows_and_unknown(
 
     Unknown R is excluded and counted — never exported as a
     fabricated 0.0R breakeven row."""
-    from goldenswing.execution.learning import r_or_none
+    from goldenswing.execution.learning import pnl_or_none, r_or_none
     from goldenswing.execution.reporting import iter_paper_trades
     if ctx.journal is None:
         return [], 0
@@ -3087,7 +3087,10 @@ def _backtest_rows_and_unknown(
             "playbook": t.get("playbook", "?"),
             "direction": t.get("direction", 0),
             "r_net": r_net,
-            "pnl": t.get("pnl_money"),
+            # Junk pnl_money is unknown PnL (counted in the
+            # summary), never a crash in write_report or a
+            # fabricated $0.
+            "pnl": pnl_or_none(t.get("pnl_money")),
             "reason": t.get("reason", ""),
         })
     return rows, unknown
@@ -3143,14 +3146,38 @@ def build_backtest_export_result(ctx: CommandContext, *,
     out_dir = Path(ctx.reports_dir) if ctx.reports_dir else \
         Path.cwd() / "data" / "reports"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    path, _summary = write_report(
-        rows, out_dir / f"backtest-{stamp}.md",
-        period="paper journal", d1_bars=d1_bars, d1_stale=d1_stale)
+    try:
+        path, _summary = write_report(
+            rows, out_dir / f"backtest-{stamp}.md",
+            period="paper journal", d1_bars=d1_bars,
+            d1_stale=d1_stale)
+    except (ValueError, OSError) as exc:
+        return CommandResult(
+            text=f"export refused: {_safe_exc(exc)}")
     summary = format_summary(_summary)
     caption = summary
     if r_unknown:
         caption += (f"\n{r_unknown} closed trade(s) with unknown "
                     "R excluded from this export.")
+    # A corrupt journal must not export as a clean report:
+    # unreadable lines are named in the caption.
+    bad = getattr(ctx.journal, "last_read_bad_lines", None)
+    if isinstance(bad, bool) or not isinstance(bad, int) \
+            or bad < 0:
+        bad = 0
+        index_bad = getattr(ctx.journal, "index_bad_lines", None)
+        if callable(index_bad):
+            try:
+                v = index_bad()
+            except Exception:  # noqa: BLE001 - count is advisory
+                v = None
+            if isinstance(v, int) and not isinstance(v, bool) \
+                    and v > 0:
+                bad = v
+    if bad:
+        caption += (f"\nWARNING: {bad} unreadable journal "
+                    "line(s) — this export is NOT the whole "
+                    "journal.")
     if drop_back:
         caption += "\nDrop this file back to Muse for review."
     # Caption limit is 1024 chars in the sender; keep it concise.
