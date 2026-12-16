@@ -238,6 +238,13 @@ class TickLogger:
         # {"cols": the file's column layout, "key": last written
         # timestamp (aware datetime) or None, "bid": its bid}.
         self._tails: dict[str, dict] = {}
+        # Global monotonic floor: the newest warehoused stamp
+        # this process knows (any day's seeded/written tail).
+        # Per-day tails alone let a tick stamped yesterday
+        # append into yesterday's file after today's tail was
+        # already warehoused — a cross-midnight inversion of
+        # the series (battery34 seed tests at 00:0x UTC).
+        self._floor_key = None
 
     def _seed_tail(self, day: str, path: Path) -> dict:
         """Read an existing day file's layout + last VALID row so
@@ -395,6 +402,35 @@ class TickLogger:
                 return None
         return key, bid, ask, tvol, rvol
 
+    def _note_floor(self, key) -> None:
+        if key is not None and (self._floor_key is None
+                                or key > self._floor_key):
+            self._floor_key = key
+
+    def _scan_later_floor(self, day: str) -> None:
+        """Seed the newest on-disk day file AFTER ``day`` so
+        its tail joins the monotonic floor before a tick for
+        ``day`` is judged.  Runs only on a day switch, never
+        per tick.  A later file with no valid row (junk /
+        forged-future tail) seeds no key and sets no floor —
+        it must not brick earlier appends."""
+        for tail in self._tails.values():
+            self._note_floor(tail.get("key"))
+        try:
+            names = [p.name for p in
+                     self.directory.glob("mt5_ticks_*.csv")]
+        except OSError:
+            return
+        later = [d for d in (tick_csv_day(n) for n in names)
+                 if d is not None and d > day]
+        if not later:
+            return
+        newest = max(later)
+        if newest not in self._tails:
+            self._seed_tail(
+                newest, self.directory / tick_csv_name(newest))
+        self._note_floor(self._tails[newest].get("key"))
+
     def _open_day(self, day: str) -> None:
         if self._day == day and self._fh is not None \
                 and not self._fh.closed:
@@ -491,7 +527,18 @@ class TickLogger:
                 # symbol field on a generic tick dict.
                 self.dropped_foreign += 1
                 return False
+            if day != self._day:
+                self._scan_later_floor(day)
+            if self._floor_key is not None \
+                    and key0 < self._floor_key:
+                # Earlier than the newest warehoused stamp on
+                # ANY day: an inversion, refused before it can
+                # mint/append an earlier day file.  Equal is
+                # the duplicate/divergent path below.
+                self.dropped_out_of_order += 1
+                return False
             self._open_day(day)
+            self._note_floor(self._tails[day].get("key"))
             assert self._writer is not None
             tail = self._tails[day]
             if tail.get("blocked"):
@@ -583,6 +630,7 @@ class TickLogger:
                 tail["ask"] = ask
                 tail["tick_volume"] = tvol
                 tail["real_volume"] = rvol
+                self._note_floor(key)
             self.rows += 1
             return True
         except Exception:

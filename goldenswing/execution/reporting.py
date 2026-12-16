@@ -159,8 +159,14 @@ def _index_call(journal, name):
 
 
 def _dedupe_trades(trades: list[dict]) -> list[dict]:
-    """One close per identity: a duplicated index/record row
-    (same alert_id + ticket + close stamp) grades once."""
+    """One grade per duplicated row: an exact re-emit of a
+    closed trade (same identity AND same economics/stamps)
+    grades once.  A fresh open after a close reuses the id as
+    a NEW trade (TradeBookFold's rule) — keying on
+    alert_id + ticket + close stamp alone collapsed that
+    second trade whenever both closes shared a stamp, so
+    iter/index graded one trade the scan and PerformanceBook
+    graded as two (battery34 id_reuse)."""
     seen = set()
     out = []
     for t in trades:
@@ -168,7 +174,14 @@ def _dedupe_trades(trades: list[dict]) -> list[dict]:
         if isinstance(aid, (str, int)) and not isinstance(aid, bool) \
                 and str(aid):
             key = (str(aid), str(t.get("ticket") or ""),
-                   str(t.get("closed_ts") or ""))
+                   str(t.get("closed_ts") or ""),
+                   str(t.get("opened_ts") or ""),
+                   str(t.get("playbook") or ""),
+                   str(t.get("direction") or ""),
+                   str(t.get("entry") or ""),
+                   str(t.get("exit") or ""),
+                   str(t.get("r_net") or ""),
+                   str(t.get("pnl_money") or ""))
             if key in seen:
                 continue
             seen.add(key)
@@ -285,6 +298,9 @@ def trade_book_scan(journal: TradeJournal, today: str
         if opened is not None and today \
                 and _trading_day_of_ts(ts) == today:
             todays.append(_join_open_close(opened, r))
+    # Same dedupe the index path applies above, so scan and
+    # index answer identically on every stream.
+    todays = _dedupe_trades(todays)
     todays.sort(key=_ts_key)
     bad = _exact_int(getattr(journal, "last_read_bad_lines", 0))
     return todays, fold.open_positions(), \

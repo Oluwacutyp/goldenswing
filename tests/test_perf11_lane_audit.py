@@ -151,20 +151,22 @@ def test_score_window_levels_in_pass():
 
 
 def test_snapshot_pool_partition_junk():
+    # Sound pools carry the full LiquidityPool shape
+    # (side/strength/created_at); the snapshot's junk guard
+    # drops a pool missing any of it, so fixtures must too.
+    def pool(price, side, **kw):
+        return SimpleNamespace(
+            price=price, side=side, strength=2, created_at=1,
+            swept_at=kw.get("swept_at"),
+            cleared_at=kw.get("cleared_at"))
     pools = [
-        SimpleNamespace(price=4310.0, swept_at=None,
-                        cleared_at=None),
-        SimpleNamespace(price=4290.0, swept_at=None,
-                        cleared_at=None),
-        SimpleNamespace(price=4320.0, swept_at=5,
-                        cleared_at=None),
-        SimpleNamespace(price="junk", swept_at=None,
-                        cleared_at=None),
+        pool(4310.0, "bsl"),
+        pool(4290.0, "ssl"),
+        pool(4320.0, "bsl", swept_at=5),
+        pool("junk", "bsl"),
         SimpleNamespace(),  # no attrs at all
-        SimpleNamespace(price=float("nan"), swept_at=None,
-                        cleared_at=None),
-        SimpleNamespace(price=4300.0, swept_at=None,
-                        cleared_at=None),  # at close: neither
+        pool(float("nan"), "bsl"),
+        pool(4300.0, "bsl"),  # at close: neither
     ]
     reader = MarketReader()
     kw = {"t": 10, "ts": "t", "close": 4300.0, "atr": 10.0,

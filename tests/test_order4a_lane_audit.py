@@ -38,10 +38,17 @@ class Hostile:
 def _runner_stub(auto_execute=False, dispatch_msg="✅ EXECUTE ok"):
     import goldenswing.execution.runner as R
     r = object.__new__(R.LiveRunner)
-    r.cfg = SimpleNamespace(instrument="XAUUSD", mode="swing",
-                            auto_execute=auto_execute, min_score=60.0,
-                            forecast_bundle_path=None,
-                            hierarchy_required=False)
+    # Real config, not a namespace: run_bars/run_* re-validate the
+    # cfg fail-closed on entry (config4c), so the fake must carry
+    # validate() and every field the runner reads.
+    r.cfg = R.RunnerConfig(instrument="XAUUSD", mode="swing",
+                           min_score=60.0,
+                           forecast_bundle_path=None,
+                           hierarchy_required=False)
+    # Mutate AFTER construction so junk auto_execute reaches the
+    # _emit_alert exact-bool gate unvalidated (defense in depth);
+    # entry points that re-validate coerce it back to False.
+    r.cfg.auto_execute = auto_execute
     r._alerts = {}
     r.service = SimpleNamespace(
         process=lambda *a, **k: SimpleNamespace(alert_id="A1"))

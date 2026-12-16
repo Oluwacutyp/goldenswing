@@ -229,14 +229,18 @@ def test_screenshot_provisioned_cache_windows_path(monkeypatch,
     cands = screenshot._provisioned_candidates()
     assert str(exe) in cands
     # Non-latin-1 provenance degrades, never drops the stamp.
-    # Fixture carries a CRC-valid IHDR: corrupt heads are
-    # returned untouched by design (web3 hardening).
+    # Fixture is a COMPLETE png (CRC-valid IHDR + IEND):
+    # corrupt heads and truncated files are returned
+    # untouched by design (web3 hardening).
     import struct
     import zlib
     ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
     head = (screenshot.PNG_SIGNATURE
             + struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr
             + struct.pack(
-                ">I", zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF))
+                ">I", zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF)
+            + struct.pack(">I", 0) + b"IEND"
+            + struct.pack(
+                ">I", zlib.crc32(b"IEND") & 0xFFFFFFFF))
     png = screenshot.stamp_png_text(head, {"rung": "🟢"})
     assert b"rung" in png

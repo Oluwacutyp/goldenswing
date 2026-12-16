@@ -211,38 +211,48 @@ def test_statebundle_index_counts_not_trusted(tmp_path):
     assert man["journal_records"] == 1
 
 
-def _anchor_ctx(tmp_path, journal_to, leaf_count):
+def _anchor_ctx(tmp_path, **overrides):
+    # A REAL valid epoch (journal4a: empty epochs cannot be
+    # anchored and verify_chain rejects empty leaves; the
+    # journal range is 1-based and its length == leaf count).
+    # Overrides forge exactly one field on top of the valid
+    # record, so each refusal below names that field.
     from goldenswing.live.anchor import (
         GENESIS_EPOCH_ROOT,
         chain_epoch_root,
+        leaf_hash,
         merkle_root,
     )
     data = tmp_path / "data"
     det = data / "deterministic"; det.mkdir(parents=True)
     (data / "mt5_journal.jsonl").write_text('{"type":"note"}\n')
     (det / "deterministic.gsj").write_bytes(b"")
-    root = merkle_root([])
-    rec = {"anchor_seq": 1, "leaves": [], "leaf_count": leaf_count,
+    leaves = [leaf_hash(i, "ab" * 32, "2026-12-15")
+              for i in range(1, 6)]
+    root = merkle_root(leaves)
+    rec = {"anchor_seq": 1, "leaves": leaves,
+           "leaf_count": len(leaves),
            "merkle_root": root, "prev_epoch_root": GENESIS_EPOCH_ROOT,
            "epoch_root": chain_epoch_root(GENESIS_EPOCH_ROOT, root),
-           "timestamp": "2026-12-15", "journal_from": 0,
-           "journal_to": journal_to, "signatures": {}}
+           "timestamp": "2026-12-15", "journal_from": 1,
+           "journal_to": 5, "signatures": {}}
+    rec.update(overrides)
     (det / "anchors.jsonl").write_text(json.dumps(rec) + "\n")
     return _ctx(data, tmp_path / "rep")
 
 
-@pytest.mark.parametrize("journal_to,leaf_count", [
-    ("5\n## FORGED integrity verified", 0),
-    (5, 999999), (5, True), (-1, 0), (5.0, 0)])
-def test_statebundle_anchor_fields_validated(tmp_path, journal_to,
-                                             leaf_count):
-    ctx = _anchor_ctx(tmp_path, journal_to, leaf_count)
+@pytest.mark.parametrize("overrides", [
+    {"journal_to": "5\n## FORGED integrity verified"},
+    {"leaf_count": 999999}, {"leaf_count": True},
+    {"journal_to": -1}, {"journal_to": 5.0}])
+def test_statebundle_anchor_fields_validated(tmp_path, overrides):
+    ctx = _anchor_ctx(tmp_path, **overrides)
     with pytest.raises(StateBundleError):
         build_state_bundle(ctx)
 
 
 def test_statebundle_anchor_valid_record_ok(tmp_path):
-    ctx = _anchor_ctx(tmp_path, 5, 0)
+    ctx = _anchor_ctx(tmp_path)
     zp, man = build_state_bundle(ctx)
     assert man["anchor_journal_through"] == 5
     with zipfile.ZipFile(zp) as z:

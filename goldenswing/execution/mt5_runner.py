@@ -573,7 +573,7 @@ def _finite_float(value) -> float | None:
     try:
         f = float(value)
     except (OverflowError, ValueError):
-        return None
+        return None  # unconvertible config number: absent, fail closed
     return f if math.isfinite(f) else None
 
 
@@ -639,7 +639,7 @@ def _sanitize_warm_tfs(value) -> tuple[str, ...]:
     try:
         items = list(value)
     except TypeError:
-        return ()
+        return ()  # non-iterable roster: no warmup TFs, never crash
     return tuple(dict.fromkeys(
         t.strip() for t in items
         if isinstance(t, str) and t.strip() in _WARM_TFS))

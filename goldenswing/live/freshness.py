@@ -58,7 +58,7 @@ import numpy as np
 import pandas as pd
 
 from .multitf import find_swings
-from .zones import SWING_N, score_zone
+from .zones import SWING_N, StructuralZone, score_zone
 
 MITIGATION_PUSH_ATR = 0.5
 FALSE_BREAK_RETURN_BARS = 2
@@ -354,13 +354,30 @@ def evaluate_zone_freshness(zone, frame, atr: float, *, m15=None,
     # freshness owns the false-break adjustment (-10).
     try:
         import copy as _copy
-        zc = _copy.copy(zone) if not isinstance(zone, dict) \
-            else dict(zone)
-        if isinstance(zc, dict):
-            zc["weak_break"] = False
+        if isinstance(zone, dict):
+            # score_zone is StructuralZone-typed (junk types score
+            # 0/noise); a DB dict zone must be materialised first
+            # or every dict zone reads effective score 0 and never
+            # arms.  Unknown keys (zone_id, lifecycle, ...) drop;
+            # geometry/type junk still scores 0 in score_zone.
+            import dataclasses as _dc
+            _fields = {f.name for f in _dc.fields(StructuralZone)}
+            _kw = {k: v for k, v in zone.items()
+                   if k in _fields and k != "_key_cache"}
+            _kw.setdefault("tf", tf)
+            _kw.setdefault("side", str(_zf(zone, "side", "")))
+            _kw.setdefault("level", level)
+            _kw.setdefault("top", level)
+            _kw.setdefault("bottom", level)
+            zc = StructuralZone(**_kw)
         else:
-            zc.weak_break = False
-        base, _ = score_zone(zc, others or [zone], age_d1=age_d1)
+            zc = _copy.copy(zone)
+        zc.weak_break = False
+        # Exclude the zone itself from others: zc is a copy, so
+        # score_zone's identity self-skip cannot fire and the
+        # zone would count toward its own confluence pool.
+        _others = [o for o in (others or [zone]) if o is not zone]
+        base, _ = score_zone(zc, _others, age_d1=age_d1)
     except Exception:
         base = stored_score
 

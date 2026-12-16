@@ -117,7 +117,12 @@ def test_mt5_poll_status_fails_after_gap_backfill_fails():
 
 def test_mt5_ticks_range_window_is_exact():
     feed = _mt5_feed()
-    out = feed.ticks_range(NOW - timedelta(hours=1), NOW)
+    # Fresh now, not module-level NOW: the fake's recent tick
+    # is stamped at CALL time (now-60s), so a window ending
+    # at import time excludes it once the batch has run
+    # >60s past collection (battery34 batch16).
+    now = datetime.now(timezone.utc)
+    out = feed.ticks_range(now - timedelta(hours=1), now)
     assert len(out) == 1  # the day-old tick is outside [start, end)
 
 

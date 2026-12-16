@@ -212,7 +212,12 @@ def test_except_pass_census_is_the_benign_set_only():
     # 45 on 21ef458 (battery33): +1 reason-carrying guard from
     # lanes since battery31; all 45 sites re-read — observation/
     # render/best-effort only, every site reasoned below.
-    assert len(sites) == 45
+    # 46 on 297b5bd (battery34): +1 reason-carrying guard from
+    # lanes since battery33; all 46 sites re-read — observation/
+    # render/evidence/best-effort only (incl. heartbeat tmp
+    # unlink, original exception re-raised), every site
+    # reasoned below.
+    assert len(sites) == 46
     for node in sites:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

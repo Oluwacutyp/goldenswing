@@ -229,7 +229,13 @@ def test_except_return_census():
     # 174 on 3452dd0 (battery32): +2 net ending handlers, both
     # single-statement reasoned (asserted below); multi (91)
     # and bare-raise (7) unchanged.
-    assert len(ending) == 174
+    # 180 on 297b5bd (battery34): +6 net ending handlers since
+    # battery32 = four single-statement fail-closed config
+    # guards (67 -> 71, reasoned below) + two raise-ending
+    # propagations (report-then-die / NativeCallKilled class,
+    # reasoned in place); multi (91) and bare-raise (7)
+    # unchanged.
+    assert len(ending) == 180
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -262,7 +268,11 @@ def test_except_return_census():
     # handlers above is single-statement, reasoned in place.
     # 67 on 3452dd0 (battery32): both net ending handlers are
     # single-statement, reasoned in place (asserted below).
-    assert len(single) == 67
+    # 71 on 297b5bd (battery34): four net single-statement
+    # handlers added since battery32 (config4c fail-closed
+    # parse/roster/kill-switch guards), reasoned in place
+    # (asserted below).
+    assert len(single) == 71
     for node in single:
         window = lines[node.lineno - 1:node.body[0].lineno + 1]
         assert any("#" in line for line in window), (

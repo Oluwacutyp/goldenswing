@@ -103,12 +103,12 @@ def _valid_id(value) -> bool:
 
 
 def _damaged(value) -> bool:
-    # A stated "false" is no damage; any other stated junk
-    # is damage (fail-closed, journal4c).
-    if isinstance(value, str):
-        return value.strip().lower() not in (
-            "", "false", "0", "no", "none")
-    return value not in (None, False, 0, 0.0)
+    # Fail closed, exactly as book_evaluation._damaged: only
+    # an exact zero/empty is an undamaged window.  A stated
+    # "false" string is junk type, never parsed into a
+    # boolean — corrupt is absent, not coerced (battery34:
+    # "false" graded a window the sibling cycle degraded).
+    return value not in (None, False, 0, 0.0, "")
 
 #: Journal record type for one grading snapshot.
 RECORD_TYPE = "book_grading"
@@ -451,12 +451,13 @@ def _row(slot: dict) -> dict:
         "graded": graded,
         "outcomes": outcomes,
         "invalidated": invalidated,
-        # Rate from the clamped invalidated count; an
-        # inconsistent distribution still never reads
-        # measured (status below, render re-derives).
+        # An inconsistent distribution (outcomes do not sum
+        # to graded — e.g. 30 invalidated over 25 graded) is
+        # corrupt state: survival is absent, never a clamped
+        # 0.0 dressed as a measured rate (battery34).
         "survival_rate": (
             round((graded - invalidated) / graded, 4)
-            if graded else None),
+            if graded and consistent else None),
         "status": ("measured" if graded >= MIN_GRADED
                    and consistent else "insufficient_data"),
     }
