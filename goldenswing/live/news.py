@@ -605,7 +605,7 @@ class NewsCalendar:
                         daemon=True)
                     try:
                         self._fetch_thread.start()
-                    except RuntimeError:
+                    except BaseException:  # noqa: BLE001 — spawn
                         # Thread spawn refused: serve last-known,
                         # never raise into the order path.
                         self._fetching = False
@@ -622,7 +622,19 @@ class NewsCalendar:
             self._last_attempt_mono = mono
         # Synchronous fetch for this caller — outside the lock,
         # so concurrent reads are not blocked behind it.
-        events, status, detail, age = self._load_or_fetch(now)
+        # win5b: a load/fetch raising (cache read, save, clean)
+        # left _fetching=True for the process life — every later
+        # read served fetch_in_progress blindness and no retry
+        # ever ran.  Degrade to UNKNOWN, flag always cleared.
+        try:
+            events, status, detail, age = self._load_or_fetch(now)
+        except Exception:  # noqa: BLE001 — outage is a state
+            events, status, detail, age = [], "UNKNOWN", \
+                "fetch_failed", 0.0
+        except BaseException:
+            with self._lock:
+                self._fetching = False
+            raise
         with self._lock:
             self._fetching = False
             if status in ("OK", "STALE") and events:
@@ -640,8 +652,10 @@ class NewsCalendar:
     def _revalidate(self, now: datetime) -> None:
         try:
             events, status, detail, age = self._load_or_fetch(now)
-        except Exception:  # noqa: BLE001 — background refresh
-            # must never take the calendar (or a thread) down
+        except BaseException:  # noqa: BLE001 — background refresh
+            # must never take the calendar (or a thread) down;
+            # win5b: SystemExit in the fetcher wedged _fetching
+            # True forever (only Exception was caught).
             events, status, detail, age = [], "UNKNOWN", \
                 "fetch_failed", 0.0
         with self._lock:

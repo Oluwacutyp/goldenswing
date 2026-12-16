@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 from goldenswing.live.journal_lock import (
     journal_transaction, _journal_length, append_journal_record)
 from enum import Enum
-from ..state_io import replace_with_retry
+from ..state_io import (atomic_write_json, loads_state_json,
+                        read_state_text)
 
 
 class Status(Enum):
@@ -462,26 +463,23 @@ def write_snapshot(snapshot_path: str, live: "LiveStats", journal_seq: int) -> N
     snapshot is missing, corrupt, or newer than the journal, the rebuild
     falls back to full replay — slower, always correct.
     """
-    tmp = snapshot_path + ".tmp"
-    os.makedirs(os.path.dirname(os.path.abspath(snapshot_path)), exist_ok=True)
-    with open(tmp, "w", encoding="utf-8", errors="replace") as f:
-        json.dump({
-            "schema_v": SNAPSHOT_SCHEMA_VERSION,
-            "journal_seq": journal_seq,
-            "trades": live.trades,
-            "wins": live.wins,
-            "total_r": live.total_r,
-            "gross_win_r": live.gross_win_r,
-            "gross_loss_r": live.gross_loss_r,
-            "recent_rs": live.recent_rs[-60:],
-            "recent_records": live.recent_records[-200:],
-            "field_counts": live.field_counts,
-            "total_execution_cost_r": live.total_execution_cost_r,
-            "trades_with_exec_data": live.trades_with_exec_data,
-        }, f)
-        f.flush()
-        os.fsync(f.fileno())
-    replace_with_retry(tmp, snapshot_path)  # atomic on POSIX
+    # Unique mkstemp tmp via the seam (win5c): the fixed
+    # "<path>.tmp" was a symlink write-through and a
+    # two-writer collision; strict JSON (NaN -> null).
+    atomic_write_json(snapshot_path, {
+        "schema_v": SNAPSHOT_SCHEMA_VERSION,
+        "journal_seq": journal_seq,
+        "trades": live.trades,
+        "wins": live.wins,
+        "total_r": live.total_r,
+        "gross_win_r": live.gross_win_r,
+        "gross_loss_r": live.gross_loss_r,
+        "recent_rs": live.recent_rs[-60:],
+        "recent_records": live.recent_records[-200:],
+        "field_counts": live.field_counts,
+        "total_execution_cost_r": live.total_execution_cost_r,
+        "trades_with_exec_data": live.trades_with_exec_data,
+    })
 
 
 
@@ -635,16 +633,15 @@ class DivergenceMonitor:
         if not os.path.exists(p):
             return {}
         try:
-            with open(p, encoding="utf-8-sig") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, ValueError):
+            data = loads_state_json(read_state_text(p))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
             return {}
 
     def _save_segment_streaks(self, streaks: dict) -> None:
-        tmp = self._segment_streak_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8", errors="replace") as f:
-            json.dump(streaks, f)
-        replace_with_retry(tmp, self._segment_streak_path())
+        # Seam write (win5c): fixed tmp was a symlink
+        # write-through; this save also had no fsync at all.
+        atomic_write_json(self._segment_streak_path(), streaks)
 
     def _update_segment_streak(self, streaks: dict, c: Check) -> dict:
         """Graduation hysteresis bookkeeping. Streak = consecutive OK-and-

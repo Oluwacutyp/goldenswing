@@ -2456,7 +2456,21 @@ class ZoneCache:
         version.  ``zones`` = full active list (from the store's
         mirror).  Infallible reference swap — the caller persists
         to SQLite BEFORE swapping, so a persist failure never
-        leaves a swapped-but-unpersisted cache."""
+        leaves a swapped-but-unpersisted cache.
+
+        win5b: the build runs UNDER the swap lock.  Building
+        outside it let a slow swap (started first, older data)
+        publish after a newer swap and silently rewind the
+        cache — version still incremented, so nothing looked
+        wrong.  Readers never take this lock, so holding it
+        across the build stalls only other writers.
+        """
+        with self._lock:
+            return self._swap_locked(zones, outcomes, tick_id,
+                                     reason=reason)
+
+    def _swap_locked(self, zones, outcomes, tick_id, *,
+                     reason: str = "bar close") -> int:
         # Freeze on publish (conc4c): the snapshot is immutable,
         # so it must not alias the caller's mutable zone objects
         # — the store mirror keeps mutating its zones
@@ -2486,19 +2500,18 @@ class ZoneCache:
             tick_id = ""
         if not isinstance(reason, str):
             reason = "bar close"
-        with self._lock:
-            version = self._current.version + 1
-            self._current = _Snapshot(
-                version=version,
-                zones=tuple(actives),
-                prices=tuple(float(z.level) for z in actives),
-                majors=majors,
-                major_prices=tuple(float(z.level) for z in majors),
-                outcomes=tuple(copy.copy(o)
-                               for o in outcome_items),
-                tick_id=tick_id,
-                reason=reason,
-                refreshed_at=pd.Timestamp.now(tz="UTC").isoformat())
+        version = self._current.version + 1
+        self._current = _Snapshot(
+            version=version,
+            zones=tuple(actives),
+            prices=tuple(float(z.level) for z in actives),
+            majors=majors,
+            major_prices=tuple(float(z.level) for z in majors),
+            outcomes=tuple(copy.copy(o)
+                           for o in outcome_items),
+            tick_id=tick_id,
+            reason=reason,
+            refreshed_at=pd.Timestamp.now(tz="UTC").isoformat())
         return version
 
     def nearby(self, price: float, atr: float, *,
@@ -2556,10 +2569,11 @@ class ZoneCache:
                     (time.perf_counter() - t0) * 1000.0)
                 self._queries += 1
 
-    def last_outcomes_summary(self) -> str:
+    def last_outcomes_summary(self, outcomes=None) -> str:
         """``D1 BROKEN 4227.5, H1 MITIGATED 4210.0`` or ``""``."""
         parts = []
-        for o in self._current.outcomes:
+        for o in (self._current.outcomes
+                  if outcomes is None else outcomes):
             if getattr(o, "outcome", None) in (
                     "MITIGATED", "BROKEN", "EXPIRED",
                     "FADED", "ACTIVATED"):
@@ -2592,7 +2606,8 @@ class ZoneCache:
             "last_tick_id": snap.tick_id,
             "last_refresh_reason": snap.reason,
             "last_refresh_ts": snap.refreshed_at,
-            "last_outcomes": self.last_outcomes_summary(),
+            "last_outcomes": self.last_outcomes_summary(
+                snap.outcomes),
         }
 
 

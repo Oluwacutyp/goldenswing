@@ -1724,6 +1724,16 @@ class ConsolidatedDesk:
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
+        decision = DeskDecision("PROPOSE", risk.reason, risk, proposal,
+                              ledger=self.ledger,
+                              assessment=assessment,
+                              conviction=conviction)
+        # win5b: ledger FIRST.  Recording after the active-set
+        # mutation meant a ledger IO failure lost the decision
+        # but kept the slot (and dropped the superseded actives)
+        # — a retry then conflicted against its own ghost.
+        self.ledger.record(proposal, "PROPOSE", decision.reason,
+                           risk.risk_class)
         for _old in _supersede:
             # Better newcomer wins the level: superseded actives
             # leave the active set (their ledger entries stand).
@@ -1732,12 +1742,6 @@ class ConsolidatedDesk:
         # (its own copy — mutating the decision's proposal must
         # not move the active entry out of conflict/cap range).
         self._active[_key] = _snapshot_proposal(proposal)
-        decision = DeskDecision("PROPOSE", risk.reason, risk, proposal,
-                              ledger=self.ledger,
-                              assessment=assessment,
-                              conviction=conviction)
-        self.ledger.record(proposal, "PROPOSE", decision.reason,
-                           risk.risk_class)
         return decision
 
     @_locked

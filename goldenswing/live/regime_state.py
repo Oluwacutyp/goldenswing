@@ -41,7 +41,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..state_io import replace_with_retry
+from ..state_io import atomic_write_text, loads_state_json, read_state_text
 
 STATE_VERSION = 1
 
@@ -335,7 +335,7 @@ def save_regime_state(path: str | Path, state: RegimeState,
     crash the engine), but the failure is never silent.
     """
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    os.makedirs(path.parent, exist_ok=True)
     if saved_at is not None:
         state.saved_at = saved_at
     payload = state.payload()
@@ -343,21 +343,9 @@ def save_regime_state(path: str | Path, state: RegimeState,
     if reason:
         raise ValueError(f"refusing to persist: {reason}")
     payload["checksum"] = checksum_of(payload)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, sort_keys=True))
-        fh.flush()
-        os.fsync(fh.fileno())
-    replace_with_retry(tmp, path)
-    # fsync the directory so the rename itself is durable.
-    try:
-        dir_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass  # directory fsync is best-effort (Windows lacks it)
+    # Unique mkstemp tmp via the seam (win5c): the fixed
+    # "<name>.tmp" was a symlink write-through / collision.
+    atomic_write_text(path, json.dumps(payload, sort_keys=True))
     return path
 
 
@@ -376,8 +364,7 @@ def load_regime_state(path: str | Path
     if not path.exists():
         return None, "missing", f"no regime state file at {path}"
     try:
-        raw = path.read_text(encoding="utf-8-sig")
-        data = json.loads(raw)
+        data = loads_state_json(read_state_text(path))
     except Exception as exc:  # unreadable / unparseable JSON
         return None, "corrupt", f"regime state unreadable: {exc}"
     if not isinstance(data, dict):

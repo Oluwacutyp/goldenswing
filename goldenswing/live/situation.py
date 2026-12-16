@@ -143,7 +143,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from collections import deque
 from pathlib import Path
 
@@ -153,7 +152,8 @@ import pandas as pd
 from ..features.config import FeatureConfig as _FeatureConfig
 from ..features.divergence import detect_divergences as _detect_divergences
 from ..features.divergence import rsi_wilder as _rsi_wilder
-from ..state_io import replace_with_retry
+from ..finite import sanitize_finite
+from ..state_io import append_jsonl, atomic_write_json
 from . import multitf
 from . import relationships as _relationships
 from .atr_regime import atr_regime as _atr_regime
@@ -1349,11 +1349,12 @@ class SituationKeeper:
         """Append to the keeper JSONL and mirror into the live
         journal when wired (best-effort; the JSONL is the
         authority)."""
-        line = json.dumps(record, default=str)
-        with self.jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        # Seam append (win5c): torn-tail safe, strict JSON
+        # (NaN -> null), per-path lock, FIFO-refusing; the
+        # buffered open("a") glued onto torn fragments and
+        # wrote bare NaN tokens.
+        append_jsonl(self.jsonl_path, record, fsync=True,
+                     default=str)
         if self._journal_append is not None:
             try:
                 self._journal_append(record)
@@ -1372,28 +1373,20 @@ class SituationKeeper:
         tmp in the same directory -> fsync -> os.replace ->
         directory fsync), payload checksummed over the canonical
         JSON of the situation itself."""
-        canonical = json.dumps(situation, sort_keys=True,
-                               default=str)
+        # Sanitize BEFORE checksumming (win5c): the checksum
+        # covered bare-NaN canonical JSON while the file could
+        # only ever carry null, so every NaN-bearing snapshot
+        # failed its own verification on reload.
+        clean = sanitize_finite(situation)
+        canonical = json.dumps(clean, sort_keys=True,
+                               default=str, allow_nan=False)
         payload = {
             "version": SITUATION_VERSION,
             "saved_at": _iso(pd.Timestamp.now(tz="UTC")),
             "checksum": hashlib.sha256(
                 canonical.encode("utf-8")).hexdigest(),
-            "situation": situation,
+            "situation": clean,
         }
-        tmp = self.latest_path.with_suffix(
-            self.latest_path.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, default=str))
-            fh.flush()
-            os.fsync(fh.fileno())
-        replace_with_retry(tmp, self.latest_path)
-        try:
-            dir_fd = os.open(self.dir, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass  # directory fsync is unavailable on some
-            # platforms (Windows) — the replace already landed
+        # Unique mkstemp tmp via the seam (win5c): the fixed
+        # "<name>.json.tmp" was a symlink write-through.
+        atomic_write_json(self.latest_path, payload, default=str)

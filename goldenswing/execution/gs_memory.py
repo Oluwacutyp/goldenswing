@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import math
 import os
 import threading
 import time
@@ -212,7 +213,17 @@ class MemoryWatch:
 
     def __init__(self, log_fn=None, interval_s: float = 300.0):
         self._log = log_fn or (lambda line: print(line, flush=True))
-        self._interval = max(1.0, float(interval_s))
+        # Junk interval (win5b/c): inf waited forever (watch
+        # silently dead), "300"/None/huge-int crashed construction.
+        try:
+            interval = float(interval_s)
+        except (TypeError, ValueError, OverflowError):
+            interval = 300.0
+        if isinstance(interval_s, bool) \
+                or not math.isfinite(interval) or interval <= 0:
+            interval = 300.0
+        self._interval = min(86_400.0, max(1.0, interval))
+        self._check_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_tight_log = 0.0
@@ -221,7 +232,10 @@ class MemoryWatch:
     def check_once(self) -> None:
         """One check: log the memory line, plus a TIGHT warning
         when tight (throttled)."""
-        with contextlib.suppress(Exception):  # the watch never kills
+        # win5b: serialised — a restart's check_once ran the log
+        # callback simultaneously with the old thread's final
+        # check (interleaved/duplicated lines).
+        with self._check_lock, contextlib.suppress(Exception):
             self._log(memory_line())
             if memory_tight():
                 now = time.monotonic()

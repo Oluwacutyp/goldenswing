@@ -23,16 +23,25 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import os
 import pickle
+import re
+import stat
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pandas as pd
 
-from ..state_io import atomic_write_json, fsync_dir, replace_with_retry
+from ..state_io import (
+    atomic_write_json,
+    fsync_dir,
+    loads_state_json,
+    read_state_bytes,
+    read_state_text,
+    replace_with_retry,
+)
 
 #: Bars kept in the rolling buffer.  Must exceed the reader's deepest
 #: lookback (800-bar pools, 252-bar ATR percentile, daily EMA ~1440).
@@ -84,17 +93,34 @@ class StateStore:
     def _meta_path(self) -> Path:
         return self.path / "meta.json"
 
-    def _playbook_path(self, name: str) -> Path:
-        name = str(name)
+    def _legacy_playbook_path(self, name: str) -> Path:
         safe = "".join(c if c.isalnum() or c in "-_" else "_"
                        for c in name)
         if safe != name or not safe:
-            # Sanitization must not merge two playbooks into
-            # one state file ("a/b" vs "a_b"): names that
-            # needed rewriting carry a hash of the original.
-            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+            digest = hashlib.sha256(
+                name.encode("utf-8")).hexdigest()[:8]
             safe = f"{safe or 'playbook'}-{digest}"
         return self.path / "playbooks" / f"{safe}.json"
+
+    def _playbook_path(self, name: str) -> Path:
+        name = str(name)
+        # Canonical names keep their established file.  Any
+        # other name (win5c): reserved device stems (CON.json
+        # was refused by the seam, so that playbook could never
+        # persist), case-only variants (Alpha/alpha merged on
+        # the case-insensitive MT5 filesystem), huge names
+        # (>255-byte component), and unicode-normalization
+        # variants get a bounded sanitized stem + a hash of the
+        # exact name, so distinct playbooks never share a file.
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", name):
+            return self.path / "playbooks" / f"{name}.json"
+        safe = "".join(c if c.isalnum() or c in "-_" else "_"
+                       for c in name)
+        safe = safe.strip("-_")[:40].rstrip("-_") or "playbook"
+        digest = hashlib.sha256(
+            name.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        return (self.path / "playbooks"
+                / f"{safe}-{digest}.json")
 
     # Exec5: pickle.load on a forged bars.pkl executed code.
     # Pickles are HMAC-signed with a key OUTSIDE the store dir
@@ -104,19 +130,49 @@ class StateStore:
     def _key_path(self) -> Path:
         return self.path.parent / (self.path.name + ".hmac-key")
 
-    def _sign_key(self, create: bool = False) -> bytes | None:
+    def _read_sign_key(self) -> bytes | None:
         try:
-            if self._key_path.exists():
-                key = self._key_path.read_bytes()
-                return key if len(key) >= 16 else None
-            if not create:
+            # A symlinked key is attacker-known key material
+            # (planted link to a known file forges signed
+            # pickles); a FIFO key blocks the read (win5c).
+            mode = self._key_path.lstat().st_mode
+            if not stat.S_ISREG(mode):
                 return None
+            key = read_state_bytes(self._key_path)
+            return key if len(key) >= 16 else None
+        except OSError:
+            return None
+
+    def _sign_key(self, create: bool = False) -> bytes | None:
+        if os.path.lexists(self._key_path):
+            return self._read_sign_key()
+        if not create:
+            return None
+        try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             key = os.urandom(32)
-            fd = os.open(self._key_path,
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                fd = os.open(self._key_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+            except FileExistsError:
+                # Another process won the create race (win5c):
+                # read its key (briefly, while it writes)
+                # instead of failing this save outright.
+                for _ in range(50):
+                    existing = self._read_sign_key()
+                    if existing is not None:
+                        return existing
+                    time.sleep(0.01)
+                return None
             with os.fdopen(fd, "wb") as f:
                 f.write(key)
+                f.flush()
+                os.fsync(f.fileno())
+            # The key must be durable before any pickle signed
+            # with it is: a crash that kept bars.pkl but lost
+            # the key made the buffer permanently unreadable.
+            fsync_dir(self.path.parent)
             return key
         except OSError:
             return None
@@ -133,7 +189,7 @@ class StateStore:
         return b"GSSTATE1" + sig + payload
 
     def _load_signed_pickle(self, path: Path):
-        raw = path.read_bytes()
+        raw = read_state_bytes(path)
         key = self._sign_key()
         if key is None or not raw.startswith(b"GSSTATE1") \
                 or len(raw) <= 8 + 32:
@@ -212,7 +268,7 @@ class StateStore:
         if not self._meta_path.exists():
             return {}
         try:
-            data = json.loads(self._meta_path.read_text(encoding="utf-8-sig"))
+            data = loads_state_json(read_state_text(self._meta_path))
             if not isinstance(data, dict):
                 raise TypeError("meta is not an object")
             return data
@@ -233,9 +289,16 @@ class StateStore:
     def load_playbook(self, name: str) -> dict:
         p = self._playbook_path(name)
         if not p.exists():
-            return {}
+            # Pre-win5c file for a non-canonical name (e.g.
+            # Alpha.json): warm resume must not cold-start
+            # just because the naming got safer.
+            legacy = self._legacy_playbook_path(str(name))
+            if legacy != p and legacy.exists():
+                p = legacy
+            else:
+                return {}
         try:
-            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            data = loads_state_json(read_state_text(p))
             if not isinstance(data, dict):
                 raise TypeError("playbook state is not an object")
             return data
@@ -266,7 +329,7 @@ class StateStore:
         if not p.exists():
             return {}
         try:
-            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            data = loads_state_json(read_state_text(p))
             if not isinstance(data, dict):
                 raise TypeError("paper state is not an object")
             return data
@@ -341,15 +404,28 @@ class StateStore:
         known = [self._bars_path, self._meta_path,
                  self._paper_path, self._stack_path]
         playbooks = self.path / "playbooks"
-        if not any(p.exists() for p in known) \
-                and not playbooks.exists():
+        # lexists, not exists (win5c): dangling symlinks at
+        # known paths read as "no store" and survived clear().
+        if not any(os.path.lexists(p) for p in known) \
+                and not os.path.lexists(playbooks):
             return
         for p in known:
             try:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
-        if playbooks.is_dir():
+        if playbooks.is_symlink() or (
+                os.path.lexists(playbooks)
+                and not playbooks.is_dir()):
+            # Remove the link/file itself, never its target:
+            # rmtree on a symlinked playbooks dir either
+            # refused (leaving the store half-cleared) or, on
+            # other shapes, walked foreign files.
+            try:
+                playbooks.unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif playbooks.is_dir():
             shutil.rmtree(playbooks, ignore_errors=True)
         try:
             self.path.rmdir()  # only if now empty

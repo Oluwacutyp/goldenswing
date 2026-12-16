@@ -33,7 +33,7 @@ from goldenswing.live.monitor import (
     append_trade_to_journal,
 )
 from goldenswing.live.journal_lock import journal_transaction, append_journal_record
-from ..state_io import replace_with_retry
+from ..state_io import atomic_write_json
 
 # Reconciliation event types.
 STOP_EXECUTED = "broker_stop_executed"
@@ -755,14 +755,10 @@ def run_reconnection_sequence(journal_path: str,
         #    journal appends — the two can never disagree about what
         #    committed.
         if tracker_state_path:
-            tmp = tracker_state_path + ".tmp"
-            os.makedirs(os.path.dirname(os.path.abspath(tracker_state_path)),
-                        exist_ok=True)
-            with open(tmp, "w", encoding="utf-8", errors="replace") as f:
-                json.dump(tracker.to_dict(), f)
-                f.flush()
-                os.fsync(f.fileno())
-            replace_with_retry(tmp, tracker_state_path)
+            # Seam write (win5c): fixed tmp was a symlink
+            # write-through / two-writer collision.
+            atomic_write_json(tracker_state_path,
+                              tracker.to_dict())
 
         # 5. Commit point. After this, a restart skips the sequence.
         append_reconnection_complete(journal_path, gap_start, gap_end,

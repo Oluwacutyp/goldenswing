@@ -20,14 +20,21 @@ truncated.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
+import stat
 import tempfile
 import threading
 from pathlib import Path
 
+from ..state_io import (
+    atomic_write_json,
+    loads_state_json,
+    read_state_text,
+    replace_with_retry,
+    safe_tmp_prefix,
+    validate_state_path,
+)
 from ..state_io import fsync_dir as _fsync_dir
-from ..state_io import replace_with_retry, safe_tmp_prefix, validate_state_path
 
 PAGE_SIZE = 4096
 
@@ -89,9 +96,30 @@ def atomic_write(path: str | Path, data: bytes) -> None:
     _fsync_dir(path.parent)
 
 
+def _valid_watermark(watermark) -> int:
+    if isinstance(watermark, bool) \
+            or not isinstance(watermark, int) \
+            or not 0 <= watermark < 2 ** 63:
+        # float 1.9 truncated to snapshot-1 and overwrote it;
+        # a negative/huge watermark named a nonsense file
+        # (win5c).
+        raise ValueError(
+            f"watermark must be an exact int in [0, 2**63), "
+            f"got {watermark!r}")
+    return watermark
+
+
 def build_snapshot(pages: list[bytes], watermark: int,
                    chain_n: bytes) -> dict:
     """Build a snapshot dict from 4 KiB pages (padded by the caller)."""
+    watermark = _valid_watermark(watermark)
+    if not isinstance(chain_n, (bytes, bytearray)) \
+            or len(chain_n) != 32:
+        raise ValueError("chain_n must be exactly 32 bytes")
+    if not isinstance(pages, (list, tuple)) or any(
+            not isinstance(pg, (bytes, bytearray)) for pg in pages):
+        raise TypeError("pages must be a list of bytes")
+    pages = [bytes(pg) for pg in pages]
     leaves = [page_hash(i, p) for i, p in enumerate(pages)]
     merkle = merkle_root(leaves)
     root = snapshot_root(merkle, watermark, chain_n)
@@ -107,21 +135,41 @@ def build_snapshot(pages: list[bytes], watermark: int,
 
 
 def verify_snapshot(meta: dict, pages: list[bytes]) -> bool:
-    """Verify page hashes, Merkle root and snapshot-root binding."""
-    if int(meta.get("page_count", -1)) != len(pages):
-        return False
-    leaves: list[bytes] = []
-    for i, page in enumerate(pages):
-        h = page_hash(i, page)
-        if h.hex() != meta["page_hashes"][i]:
+    """Verify page hashes, Merkle root and snapshot-root binding.
+
+    Total on junk (win5c): a torn/forged meta raised KeyError /
+    ValueError / IndexError instead of reading as unverified —
+    callers branching on the bool never got one."""
+    try:
+        if not isinstance(meta, dict) \
+                or not isinstance(pages, (list, tuple)):
             return False
-        leaves.append(h)
-    merkle = merkle_root(leaves)
-    if merkle.hex() != meta.get("merkle_root"):
+        watermark = _valid_watermark(meta.get("watermark"))
+        if meta.get("page_count") != len(pages) \
+                or isinstance(meta.get("page_count"), bool):
+            return False
+        hashes = meta.get("page_hashes")
+        if not isinstance(hashes, list) \
+                or len(hashes) != len(pages):
+            return False
+        leaves: list[bytes] = []
+        for i, page in enumerate(pages):
+            if not isinstance(page, (bytes, bytearray)):
+                return False
+            h = page_hash(i, bytes(page))
+            if h.hex() != hashes[i]:
+                return False
+            leaves.append(h)
+        merkle = merkle_root(leaves)
+        if merkle.hex() != meta.get("merkle_root"):
+            return False
+        chain_n = bytes.fromhex(meta["chain_n"])
+        if len(chain_n) != 32:
+            return False
+        root = snapshot_root(merkle, watermark, chain_n)
+        return root.hex() == meta.get("snapshot_root")
+    except Exception:  # noqa: BLE001 - unverified, never a crash
         return False
-    chain_n = bytes.fromhex(meta["chain_n"])
-    root = snapshot_root(merkle, int(meta["watermark"]), chain_n)
-    return root.hex() == meta.get("snapshot_root")
 
 
 #: One manifest lock per store directory, process-wide
@@ -154,14 +202,48 @@ class SnapshotStore:
         with self._lock:
             if not self.manifest_path.exists():
                 return {"snapshots": [], "cold_ranges": []}
-            return json.loads(
-                self.manifest_path.read_text(encoding="utf-8-sig"))
+            try:
+                manifest = loads_state_json(
+                    read_state_text(self.manifest_path))
+            except Exception as exc:
+                raise ValueError(
+                    f"snapshot manifest corrupt: {exc}") from exc
+            # Shape-validate (win5c): a list manifest / junk
+            # entries crashed .get/KeyError far from the seam,
+            # and write_snapshot then overwrote retention
+            # history it could not read.
+            if not isinstance(manifest, dict) \
+                    or not isinstance(
+                        manifest.get("snapshots", []), list) \
+                    or not isinstance(
+                        manifest.get("cold_ranges", []), list):
+                raise ValueError(  # noqa: TRY004 - corrupt file, not caller type
+                    "snapshot manifest corrupt: not a manifest "
+                    "object with list snapshots/cold_ranges")
+            for snap in manifest.get("snapshots", []):
+                if not isinstance(snap, dict) \
+                        or not isinstance(snap.get("path"), str):
+                    raise ValueError(  # noqa: TRY004 - corrupt file
+                        "snapshot manifest corrupt: bad snapshot "
+                        "entry")
+                try:
+                    _valid_watermark(snap.get("watermark"))
+                except ValueError as exc:
+                    raise ValueError(
+                        "snapshot manifest corrupt: bad "
+                        "watermark") from exc
+            manifest.setdefault("snapshots", [])
+            manifest.setdefault("cold_ranges", [])
+            return manifest
 
     def write_manifest(self, manifest: dict) -> None:
+        if not isinstance(manifest, dict):
+            raise TypeError("manifest must be a dict")
         with self._lock:
-            atomic_write(
-                self.manifest_path,
-                json.dumps(manifest, sort_keys=True).encode("utf-8"))
+            # Strict JSON seam (win5c): bare json.dumps wrote
+            # NaN tokens strict readers reject.
+            atomic_write_json(self.manifest_path, manifest,
+                              sort_keys=True)
 
     # ---------------------------------------------------------- snapshots
     def write_snapshot(self, watermark: int, chain_n: bytes,
@@ -173,11 +255,12 @@ class SnapshotStore:
         critical section (conc4a).
         """
         with self._lock:
+            watermark = _valid_watermark(watermark)
             meta = build_snapshot(pages, watermark, chain_n)
             if not verify_snapshot(meta, pages):
                 raise ValueError("snapshot self-verification failed")
             snap_path = self.dir / f"snapshot-{watermark}.json"
-            atomic_write(snap_path, json.dumps(meta, sort_keys=True).encode("utf-8"))
+            atomic_write_json(snap_path, meta, sort_keys=True)
             manifest = self.read_manifest()
             snaps = [s for s in manifest.get("snapshots", [])
                      if s["watermark"] != watermark]
@@ -192,10 +275,34 @@ class SnapshotStore:
             return manifest
 
     def load_snapshot(self, watermark: int) -> dict | None:
+        watermark = _valid_watermark(watermark)
         manifest = self.read_manifest()
         for snap in manifest.get("snapshots", []):
             if snap["watermark"] == watermark:
-                return json.loads(Path(snap["path"]).read_text(encoding="utf-8-sig"))
+                # Containment (win5c): a manifest pointing
+                # outside the store (or at a FIFO) was followed
+                # blindly, and the loaded meta was trusted
+                # without checking it against the manifest root.
+                path = Path(snap["path"])
+                try:
+                    resolved = path.resolve()
+                    inside = resolved.parent == self.dir.resolve()
+                except OSError:
+                    inside = False
+                if not inside:
+                    raise ValueError(
+                        "snapshot manifest corrupt: snapshot "
+                        "path escapes the store directory")
+                meta = loads_state_json(read_state_text(resolved))
+                if not isinstance(meta, dict) \
+                        or meta.get("watermark") != watermark \
+                        or meta.get("snapshot_root") != snap.get(
+                            "snapshot_root") \
+                        or meta.get("chain_n") != snap.get("chain_n"):
+                    raise ValueError(
+                        "snapshot corrupt: meta disagrees with "
+                        "the manifest")
+                return meta
         return None
 
     # ---------------------------------------------------------- pruning / orphans
@@ -217,12 +324,28 @@ class SnapshotStore:
         in-flight writer's tmp (same lock as write_snapshot)."""
         with self._lock:
             manifest = self.read_manifest()
-            referenced = {str(s.get("path")) for s in manifest.get("snapshots", [])}
-            referenced.add(str(self.manifest_path))
+            referenced = set()
+            for s in manifest.get("snapshots", []):
+                try:
+                    referenced.add(str(Path(s.get("path")).resolve()))
+                except OSError:
+                    pass
+            referenced.add(str(self.manifest_path.resolve()))
             removed: list[str] = []
             for suffix in (".tmp", ".part", ".shadow"):
                 for path in self.dir.glob(f"*{suffix}"):
-                    if str(path) not in referenced:
+                    try:
+                        # Skip dirs/FIFOs/devices (win5c): a
+                        # directory named x.tmp crashed cleanup
+                        # mid-sweep with IsADirectoryError.
+                        mode = path.lstat().st_mode
+                        if not (stat.S_ISREG(mode)
+                                or stat.S_ISLNK(mode)):
+                            continue
+                        if str(path.resolve()) in referenced:
+                            continue
                         path.unlink(missing_ok=True)
-                        removed.append(path.name)
+                    except OSError:
+                        continue
+                    removed.append(path.name)
             return removed

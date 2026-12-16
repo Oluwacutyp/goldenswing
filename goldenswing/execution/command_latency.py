@@ -28,6 +28,7 @@ raised). A result is only ever sent after the handler returns.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 from collections import deque
@@ -117,16 +118,30 @@ class CommandLatency:
     """Bounded in-memory record of command latencies, this run."""
 
     def __init__(self, max_records: int = MAX_RECORDS):
+        # win5b: junk bound — None was an UNBOUNDED ring,
+        # negative/float crashed, huge pinned memory.
+        if isinstance(max_records, bool) or not isinstance(
+                max_records, int) or not 1 <= max_records <= 100_000:
+            max_records = MAX_RECORDS
         self._records: deque = deque(maxlen=max_records)
         self._lock = threading.Lock()
 
     def record(self, command: str, latency_s: float,
                outcome: str) -> None:
+        # win5b: NaN/inf latency poisoned every summary stat;
+        # a junk command name crashed summary's sort.
+        if not isinstance(command, str) or not command:
+            command = "unknown"
+        if isinstance(latency_s, bool) or not isinstance(
+                latency_s, (int, float)) \
+                or not math.isfinite(latency_s) or latency_s < 0:
+            latency_s = 0.0
         with self._lock:
             self._records.append({
-                "command": command,
-                "latency_s": float(latency_s),
-                "outcome": outcome,
+                "command": command[:128],
+                "latency_s": min(float(latency_s), 86_400.0),
+                "outcome": outcome if isinstance(outcome, str)
+                else "unknown",
             })
 
     def summary(self) -> dict:

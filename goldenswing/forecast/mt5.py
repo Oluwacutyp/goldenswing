@@ -273,17 +273,20 @@ class MT5Forecaster:
                 result = (
                     True,
                     f"trained through {summary['trained_through']}")
-            except Exception as exc:  # noqa: BLE001 — recorded, retried
+            except BaseException as exc:  # noqa: BLE001 — recorded
+                # win5b: SystemExit/KeyboardInterrupt in the
+                # trainer left _training=True for the process
+                # life — training silently never ran again.
                 result = (False, f"training failed: {exc}")
             with self._train_lock:
                 self._train_result = result
                 self._training = False
 
-        thread = threading.Thread(
-            target=_run, name="forecast-train", daemon=True)
         try:
+            thread = threading.Thread(
+                target=_run, name="forecast-train", daemon=True)
             thread.start()
-        except Exception as exc:  # noqa: BLE001 — claim released
+        except BaseException as exc:  # noqa: BLE001 — claim released
             # A thread that never starts must not wedge training
             # off for the process life (the flag's only other
             # reset lives in the thread).

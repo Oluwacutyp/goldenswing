@@ -341,7 +341,7 @@ class DeterministicJournal:
         self.path = str(validate_state_path(
             path, what="deterministic journal path"))
         self.authority = authority
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._frames: list[dict] = []
         self._head_chain = _ZERO_CHAIN
         self._idempotency: dict[str, dict] = {}
@@ -452,7 +452,8 @@ class DeterministicJournal:
 
     @property
     def head_chain(self) -> bytes:
-        return self._head_chain
+        with _lock_for_path(self.path):
+            return self._head_chain
 
     @property
     def head_chain_hex(self) -> str:
@@ -481,6 +482,13 @@ class DeterministicJournal:
         """
         if not isinstance(key, str) or not key:
             raise TypeError("idempotency key must be a non-empty str")
+        # win5b: public callers raced append's dict mutation;
+        # the path lock is an RLock, append's internal call
+        # re-enters freely.
+        with _lock_for_path(self.path):
+            return self._check_idempotency_locked(key, phash)
+
+    def _check_idempotency_locked(self, key: str, phash: str):
         rec = self._idempotency.get(key)
         if rec is None:
             return "new", None
@@ -509,7 +517,7 @@ class DeterministicJournal:
         items = list(items)
         if not items:
             return []
-        for item in items:
+        for _idx, item in enumerate(items):
             if not isinstance(item, dict):
                 raise TypeError("batch items must be dicts")
             missing = [f for f in ("epoch", "term", "leader_id",
@@ -521,6 +529,13 @@ class DeterministicJournal:
             if not isinstance(item.get("data"), dict):
                 raise TypeError("batch item data must be a dict")
             _check_str_keys(item["data"])
+            # win5b: snapshot ONCE.  Hash, payload and meta each
+            # re-read the caller's live dict — a concurrent (or
+            # dict-subclass) mutation between reads wrote a frame
+            # whose payload_hash lied about its data, i.e.
+            # permanent CorruptionError on reload.
+            item = {**item, "data": sanitize_finite(item["data"])}
+            items[_idx] = item
             key = item.get("idempotency_key")
             if key is not None and not (isinstance(key, str) and key):
                 raise TypeError(
@@ -716,7 +731,7 @@ class DeterministicJournal:
             other._frames = []
             other._head_chain = _ZERO_CHAIN
             other._idempotency = {}
-            other._lock = threading.Lock()
+            other._lock = threading.RLock()
             other.authority = self.authority
             # Bypass __init__ load (which truncates); do a pure verify.
             with open(self.path, "rb") as fh:

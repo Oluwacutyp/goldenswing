@@ -53,7 +53,9 @@ def _positive_finite(value, default):
     negative limit halted entries forever on a healthy feed."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    if not math.isfinite(value) or value <= 0 or value > 1e7:
+    # Bound BEFORE isfinite: math.isfinite(10**400) raises
+    # OverflowError, crashing config construction on junk.
+    if not 0 < value <= 1e7 or not math.isfinite(value):
         # Exec5: 1e308 config -> inf limit / timedelta overflow.
         return default
     return value
@@ -66,6 +68,85 @@ def _path_or_none(value):
         text = str(value).strip()
         return Path(text) if text else None
     return None
+
+
+def _read_regular_capped(path, cap: int = 65536) -> str | None:
+    """A regular file's text, capped: None when missing, a
+    symlink/FIFO/device/dir (read_text on a FIFO blocks the
+    watcher forever; a symlink reads its target as a fresh
+    heartbeat), or oversized.  Never raises."""
+    import stat as _stat
+
+    try:
+        if not _stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            data = os.read(fd, cap + 1)
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError):
+        return None
+    if len(data) > cap:
+        return None
+    return data.decode("utf-8-sig", errors="replace")
+
+
+def _append_regular(path, text: str) -> bool:
+    """Append to a REGULAR file only, never through a symlink
+    and never into a FIFO/device (opening one blocks forever).
+    A missing file is created; anything else is refused."""
+    import stat as _stat
+
+    try:
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not _stat.S_ISREG(mode):
+            return False
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), 0o644)
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            os.write(fd, text.encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _write_regular(path, text: str) -> bool:
+    """Truncate-write a REGULAR file only (same refusal shape
+    as _append_regular: symlink/FIFO/device never written)."""
+    import stat as _stat
+
+    try:
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not _stat.S_ISREG(mode):
+            return False
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), 0o644)
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            os.write(fd, text.encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def _coerce_dt(value):
@@ -117,14 +198,24 @@ class FeedWatchdog:
 
     def __init__(self, cfg: WatchdogConfig | None = None,
                  on_alert=None) -> None:
-        self.cfg = (cfg if isinstance(cfg, WatchdogConfig)
-                    else WatchdogConfig())
+        self.cfg = cfg
         self.on_alert = on_alert  # callable(str) -> None
         self.last_bar_time: datetime | None = None
         self._future_poison_at: datetime | None = None
         self.stale_halted = False
         self.checks = 0
         self.stale_trips = 0
+
+    @property
+    def cfg(self) -> WatchdogConfig:
+        return self._cfg
+
+    @cfg.setter
+    def cfg(self, value) -> None:
+        # A mutated junk cfg must not crash the loop it watches
+        # (attribute access on a string raised in note_bar).
+        self._cfg = (value if isinstance(value, WatchdogConfig)
+                     else WatchdogConfig())
 
     # ------------------------------------------------------------ bars
     def note_bar(self, bar_time: datetime) -> None:
@@ -151,7 +242,8 @@ class FeedWatchdog:
             self._future_poison_at = now
             return
         self._future_poison_at = None
-        if self.last_bar_time is not None and bar <= self.last_bar_time:
+        last = _coerce_dt(self.last_bar_time)
+        if last is not None and bar <= last:
             return  # not a new bar
         self.last_bar_time = bar
         if self.stale_halted and (
@@ -244,9 +336,11 @@ class FeedWatchdog:
         p = _path_or_none(path)
         if p is None:
             return None
+        text = _read_regular_capped(p)
+        if text is None:
+            return None
         try:
-            ts = _coerce_dt(datetime.fromisoformat(
-                p.read_text(encoding="utf-8-sig").strip()))
+            ts = _coerce_dt(datetime.fromisoformat(text.strip()))
         except Exception:
             return None
         if ts is None:
@@ -273,8 +367,8 @@ class FeedWatchdog:
             return
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(datetime.now(timezone.utc).isoformat(),
-                              encoding="utf-8")
+            _write_regular(
+                marker, datetime.now(timezone.utc).isoformat())
         except OSError:
             pass  # arming must never kill the loop it watches
 
@@ -301,12 +395,9 @@ class FeedWatchdog:
         marker = _creatable(Path(str(outbox) + ".armed"))
         if marker is None:
             return False
-        if marker.exists():
-            try:
-                ts = marker.read_text(
-                    encoding="utf-8-sig").strip()[:120] or "unknown"
-            except Exception:
-                ts = "unknown"
+        if os.path.lexists(marker):
+            text = _read_regular_capped(marker)
+            ts = (text.strip()[:120] if text else "") or "unknown"
             self._alert(f"DEAD-MAN: previous loop died uncleanly "
                         f"(armed {ts}) — check logs before trusting state")
             return True
@@ -326,8 +417,8 @@ class FeedWatchdog:
             try:
                 p = outbox
                 p.parent.mkdir(parents=True, exist_ok=True)
-                with p.open("a", encoding="utf-8", errors="replace") as f:
-                    f.write(f"{datetime.now(timezone.utc).isoformat()} "
-                            f"{text}\n")
+                _append_regular(
+                    p, f"{datetime.now(timezone.utc).isoformat()} "
+                       f"{text}\n")
             except Exception:
                 pass

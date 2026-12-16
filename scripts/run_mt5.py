@@ -213,10 +213,17 @@ def _load_dotenv() -> int:
     if not env_path.is_file():
         return 0
     loaded_keys: set[str] = set()
-    try:
-        raw_bytes = env_path.read_bytes()
-    except OSError:
-        return 0
+    # Capped regular-file read: a .env swapped for a FIFO after
+    # the is_file check blocked startup in read_bytes forever.
+    raw_bytes = _read_capped_regular_file(env_path, cap=1_000_000)
+    if raw_bytes is None:
+        try:
+            size = env_path.stat().st_size
+        except OSError:
+            return 0
+        if size <= 1_000_000:
+            return 0
+        raw_bytes = b"x" * (1_000_001)  # oversized: named below
     if len(raw_bytes) > 1_000_000:
         # A real .env is a handful of lines; a megabyte-plus
         # file is corrupt and parsing it is a startup sink.
@@ -834,9 +841,19 @@ def _write_supervisor_pid_file(pid_file: Path, run_id: str,
         # best-effort file); the payload keeps the real run_id.
         safe_run = re.sub(r"[^A-Za-z0-9_-]", "_",
                           str(run_id))[:64] or "run"
+        # Unique O_EXCL tmp: a pre-planted symlink at the old
+        # predictable tmp name was written through into its
+        # target, then replaced onto the pid file as a link the
+        # watchdog refuses to read; a planted FIFO blocked.
         tmp = pid_file.with_name(
-            f"{pid_file.name}.{os.getpid()}.{safe_run}.tmp")
-        tmp.write_text(payload, encoding="utf-8")
+            f"{pid_file.name}.{os.getpid()}.{safe_run}."
+            f"{time.time_ns()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o644)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
         for attempt in range(12):
             try:
                 os.replace(tmp, pid_file)
@@ -870,7 +887,17 @@ def _remove_supervisor_pid_file(pid_file: Path,
         # a list, no run_id) is stale forever if left — remove
         # it.  A file that is provably a NEWER supervisor's
         # (different run_id) stays.
-        content = pid_file.read_text(encoding="utf-8-sig")
+        # Capped regular-file read: a pid file swapped for a
+        # symlink/FIFO is not ours — never read through it
+        # (FIFO blocked exit forever), never delete it blind.
+        raw = _read_capped_regular_file(pid_file)
+        if raw is None:
+            if os.path.lexists(pid_file):
+                print(f"MT5 supervisor: WARNING: pid file "
+                      f"{pid_file} is not a regular file — "
+                      "left in place", flush=True)
+            return
+        content = raw.decode("utf-8-sig", errors="replace")
         try:
             rec = json.loads(content)
         except ValueError:
@@ -881,7 +908,9 @@ def _remove_supervisor_pid_file(pid_file: Path,
         # TOCTOU recheck: if the content changed since the read
         # (a newer supervisor overwrote it mid-remove), the file
         # on disk is no longer the one we judged — leave it.
-        if pid_file.read_text(encoding="utf-8-sig") != content:
+        raw2 = _read_capped_regular_file(pid_file)
+        if raw2 is None or raw2.decode(
+                "utf-8-sig", errors="replace") != content:
             return
         pid_file.unlink(missing_ok=True)
     except FileNotFoundError:
@@ -1004,13 +1033,12 @@ def _read_heartbeat_phase(journal_dir: Path, expected_pid=None,
     # clock skew only): a future-dated beat is a planted/torn
     # heartbeat, never this child's last phase.
     beat = data.get("last_beat_at")
-    if beat is not None:
-        if isinstance(beat, bool) \
-                or not isinstance(beat, (int, float)) \
-                or not math.isfinite(beat):
-            return None
-        if beat > time.time() + 5.0:
-            return None
+    if beat is not None and (
+            isinstance(beat, bool)
+            or not isinstance(beat, (int, float))
+            or beat > time.time() + 5.0 or beat < 0
+            or not math.isfinite(beat)):
+        return None
     if expected_pid is not None and (
             isinstance(expected_pid, bool)
             or not isinstance(expected_pid, int)
@@ -1027,6 +1055,7 @@ def _read_heartbeat_phase(journal_dir: Path, expected_pid=None,
             return None
         if isinstance(since_wall_ts, (int, float)) \
                 and not isinstance(since_wall_ts, bool) \
+                and -1e11 < since_wall_ts < 1e11 \
                 and math.isfinite(since_wall_ts) \
                 and beat < since_wall_ts - 120.0:
             return None
@@ -1049,6 +1078,7 @@ def _read_fresh_marker(journal_dir: Path, name: str,
     mt5_DEATH / mt5_STOPPED with no lifetime check)."""
     if isinstance(since_wall_ts, bool) \
             or not isinstance(since_wall_ts, (int, float)) \
+            or not -1e11 < since_wall_ts < 1e11 \
             or not math.isfinite(since_wall_ts):
         # mtime < NaN is False: a NaN child-start honored EVERY
         # stale marker as this child's deliberate stop and the
@@ -1214,7 +1244,10 @@ def _terminate_proc(proc) -> None:
                 return
         except BaseException:  # noqa: BLE001 - never raises
             return
-        time.sleep(0.05)
+        try:
+            time.sleep(0.05)
+        except BaseException:  # noqa: BLE001 - never raises
+            return
     with contextlib.suppress(BaseException):  # best-effort
         proc.kill()
     # Poll-verify death after the kill too: returning on an
@@ -1226,7 +1259,10 @@ def _terminate_proc(proc) -> None:
                 return
         except BaseException:  # noqa: BLE001 - never raises
             return
-        time.sleep(0.05)
+        try:
+            time.sleep(0.05)
+        except BaseException:  # noqa: BLE001 - never raises
+            return
 
 
 # ---------------------------------------------------------------
@@ -1253,14 +1289,15 @@ _ENGINE_SCRIPT = "run_mt5.py"
 _PS_LIST = [
     "powershell", "-NoProfile", "-NonInteractive", "-Command",
     ("Get-CimInstance Win32_Process -Filter "
-     "\"Name='python.exe' OR Name='pythonw.exe'\" | "
+     "\"Name LIKE 'python%.exe' OR Name='py.exe' "
+     "OR Name='pyw.exe'\" | "
      "Select-Object ProcessId, CreationDate, CommandLine, "
      "SessionId, ParentProcessId | "
      "ConvertTo-Json -Compress"),
 ]
 _WMIC_LIST = [
     "wmic", "process", "where",
-    "name='python.exe' or name='pythonw.exe'",
+    "name like 'python%.exe' or name='py.exe' or name='pyw.exe'",
     "get", ("ProcessId,CreationDate,CommandLine,SessionId,"
            "ParentProcessId"), "/FORMAT:CSV",
 ]
@@ -1346,7 +1383,9 @@ class _KillAttempt:
                 return base + " — reported success but still in the table"
             first = _first_line(self.stderr)
             return base + (f" — {first}" if first else "")
-        if self.returncode == 0:
+        if isinstance(self.returncode, int) \
+                and not isinstance(self.returncode, bool) \
+                and self.returncode == 0:
             if self.present_after:
                 return f"{self.method}: rc=0 but still in the table"
             return f"{self.method}: rc=0, gone"
@@ -1405,14 +1444,25 @@ def _run_kill_command(run, template, pid):
     error). error is "" when the command ran; otherwise the
     exception text — the command never ran, which is a fact about
     the clear, never a refusal by the process."""
+    pid = _valid_pid(pid)
+    if pid is None:
+        # Never interpolate an unvalidated pid into a kill /
+        # PowerShell template (injection via a junk pid).
+        return None, "", "", "junk pid — kill command not run"
     argv = [a.replace("{pid}", str(pid)) for a in template]
     try:
         res = run(argv)
     except Exception as exc:  # noqa: BLE001 - record, never raise
         return None, "", "", str(exc) or repr(exc)
-    return (getattr(res, "returncode", 1),
-            getattr(res, "stdout", "") or "",
-            getattr(res, "stderr", "") or "", "")
+    rc = getattr(res, "returncode", 1)
+    if isinstance(rc, bool) or not isinstance(rc, int):
+        rc = 1  # junk code is a failure, never rc=0 success
+    def _text(value):
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return value if isinstance(value, str) else ""
+    return (rc, _text(getattr(res, "stdout", "")),
+            _text(getattr(res, "stderr", "")), "")
 
 
 def _terminate_process_privileged(pid: int) -> tuple[bool, str]:
@@ -1423,6 +1473,10 @@ def _terminate_process_privileged(pid: int) -> tuple[bool, str]:
     other sessions that a plain taskkill cannot — the method the
     access-denied reason calls for. Never raises; off Windows it
     reports unavailable instead of pretending to kill."""
+    if _valid_pid(pid) is None:
+        # A huge pid truncated in the DWORD OpenProcess call
+        # would terminate a DIFFERENT process.
+        return False, "junk pid — privileged kill not run"
     if os.name != "nt":
         return False, "privileged kill is Windows-only"
     try:
@@ -1507,8 +1561,13 @@ def _describe_process_owner(pid, run) -> str:
         return ""
     if getattr(res, "returncode", 1) != 0:
         return ""
-    text = (getattr(res, "stdout", "") or "").strip()
-    if not text or "\n" in text or any(c in text for c in "{}[]"):
+    raw = getattr(res, "stdout", "")
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text or len(text) > 200 or "\n" in text \
+            or any(c in text for c in "{}[]") \
+            or any(ord(c) < 32 or ord(c) == 127 for c in text):
         return ""
     return text
 
@@ -1780,14 +1839,32 @@ def _fill_row(primary: _ProcRow, secondary: _ProcRow) -> _ProcRow:
     fields take secondary's (a CIM row with no cmdline/date and
     a wmic row with both is ONE fully-identified row, not a
     dateless primary shadowing the evidence)."""
+    p_cmd = primary.command_line if isinstance(
+        primary.command_line, str) else ""
+    s_cmd = secondary.command_line if isinstance(
+        secondary.command_line, str) else ""
+    if p_cmd.strip() and s_cmd.strip() and p_cmd != s_cmd:
+        # Sources disagree on what this pid IS (pid reuse between
+        # the two enumerations): never date one incarnation's
+        # cmdline with the other's CreationDate into a killable
+        # identity.  Primary stands alone.
+        return primary
+    if not p_cmd.strip() and s_cmd.strip():
+        # Cmdline comes from secondary: its date/session/parent
+        # are that incarnation's; primary's fields may belong to
+        # a previous holder of the pid.
+        return _ProcRow(
+            pid=primary.pid, command_line=s_cmd,
+            created=secondary.created,
+            session_id=secondary.session_id
+            if secondary.session_id is not None
+            else primary.session_id,
+            parent_pid=secondary.parent_pid
+            if secondary.parent_pid is not None
+            else primary.parent_pid)
     return _ProcRow(
         pid=primary.pid,
-        command_line=(primary.command_line
-                      if isinstance(primary.command_line, str)
-                      and primary.command_line.strip()
-                      else (secondary.command_line
-                            if isinstance(secondary.command_line, str)
-                            else "")),
+        command_line=p_cmd,
         created=primary.created if primary.created is not None
         else secondary.created,
         session_id=primary.session_id
@@ -2243,7 +2320,7 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
     if _basename(tokens[0]) == _ENGINE_SCRIPT:
         return tokens[0], 0
     exe = _basename(tokens[0])
-    if not re.fullmatch(r"(?:pythonw?|py)(?:\d+(?:\.\d+)?)?(?:\.exe)?",
+    if not re.fullmatch(r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?)?(?:\.exe)?",
                         exe):
         return None
     i = 1
@@ -2254,7 +2331,7 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
             break
         if not token.startswith("-") or token == "-":
             break
-        if exe in ("py", "py.exe") and re.fullmatch(
+        if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
                 r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
             # py launcher version selector: py -3 / -3.12 /
             # -3.12-64 script — the selector is not the script.
@@ -2278,7 +2355,7 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
             if ch in "XW":
                 consumed_next = j == len(cluster) - 1
                 break
-            if ch not in "bBdEIOPqsRuvx":
+            if ch not in "bBdEIOPqsRSuvxi":
                 return None
         i += 2 if consumed_next else 1
     if i >= len(tokens):
@@ -2321,17 +2398,32 @@ def _canonical_script_path(value) -> str:
                 text = text[len(prefix):]
                 break
     unc = text.startswith("//")
+    raw_parts = text.split("/")
     parts: list[str] = []
-    for comp in text.split("/"):
+    for idx, comp in enumerate(raw_parts):
+        final = idx == len(raw_parts) - 1
         if comp not in (".", "..") \
                 and not re.fullmatch(r"[A-Za-z]:", comp):
-            comp = comp.split(":", 1)[0]  # ADS stream suffix
+            # ADS suffix strips only on the FINAL component: a
+            # directory ADS (gs:hidden/...) is not traversable,
+            # and stripping it equated a foreign claim with this
+            # copy (a kill target).
+            comp = comp.split(":", 1)[0] if final else comp
         comp = comp.rstrip(". ") if comp not in (".", "..") else comp
         if comp in ("", "."):
             continue
         if comp == "..":
-            if parts and not re.fullmatch(r"[A-Za-z]:", parts[-1]):
+            # Floor: drive root, UNC server+share, POSIX root,
+            # and a relative path's leading .. (an escape to a
+            # different checkout) never pop/fold away.
+            floor = 2 if unc else 0
+            if len(parts) > floor and parts[-1] != ".." \
+                    and not re.fullmatch(r"[A-Za-z]:", parts[-1]):
                 parts.pop()
+            elif not unc and not text.startswith("/") \
+                    and not any(re.fullmatch(r"[A-Za-z]:", p)
+                                for p in parts):
+                parts.append(comp)
             continue
         parts.append(comp)
     joined = "/".join(parts)
@@ -2342,13 +2434,42 @@ def _canonical_script_path(value) -> str:
     return joined.casefold()
 
 
+def _windows_resolved_path(value) -> str | None:
+    """Real long path of an existing Windows path (8.3 short
+    names and junctions expanded), or None off Windows / when
+    unresolvable.  A supervisor launched via C:\\GOLDEN~1\\...
+    or a junction spelling of this checkout read as a foreign
+    copy: never cleared, a duplicate trader beside it."""
+    if os.name != "nt":
+        return None
+    try:
+        text = str(value).replace("/", "\\")
+        if "~" in text:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            got = ctypes.windll.kernel32.GetLongPathNameW(
+                text, buf, len(buf))
+            if got and got < len(buf):
+                text = buf.value
+        resolved = Path(text).resolve()
+        return str(resolved) if resolved.exists() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _same_script_path(token, own_script) -> bool:
     """The cmdline script token IS this copy's file: absolute
-    token, canonical-equal to our own resolved path."""
+    token, canonical-equal to our own resolved path (8.3 /
+    junction spellings resolved on Windows first)."""
     if not isinstance(token, str) \
             or not _is_absolute_script_token(token):
         return False
-    return _canonical_script_path(token) \
+    if _canonical_script_path(token) \
+            == _canonical_script_path(own_script):
+        return True
+    resolved = _windows_resolved_path(token)
+    return resolved is not None \
+        and _canonical_script_path(resolved) \
         == _canonical_script_path(own_script)
 
 
@@ -2421,9 +2542,12 @@ def _fmt_proc_row(row: _ProcRow) -> str:
         extra += f"; session {row.session_id}"
     if row.parent_pid is not None:
         extra += f"; parent {row.parent_pid}"
+    cmd = " ".join(str(row.command_line).splitlines())[:500]
+    cmd = "".join(c if ord(c) >= 32 and ord(c) != 127 else " "
+                  for c in cmd)
     return (f"pid {row.pid} (started "
             f"{_fmt_row_started(row.created)}{extra}; "
-            f"{row.command_line})")
+            f"{cmd})")
 
 
 def _ancestor_pids(rows, own_pid: int) -> set[int]:
@@ -2449,7 +2573,8 @@ def _ancestor_pids(rows, own_pid: int) -> set[int]:
         if parent_row is not None \
                 and parent_row.created is not None \
                 and cur.created is not None \
-                and parent_row.created > cur.created:
+                and parent_row.created \
+                > cur.created + timedelta(seconds=1):
             # A parent YOUNGER than its child is impossible: the
             # parent pid was reused by a later process.  It is
             # not an ancestor — excluding it would shield a
@@ -2542,18 +2667,23 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
                 else "engine")
         _emit(f"  snapshot: {kind} {_fmt_proc_row(row)}")
     child_hb = _read_process_heartbeat(journal_dir)
-    try:
-        hb_pid_matches = (child_hb is not None
-                          and child_pid is not None
-                          and int(child_hb.get("pid")) == int(child_pid))
-    except (TypeError, ValueError):
-        hb_pid_matches = False
+    hb_pid = child_hb.get("pid") if child_hb is not None else None
+    hb_pid_matches = (
+        isinstance(hb_pid, int) and not isinstance(hb_pid, bool)
+        and isinstance(child_pid, int)
+        and not isinstance(child_pid, bool)
+        and hb_pid == child_pid)
+    def _hb_field(key):
+        value = child_hb.get(key) if child_hb else None
+        text = value if isinstance(value, str) else repr(value)
+        return " ".join(text.splitlines())[:120]
+
     if child_hb is not None and (child_pid is None or hb_pid_matches):
         _emit(f"  snapshot: child last heartbeat: phase "
-              f"{child_hb.get('phase')}, run "
-              f"{child_hb.get('run_id')}, pid "
-              f"{child_hb.get('pid')}, last beat "
-              f"{child_hb.get('last_beat_iso')}")
+              f"{_hb_field('phase')}, run "
+              f"{_hb_field('run_id')}, pid "
+              f"{_hb_field('pid')}, last beat "
+              f"{_hb_field('last_beat_iso')}")
     elif child_hb is not None:
         # Round 6: mt5_HEARTBEAT is a SINGLE shared file (last writer
         # wins) — when it belongs to another live engine, printing it
@@ -2562,9 +2692,9 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
         # as the dead 5508's). Name the mismatch instead.
         _emit(f"  snapshot: child last heartbeat: none for pid "
               f"{child_pid} (shared mt5_HEARTBEAT shows pid "
-              f"{child_hb.get('pid')}, run "
-              f"{child_hb.get('run_id')}, phase "
-              f"{child_hb.get('phase')} — another live engine "
+              f"{_hb_field('pid')}, run "
+              f"{_hb_field('run_id')}, phase "
+              f"{_hb_field('phase')} — another live engine "
               f"overwrote it)")
     elif child_pid is not None:
         _emit(f"  snapshot: child last heartbeat: none for pid "
@@ -2878,6 +3008,19 @@ def _startup_clear(journal_dir: Path, journal_file: Path,
             if own_started_source == "process-table":
                 break
     age_provable = (own_started_source == "process-table")
+    if age_provable and own_created > datetime.now(timezone.utc) \
+            + timedelta(seconds=60):
+        # Our own CreationDate in the future (junk/clock poison)
+        # makes every real row "older" — including a younger
+        # concurrent start — and the clear would kill it: the
+        # mutual-kill shape on a fouled clock.  Age unprovable:
+        # kill nothing, name every row.
+        age_provable = False
+        note = (f"MT5 supervisor: own start time "
+                f"{own_created.isoformat()} is in the future — "
+                "age unprovable, startup clear kills nothing")
+        print(note, flush=True)
+        _append_supervisor_log(journal_dir, note)
     if not self_found:
         note = (f"MT5 supervisor: process table is PARTIAL — "
                 f"own pid {own_pid} never appeared in the process "

@@ -47,7 +47,6 @@ drawdown and cleared its halt inside the same session — the
 from __future__ import annotations
 
 import functools
-import json
 import math
 import threading
 from dataclasses import dataclass, field
@@ -55,7 +54,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from ..live.market_hours import trading_day
-from ..state_io import atomic_write_json, quarantine
+from ..state_io import atomic_write_json, loads_state_json, quarantine, read_state_text
 
 
 def _locked(fn):
@@ -543,10 +542,14 @@ class RiskGuards:
         "state_corrupt") — unknown halt status fails closed
         until a human resets it, never open.
         """
-        if not self.state_path.exists():
+        if not self.state_path.exists() \
+                and not self.state_path.is_symlink():
             return self._fresh_state()
         try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
+            # Strict + regular-file-only (win5c): duplicate
+            # "halted" keys read last-wins and cleared a latch;
+            # a FIFO at the state path blocked startup forever.
+            raw = loads_state_json(read_state_text(self.state_path))
             if not isinstance(raw, dict):
                 raise TypeError(
                     f"state is not an object "

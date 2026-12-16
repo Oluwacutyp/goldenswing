@@ -26,6 +26,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import stat
 from dataclasses import dataclass, field
 
 BLOCK_SIZE = 4096
@@ -43,15 +44,35 @@ def aligned_buffer(size: int, alignment: int = BLOCK_SIZE) -> tuple[object, int]
     alive while the address is used.  ``size`` is rounded up to a
     multiple of ``alignment``.
     """
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or size <= 0 or size > 2 ** 31:
+        raise ValueError(f"size must be an exact int in "
+                         f"[1, 2**31], got {size!r}")
+    if isinstance(alignment, bool) \
+            or not isinstance(alignment, int) \
+            or alignment < 8 or alignment & (alignment - 1):
+        raise ValueError(
+            f"alignment must be a power of two >= 8, "
+            f"got {alignment!r}")
     libc_name = ctypes.util.find_library("c")
     libc = ctypes.CDLL(libc_name, use_errno=True)
-    rounded = ((int(size) + alignment - 1) // alignment) * alignment
+    rounded = ((size + alignment - 1) // alignment) * alignment
     ptr = ctypes.c_void_p()
     rc = libc.posix_memalign(ctypes.byref(ptr), alignment, rounded)
     if rc != 0:
         raise OSError(rc, f"posix_memalign failed for {rounded} bytes")
     buf = (ctypes.c_char * rounded).from_address(ptr.value)
     return buf, ptr.value
+
+
+def free_aligned_buffer(address: int) -> None:
+    """Release an :func:`aligned_buffer` allocation.  The
+    posix_memalign block is NOT owned by the ctypes view —
+    without this every cold read leaked its buffer (win5c)."""
+    if address:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"),
+                           use_errno=True)
+        libc.free(ctypes.c_void_p(address))
 
 
 def fadvise_dontneed(fd: int, offset: int = 0, length: int = 0) -> None:
@@ -78,18 +99,40 @@ def read_cold_blocks(path: str, offset: int, length: int) -> bytes:
     requests are rounded to block boundaries and sliced in memory.
     Falls back to pread when O_DIRECT is unsupported (e.g. tmpfs).
     """
-    if length <= 0:
+    if isinstance(offset, bool) or not isinstance(offset, int) \
+            or offset < 0 or offset > 2 ** 62:
+        raise ValueError(
+            f"offset must be an exact int >= 0, got {offset!r}")
+    if isinstance(length, bool) or not isinstance(length, int) \
+            or length < 0 or length > 2 ** 31:
+        # A huge length allocated an aligned buffer of that
+        # size before reading a byte (win5c).
+        raise ValueError(
+            f"length must be an exact int in [0, 2**31], "
+            f"got {length!r}")
+    if length == 0:
         return b""
     aligned_off = (offset // BLOCK_SIZE) * BLOCK_SIZE
     lead = offset - aligned_off
     aligned_len = ((lead + length + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
     use_direct = hasattr(os, "O_DIRECT")
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDONLY |
+        fd = os.open(path, os.O_RDONLY | nonblock |
                      (os.O_DIRECT if use_direct else 0))
     except OSError:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | nonblock)
         use_direct = False
+    try:
+        is_regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)
+        raise
+    if not is_regular:
+        # FIFO/device/dir (win5c): O_RDONLY on a FIFO blocks
+        # until a writer appears.
+        os.close(fd)
+        raise OSError(f"cold-read path is not a regular file: {path}")
     try:
         if use_direct:
             try:
@@ -104,17 +147,21 @@ def read_cold_blocks(path: str, offset: int, length: int) -> bytes:
                 libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p,
                                        ctypes.c_size_t, ctypes.c_int64]
                 buf, addr = aligned_buffer(aligned_len)
-                got = 0
-                while got < aligned_len:
-                    n = libc.pread(fd, addr + got, aligned_len - got,
-                                   aligned_off + got)
-                    if n < 0:
-                        err = ctypes.get_errno()
-                        raise OSError(err, os.strerror(err))
-                    if n == 0:
-                        break
-                    got += n
-                data = bytes(buf[:got])
+                try:
+                    got = 0
+                    while got < aligned_len:
+                        n = libc.pread(
+                            fd, addr + got, aligned_len - got,
+                            aligned_off + got)
+                        if n < 0:
+                            err = ctypes.get_errno()
+                            raise OSError(err, os.strerror(err))
+                        if n == 0:
+                            break
+                        got += n
+                    data = bytes(buf[:got])
+                finally:
+                    free_aligned_buffer(addr)
                 fadvise_dontneed(fd, aligned_off, aligned_len)
                 return data[lead:lead + length]
             except OSError:
@@ -122,7 +169,21 @@ def read_cold_blocks(path: str, offset: int, length: int) -> bytes:
                 # through to the plain pread path below.
                 pass
         # Plain pread fallback (no O_DIRECT): always correct.
-        data = os.pread(fd, length, offset) if hasattr(os, "pread") else b""
+        if hasattr(os, "pread"):
+            # One pread may return short without EOF; the old
+            # single call silently truncated the read (win5c).
+            chunks = []
+            remaining = length
+            pos = offset
+            while remaining > 0:
+                chunk = os.pread(fd, remaining, pos)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                pos += len(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
+        data = b""
         if not hasattr(os, "pread"):
             os.lseek(fd, offset, os.SEEK_SET)
             chunks: list[bytes] = []
@@ -184,6 +245,23 @@ class Ring:
     def submit(self, sqe: dict) -> bool:
         """Submit one SQE.  True = queued in the SQ; False = went to
         the bounded pending queue (SQ full).  Never blocks."""
+        # Validate BEFORE mutating (win5c): a missing user_data
+        # raised after the SQE was queued, leaving it in the SQ
+        # with no outstanding entry; a duplicate user_data
+        # silently overwrote the outstanding map.
+        if not isinstance(sqe, dict) or "user_data" not in sqe:
+            raise ValueError("SQE must be a dict with user_data")
+        user_data = sqe["user_data"]
+        try:
+            hash(user_data)
+        except TypeError:
+            raise ValueError("user_data must be hashable") from None
+        if user_data in self.outstanding or any(
+                s.get("user_data") == user_data
+                for s in self.pending):
+            raise ValueError(
+                f"duplicate user_data {user_data!r} already "
+                "outstanding")
         if len(self.sq) < self.sq_capacity:
             self.sq.append(sqe)
             self.outstanding[sqe["user_data"]] = sqe

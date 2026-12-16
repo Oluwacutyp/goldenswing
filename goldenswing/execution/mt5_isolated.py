@@ -138,6 +138,7 @@ class _WorkerClient:
         self._proc: subprocess.Popen | None = None
         self._reader: threading.Thread | None = None
         self._lines: queue.Queue | None = None
+        self._reader_abandon = threading.Event()
         self._next_id = 0
         self._feed_cfg: dict | None = None
         self.hello_result: dict | None = None
@@ -162,32 +163,66 @@ class _WorkerClient:
         # a call is waiting for.  The next call drains strays
         # on its way to its reply.
         lines: queue.Queue = queue.Queue(maxsize=1024)
+        abandon = threading.Event()
         self._proc = proc
         self._lines = lines
+        self._reader_abandon = abandon
 
         def _read() -> None:
             try:
                 while True:
                     line = proc.stdout.readline()
                     if not line:
-                        lines.put(None)
+                        self._put_line(lines, abandon, None)
                         return
-                    lines.put(line)
+                    if not self._put_line(lines, abandon, line):
+                        return
             except Exception:  # noqa: BLE001 - reader never raises
-                lines.put(None)
+                self._put_line(lines, abandon, None)
 
         reader = threading.Thread(target=_read, daemon=True,
                                   name="mt5-worker-reader")
         reader.start()
         self._reader = reader
-        hello = self._request(
-            "hello",
-            {"feed": self._feed_cfg or {},
-             "executor": self._executor_kwargs,
-             "mt5_module": self._mt5_module,
-             "mt5_kwargs": self._mt5_kwargs},
-            timeout=_TIMEOUTS["hello"])
+        try:
+            hello = self._request(
+                "hello",
+                {"feed": self._feed_cfg or {},
+                 "executor": self._executor_kwargs,
+                 "mt5_module": self._mt5_module,
+                 "mt5_kwargs": self._mt5_kwargs},
+                timeout=_TIMEOUTS["hello"])
+        except BaseException:
+            # win5b: a hello that failed with a worker ERROR
+            # reply left the half-initialised worker alive and
+            # _ensure_worker kept reusing it un-helloed.  Kill
+            # and clear; the next call respawns clean.
+            abandon.set()
+            if self._proc is proc:
+                self._proc = None
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001,S110 - already dying
+                pass
+            raise
         self.hello_result = hello
+
+    @staticmethod
+    def _put_line(lines, abandon, line) -> bool:
+        """Reader -> queue put that can be abandoned.
+
+        win5b: a plain put into the bounded queue wedged the
+        reader thread forever when the call that would drain it
+        had already timed out and the worker was killed — one
+        leaked thread per death.  Returns False when abandoned.
+        """
+        while not abandon.is_set():
+            try:
+                lines.put(line, timeout=0.25)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _ensure_worker(self) -> None:
         if self._proc is None or self._proc.poll() is not None:
@@ -286,6 +321,9 @@ class _WorkerClient:
         ways, and raise.  Never returns; never raises anything
         but NativeCallKilled."""
         proc, self._proc = self._proc, None
+        abandon = getattr(self, "_reader_abandon", None)
+        if abandon is not None:
+            abandon.set()
         if proc is not None:
             try:
                 proc.kill()
@@ -344,9 +382,21 @@ class _WorkerClient:
                         proc.kill()
                     except Exception:  # noqa: BLE001, S110
                         pass
-                self._lock.acquire()
+                # win5b: never hang shutdown forever behind a
+                # call stuck in its kill-report callback — the
+                # worker is killed; the call thread clears state
+                # as it unwinds.
+                if not self._lock.acquire(timeout=10):
+                    abandon = getattr(self, "_reader_abandon",
+                                      None)
+                    if abandon is not None:
+                        abandon.set()
+                    return
         try:
             proc, self._proc = self._proc, None
+            abandon = getattr(self, "_reader_abandon", None)
+            if abandon is not None:
+                abandon.set()
             if proc is None:
                 return
             try:

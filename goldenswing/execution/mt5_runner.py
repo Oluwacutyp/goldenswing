@@ -427,8 +427,13 @@ class _CommandRWLock:
                     # instead of self-deadlocking the worker.
                     own_reads = lock._reader_counts.get(ident, 0)
                     if own_reads:
+                        # win5b: a queued writer is ahead of this
+                        # upgrade — converting in place jumped the
+                        # FIFO queue (and waiting would self-
+                        # deadlock on its own read), so refuse.
                         if lock._readers != own_reads \
-                                or lock._writer is not None:
+                                or lock._writer is not None \
+                                or lock._writer_queue:
                             raise RuntimeError(
                                 "command RW lock: reader cannot "
                                 "upgrade to writer while other "
@@ -35997,7 +36002,14 @@ class MT5Runner:
             command.split()[0], _chat0, getattr(router, "owner_chat_id", None),
             getattr(router, "owner_user_id", None))
         sem = _command_worker_sem(self)
-        if not sem.acquire(blocking=False):
+        # win5b: /pause is the halt — queue overflow must never
+        # silently drop it behind 8 slow reads.  It bypasses the
+        # worker cap (the RW writer lock still serialises it;
+        # duplicate staging reuses one confirm token).
+        _critical = command.split()[0] in ("/pause",)
+        _sem_held = sem.acquire(blocking=False) if not _critical \
+            else False
+        if not _critical and not _sem_held:
             try:
                 self.journal.log_note(
                     f"mt5: command {command} refused: "
@@ -36105,14 +36117,16 @@ class MT5Runner:
                                exc_info=True)
             finally:
                 delivered.set()
-                sem.release()
+                if _sem_held:
+                    sem.release()
 
         worker = threading.Thread(target=_run, daemon=True,
                                   name="goldenswing-command")
         try:
             worker.start()
         except Exception as exc:  # noqa: BLE001 - honest reply
-            sem.release()
+            if _sem_held:
+                sem.release()
             # The offset already advanced past this update: a
             # spawn failure must answer, never eat the command.
             try:
@@ -36419,10 +36433,15 @@ class MT5Runner:
         now = time.monotonic()
         with _runner_lock(self, "_tap_claim_lock"):
             claims = getattr(self, "_tg_write_tap_claims", None)
-            if claims is None:
+            if not isinstance(claims, dict):
                 claims = self._tg_write_tap_claims = {}
-            for old in [k for k, ts in claims.items()
-                        if now - ts >= 60.0]:
+            # win5b: junk/future timestamps crashed the prune
+            # (now - "junk") or pinned claims forever.
+            for old in [k for k, ts in list(claims.items())
+                        if isinstance(ts, bool)
+                        or not isinstance(ts, (int, float))
+                        or not math.isfinite(ts)
+                        or ts > now or now - ts >= 60.0]:
                 del claims[old]
             if key in claims:
                 return False

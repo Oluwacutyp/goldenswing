@@ -93,9 +93,15 @@ def _pid_alive_windows(pid: int) -> bool:
         return False
 
 
+def _valid_pid(pid) -> bool:
+    # Win32 pid range: a pid at/above 2**31 truncated in the
+    # DWORD OpenProcess call and probed a DIFFERENT process.
+    return isinstance(pid, int) and not isinstance(pid, bool) \
+        and 0 < pid < 2 ** 31
+
+
 def pid_alive(pid: int, *, killer=None) -> bool:
-    if isinstance(pid, bool) or not isinstance(pid, int) \
-            or pid <= 0:
+    if not _valid_pid(pid):
         return False
     if killer is None and os.name == "nt":
         return _pid_alive_windows(pid)
@@ -154,11 +160,13 @@ def gs_pid_record(journal_dir: Path) -> dict | None:
     # Exact positive int only: int(True)=1, int(1.9)=1 and a
     # negative pid are torn/forged records, not identity
     # evidence the verdict may cross-check against.
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+    if not _valid_pid(pid):
         return None
+    def _cap(value):
+        return value[:64] if isinstance(value, str) else None
     return {"pid": pid,
-            "started_at": rec.get("started_at"),
-            "run_id": rec.get("run_id")}
+            "started_at": _cap(rec.get("started_at")),
+            "run_id": _cap(rec.get("run_id"))}
 
 
 class Verdict:
@@ -206,7 +214,7 @@ def _interp_script_index(tokens) -> int | None:
             return i + 1 if i + 1 < len(tokens) else None
         if not token.startswith("-") or token == "-":
             return i
-        if exe in ("py", "py.exe") and re.fullmatch(
+        if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
                 r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
             i += 1
             continue
@@ -225,7 +233,7 @@ def _interp_script_index(tokens) -> int | None:
             if ch in "XW":
                 consumed_next = j == len(cluster) - 1
                 break
-            if ch not in "bBdEIOPqsRuvxi":
+            if ch not in "bBdEIOPqsRSuvxi":
                 return None
         i += 2 if consumed_next else 1
     return None
@@ -296,16 +304,32 @@ def _canon_path(value) -> str:
                 text = text[len(prefix):]
                 break
     unc = text.startswith("//")
+    raw_parts = text.split("/")
     parts: list[str] = []
-    for comp in text.split("/"):
+    for idx, comp in enumerate(raw_parts):
+        final = idx == len(raw_parts) - 1
         if comp not in (".", "..") \
                 and not re.fullmatch(r"[a-z]:", comp):
-            comp = comp.split(":", 1)[0].rstrip(". ")
+            # ADS suffix strips only on the FINAL component: a
+            # directory ADS (gs:hidden/...) is not traversable,
+            # and stripping it equated a foreign claim with ours.
+            if final:
+                comp = comp.split(":", 1)[0]
+            comp = comp.rstrip(". ")
         if comp in ("", "."):
             continue
         if comp == "..":
-            if parts and not re.fullmatch(r"[a-z]:", parts[-1]):
+            # Floor: drive root, UNC server+share, and a relative
+            # path's leading .. (an escape to a different
+            # checkout) never pop/fold away.
+            floor = 2 if unc else 0
+            if len(parts) > floor and parts[-1] != ".." \
+                    and not re.fullmatch(r"[a-z]:", parts[-1]):
                 parts.pop()
+            elif not unc and not text.startswith("/") \
+                    and not any(
+                        re.fullmatch(r"[a-z]:", p) for p in parts):
+                parts.append(comp)
             continue
         parts.append(comp)
     joined = "/".join(parts)
@@ -348,7 +372,7 @@ def is_devon_cmdline(cmdline: str) -> bool:
             break
         if not token.startswith("-") or token == "-":
             break
-        if exe in ("py", "py.exe") and re.fullmatch(
+        if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
                 r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
             i += 1
             continue
@@ -372,7 +396,7 @@ def is_devon_cmdline(cmdline: str) -> bool:
             if ch in "XW":
                 consumed_next = j == len(cluster) - 1
                 break
-            if ch not in "bBdEIOPqsRuvxi":
+            if ch not in "bBdEIOPqsRSuvxi":
                 return False
         i += 2 if consumed_next else 1
     if i >= len(tokens):
@@ -398,10 +422,15 @@ def scan_processes(runner=lib.run_ps,
             res = runner(script)
         except Exception:  # noqa: BLE001 - scan unknown
             return None
-        if res.returncode != 0 or not (res.stdout or "").strip():
+        stdout = getattr(res, "stdout", "")
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8-sig", errors="replace")
+        if getattr(res, "returncode", 1) != 0 \
+                or not isinstance(stdout, str) \
+                or not stdout.strip() or len(stdout) > 64_000_000:
             return None
         try:
-            rows = json.loads((res.stdout or "").lstrip("\ufeff"))
+            rows = json.loads(stdout.lstrip("\ufeff"))
         except ValueError:
             return None
         if isinstance(rows, dict):
@@ -413,8 +442,7 @@ def scan_processes(runner=lib.run_ps,
             if not isinstance(r, dict):
                 continue
             pid = r.get("ProcessId")
-            if isinstance(pid, bool) or not isinstance(pid, int) \
-                    or pid <= 0:
+            if not _valid_pid(pid):
                 continue
             cmdline = r.get("CommandLine")
             created = r.get("CreationDate")
@@ -440,7 +468,7 @@ def scan_processes(runner=lib.run_ps,
     except OSError:
         return None
     for entry in entries:
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or len(entry.name) > 10:
             continue
         try:
             raw = (entry / "cmdline").read_bytes()
@@ -490,6 +518,29 @@ def _cmdline_tokens(cmdline: str) -> list[str]:
     return tokens
 
 
+def _windows_resolved_path(value) -> str | None:
+    """Real long path of an existing Windows path (8.3 short
+    names and junctions expanded), or None off Windows / when
+    unresolvable.  A supervisor launched via C:\\GOLDEN~1\\...
+    or a junction spelling of this checkout read as a foreign
+    copy and the watchdog started a duplicate beside it."""
+    if os.name != "nt":
+        return None
+    try:
+        text = str(value).replace("/", "\\")
+        if "~" in text:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            got = ctypes.windll.kernel32.GetLongPathNameW(
+                text, buf, len(buf))
+            if got and got < len(buf):
+                text = buf.value
+        resolved = Path(text).resolve()
+        return str(resolved) if resolved.exists() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
     """True when an executed run_mt5.py supervisor belongs to a
     different checkout: an absolute path that is not ours, or a
@@ -500,8 +551,12 @@ def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
         return False
     script = _norm(got[0])
     if re.match(r"^[a-z]:/", script) or script.startswith("/"):
-        return _canon_path(script) != _canon_path(
-            str(repo / "scripts" / "run_mt5.py"))
+        own = str(repo / "scripts" / "run_mt5.py")
+        if _canon_path(script) == _canon_path(own):
+            return False
+        resolved = _windows_resolved_path(got[0])
+        return resolved is None \
+            or _canon_path(resolved) != _canon_path(own)
     return _canon_path(script) not in _GS_RELATIVE_OK
 
 
@@ -516,8 +571,7 @@ def _clean_procs(procs) -> list[dict] | None:
         if not isinstance(row, dict):
             continue
         pid = row.get("pid")
-        if isinstance(pid, bool) or not isinstance(pid, int) \
-                or pid <= 0:
+        if not _valid_pid(pid):
             continue
         cmdline = row.get("cmdline")
         clean.append({
@@ -531,7 +585,7 @@ def _clean_pid_file(pid_file) -> dict | None:
     if not isinstance(pid_file, dict):
         return None
     pid = pid_file.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+    if not _valid_pid(pid):
         return None
     return pid_file
 
@@ -630,7 +684,8 @@ def tick_lock(journal_dir: Path, name: str):
     started anything again.  Release deletes only OUR lock
     (token-checked): a lock broken as stale and recreated by
     another tick must survive our exit."""
-    safe = re.sub(r"[^a-z0-9_-]+", "_", str(name).lower()) or "tick"
+    safe = (re.sub(r"[^a-z0-9_-]+", "_", str(name).lower())
+            or "tick")[:64]
     try:
         journal_dir = Path(journal_dir)
         journal_dir.mkdir(parents=True, exist_ok=True)
@@ -722,15 +777,17 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
     # forever: inf made the wait inf, a far-future start made it
     # decades.  Only finite starts not ahead of now count.
     if isinstance(now, bool) or not isinstance(now, (int, float)) \
-            or not math.isfinite(now):
+            or not -1e11 < now < 1e11 or not math.isfinite(now):
         return 0.0
     if not isinstance(starts, (list, tuple)):
         starts = []
+    # Bound before isfinite/float: a huge int from a poisoned
+    # state file raised OverflowError and killed every tick.
     recent = [t for t in starts
               if isinstance(t, (int, float))
               and not isinstance(t, bool)
-              and math.isfinite(t) and t <= now
-              and now - t < CRASH_WINDOW_S]
+              and -1e11 < t < 1e11 and math.isfinite(t)
+              and t <= now and now - t < CRASH_WINDOW_S]
     extra = len(recent) - CRASH_FREE_STARTS
     if extra <= 0:
         return 0.0
@@ -746,10 +803,10 @@ def _load_starts(state: Path) -> list[float]:
         raw = json.loads(text)
         if not isinstance(raw, list):
             return []
-        return [float(t) for t in raw
-                if isinstance(t, (int, float))
-                and not isinstance(t, bool)
-                and math.isfinite(t)]
+        return sorted(float(t) for t in raw
+                      if isinstance(t, (int, float))
+                      and not isinstance(t, bool)
+                      and 0 < t < 1e11 and math.isfinite(t))
     except (OSError, ValueError, TypeError):
         return []
 
@@ -761,16 +818,19 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
     # caller must fail closed, or a state path that can never
     # be written (e.g. a non-empty directory) resets backoff
     # every tick and hammers a broken install forever.
+    tmp = None
+    replaced = False
     try:
         state = Path(state)
         if state.is_dir() and not state.is_symlink():
             # Empty directory placeholder: remove and write the
             # real record.  Non-empty: rmdir fails, save fails.
             state.rmdir()
-        clean = [float(t) for t in starts
-                 if isinstance(t, (int, float))
-                 and not isinstance(t, bool)
-                 and math.isfinite(t)][-20:]
+        clean = sorted(float(t) for t in starts
+                       if isinstance(t, (int, float))
+                       and not isinstance(t, bool)
+                       and 0 < t < 1e11
+                       and math.isfinite(t))[-20:]
         state.parent.mkdir(parents=True, exist_ok=True)
         # Unique O_EXCL tmp: a pre-planted symlink at the old
         # predictable tmp name was written through into its
@@ -786,6 +846,7 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
         for attempt in range(12):
             try:
                 os.replace(tmp, state)
+                replaced = True
                 break
             except PermissionError:
                 if attempt == 11:
@@ -794,6 +855,10 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
         return True
     except (OSError, TypeError, ValueError):
         return False
+    finally:
+        if tmp is not None and not replaced:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 def spawn_detached(argv: list[str], cwd: Path,
@@ -850,7 +915,7 @@ def check_and_start(name: str, alive, argv: list[str],
     or 'unknown'.  Every verdict journaled with evidence."""
     name = name.strip() if isinstance(name, str) \
         and name.strip() else "System"
-    evidence = " ".join(str(evidence).splitlines())
+    evidence = " ".join(str(evidence).splitlines())[:2000]
     if isinstance(journal_dir, str) and journal_dir.strip():
         journal_dir = Path(journal_dir)
     if not isinstance(journal_dir, Path):
@@ -877,9 +942,9 @@ def check_and_start(name: str, alive, argv: list[str],
                             f"start on no evidence")
                 return "unknown"
             alive = verdict.alive
-            evidence = " ".join(
+            evidence = (" ".join(
                 str(getattr(verdict, "evidence", "")
-                    ).splitlines()) or evidence
+                    ).splitlines())[:2000] or evidence)
             if evidence.startswith("scan FAILED"):
                 lib.journal(journal_dir,
                             f"{name}: {evidence}")
@@ -895,7 +960,8 @@ def check_and_start(name: str, alive, argv: list[str],
             lib.journal(journal_dir,
                         f"{name}: alive — {evidence or 'liveness confirmed'}")
             return "alive"
-        if name.casefold() == "goldenswing" and os.path.lexists(
+        if re.sub(r"[^a-z0-9]+", "", name.casefold()) \
+                == "goldenswing" and os.path.lexists(
                 Path(journal_dir) / "mt5_KILL"):
             # lexists, not exists: a dangling-symlink kill
             # switch is still the owner's stop.
@@ -911,13 +977,14 @@ def check_and_start(name: str, alive, argv: list[str],
             return "stopped"
         if isinstance(now, bool) \
                 or not isinstance(now, (int, float)) \
-                or not math.isfinite(now) or now <= 0 \
-                or now > time.time() + 300:
+                or now <= 0 or now > time.time() + 300 \
+                or not math.isfinite(now):
             # A far-future now recorded into the starts file is
             # filtered by backoff forever: the crash-loop record
             # poisons itself and every tick hammers.
             now = time.time()
-        safe = re.sub(r"[^a-z0-9_-]+", "_", name.lower()) or "tick"
+        safe = (re.sub(r"[^a-z0-9_-]+", "_", name.lower())
+                or "tick")[:64]
         state = journal_dir / f"autostart_{safe}_starts.json"
         starts = [t for t in _load_starts(state)
                   if t <= now + 300]
@@ -1022,9 +1089,9 @@ def main(argv: list[str] | None = None) -> int:
                         f"({cmd[:120]!r}) — falling back to "
                         "default start command")
                     start = []
-                if os.name == "nt":
-                    start = [a.strip('"') for a in start
-                             if a.strip('"')]
+                start = [a.strip('"') if os.name == "nt" else a
+                         for a in start]
+                start = [a for a in start if a.strip('"')]
         if not start:
             start = [str(lib.venv_python(d)), "-m", "nomorals"]
         result = check_and_start(

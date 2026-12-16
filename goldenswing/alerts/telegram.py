@@ -230,7 +230,24 @@ class ErrorDeduper:
             now = time.time()
         else:
             now = float(now)
-        key = (message if isinstance(message, str) else "")[:self.key_len]
+        # win5b: revalidate at use — a mutated NaN window made
+        # every repeat send (flood), key_len=-1 collapsed keys,
+        # a junk cap crashed the prune.
+        window = self.window_seconds
+        if isinstance(window, bool) or not isinstance(
+                window, (int, float)) or not math.isfinite(window) \
+                or window <= 0:
+            window = 600.0
+        window = max(1.0, float(window))
+        key_len = self.key_len
+        if isinstance(key_len, bool) or not isinstance(key_len, int) \
+                or not 8 <= key_len <= 1000:
+            key_len = 80
+        max_keys = self._MAX_KEYS
+        if isinstance(max_keys, bool) or not isinstance(max_keys, int) \
+                or not 1 <= max_keys <= 100_000:
+            max_keys = 512
+        key = (message if isinstance(message, str) else "")[:key_len]
         with self._lock:
             last = self._last.get(key)
             if last is not None and now < last:
@@ -239,14 +256,14 @@ class ErrorDeduper:
                 # once let the next repeat through early).
                 return False
             if last is not None \
-                    and now - last < self.window_seconds:
+                    and now - last < window:
                 return False
             self._last[key] = now
-            if len(self._last) > self._MAX_KEYS:
-                cutoff = now - self.window_seconds
+            if len(self._last) > max_keys:
+                cutoff = now - window
                 self._last = {k: v for k, v in self._last.items()
                               if v >= cutoff}
-                while len(self._last) > self._MAX_KEYS:
+                while len(self._last) > max_keys:
                     self._last.pop(next(iter(self._last)))
             return True
 

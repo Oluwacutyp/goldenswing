@@ -50,7 +50,9 @@ Design (two-phase, execution-safe):
 """
 from __future__ import annotations
 
+import functools
 import math
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -613,6 +615,28 @@ def sl_level_valid(direction: int, level: float, bid: float, ask: float,
     return False
 
 
+def _locked(fn):
+    """Serialise one TickManager method on the instance RLock.
+
+    win5b: there was NO lock — command workers read
+    (tickets/position/layers) while the tick thread mutated,
+    add_layer's dedupe check-then-append double-booked a layer
+    under concurrent taps, note_sl_failure lost counts, and
+    tickets() could raise 'dictionary changed size'.  RLock:
+    on_tick/apply call sibling methods on the same thread.
+    No IO runs inside these methods, so the lock is never held
+    across a broker call (decide/apply stay separate phases).
+    """
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        lock = self.__dict__.get("_lock")
+        if lock is None:      # unpickled / __new__-built instance
+            lock = self._lock = threading.RLock()
+        with lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class TickManager:
     """Per-tick exit management for live MT5 positions."""
 
@@ -623,6 +647,7 @@ class TickManager:
         self.tick_cfg = tick if isinstance(tick, TickConfig) \
             else TickConfig()
         self._stepper = ExitStepper(self.exits)
+        self._lock = threading.RLock()
         self._states: dict[int, _TickState] = {}
         #: Last duplicate-ticket open/adopt refusal, named
         #: (order4c: a duplicate silently returning the live
@@ -691,6 +716,7 @@ class TickManager:
         out = _price(sl - d * buffer)
         return out if out is not None else 0.0
 
+    @_locked
     def open(self, *, ticket: int, request: OrderRequest,
              fill_price: float, entry_bar: int,
              broker_sl: float | None = None,
@@ -815,6 +841,7 @@ class TickManager:
         return pos
 
     # --------------------------------------------- narrative plan wiring
+    @_locked
     def attach_narrative_plan(self, ticket: int, plan: dict, *,
                               atr: float = 0.0,
                               choch_extreme: float | None = None,
@@ -860,6 +887,7 @@ class TickManager:
             "fvg": fvg_rec}
         return True
 
+    @_locked
     def narrative_plan(self, ticket: int) -> dict | None:
         """The narrative management plan attached to a position
         (copy), or None when the position runs on TickConfig."""
@@ -867,6 +895,7 @@ class TickManager:
         return dict(st.narrative_plan) \
             if st is not None and st.narrative_plan is not None else None
 
+    @_locked
     def ladder_tiers(self, ticket: int) -> tuple:
         """Slice S1: the declared ladder's partial tiers for a
         position (``(trigger_R, fraction)`` pairs, TP1/TP2),
@@ -877,6 +906,7 @@ class TickManager:
         return tuple(getattr(st, "ladder_tiers", None) or ())
 
     # --------------------------------------- P3 earned breakeven
+    @_locked
     def mark_be_earned(self, ticket: int, via: str) -> bool:
         """Arm breakeven for a position: a funding/structure event
         printed in its favour (or another earner the runner
@@ -892,6 +922,7 @@ class TickManager:
             st.be_earned_by = via if isinstance(via, str) else ""
         return True
 
+    @_locked
     def be_state(self, ticket: int) -> dict:
         st = self._state(ticket)
         if st is None:
@@ -901,6 +932,7 @@ class TickManager:
                 "done": bool(st.breakeven_done)}
 
     # --------------------------------------- earned profit-lock
+    @_locked
     def mark_pl_earned(self, ticket: int, via: str) -> bool:
         """Arm the earned profit-lock for a position: an
         acceptance close beyond TP1 printed in its favour (the
@@ -917,6 +949,7 @@ class TickManager:
             st.pl_earned_by = via if isinstance(via, str) else ""
         return True
 
+    @_locked
     def pl_state(self, ticket: int) -> dict:
         st = self._state(ticket)
         if st is None:
@@ -925,6 +958,7 @@ class TickManager:
                 "by": st.pl_earned_by,
                 "done": bool(st.pos.profit_lock_done)}
 
+    @_locked
     def last_sl_reason(self, ticket: int) -> str:
         """Reason of the last modify_sl applied for this ticket
         ("profit_lock" / "trail" / "breakeven" / "chandelier");
@@ -933,6 +967,7 @@ class TickManager:
         st = self._state(ticket)
         return st.last_sl_reason if st is not None else ""
 
+    @_locked
     def profit_lock_state(self, ticket: int) -> dict:
         """Profit-lock bookkeeping for the journal path:
         {"done", "zone_cap"} — zone_cap is the last zone-cap
@@ -946,6 +981,7 @@ class TickManager:
                              if st.profit_lock_zone_cap is not None
                              else None)}
 
+    @_locked
     def entry_zone(self, ticket: int) -> tuple | None:
         """The entry zone the position was born from (see
         :meth:`open`), or None when the zone is unknown or the
@@ -955,6 +991,7 @@ class TickManager:
         st = self._state(ticket)
         return st.entry_zone if st is not None else None
 
+    @_locked
     def book_external_partial(self, ticket: int,
                               volume: float) -> bool:
         """Book a partial the RUNNER executed outside the tick
@@ -978,6 +1015,7 @@ class TickManager:
             st.pos.closed = True
         return True
 
+    @_locked
     def bank_leg(self, ticket: int, *, volume: float, price: float,
                  entry: float, stop: float,
                  pnl_money: float | None) -> bool:
@@ -1018,6 +1056,7 @@ class TickManager:
             "price": px, "volume": vol})
         return True
 
+    @_locked
     def check_narrative_invalidation(self, ticket: int, price: float,
                                      *, fvg_mitigated: bool = False) -> bool:
         """Tick-level narrative invalidation query for the runner.
@@ -1075,6 +1114,7 @@ class TickManager:
             (plan.get(f"{key}_r"), plan.get(f"{key}_pct"))
             for key in ("tp1", "tp2", "tp3"))
 
+    @_locked
     def adopt(self, *, ticket: int, symbol: str, direction: int,
               volume: float, entry_price: float, sl: float | None,
               entry_bar: int | None = None, alert_id: str = "",
@@ -1174,6 +1214,7 @@ class TickManager:
                           alert_id=alert_id, playbook=playbook)])
         return pos
 
+    @_locked
     def protection_refusal(self, ticket: int) -> str:
         """Named reason the last set_protection leg was refused
         for this ticket ("" when none).  Order4c: refusals are
@@ -1183,6 +1224,7 @@ class TickManager:
             return ""
         return self._protection_refusals.get(tkt, "")
 
+    @_locked
     def set_protection(self, ticket: int, *, sl: float,
                        tp: float | None = None) -> bool:
         """Book broker-confirmed protective geometry onto a tracked
@@ -1311,12 +1353,14 @@ class TickManager:
             self._protection_refusals.pop(tkt, None)
         return True
 
+    @_locked
     def remove(self, ticket: int) -> None:
         tkt = _ticket(ticket)
         if tkt is not None:
             self._states.pop(tkt, None)
 
     # ------------------------------------------- broker-aware SL moves
+    @_locked
     def mark_broker_gone(self, ticket: int) -> bool:
         """Stand a ticket down: the broker reports no such position.
 
@@ -1331,6 +1375,7 @@ class TickManager:
         st.sl_gone = True
         return True
 
+    @_locked
     def note_sl_failure(self, ticket: int, reason: str,
                         level: float) -> bool:
         """Record one failed modify_sl.  Returns True when the
@@ -1360,12 +1405,14 @@ class TickManager:
             (reason if isinstance(reason, str) else "", lvl)))
         return count is not None and count >= SL_MAX_FAILURES_PER_WINDOW
 
+    @_locked
     def sl_blocked(self, ticket: int, reason: str,
                    level: float) -> bool:
         """Public read of the failure window (the runner checks it
         before submitting, belt-and-braces over on_tick's skip)."""
         return self._sl_blocked(ticket, reason, level)
 
+    @_locked
     def reset_sl_window(self, ticket: int, reason: str,
                         level: float) -> None:
         """Close the failure window for (reason, level): the quote
@@ -1378,13 +1425,16 @@ class TickManager:
             st.sl_failures.pop(
                 (reason if isinstance(reason, str) else "", lvl), None)
 
+    @_locked
     def tickets(self) -> list[int]:
         return list(self._states)
 
+    @_locked
     def position(self, ticket: int) -> TrackedPosition | None:
         st = self._state(ticket)
         return st.pos if st is not None else None
 
+    @_locked
     def lifecycle_events(self, ticket: int) -> list[dict]:
         """The position's executed lifecycle, in order (open /
         stop modifications / partial legs), as recorded at the
@@ -1396,6 +1446,7 @@ class TickManager:
             return []
         return [dict(ev) for ev in st.events if isinstance(ev, dict)]
 
+    @_locked
     def effective_stop(self, ticket: int) -> float | None:
         """SL actually governing the position (broker SL if moved,
         else the stepper's active stop).  None when untracked."""
@@ -1404,6 +1455,7 @@ class TickManager:
             return None
         return _price(st.effective_stop)
 
+    @_locked
     def is_fixed_bracket(self, ticket: int) -> bool:
         """Step 13: True when this position's playbook rides a
         fixed bracket (no post-entry stop tightening).  Runner
@@ -1414,6 +1466,7 @@ class TickManager:
         return st is not None and st.playbook in _playbooks(
             getattr(self.tick_cfg, "fixed_bracket_playbooks", ()))
 
+    @_locked
     def note_external_stop(self, ticket: int,
                            level: float | None) -> bool:
         """Record a broker-side stop change the ENGINE did not
@@ -1448,6 +1501,7 @@ class TickManager:
         return True
 
     # ---------------------------------------------------------------- layers
+    @_locked
     def layers(self, ticket: int) -> list[Layer]:
         """Entry legs of a position (base first).  Deep-ish copy
         (order4c: the list copy shared the Layer objects, so a
@@ -1493,6 +1547,7 @@ class TickManager:
                      or (_pos_fin(getattr(ly, "volume", None))
                          or 0.0) > 0]
 
+    @_locked
     def add_layer(self, ticket: int, *, entry: float, volume: float,
                   sl: float, alert_id: str = "",
                   playbook: str = "") -> Layer | None:
@@ -1536,6 +1591,7 @@ class TickManager:
         st.pos.orig_volume = orig + vol
         return layer
 
+    @_locked
     def close_top_layer(self, ticket: int) -> TickAction | None:
         """Manual trim: close the most recent added layer early while
         the base rides.  Returns the action for the caller to execute
@@ -1554,6 +1610,7 @@ class TickManager:
                           reason="trim")
 
     # ------------------------------------------------------------ per tick
+    @_locked
     def on_tick(self, ticket: int, price: float,
                 now: float | None = None) -> list[TickAction]:
         """Actions this tick demands (decide; caller executes + applies).
@@ -2005,6 +2062,7 @@ class TickManager:
                                           reason=reason))
         return actions
 
+    @_locked
     def apply(self, ticket: int, action: TickAction) -> None:
         """Commit an action after the executor reported success.
 
@@ -2181,6 +2239,7 @@ class TickManager:
             pos.closed = True
 
     # ----------------------------------------------------------- bar close
+    @_locked
     def on_bar_close(self, ticket: int, bar_index: int,
                      regime_structure: str | None = None,
                      ) -> list[TickAction]:

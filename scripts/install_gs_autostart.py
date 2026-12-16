@@ -130,7 +130,9 @@ def status() -> int:
             bad = True
             continue
         current = lib._clean_line(res.stdout or "")
-        if current == lib.expected_action_line(spec):
+        if lib._normalize_action_line(current, spec) == \
+                lib._normalize_action_line(
+                    lib.expected_action_line(spec), spec):
             print(f"{spec.name}: present, conforming")
         elif spec.name == "Devon" and current == "MISSING" \
                 and not lib.devon_dir().is_dir():

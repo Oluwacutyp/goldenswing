@@ -31,11 +31,12 @@ Contract:
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import logging
 import math
 import os
-import tempfile
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -106,9 +107,39 @@ def _key(lock_path: str) -> tuple[str, int]:
     return (lock_path, threading.get_ident())
 
 
+def _sibling_path(journal_path: str, suffix: str) -> str:
+    """Journal sibling (lock/skips) filename, bounded (win5c).
+
+    A journal name near the 255-byte component limit made
+    "<journal>.lock" itself uncreatable (ENAMETOOLONG) although
+    the journal path validated fine.  Long names get a
+    truncated stem + hash of the full journal path, so two
+    journals differing only past the truncation still get
+    distinct siblings.  Normal names keep the established
+    "<journal><suffix>" spelling."""
+    directory, name = os.path.split(journal_path)
+    if len((name + suffix).encode("utf-8", "surrogatepass")) <= 255:
+        return journal_path + suffix
+    digest = hashlib.sha256(
+        journal_path.encode("utf-8", "surrogatepass")
+    ).hexdigest()[:16]
+    stem = name
+    while len((stem + "-" + digest + suffix).encode(
+            "utf-8", "surrogatepass")) > 255 and stem:
+        stem = stem[:-1]
+    return os.path.join(directory, f"{stem}-{digest}{suffix}")
+
+
 def _repair_torn_tail(journal_path: str) -> None:
     """Truncate a partial final line left by a crashed writer."""
-    if not os.path.exists(journal_path) or os.path.getsize(journal_path) == 0:
+    if not os.path.exists(journal_path):
+        return
+    if not stat.S_ISREG(os.stat(journal_path).st_mode):
+        # FIFO/device/dir at the journal path (win5c): getsize
+        # read 0 for a FIFO and the append then blocked.
+        raise OSError(
+            f"journal path is not a regular file: {journal_path}")
+    if os.path.getsize(journal_path) == 0:
         return
     with open(journal_path, "rb+") as f:
         f.seek(0, os.SEEK_END)
@@ -165,7 +196,7 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     from goldenswing.state_io import validate_state_path
     journal_path = os.path.realpath(str(validate_state_path(
         journal_path, what="journal path")))
-    lock_path = journal_path + ".lock"
+    lock_path = _sibling_path(journal_path, ".lock")
     os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
     key = _key(lock_path)
 
@@ -189,15 +220,49 @@ def journal_transaction(journal_path: str, blocking: bool = True):
     # a+ never truncates: truncating a byte-locked file
     # is refused on Windows (contested would raise, not
     # report False), and the lock file carries no content.
-    f = open(lock_path, "a+", encoding="utf-8", errors="replace")
-    try:
-        if not _lock_exclusive(f, blocking):
+    # Identity loop (win5c): if the lock file was unlinked and
+    # recreated while we waited, flocking the old inode does
+    # not exclude a writer who locks the new file — both would
+    # derive the same seq.  Verify the locked inode is still
+    # the file at lock_path; otherwise re-acquire.  A FIFO /
+    # device / directory at the lock path is refused, never
+    # locked as if it were the lock file.
+    f = None
+    for _attempt in range(100):
+        f = open(lock_path, "a+", encoding="utf-8",
+                 errors="replace")
+        try:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise OSError(
+                    "journal lock path is not a regular file: "
+                    f"{lock_path}")
+            if not _lock_exclusive(f, blocking):
+                f.close()
+                yield False
+                return
+            held = os.fstat(f.fileno())
+            try:
+                on_disk = os.stat(lock_path)
+            except OSError:
+                on_disk = None
+            if on_disk is not None and (
+                    on_disk.st_dev, on_disk.st_ino) == (
+                    held.st_dev, held.st_ino):
+                break
+            # Stale inode: drop it and lock the current file.
+            try:
+                _unlock(f)
+            except OSError:
+                pass
             f.close()
-            yield False
-            return
-    except Exception:
-        f.close()
-        raise
+            f = None
+        except BaseException:
+            if f is not None:
+                f.close()
+            raise
+    if f is None:
+        raise OSError(
+            f"journal lock file keeps being replaced: {lock_path}")
 
     with _state_lock:
         _holds[key] = [f, 1]
@@ -406,7 +471,7 @@ def append_journal_record(journal_path: str, record: dict) -> int:
 # ---------------------------------------------------------------------------
 
 def _skip_state_path(journal_path: str) -> str:
-    return journal_path + ".skips.json"
+    return _sibling_path(journal_path, ".skips.json")
 
 
 #: Serializes skip-state read-modify-write in-process (conc4a):
@@ -428,11 +493,10 @@ def _skip_count(value) -> int:
 
 def _load_skip_state(path: str) -> dict:
     try:
-        with open(path, encoding="utf-8",
-                  errors="replace") as f:
-            d = json.load(f)
-            if not isinstance(d, dict):
-                d = {}
+        from goldenswing.state_io import loads_state_json, read_state_text
+        d = loads_state_json(read_state_text(path))
+        if not isinstance(d, dict):
+            d = {}
     except (OSError, ValueError):
         d = {}
     d["consecutive_contention_skips"] = _skip_count(
@@ -444,34 +508,11 @@ def _load_skip_state(path: str) -> dict:
 
 
 def _save_skip_state(path: str, state: dict) -> None:
-    # Unique tmp in the same directory: the fixed "<path>.tmp"
-    # collided between concurrent writers (conc4a).
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".skips.", suffix=".tmp",
-                               dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8",
-                       errors="replace") as f:
-            json.dump(state, f)
-            f.flush()
-            os.fsync(f.fileno())
-        # Windows refuses replace onto a held-open destination;
-        # ride out the transient instead of losing the skip count.
-        for attempt in range(12):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if attempt == 11:
-                    raise
-                time.sleep(min(0.02 * 1.6 ** attempt, 0.4))
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    # Seam write (win5c): unique tmp, fsync file + directory,
+    # validated destination; the hand-rolled copy skipped the
+    # directory fsync and destination validation.
+    from goldenswing.state_io import atomic_write_json
+    atomic_write_json(path, state)
 
 
 def _reset_contention_streak(journal_path: str) -> None:

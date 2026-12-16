@@ -240,13 +240,17 @@ class CallbackRegistry:
             return CallbackResult(
                 False, action, alert_id,
                 f"unknown alert {shown!r} (expired or not ours)")
-        if self._handler is None:
+        # win5b: snapshot once — a concurrent re-register
+        # between the None-check and the call dispatched into
+        # None / a different handler than the one checked.
+        handler = self._handler
+        if handler is None:
             return CallbackResult(
                 False, action, alert_id,
                 "no callback handler registered — the execution phase "
                 "is not wired yet; nothing was executed")
         try:
-            reply = self._handler.handle(action, alert)
+            reply = handler.handle(action, alert)
         except Exception as exc:  # noqa: BLE001 — a tap never breaks
             # the poll loop; the failure is the reply, named,
             # redacted and bounded (a transport exception can

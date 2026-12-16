@@ -327,11 +327,14 @@ def query_ps(spec: TaskSpec) -> str:
         "-ErrorAction SilentlyContinue; "
         "if ($null -eq $t) { 'MISSING' } else { "
         "$a = @($t.Actions)[0]; "
-        "$rep = ($t.Triggers | Where-Object "
+        "$repObj = ($t.Triggers | Where-Object "
         "{ $_.Repetition.Interval } | Select-Object -First 1)"
-        ".Repetition.Interval; "
+        ".Repetition; "
+        "$rep = $repObj.Interval; "
         "$tt = (@($t.Triggers) | ForEach-Object "
-        "{ \"$($_.CimClass.CimClassName):$($_.Enabled)\" }) "
+        "{ \"$($_.CimClass.CimClassName):$($_.Enabled)"
+        ":$($_.UserId):$($_.Repetition.Interval)"
+        ":$($_.EndBoundary)\" }) "
         "-join ','; "
         "$state = if ([string]$t.State -eq 'Disabled') "
         "{ 'Disabled' } elseif ([string]$t.State -eq 'Unknown') "
@@ -342,6 +345,7 @@ def query_ps(spec: TaskSpec) -> str:
         '|triggers=$(@($t.Triggers).Count)'
         '|triggertypes=$tt'
         '|rep=$rep'
+        '|repduration=$($repObj.Duration)'
         '|state=$state'
         '|enabled=$($t.Settings.Enabled)'
         '|user=$($t.Principal.UserId)'
@@ -355,6 +359,11 @@ def query_ps(spec: TaskSpec) -> str:
         '$($t.Settings.DisallowStartIfOnBatteries)'
         '|stopifgoingonbatteries='
         '$($t.Settings.StopIfGoingOnBatteries)'
+        '|runonlyifnetworkavailable='
+        '$($t.Settings.RunOnlyIfNetworkAvailable)'
+        '|runonlyifidle=$($t.Settings.RunOnlyIfIdle)'
+        '|disallowstartonremoteappsession='
+        '$($t.Settings.DisallowStartOnRemoteAppSession)'
         '|taskpath=$($t.TaskPath)|" }')
 
 
@@ -362,10 +371,11 @@ def expected_action_line(spec: TaskSpec) -> str:
     return (f"{spec.python}|{spec.arguments}"
             f"|wd={spec.working_dir}"
             "|actions=1|triggers=3"
-            "|triggertypes=MSFT_TaskBootTrigger:True,"
-            "MSFT_TaskLogonTrigger:True,"
-            "MSFT_TaskTimeTrigger:True"
+            "|triggertypes=MSFT_TaskBootTrigger:True:::,"
+            "MSFT_TaskLogonTrigger:True:::,"
+            f"MSFT_TaskTimeTrigger:True::PT{WATCHDOG_MINUTES}M:"
             f"|rep=PT{WATCHDOG_MINUTES}M"
+            "|repduration=P3650D"
             "|state=Ready|enabled=True"
             f"|user={spec.user}"
             "|logon=S4U|runlevel=Highest"
@@ -374,6 +384,9 @@ def expected_action_line(spec: TaskSpec) -> str:
             "|executiontimelimit=PT4M"
             "|disallowstartifonbatteries=False"
             "|stopifgoingonbatteries=False"
+            "|runonlyifnetworkavailable=False"
+            "|runonlyifidle=False"
+            "|disallowstartonremoteappsession=False"
             "|taskpath=\\|")
 
 
@@ -385,6 +398,10 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
     the shared t3.small must never block supervisor startup or
     a watchdog tick forever.  Timeout reads as a failed call
     (rc 124), which callers already handle as unknown/failed."""
+    if not isinstance(script, str) or "\x00" in script:
+        return subprocess.CompletedProcess(
+            ["powershell"], 127, stdout="",
+            stderr="powershell script unreadable")
     try:
         # PowerShell 5.1 redirected output defaults to the OEM
         # console codepage, not UTF-8 and not the ANSI locale
@@ -414,7 +431,7 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(
             ["powershell"], 124, stdout="",
             stderr=f"powershell timed out after {PS_TIMEOUT_S}s")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         # powershell missing from PATH / not executable: a
         # failed call (rc 127), never a traceback out of the
         # supervisor start or the install/status surface.
@@ -482,6 +499,53 @@ def _clean_line(text: str) -> str:
     return text.strip().lstrip("\ufeff").strip()
 
 
+def _duration_days(value: str) -> float | None:
+    """ISO-8601 / TimeSpan duration in days, or None.  Empty is
+    indefinite repetition (no duration bound) = healthy."""
+    text = value.strip()
+    if not text:
+        return float("inf")
+    m = re.fullmatch(
+        r"P(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\d+)?)D)?"
+        r"(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?"
+        r"(?:(\d+(?:\.\d+)?)S)?)?", text, re.IGNORECASE)
+    if m and any(m.groups()):
+        weeks, days, hours, minutes, seconds = (
+            float(g) if g else 0.0 for g in m.groups())
+        return (weeks * 7 + days + hours / 24
+                + minutes / 1440 + seconds / 86400)
+    m = re.fullmatch(
+        r"(?:(\d+)\.)?(\d+):(\d+):(\d+)(?:\.\d+)?", text)
+    if m:
+        days, hours, minutes, seconds = (
+            int(g) if g else 0 for g in m.groups())
+        return days + hours / 24 + minutes / 1440 + seconds / 86400
+    return None
+
+
+def _normalize_action_line(line: str, spec=None) -> str:
+    """Canonicalize the repetition-duration field: P3650D,
+    P3650DT0H0M0S, a longer duration, and empty (indefinite) are
+    the same healthy shape; a short duration (the watchdog
+    trigger stops repeating) stays distinct drift.  Without
+    this, a task whose repetition expired in a day read as
+    conforming forever, and an equivalent spelling churned."""
+    def sub(m):
+        days = _duration_days(m.group(1))
+        if days is not None and days >= 3650:
+            return "|repduration=P3650D|"
+        return m.group(0)
+    line = re.sub(r"\|repduration=([^|]*)\|", sub, line)
+    user = getattr(spec, "user", None)
+    if isinstance(user, str) and user:
+        # -AtLogOn may store the registering user or empty (any
+        # user): both fire for the owner; another user is drift.
+        line = re.sub(
+            r"(MSFT_TaskLogonTrigger:True:)" + re.escape(user)
+            + r"(:)", r"\g<1>\g<2>", line, flags=re.IGNORECASE)
+    return line
+
+
 def _spec_name(spec) -> str:
     name = getattr(spec, "name", None)
     return name if isinstance(name, str) and name.strip() \
@@ -510,11 +574,19 @@ def _ghost_reason(spec) -> str | None:
         # never verifies it); padding/trailing dots are
         # stripped by Windows into a different name.
         return f"unreadable task name {spec.name!r:.80}"
-    if not _valid_task_user(spec.user):
+    if _valid_task_user(spec.user) != spec.user:
+        # Padded principal: register stores the trimmed user,
+        # the query then never matches the padded expected line
+        # (repair churn + unverified on every start).
         return f"unreadable principal {spec.user!r:.80}"
     if not isinstance(spec.arguments, str) \
-            or not isinstance(spec.description, str):
+            or not isinstance(spec.description, str) \
+            or any(ord(c) < 32 or ord(c) == 127
+                   for c in spec.description):
         return "unreadable arguments/description"
+    if spec.arguments != spec.arguments.strip() \
+            or "  " in spec.arguments:
+        return f"unreadable arguments {spec.arguments!r:.80}"
     try:
         python = Path(spec.python)
         working_dir = Path(spec.working_dir)
@@ -589,7 +661,8 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
                     f"— task state unknown, not registering")
             return "failed"
         current = _clean_line(_result_text(res, "stdout"))
-        if current == expected_action_line(spec):
+        if _normalize_action_line(current, spec) == \
+                _normalize_action_line(expected_action_line(spec), spec):
             return "present"
         if not current:
             journal(journal_dir,
@@ -609,7 +682,8 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         verify = runner(query_ps(spec))
         verified = _clean_line(_result_text(verify, "stdout"))
         if getattr(verify, "returncode", 1) != 0 \
-                or verified != expected_action_line(spec):
+                or _normalize_action_line(verified, spec) != \
+                _normalize_action_line(expected_action_line(spec), spec):
             journal(journal_dir,
                     f"{spec.name}: register unverified — "
                     f"re-query exit "
@@ -635,8 +709,10 @@ def opted_out(env: dict | None = None) -> bool:
     env = os.environ if env is None else env
     if not hasattr(env, "get"):
         return True  # unreadable env: fail closed, do not install
-    return str(env.get("GS_AUTOSTART_SELF_INSTALL", "")
-               ).strip().lower() in OPT_OUT_VALUES
+    value = env.get("GS_AUTOSTART_SELF_INSTALL", "")
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    return str(value).strip().lower() in OPT_OUT_VALUES
 
 
 def self_install(journal_dir: Path, *, runner=run_ps,

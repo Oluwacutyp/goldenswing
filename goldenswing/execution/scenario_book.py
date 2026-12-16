@@ -50,12 +50,11 @@ from __future__ import annotations
 import copy
 import json
 import math
-import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..state_io import replace_with_retry
+from ..state_io import atomic_write_text, loads_state_json, read_state_text
 from .judgment_thesis import (
     DEFAULT_RECOVER_BAND,
     DEFAULT_WEAKEN_DROP,
@@ -173,34 +172,22 @@ class ScenarioBookStore:
                 f"book state is not serializable: {exc}"
             ) from exc
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(
-                self.path.suffix + ".tmp")
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            replace_with_retry(tmp, self.path)
-            try:  # the rename itself durable, where supported
-                dfd = os.open(str(self.path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError:
-                pass
-        except OSError as exc:
+            # Unique mkstemp tmp via the seam (win5c): the
+            # fixed "<name>.json.tmp" was a symlink write-
+            # through and a two-writer collision.
+            atomic_write_text(self.path, text)
+        except (OSError, ValueError) as exc:
             raise ScenarioBookStateError(
                 f"book state write failed: {exc}") from exc
 
     def load(self) -> dict:
         try:
-            raw = self.path.read_text(encoding="utf-8-sig")
+            raw = read_state_text(self.path)
         except OSError as exc:
             raise ScenarioBookStateError(
                 f"book state unreadable: {exc}") from exc
         try:
-            state = json.loads(raw)
+            state = loads_state_json(raw)
         except ValueError as exc:
             raise ScenarioBookStateError(
                 f"book state is torn (invalid JSON: {exc})"

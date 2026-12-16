@@ -85,7 +85,6 @@ import hashlib
 import json
 import math
 import numbers
-import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -94,7 +93,7 @@ import numpy as np
 import pandas as pd
 
 from ..finite import sanitize_finite
-from ..state_io import replace_with_retry
+from ..state_io import atomic_write_text, loads_state_json, read_state_text
 from .atr_regime import atr_regime, baseline_atr, scaled_thresholds, scaled_time_stop
 from .confirmation import evaluate_confirmation
 from .displacement import evaluate_displacement
@@ -791,21 +790,10 @@ def save_narrative_state(path: str | Path,
         state = NarrativeState()
     payload = sanitize_finite(state.payload())
     payload["checksum"] = _checksum(payload)
-    tmp = p.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, default=str, allow_nan=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    replace_with_retry(tmp, p)
-    try:
-        dfd = os.open(str(p.parent), os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except Exception:
-        pass
-
+    # Unique mkstemp tmp via the seam (win5c): the fixed
+    # ".json.tmp" name was a symlink write-through.
+    atomic_write_text(
+        p, json.dumps(payload, default=str, allow_nan=False))
 
 def load_narrative_state(path: str | Path
                          ) -> tuple[NarrativeState | None, str, str]:
@@ -819,8 +807,7 @@ def load_narrative_state(path: str | Path
     if not p.exists():
         return None, "missing", "no narrative state file yet"
     try:
-        with open(p, encoding="utf-8-sig") as fh:
-            payload = json.load(fh)
+        payload = loads_state_json(read_state_text(p))
         if not isinstance(payload, dict):
             return None, "corrupt", "payload is not an object"
         want = payload.pop("checksum", "")

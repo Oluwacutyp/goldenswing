@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -46,8 +47,8 @@ from .finite import sanitize_finite
 #: reserved by the same Win32 rule.
 _RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
-    | {f"COM{d}" for d in "123456789\u00b9\u00b2\u00b3"}
-    | {f"LPT{d}" for d in "123456789\u00b9\u00b2\u00b3"})
+    | {f"COM{d}" for d in "0123456789\u00b9\u00b2\u00b3"}
+    | {f"LPT{d}" for d in "0123456789\u00b9\u00b2\u00b3"})
 _ILLEGAL_CHARS = frozenset('<>:"|?*')
 _ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
 
@@ -95,6 +96,13 @@ def validate_state_path(path: str | Path, *,
     if _ENV_VAR_RE.search(text):
         raise ValueError(
             f"{what} contains an unexpanded %VAR%: {raw!r}")
+    # Win32 device namespace (\\.\pipe\..., \\?\...) names a
+    # device / bypasses normal path rules, never a state file.
+    # The "." component was skipped below, so \\.
+    # \pipe\evil validated as an ordinary relative path (win5c).
+    if re.match(r"^[\\/]{2}[.?][\\/]", text):
+        raise ValueError(
+            f"{what} is in the Win32 device namespace: {raw!r}")
     parts = re.split(r"[\\/]+", text)
     # Leading/trailing separators produce empty edge parts;
     # a trailing separator means the path names a directory,
@@ -155,9 +163,23 @@ def sanitize_name_component(value, *, fallback: str = "run",
         "-" if (c in _ILLEGAL_CHARS or c in "\\/"
                 or ord(c) < 32 or ord(c) == 127) else c
         for c in text)
+    if isinstance(max_len, bool) or not isinstance(max_len, int) \
+            or max_len < 1:
+        max_len = 64
     text = text.strip(". ")[:max_len].rstrip(". ")
     if not text:
-        return fallback
+        # The fallback itself is untrusted-shaped input to this
+        # seam: "../evil" returned verbatim was a traversal
+        # component wearing a sanitizer's name (win5c).
+        fb = str(fallback) if fallback is not None else ""
+        fb = fb.encode("utf-8", "replace").decode("utf-8")
+        fb = "".join(
+            "-" if (c in _ILLEGAL_CHARS or c in "\\/"
+                    or ord(c) < 32 or ord(c) == 127) else c
+            for c in fb).strip(". ")[:max_len].rstrip(". ")
+        if not fb or fb.split(".", 1)[0].upper() in _RESERVED_STEMS:
+            return "run"
+        return fb
     if text.split(".", 1)[0].upper() in _RESERVED_STEMS:
         text = f"{fallback}-{text}"
     return text
@@ -174,6 +196,96 @@ def safe_tmp_prefix(name: str) -> str:
     return sanitize_name_component(
         Path(str(name)).name, fallback="state",
         max_len=48) + "."
+
+def _reject_constant(token):
+    raise ValueError(f"non-strict JSON constant {token!r}")
+
+
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def loads_state_json(text):
+    """Strict state JSON parse (win5c): bare NaN/Infinity and
+    duplicate keys are corruption, never a value.  Lenient
+    ``json.loads`` read ``{"halted": true, ..., "halted":
+    false}`` last-wins — a duplicated key silently cleared a
+    latched halt — and NaN back as poison."""
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8-sig")
+    return json.loads(text, parse_constant=_reject_constant,
+                      object_pairs_hook=_no_duplicate_keys)
+
+
+def read_state_bytes(path: str | Path) -> bytes:
+    """Read a regular state file, refusing FIFO/device/dir.
+
+    ``Path.read_bytes`` on a FIFO blocks until a writer appears
+    — a planted FIFO at a state path wedged startup holding
+    the store lock (win5c).  O_NONBLOCK makes the open itself
+    prompt; fstat then refuses anything that is not a regular
+    file (a symlink TO a regular file stays legitimate)."""
+    fd = os.open(str(path), os.O_RDONLY
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"state path is not a regular file: {path}")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+
+def read_state_text(path: str | Path) -> str:
+    return read_state_bytes(path).decode("utf-8-sig")
+
+
+def _check_wire_keys(value, seen=None) -> None:
+    """Refuse dicts whose keys collide AFTER JSON stringification
+    ({1: .., "1": ..}, {True: .., "true": ..}): they serialize
+    to duplicate wire keys and every reader keeps only one
+    value — silent record loss at the seam (win5c)."""
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return
+    if isinstance(value, dict):
+        seen.add(id(value))
+        wire = set()
+        for key, sub in value.items():
+            if isinstance(key, str):
+                name = key
+            elif key is True:
+                name = "true"
+            elif key is False:
+                name = "false"
+            elif key is None:
+                name = "null"
+            elif isinstance(key, (int, float)):
+                name = json.dumps(key)
+            else:
+                continue  # json itself refuses exotic keys loudly
+            if name in wire:
+                raise ValueError(
+                    f"duplicate JSON wire key {name!r} after "
+                    "key stringification")
+            wire.add(name)
+            _check_wire_keys(sub, seen)
+    elif isinstance(value, (list, tuple)):
+        seen.add(id(value))
+        for sub in value:
+            _check_wire_keys(sub, seen)
+
 
 _append_locks: dict[str, threading.RLock] = {}
 _append_locks_guard = threading.Lock()
@@ -198,10 +310,15 @@ def fsync_dir(path: Path) -> None:
     Windows has no directory fsync; the file fsync + replace
     still bounds the loss to the last write."""
     try:
-        fd = os.open(str(path), os.O_RDONLY)
+        # O_NONBLOCK + fstat: os.open(FIFO, O_RDONLY) blocks
+        # until a writer appears (win5c).
+        fd = os.open(str(path), os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return
     try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return
         os.fsync(fd)
     except OSError:
         pass
@@ -226,8 +343,15 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     # A reserved/ADS/trailing-dot destination is a device or
     # a different file than named: refuse before any replace.
     validate_state_path(dst, what="replace destination")
+    if isinstance(attempts, bool) \
+            or not isinstance(attempts, int) or attempts < 1:
+        # attempts=0/-3 with a PermissionError fell out of the
+        # loop and returned None — a replace that never landed
+        # reported as success (win5c).
+        raise ValueError(
+            f"attempts must be an exact int >= 1, got {attempts!r}")
     delay = 0.02
-    for attempt in range(max(1, attempts)):
+    for attempt in range(attempts):
         try:
             os.replace(src, dst)
             return
@@ -239,6 +363,12 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
 
 
 def atomic_write_text(path: str | Path, text: str) -> None:
+    if not isinstance(text, str):
+        # str(b"...") persisted the repr "b'...'" as state —
+        # junk type silently became a different record (win5c).
+        raise TypeError(
+            f"atomic_write_text text must be str, "
+            f"got {type(text).__name__}")
     path = validate_state_path(path)
     # Serialize against append/quarantine/other writers on the
     # same path (conc4a): quarantine's link+unlink racing this
@@ -252,7 +382,7 @@ def atomic_write_text(path: str | Path, text: str) -> None:
             # Bytes, surrogate-safe: a lone surrogate in state text
             # (a mangled broker string) degrades to U+FFFD instead
             # of crashing the write and losing the whole record.
-            data = str(text).encode("utf-8", "replace")
+            data = text.encode("utf-8", "replace")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
@@ -270,6 +400,7 @@ def atomic_write_text(path: str | Path, text: str) -> None:
 def atomic_write_json(path: str | Path, obj, **kw) -> None:
     """Atomic strict-JSON write: non-finite -> null, always."""
     kw.setdefault("allow_nan", False)
+    _check_wire_keys(obj)
     atomic_write_text(
         path, json.dumps(sanitize_finite(obj), **kw))
 
@@ -292,6 +423,13 @@ def quarantine(path: str | Path) -> Path | None:
     # new file that stays.
     with _lock_for(path):
         try:
+            # Only a regular file is evidence to move: a
+            # directory named state.json was renamed aside
+            # wholesale, and a FIFO was hard-linked into the
+            # quarantine slot (win5c).  A symlink to a regular
+            # file still quarantines (identity is the target).
+            if not stat.S_ISREG(path.stat().st_mode):
+                return None
             identity = _file_identity(path)
         except OSError:
             return None
@@ -299,8 +437,15 @@ def quarantine(path: str | Path) -> Path | None:
         # state.corrupt2, ... — never overwriting earlier evidence.
         n = 1
         while True:
-            dest = path.with_suffix(
-                ".corrupt" if n == 1 else f".corrupt{n}")
+            suffix = ".corrupt" if n == 1 else f".corrupt{n}"
+            stem = path.stem
+            # A near-255-byte name + ".corrupt" exceeds the
+            # component limit and quarantine silently failed,
+            # leaving corrupt state to be overwritten (win5c).
+            while len((stem + suffix).encode(
+                    "utf-8", "surrogatepass")) > 255 and stem:
+                stem = stem[:-1]
+            dest = path.with_name(stem + suffix)
             try:
                 # link+unlink is exclusive: two concurrent
                 # quarantines can never rename over each other's
@@ -368,6 +513,7 @@ def append_jsonl(path: str | Path, record: dict, *,
         raise TypeError(
             f"append_jsonl record must be a dict, "
             f"got {type(record).__name__}")
+    _check_wire_keys(record)
     path = validate_state_path(path, what="journal path")
     # ensure_ascii: a surrogate that survived sanitization
     # (via ``default=str`` on an exotic value) is \uXXXX-escaped
@@ -387,13 +533,29 @@ def append_jsonl(path: str | Path, record: dict, *,
         except FileNotFoundError:
             pass
         existed = path.exists()
+        try:
+            non_regular = existed and not stat.S_ISREG(
+                path.stat().st_mode)
+        except FileNotFoundError:
+            existed = False
+            non_regular = False
+        if non_regular:
+            # FIFO/device/dir at the journal path: the O_WRONLY
+            # open below blocks forever on a FIFO, holding the
+            # append lock (win5c).
+            raise OSError(
+                f"journal path is not a regular file: {path}")
         # O_APPEND + one write of prefix+line: the kernel
         # positions at the true end atomically, so a second
         # process appending concurrently cannot interleave
         # inside this record the way buffered text writes can.
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT
-                     | os.O_APPEND, 0o666)
+                     | os.O_APPEND
+                     | getattr(os, "O_NONBLOCK", 0), 0o666)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(
+                    f"journal path is not a regular file: {path}")
             data = (prefix + line).encode("utf-8")
             while data:
                 written = os.write(fd, data)
