@@ -243,10 +243,19 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         asi8 = idx.asi8
         bounds = []
         suspect = np.zeros(len(idx), dtype=bool)
+        # perf14: London/New_York each appear twice and NY again
+        # for the killzone wall — convert once per zone, reuse
+        # the identical offset/conversion arrays.
+        _converted: dict = {}
+        _offsets: dict = {}
         for zone, wall in ((TOKYO, ASIA_OPEN), (LONDON, LONDON_OPEN),
                            (NEW_YORK, NY_OPEN), (LONDON, LONDON_CLOSE),
                            (NEW_YORK, NY_CLOSE)):
-            offset = idx.tz_convert(zone).tz_localize(None).asi8 - asi8
+            if zone not in _offsets:
+                _converted[zone] = idx.tz_convert(zone)
+                _offsets[zone] = _converted[zone] \
+                    .tz_localize(None).asi8 - asi8
+            offset = _offsets[zone]
             if len(idx) > 1 and idx.is_monotonic_increasing:
                 # Bars within 36h of a transition instant take
                 # the exact scalar path (offset-at-bar may differ
@@ -263,7 +272,7 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
             bounds.append(np.where(cand > asi8, cand - day_ns, cand))
         pick = np.argmax(np.column_stack(bounds), axis=1)
         names_arr = np.array([SESSIONS[i] for i in pick], dtype=object)
-        ny_wall = idx.tz_convert(NEW_YORK)
+        ny_wall = _converted[NEW_YORK]
         ny = np.asarray(ny_wall.hour) * 60 + np.asarray(ny_wall.minute)
         kz_arr = np.full(len(idx), None, dtype=object)
         kz_arr[(ny >= 120) & (ny < 300)] = "london_kz"

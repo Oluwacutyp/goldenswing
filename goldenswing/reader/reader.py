@@ -25,6 +25,39 @@ from operator import attrgetter
 
 _POOL_PRICE = attrgetter("price")
 
+
+# perf14: copy.copy on slots dataclasses goes through
+# __reduce_ex__/_reconstruct and dominated _snapshot (146k
+# copies per 2600-bar read).  Exact-type field constructors
+# are the identical shallow copy; anything else (subclass /
+# junk shape) keeps the generic copy path.
+def _copy_pool(p):
+    if type(p) is LiquidityPool:
+        return LiquidityPool(p.price, p.side, p.strength,
+                             p.created_at, p.swept_at, p.cleared_at)
+    return _copy_obj(p)
+
+
+def _copy_fvg(g):
+    if type(g) is FairValueGap:
+        return FairValueGap(g.top, g.bottom, g.direction,
+                            g.created_at, g.mitigated_at)
+    return _copy_obj(g)
+
+
+def _copy_ob(o):
+    if type(o) is OrderBlock:
+        return OrderBlock(o.top, o.bottom, o.direction,
+                          o.created_at, o.candle_index, o.mitigated_at)
+    return _copy_obj(o)
+
+
+def _copy_flip(fl):
+    if type(fl) is FlipLevel:
+        return FlipLevel(fl.price, fl.broken_at, fl.direction,
+                         fl.swing_index, fl.active)
+    return _copy_obj(fl)
+
 import numpy as np
 import pandas as pd
 
@@ -933,9 +966,9 @@ class MarketReader:
         # running structures — a later sweep/mitigation/merge
         # must not rewrite an earlier state's lists (aliasing
         # made history claim swept pools were already swept).
-        above = [_copy_obj(p) for p in
+        above = [_copy_pool(p) for p in
                  sorted(_above_c, key=_POOL_PRICE)[:6]]
-        below = [_copy_obj(p) for p in
+        below = [_copy_pool(p) for p in
                  sorted(_below_c, key=_POOL_PRICE, reverse=True)[:6]]
 
         # dealing range from confirmed swings inside the lookback;
@@ -987,9 +1020,9 @@ class MarketReader:
             pools_below=below,
             last_sweep=last_sweep,
             sweep_age=(t - last_sweep.index) if last_sweep else None,
-            active_fvgs=[_copy_obj(g)
+            active_fvgs=[_copy_fvg(g)
                          for g in _latest_active(fvgs, 8)],
-            active_obs=[_copy_obj(o)
+            active_obs=[_copy_ob(o)
                         for o in _latest_active(obs, 8)],
             range_high=r_hi,
             range_low=r_lo,
@@ -1011,7 +1044,7 @@ class MarketReader:
             daily_swing_high=daily_swing_high,
             daily_swing_low=daily_swing_low,
             ema_stack=ema_stack,
-            active_flips=[_copy_obj(fl) for fl in (flips or [])
+            active_flips=[_copy_flip(fl) for fl in (flips or [])
                           if fl.active],
             session=session,
             killzone=killzone,

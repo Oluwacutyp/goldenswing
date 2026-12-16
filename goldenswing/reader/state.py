@@ -99,6 +99,12 @@ class FairValueGap:
         # absent (NaN), never a crash.
         import math
 
+        # perf14 exact-float fast path; junk/subclass bounds
+        # keep the full verdict below.
+        if type(self.top) is float and type(self.bottom) is float \
+                and math.isfinite(self.top) \
+                and math.isfinite(self.bottom):
+            return 0.5 * self.top + 0.5 * self.bottom
         if isinstance(self.top, bool) \
                 or isinstance(self.bottom, bool) \
                 or not isinstance(self.top, (int, float)) \

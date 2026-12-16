@@ -102,6 +102,14 @@ _FAMILY_TUPLES = tuple(
 def _pos_num(x) -> bool:
     """Finite positive real, never bool/string: a junk level is
     absent, and isfinite("4000") must not crash the harvest."""
+    # perf14 exact-type fast path (bool's type is bool, so it
+    # falls through to the isinstance verdict); subclasses and
+    # numpy scalars keep the original check verbatim.
+    _t = type(x)
+    if _t is float:
+        return math.isfinite(x) and x > 0
+    if _t is int:
+        return x > 0
     return isinstance(x, (int, float)) and not isinstance(x, bool) \
         and math.isfinite(x) and x > 0
 
