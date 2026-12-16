@@ -101,13 +101,24 @@ def test_huge_int_label_no_crash():
     life = TradeLifecycle(DeskDecision(
         "PROPOSE", "x", RiskAssessment("LOW"), prop(playbook=10 ** 5000)))
     assert life.advance("SETUP").playbook == "unknown"
-    # Junk confluence shape rejects fail-closed; regime label
-    # junk alone never crashes the assessment seam.
+    # Junk confluence shape rejects fail-closed.  Regime junk
+    # alone also rejects (b39c): web5's bounded-text rule made
+    # regime/session/invalidation/opposing_zone unreadable
+    # evidence when not bounded text — a huge-int regime is
+    # corrupt evidence, never a clean PROPOSE, and never a
+    # crash.  The old PROPOSE pin predated that rule.
     assert ConsolidatedDesk().evaluate(
         prop(regime=10 ** 5000,
              confluence_pieces=[10 ** 5000])).decision == "REJECT"
+    dec = ConsolidatedDesk().evaluate(prop(regime=10 ** 5000))
+    assert dec.decision == "REJECT"
+    assert "regime is not bounded text" in dec.reason
+    assert prop(regime=10 ** 5000).degenerate_reason() == \
+        "regime is not bounded text"
+    # A bounded regime label still proposes: only the junk
+    # shape is refused, not the field itself.
     assert ConsolidatedDesk().evaluate(
-        prop(regime=10 ** 5000)).decision == "PROPOSE"
+        prop(regime="trend")).decision == "PROPOSE"
 
 
 @pytest.mark.parametrize("v", ["false", "yes", 1, 0, None, [], NAN])

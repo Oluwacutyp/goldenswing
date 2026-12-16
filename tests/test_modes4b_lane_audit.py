@@ -430,11 +430,30 @@ def test_anchor_contiguity_gap_and_overlap_halt(tmp_path):
     frames = {f["seq"]: f for f in rt.journal.frames()}
     ts = datetime.now(timezone.utc).isoformat()
     leaves = [leaf_hash(s, frames[s]["chain"].hex(), ts) for s in (4, 5)]
-    rt.anchor_store.append_epoch(leaves, timestamp=ts,
-                                 journal_from=4, journal_to=5)
+    # Append itself now refuses a gap epoch (journal5) — the
+    # hole can no longer be written through the live path.
+    with pytest.raises(ValueError, match="gap/overlap"):
+        rt.anchor_store.append_epoch(leaves, timestamp=ts,
+                                     journal_from=4, journal_to=5)
+    # A gapped epoch already on disk (legacy/forged log,
+    # validly signed) still halts anchoring at restart.
+    from goldenswing.live import anchor as _anchor
+    gap_store = _anchor.AnchorStore(str(tmp_path / "gap.jsonl"))
+    gap_store.append_epoch(leaves, timestamp=ts,
+                           journal_from=4, journal_to=5)
+    gap_rec = json.loads((tmp_path / "gap.jsonl").read_text())
+    prev = rt.anchor_store.last_record()
+    gap_rec["anchor_seq"] = 2
+    gap_rec["prev_epoch_root"] = prev["epoch_root"]
+    gap_rec["epoch_root"] = _anchor.chain_epoch_root(
+        prev["epoch_root"], gap_rec["merkle_root"])
+    gap_rec["signatures"] = rt.anchor_store.signer.sign(
+        _anchor._signing_message(gap_rec))
+    with open(rt.anchor_store.log_path, "a") as fh:
+        fh.write(json.dumps(gap_rec) + "\n")
     rt2 = _runtime(tmp_path, anchor_epoch_frames=100)
     assert rt2.anchor_status()["halted"] is True
-    assert "contig" in rt2.anchor_status()["error"]
+    assert "journal range" in rt2.anchor_status()["error"]
 
 
 def test_journal_event_bookkeeping_failure_distinguished(tmp_path,

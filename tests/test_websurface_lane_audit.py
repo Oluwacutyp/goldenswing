@@ -179,7 +179,12 @@ def test_instrument_escaped_and_js_sinks_escaped():
     assert "<script>alert(1)</script>" not in page
     assert "&lt;script&gt;" in page
     assert "esc(s.last_bar)" in page
-    assert "esc(s.trend)" in page
+    # Trend/regime are whitelist-validated before escaping
+    # (web5): a hostile trend string can never reach innerHTML
+    # raw — only a known word or "unknown", still esc()'d.
+    assert "['up','down','mixed','flat','unknown']" \
+        ".includes(s.trend)?s.trend:'unknown'" in page
+    assert "esc(trend)" in page and "esc(regime)" in page
 
 
 def test_signal_web_escapes_codes_and_dialog():

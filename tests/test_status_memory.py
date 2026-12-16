@@ -35,6 +35,10 @@ OWNER = "12345"
 def _update(text: str, chat_id: str = OWNER, update_id: int = 1) -> dict:
     return {"update_id": update_id,
             "message": {"message_id": 1,
+                        # Real DM shape: the sender names himself
+                        # (tg5b — a sender-less update no longer
+                        # passes the legacy chat-only gate).
+                        "from": {"id": chat_id, "is_bot": False},
                         "chat": {"id": chat_id, "type": "private"},
                         "text": text}}
 

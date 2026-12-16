@@ -106,6 +106,19 @@ def _fin(v) -> float | None:
     ints too large for float (10**400) are absent evidence
     (desks2 lane: direction True proposed, entry "4300" crashed
     degenerate_reason, "false" booleans classified LOW)."""
+    # Exact-type fast path (b39c): review paths call this per
+    # bar (200k+), and the numbers.Real ABC isinstance dominated
+    # the profile — exact float/int are the real shapes and
+    # need no ABC walk (bool's type is not int, so it still
+    # falls through to rejection below).  Subclasses and other
+    # Reals keep the original path unchanged.
+    if type(v) is float:
+        return v if math.isfinite(v) else None
+    if type(v) is int:
+        try:
+            return float(v)
+        except OverflowError:
+            return None
     if isinstance(v, bool) or not isinstance(v, numbers.Real):
         return None
     try:
@@ -1526,11 +1539,15 @@ class OpportunityLedger:
         hs, ls = _exact_seq(highs), _exact_seq(lows)
         # Bars live in the executor price envelope: a 1e9 high
         # is corrupt evidence, not a TP1 touch (judge5b).
-        finite = [(_geo_pos(hi), _geo_pos(lo))
-                  for hi, lo in zip(hs, ls)
-                  if _geo_pos(hi) is not None
-                  and _geo_pos(lo) is not None
-                  and _geo_pos(hi) >= _geo_pos(lo)]
+        # Each bar validated ONCE (b39c: the comprehension
+        # called _geo_pos 6x per pair — same verdicts, ~6x
+        # the constant on a 200k-bar review).
+        finite = []
+        for hi, lo in zip(hs, ls):
+            fhi, flo = _geo_pos(hi), _geo_pos(lo)
+            if fhi is not None and flo is not None \
+                    and fhi >= flo:
+                finite.append((fhi, flo))
         if not finite:
             return []  # corrupt bars earn no verdict
         # Prefix extrema are monotone, so first-touch is a binary
@@ -1610,20 +1627,28 @@ class OpportunityLedger:
             _bars = []
         rows = []
         for row in _bars:
+            # Underlying storage read directly (a subclass
+            # __getitem__ override never forges a bar), without
+            # a per-row generator (b39c constant factor).
             if isinstance(row, list) and list.__len__(row) == 3:
-                ts, hi, lo = (list.__getitem__(row, i)
-                              for i in range(3))
+                ts = list.__getitem__(row, 0)
+                hi = list.__getitem__(row, 1)
+                lo = list.__getitem__(row, 2)
             elif isinstance(row, tuple) \
                     and tuple.__len__(row) == 3:
-                ts, hi, lo = (tuple.__getitem__(row, i)
-                              for i in range(3))
+                ts = tuple.__getitem__(row, 0)
+                hi = tuple.__getitem__(row, 1)
+                lo = tuple.__getitem__(row, 2)
             else:
                 continue
-            if _fin(ts) is None or _geo_pos(hi) is None \
-                    or _geo_pos(lo) is None \
-                    or _geo_pos(hi) < _geo_pos(lo):
+            # Validated once per bar (b39c: _fin/_geo_pos ran
+            # 8x per row; under battery load that constant —
+            # not any quadratic — blew the review budget).
+            fts, fhi, flo = _fin(ts), _geo_pos(hi), _geo_pos(lo)
+            if fts is None or fhi is None or flo is None \
+                    or fhi < flo:
                 continue
-            rows.append((_fin(ts), _geo_pos(hi), _geo_pos(lo)))
+            rows.append((fts, fhi, flo))
         # Duplicate timestamps are contradictory evidence for
         # one instant (judge4b: a forged twin bar manufactured
         # MISSED) — neither copy earns a verdict.
@@ -1632,7 +1657,9 @@ class OpportunityLedger:
         for _ts, _hi, _lo in rows:
             (_dup_ts if _ts in _seen_ts else _seen_ts).add(_ts)
         rows = [r for r in rows if r[0] not in _dup_ts]
-        rows.sort(key=lambda r: r[0])
+        # Timestamps are unique after dedup and finite, so a
+        # plain tuple sort orders by ts alone (no key calls).
+        rows.sort()
         rows = rows[-self.REVIEW_BAR_CAP:]
         if not rows:
             return []
@@ -1646,9 +1673,17 @@ class OpportunityLedger:
         for i, (_, hi, lo) in enumerate(rows):
             min_low[size + i] = lo
             max_high[size + i] = hi
-        for i in range(size - 1, 0, -1):
-            min_low[i] = min(min_low[2 * i], min_low[2 * i + 1])
-            max_high[i] = max(max_high[2 * i], max_high[2 * i + 1])
+        # Level-wise build (b39c): same heap layout and values
+        # as the per-node loop, C-speed map over each level.
+        _lvl = size // 2
+        while _lvl >= 1:
+            min_low[_lvl:2 * _lvl] = map(
+                min, min_low[2 * _lvl:4 * _lvl:2],
+                min_low[2 * _lvl + 1:4 * _lvl:2])
+            max_high[_lvl:2 * _lvl] = map(
+                max, max_high[2 * _lvl:4 * _lvl:2],
+                max_high[2 * _lvl + 1:4 * _lvl:2])
+            _lvl //= 2
 
         def first_touch(tree, start, level, want_min):
             """First index >= start whose leaf crosses level."""

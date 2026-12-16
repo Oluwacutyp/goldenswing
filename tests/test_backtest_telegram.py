@@ -230,13 +230,17 @@ def test_router_dispatches_backtest_owner_only(tmp_path):
         router = CommandRouter(owner_chat_id="123", registry=COMMANDS)
         ctx, delivered = _ctx_with_deliver(
             tmp_path, _FakeJournal(_open_close_records()))
+        # Real DM shape: sender names himself (tg5b — a
+        # sender-less update no longer passes the legacy gate).
         update = {"message": {"text": "/backtest",
-                              "chat": {"id": 123}}}
+                              "from": {"id": 123, "is_bot": False},
+                              "chat": {"id": 123, "type": "private"}}}
         result, _ = router.dispatch(update, ctx)
         assert result is not None and "running" in (result.text or "").lower()
         _wait_delivered(delivered)
         stranger = {"message": {"text": "/backtest",
-                                "chat": {"id": 999}}}
+                                "from": {"id": 999, "is_bot": False},
+                                "chat": {"id": 999, "type": "private"}}}
         result2, _ = router.dispatch(stranger, ctx)
         assert result2 is None  # silent for non-owner
     finally:

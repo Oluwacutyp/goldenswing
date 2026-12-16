@@ -178,6 +178,10 @@ def test_runner_method_uses_zone_cache_and_hold_state():
 def _update(text, chat_id=OWNER, update_id=1):
     return {"update_id": update_id,
             "message": {"message_id": 1,
+                        # Real DM shape: the sender names himself
+                        # (tg5b — a sender-less update no longer
+                        # passes the legacy chat-only gate).
+                        "from": {"id": chat_id, "is_bot": False},
                         "chat": {"id": chat_id, "type": "private"},
                         "text": text}}
 

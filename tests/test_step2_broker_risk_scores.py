@@ -83,9 +83,13 @@ def _notes(runner):
 
 
 # ------------------------------------------------------- registry helper
-def test_decay_exempt_only_for_no_floor_routes():
+def test_decay_exempt_only_for_native_routes():
+    # Route-derived (census5): native playbooks cannot re-emit
+    # on the H1-roster pending re-score, so absence there is
+    # not "setup gone" evidence — qm_d1 included, even though
+    # its own candidate path carries a macro floor.
     assert decay_exempt("qm_m5") is True
-    assert decay_exempt("qm_d1") is False
+    assert decay_exempt("qm_d1") is True
     assert decay_exempt("fvg_midline") is False
     assert decay_exempt("range_qm") is False
 

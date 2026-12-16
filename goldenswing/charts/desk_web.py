@@ -219,6 +219,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
     """One self-contained HTML page from the desk ledger stats."""
     if not isinstance(stats, dict):
         stats = {}
+    try:
+        _had_stats = bool(stats)
+    except Exception:  # noqa: BLE001 — lying dict: assume present
+        _had_stats = True
     # Snapshot known keys (and split rows) once: a lying dict
     # cannot pass the contradiction check with one set of
     # numbers and render KPIs/payload from another (web5b).
@@ -288,7 +292,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             or (win_rate == 1.0 and exp < 0)):
         contradictions.append(
             "win rate and expectancy disagree in sign")
-    if closed is None and exp not in (None, 0.0) and stats:
+    if closed is None and exp not in (None, 0.0) and _had_stats:
         contradictions.append(
             "expectancy without a closed count")
     for split_key in ("by_risk_class", "by_playbook"):
@@ -337,7 +341,7 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
                    + "; ".join(contradictions)
                    + ") — numbers below are not trusted")
         vcls = ""
-    elif closed is None and stats:
+    elif closed is None and _had_stats:
         # Partial stats with no readable closed count: unknown,
         # never 0.  (No stats at all is the empty-desk state;
         # its Closed KPI still dashes below.)

@@ -473,9 +473,12 @@ def test_desk_cache_fingerprint_no_collisions():
         def __str__(self):
             return "same" + "x" * 300
 
+    # Exact-builtin-only fingerprint (web5b): a non-builtin
+    # object is uncacheable — None for both, and the caller
+    # renders fresh, so no cache entry can collide/serve stale.
     a = desk._fingerprint({"x": Obj(1), "n": 1})
     b = desk._fingerprint({"x": Obj(2), "n": 1})
-    assert a != b
+    assert a is None and b is None
     assert desk._fingerprint({"n": 1}) != desk._fingerprint({"n": True})
     assert desk._fingerprint({"n": 1}) != desk._fingerprint({"n": "1"})
     assert desk._fingerprint({"n": [1, 2]}) != \

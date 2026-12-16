@@ -18,7 +18,11 @@ from goldenswing.execution.learning import TradeJournal
 
 def test_unknown_r_stats_are_none_not_zero():
     stats = reporting._stats(
-        [{"r_net": None, "pnl_money": None}] * 3)
+        [{"r_net": None, "pnl_money": None} for _ in range(3)])
+    # The same row object listed thrice is one aliased trade
+    # (size5b dedupe), never triple-counted.
+    row = {"r_net": None, "pnl_money": None}
+    assert reporting._stats([row] * 3)["trades"] == 1
     assert stats["trades"] == 3
     assert stats["win_rate"] is None
     assert stats["avg_r"] is None
