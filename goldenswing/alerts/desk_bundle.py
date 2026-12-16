@@ -28,6 +28,7 @@ import os
 import re
 import struct
 import tempfile
+import uuid
 import zipfile
 import zlib
 from datetime import date, datetime, timedelta, timezone
@@ -92,6 +93,7 @@ def _valid_png(png: bytes) -> bool:
     seen_idat = False
     idat_done = False
     seen_plte = False
+    plte_entries = 0
     seen_kinds: set = set()
     seen_text: dict = {}
     idat = bytearray()
@@ -141,12 +143,34 @@ def _valid_png(png: bytes) -> bool:
             seen_kinds.add(kind)
         if kind in _fixed and length != _fixed[kind]:
             return False
-        if kind == b"sBIT" and length != _PNG_CHANNELS[color_type]:
+        # Fixed-chunk VALUES (web6c): sRGB intent 99, gAMA 0
+        # and pHYs unit 99 are not a renderer's card.
+        if kind == b"sRGB" and data[0] > 3:
             return False
-        if kind == b"bKGD" and length != (
-                1 if color_type == 3 else
-                2 if color_type in (0, 4) else 6):
+        if kind == b"gAMA" and struct.unpack(">I", data)[0] == 0:
             return False
+        if kind == b"pHYs":
+            _px, _py, _unit = struct.unpack(">IIB", data)
+            if _px == 0 or _py == 0 or _unit > 1:
+                return False
+        if kind == b"sBIT" and (length != _PNG_CHANNELS[color_type]
+                                or any(not 1 <= c <= bit_depth
+                                       for c in data)):
+            return False
+        if kind == b"bKGD":
+            if length != (1 if color_type == 3 else
+                          2 if color_type in (0, 4) else 6):
+                return False
+            if color_type == 3 and (not seen_plte
+                                    or data[0] >= plte_entries):
+                return False
+            if color_type in (0, 4) and struct.unpack(
+                    ">H", data)[0] >= 2 ** bit_depth:
+                return False
+            if color_type in (2, 6) and any(
+                    v >= 2 ** bit_depth
+                    for v in struct.unpack(">HHH", data)):
+                return False
         if kind == b"tEXt":
             if seen_idat or length > 512 or b"\x00" not in data:
                 return False
@@ -154,7 +178,12 @@ def _valid_png(png: bytes) -> bool:
             if _key not in (b"Software", b"Renderer") \
                     or not _val or len(_val) > 128 \
                     or any(c < 32 or c > 126 for c in _val) \
-                    or b"/" in _val or b"=" in _val:
+                    or b"/" in _val or b"=" in _val \
+                    or re.search(
+                        rb"(?i)\b(token|secret|password|passwd|"
+                        rb"bearer|api[-_]?key)\b", _val):
+                # Provenance value is not a secret channel
+                # into Devon's draft queue (web6c).
                 return False
             # Duplicate identical provenance (mpl + stamp both
             # write Software) is fine; a conflicting second
@@ -173,17 +202,40 @@ def _valid_png(png: bytes) -> bool:
                         c < 32 or c > 126 for c in _name) \
                     or b"/" in _name or b"=" in _name:
                 return False
+            # The profile must be one bounded zlib stream:
+            # junk bytes and a 5MB-expanding profile rode
+            # the 262KB compressed cap (web6c).
+            try:
+                _d = zlib.decompressobj()
+                _profile = _d.decompress(_rest[1:], 2_000_001)
+            except zlib.error:
+                return False
+            if not _profile or len(_profile) > 2_000_000 \
+                    or not _d.eof or _d.unused_data:
+                return False
         if kind == b"PLTE":
             if seen_idat or color_type in (0, 4) or length % 3 \
                     or length == 0 or length > 768 \
                     or length // 3 > 2 ** bit_depth:
                 return False
             seen_plte = True
-        if kind == b"hIST" and (not seen_plte or length % 2):
+            plte_entries = length // 3
+        if kind == b"hIST" and (not seen_plte
+                                or length != plte_entries * 2):
             return False
-        if kind == b"tRNS" and (seen_idat
-                                or color_type in (4, 6)):
-            return False
+        if kind == b"tRNS":
+            if seen_idat or color_type in (4, 6):
+                return False
+            if color_type == 0 and (length != 2 or struct.unpack(
+                    ">H", data)[0] >= 2 ** bit_depth):
+                return False
+            if color_type == 2 and (length != 6 or any(
+                    v >= 2 ** bit_depth
+                    for v in struct.unpack(">HHH", data))):
+                return False
+            if color_type == 3 and (not seen_plte
+                                    or length > plte_entries):
+                return False
         if kind == b"IDAT":
             if length == 0 or idat_done:
                 return False
@@ -283,6 +335,37 @@ def _stat_count(v):
     return int(f)
 
 
+def _is_regular(mode: int) -> bool:
+    import stat as _stat
+    return _stat.S_ISREG(mode)
+
+
+def _open_dir_chain(out_dir: Path) -> int:
+    """Open out_dir pinning every component O_NOFOLLOW, so a
+    later rename/symlink swap of any component cannot
+    redirect writes through the pinned fd."""
+    absolute = out_dir if out_dir.is_absolute() \
+        else Path.cwd() / out_dir
+    # Lexical normalisation only: symlinked ancestors were
+    # already refused, so ".." cannot escape through a link.
+    absolute = Path(os.path.normpath(str(absolute)))
+    parts = [part for part in absolute.parts[1:]
+             if part not in ("", ".")]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            nxt = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                       caption: str, stats: dict | None = None
                       ) -> tuple[Path, dict]:
@@ -342,9 +425,18 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # path or credential-shaped fragment in it is disclosure,
     # never desk copy (web5b).
     if re.search(r"(?:^|\s)(?:/home/|/Users/|/root/|/tmp/|"
-                 r"[A-Za-z]:\\|~/)", caption) or re.search(
-            r"(?i)\b(?:token|secret|password|api[_-]?key)\s*=",
+                 r"[A-Za-z]:[\\/]|~/|\\\\[^\\\s]+\\)",
+                 caption) or re.search(
+            r"(?i)\b(?:token|secret|password|passwd|pwd|"
+            r"api[_-]?key)\s*(?:[:=]|\bis\b|\s)\s*\S+",
+            caption) or re.search(
+            r"(?i)\bBearer\s+\S+|://[^/@\s:]+:[^/@\s]+@|"
+            r"\bAKIA[0-9A-Z]{16}\b|BEGIN [A-Z ]*PRIVATE KEY",
             caption):
+        # Beyond key=value (web6c): "token: ...", "password
+        # is ...", Bearer/URL-credential/AWS-key/private-key
+        # shapes and forward-slash/UNC paths are disclosure
+        # on a public draft queue, never desk copy.
         raise ValueError(
             "desk bundle caption carries a path/credential")
     if stats is not None and not isinstance(stats, dict):
@@ -440,8 +532,15 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         "caption": caption,
         "stats": {
             "pnl": pnl,
-            "currency": (single_line_text(currency, "", 16)
-                         or None),
+            # A currency is a short code/symbol, never a
+            # secret-shaped fragment (web6c: "token=abc123"
+            # rode the family manifest verbatim).
+            "currency": (
+                single_line_text(currency, "", 16)
+                if re.fullmatch(
+                    r"[A-Za-z$\u20ac\u00a3\u00a5 ]{1,16}",
+                    single_line_text(currency, "", 16))
+                else None),
             "trades": trades,
             "win_rate": win_rate,
             "equity": equity,
@@ -462,32 +561,87 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         bytes_member(DESK_FAMILY_MEMBER, family_bytes),
     ]
     # Atomic replace: build the zip beside the target and
-    # os.replace it over — a failure mid-write leaves the previous
+    # rename it over — a failure mid-write leaves the previous
     # bundle intact, never a torn zip at the day's identity.
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(out_dir), prefix=f".{zip_path.name}.", suffix=".tmp")
-    os.close(fd)
-    try:
-        with zipfile.ZipFile(tmp_name, "w",
-                             zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(DESK_PNG_MEMBER, png)
-            zf.writestr(DESK_CAPTION_MEMBER, caption_bytes)
-            zf.writestr(DESK_FAMILY_MEMBER, family_bytes)
-            zf.writestr(BUNDLE_MANIFEST_NAME, bundle_manifest_bytes(
-                members, created_by="goldenswing",
-                kind=DESK_BUNDLE_KIND))
-        if zip_path.is_symlink():
-            raise ValueError(
-                f"desk bundle target {zip_path.name} is a symlink; "
-                "refusing to follow it")
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, zip_path)
-    except BaseException:
+    # The directory is PINNED by fd (component-by-component
+    # O_NOFOLLOW) before the manifest is built: swapping
+    # out_dir for a symlink mid-build redirected the write
+    # into the link target (web6c TOCTOU).
+    dir_fd = None
+    if os.name == "posix" and hasattr(os, "O_NOFOLLOW"):
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    family["zip_bytes"] = zip_path.stat().st_size
+            dir_fd = _open_dir_chain(out_dir)
+            try:
+                _tgt = os.stat(zip_path.name, dir_fd=dir_fd,
+                               follow_symlinks=False)
+            except FileNotFoundError:
+                _tgt = None
+            if _tgt is not None and not _is_regular(_tgt.st_mode):
+                raise ValueError(
+                    f"desk bundle target {zip_path.name} is not "
+                    "a regular file")
+        except BaseException:
+            if dir_fd is not None:
+                os.close(dir_fd)
+            raise
+    try:
+        manifest = bundle_manifest_bytes(
+            members, created_by="goldenswing",
+            kind=DESK_BUNDLE_KIND)
+        if dir_fd is not None:
+            tmp_name = f".{zip_path.name}.{uuid.uuid4().hex}.tmp"
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+            try:
+                with os.fdopen(tmp_fd, "wb") as fh, \
+                        zipfile.ZipFile(
+                            fh, "w",
+                            zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr(DESK_PNG_MEMBER, png)
+                    zf.writestr(DESK_CAPTION_MEMBER, caption_bytes)
+                    zf.writestr(DESK_FAMILY_MEMBER, family_bytes)
+                    zf.writestr(BUNDLE_MANIFEST_NAME, manifest)
+                os.rename(tmp_name, zip_path.name,
+                          src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            zip_bytes = os.stat(
+                zip_path.name, dir_fd=dir_fd).st_size
+        else:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(out_dir), prefix=f".{zip_path.name}.",
+                suffix=".tmp")
+            os.close(fd)
+            try:
+                with zipfile.ZipFile(
+                        tmp_name, "w",
+                        zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr(DESK_PNG_MEMBER, png)
+                    zf.writestr(DESK_CAPTION_MEMBER, caption_bytes)
+                    zf.writestr(DESK_FAMILY_MEMBER, family_bytes)
+                    zf.writestr(BUNDLE_MANIFEST_NAME, manifest)
+                if zip_path.is_symlink():
+                    raise ValueError(
+                        f"desk bundle target {zip_path.name} is "
+                        "a symlink; refusing to follow it")
+                os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, zip_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            zip_bytes = zip_path.stat().st_size
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    family["zip_bytes"] = zip_bytes
     family["zip_name"] = zip_path.name
     return zip_path, family

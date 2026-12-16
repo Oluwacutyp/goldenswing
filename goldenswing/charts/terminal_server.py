@@ -73,6 +73,7 @@ import math
 import numbers
 import re
 import socket
+import unicodedata
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
@@ -99,11 +100,60 @@ ALL_OVERLAYS = ("session_levels", "session_range", "expected_path",
                 "swings", "breaks", "liquidity", "fvgs", "volatility")
 
 
+def _stored_str(value, cap=None):
+    """The stored text of a str (subclass claims never read).
+
+    A str subclass overriding __getitem__/__iter__ claimed a
+    secret many times the cap while storing "ok": every text
+    seam reads the stored characters, capped, as a plain str."""
+    if not isinstance(value, str):
+        return None
+    return str.__getitem__(value, slice(None, cap))
+
+
+def _dict_get(mapping, key, default=None):
+    """Stored dict value: a subclass get() flipping between the
+    check and the use (TOCTOU) must not change the answer."""
+    if not isinstance(mapping, dict):
+        return default
+    return dict.get(mapping, key, default)
+
+
+def _seq_snapshot(value, cap):
+    """First ``cap`` stored items of a list/tuple as a plain list,
+    or None. Subclass __iter__/__len__ claims are never read."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(None, cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(None, cap)))
+    return None
+
+
+def _stored_len(value):
+    if isinstance(value, list):
+        return list.__len__(value)
+    if isinstance(value, tuple):
+        return tuple.__len__(value)
+    return 0
+
+
+def _stored_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int.__int__(value)
+
+
 def _finite_num(value):
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
     try:
-        v = float(value)
+        # Stored value, not a subclass __float__ claim.
+        if isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, int):
+            v = int.__float__(value)
+        else:
+            v = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) and abs(v) < 1e15 else None
@@ -111,11 +161,12 @@ def _finite_num(value):
 
 def _clean_text(value, cap):
     """Bounded printable text or None (controls/surrogates out)."""
-    if not isinstance(value, str):
+    stored = _stored_str(value, cap)
+    if stored is None:
         return None
     clean = "".join(c if c.isprintable()
                     and not 0xD800 <= ord(c) <= 0xDFFF else " "
-                    for c in value[:cap]).strip()
+                    for c in stored).strip()
     return clean or None
 
 
@@ -128,69 +179,91 @@ def _clean_studies(raw):
     """
     if not isinstance(raw, dict):
         return None
-    signal_time = raw.get("signal_time")
-    out = {"signal": _clean_text(raw.get("signal"), 128),
+    signal_time = _stored_str(_dict_get(raw, "signal_time"), 64)
+    out = {"signal": _clean_text(_dict_get(raw, "signal"), 128),
            # A junk signal_time displayed as provenance and
            # defeated the historical-view future check's naming.
-           "signal_time": signal_time[:64]
-           if isinstance(signal_time, str)
+           "signal_time": signal_time
+           if signal_time is not None
            and _parse_iso(signal_time) is not None else None,
            "zone": None, "nearby": [], "fib": None}
-    zone = raw.get("zone")
+    zone = _dict_get(raw, "zone")
     if isinstance(zone, dict):
-        top, bottom = _finite_num(zone.get("top")), \
-            _finite_num(zone.get("bottom"))
+        top, bottom = _finite_num(_dict_get(zone, "top")), \
+            _finite_num(_dict_get(zone, "bottom"))
         if top is not None and bottom is not None and top >= bottom:
             out["zone"] = {"top": top, "bottom": bottom}
-    nearby = raw.get("nearby")
-    if isinstance(nearby, (list, tuple)):
-        for z in nearby[:50]:
-            if not isinstance(z, dict):
-                continue
-            level = _finite_num(z.get("level"))
-            if level is None:
-                continue
-            out["nearby"].append({
-                "level": level,
-                "side": z.get("side") if z.get("side") in (
-                    "support", "resistance") else "",
-                "tier": z.get("tier") if z.get("tier") in (
-                    "MAJOR", "MINOR") else ""})
-    fib = raw.get("fib")
+    seen_nearby = set()
+    for z in _seq_snapshot(_dict_get(raw, "nearby"), 50) or []:
+        if not isinstance(z, dict):
+            continue
+        level = _finite_num(_dict_get(z, "level"))
+        if level is None:
+            continue
+        side = _stored_str(_dict_get(z, "side"))
+        tier = _stored_str(_dict_get(z, "tier"))
+        row = {"level": level,
+               "side": side if side in (
+                   "support", "resistance") else "",
+               "tier": tier if tier in ("MAJOR", "MINOR") else ""}
+        key = (row["level"], row["side"], row["tier"])
+        if key in seen_nearby:  # one level, however often repeated
+            continue
+        seen_nearby.add(key)
+        out["nearby"].append(row)
+    fib = _dict_get(raw, "fib")
     if isinstance(fib, dict):
         levels = []
-        raw_levels = fib.get("levels")
-        if isinstance(raw_levels, (list, tuple)):
-            for item in raw_levels[:20]:
-                if isinstance(item, (list, tuple)) and len(item) >= 2:
-                    frac, price = _finite_num(item[0]), \
-                        _finite_num(item[1])
-                    if frac is not None and price is not None:
-                        levels.append([frac, price])
+        for item in _seq_snapshot(
+                _dict_get(fib, "levels"), 20) or []:
+            pair = _seq_snapshot(item, 2)
+            if pair is not None and len(pair) >= 2:
+                frac, price = _finite_num(pair[0]), \
+                    _finite_num(pair[1])
+                if frac is not None and price is not None:
+                    levels.append([frac, price])
         def _pair(v):
-            if isinstance(v, (list, tuple)) and len(v) >= 2:
-                lo, hi = _finite_num(v[0]), _finite_num(v[1])
+            pair = _seq_snapshot(v, 2)
+            if pair is not None and len(pair) >= 2:
+                lo, hi = _finite_num(pair[0]), _finite_num(pair[1])
                 if lo is not None and hi is not None and hi >= lo:
                     return [lo, hi]
             return None
         out["fib"] = {"levels": levels,
-                      "range": _pair(fib.get("range")),
-                      "ote": _pair(fib.get("ote"))}
+                      "range": _pair(_dict_get(fib, "range")),
+                      "ote": _pair(_dict_get(fib, "ote"))}
     return out
 
 
 _SENSITIVE_KEY_PARTS = {
     "token", "path", "secret", "password", "passwd", "credential",
-    "credentials", "authorization", "cookie", "apikey", "privatekey"}
+    "credentials", "authorization", "cookie", "apikey", "privatekey",
+    "auth", "bearer", "accesskey", "secretkey"}
 
 
 def _sensitive_key(key: str) -> bool:
-    if key == "expected_path":  # the measured overlay, not a path
+    # Respelled keys leaked whole: camelCase (authToken,
+    # clientSecret), trailing digits (apiKey2), fullwidth forms
+    # and api_key_v2 all missed the split-on-separators check.
+    # Normalize (NFKC), split camel humps, strip trailing digits
+    # per part, and test parts, the join, and adjacent pairs.
+    stored = _stored_str(key)
+    if stored is None:
+        return True
+    if stored == "expected_path":  # the measured overlay, not a path
         return False
-    parts = [p for p in re.split(r"[^a-z0-9]+", key.lower()) if p]
+    norm = unicodedata.normalize("NFKC", stored)
+    humps = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+                   "_", norm)
+    parts = [p.rstrip("0123456789") for p in
+             re.split(r"[^a-z0-9]+", humps.lower()) if p]
+    parts = [p for p in parts if p]
     joined = "".join(parts)
+    pairs = {parts[i] + parts[i + 1]
+             for i in range(len(parts) - 1)}
     return joined in _SENSITIVE_KEY_PARTS or any(
-        p in _SENSITIVE_KEY_PARTS for p in parts)
+        p in _SENSITIVE_KEY_PARTS for p in parts) or bool(
+        pairs & _SENSITIVE_KEY_PARTS)
 
 
 def _bounded_payload(value, _depth: int = 0, _budget=None):
@@ -222,7 +295,7 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
     if isinstance(value, dict):
         out = {}
         try:
-            items = islice(value.items(), 64)
+            items = islice(dict.items(value), 64)
             for k, v in items:
                 key = _clean_text(k, 64)
                 # Secret/path-shaped keys never ride, at any depth:
@@ -240,7 +313,7 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
     if isinstance(value, (list, tuple)):
         try:
             return [_bounded_payload(v, _depth + 1, _budget)
-                    for v in islice(value, 1000)]
+                    for v in _seq_snapshot(value, 1000)]
         except Exception:  # noqa: BLE001 — lying sequence
             return []
     return None
@@ -263,40 +336,51 @@ def filter_structure(structure, overlays) -> dict:
     # Whitelist: only the measured keys ride along. Copying the
     # whole dict passed any extra key a measure bug attached
     # (a path, a token) straight to the browser.
-    as_of = src.get("as_of")
-    bars = src.get("bars")
-    out = {"as_of": _clean_text(as_of, 64),
-           "bars": bars if isinstance(bars, int)
-           and not isinstance(bars, bool) and 0 <= bars <= 10 ** 7
-           else 0}
+    bars = _stored_int(_dict_get(src, "bars"))
+    out = {"as_of": _clean_text(_dict_get(src, "as_of"), 64),
+           "bars": bars if bars is not None
+           and 0 <= bars <= 10 ** 7 else 0}
     for key in ("swings", "breaks", "liquidity", "fvgs",
                 "session_levels"):
-        group = src.get(key)
-        out[key] = [_bounded_payload(g) for g in group[:1000]
+        group = _seq_snapshot(_dict_get(src, key), 1000)
+        out[key] = [_bounded_payload(g) for g in group
                     if isinstance(g, dict)] \
-            if isinstance(group, (list, tuple)) and key in wanted \
-            else []
-    rng = src.get("session_range")
+            if group is not None and key in wanted else []
+    rng = _dict_get(src, "session_range")
     if "session_range" in wanted and isinstance(rng, dict):
-        out["session_range"] = {
-            k: _bounded_payload(rng.get(k))
-            if isinstance(rng.get(k), dict) else None
-            for k in ("prior", "current")}
+        out["session_range"] = {}
+        for k in ("prior", "current"):
+            # Read once: a flipping get() checked one dict and
+            # bounded another into the payload.
+            value = _dict_get(rng, k)
+            out["session_range"][k] = _bounded_payload(value) \
+                if isinstance(value, dict) else None
     else:
         out["session_range"] = {"prior": None, "current": None}
-    vol = src.get("volatility")
+    vol = _dict_get(src, "volatility")
     out["volatility"] = _bounded_payload(vol) \
         if "volatility" in wanted \
         and isinstance(vol, dict) else {"regime": "unknown"}
-    path = src.get("expected_path")
+    path = _dict_get(src, "expected_path")
     out["expected_path"] = _bounded_payload(path) \
         if "expected_path" in wanted \
         and isinstance(path, dict) else None
-    missing = src.get("missing")
-    out["missing"] = [_bounded_payload(m) for m in missing[:50]
+    missing = _seq_snapshot(_dict_get(src, "missing"), 50)
+    out["missing"] = [_bounded_payload(m) for m in missing
                       if isinstance(m, dict)] \
-        if isinstance(missing, (list, tuple)) else []
+        if missing is not None else []
     return out
+
+
+def _ts_iso(ts):
+    """Stored instant as ISO text; a Timestamp subclass whose
+    isoformat() claims another moment must not relabel the bar."""
+    if isinstance(ts, datetime):
+        try:
+            return datetime.isoformat(ts)
+        except Exception:  # noqa: BLE001
+            return None
+    return _stored_str(ts, 64)
 
 
 def _clean_positions(view) -> list:
@@ -314,7 +398,7 @@ def _clean_positions(view) -> list:
     by_key = {}
     for pos, (ts, row) in enumerate(view.iterrows()):
         try:
-            iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+            iso = _ts_iso(ts)
             ohlc = [_finite_num(row[k]) for k in
                     ("open", "high", "low", "close")]
         except Exception:  # noqa: BLE001, S112
@@ -386,9 +470,12 @@ def bars_to_rows(frame) -> list:
     rows = []
     for ts, row in view.iterrows():
         try:
-            iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
-            out = [iso, float(row["open"]), float(row["high"]),
-                   float(row["low"]), float(row["close"])]
+            iso = _ts_iso(ts)
+            ohlc = [_finite_num(row[k]) for k in
+                    ("open", "high", "low", "close")]
+            if iso is None or any(v is None for v in ohlc):
+                continue
+            out = [iso, *ohlc]
             if vol_col is not None:
                 vol = _finite_num(row[vol_col])
                 out.append(vol if vol is not None and vol > 0 else None)
@@ -457,9 +544,7 @@ def compute_status(*, server_time: str, market_open: bool,
         last_bars = {}
     tfs = {}
     for tf in TF_ORDER:
-        last = last_bars.get(tf)
-        if not isinstance(last, str):
-            last = None
+        last = _stored_str(_dict_get(last_bars, tf), 64)
         last_dt = _parse_iso(last)
         age = (now - last_dt).total_seconds() if last_dt else None
         if age is not None and age < 0:
@@ -477,8 +562,8 @@ def compute_status(*, server_time: str, market_open: bool,
     # A junk server_time (int, NaN, a megabyte string, lone
     # surrogates) rode straight into the payload; only a real
     # ISO stamp is a server time, anything else is absent.
-    parsed_time = _parse_iso(server_time) \
-        if isinstance(server_time, str) else None
+    server_time = _stored_str(server_time, 64)
+    parsed_time = _parse_iso(server_time)
     clean_time = server_time if parsed_time is not None \
         and abs((parsed_time - now).total_seconds()) <= 3600 else ""
     return {"server_time": clean_time, "market_open": market_open,
@@ -514,13 +599,17 @@ def _host_allowed(host_header, bound_host: str) -> bool:
     read those as loopback), junk ports and path/space smuggles
     are refused outright.
     """
-    if not isinstance(bound_host, str):
+    # Stored text only: a bound_host subclass whose __eq__ claims
+    # wildcard membership must not disable the guard.
+    bound_host = _stored_str(bound_host, 255)
+    if bound_host is None:
         return False
     if bound_host in _WILDCARD_HOSTS:
         return True
-    if host_header is None or not str(host_header).strip():
+    host_header = _stored_str(host_header, 512)
+    if host_header is None or not host_header.strip():
         return True
-    host = str(host_header).strip().lower()
+    host = host_header.strip().lower()
     if any(c in host for c in "@ /\\\t\r\n") or not host:
         return False
     if host.startswith("["):  # [::1] or [::1]:8899, nothing else
@@ -530,12 +619,16 @@ def _host_allowed(host_header, bound_host: str) -> bool:
         rest = host[close + 1:]
         if rest and not (rest.startswith(":")
                          and rest[1:].isdigit()
+                         and len(rest[1:]) <= 5
                          and int(rest[1:]) <= 65535):
             return False
         host = host[1:close]
     elif host.count(":") == 1:
         host, _, port = host.partition(":")
-        if not port.isdigit() or int(port) > 65535:
+        # Length before int(): a 5000-digit port crashed the
+        # guard on int()'s digit limit instead of refusing.
+        if not port.isdigit() or len(port) > 5 \
+                or int(port) > 65535:
             return False
     elif host.count(":") > 1 and host != "::1":
         return False
@@ -562,37 +655,54 @@ def _clean_divergences(rows):
         rows = []
     if not isinstance(rows, (list, tuple)):
         return None
+    # Stored length/slice only: a list subclass claiming
+    # len()==10000 (or 0) forged the banner total.
+    stored_total = _stored_len(rows)
     out = []
-    for row in rows[:_DIVERGENCE_CAP]:
+    seen = set()
+    duplicates = 0
+    for row in _seq_snapshot(rows, _DIVERGENCE_CAP):
         if not isinstance(row, dict):
             return None
-        trade_id = row.get("trade_id")
-        seq = row.get("divergence_seq")
+        trade_id = _stored_str(_dict_get(row, "trade_id"))
+        seq = _stored_int(_dict_get(row, "divergence_seq"))
         # Identity fields exact: a padded/control-carrying
         # trade_id or a seq past JS safe-integer range resolves
         # a different (or no) divergence than the one shown.
-        if not isinstance(trade_id, str) or not trade_id \
+        if not trade_id \
                 or trade_id != trade_id.strip() \
                 or _clean_text(trade_id, 128) != trade_id \
-                or isinstance(seq, bool) \
-                or not isinstance(seq, int) \
+                or seq is None \
                 or not 0 <= seq <= 2 ** 53 - 1:
             return None
-        detected = row.get("detected_at")
+        if (trade_id, seq) in seen:
+            # One divergence, however often the provider repeats
+            # it: duplicates inflated the banner and stacked
+            # resolve buttons for a single clearance.
+            duplicates += 1
+            continue
+        seen.add((trade_id, seq))
+        detected = _stored_str(_dict_get(row, "detected_at"), 64)
         out.append({
             "trade_id": trade_id,
             "divergence_seq": seq,
-            "event": _clean_text(row.get("event"), 64),
-            "note": _clean_text(row.get("note"), 512) or "",
-            "detected_at": detected[:64]
-            if isinstance(detected, str)
+            "event": _clean_text(_dict_get(row, "event"), 64),
+            "note": _clean_text(_dict_get(row, "note"), 512) or "",
+            "detected_at": detected
+            if detected is not None
             and _parse_iso(detected) is not None else None})
-    return {"divergences": out, "total": len(rows),
-            "truncated": len(rows) > _DIVERGENCE_CAP}
+    total = stored_total - duplicates
+    return {"divergences": out, "total": total,
+            "truncated": total > len(out)}
 
 
 def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
     """Build the request handler class bound to one provider."""
+    # Cleaned once at the seam: /api/status echoed the raw
+    # instrument (a megabyte/secret/surrogate string) while the
+    # page path cleaned it.
+    instrument = _clean_instrument(instrument)
+    bound_host = _stored_str(bound_host, 255) or ""
 
     class TerminalHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -836,6 +946,18 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     self._send_json(404, {"error": f"no bars for {tf}"})
                     return
                 frame = cleaned
+                rows = bars_to_rows(frame)
+                if before is not None and any(
+                        (_parse_iso(r[0]) is None
+                         or _parse_iso(r[0]) > before)
+                        for r in rows):
+                    # The slice claimed <= before but the drawn
+                    # bars are after it (a frame whose loc ignored
+                    # the bound): future bars under a HISTORICAL
+                    # banner are refused, never drawn.
+                    self._send_json(
+                        500, {"error": "provider error"})
+                    return
                 try:
                     studies = _clean_studies(provider.studies())
                 except Exception:  # noqa: BLE001
@@ -867,7 +989,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                                               "failed"}]}
                 structure = filter_structure(structure, overlays)
                 self._send_json(200, {
-                    "tf": tf, "bars": bars_to_rows(frame),
+                    "tf": tf, "bars": rows,
                     "sessions": session_spans(frame),
                     "studies": studies, "structure": structure,
                     "before": before_raw})
@@ -911,32 +1033,36 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         # attached rode whole to the browser,
                         # and a forged tf/trend rendered as
                         # measured state.
+                        # Each field read once, stored: a flipping
+                        # get() passed the vocabulary check with
+                        # "up" and delivered a secret as trend.
+                        _trend = _stored_str(
+                            _dict_get(raw_state, "trend"))
+                        _regime = _stored_str(
+                            _dict_get(raw_state, "regime"))
+                        _bars = _stored_int(
+                            _dict_get(raw_state, "bars"))
+                        _last_ts = _stored_str(
+                            _dict_get(raw_state, "last_ts"), 64)
                         states[tf] = {
                             "tf": tf,
-                            "available":
-                                raw_state.get("available") is True,
-                            "trend": raw_state.get("trend")
-                            if raw_state.get("trend") in (
+                            "available": _dict_get(
+                                raw_state, "available") is True,
+                            "trend": _trend if _trend in (
                                 "up", "down", "mixed", "flat",
                                 "unknown") else "unknown",
-                            "regime": raw_state.get("regime")
-                            if raw_state.get("regime") in (
+                            "regime": _regime if _regime in (
                                 "expansion", "contraction",
                                 "normal", "unknown") else "unknown",
-                            "bars": raw_state.get("bars")
-                            if isinstance(raw_state.get("bars"), int)
-                            and not isinstance(
-                                raw_state.get("bars"), bool)
-                            and 0 <= raw_state["bars"] <= 10 ** 7
-                            else None,
-                            "last_ts": raw_state.get("last_ts")[:64]
-                            if isinstance(
-                                raw_state.get("last_ts"), str)
-                            and _parse_iso(
-                                raw_state["last_ts"]) is not None
+                            "bars": _bars if _bars is not None
+                            and 0 <= _bars <= 10 ** 7 else None,
+                            "last_ts": _last_ts
+                            if _last_ts is not None
+                            and _parse_iso(_last_ts) is not None
                             else None,
                             "range_position": _finite_num(
-                                raw_state.get("range_position"))}
+                                _dict_get(raw_state,
+                                          "range_position"))}
                         # Staleness proof rides the trend: a state
                         # measured on old/future/undated bars must
                         # not render as the current read.
@@ -967,12 +1093,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 if not isinstance(raw, dict):
                     self._send_json(500, {"error": "provider error"})
                     return
-                tfs_raw = raw.get("tfs")
+                tfs_raw = _dict_get(raw, "tfs")
                 payload = compute_status(
-                    server_time=raw.get("server_time")
-                    if isinstance(raw.get("server_time"), str) else "",
-                    market_open=raw.get("market_open"),
-                    last_bars={tf: tfs_raw.get(tf)
+                    server_time=_dict_get(raw, "server_time") or "",
+                    market_open=_dict_get(raw, "market_open"),
+                    last_bars={tf: _dict_get(tfs_raw, tf)
                                for tf in TF_ORDER}
                     if isinstance(tfs_raw, dict) else {})
                 payload["instrument"] = instrument
@@ -1129,9 +1254,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # check must not become an unauthenticated write).
             # Token validity itself stays the hook's call.
             auth = self.headers.get("Authorization") or ""
-            parts = auth.split()
+            # One ASCII space, one token: tab/multiple-space
+            # shapes are parser differentials against the hook.
+            parts = auth.split(" ")
             if len(parts) != 2 or parts[0].lower() != "bearer" \
-                    or not parts[1] or len(parts[1]) > 4096:
+                    or not parts[1] or len(parts[1]) > 4096 \
+                    or any(ord(c) <= 32 or ord(c) == 127
+                           for c in parts[1]):
                 self._send_json(401, {"status": "error",
                                       "error": "unauthorized"})
                 return
@@ -1152,7 +1281,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                         isinstance(body["divergence_seq"], bool)
                         or not isinstance(body["divergence_seq"], int)
                         or not 0 <= body["divergence_seq"]
-                        <= 2 ** 63 - 1)) \
+                        <= 2 ** 53 - 1)) \
                     or ("reason" in body and (
                         not isinstance(body["reason"], str)
                         or not body["reason"].strip()
@@ -1178,7 +1307,8 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 self._send_json(500, {"status": "error",
                                       "error": "internal error"})
                 return
-            if isinstance(code, bool) or not isinstance(code, int) \
+            code = _stored_int(code)
+            if code is None \
                     or not 200 <= code <= 599 \
                     or code in (204, 205, 304) \
                     or not isinstance(payload, dict):
@@ -1188,10 +1318,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             # Whitelist + bound the hook's reply: extra keys a
             # hook bug attached (paths, secrets) and unbounded
             # strings/ints never ride to the browser.
-            clean = {k: _bounded_payload(payload[k]) for k in
+            clean = {k: _bounded_payload(_dict_get(payload, k))
+                     for k in
                      ("status", "error", "journal_seq", "trade_id",
                       "divergence_seq", "idempotency_key", "actor",
-                      "channel") if k in payload}
+                      "channel") if dict.__contains__(payload, k)}
             if not isinstance(clean.get("status"), str):
                 clean = {"status": "error",
                          "error": "internal error"}
@@ -1230,10 +1361,11 @@ def _clean_instrument(instrument) -> str:
     lone surrogates crashed the page's utf-8 encode into a
     500. Cap, strip controls/surrogates; empty stays empty
     (inventing "XAUUSD" for a junk symbol would be a lie)."""
-    if not isinstance(instrument, str):
+    stored = _stored_str(instrument, 64)
+    if stored is None:
         return ""
     clean = "".join(
-        c for c in instrument[:64]
+        c for c in stored
         if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
     return clean.strip()[:32]
 
@@ -1280,12 +1412,13 @@ class TerminalServer:
                  port: int = 8899, instrument: str = "XAUUSD"):
         # host="" binds EVERY interface in socketserver — a blank
         # config must never silently become LAN exposure.
-        if not isinstance(host, str) or not host.strip() \
+        host = _stored_str(host)
+        if host is None or not host.strip() \
                 or len(host.strip()) > 255 \
                 or any(c in host for c in " \t\r\n/@\\"):
             raise ValueError("terminal host must be a non-empty string")
-        if isinstance(port, bool) or not isinstance(port, int) \
-                or not 0 <= port <= 65535:
+        port = _stored_int(port)
+        if port is None or not 0 <= port <= 65535:
             raise ValueError("terminal port must be an int in [0, 65535]")
         self._provider = provider
         self._instrument = _clean_instrument(instrument)

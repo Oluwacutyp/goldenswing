@@ -171,6 +171,8 @@ MAX_PRICE = 1e7
 #: Frames beyond this are a flood, not an export.
 MAX_FRAME_ROWS = 1_000_000
 _FINISHED = ("target", "stop", "timeout", "invalidation")
+_READER_TFS = ("D1", "H4", "H2", "H1", "M30", "M15", "M5",
+               "M3", "M1")
 
 
 def _exact(value):
@@ -236,6 +238,50 @@ def _text(value, cap=128):
     text = "".join(ch if ch.isprintable() else " "
                    for ch in str.__str__(value)).strip()[:cap]
     return text or None
+
+
+_SECRET_TEXT = re.compile(
+    r"(?i)(\b(token|password|passwd|secret|bearer|api[ _-]?key|"
+    r"credential|cookie|authorization|private[ _-]?key)\b"
+    r"|\b\w+\s*=\s*\S|://|(?:^|\s)(?:/[\w.-]+){2,}|~/|\.\./"
+    r"|[A-Za-z]:\\\\)")
+
+
+def _safe_text(value, cap=512):
+    """Free text a page may print, or None (web6b): a verdict/
+    reader/fib line carrying a secret assignment, a bearer
+    token, a filesystem path or a URL is disclosure dressed as
+    analysis — the field whitelist alone let the content ride.
+    A lone opaque token (>=32 alnum) is likewise refused."""
+    text = _text(value, cap)
+    if text is None or _SECRET_TEXT.search(text):
+        return None
+    if any(len(tok) >= 32 and tok.isalnum()
+           for tok in text.split()):
+        return None
+    return text
+
+
+def _ident(value, cap=32):
+    """One identifier token (symbol/playbook) or None: spaces
+    forge a second price/verdict ("XAUUSD 9999 LIVE"), a path
+    or secret word is disclosure (web6b)."""
+    text = _text(value, cap)
+    if text is None or len(text) < 2 or ".." in text \
+            or text.count("/") > 1 \
+            or not all(c.isascii() and (c.isalnum()
+                                        or c in "._/-")
+                       for c in text) \
+            or not text[0].isalpha() \
+            or _SECRET_TEXT.search(text):
+        return None
+    parts = [p for p in text.upper().replace("_", "-").replace(
+        ".", "-").replace("/", "-").split("-") if p]
+    if set(parts) & {"LIVE", "OPEN", "CLOSED", "STALE", "FRESH",
+                     "PASSWORD", "TOKEN",
+                     "SECRET", "HOME", "ETC", "ROOT", "OWNER"}:
+        return None
+    return text
 
 
 def _stamp(value):
@@ -347,6 +393,49 @@ def _r_consistent(row) -> bool:
     if reason in ("timeout", "invalidation"):
         return -5.0 <= r <= ceiling
     return False
+
+
+class _TradeDedup:
+    """One trade once, near-spellings included (web6b): the
+    same setup seconds apart with entry/stop/target jittered
+    by cents is one trade, never ten copies earning TAKE.
+    Bucketed by entry price so intake stays near-linear;
+    only the most recent kept rows per bucket are compared."""
+
+    def __init__(self):
+        self._buckets: dict = {}
+
+    def is_duplicate(self, row) -> bool:
+        epoch = _stamp_epoch(row.get("time"))
+        entry = row.get("entry")
+        if entry is None or epoch == float("inf"):
+            # Untimed/unpriced rows keep exact-identity only:
+            # they are excluded from the math anyway.
+            key = (epoch, entry, row.get("stop"),
+                   row.get("target"))
+            bucket = self._buckets.setdefault("exact", [])
+            if key in bucket:
+                return True
+            bucket.append(key)
+            return False
+        width = max(1.0, entry * 0.002)
+        base = int(entry // width)
+        for b in (base - 1, base, base + 1):
+            for seen in self._buckets.get(b, [])[-500:]:
+                if abs(seen[0] - epoch) > 60.0:
+                    continue
+                if all(
+                        (seen[i] is None and row.get(k) is None)
+                        or (seen[i] is not None
+                            and row.get(k) is not None
+                            and abs(seen[i] - row[k])
+                            <= max(0.05, 0.001 * entry))
+                        for i, k in enumerate(
+                            ("entry", "stop", "target"), start=1)):
+                    return True
+        self._buckets.setdefault(base, []).append(
+            (epoch, entry, row.get("stop"), row.get("target")))
+        return False
 
 
 def _bounded_copy(obj, depth=0, _budget=None, _seen=frozenset()):
@@ -479,6 +568,9 @@ def _chart_tf_model(frame, *, tf: str) -> dict:
                 continue
             if vals[1] > 2.0 * vals[2]:
                 continue  # corrupt span, same rule as the page
+            if bars and not 0.5 <= vals[3] / bars[-1]["close"] \
+                    <= 2.0:
+                continue  # 100x jump bar is corrupt (web6b)
             bars.append({
                 "time": t, "open": vals[0], "high": vals[1],
                 "low": vals[2], "close": vals[3],
@@ -536,7 +628,7 @@ def _clean_levels(levels) -> list:
     """Named session levels a chart may draw: bounded count,
     real prices, high above low, plain bounded labels. A junk
     level (negative price, huge label) is dropped, never drawn."""
-    out = []
+    out, seen = [], set()
     for lv in _plain_seq(levels, 20):
         if not isinstance(lv, dict):
             continue
@@ -544,13 +636,18 @@ def _clean_levels(levels) -> list:
         low = _price(_get(lv, "low"))
         if high is None or low is None or high < low:
             continue
-        out.append({
-            "label_high": _text(_get(lv, "label_high"), 64)
+        row = {
+            "label_high": _safe_text(_get(lv, "label_high"), 64)
             or "level",
             "high": high,
-            "label_low": _text(_get(lv, "label_low"), 64)
+            "label_low": _safe_text(_get(lv, "label_low"), 64)
             or "level",
-            "low": low})
+            "low": low}
+        key = (row["label_high"], high, row["label_low"], low)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
     return out
 
 
@@ -571,8 +668,15 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
     # (payload smuggling, aliasing), and one trade repeated —
     # same object or same content — is one trade, never ten
     # copies earning TAKE.
+    # Snapshot the frames dict once (web6b): a flipping dict
+    # answered hub/chart/fib reads with different frames, so
+    # the page's sections disagreed about the same timeframe.
+    if isinstance(frames, dict):
+        frames = {tf: frames.get(tf) for tf in (
+            "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4",
+            "D1")}
     raw = _plain_seq(candidates, MAX_CANDIDATES)
-    rows, seen_ids, seen_rows, duplicates = [], set(), set(), 0
+    rows, seen_ids, dedup, duplicates = [], set(), _TradeDedup(), 0
     for c in raw:
         if not isinstance(c, dict):
             continue
@@ -592,16 +696,11 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             "reason": reason if reason in OUTCOMES else None,
             "hold": _count_or_none(_get(c, "hold")),
         }
-        # Identity is the instant + trade geometry: the same
-        # trade respelled ("Z" vs "+01:00" shifted, jittered
-        # atr/bar/hold claims) is one trade, never ten copies
-        # earning TAKE (chart5b).
-        key = (_stamp_epoch(row["time"]),) + tuple(
-            row[k] for k in ("entry", "stop", "target"))
-        if key in seen_rows:
+        # Identity is the instant + trade geometry, near
+        # spellings included (chart5b/web6b).
+        if dedup.is_duplicate(row):
             duplicates += 1
             continue
-        seen_rows.add(key)
         # Corrupt numerics/geometry/sign are absent, never a
         # verdict: NaN/inf r (web2), entry==stop, wrong-side
         # target, a "stop" banking +2R or a "target" losing —
@@ -698,7 +797,7 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             last_close = chart["last_close"]
             atr = _price(_wilder_atr(frame))
             if not isinstance(st, dict) or last_close is None \
-                    or atr is None or atr >= last_close:
+                    or atr is None or atr > last_close / 4:
                 raise ValueError("unmeasurable frame")
         except Exception:  # noqa: BLE001 — named absence
             hub.append({"tf": tf, "available": False,
@@ -787,11 +886,58 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
             h1_atr = None
         last = h1_chart["last_close"] if h1_chart else None
         if h1_atr is not None and (last is None
-                                   or h1_atr >= last):
+                                   or h1_atr > last / 4):
             h1_atr = None
+    _last_close = h1_chart["last_close"] if h1_chart else None
+    if _last_close is not None:
+        fib = [(f, p) for f, p in fib
+               if _last_close / 2 <= p <= _last_close * 2]
+    _levels = _clean_levels(
+        (workspace or {}).get("session_levels")) \
+        if workspace else []
+    _expected = _clean_expected_path(
+        workspace.get("expected_path")) if workspace else None
+    if _last_close is not None:
+        _levels = [lv for lv in _levels
+                   if _last_close / 2 <= lv["low"]
+                   and lv["high"] <= _last_close * 2]
+        if _expected is not None and not (
+                _last_close / 2 <= _expected["target_price"]
+                <= _last_close * 2 and all(
+                    _last_close / 2 <= pt["price"]
+                    <= _last_close * 2
+                    for pt in _expected["points"])):
+            _expected = None
+    _coverage = _bounded_copy(coverage) \
+        if isinstance(coverage, dict) else None
+    if _coverage is not None:
+        _clean_cov = _clean_coverage(_coverage)
+        _cov_fin = sum(s["finished"]
+                       for s in (_clean_cov or {}).get(
+                           "sessions", []))
+        _cov_total = sum(s["total_r"]
+                         for s in (_clean_cov or {}).get(
+                             "sessions", []))
+        if _clean_cov is None \
+                or _clean_cov["candidates"] > len(rows) \
+                or _cov_fin > n or abs(_cov_total - total_r) \
+                > 0.01 * max(1, n):
+            _coverage = None  # contradicts its own book
+    if _coverage is None:
+        _coverage = _route_coverage([
+            c for c in rows if c.get("reason") == "open"
+            or (c.get("reason") in _FINISHED
+                and c.get("r") is not None)])
+    _reader = _bounded_copy(reader) \
+        if isinstance(reader, dict) else None
+    if isinstance(_reader, dict):
+        for _k in ("verdict_line", "confluence_line",
+                   "entry_line", "validity_line"):
+            if _k in _reader:
+                _reader[_k] = _safe_text(_reader[_k], 512)
     return {
-        "symbol": _text(symbol, 32) or "unknown",
-        "playbook": _text(playbook, 64) or "unknown",
+        "symbol": _ident(symbol, 32) or "unknown",
+        "playbook": _ident(playbook, 64) or "unknown",
         "as_of": as_of,
         "verdict": verdict, "verdict_line": verdict_line,
         "summary": {"n": n, "wins": len(wins), "total_r": total_r,
@@ -800,26 +946,22 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         "groups": groups,
         "r_sequence": [c["r"] for c in closed][-5000:],
         "hub": hub,
-        "reader_line": _text((reader_state or {}).get("line"), 256)
+        "reader_line": _safe_text(
+            (reader_state or {}).get("line"), 256)
         or "reader: not measured in this export",
         "h1": {"atr": h1_atr,
                "rsi": rsi_last,
-               "last_close": h1_chart["last_close"]
-               if h1_chart else None},
+               "last_close": _last_close},
         "fib": [{"frac": f, "price": p} for f, p in fib],
-        "fib_note": _text(fib_note, 256) or "not measured",
-        "session_levels": _clean_levels(
-            (workspace or {}).get("session_levels"))
-        if workspace else [],
-        "expected_path": _clean_expected_path(
-            workspace.get("expected_path")) if workspace else None,
+        "fib_note": _safe_text(fib_note, 256) or "not measured",
+        "session_levels": _levels,
+        "expected_path": _expected,
         "charts": charts,
         "candidate_count": len(rows),
         # The Paul reader's evidence (live/reader_surface.py model),
         # measured by the reader itself — never re-measured here.
         # None = the reader did not run; the page says so plainly.
-        "reader": _bounded_copy(reader)
-        if isinstance(reader, dict) else None,
+        "reader": _reader,
         # The evidence map (execution/evidence_map.py) on its one
         # human surface — built from the map itself, never copied.
         "evidence": _evidence_model(),
@@ -828,12 +970,7 @@ def build_signal_web_model(*, frames, candidates, symbol="XAUUSD",
         # what they earned there.  A caller-measured full report
         # wins; otherwise measured here from the candidate rows
         # themselves — never invented.
-        "coverage": _bounded_copy(coverage)
-        if isinstance(coverage, dict)
-        else _route_coverage([
-            c for c in rows if c.get("reason") == "open"
-            or (c.get("reason") in _FINISHED
-                and c.get("r") is not None)]),
+        "coverage": _coverage,
     }
 
 
@@ -871,9 +1008,13 @@ def _clean_expected_path(path):
             "projected": _get(pt, "projected") is True})
     if not points:
         return None
+    _epochs = [_stamp_epoch(p["ts"]) for p in points
+               if p["ts"] is not None]
+    if _epochs != sorted(_epochs):
+        return None  # a path out of clock order is fabricated
     return {"points": points, "target_price": target,
-            "target_label": _text(_get(path, "target_label"), 128)
-            or "target"}
+            "target_label": _safe_text(
+                _get(path, "target_label"), 128) or "target"}
 
 
 def _route_coverage(rows) -> dict:
@@ -1318,9 +1459,10 @@ def _rows(value) -> list:
 
 
 def _esc(value, cap=512) -> str:
-    """Escaped bounded text: junk types render absent, never
-    str(dict)/str(10**5000) (crash) or a megabyte flood."""
-    text = _text(value, cap)
+    """Escaped bounded safe text: junk types render absent,
+    never str(dict)/str(10**5000) (crash), a megabyte flood,
+    or a secret/path dressed as a label (web6b)."""
+    text = _safe_text(value, cap)
     return html.escape(text) if text is not None else ""
 
 
@@ -1360,7 +1502,7 @@ def _normalized_groups(model) -> list:
     meaning from OUTCOMES, never supplied), one group per code,
     exact counts, total R recomputed or bounded — a forged
     group/total/count never renders as measured."""
-    groups, seen, seen_trades = [], set(), set()
+    groups, seen, dedup = [], set(), _TradeDedup()
     for g in _rows(_get(model, "groups")):
         code = _text(_get(g, "code"), 32)
         if code not in OUTCOMES or code in seen:
@@ -1372,19 +1514,22 @@ def _normalized_groups(model) -> list:
         cands, duplicates = [], 0
         for c in _rows(_get(g, "candidates"))[:MAX_GROUP_ROWS]:
             row = _clean_candidate(c, code)
-            # One trade once across groups too (chart5b): the
-            # same instant+geometry in target AND stop, or with
-            # jittered atr/r claims, is one trade.
-            key = (_stamp_epoch(row["time"]),) + tuple(
-                row[k] for k in ("entry", "stop", "target"))
-            if key in seen_trades:
+            # One trade once across groups too, near spellings
+            # included (chart5b/web6b).
+            if dedup.is_duplicate(row):
                 duplicates += 1
                 continue
-            seen_trades.add(key)
             cands.append(row)
         count = _count_or_none(_get(g, "count"))
         if count is not None:
             count = max(len(cands), count - duplicates)
+            if count > len(cands) \
+                    and len(cands) < MAX_GROUP_ROWS:
+                # A claimed count beyond the listed rows is
+                # only honest as truncation at the row cap:
+                # 100 claimed beside 1 listed earned TAKE on
+                # trades that appear nowhere (web6b).
+                count = len(cands)
         else:
             count = len(cands)
         if count == len(cands) and all(
@@ -1415,8 +1560,9 @@ def _normalized_hub(model) -> list:
         seen.add(tf)
         last = _price(_get(h, "last_close"))
         atr = _price(_get(h, "atr"))
+        _last_ts = _stamp(_get(h, "last_ts"))
         if _get(h, "available") is not True or last is None \
-                or atr is None or atr >= last:
+                or atr is None or atr > last / 4:
             hub.append({"tf": tf, "available": False,
                         "reason": "no bars in this export"})
             continue
@@ -1431,7 +1577,7 @@ def _normalized_hub(model) -> list:
                 "expansion", "contraction", "normal", "unknown")
             else "unknown",
             "last_close": last, "atr": atr,
-            "last_ts": _stamp(_get(h, "last_ts")),
+            "last_ts": _last_ts,
             "bars": _count_or_none(_get(h, "bars"))})
     return hub
 
@@ -1445,12 +1591,16 @@ def _hub_rows(model: dict) -> str:
             continue
         trend = h["trend"]
         cls = "up" if trend == "up" else "dn" if trend == "down" else ""
+        # The bar time rides the row: a years-old close
+        # presented bare reads as the current price (web6b).
+        _when = html.escape(h["last_ts"]) if h["last_ts"] \
+            else "time unknown"
         rows.append(
             f"<tr><td><b>{h['tf']}</b> · "
             f"<span class=\"{cls}\">{trend}</span> · "
             f"{h['regime']}</td>"
             f"<td>{h['last_close']:,.2f} · ATR "
-            f"{h['atr']:,.2f}</td></tr>")
+            f"{h['atr']:,.2f} · {_when}</td></tr>")
     return "\n".join(rows)
 
 
@@ -1530,7 +1680,7 @@ def _reader_section(model: dict) -> str:
     reader = _get(model, "reader") if isinstance(model, dict) else None
     if not isinstance(reader, dict) \
             or _get(reader, "available") is not True:
-        line = _text(_get(reader, "verdict_line"), 512) \
+        line = _safe_text(_get(reader, "verdict_line"), 512) \
             if isinstance(reader, dict) else None
         return ('<p class="reader-verdict">'
                 + html.escape(line or
@@ -1542,7 +1692,7 @@ def _reader_section(model: dict) -> str:
     seen_tf = set()
     for r in _rows(_get(reader, "rows"))[:20]:
         tf = _text(_get(r, "tf"), 16)
-        if tf is None or tf in seen_tf:
+        if tf not in _READER_TFS or tf in seen_tf:
             continue
         seen_tf.add(tf)
         poc_v = _price(_get(r, "poc"))
@@ -1571,7 +1721,7 @@ def _reader_section(model: dict) -> str:
     lines = "".join(
         f"<p>{_esc(reader[k], 512)}</p>"
         for k in ("confluence_line", "entry_line", "validity_line")
-        if _text(reader.get(k), 512))
+        if _safe_text(reader.get(k), 512))
     as_of = _stamp(_get(reader, "as_of"))
     as_of_html = (f'<p class="mut">Read on closed bars as of '
                   f"{html.escape(as_of)} UTC.</p>" if as_of else "")
@@ -1771,7 +1921,7 @@ def _coverage_section(model: dict) -> str:
     return verdict + kpis + catbar + tracker + table + absent_line
 
 
-def _clean_reader(reader):
+def _clean_reader(reader, last_close=None):
     """Reader model as embedded/rendered: whitelisted fields,
     known bias/state words, real prices — junk never rides the
     JSON even where the visible section already dashed it."""
@@ -1779,36 +1929,44 @@ def _clean_reader(reader):
         return None
     if _get(reader, "available") is not True:
         return {"available": False,
-                "verdict_line": _text(_get(reader, "verdict_line"), 512)}
+                "verdict_line": _safe_text(
+                    _get(reader, "verdict_line"), 512)}
     rows, seen = [], set()
     for r in _rows(_get(reader, "rows"))[:20]:
         tf = _text(_get(r, "tf"), 16)
-        if tf is None or tf in seen:
+        if tf not in _READER_TFS or tf in seen:
             continue
         seen.add(tf)
         band = _plain_seq(_get(r, "ote_band"), 2)
         ote = None
         if len(band) == 2:
             lo, hi = _price(band[0]), _price(band[1])
-            if lo is not None and hi is not None and lo <= hi:
+            if lo is not None and hi is not None and lo <= hi \
+                    and (last_close is None or (
+                        last_close / 2 <= lo
+                        and hi <= last_close * 2)):
                 ote = [lo, hi]
+        _poc = _price(_get(r, "poc"))
+        if _poc is not None and last_close is not None \
+                and not last_close / 2 <= _poc <= last_close * 2:
+            _poc = None  # far POC is corrupt, not analysis
         rows.append({
             "tf": tf,
             "bias_word": _text(_get(r, "bias_word"), 32)
             if _text(_get(r, "bias_word"), 32) in (
                 "long", "short", "flat", "no data") else "no data",
-            "phase": _text(_get(r, "phase"), 64) or "",
+            "phase": _safe_text(_get(r, "phase"), 64) or "",
             "state": _text(_get(r, "state"), 32)
             if _text(_get(r, "state"), 32) in (
                 "agree", "conflict", "neutral", "missing")
             else "missing",
-            "poc": _price(_get(r, "poc")), "ote_band": ote,
-            "reaction": _text(_get(r, "reaction"), 128) or ""})
+            "poc": _poc, "ote_band": ote,
+            "reaction": _safe_text(_get(r, "reaction"), 128) or ""})
     out = {"available": True,
-           "verdict_line": _text(_get(reader, "verdict_line"), 512),
+           "verdict_line": _safe_text(_get(reader, "verdict_line"), 512),
            "rows": rows, "as_of": _stamp(_get(reader, "as_of"))}
     for k in ("confluence_line", "entry_line", "validity_line"):
-        out[k] = _text(reader.get(k), 512)
+        out[k] = _safe_text(reader.get(k), 512)
     return out
 
 
@@ -1849,7 +2007,7 @@ def _clean_coverage(cov):
                                 if s["session"] != "unknown"
                                 and not s["present"]],
             "candidates": sum(s["candidates"] for s in sessions),
-            "verdict_line": _text(_get(cov, "verdict_line"), 512)}
+            "verdict_line": _safe_text(_get(cov, "verdict_line"), 512)}
 
 
 def _normalized_summary(model):
@@ -1924,6 +2082,9 @@ def _clean_charts(model) -> dict:
                     continue
             if not 0 <= t <= _time.time() + 3600:
                 continue
+            if bars and not 0.5 <= b["close"] \
+                    / bars[-1]["close"] <= 2.0:
+                continue  # 100x jump bar destroys the axis
             vol = _exact(b.get("volume"))
             bars.append({**b, "time": t, "volume":
                          vol if vol is not None
@@ -1963,6 +2124,7 @@ def build_signal_web_page(model) -> str:
         model = {}
     lwc = _LWC_BUNDLE.read_text(encoding="utf-8")
     summary, summary_ok = _normalized_summary(model)
+    as_of = _stamp(_get(model, "as_of")) or "unknown"
     groups = _normalized_groups(model)
     if summary_ok and groups:
         # The summary must agree with the candidate groups it
@@ -2014,7 +2176,7 @@ def build_signal_web_page(model) -> str:
     last_close = _price(_get(h1, "last_close"))
     h1_atr = _price(_get(h1, "atr"))
     if h1_atr is not None and (last_close is None
-                               or h1_atr >= last_close):
+                               or h1_atr > last_close / 4):
         h1_atr = None
     rsi_v = _exact(_get(h1, "rsi"))
     h1_rsi = rsi_v if rsi_v is not None and 0.0 <= rsi_v <= 100.0 \
@@ -2022,9 +2184,8 @@ def build_signal_web_page(model) -> str:
     # The count is the groups' own total: a supplied larger
     # count rendered millions of trades that appear nowhere.
     candidate_count = sum(g["count"] for g in groups)
-    symbol = _text(_get(model, "symbol"), 32) or "unknown"
-    playbook = _text(_get(model, "playbook"), 64) or "unknown"
-    as_of = _stamp(_get(model, "as_of")) or "unknown"
+    symbol = _ident(_get(model, "symbol"), 32) or "unknown"
+    playbook = _ident(_get(model, "playbook"), 64) or "unknown"
     exp, total_r = summary["expectancy"], summary["total_r"]
     win_rate, pf = summary["win_rate"], summary["profit_factor"]
     n, wins = summary["n"], summary["wins"]
@@ -2056,7 +2217,8 @@ def build_signal_web_page(model) -> str:
                         "other — nothing here is trusted as "
                         "measured.")
     else:
-        verdict_line = _text(_get(model, "verdict_line"), 512) or \
+        verdict_line = _safe_text(
+            _get(model, "verdict_line"), 512) or \
             "No verdict measured on this replay."
     fib, _seen_frac = [], set()
     for f in _plain_seq(_get(model, "fib"), len(FIB_FRACS) * 4):
@@ -2076,6 +2238,17 @@ def build_signal_web_page(model) -> str:
             all(a <= b for a, b in pairwise(_prices))
             or all(a >= b for a, b in pairwise(_prices))):
         fib = []  # non-monotonic ladder is not a fib
+    if len(fib) >= 3:
+        # A fib ladder is affine in its fractions: a monotonic
+        # but non-affine ladder is forged levels (web6b).
+        _f0, _f1 = fib[0], fib[-1]
+        _span = _f1["price"] - _f0["price"]
+        _df = _f1["frac"] - _f0["frac"]
+        if _df and any(abs(
+                f["price"] - (_f0["price"] + _span
+                              * (f["frac"] - _f0["frac"]) / _df))
+                > max(1.0, 0.01 * abs(_span)) for f in fib):
+            fib = []
     levels = _clean_levels(_get(model, "session_levels"))
     if last_close is not None:
         # A fib/level orders of magnitude from the traded price
@@ -2093,15 +2266,23 @@ def build_signal_web_page(model) -> str:
     # The sparkline must be the summary's own trades: a forged
     # sequence banked +100R fifty times beside a summary of
     # zero finished trades.
-    if summary_ok and n is not None and n <= 5000 and (
-            len(r_sequence) != n or (
-                total_r is not None and abs(
+    _summary_supplied = isinstance(
+        _get(model, "summary"), dict) and bool(
+            _get(model, "summary"))
+    _rseq_bad = _summary_supplied and not summary_ok
+    if summary_ok and n is not None:
+        _rseq_bad = len(r_sequence) != min(n, 5000) or (
+            n <= 5000 and (
+                (total_r is not None and abs(
                     sum(r_sequence) - total_r)
-                > 0.01 * max(1, n)) or (
-                wins is not None and sum(
-                    1 for v in r_sequence if v > 0) != wins)):
+                 > 0.01 * max(1, n))
+                or (wins is not None and sum(
+                    1 for v in r_sequence if v > 0) != wins)))
+    if _rseq_bad:
+        # Beside a contradictory summary the sequence is
+        # unverifiable dressing, never a sparkline (web6b).
         r_sequence = []
-    fib_note_text = _text(_get(model, "fib_note"), 256) \
+    fib_note_text = _safe_text(_get(model, "fib_note"), 256) \
         or "not measured"
     fib_note = ("Fib 0–1.2 " + html.escape(fib_note_text) if fib
                 else "No fib: " + html.escape(fib_note_text))
@@ -2112,14 +2293,29 @@ def build_signal_web_page(model) -> str:
                 last_close / 2 <= pt["price"] <= last_close * 2
                 for pt in expected["points"])):
         expected = None  # far expected path destroys the axis
-    reader = _clean_reader(_get(model, "reader"))
+    reader = _clean_reader(_get(model, "reader"),
+                           last_close=last_close)
     coverage = _clean_coverage(_get(model, "coverage"))
+    if coverage is not None:
+        _cov_fin = sum(s["finished"]
+                       for s in coverage["sessions"])
+        _cov_total = sum(s["total_r"]
+                         for s in coverage["sessions"])
+        if not summary_ok \
+                or coverage["candidates"] > candidate_count \
+                or _cov_fin > (n or 0) \
+                or (total_r is not None and abs(
+                    _cov_total - total_r)
+                    > 0.01 * max(1, n or 0)):
+            # Coverage contradicting the book it summarises
+            # is absent, never a second verdict (web6b).
+            coverage = None
     embedded = {
         "symbol": symbol, "playbook": playbook, "as_of": as_of,
         "verdict": verdict, "verdict_line": verdict_line,
         "summary": summary, "groups": groups,
         "r_sequence": r_sequence, "hub": hub,
-        "reader_line": _text(_get(model, "reader_line"), 256)
+        "reader_line": _safe_text(_get(model, "reader_line"), 256)
         or "reader: not measured in this export",
         "h1": {"atr": h1_atr, "rsi": h1_rsi,
                "last_close": last_close},

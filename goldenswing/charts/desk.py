@@ -153,23 +153,38 @@ def ticker_line(ticker: dict) -> str:
     if isinstance(_sym, str):
         _tok = str.__str__(_sym).strip().split()
         if _tok:
-            _cand = "".join(
-                c for c in _tok[0][:24]
-                if c.isascii() and (c.isalnum() or c in "._/-"))
-            # A symbol spelling a freshness claim (LIVE/OPEN/…)
-            # forges the strip's verdict; it stays unnamed.
+            # Validate the whole token, never filter-mangle it:
+            # "../../etc/passwd" and "password123" rode the
+            # strip as a symbol (web6b). One identifier, an
+            # optional single "/" pair separator, no leading
+            # dot, no "..", no secret word.
+            _cand = _tok[0][:24]
             _parts = [p for p in _cand.upper().replace(
                 "_", "-").replace(".", "-").replace("/", "-"
                 ).split("-") if p]
-            if _cand and any(c.isalpha() for c in _cand) and not (
-                    set(_parts) & {"LIVE", "OPEN", "CLOSED",
-                                   "STALE", "FRESH"}):
+            if _cand == _tok[0] and len(_cand) >= 3 \
+                    and _cand[0].isalpha() \
+                    and ".." not in _cand \
+                    and _cand.count("/") <= 1 \
+                    and all(c.isascii() and (c.isalnum()
+                                             or c in "._/-")
+                            for c in _cand) \
+                    and sum(c.isalpha() for c in _cand) >= 2 \
+                    and not (set(_parts) & {
+                        "LIVE", "OPEN", "CLOSED", "STALE",
+                        "FRESH", "PASSWORD", "PASSWD", "TOKEN",
+                        "SECRET", "BEARER", "CREDENTIAL",
+                        "HOME", "ETC", "ROOT", "OWNER"}) \
+                    and not any(p.startswith((
+                        "PASSWORD", "TOKEN", "SECRET"))
+                        for p in _parts):
                 symbol = _cand
     price = _fin(ticker.get("price"))
     if price is not None and not 0 < price <= _MAX_TICKER_PRICE:
         price = None
-    state = ticker.get("tick_state") \
-        if ticker.get("tick_state") in (
+    _state_raw = ticker.get("tick_state")
+    state = str.__str__(_state_raw) if isinstance(
+        _state_raw, str) and str.__str__(_state_raw) in (
             "live", "stale", "no_ticks", "closed_expected") \
         else "unknown"
     age = ticker.get("tick_age_s")
@@ -198,7 +213,9 @@ def ticker_line(ticker: dict) -> str:
                          f"{_age_words(age)})")
         parts.append(seg)
     dxy = _fin(ticker.get("dxy"))
-    if dxy is not None and 0 < dxy <= _MAX_TICKER_PRICE:
+    # DXY is an index (~70-165 historically): 9,999,999 or 0.01
+    # is corrupt, never a quote (web6b). Generous bounds.
+    if dxy is not None and 1.0 <= dxy <= 1000.0:
         parts.append(f"DXY {dxy:,.2f}")
     else:
         # Status is the tracker's own vocabulary only: a forged
@@ -219,7 +236,7 @@ def ticker_line(ticker: dict) -> str:
                 status = _clean
         parts.append("DXY — " + status)
     _sess = ticker.get("session")
-    label = _SESSION_WORDS.get(_sess) \
+    label = _SESSION_WORDS.get(str.__str__(_sess)) \
         if isinstance(_sess, str) else None
     if label:
         parts.append(label)
@@ -575,6 +592,54 @@ def _fingerprint(stats) -> str | None:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _plain_snapshot(stats):
+    """Deep plain copy of exact-builtin stats, or None.
+
+    The fingerprint and the render must read the SAME values:
+    a dict mutated between fingerprinting and rendering (a
+    concurrent journal update) cached the new card under the
+    old fingerprint and served it as the old stats (web6b).
+    Anything uncacheable (subclasses, cycles, floods) is None
+    and renders fresh from the caller's dict."""
+    budget = [200_000]
+
+    def copy(v, depth=0, seen=frozenset()):
+        if depth > 32 or budget[0] <= 0:
+            raise ValueError("too deep/large")
+        budget[0] -= 1
+        if v is None or type(v) in (bool, int, float):
+            return v
+        if type(v) is str:
+            budget[0] -= len(v)
+            return v
+        if type(v) is bytes:
+            budget[0] -= len(v)
+            return v
+        if type(v) is dict:
+            if id(v) in seen:
+                raise ValueError("cycle")
+            seen = seen | {id(v)}
+            return {copy(k, depth + 1, seen):
+                    copy(val, depth + 1, seen)
+                    for k, val in v.items()}
+        if type(v) in (list, tuple):
+            if id(v) in seen:
+                raise ValueError("cycle")
+            seen = seen | {id(v)}
+            items = [copy(x, depth + 1, seen) for x in v]
+            return items if type(v) is list else tuple(items)
+        if type(v) in (set, frozenset):
+            items = [copy(x, depth + 1, seen) for x in v]
+            return set(items) if type(v) is set \
+                else frozenset(items)
+        raise ValueError("uncacheable type")
+
+    try:
+        return copy(stats)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+
+
 def render_desk_card_cached(stats: dict) -> bytes:
     """Render the desk card, reusing the last render while its
     inputs are unchanged (command-latency lane).
@@ -590,14 +655,17 @@ def render_desk_card_cached(stats: dict) -> bytes:
     different fingerprint."""
     if not isinstance(stats, dict):
         stats = {}
-    fingerprint = _fingerprint(stats)
+    snapshot = _plain_snapshot(stats)
+    if snapshot is None:
+        return render_desk_card(stats)  # uncacheable: no cache
+    fingerprint = _fingerprint(snapshot)
     if fingerprint is None:
-        return render_desk_card(stats)  # unfingerprintable: no cache
+        return render_desk_card(snapshot)
     with _DESK_CARD_LOCK:
         if _DESK_CARD_CACHE["fingerprint"] == fingerprint \
                 and _DESK_CARD_CACHE["png"] is not None:
             return _DESK_CARD_CACHE["png"]
-        png = render_desk_card(stats)
+        png = render_desk_card(snapshot)
         if isinstance(png, (bytearray, memoryview)):
             # Never cache (or hand out) a mutable buffer a caller
             # can rewrite in place.

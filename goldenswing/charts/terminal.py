@@ -358,7 +358,8 @@ async function loadTF(t,keepWin){tf=t;const seq=++loadSeq;
     if(!r.ok){bars=[];sessions=[];studies=null;structure=null;draw();
       document.getElementById('fresh').textContent='Engine returned '+r.status+' for '+t+'.';return;}
     const d=await r.json();if(seq!==loadSeq)return;
-    if(!d||typeof d!=='object'||Array.isArray(d)||d.tf!==t){
+    if(!d||typeof d!=='object'||Array.isArray(d)||d.tf!==t
+      ||(d.before||null)!==(before||null)){
       bars=[];sessions=[];studies=null;structure=null;draw();
       document.getElementById('fresh').textContent='Engine returned a mismatched frame for '+t+'.';return;}
     bars=cleanBars(d.bars);
@@ -387,8 +388,13 @@ async function showDivergences(seq){
     rows=d.divergences.filter(x=>x&&typeof x==='object'
       &&typeof x.trade_id==='string'&&x.trade_id
       &&Number.isInteger(x.divergence_seq)&&x.divergence_seq>=0).slice(0,500);
+    const seenDiv=new Set();
+    for(const x of rows){const k=x.trade_id+'\u0000'+x.divergence_seq;
+      if(seenDiv.has(k))throw new Error('duplicate divergence rows');
+      seenDiv.add(k);}
     if(rows.length!==Math.min(d.divergences.length,500)
-      ||(d.total>0&&!rows.length))
+      ||(d.total>0&&!rows.length)
+      ||(d.total>rows.length&&d.truncated!==true))
       throw new Error('malformed divergence rows');
     total=d.total;
     truncated=d.truncated===true&&total>rows.length;}
@@ -427,7 +433,12 @@ async function showDivergences(seq){
             reason:reason.value.trim(),
             idempotency_key:'terminal-'+d.trade_id+'-'+d.divergence_seq})});
         const out=await r.json().catch(()=>({}));
-        if(r.ok&&(out.status==='resolved'||out.status==='duplicate')){
+        const wrongTrade=(out.trade_id!==undefined
+            &&out.trade_id!==d.trade_id)
+          ||(out.divergence_seq!==undefined
+            &&out.divergence_seq!==d.divergence_seq);
+        if(r.ok&&!wrongTrade
+          &&(out.status==='resolved'||out.status==='duplicate')){
           msg.className='dok';msg.textContent='Cleared ✓';
           setTimeout(showDivergences,600);}
         else{btn.disabled=false;btn.textContent='Retry resolve';
@@ -481,9 +492,12 @@ def build_terminal_page(*, instrument: str = "XAUUSD") -> str:
     # owner's own terminal page. A megabyte symbol bloated the
     # page and lone surrogates crashed its utf-8 encode into
     # a 500 — cap and strip controls/surrogates first.
-    raw = instrument if isinstance(instrument, str) else ""
+    # Stored text only: a str subclass claiming a secret on
+    # slice/iteration must not write it into the page.
+    raw = str.__getitem__(instrument, slice(None, 64)) \
+        if isinstance(instrument, str) else ""
     clean = "".join(
-        c for c in raw[:64]
+        c for c in raw
         if c.isprintable() and not 0xD800 <= ord(c) <= 0xDFFF)
     return TERMINAL_PAGE.replace(
         "__INSTRUMENT__", html.escape(clean.strip()[:32]))

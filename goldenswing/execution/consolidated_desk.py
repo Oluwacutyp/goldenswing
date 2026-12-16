@@ -302,6 +302,18 @@ def _invalidation_rule_ok(v) -> bool:
         "unknown", "tbd", "pending"}
     if all(t in absent for t in tokens):
         return False
+    # Negation within two tokens of the rule word is an
+    # explicit absence with filler ("without any invalidation
+    # rule whatsoever", "no structural invalidation exists"
+    # proposed LOW, web6c); a distant "no reclaim" is a rule.
+    _neg = {"no", "not", "never", "without", "none", "absent",
+            "missing", "lacks", "lacking"}
+    _rule_words = {"invalidation", "invalidated", "rule"}
+    for _i, _tok in enumerate(tokens):
+        if _tok in _neg and any(
+                t in _rule_words
+                for t in tokens[max(0, _i - 2):_i + 3]):
+            return False
     joined = " " + " ".join(tokens) + " "
     if any(phrase in joined for phrase in (
             " no invalidation ", " not applicable ",
@@ -514,6 +526,8 @@ class DeskProposal:
     def risk_distance(self) -> float:
         """The trade's R unit: |entry - stop| (0.0 unreadable —
         junk/huge geometry never overflows a caller)."""
+        if type(self) is not DeskProposal:
+            return _snapshot_proposal(self).risk_distance
         entry, stop = _geo_pos(self.entry), _geo_pos(self.stop)
         if entry is None or stop is None:
             return 0.0
@@ -554,6 +568,8 @@ class DeskProposal:
         0.0 when degenerate: non-finite geometry, direction
         not +/-1, stop/TP1 on the wrong side — a corrupt
         read must never price as a clean trade)."""
+        if type(self) is not DeskProposal:
+            return _snapshot_proposal(self).tp1_r()
         if self.tp1 is None:
             return None
         if _fin(self.direction) not in (1.0, -1.0) or not all(
@@ -578,6 +594,8 @@ class DeskProposal:
         plans past it (owner live 2026-12-14: desk proposed,
         order path refused, neither shared the other's
         geometry)."""
+        if type(self) is not DeskProposal:
+            return _snapshot_proposal(self).planned_r()
         if _geo_pos(self.entry) is None \
                 or _geo_pos(self.stop) is None:
             return 0.0
@@ -600,6 +618,8 @@ class DeskProposal:
         Non-finite geometry compared False against every floor, so
         a NaN proposal classified LOW and proposed (desk lane
         2026-12-12) — degeneracy is a HARD rejection, recorded."""
+        if type(self) is not DeskProposal:
+            return _snapshot_proposal(self).degenerate_reason()
         if _identity(self.playbook) is None:
             return "playbook identity is not a bounded name"
         if _fin(self.direction) not in (1.0, -1.0):
@@ -737,7 +757,52 @@ def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
     def _flag(v):
         return v if type(v) is bool else "unreadable"
 
-    pieces = proposal.confluence_pieces
+    _unstable = object()
+
+    def _stable(name):
+        """Read a field twice: a property answering None then
+        a wrong-side price (web6c TOCTOU) is unstable evidence,
+        never whichever read the snapshot happened to take."""
+        a = getattr(proposal, name)
+        b = getattr(proposal, name)
+        if a is b:
+            return a
+        if isinstance(a, str) and isinstance(b, str):
+            return a if str.__str__(a) == str.__str__(b) \
+                else _unstable
+        if isinstance(a, (list, tuple)) \
+                and isinstance(b, (list, tuple)):
+            try:
+                ai = [a[i] for i in range(len(a))] \
+                    if type(a) in (list, tuple) else None
+                bi = [b[i] for i in range(len(b))] \
+                    if type(b) in (list, tuple) else None
+            except Exception:  # noqa: BLE001
+                return _unstable
+            return a if ai is not None and ai == bi else _unstable
+        fa, fb = _fin(a), _fin(b)
+        if fa is not None and fb is not None:
+            return a if fa == fb else _unstable
+        if type(a) is float and type(b) is float \
+                and math.isnan(a) and math.isnan(b):
+            return a
+        return a if type(a) is type(b) and a == b else _unstable
+
+    _names = (
+        "playbook", "direction", "entry", "stop", "tp1", "tp2",
+        "tp3", "score", "asym_score", "htf_agrees",
+        "is_first_test", "opposing_zone", "attainable_r",
+        "in_killzone", "consecutive_losses", "open_positions",
+        "invalidation", "invalidation_level", "session",
+        "regime", "confluence_pieces", "lower_tf_confirmed",
+        "lower_tf_measured", "first_touch_declared", "spread")
+    # Exact type: plain instance attributes, no property can
+    # answer differently on a second read — single read keeps
+    # the 20k-evaluate flood path at base cost (web6c).
+    _f = {name: (getattr(proposal, name)
+                 if type(proposal) is DeskProposal
+                 else _stable(name)) for name in _names}
+    pieces = _f["confluence_pieces"]
     if isinstance(pieces, list):
         raw = [list.__getitem__(pieces, i)
                for i in range(min(list.__len__(pieces), 257))]
@@ -751,32 +816,32 @@ def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
     if isinstance(raw, list):
         raw = [_text(x) if isinstance(x, str) else x for x in raw]
     return DeskProposal(
-        playbook=_text(proposal.playbook),
-        direction=_int(proposal.direction),
-        entry=_num(proposal.entry), stop=_num(proposal.stop),
-        tp1=None if proposal.tp1 is None else _num(proposal.tp1),
-        tp2=None if proposal.tp2 is None else _num(proposal.tp2),
-        tp3=None if proposal.tp3 is None else _num(proposal.tp3),
-        score=_num(proposal.score),
-        asym_score=(None if proposal.asym_score is None
-                    else _num(proposal.asym_score)),
-        htf_agrees=_flag(proposal.htf_agrees),
-        is_first_test=_flag(proposal.is_first_test),
-        opposing_zone=_text(proposal.opposing_zone),
-        attainable_r=(None if proposal.attainable_r is None
-                      else _num(proposal.attainable_r)),
-        in_killzone=_flag(proposal.in_killzone),
-        consecutive_losses=_int(proposal.consecutive_losses),
-        open_positions=_int(proposal.open_positions),
-        invalidation=_text(proposal.invalidation),
-        invalidation_level=_num(proposal.invalidation_level),
-        session=_text(proposal.session),
-        regime=_text(proposal.regime),
+        playbook=_text(_f["playbook"]),
+        direction=_int(_f["direction"]),
+        entry=_num(_f["entry"]), stop=_num(_f["stop"]),
+        tp1=None if _f["tp1"] is None else _num(_f["tp1"]),
+        tp2=None if _f["tp2"] is None else _num(_f["tp2"]),
+        tp3=None if _f["tp3"] is None else _num(_f["tp3"]),
+        score=_num(_f["score"]),
+        asym_score=(None if _f["asym_score"] is None
+                    else _num(_f["asym_score"])),
+        htf_agrees=_flag(_f["htf_agrees"]),
+        is_first_test=_flag(_f["is_first_test"]),
+        opposing_zone=_text(_f["opposing_zone"]),
+        attainable_r=(None if _f["attainable_r"] is None
+                      else _num(_f["attainable_r"])),
+        in_killzone=_flag(_f["in_killzone"]),
+        consecutive_losses=_int(_f["consecutive_losses"]),
+        open_positions=_int(_f["open_positions"]),
+        invalidation=_text(_f["invalidation"]),
+        invalidation_level=_num(_f["invalidation_level"]),
+        session=_text(_f["session"]),
+        regime=_text(_f["regime"]),
         confluence_pieces=raw,
-        lower_tf_confirmed=_flag(proposal.lower_tf_confirmed),
-        lower_tf_measured=_flag(proposal.lower_tf_measured),
-        first_touch_declared=_flag(proposal.first_touch_declared),
-        spread=_num(proposal.spread))
+        lower_tf_confirmed=_flag(_f["lower_tf_confirmed"]),
+        lower_tf_measured=_flag(_f["lower_tf_measured"]),
+        first_touch_declared=_flag(_f["first_touch_declared"]),
+        spread=_num(_f["spread"]))
 
 
 @dataclass
@@ -812,8 +877,21 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
     # Canonical zone: padding/NULs/zero-width/fullwidth/
     # spacing never demote RED to "unknown" MEDIUM
     # ("RED\u200b", "ＲＥＤ", "R E D", "RED." all did — intel5c).
-    _zone = _canon_label(proposal.opposing_zone).translate(
-        _LEET).upper()
+    # Qualified spellings ("RED zone", "zone: RED",
+    # "RED/YELLOW", "opposing-red") demoted RED to
+    # opposing_unknown MEDIUM (web6c): the worst zone word
+    # present is the zone.
+    _zone_words = {
+        _canon_label(tok).translate(_LEET).upper()
+        for tok in re.findall(
+            r"[^\s/\\|,:;()\[\]{}<>_-]+",
+            proposal.opposing_zone
+            if isinstance(proposal.opposing_zone, str) else "")}
+    _zone_words.add(_canon_label(
+        proposal.opposing_zone).translate(_LEET).upper())
+    _zone = ("RED" if "RED" in _zone_words else
+             "YELLOW" if "YELLOW" in _zone_words else
+             "GREEN" if "GREEN" in _zone_words else "")
     if _zone == "RED":
         high.append("opposing_red")
     _att = _fin(proposal.attainable_r)
@@ -958,6 +1036,15 @@ class MissedReview:
     reason: str
 
 
+_LEDGER_KNOWN_KEYS = frozenset({
+    "type", "entry_id", "outcome_id", "ts", "playbook",
+    "session", "direction", "entry", "stop", "tp1",
+    "geometry_unreadable", "decision", "reason",
+    "risk_class", "r", "result", "verdict"})
+_LEDGER_KNOWN_CANON = frozenset(
+    _canon_label(k) for k in _LEDGER_KNOWN_KEYS)
+
+
 def _no_dup_keys(pairs):
     """JSON object with duplicate keys is forged evidence:
     last-wins parsing turned REJECT...PROPOSE into coverage
@@ -1020,13 +1107,24 @@ class OpportunityLedger:
             except OSError as exc:
                 raise ValueError(
                     "desk ledger path unusable") from exc
-            if st is not None and not stat.S_ISREG(st.st_mode):
+            if st is not None and (not stat.S_ISREG(st.st_mode)
+                                   or st.st_nlink != 1):
                 # Directory/FIFO/device/symlink at the journal
                 # path: a FIFO blocked _restore forever, a
                 # symlink appended into its target, /dev/null
-                # swallowed every record (web5c).
+                # swallowed every record (web5c).  A HARDLINK
+                # is the same write-through under a regular
+                # name: appends landed in the victim inode
+                # (web6c).
                 raise ValueError(
                     "desk ledger path is not a regular file")
+            # A symlinked ancestor redirects the journal just
+            # as a symlinked file does (web6c; desk_bundle
+            # already refuses this shape).
+            if any(part.is_symlink()
+                   for part in self._path.parents):
+                raise ValueError(
+                    "desk ledger path is under a symlink")
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -1040,9 +1138,12 @@ class OpportunityLedger:
             return
         try:
             st = self._path.lstat()
-            if not stat.S_ISREG(st.st_mode):
-                # Swapped for a symlink/FIFO after construction:
-                # never write through it (web5c).
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 \
+                    or any(part.is_symlink()
+                           for part in self._path.parents):
+                # Swapped for a symlink/FIFO/hardlink (or a
+                # symlinked ancestor) after construction:
+                # never write through it (web5c/web6c).
                 self.write_failures += 1
                 return
         except FileNotFoundError:
@@ -1072,7 +1173,8 @@ class OpportunityLedger:
         except OSError:
             self.restore_bad_lines += 1
             return
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        _fst = os.fstat(fd)
+        if not stat.S_ISREG(_fst.st_mode) or _fst.st_nlink != 1:
             os.close(fd)
             self.restore_bad_lines += 1
             return
@@ -1117,6 +1219,16 @@ class OpportunityLedger:
                     self.restore_bad_lines += 1
                     continue
                 if not isinstance(rec, dict):
+                    self.restore_bad_lines += 1
+                    continue
+                # Respelled twin keys ("decision\u200b" beside
+                # decision) are a second contradictory read of
+                # the record (web6c).
+                if any(isinstance(k, str)
+                       and k not in _LEDGER_KNOWN_KEYS
+                       and _canon_label(k)
+                       in _LEDGER_KNOWN_CANON
+                       for k in rec):
                     self.restore_bad_lines += 1
                     continue
                 kind = rec.get("type")
@@ -1171,6 +1283,12 @@ class OpportunityLedger:
             eid = rec.get("entry_id", "")
             if not isinstance(eid, str) or len(eid) > _LABEL_MAX:
                 raise ValueError("unreadable entry id")
+            if rec.get("geometry_unreadable") is True \
+                    and decision == "PROPOSE":
+                # The desk never proposes a degenerate
+                # proposal: a PROPOSE line with unreadable
+                # geometry is forged coverage (web6c).
+                raise ValueError("propose with unreadable geometry")
             if rec.get("geometry_unreadable") is True:
                 # Our own record of a degenerate proposal: the
                 # decision counts, the geometry stays absent.
@@ -1180,10 +1298,10 @@ class OpportunityLedger:
                     session=_session(rec.get("session")))
             else:
                 direction = _fin(rec.get("direction"))
-                entry_px = _pos(rec.get("entry"))
-                stop_px = _pos(rec.get("stop"))
+                entry_px = _geo_pos(rec.get("entry"))
+                stop_px = _geo_pos(rec.get("stop"))
                 tp1_px = (None if rec.get("tp1") is None
-                          else _pos(rec.get("tp1")))
+                          else _geo_pos(rec.get("tp1")))
                 if direction not in (1.0, -1.0) or entry_px is None \
                         or stop_px is None or (
                         rec.get("tp1") is not None and tp1_px is None):
@@ -1197,6 +1315,12 @@ class OpportunityLedger:
                     direction=int(direction),
                     entry=entry_px, stop=stop_px, tp1=tp1_px,
                     session=_session(rec.get("session")))
+                if proposal.degenerate_reason():
+                    # Implausible/sub-tick/envelope geometry
+                    # the desk would have rejected is not
+                    # restored coverage (web6c: stop 100 under
+                    # a 4300 long counted PROPOSE).
+                    raise ValueError("degenerate restored geometry")
                 if tp1_px is not None and proposal.tp1_r() <= 0:
                     raise ValueError("unreadable restored payoff")
             ts = _fin(rec.get("ts"))
@@ -1330,17 +1454,24 @@ class OpportunityLedger:
                 stop=0.0, tp1=None)
         else:
             proposal = _snapshot_proposal(proposal)
+        _degenerate = proposal.degenerate_reason()
+        if decision == "PROPOSE" and (
+                _degenerate
+                or not _invalidation_rule_ok(
+                    proposal.invalidation)):
+            # A degenerate / rule-less proposal can never be
+            # recorded as proposed coverage (web6c: direct
+            # record() minted participation 1.0 from junk).
+            decision = "REJECT"
+            reason = _label(
+                reason + " [degenerate proposal cannot propose]",
+                default="")
         direction = _fin(proposal.direction)
-        entry_px, stop_px = _pos(proposal.entry), _pos(proposal.stop)
-        tp1_px = None if proposal.tp1 is None else _pos(proposal.tp1)
-        geometry_ok = (
-            direction in (1.0, -1.0) and entry_px is not None
-            and stop_px is not None
-            and (proposal.tp1 is None or tp1_px is not None)
-            and (entry_px - stop_px) * direction > 0
-            and (tp1_px is None
-                 or (tp1_px - entry_px) * direction > 0)
-            and (tp1_px is None or proposal.tp1_r() > 0))
+        entry_px = _geo_pos(proposal.entry)
+        stop_px = _geo_pos(proposal.stop)
+        tp1_px = None if proposal.tp1 is None \
+            else _geo_pos(proposal.tp1)
+        geometry_ok = not _degenerate
         persisted = {
             "playbook": _label(_identity(proposal.playbook)),
             "session": _session(proposal.session)}
@@ -1439,8 +1570,10 @@ class OpportunityLedger:
             f = _fin(v)
             return int(f) if f is not None and f == int(f) \
                 and 0 <= f <= 10 ** 9 else 0
+        # Stored items, never a lying dict subclass's claimed
+        # items() (web6c: PROPOSE 99 over one stored REJECT).
         counts = {k: _big_count(v)
-                  for k, v in self._decision_counts.items()
+                  for k, v in dict.items(self._decision_counts)
                   if k in _DECISIONS} \
             if isinstance(self._decision_counts, dict) else {}
         evaluated = sum(counts.values())
@@ -1464,17 +1597,19 @@ class OpportunityLedger:
                          0.0 if agg_ok else None),
             "closed": closed,
             "by_risk_class": _agg_split(
-                self._outcome_agg["risk_class"]),
+                dict.get(self._outcome_agg, "risk_class", {})
+                if isinstance(self._outcome_agg, dict) else {}),
             "by_playbook": _agg_split(
-                self._outcome_agg["playbook"]),
+                dict.get(self._outcome_agg, "playbook", {})
+                if isinstance(self._outcome_agg, dict) else {}),
             "unknown_outcomes": _big_count(self._unknown_outcomes),
             "dropped_unreviewed": _big_count(
                 self._dropped_unreviewed),
             "missed": _big_count(
-                self._verdict_counts.get("MISSED")
+                dict.get(self._verdict_counts, "MISSED")
                 if isinstance(self._verdict_counts, dict) else None),
             "justified": _big_count(
-                self._verdict_counts.get("JUSTIFIED")
+                dict.get(self._verdict_counts, "JUSTIFIED")
                 if isinstance(self._verdict_counts, dict) else None),
         }
 
@@ -1751,11 +1886,15 @@ def _agg_split(agg: dict) -> dict:
     # ONE aggregate: merging, never overwriting (intel5c:
     # the padded copy silently replaced the real row).
     merged: dict[str, list] = {}
-    for name in sorted(agg, key=lambda n: _label(n)):
-        row = agg[name]
+    for name, row in sorted(
+            dict.items(agg), key=lambda kv: _label(kv[0])):
         closed = sum_r = wins = None
-        if isinstance(row, (list, tuple)) and len(row) == 3:
-            closed, sum_r, wins = row
+        if isinstance(row, list) and list.__len__(row) == 3:
+            closed, sum_r, wins = (
+                list.__getitem__(row, i) for i in range(3))
+        elif isinstance(row, tuple) and tuple.__len__(row) == 3:
+            closed, sum_r, wins = (
+                tuple.__getitem__(row, i) for i in range(3))
         key = _canon_label(_label(name)) or _label(name)
         display = key.upper() if key in (
             "low", "medium", "high") else (
@@ -2032,9 +2171,32 @@ class ConsolidatedDesk:
         # of correlated downside earners stacked one thesis —
         # and a newcomer worse than a later active was never
         # checked against it).
-        if not isinstance(self._active, dict) or any(
-                type(a) is not DeskProposal
-                for a in dict.values(self._active)):
+        # Identity-key validation, cached per (key, proposal
+        # object, playbook): canon-labelling every active on
+        # every evaluate made the 20k flood quadratic-feeling
+        # (web6c); a swapped proposal is a new object and
+        # revalidates.
+        _validated = getattr(self, "_active_validated", None)
+        if not isinstance(_validated, set):
+            _validated = self._active_validated = set()
+        if len(_validated) > 8192:
+            _validated.clear()
+        _active_bad = not isinstance(self._active, dict)
+        if not _active_bad:
+            for _n, _a in dict.items(self._active):
+                if type(_a) is not DeskProposal \
+                        or type(_n) is not str:
+                    _active_bad = True
+                    break
+                _vk = (_n, id(_a), _a.playbook
+                       if type(_a.playbook) is str else None)
+                if _vk in _validated:
+                    continue
+                if _n != _identity_key(_a.playbook):
+                    _active_bad = True
+                    break
+                _validated.add(_vk)
+        if _active_bad:
             # Mutated/corrupt active set: conflict accounting
             # is unprovable — hold, never crash or stack past
             # a ghost (web5c).
@@ -2102,7 +2264,10 @@ class ConsolidatedDesk:
         # also active, so no double count.  Checked after
         # conflict resolution so a better newcomer superseding
         # an active is not cap-rejected for the slot it frees.
-        _active_n = len([n for n in self._active
+        # Stored keys: a lying dict __iter__/__len__ claimed
+        # an empty active set and a fourth thesis stacked
+        # past the cap (web6c).
+        _active_n = len([n for n, _a in dict.items(self._active)
                          if n != _key]) - len(_supersede)
         if max(proposal.open_positions, _active_n) >= MAX_POSITIONS:
             decision = DeskDecision(
@@ -2126,11 +2291,12 @@ class ConsolidatedDesk:
         for _old in _supersede:
             # Better newcomer wins the level: superseded actives
             # leave the active set (their ledger entries stand).
-            self._active.pop(_old, None)
+            dict.pop(self._active, _old, None)
         # Proposed: record it active for future conflict checks
         # (its own copy — mutating the decision's proposal must
         # not move the active entry out of conflict/cap range).
-        self._active[_key] = _snapshot_proposal(proposal)
+        dict.__setitem__(
+            self._active, _key, _snapshot_proposal(proposal))
         return decision
 
     @_locked
@@ -2139,8 +2305,8 @@ class ConsolidatedDesk:
         the active set so later proposals are not conflicted
         against a dead trade."""
         key = _identity_key(playbook)
-        if key is not None:
-            self._active.pop(key, None)
+        if key is not None and isinstance(self._active, dict):
+            dict.pop(self._active, key, None)
 
 
 def _risk_rank(risk_class: str) -> int:
@@ -2280,6 +2446,10 @@ class TradeLifecycle:
             raise ValueError(
                 f"lifecycle: cannot go {self.state} -> {nxt} "
                 f"(allowed: {allowed})")
+        if type(self.notifications) is not list:
+            # Mutated notification log: reset, never crash
+            # the advance and lose the close (web6c).
+            self.notifications = []
         self.state = nxt
         if nxt in ("CONFIRMED", "ACTIVATED", "TP1",
                    "BREAKEVEN", "TP2"):
@@ -2467,34 +2637,45 @@ class SetupLifecycle:
         self._sweep_low: float | None = None
         self._sweep_high: float | None = None
         self._booked: dict | None = None
+        # Pinned geometry (web6c): mutating the public
+        # entry/target after construction manufactured a
+        # target outcome on a bar that never reached the
+        # real target.  Every judgement reads the pin.
+        self._pin = (self.direction, self.entry,
+                     self.invalidation, self.broker_stop,
+                     self.target, self.atr, self._atr_corrupt,
+                     self.setup_id, self.playbook)
 
     # ---------------------------------------------------------- helpers
     def _through_invalidation(self, price: float) -> bool:
-        if self.direction == 1:
-            return price < self.invalidation
-        return price > self.invalidation
+        direction, _e, invalidation = self._pin[:3]
+        if direction == 1:
+            return price < invalidation
+        return price > invalidation
 
     def _past_invalidation(self, bar: dict) -> bool:
-        if self.direction == 1:
-            return float(bar["low"]) < self.invalidation
-        return float(bar["high"]) > self.invalidation
+        direction, _e, invalidation = self._pin[:3]
+        if direction == 1:
+            return float(bar["low"]) < invalidation
+        return float(bar["high"]) > invalidation
 
     def _reclaimed(self, bar: dict) -> bool:
-        if self.direction == 1:
-            return float(bar["close"]) >= self.invalidation
-        return float(bar["close"]) <= self.invalidation
+        direction, _e, invalidation = self._pin[:3]
+        if direction == 1:
+            return float(bar["close"]) >= invalidation
+        return float(bar["close"]) <= invalidation
 
     def _track_sweep(self, bar: dict) -> None:
         """Record the deepest sweep past invalidation (for the
         reclaim candidate's stop).  Runs even after INVALIDATED."""
-        if self.direction == 1:
+        if self._pin[0] == 1:
             low = float(bar["low"])
-            if low < self.invalidation:
+            if low < self._pin[2]:
                 self._sweep_low = (low if self._sweep_low is None
                                    else min(self._sweep_low, low))
         else:
             high = float(bar["high"])
-            if high > self.invalidation:
+            if high > self._pin[2]:
                 self._sweep_high = (high if self._sweep_high is None
                                     else max(self._sweep_high, high))
 
@@ -2568,52 +2749,54 @@ class SetupLifecycle:
         """
         if self.state != "INVALIDATED":
             return None
-        if getattr(self, "_atr_corrupt", False):
+        (direction, _entry0, invalidation, _stop0, target,
+         atr, _corrupt, setup_id, playbook) = self._pin
+        if self._pin[6]:
             return None
         bar = _parsed_bar(bar)
         if bar is None or not self._reclaimed(bar):
             return None
-        if self.direction == 1:
+        if direction == 1:
             entry = float(bar["close"])
             sweep = (self._sweep_low if self._sweep_low is not None
                      else float(bar["low"]))
-            if sweep >= self.invalidation:
+            if sweep >= invalidation:
                 # No bar ever swept past invalidation (e.g.
                 # constructed INVALIDATED): there is no
                 # sweep+reclaim candidate to manufacture.
                 return None
-            buffer = 0.30 * self.atr if self.atr > 0 else 1.0
+            buffer = 0.30 * atr if atr > 0 else 1.0
             stop = sweep - buffer
         else:
             entry = float(bar["close"])
             sweep = (self._sweep_high if self._sweep_high is not None
                      else float(bar["high"]))
-            if sweep <= self.invalidation:
+            if sweep <= invalidation:
                 return None
-            buffer = 0.30 * self.atr if self.atr > 0 else 1.0
+            buffer = 0.30 * atr if atr > 0 else 1.0
             stop = sweep + buffer
         if _pos(stop) is None or \
-                (entry - stop) * self.direction <= 0:
+                (entry - stop) * direction <= 0:
             return None
         # The reclaim entry must still have the target AHEAD:
         # a reclaim close at/past the old target manufactured
         # a candidate whose payoff was already behind it.
-        risk = (entry - stop) * self.direction
+        risk = (entry - stop) * direction
         if risk < entry * _STOP_REL_MIN:
             return None  # sub-tick reclaim stop: degenerate R
-        payoff = (self.target - entry) * self.direction / risk
+        payoff = (target - entry) * direction / risk
         if payoff <= 0 or not math.isfinite(payoff) \
                 or payoff > _R_MAX:
             return None
         return {
-            "setup_id": f"{self.setup_id}-reclaim",
+            "setup_id": f"{setup_id}-reclaim",
             "kind": "sweep_reclaim",
-            "playbook": self.playbook,
-            "direction": self.direction,
+            "playbook": playbook,
+            "direction": direction,
             "entry": entry,
             "stop": stop,
-            "invalidation": self.invalidation,
-            "target": self.target,
+            "invalidation": invalidation,
+            "target": target,
             "sweep_extreme": sweep,
         }
 
@@ -2636,7 +2819,9 @@ class SetupLifecycle:
                 _fin(dict.get(self._booked, "r")) is not None:
             return {"reason": dict.get(self._booked, "reason"),
                     "r": _fin(dict.get(self._booked, "r"))}
-        risk = (self.entry - self.broker_stop) * self.direction
+        (direction, entry, invalidation, broker_stop,
+         target) = self._pin[:5]
+        risk = (entry - broker_stop) * direction
         if not math.isfinite(risk) or risk <= 0:
             return {"reason": "open", "r": 0.0}
         if isinstance(bars, list):
@@ -2658,34 +2843,34 @@ class SetupLifecycle:
             low = float(bar["low"])
             high = float(bar["high"])
             close = float(bar["close"])
-            if self.direction == 1:
-                if low <= self.broker_stop:
+            if direction == 1:
+                if low <= broker_stop:
                     self._booked = {"reason": "stop", "r": -1.0}
                     return dict(self._booked)
-                if close < self.invalidation:
-                    r = (close - self.entry) / risk
+                if close < invalidation:
+                    r = (close - entry) / risk
                     if not math.isfinite(r) or abs(r) > _R_MAX:
                         return {"reason": "open", "r": 0.0}
                     self._booked = {"reason": "invalidation", "r": r}
                     return dict(self._booked)
-                if high >= self.target:
-                    r = (self.target - self.entry) / risk
+                if high >= target:
+                    r = (target - entry) / risk
                     if not math.isfinite(r) or abs(r) > _R_MAX:
                         return {"reason": "open", "r": 0.0}
                     self._booked = {"reason": "target", "r": r}
                     return dict(self._booked)
             else:
-                if high >= self.broker_stop:
+                if high >= broker_stop:
                     self._booked = {"reason": "stop", "r": -1.0}
                     return dict(self._booked)
-                if close > self.invalidation:
-                    r = (self.entry - close) / risk
+                if close > invalidation:
+                    r = (entry - close) / risk
                     if not math.isfinite(r) or abs(r) > _R_MAX:
                         return {"reason": "open", "r": 0.0}
                     self._booked = {"reason": "invalidation", "r": r}
                     return dict(self._booked)
-                if low <= self.target:
-                    r = (self.entry - self.target) / risk
+                if low <= target:
+                    r = (entry - target) / risk
                     if not math.isfinite(r) or abs(r) > _R_MAX:
                         return {"reason": "open", "r": 0.0}
                     self._booked = {"reason": "target", "r": r}

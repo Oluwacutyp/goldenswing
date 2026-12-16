@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 from datetime import date
 from itertools import islice
 
@@ -133,6 +134,15 @@ def _label(value):
     label = " ".join(str.__str__(value).split())[:128]
     if not label or any(c in label for c in "/\\=:") \
             or not all(c.isprintable() for c in label):
+        return None
+    # A secret named in words ("token <value>", "Bearer <value>")
+    # or a lone opaque token is disclosure, not a split name —
+    # the "=" spelling was already refused (web6b).
+    if re.search(r"(?i)\b(token|password|passwd|secret|bearer|"
+                 r"api[ _-]?key|credential|cookie|authorization|"
+                 r"private[ _-]?key)\b\s+\S", label) \
+            or any(len(tok) >= 32 and tok.isalnum()
+                   for tok in label.split()):
         return None
     return label
 
@@ -264,6 +274,23 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             and justified is not None \
             and missed + justified > evaluated:
         contradictions.append("missed + justified exceeds evaluated")
+    # Decision subsets of evaluated (web6b): proposed/rejected/
+    # absorbed/held partition evaluated with CONFLICT_LOST the
+    # unreported remainder, so any readable subset sum beyond
+    # evaluated cannot be true; missed/justified review only
+    # the non-proposed decisions.
+    _decisions = [proposed] + [
+        _count_or_none(stats.get(k))
+        for k in ("rejected", "absorbed", "held")]
+    if evaluated is not None and sum(
+            d for d in _decisions if d is not None) > evaluated:
+        contradictions.append(
+            "decision counts exceed evaluated")
+    if evaluated is not None and proposed is not None and sum(
+            v for v in (missed, justified)
+            if v is not None) > evaluated - proposed:
+        contradictions.append(
+            "missed + justified exceeds non-proposed decisions")
     if evaluated and proposed is not None and part is not None \
             and abs(part - proposed / evaluated) > 0.01:
         contradictions.append(
@@ -282,6 +309,12 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
         contradictions.append(
             "participation without its counts")
     win_rate = _rate(stats.get("win_rate"))
+    if win_rate not in (None, 0.0) and not closed:
+        # A win rate with no (or unknown) closes is fabricated:
+        # the ledger's honest no-close value is 0.0 (web6b).
+        contradictions.append(
+            "win rate with no closed trades")
+        win_rate = None
     if win_rate is not None and closed and abs(
             win_rate * closed - round(win_rate * closed)) > 0.02 + closed * 0.0005:
         contradictions.append(
@@ -414,6 +447,10 @@ def render_desk_web(stats: dict, *, day: str = "") -> str:
             _e = _expectancy(_v.get("expectancy"))
             _w = _rate(_v.get("win_rate"))
             _c = _count_or_none(_v.get("closed"))
+            if not _c:
+                # No closes in this split: its expectancy/win
+                # rate are fabricated, never payload fact.
+                _e = _w = None
             if _w is not None and _c and abs(
                     _w * _c - round(_w * _c)) > 0.02 + _c * 0.0005:
                 _w = None

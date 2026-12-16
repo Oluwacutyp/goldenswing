@@ -174,9 +174,16 @@ def _fin(value):
 
 
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(bot_token|api_key|apikey|password|secret|token)"
-    r"(\s*[:=]\s*)\S+")
+    r"(?i)\b(bot_token|api[-_]?key|apikey|access_token|"
+    r"auth_token|password|passwd|pwd|secret|token)"
+    r"(\s*(?:[:=]|\bis\b)\s*|\s+)\S+")
 _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
+# Shapes beyond key=value (web6c): "password hunter2",
+# "passwd=...", "api-key: ...", a Bearer credential, and
+# URL userinfo all rode the error detail verbatim.
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_URL_CRED_RE = re.compile(r"(://)[^/@\s:]+:[^/@\s]+@")
+_AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 
 
 def _safe_detail(exc) -> str:
@@ -188,7 +195,10 @@ def _safe_detail(exc) -> str:
     except Exception:  # noqa: BLE001 — hostile __str__
         detail = ""
     detail = " ".join(detail.split())[:200]
+    detail = _URL_CRED_RE.sub(r"\1<redacted>@", detail)
+    detail = _BEARER_RE.sub("Bearer <redacted>", detail)
     detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
+    detail = _AWS_KEY_RE.sub("<redacted>", detail)
     return _SECRET_KV_RE.sub(r"\1\2<redacted>", detail)
 
 
@@ -474,7 +484,15 @@ def candles_to_frame(candles: Sequence[CandleLike],
                 DIVERGENT_DUPLICATE_FLOOR,
                 DIVERGENT_DUPLICATE_FRACTION
                 * abs(anchor_rec["close"]))
-               for c in ("open", "high", "low", "close")):
+               for c in ("open", "high", "low", "close")) \
+                or any(
+                    max(r[c], anchor_rec[c])
+                    > 1000 * min(r[c], anchor_rec[c]) + 10000
+                    for c in ("volume", "real_volume",
+                              "spread")):
+            # Same OHLC, volume 10 -> 1e9 / spread 20 ->
+            # 999999 on one stamp is a spliced print, not a
+            # re-sent forming bar (web6c).
             divergent_ts.add(r["time"])
             continue
         deduped[-1] = r
@@ -751,6 +769,24 @@ class WebTerminalFeed:
                             DIVERGENT_DUPLICATE_FLOOR,
                             DIVERGENT_DUPLICATE_FRACTION * abs(anchor)):
                         return
+                    # Same bid, ask jumping 4300.2 -> 4400 on
+                    # one stamp served a 100-wide spread as
+                    # the quote (web6c); volume likewise.
+                    _last = self._last_tick or {}
+                    _last_ask = _fin(dict.get(_last, "ask"))
+                    if _last_ask is not None and abs(
+                            parsed["ask"] - _last_ask) > max(
+                            DIVERGENT_DUPLICATE_FLOOR,
+                            DIVERGENT_DUPLICATE_FRACTION
+                            * abs(parsed["bid"])):
+                        return
+                    for _vk in ("tick_volume", "real_volume"):
+                        _lv = _fin(dict.get(_last, _vk))
+                        if _lv is not None and max(
+                                parsed[_vk], _lv) > \
+                                1000 * min(parsed[_vk], _lv) \
+                                + 10000:
+                            return
                 else:
                     self._anchor_bid = parsed["bid"]
             else:
@@ -826,12 +862,24 @@ class WebTerminalFeed:
         # Comparing aware to naive raised TypeError, and NaT /
         # ancient windows minted garbage wire timestamps.
         def _utc(value):
-            if not isinstance(value, datetime) \
-                    or value != value:  # noqa: PLR0124 — NaT
+            if not isinstance(value, datetime):
                 return None
             try:
-                return (value if value.tzinfo is not None else
-                        value.replace(tzinfo=timezone.utc)
+                # Exact rebuild from stored fields (web6c): a
+                # datetime subclass whose astimezone returns
+                # junk crashed the window comparison; NaT
+                # fields raise here and read absent.
+                exact = datetime(
+                    datetime.year.__get__(value),
+                    datetime.month.__get__(value),
+                    datetime.day.__get__(value),
+                    datetime.hour.__get__(value),
+                    datetime.minute.__get__(value),
+                    datetime.second.__get__(value),
+                    datetime.microsecond.__get__(value),
+                    tzinfo=datetime.tzinfo.__get__(value))
+                return (exact if exact.tzinfo is not None else
+                        exact.replace(tzinfo=timezone.utc)
                         ).astimezone(timezone.utc)
             except Exception:  # noqa: BLE001 — degenerate window
                 return None

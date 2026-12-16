@@ -47,6 +47,7 @@ says otherwise.
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass
 
 import pandas as pd
@@ -178,9 +179,45 @@ def _pos(v) -> float | None:
         and _PRICE_MIN <= f <= _PRICE_MAX else None
 
 
+def _canon_key(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    text = unicodedata.normalize("NFKC", str.__str__(key))
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch)
+                   not in ("Cf", "Mn", "Me"))
+    return text.casefold()
+
+
+def _has_twin(mapping, known) -> bool:
+    """A respelled twin key ("bias\u200b" beside bias, web6c)
+    is a second contradictory read of the same field: the
+    mapping is absent evidence, never the exact-key claim."""
+    if not isinstance(mapping, dict):
+        return False
+    canon_known = {_canon_key(k): k for k in known}
+    for key in dict.keys(mapping):
+        canon = _canon_key(key)
+        if canon in canon_known and key != canon_known[canon]:
+            return True
+    return False
+
+
+_SUB_KEYS = {
+    "volatility": ("atr",),
+    "phase": ("range_high", "range_low"),
+    "swings": ("confirmed_low", "confirmed_high"),
+    "momentum": ("velocity_atr",),
+    "last_structure_event": ("kind", "direction"),
+}
+
+
 def _sub(state: dict | None, key: str) -> dict:
     v = _dget(state, key)
-    return v if isinstance(v, dict) else {}
+    if not isinstance(v, dict) \
+            or _has_twin(v, _SUB_KEYS.get(key, ())):
+        return {}
+    return v
 
 
 # ------------------------------------------------------------ frames / levels
@@ -432,10 +469,15 @@ class DeskEvaluation:
 
 # ------------------------------------------------------------ state readers
 def _per_tf(situation: dict | None) -> dict:
-    if not isinstance(situation, dict):
+    if not isinstance(situation, dict) \
+            or _has_twin(situation, ("per_tf",)):
         return {}
     per_tf = _dget(situation, "per_tf")
-    return per_tf if isinstance(per_tf, dict) else {}
+    if not isinstance(per_tf, dict) or _has_twin(per_tf, (
+            "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4",
+            "D1", "W1", "MN1")):
+        return {}
+    return per_tf
 
 
 #: Explicit freshness caps by timeframe: a six-day-old M5
@@ -457,7 +499,10 @@ def _state_usable(state, tf: str | None = None) -> bool:
     (judge5b/intel6c).  Absent fields stay absent — older
     fixtures and producers without the fields are not gated
     on them."""
-    if not isinstance(state, dict):
+    if not isinstance(state, dict) or _has_twin(state, (
+            "bias", "readiness", "freshness_s", "volatility",
+            "phase", "swings", "last_structure_event",
+            "momentum", "last_close", "regime_confidence")):
         return False
     if dict.__contains__(state, "readiness") \
             and _exact_str(_dget(state, "readiness")) != "ready":
@@ -509,7 +554,11 @@ def _range_pos(state: dict | None, price: float) -> float | None:
         return None
     loc = (px - low) / (high - low)
     # A denormal range fabricated loc=inf, rendered as fact.
-    return loc if math.isfinite(loc) and abs(loc) <= 1e6 else None
+    # Price more than a full range beyond the measured range
+    # is contradictory evidence, not "not extended" (web6c:
+    # a short at 9000 planned off a 4200-4400 H1 range).
+    return loc if math.isfinite(loc) and -1.0 <= loc <= 2.0 \
+        else None
 
 
 def _swing_price(state: dict | None, side: str) -> float | None:
@@ -520,7 +569,8 @@ def _swing_price(state: dict | None, side: str) -> float | None:
     swings = _sub(state, "swings")
     key = "confirmed_low" if side == "long" else "confirmed_high"
     swing = _dget(swings, key)
-    if not isinstance(swing, dict):
+    if not isinstance(swing, dict) \
+            or _has_twin(swing, ("price",)):
         return None
     return _pos(_dget(swing, "price"))
 
@@ -826,6 +876,8 @@ def _h2_state(situation: dict | None, frames: dict,
     state = _tf_state(situation, "H2")
     if state is not None:
         return state, "keeper"
+    if _has_twin(frames, ("H1",)):
+        return None, "respelled H1 frame key — no H2 derivation"
     h1 = _dget(frames, "H1")
     if not isinstance(h1, pd.DataFrame) or len(h1) == 0:
         return None, ("no H2 state — H2 is not in the situation "
@@ -1017,7 +1069,8 @@ def manage_positions(positions, *, anchor_side, now,
     else:
         rows = []
     for pos in rows:
-        if not isinstance(pos, dict):
+        if not isinstance(pos, dict) or _has_twin(pos, (
+                "ticket", "desk", "dir", "opened")):
             continue
         desk = _dget(pos, "desk")
         desk = str.__str__(desk) if isinstance(desk, str) else desk
