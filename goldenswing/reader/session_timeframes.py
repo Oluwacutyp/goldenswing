@@ -191,6 +191,15 @@ def session_of(ts) -> tuple[str, str | None]:
         # No clock, no session: "off" is the fail-closed bucket
         # (no entry session, no killzone) — absent, never guessed.
         return "off", None
+    try:
+        return _session_of_utc(now)
+    except (OverflowError, ValueError, OSError):
+        # Extreme clock (year 1 / 9999): the boundary arithmetic
+        # steps off the calendar — absent, never a crash.
+        return "off", None
+
+
+def _session_of_utc(now: datetime) -> tuple[str, str | None]:
     # --- session bucket: latest boundary wins.  Boundaries occur in
     # a fixed order through the day (Asia open ~00Z, London open
     # ~06-07Z, NY open ~11-12Z, London close ~15-16Z, NY close
@@ -228,8 +237,16 @@ def tag_sessions(index) -> tuple[list[str], list[str | None]]:
         return names, kzs
     if isinstance(index, pd.DatetimeIndex):
         idx = index
-        if idx.tz is None:
-            idx = idx.tz_localize(UTC)
+        try:
+            if idx.tz is None:
+                idx = idx.tz_localize(UTC)
+            # Probe the zone conversions: an out-of-bounds clock
+            # overflows tz_convert — fall back to the scalar path
+            # (absent per bar), never a crash.
+            idx.tz_convert(NEW_YORK)
+        except Exception:  # noqa: BLE001 — degenerate clock
+            return ([session_of(ts)[0] for ts in index],
+                    [session_of(ts)[1] for ts in index])
         if len(idx) == 0:
             return names, kzs
 
@@ -320,15 +337,19 @@ def trading_day_keys(index) -> pd.DatetimeIndex:
             return pd.DatetimeIndex([])
         if not isinstance(idx, pd.DatetimeIndex):
             return pd.DatetimeIndex([])
-    if idx.tz is None:
-        idx = idx.tz_localize(UTC)
+    try:
+        if idx.tz is None:
+            idx = idx.tz_localize(UTC)
+        ny_converted = idx.tz_convert(NEW_YORK)
+    except Exception:  # noqa: BLE001 — out-of-bounds clock absent
+        return pd.DatetimeIndex([pd.NaT] * len(idx))
     # perf11: int64-ns arithmetic for (NY wall + 6h) floored to
     # the day — normalize() on a tz-aware index was the featurize
     # profile's pandas root (15 calls per 3-TF featurize).
     # Floor division floors toward -inf exactly as normalize
     # does (pre-1970 included); NaT's iNaT sentinel is restored
     # after the arithmetic, which would otherwise shift it.
-    ny_ns = idx.tz_convert(NEW_YORK).tz_localize(None).asi8
+    ny_ns = ny_converted.tz_localize(None).asi8
     day_ns = 86_400_000_000_000
     keys = (ny_ns + 6 * 3_600_000_000_000) // day_ns * day_ns
     if idx.hasnans:
@@ -373,11 +394,15 @@ def trading_day_close_ns(keys: pd.DatetimeIndex) -> np.ndarray:
             return np.empty(0, dtype=np.int64)
     # Normalize to the represented calendar date, drop any tz,
     # then place 17:00 on that date's New York wall clock.
-    dates = keys.normalize()
-    if dates.tz is not None:
-        dates = dates.tz_localize(None)
-    close_wall = dates + pd.Timedelta(hours=17)
-    return close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8
+    try:
+        dates = keys.normalize()
+        if dates.tz is not None:
+            dates = dates.tz_localize(None)
+        close_wall = dates + pd.Timedelta(hours=17)
+        return close_wall.tz_localize(NEW_YORK).tz_convert(UTC).asi8
+    except Exception:  # noqa: BLE001 — out-of-bounds day absent
+        return np.full(len(keys), np.iinfo(np.int64).min,
+                       dtype=np.int64)
 
 
 @dataclass(frozen=True)
@@ -445,9 +470,9 @@ def mapping_for(ts, *, amd_phase: str | None = None,
     """
     # Non-string phase/playbook is absent, never a fabricated tag
     # or a non-JSON-safe value in the journal dict.
-    if not isinstance(amd_phase, str):
+    if not isinstance(amd_phase, str) or not amd_phase.strip():
         amd_phase = None
-    if not isinstance(playbook, str):
+    if not isinstance(playbook, str) or not playbook.strip():
         playbook = None
     session, killzone = session_of(ts)
     trigger = KILLZONE_TRIGGER_TF if killzone else \

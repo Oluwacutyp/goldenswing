@@ -64,8 +64,24 @@ def volume_features(frame: pd.DataFrame, *,
         return out
     if not isinstance(frame, pd.DataFrame) or len(frame) == 0 \
             or "volume" not in frame.columns \
-            or frame.columns.duplicated().any():
+            or frame.columns.duplicated().any() \
+            or frame["volume"].dtype.kind not in "fiu":
+        # String/bool volume is a corrupt read, never coerced
+        # ("1000" fabricated a surge, True read as volume 1).
         return out
+    if isinstance(frame.index, pd.DatetimeIndex):
+        # Chronological, duplicate-free (keep-last): a reversed
+        # frame's positional tail is its OLDEST bar, and a
+        # re-delivered bar double-counted in the mean.  NaT
+        # has no honest order — absent, as in volume_profile.
+        if frame.index.hasnans:
+            return out
+        if not frame.index.is_monotonic_increasing:
+            frame = frame.sort_index(kind="stable")
+        if not frame.index.is_unique:
+            frame = frame[~frame.index.duplicated(keep="last")]
+        if len(frame) == 0:
+            return out
     sub = frame.tail(int(window))
     try:
         volumes = sub["volume"].to_numpy(dtype=float)
@@ -86,7 +102,8 @@ def volume_features(frame: pd.DataFrame, *,
     out["volume_mean20"] = mean
     out["volume_ratio"] = last / mean
     out["vol_z"] = (last - mean) / std if std > 0 else 0.0
-    if "close" in sub.columns:
+    if "close" in sub.columns \
+            and sub["close"].dtype.kind in "fiu":
         try:
             closes = sub["close"].to_numpy(dtype=float)
         except (TypeError, ValueError):
@@ -101,7 +118,8 @@ def volume_features(frame: pd.DataFrame, *,
             obv = float(np.sum(np.sign(diffs) * volumes))
             out["vwap"] = vwap if math.isfinite(vwap) else None
             out["obv"] = obv if math.isfinite(obv) else None
-    if "real_volume" in sub.columns:
+    if "real_volume" in sub.columns \
+            and sub["real_volume"].dtype.kind in "fiu":
         try:
             real = sub["real_volume"].to_numpy(dtype=float)
         except (TypeError, ValueError):
@@ -136,11 +154,12 @@ def volume_bonus(volume: dict | None) -> tuple[float, str]:
     if not isinstance(volume, dict) or not volume:
         return 0.0, ""
     ratio = volume.get("volume_ratio")
-    if ratio is None or isinstance(ratio, (bool, str, bytes)):
+    if isinstance(ratio, bool) or not isinstance(
+            ratio, (int, float, np.integer, np.floating)):
         return 0.0, ""
     try:
         ratio = float(ratio)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0, ""
     if not math.isfinite(ratio) or ratio < 0:
         return 0.0, ""

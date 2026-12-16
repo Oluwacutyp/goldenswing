@@ -69,7 +69,11 @@ def tag_sessions(index: pd.DatetimeIndex) -> tuple[list[str], list[bool]]:
         if idx.tz is not None:
             from datetime import timezone
 
-            idx = idx.tz_convert(timezone.utc)
+            try:
+                idx = idx.tz_convert(timezone.utc)
+            except Exception:  # noqa: BLE001 — out-of-bounds clock
+                return [session_of(ts)[0] for ts in index], \
+                    [session_of(ts)[1] for ts in index]
         hours = np.asarray(idx.hour, dtype=float)
         nat = np.asarray(idx.isna())
         names_arr = np.full(len(idx), "off", dtype=object)

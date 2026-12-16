@@ -7,6 +7,8 @@ as usable when at least half its bars carry positive finite volume.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -21,9 +23,18 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
 
     Shared with the footprints family (institutional climax checks and
     CTA VWAP-side persistence read the same series)."""
+    if not isinstance(df, pd.DataFrame):
+        return (np.full(0, np.nan), np.full(0, np.nan), False)
     a = ohlcv_arrays(df)
     vol = a["volume"]
     n = len(df)
+    # cfg mutated past __post_init__ (window="20" crashed the
+    # rolling mean) falls back to the field default.
+    vol_window = getattr(cfg, "vol_window", 20)
+    if isinstance(vol_window, bool) \
+            or not isinstance(vol_window, int) \
+            or not 1 <= vol_window <= 10 ** 7:
+        vol_window = 20
     finite_pos = np.isfinite(vol) & (vol > 0)
     available = bool(n > 0 and finite_pos.mean() >= 0.5)
     if not available:
@@ -31,7 +42,7 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
 
     clean = np.where(finite_pos, vol, np.nan)
     mean_vol = pd.Series(clean).rolling(
-        cfg.vol_window, min_periods=1).mean().to_numpy(dtype=float)
+        vol_window, min_periods=1).mean().to_numpy(dtype=float)
     with np.errstate(invalid="ignore", divide="ignore"):
         rvol = np.where(finite_pos & (mean_vol > 0), vol / mean_vol, np.nan)
 
@@ -41,8 +52,22 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
     # zero-volume bars carried at the running VWAP (or the close
     # before any volume prints).
     tp = (a["high"] + a["low"] + a["close"]) / 3.0
-    days = trading_day_ids(df.index if isinstance(df.index, pd.DatetimeIndex)
-                           else pd.to_datetime(df.index, utc=True))
+    if isinstance(df.index, pd.DatetimeIndex):
+        index = df.index
+    else:
+        try:
+            index = pd.to_datetime(df.index, utc=True,
+                                   errors="coerce",
+                                   format="mixed")
+        except (TypeError, ValueError, OverflowError):
+            index = None
+        if index is not None and index.hasnans:
+            index = None
+    # A garbage clock is one undated session, never a crash
+    # in the live scan (the engine fail-closes undated frames
+    # upstream; direct callers get the same total contract).
+    days = trading_day_ids(index) if index is not None \
+        else np.zeros(n, dtype=int)
     vwap = np.full(n, np.nan)
     cum_pv = cum_v = 0.0
     cur_day = None
@@ -64,6 +89,19 @@ def volume_arrays(df: pd.DataFrame, cfg: FeatureConfig):
 
 
 def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[VolumeState]:
+    if not isinstance(df, pd.DataFrame):
+        return []
+    # Mutated thresholds: a negative climax bar made EVERY
+    # bar a climax; invalid reads fall back to the defaults.
+    def _threshold(name, default):
+        v = getattr(cfg, name, default)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return default
+        v = float(v)
+        return v if math.isfinite(v) and v >= 0 else default
+
+    climax_rvol = _threshold("vol_climax_rvol", 2.0)
+    dry_rvol = _threshold("vol_dry_rvol", 0.6)
     a = ohlcv_arrays(df)
     high, low, close, open_ = a["high"], a["low"], a["close"], a["open"]
     n = len(df)
@@ -77,7 +115,7 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[VolumeState]:
             out.append(VolumeState(available=available))
             continue
         rv = float(rvol[t]) if np.isfinite(rvol[t]) else float("nan")
-        climax = bool(available and np.isfinite(rv) and rv >= cfg.vol_climax_rvol)
+        climax = bool(available and np.isfinite(rv) and rv >= climax_rvol)
         reversal = 0
         if climax:
             rng = high[t] - low[t]
@@ -92,7 +130,7 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[VolumeState]:
             climax=climax,
             climax_reversal=reversal,
             dry_up=bool(available and np.isfinite(rv)
-                        and rv <= cfg.vol_dry_rvol),
+                        and rv <= dry_rvol),
             vwap=float(vwap[t]) if np.isfinite(vwap[t]) else float("nan"),
         ))
     return out

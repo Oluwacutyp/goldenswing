@@ -30,6 +30,14 @@ adaptations:
   the default tie is ``"first"``; a NaN bar no longer re-arms a
   broken structure level.  Detector definitions on sound bars are
   unchanged.
+* Reader5 slice C: masked prices/masks are absent (``np.asarray``
+  unmasked them into swings); a nearer structure level confirmed
+  mid-excursion does not re-trigger the same BOS; IFVG is any
+  close through the far edge at/after the full fill, not only on
+  the fill bar; a dual liquidity sweep's level is unknown (NaN),
+  not the high side's; the cross-check refuses corrupt/duplicate
+  bar sets and junk windows at its seam instead of classifying
+  the lie as a definitional difference.
 
 Detector logic is otherwise byte-faithful, so
 :mod:`goldenswing.smc_reference.crosscheck` measures GS's detectors

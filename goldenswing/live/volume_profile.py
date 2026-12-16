@@ -67,13 +67,23 @@ def _ordered_frame(frame):
     return frame
 
 
-def _valid_va_pct(va_pct) -> bool:
+def _strict_float(x):
+    """Finite float for a plain numeric, else None: bool /
+    string / Decimal / huge-int params are junk, never coerced
+    ("0.7" read as a value-area share, 10**400 raised)."""
+    if isinstance(x, bool) or not isinstance(
+            x, (int, float, np.integer, np.floating)):
+        return None
     try:
-        v = float(va_pct)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(v) and 0.0 < v <= 1.0 \
-        and not isinstance(va_pct, bool)
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _valid_va_pct(va_pct) -> bool:
+    v = _strict_float(va_pct)
+    return v is not None and 0.0 < v <= 1.0
 
 
 def profile_histogram(frame, *, bins: int = PROFILE_BINS):
@@ -288,15 +298,9 @@ def near_level(price: float, levels, *, tolerance: float) -> bool:
     never pips (the old bot's pip tolerance is wrong for gold).
     Degenerate price/tolerance/levels read False, never raise,
     and an infinite tolerance is not a match-everything pass."""
-    if isinstance(price, bool) or isinstance(tolerance, bool):
-        return False
-    try:
-        price = float(price)
-        tolerance = float(tolerance)
-    except (TypeError, ValueError):
-        return False
-    if not math.isfinite(price) \
-            or not math.isfinite(tolerance) or tolerance <= 0:
+    price = _strict_float(price)
+    tolerance = _strict_float(tolerance)
+    if price is None or tolerance is None or tolerance <= 0:
         return False
     if levels is None or isinstance(levels, (str, bytes)):
         return False
@@ -305,13 +309,8 @@ def near_level(price: float, levels, *, tolerance: float) -> bool:
     except TypeError:
         return False
     for lvl in iterator:
-        if isinstance(lvl, bool):
-            continue
-        try:
-            lvl = float(lvl)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(lvl) \
+        lvl = _strict_float(lvl)
+        if lvl is not None \
                 and abs(price - lvl) <= tolerance:
             return True
     return False

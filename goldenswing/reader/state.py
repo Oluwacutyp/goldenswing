@@ -220,26 +220,35 @@ class MarketState:
         and junk entries (missing/bool/non-finite bounds, missing
         mitigation state) are absent, never a match or a crash."""
         import math
+        import numbers
 
-        if isinstance(direction, bool) or direction not in (1, -1):
+        # Direction is an exact int sign: 1.0/True/"1" are junk,
+        # never a coerced match.  A junk container is absent.
+        if isinstance(direction, bool) \
+                or not isinstance(direction, numbers.Integral) \
+                or direction not in (1, -1):
             return None
         if isinstance(self.close, bool) or not (
-                isinstance(self.close, (int, float))
+                isinstance(self.close, numbers.Real)
                 and math.isfinite(self.close)):
+            return None
+        if not isinstance(items, (list, tuple)):
             return None
         best = None
         best_dist = float("inf")
-        for g in items or []:
+        for g in items:
             d = getattr(g, "direction", None)
-            if isinstance(d, bool) or d != direction:
+            if isinstance(d, bool) \
+                    or not isinstance(d, numbers.Integral) \
+                    or d != direction:
                 continue
             if getattr(g, "mitigated_at", "junk") is not None:
                 continue
             top = getattr(g, "top", None)
             bottom = getattr(g, "bottom", None)
             if isinstance(top, bool) or isinstance(bottom, bool) \
-                    or not isinstance(top, (int, float)) \
-                    or not isinstance(bottom, (int, float)) \
+                    or not isinstance(top, numbers.Real) \
+                    or not isinstance(bottom, numbers.Real) \
                     or not math.isfinite(top) \
                     or not math.isfinite(bottom) \
                     or top < bottom:

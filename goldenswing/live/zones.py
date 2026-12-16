@@ -207,17 +207,23 @@ def _ts_iso(ts) -> str:
 
 def _finite(x) -> bool:
     # perf8 fast path: plain float/int (the seed's 8.6M calls)
-    # skip float() + try.  Bool/string are junk types, never
-    # coerced: True is not a 1.0 level and "4000" is not a
-    # price — both previously read finite and could score.
-    if type(x) is float or type(x) is int:
+    # skip float() + try.  Bool/string/Decimal are junk types,
+    # never coerced: True is not a 1.0 level, "4000" is not a
+    # price, and a Decimal level passed this guard then
+    # crashed float arithmetic downstream (cache nearby).
+    # A huge int is finite mathematically but not a price:
+    # float() on it raised out of the tick path.
+    if type(x) is float:
         return math.isfinite(x)
-    if isinstance(x, (bool, str, bytes)):
-        return False
-    try:
-        return math.isfinite(float(x))
-    except (TypeError, ValueError):
-        return False
+    if type(x) is int:
+        return abs(x) <= 10 ** 308
+    if isinstance(x, (np.integer, np.floating)) \
+            and not isinstance(x, bool):
+        try:
+            return math.isfinite(float(x))
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return False
 
 
 def _valid_geometry(level, top, bottom) -> bool:
@@ -229,7 +235,9 @@ def _valid_geometry(level, top, bottom) -> bool:
 
 
 def _zone_geometry_ok(zone) -> bool:
-    return _valid_geometry(zone.level, zone.top, zone.bottom)
+    return _valid_geometry(getattr(zone, "level", None),
+                           getattr(zone, "top", None),
+                           getattr(zone, "bottom", None))
 
 
 def _zone_band_ok(zone) -> bool:
@@ -237,9 +245,12 @@ def _zone_band_ok(zone) -> bool:
     and a real band (bottom > 0, bottom <= top).  Level-inside-
     band is score_zone's stricter grading guard, not a
     membership rule."""
-    return _finite(zone.level) and zone.level > 0 \
-        and _finite(zone.top) and _finite(zone.bottom) \
-        and 0 < zone.bottom <= zone.top
+    level = getattr(zone, "level", None)
+    top = getattr(zone, "top", None)
+    bottom = getattr(zone, "bottom", None)
+    return _finite(level) and level > 0 \
+        and _finite(top) and _finite(bottom) \
+        and 0 < bottom <= top
 
 
 # perf11: swing_ts strings repeat across every score refresh;
@@ -536,15 +547,30 @@ class ZoneOutcome:
 
 def active_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
     """Tradeable/watchable zones: status active (MAJOR + MINOR)."""
-    return [z for z in zones if z.status == "active"
+    if zones is None or isinstance(zones, (str, bytes)):
+        return []
+    try:
+        items = list(zones)
+    except TypeError:
+        return []
+    return [z for z in items
+            if getattr(z, "status", None) == "active"
             and _zone_band_ok(z)]
 
 
 def major_zones(zones: list[StructuralZone]) -> list[StructuralZone]:
     """Active MAJOR zones, score desc."""
-    return sorted((z for z in zones
-                   if z.status == "active" and z.tier == "MAJOR"
-                   and _zone_band_ok(z) and _finite(z.score)),
+    if zones is None or isinstance(zones, (str, bytes)):
+        return []
+    try:
+        items = list(zones)
+    except TypeError:
+        return []
+    return sorted((z for z in items
+                   if getattr(z, "status", None) == "active"
+                   and getattr(z, "tier", None) == "MAJOR"
+                   and _zone_band_ok(z)
+                   and _finite(getattr(z, "score", None))),
                   key=lambda z: -float(z.score))
 
 
@@ -559,25 +585,22 @@ def _prepared_others(others, _sort=True):
     snapshot), so one snapshot serves the whole refresh."""
     out = _PreparedOthers()
     max_atr = None
-    isfinite = math.isfinite
+    if others is None or isinstance(others, (str, bytes)):
+        others = ()
     for other in others:
-        if other.status not in ("active", "noise"):
+        if getattr(other, "status", None) not in ("active",
+                                                  "noise"):
             continue
-        level = other.level
-        if type(level) is float or type(level) is int:
-            if not isfinite(level) or level <= 0:
-                continue
-        elif not _finite(level) or level <= 0:
+        level = getattr(other, "level", None)
+        if not _finite(level) or level <= 0:
             continue
-        atr = other.atr
-        if type(atr) is float or type(atr) is int:
-            o_atr = atr if isfinite(atr) and atr > 0 else None
-        else:
-            o_atr = atr if _finite(atr) and atr > 0 else None
+        atr = getattr(other, "atr", None)
+        o_atr = float(atr) if _finite(atr) and atr > 0 else None
         if o_atr is not None and (max_atr is None
                                   or o_atr > max_atr):
             max_atr = o_atr
-        out.append((other, other.level, o_atr, other.tf))
+        out.append((other, float(level), o_atr,
+                    getattr(other, "tf", None)))
     # perf8: level-sorted so score_zone bisects the confluence
     # window instead of scanning every other zone per score.
     # Only when the snapshot is reused (score refresh): a
@@ -724,6 +747,8 @@ def score_zone(zone: StructuralZone, others, *, age_d1: float,
     NOT the zone's age: compute() derives it from ``last_tested``
     (falling back to the swing time for never-tested zones).
     """
+    if not isinstance(zone, StructuralZone):
+        return 0.0, "noise"
     # Degenerate geometry earns nothing: a non-finite level/ATR
     # zone is corrupt, never MAJOR by TF weight alone (legacy
     # atr == 0 rows keep the 1.0 ruler fallback).
@@ -864,8 +889,22 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
     cluster rule passes ("active", "broken") so a parent that
     broke THIS transaction still clusters with its sub-zones.
     """
-    ordered = sorted((z for z in zones
-                      if z.status in include_statuses
+    if isinstance(include_statuses, str):
+        # One status, never a substring test ("act" matched
+        # include_statuses="active" before this).
+        include_statuses = (include_statuses,)
+    try:
+        statuses = tuple(include_statuses)
+    except TypeError:
+        return []
+    if zones is None or isinstance(zones, (str, bytes)):
+        return []
+    try:
+        items = list(zones)
+    except TypeError:
+        return []
+    ordered = sorted((z for z in items
+                      if getattr(z, "status", None) in statuses
                       and _zone_band_ok(z)),
                      key=lambda z: float(z.level))
     groups: list[list] = []
@@ -889,7 +928,7 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
     for g in groups:
         if len(g) < 2:
             continue
-        sides = {z.side for z in g}
+        sides = {getattr(z, "side", None) for z in g}
         same = len(sides) == 1
         out.append({
             "zones": list(g),
@@ -897,7 +936,8 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
             "conflict": not same,
             "combined_score": (
                 min(100.0, max(
-                    (z.score for z in g if _finite(z.score)),
+                    (z.score for z in g
+                     if _finite(getattr(z, "score", None))),
                     default=0.0) + 10.0) if same else None),
             "levels": [float(z.level) for z in g],
         })
@@ -906,6 +946,8 @@ def find_clusters(zones, *, include_statuses=("active",)) -> list[dict]:
 
 def describe_zone(zone, *, now=None, cluster: bool = False) -> str:
     """Module-level describe (same format as ``zone.describe``)."""
+    if not isinstance(zone, StructuralZone):
+        return ""
     return zone.describe(now=now, cluster=cluster)
 
 
@@ -2419,11 +2461,31 @@ class ZoneCache:
         # so it must not alias the caller's mutable zone objects
         # — the store mirror keeps mutating its zones
         # (status/touches) after the swap.
-        actives = sorted((_freeze_zone(z) for z in zones
-                          if z.status == "active"
+        if zones is None or isinstance(zones, (str, bytes)):
+            zones = ()
+        try:
+            zone_items = list(zones)
+        except TypeError:
+            zone_items = []
+        actives = sorted((_freeze_zone(z) for z in zone_items
+                          if isinstance(z, StructuralZone)
+                          and z.status == "active"
                           and _zone_band_ok(z)),
                          key=lambda z: float(z.level))
         majors = tuple(z for z in actives if z.tier == "MAJOR")
+        if outcomes is None or isinstance(outcomes, (str, bytes)):
+            outcomes = ()
+        try:
+            outcome_items = [o for o in outcomes
+                             if isinstance(o, ZoneOutcome)]
+        except TypeError:
+            outcome_items = []
+        try:
+            tick_id = str(tick_id)
+        except Exception:  # noqa: BLE001 - junk id, absent
+            tick_id = ""
+        if not isinstance(reason, str):
+            reason = "bar close"
         with self._lock:
             version = self._current.version + 1
             self._current = _Snapshot(
@@ -2432,8 +2494,9 @@ class ZoneCache:
                 prices=tuple(float(z.level) for z in actives),
                 majors=majors,
                 major_prices=tuple(float(z.level) for z in majors),
-                outcomes=tuple(copy.copy(o) for o in outcomes),
-                tick_id=str(tick_id),
+                outcomes=tuple(copy.copy(o)
+                               for o in outcome_items),
+                tick_id=tick_id,
                 reason=reason,
                 refreshed_at=pd.Timestamp.now(tz="UTC").isoformat())
         return version
@@ -2449,8 +2512,13 @@ class ZoneCache:
             if not (_finite(price) and _finite(atr) and atr > 0
                     and _finite(radius_atr) and radius_atr >= 0):
                 return snap.version, []
-            lo = price - radius_atr * atr
-            hi = price + radius_atr * atr
+            span = float(radius_atr) * float(atr)
+            if not math.isfinite(span):
+                # An overflowing radius is a match-everything
+                # pass, never a query.
+                return snap.version, []
+            lo = float(price) - span
+            hi = float(price) + span
             i = bisect.bisect_left(snap.prices, lo)
             j = bisect.bisect_right(snap.prices, hi)
             # Frozen zones (conc4c): safe to hand out directly.
@@ -2472,8 +2540,13 @@ class ZoneCache:
             if not (_finite(price) and _finite(atr) and atr > 0
                     and _finite(radius_atr) and radius_atr >= 0):
                 return snap.version, []
-            lo = price - radius_atr * atr
-            hi = price + radius_atr * atr
+            span = float(radius_atr) * float(atr)
+            if not math.isfinite(span):
+                # An overflowing radius is a match-everything
+                # pass, never a query.
+                return snap.version, []
+            lo = float(price) - span
+            hi = float(price) + span
             i = bisect.bisect_left(snap.major_prices, lo)
             j = bisect.bisect_right(snap.major_prices, hi)
             return snap.version, list(snap.majors[i:j])
@@ -2487,12 +2560,18 @@ class ZoneCache:
         """``D1 BROKEN 4227.5, H1 MITIGATED 4210.0`` or ``""``."""
         parts = []
         for o in self._current.outcomes:
-            if o.outcome in ("MITIGATED", "BROKEN", "EXPIRED",
-                             "FADED", "ACTIVATED"):
+            if getattr(o, "outcome", None) in (
+                    "MITIGATED", "BROKEN", "EXPIRED",
+                    "FADED", "ACTIVATED"):
                 # detail = "D1 4227.5, ..." — level is the 2nd token.
-                lvl = o.detail.split(",")[0].split(" ")[-1] \
-                    if o.detail else "?"
-                parts.append(f"{o.zone_key[0]} {o.outcome} {lvl}")
+                detail = o.detail if isinstance(
+                    getattr(o, "detail", None), str) else ""
+                lvl = detail.split(",")[0].split(" ")[-1] \
+                    if detail else "?"
+                key = getattr(o, "zone_key", None)
+                tf = key[0] if isinstance(key, (tuple, list)) \
+                    and key else "?"
+                parts.append(f"{tf} {o.outcome} {lvl}")
         return ", ".join(parts)
 
     def stats(self) -> dict:
@@ -2543,12 +2622,28 @@ def fib_flip_zone_dict(frame, *, direction: int, tf: str,
 
     if not isinstance(frame, pd.DataFrame) or len(frame) < 20 \
             or isinstance(direction, bool) \
-            or direction not in (1, -1) \
+            or not isinstance(direction, (int, np.integer)) \
+            or int(direction) not in (1, -1) \
+            or not isinstance(tf, str) \
             or frame.columns.duplicated().any() or any(
                 c not in frame.columns
                 or frame[c].dtype.kind not in "fiu"
                 for c in ("open", "high", "low", "close")):
         return None
+    direction = int(direction)
+    if isinstance(frame.index, pd.DatetimeIndex):
+        # Chronological, duplicate-free (keep-last): a reversed
+        # frame read history as the pullback happening now,
+        # and re-delivered bars double-counted touches.  NaT
+        # has no honest order.
+        if frame.index.hasnans:
+            return None
+        if not frame.index.is_monotonic_increasing:
+            frame = frame.sort_index(kind="stable")
+        if not frame.index.is_unique:
+            frame = frame[~frame.index.duplicated(keep="last")]
+        if len(frame) < 20:
+            return None
     rng = swing_range(frame, swing_n)
     if rng is None:
         return None
@@ -2619,7 +2714,7 @@ def fib_flip_zone_dict(frame, *, direction: int, tf: str,
     side = "support" if direction > 0 else "resistance"
     return {
         "kind": "fib_flip",
-        "tf": str(tf),
+        "tf": tf,
         "side": side,
         "level": float(flip_level),
         "top": float(band_top),

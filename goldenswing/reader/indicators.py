@@ -23,13 +23,61 @@ def _price_value(v) -> float:
 
 def coerce_price_array(col: pd.Series) -> np.ndarray:
     """Column as float array with object-junk rejected (above)."""
+    if not isinstance(col, pd.Series):
+        # A bare list/tuple/array of values coerces elementwise;
+        # anything else (scalar/str/dict) is absent, never a crash.
+        if isinstance(col, (list, tuple, np.ndarray)):
+            return _float_array(col)
+        return np.full(0, np.nan)
+    if col.dtype.kind in "bcmM":
+        # bool/complex/timedelta/datetime prices are absent —
+        # to_numeric fabricated 1.0 / the real part / seconds.
+        return np.full(len(col), np.nan)
     if col.dtype.kind == "O":
         return np.array([_price_value(v) for v in col], dtype=float)
     try:
         return pd.to_numeric(col, errors="coerce") \
-            .to_numpy(dtype=float)
+            .to_numpy(dtype=float, na_value=np.nan)
     except (TypeError, ValueError):
-        return np.full(len(col), np.nan)
+        try:
+            return pd.to_numeric(col, errors="coerce") \
+                .to_numpy(dtype=float)
+        except (TypeError, ValueError):
+            return np.full(len(col), np.nan)
+
+
+def _float_array(values) -> np.ndarray:
+    """1-D float array with junk absent (NaN), never fabricated.
+
+    ``np.asarray(values, dtype=float)`` cast True -> 1.0, discarded
+    a complex imaginary part, read datetime64 as epoch-ns and
+    timedelta64 as seconds, and parsed b"3700" as a price.  Clean
+    numeric arrays pass through; object/string entries parse via
+    :func:`_price_value` (numeric strings still parse).  A scalar /
+    matrix / generator is absent (empty)."""
+    if isinstance(values, pd.Series):
+        return coerce_price_array(values)
+    if isinstance(values, (list, tuple)):
+        if any(isinstance(v, (list, tuple, dict, set, np.ndarray))
+               for v in values):
+            return np.full(0, np.nan)  # matrix is absent
+        return np.array([_price_value(v) for v in values], dtype=float)
+    try:
+        arr = np.asarray(values)
+    except (TypeError, ValueError):
+        return np.full(0, np.nan)
+    if arr.ndim != 1:
+        return np.full(0, np.nan)
+    if arr.dtype.kind in "bcmM":
+        return np.full(len(arr), np.nan)
+    if arr.dtype.kind in "OU":
+        return np.array([_price_value(v) for v in arr], dtype=float)
+    if arr.dtype.kind == "S":
+        return np.full(len(arr), np.nan)
+    try:
+        return arr if arr.dtype == np.float64 else arr.astype(float)
+    except (TypeError, ValueError, OverflowError):
+        return np.full(len(arr), np.nan)
 
 
 def _column(df, name: str) -> pd.Series:
@@ -99,12 +147,7 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
 
 def ema(values: np.ndarray, period: int) -> np.ndarray:
     """Causal EWM (alpha = 1/period, adjust=False) matching pandas."""
-    try:
-        values = np.asarray(values, dtype=float)
-    except (TypeError, ValueError):
-        return np.full(0, np.nan)
-    if values.ndim != 1:  # scalar / matrix / None is absent
-        return np.full(0, np.nan)
+    values = _float_array(values)
     n = len(values)
     out = np.full(n, np.nan)
     if n == 0:
@@ -124,12 +167,7 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
 def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
     """Percentile (0..100) of each value within its trailing window,
     including itself.  Warm-up bars use whatever history exists."""
-    try:
-        values = np.asarray(values, dtype=float)
-    except (TypeError, ValueError):
-        return np.full(0, 50.0)
-    if values.ndim != 1:  # scalar / matrix / None is absent
-        return np.full(0, 50.0)
+    values = _float_array(values)
     n = len(values)
     # Window past the frame is exactly window == n (trailing
     # all-history); clamping also stops a huge configured
@@ -165,11 +203,8 @@ def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
     """Signed candle body in ATR units: (close-open)/ATR."""
     body = (_column(df, "close").to_numpy(dtype=float)
             - _column(df, "open").to_numpy(dtype=float))
-    try:
-        a = np.asarray(atr_s, dtype=float)
-    except (TypeError, ValueError):
-        return np.full(len(body), np.nan)
-    if a.ndim != 1 or len(a) != len(body):
+    a = _float_array(atr_s)
+    if len(a) != len(body):
         return np.full(len(body), np.nan)
     a = np.where(np.isfinite(a) & (a > 0), a, np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):

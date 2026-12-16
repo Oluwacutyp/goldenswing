@@ -31,21 +31,104 @@ from .fvg import detect_fvg
 from .liquidity import detect_liquidity as ref_liquidity
 from .order_blocks import detect_order_blocks
 from .structure import detect_structure
-from .swings import detect_swings
+from .swings import clean_ohlc, detect_swings
 
 _EXAMPLES = 8
 
 
+def _validate_bars(bars) -> dict:
+    """One sound bar set, or a named ValueError.
+
+    The comparison is only a measurement if both sides read the
+    SAME bars: duplicate/out-of-order stamps double-counted bars,
+    a corrupt print was cleaned by the reference but minted GS
+    structure (disagreement classified as definitional), and a
+    junk stamp silently dropped a bar from the GS frame, shifting
+    every index after it.  Corrupt input refuses here, at the
+    seam, instead of lying downstream."""
+    if not isinstance(bars, dict):
+        raise ValueError("bars must be a dict from load_bars")  # noqa: TRY004 - named refusal
+    for key in ("ts", "open", "high", "low", "close"):
+        if key not in bars:
+            raise ValueError(f"bars is missing {key!r}")
+    ts = bars["ts"]
+    if not isinstance(ts, (list, tuple)) or not ts or \
+            not all(isinstance(t, str) and t.strip() for t in ts):
+        raise ValueError("bars ts must be non-empty timestamp strings")
+    cleaned = clean_ohlc(open=bars["open"], high=bars["high"],
+                         low=bars["low"], close=bars["close"])
+    n = len(cleaned["close"])
+    if n == 0 or len(ts) != n:
+        raise ValueError(
+            f"bars ts/OHLC length mismatch: {len(ts)} stamps, "
+            f"{n} bars")
+    for key, arr in cleaned.items():
+        if not np.isfinite(arr).all():
+            raise ValueError(
+                f"bars {key} carries a corrupt print at bar "
+                f"{int(np.argmax(~np.isfinite(arr)))}")
+    import pandas as pd
+    try:
+        stamps = pd.to_datetime(list(ts), utc=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"bars ts is not a clock: {exc}") from exc
+    if stamps.isna().any():
+        raise ValueError("bars ts carries an unparseable stamp")
+    if n > 1 and not (np.diff(stamps.asi8) > 0).all():
+        raise ValueError(
+            "bars ts must be strictly increasing "
+            "(duplicate/out-of-order stamps double-count bars)")
+    path = bars.get("path", "")
+    return {"ts": list(ts), **cleaned,
+            "path": path if isinstance(path, str) else ""}
+
+
+def _window(window) -> int:
+    """Swing window both sides actually use: the chart detector
+    caps at 50 and defaults junk to 2, so a wider/junk window
+    compared two different measurements and called it agreement."""
+    if isinstance(window, bool) or not isinstance(
+            window, (int, np.integer)) or not 1 <= int(window) <= 50:
+        raise ValueError(
+            f"window must be an exact int in [1, 50], got {window!r}")
+    return int(window)
+
+
 def load_bars(path: str) -> dict:
-    """Load an MT5 export CSV (time,open,high,low,close,...)."""
+    """Load an MT5 export CSV (time,open,high,low,close,...).
+
+    A corrupt export refuses by row/column name — an empty file
+    used to load fine and crash the cross-check with IndexError,
+    a BOM hid the time column behind a KeyError, and NaN/inf/
+    impossible prints loaded as bars."""
     ts, o, h, lo, c = [], [], [], [], []
-    with open(path, newline="", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
-            ts.append(row["time"])
-            o.append(float(row["open"])); h.append(float(row["high"]))
-            lo.append(float(row["low"])); c.append(float(row["close"]))
-    return {"ts": ts, "open": np.array(o), "high": np.array(h),
-            "low": np.array(lo), "close": np.array(c), "path": path}
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        fields = reader.fieldnames or []
+        for col in ("time", "open", "high", "low", "close"):
+            if col not in fields:
+                raise ValueError(
+                    f"{path}: export is missing column {col!r}")
+        for lineno, row in enumerate(reader, start=2):
+            stamp = (row.get("time") or "").strip()
+            if not stamp:
+                raise ValueError(f"{path} row {lineno}: empty time")
+            vals = []
+            for col in ("open", "high", "low", "close"):
+                try:
+                    vals.append(float(row[col]))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"{path} row {lineno}: {col} is not a "
+                        f"price: {row.get(col)!r}") from exc
+            ts.append(stamp)
+            o.append(vals[0]); h.append(vals[1])
+            lo.append(vals[2]); c.append(vals[3])
+    if not ts:
+        raise ValueError(f"{path}: export carries no bars")
+    return _validate_bars(
+        {"ts": ts, "open": np.array(o), "high": np.array(h),
+         "low": np.array(lo), "close": np.array(c), "path": path})
 
 
 def _frame(bars: dict):
@@ -73,6 +156,7 @@ def compare_fvg(bars: dict) -> dict:
     reach far edge (<=). Boundary-touch bars are classified, not
     silently counted as disagreement.
     """
+    bars = _validate_bars(bars)
     from ..live.atr import atr_series
     from ..v2_confluence.fvg import scan_fvgs
 
@@ -156,6 +240,7 @@ def compare_fvg(bars: dict) -> dict:
 
 def compare_fvg_chart(bars: dict) -> dict:
     """Chart ``detect_fvgs``: capped display subset, full-fill meaning."""
+    bars = _validate_bars(bars)
     from ..charts.structure import detect_fvgs
     gaps = detect_fvgs(_frame(bars))
     ref = detect_fvg(bars["high"], bars["low"],
@@ -182,6 +267,8 @@ def compare_swings(bars: dict, window: int = 2) -> dict:
     collapse to the more extreme. Reference ``tie='first'`` is the
     closest mode; residual differences are classified below.
     """
+    bars = _validate_bars(bars)
+    window = _window(window)
     from ..charts.structure import swing_points
     h, lo = bars["high"], bars["low"]
     gs = swing_points(_frame(bars), left=window, right=window)
@@ -253,6 +340,8 @@ def compare_structure(bars: dict, window: int = 2) -> dict:
     returned events: is each also a reference break bar+direction,
     and if not, why not.
     """
+    bars = _validate_bars(bars)
+    window = _window(window)
     from ..charts.structure import detect_breaks, swing_points
     frame = _frame(bars)
     swings = swing_points(frame, left=window, right=window)
@@ -292,6 +381,8 @@ def compare_structure(bars: dict, window: int = 2) -> dict:
 # -------------------------------------------------------------- liquidity
 def compare_liquidity(bars: dict, window: int = 2) -> dict:
     """Reference sweeps (rolling-extreme) vs chart per-swing sweeps."""
+    bars = _validate_bars(bars)
+    window = _window(window)
     from ..charts.structure import detect_liquidity as chart_liquidity
     from ..charts.structure import swing_points
     frame = _frame(bars)
@@ -345,6 +436,7 @@ def compare_order_blocks(bars: dict) -> dict:
     measured question is whether every GS block is also a reference
     block of the same direction.
     """
+    bars = _validate_bars(bars)
     from ..playbooks.order_block import _Engine
     o, h, lo, c = bars["open"], bars["high"], bars["low"], bars["close"]
     ref = detect_order_blocks(o, h, lo, c, compute_mitigation=True)
@@ -396,6 +488,7 @@ def compare_order_blocks(bars: dict) -> dict:
 
 
 def crosscheck(bars: dict) -> dict:
+    bars = _validate_bars(bars)
     return {
         "path": bars["path"], "bars": len(bars["close"]),
         "first_ts": bars["ts"][0], "last_ts": bars["ts"][-1],

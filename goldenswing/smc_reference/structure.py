@@ -249,22 +249,28 @@ def detect_structure(
     # First-cross-only filter: suppress consecutive triggers on same level
     # A break is valid only if previous bar didn't already break same level
     # or level changed.
-    def _first_cross(raw, level, valid):
+    def _first_cross(raw, level, valid, direction):
         """First cross of a level only.  An invalid bar (NaN/corrupt
         close, or no level yet) is UNKNOWN, not a dip back inside:
         upstream treated the NaN bar as a level change, so price
         still beyond the level re-triggered the same BOS after it.
         The armed state therefore only resets on a VALID bar back
-        inside, or when the level itself changes."""
+        inside.  A level change to a NEARER level price already
+        exceeds is not a new cross either (a lower swing high
+        confirmed mid-excursion re-triggered the same BOS); only
+        crossing a FURTHER level, or re-crossing after a dip
+        inside, is a new break.  ``direction`` is +1 for breaks
+        above, -1 for breaks below."""
         keep = np.zeros(raw.shape[0], dtype=bool)
-        armed_level = np.nan   # level already broken, still beyond
+        armed_level = np.nan   # furthest level broken, still beyond
         for i in range(raw.shape[0]):
             if not valid[i]:
                 continue
             if raw[i]:
-                if np.isnan(armed_level) or level[i] != armed_level:
+                if np.isnan(armed_level) or \
+                        direction * (level[i] - armed_level) > 0:
                     keep[i] = True
-                armed_level = level[i]
+                    armed_level = level[i]
             else:
                 armed_level = np.nan
         return keep
@@ -280,8 +286,10 @@ def detect_structure(
         # is unknown, not a return inside.
         valid_above = valid_sh & valid_close & valid_high
         valid_below = valid_sl & valid_close & valid_low
-    break_above_sh = _first_cross(raw_above, last_sh_before, valid_above)
-    break_below_sl = _first_cross(raw_below, last_sl_before, valid_below)
+    break_above_sh = _first_cross(raw_above, last_sh_before,
+                                  valid_above, 1)
+    break_below_sl = _first_cross(raw_below, last_sl_before,
+                                  valid_below, -1)
 
     # --- Step 4: trend tracking + BOS/CHOCH classification ---
     # We need to classify each break as BOS (continuation) or CHOCH (reversal).

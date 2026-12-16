@@ -61,6 +61,10 @@ def clean_price_array(arr, name: str) -> npt.NDArray[np.float64]:
     is read elementwise (exact int/float only — ``"5"``, ``True``
     and ``Decimal`` are not prices); any other dtype (bool, str,
     complex, datetime) is wholly absent."""
+    # A masked entry is absent data; np.asarray would silently
+    # unmask it and mint a swing at a price that never printed.
+    mask = np.ma.getmaskarray(arr) if isinstance(
+        arr, np.ma.MaskedArray) else None
     try:
         a = np.asarray(arr)
     except (TypeError, ValueError) as exc:
@@ -82,6 +86,8 @@ def clean_price_array(arr, name: str) -> npt.NDArray[np.float64]:
     else:
         return np.full(a.shape[0], np.nan, dtype=np.float64)
     out[~np.isfinite(out) | (out <= 0)] = np.nan
+    if mask is not None and mask.shape == out.shape:
+        out[mask] = np.nan
     return out
 
 
@@ -158,7 +164,10 @@ def finite_param(v, name: str, *, allow_none: bool = False):
 
 
 def bool_param(v, name: str) -> bool:
-    """Exact bool parameter: ``"false"`` is not True."""
+    """Exact bool parameter: ``"false"`` is not True.  A numpy
+    bool is exact, like the numpy numbers finite_param accepts."""
+    if isinstance(v, np.bool_):
+        return bool(v)
     if not isinstance(v, bool):
         raise ValueError(f"{name} must be a bool, got {v!r}")  # noqa: TRY004 - named refusal
     return v
@@ -167,6 +176,8 @@ def bool_param(v, name: str) -> bool:
 def clean_mask(v, name: str, n: int) -> npt.NDArray[np.bool_]:
     """Injected swing mask: a real bool array of length ``n``.
     ``[0, 1]`` / ``["x", ""]`` coerced to swings upstream."""
+    mask = np.ma.getmaskarray(v) if isinstance(
+        v, np.ma.MaskedArray) else None
     try:
         a = np.asarray(v)
     except (TypeError, ValueError) as exc:
@@ -175,7 +186,10 @@ def clean_mask(v, name: str, n: int) -> npt.NDArray[np.bool_]:
         raise ValueError(
             f"{name} must be a bool array of length {n}, "
             f"got shape {a.shape} dtype {a.dtype}")
-    return a.copy()
+    out = a.copy()
+    if mask is not None and mask.shape == out.shape:
+        out[mask] = False       # masked swing = absent swing
+    return out
 
 
 def validate_tie(tie) -> str:

@@ -63,14 +63,13 @@ the time, never hindsight.
 """
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import pandas as pd
 
 from . import developing_value as _dv
 from .displacement import DISP_BODY_WICK_MIN
 from .trend_momentum import TF_DELTAS, first_bar_after, last_formation_bar
+from .volume_profile import _strict_float
 
 __all__ = [
     "ACCEPT_MIN_CLOSES",
@@ -157,14 +156,15 @@ def body_dominated(o: float, h: float, l: float, c: float,
     is at least 1.5x its total wick.  A corrupt bar
     (non-finite, inverted, body outside its range) or a
     degenerate direction reads False — never dominated."""
-    if direction not in (1, -1) or isinstance(direction, bool):
+    if isinstance(direction, bool) or not isinstance(
+            direction, (int, np.integer)) \
+            or int(direction) not in (1, -1):
         return False
-    try:
-        o, h, l, c = float(o), float(h), float(l), float(c)
-    except (TypeError, ValueError):
+    direction = int(direction)
+    vals = [_strict_float(v) for v in (o, h, l, c)]
+    if any(v is None for v in vals):
         return False
-    if not all(math.isfinite(v) for v in (o, h, l, c)):
-        return False
+    o, h, l, c = vals
     if h < max(o, c) or l > min(o, c) or h < l:
         return False
     body = (c - o) * direction
@@ -191,7 +191,13 @@ class PreparedAuction:
         if not isinstance(frame, pd.DataFrame) \
                 or not {"open", "high", "low", "close",
                         "volume"}.issubset(frame.columns) \
-                or frame.columns.duplicated().any():
+                or frame.columns.duplicated().any() \
+                or any(frame[c].dtype.kind not in "fiu"
+                       for c in ("open", "high", "low",
+                                 "close")):
+            # String/bool price columns are corrupt reads,
+            # never coerced bars ("2009" minted a finite ATR
+            # while the value layer read the frame absent).
             frame = pd.DataFrame(
                 columns=["open", "high", "low", "close",
                          "volume"])
@@ -208,13 +214,27 @@ class PreparedAuction:
             frame = frame.iloc[0:0]
             self.frame = frame
         self.values = _dv.DevelopingSeries(frame)
-        prev_c = np.concatenate(([self.c[0]], self.c[:-1])) \
-            if self.n else np.zeros(0)
+        # A re-delivered bar's superseded copy carries no
+        # evidence (keep-last): ATR is computed over the kept
+        # bars only and mapped back to frame positions, so a
+        # duplicate neither double-weights the Wilder mean
+        # nor (via min_periods) voids it.  Clean frames are
+        # the identical construction.
+        kept = np.ones(self.n, dtype=bool)
+        if self.n and isinstance(frame.index, pd.DatetimeIndex) \
+                and frame.index.is_monotonic_increasing \
+                and not frame.index.hasnans \
+                and not frame.index.is_unique:
+            kept = ~frame.index.duplicated(keep="last")
+        h, l, c = self.h[kept], self.l[kept], self.c[kept]
+        nk = len(c)
+        prev_c = np.concatenate(([c[0]], c[:-1])) \
+            if nk else np.zeros(0)
         tr = np.maximum(
-            self.h - self.l,
-            np.maximum(np.abs(self.h - prev_c),
-                       np.abs(self.l - prev_c))) \
-            if self.n else np.zeros(0)
+            h - l,
+            np.maximum(np.abs(h - prev_c),
+                       np.abs(l - prev_c))) \
+            if nk else np.zeros(0)
         # Corrupt bars carry no range information: their
         # TR is absent, not NaN-poisoning the Wilder mean
         # for every later bar.
@@ -222,15 +242,23 @@ class PreparedAuction:
         wilder = pd.Series(tr).ewm(
             alpha=1.0 / 14, adjust=False, min_periods=14,
             ignore_na=True,
-        ).mean().to_numpy(dtype=float, copy=True) if self.n \
+        ).mean().to_numpy(dtype=float, copy=True) if nk \
             else np.zeros(0)
-        for j in range(min(13, self.n)):
+        for j in range(min(13, nk)):
             if not np.isfinite(wilder[j]):
                 head = tr[:j + 1]
                 head = head[np.isfinite(head)]
                 wilder[j] = float(np.mean(head)) \
                     if len(head) else np.nan
-        self._atr = wilder
+        if nk == self.n:
+            self._atr = wilder
+        else:
+            # Position j reads the Wilder value of the last
+            # kept bar at or before j.
+            rank = np.cumsum(kept) - 1
+            self._atr = np.where(
+                rank >= 0,
+                wilder[np.maximum(rank, 0)], np.nan)
         # Perf3: timestamp strings + bar geometry once.
         self._ts_strs = [str(ts) for ts in self.frame.index]
         self._seq_cache: dict = {}
@@ -270,7 +298,8 @@ def auction_sequence_at(prep: PreparedAuction,
     the sequence state at ``j`` is a function of what
     was observable at ``j`` (each bar's value state is
     the developing state AT that bar, itself causal)."""
-    if prep is None or not isinstance(j, (int, np.integer)) \
+    if not isinstance(prep, PreparedAuction) \
+            or not isinstance(j, (int, np.integer)) \
             or isinstance(j, bool) or j < 0 or j >= prep.n:
         return None
     # Memoised per prep (perf4): every trigger bar of the
@@ -454,25 +483,20 @@ def lvn_crossing_at(prep: PreparedAuction, j: int,
     read never chases it), and a close that was already
     inside the span is not a crossing.  Degenerate
     closes or node spans read no crossing."""
-    try:
-        prev_close = float(prev_close)
-        close = float(close)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(prev_close)
-            and math.isfinite(close)) or prep is None:
+    prev_close = _strict_float(prev_close)
+    close = _strict_float(close)
+    if prev_close is None or close is None \
+            or not isinstance(prep, PreparedAuction):
         return None
     st = prep.value_at(j)
     if st.get("status") != "ok":
         return None
     for lvn in st.get("lvns") or []:
-        try:
-            low = float(lvn["low"])
-            high = float(lvn["high"])
-        except (TypeError, ValueError, KeyError):
+        if not isinstance(lvn, dict):
             continue
-        if not (math.isfinite(low) and math.isfinite(high)) \
-                or high < low:
+        low = _strict_float(lvn.get("low"))
+        high = _strict_float(lvn.get("high"))
+        if low is None or high is None or high < low:
             continue
         if prev_close < low <= close <= high:
             return {"direction": 1, "lvn": lvn, "value": st}

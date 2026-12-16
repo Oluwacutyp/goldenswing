@@ -20,6 +20,7 @@ removed — when a close passes through its far edge.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import pandas as pd
@@ -47,23 +48,69 @@ class _Zone:
                       touches=self.touches)
 
 
+def _cfg_int(cfg, name, default, lo):
+    v = getattr(cfg, name, default)
+    if isinstance(v, bool) or not isinstance(v, int) \
+            or abs(v) > 10 ** 7:
+        v = default
+    return max(lo, v)
+
+
+def _cfg_float(cfg, name, default):
+    v = getattr(cfg, name, default)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return default
+    v = float(v)
+    return v if math.isfinite(v) and v >= 0 else default
+
+
 def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
+    if not isinstance(df, pd.DataFrame):
+        return []
     a = ohlcv_arrays(df)
     open_, high, low, close = a["open"], a["high"], a["low"], a["close"]
     n = len(df)
+    # Degenerate alignment/config is absent data, never a
+    # crash or a lookahead: short/junk states carry no ATR,
+    # and cfg fields mutated past FeatureConfig.__post_init__
+    # (a negative sd_pre_bars indexed FUTURE bars as the
+    # approach) fall back to the field defaults — the config
+    # sanitizer's own convention, re-checked at the seam.
+    try:
+        states = list(states)
+    except TypeError:
+        states = []
+    if len(states) < n:
+        states = states + [None] * (n - len(states))
+    defaults = FeatureConfig()
+    sd_max_age = _cfg_int(cfg, "sd_max_age",
+                          defaults.sd_max_age, -10 ** 9)
+    sd_base_max_bars = _cfg_int(cfg, "sd_base_max_bars",
+                                defaults.sd_base_max_bars, 0)
+    sd_pre_bars = _cfg_int(cfg, "sd_pre_bars",
+                           defaults.sd_pre_bars, 0)
+    sd_max_zones = _cfg_int(cfg, "sd_max_zones",
+                            defaults.sd_max_zones, 0)
+    sd_base_body_atr = _cfg_float(cfg, "sd_base_body_atr",
+                                  defaults.sd_base_body_atr)
+    sd_depart_body_atr = _cfg_float(cfg, "sd_depart_body_atr",
+                                    defaults.sd_depart_body_atr)
+    if sd_depart_body_atr <= 0:
+        sd_depart_body_atr = defaults.sd_depart_body_atr
     zones: list[_Zone] = []
     out: list[ZonesState] = []
 
     for t in range(n):
         # A bool ATR is junk, not a 1.0 ruler.
-        atr_ok = finite_positive(states[t].atr) \
-            and not isinstance(states[t].atr, bool)
-        atr_t = states[t].atr if atr_ok else float("nan")
+        state_atr = getattr(states[t], "atr", None)
+        atr_ok = finite_positive(state_atr) \
+            and not isinstance(state_atr, bool)
+        atr_t = state_atr if atr_ok else float("nan")
 
         # ---- update live zones with bar t ------------------------------
         survivors: list[_Zone] = []
         for z in zones:
-            if t - z.created_at > cfg.sd_max_age:
+            if t - z.created_at > sd_max_age:
                 continue
             if not a["valid"][t]:
                 survivors.append(z)     # corrupt bar: no verdict
@@ -85,11 +132,11 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
         # ---- detect a new zone departing at bar t ----------------------
         body = close[t] - open_[t]
         if atr_ok and a["valid"][t] \
-                and abs(body) >= cfg.sd_depart_body_atr * atr_t:
+                and abs(body) >= sd_depart_body_atr * atr_t:
             d = 1 if body > 0 else -1
             base: list[int] = []
             j = t - 1
-            while j >= 0 and len(base) < cfg.sd_base_max_bars \
+            while j >= 0 and len(base) < sd_base_max_bars \
                     and a["valid"][j]:
                 # Warm-up bars carry no Wilder ATR yet; judge the
                 # base against the departure bar's ATR (the ruler
@@ -97,10 +144,11 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                 # that made every base body "too big" and no zone
                 # could form in the first ATR window.
                 # > 1e-9 excludes the reader's warm-up ATR sentinel
-                b_atr = states[j].atr if finite_positive(states[j].atr) \
-                    and not isinstance(states[j].atr, bool) \
-                    and states[j].atr > 1e-9 else atr_t
-                if abs(close[j] - open_[j]) <= cfg.sd_base_body_atr * b_atr:
+                base_atr = getattr(states[j], "atr", None)
+                b_atr = base_atr if finite_positive(base_atr) \
+                    and not isinstance(base_atr, bool) \
+                    and base_atr > 1e-9 else atr_t
+                if abs(close[j] - open_[j]) <= sd_base_body_atr * b_atr:
                     base.append(j)
                     j -= 1
                 else:
@@ -111,7 +159,7 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                 closes_beyond = (close[t] > base_hi) if d == 1 \
                     else (close[t] < base_lo)
                 approach_ok = True
-                ref = base[-1] - cfg.sd_pre_bars   # oldest base bar - pre
+                ref = base[-1] - sd_pre_bars   # oldest base bar - pre
                 if ref >= 0:
                     # A corrupt approach bar is no evidence the
                     # base was approached from the far side.
@@ -129,8 +177,8 @@ def compute(df: pd.DataFrame, states, cfg: FeatureConfig) -> list[ZonesState]:
                         created_at=t, base_bars=len(base),
                         departure=abs(body) / atr_t))
                     # zones[-0:] is the WHOLE list — cap 0 means none
-                    zones = zones[-cfg.sd_max_zones:] \
-                        if cfg.sd_max_zones > 0 else []
+                    zones = zones[-sd_max_zones:] \
+                        if sd_max_zones > 0 else []
 
         # ---- snapshot ----------------------------------------------------
         c = float(close[t])

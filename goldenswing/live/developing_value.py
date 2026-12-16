@@ -51,7 +51,7 @@ import numpy as np
 import pandas as pd
 
 from . import day_context
-from .volume_profile import MIN_BARS, PROFILE_BINS, VALUE_AREA_PCT
+from .volume_profile import MIN_BARS, PROFILE_BINS, VALUE_AREA_PCT, _strict_float
 from .volume_profile import profile_histogram as _shared_histogram
 from .volume_profile import profile_histogram_arrays as _shared_histogram_arrays
 
@@ -115,7 +115,8 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
     on the same histogram.  A degenerate histogram reads
     absent (None levels), never an arbitrary bin."""
     absent = {"poc": None, "vah": None, "val": None}
-    if isinstance(va_pct, bool):
+    va_pct = _strict_float(va_pct)
+    if va_pct is None:
         return absent
     centers_raw, bin_vol_raw = np.asarray(centers), np.asarray(bin_vol)
     if centers_raw.dtype.kind not in "fiu" \
@@ -124,7 +125,6 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
     try:
         centers = centers_raw.astype(float)
         bin_vol = bin_vol_raw.astype(float)
-        va_pct = float(va_pct)
     except (TypeError, ValueError):
         return absent
     if centers.ndim != 1 or bin_vol.ndim != 1 \
@@ -133,7 +133,6 @@ def value_area(centers: np.ndarray, bin_vol: np.ndarray, *,
             or not np.isfinite(centers).all() \
             or not np.isfinite(bin_vol).all() \
             or (bin_vol < 0).any() \
-            or not math.isfinite(va_pct) \
             or not 0.0 < va_pct <= 1.0:
         return absent
     total = float(bin_vol.sum())
@@ -193,6 +192,10 @@ def nodes(centers: np.ndarray, bin_vol: np.ndarray,
             or not np.isfinite(edges).all() \
             or (bin_vol < 0).any() \
             or (np.diff(edges) <= 0).any() \
+            or (len(centers) > 1
+                and (np.diff(centers) <= 0).any()) \
+            or (centers < edges[:-1]).any() \
+            or (centers > edges[1:]).any() \
             or float(bin_vol.max()) <= 0:
         return {"hvns": [], "lvns": []}
     return _nodes_core(centers, bin_vol, edges)
@@ -269,13 +272,9 @@ def _nodes_core(centers, bin_vol, edges):
 
 def _migration_word(delta: float | None,
                     bin_width: float | None) -> str | None:
-    try:
-        delta = float(delta)
-        bin_width = float(bin_width)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(delta) \
-            or not math.isfinite(bin_width) or bin_width <= 0:
+    delta = _strict_float(delta)
+    bin_width = _strict_float(bin_width)
+    if delta is None or bin_width is None or bin_width <= 0:
         return None
     band = MIGRATION_DEADBAND_BINS * bin_width
     if delta > band:
@@ -349,6 +348,28 @@ class DevelopingSeries:
             bucket = self._day_pos.setdefault(key, [])
             self._day_rank[i] = len(bucket)
             bucket.append(i)
+        # Re-delivered bars (reader5b): a duplicate timestamp's
+        # earlier copy is superseded by its replacement
+        # (keep-last, the feed convention volume_profile and
+        # the zone store already honour).  _dup_next[i] is the
+        # position of i's replacement; a read at j drops every
+        # bar superseded within its own prefix, so the probe
+        # bar re-delivered is ONE bar — never a second close,
+        # never double volume — while a read at the first copy
+        # (replacement not yet in the prefix) stays the clean
+        # causal read.
+        self._dup_next: dict[int, int] = {}
+        if frame is not None and isinstance(
+                frame.index, pd.DatetimeIndex) \
+                and frame.index.is_monotonic_increasing \
+                and not frame.index.hasnans \
+                and not frame.index.is_unique:
+            seen: dict = {}
+            for i in range(self.n - 1, -1, -1):
+                ts = frame.index[i]
+                if ts in seen:
+                    self._dup_next[i] = seen[ts]
+                seen[ts] = i
         self._cache: dict[int, dict] = {}
         self._hist: dict[int, tuple] = {}
         # Perf4: day_key strings + the high/low/volume
@@ -389,7 +410,11 @@ class DevelopingSeries:
         if key is None:
             # Undated frame = one day; a NaT bar = no day.
             return list(range(j + 1)) if self._undated else []
-        return self._day_pos[key][:self._day_rank[j] + 1]
+        pos = self._day_pos[key][:self._day_rank[j] + 1]
+        if self._dup_next:
+            pos = [i for i in pos
+                   if self._dup_next.get(i, j + 1) > j]
+        return pos
 
     def at(self, j: int) -> dict:
         """The developing value state as of bar ``j``."""
@@ -433,10 +458,14 @@ class DevelopingSeries:
             contiguous = bool(pos)
         else:
             bucket = self._day_pos[key]
-            count = self._day_rank[j] + 1
-            first = bucket[0]
-            pos = bucket[:count]
-            contiguous = pos[-1] - first == count - 1
+            pos = bucket[:self._day_rank[j] + 1]
+            if self._dup_next:
+                pos = [i for i in pos
+                       if self._dup_next.get(i, j + 1) > j]
+            count = len(pos)
+            first = pos[0] if pos else 0
+            contiguous = bool(pos) \
+                and pos[-1] - first == count - 1
         base["bars"] = count
         if count < MIN_BARS:
             return {**base, "status": "insufficient bars"}
@@ -573,7 +602,8 @@ def developing_state(frame: pd.DataFrame | None,
                      j: int) -> dict:
     """One-shot causal read (builds a series; scans that
     read many bars hold a DevelopingSeries instead)."""
-    if frame is None or isinstance(j, bool) \
+    if not isinstance(frame, pd.DataFrame) \
+            or isinstance(j, bool) \
             or not isinstance(j, (int, np.integer)) \
             or j < 0 or j >= len(frame):
         return {"status": "no frame", "day_key": None,
@@ -581,7 +611,7 @@ def developing_state(frame: pd.DataFrame | None,
                 "val": None, "bin_width": None,
                 "volume_basis": VOLUME_BASIS, "hvns": [],
                 "lvns": [], "migration": None, "prev": None}
-    return DevelopingSeries(frame).at(j)
+    return DevelopingSeries(frame).at(int(j))
 
 
 def current_developing(frame: pd.DataFrame | None) -> dict:
@@ -603,30 +633,24 @@ def migrated_toward(state: dict, ref: dict | None,
     + value migrating toward price = the auction
     re-pricing).  Degenerate direction/levels/bin width
     read no migration — corrupt data never re-prices."""
-    if direction not in (1, -1) or isinstance(direction, bool):
+    if isinstance(direction, bool) or not isinstance(
+            direction, (int, np.integer)) \
+            or int(direction) not in (1, -1):
         return False
+    direction = int(direction)
     if not isinstance(state, dict) or not isinstance(ref, dict) \
             or not ref or state.get("status") != "ok" \
             or ref.get("status") not in ("ok", None):
         return False
-    try:
-        bin_width = float(state.get("bin_width"))
-    except (TypeError, ValueError):
-        return False
-    if not math.isfinite(bin_width) or bin_width <= 0:
+    bin_width = _strict_float(state.get("bin_width"))
+    if bin_width is None or bin_width <= 0:
         return False
     band = MIGRATION_DEADBAND_BINS * bin_width
     edge = "vah" if direction > 0 else "val"
     for key in ("poc", edge):
-        if isinstance(state.get(key), bool) \
-                or isinstance(ref.get(key), bool):
-            continue
-        try:
-            now = float(state.get(key))
-            was = float(ref.get(key))
-        except (TypeError, ValueError):
-            continue
-        if not (math.isfinite(now) and math.isfinite(was)):
+        now = _strict_float(state.get(key))
+        was = _strict_float(ref.get(key))
+        if now is None or was is None:
             continue
         if (now - was) * direction > band:
             return True

@@ -37,7 +37,10 @@ class LiquidityResult:
         equal_swing_low: True where swing Low ≈ previous swing Low (EQL).
         sweep_high: True where High[i] > recent swing high then close back below (liquidity grab).
         sweep_low: True where Low[i] < recent swing low then close back above.
-        sweep_level: Level that was swept (prior high/low), np.nan elsewhere.
+        sweep_level: Level that was swept (prior high/low), np.nan elsewhere
+            and where BOTH sides swept on one bar (one field cannot
+            carry both levels; the high side's level wearing the
+            low sweep was a false level).
     """
 
     equal_high: npt.NDArray[np.bool_]
@@ -215,11 +218,14 @@ def detect_liquidity(
         valid_curr_l = ~np.isnan(lo[idx]) & ~np.isnan(cl[idx])
         cond_l = (lo[idx] < l_min[idx - sweep_lookback]) & (cl[idx] > l_min[idx - sweep_lookback])
         sweep_low[idx] = cond_l & l_valid[idx - sweep_lookback] & valid_curr_l
-        # For sweep_low, set level where not already set (sweep_high has priority)
         mask_low = sweep_low[idx]
         low_idx = idx[mask_low]
-        # Only set where not already high sweep (if both, keep high)
         need = np.isnan(sweep_level[low_idx])
         sweep_level[low_idx[need]] = l_min[low_idx[need] - sweep_lookback]
+        # Both sides swept on one bar: neither level may wear the
+        # other's sweep — the level is unknown, the flags stand.
+        both = sweep_high & sweep_low
+        if both.any():
+            sweep_level[both] = np.nan
 
     return LiquidityResult(equal_high, equal_low, equal_swing_high, equal_swing_low, sweep_high, sweep_low, sweep_level)
