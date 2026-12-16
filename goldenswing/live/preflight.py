@@ -153,6 +153,19 @@ def _canon(text: str) -> str:
         _HOMOGLYPHS).casefold()
 
 
+def _respelled_keys(section, known) -> list:
+    """Keys that canon-collide with a known field but are not
+    spelled exactly ("hаlted"=True beside halted=False, risk6c):
+    a second, contradictory read of one field that the exact-key
+    read alone never sees.  Shared by the halt-truth seams."""
+    if type(section) is not dict:
+        return []
+    known_canon = {_canon(k) for k in known}
+    return [k for k in section
+            if type(k) is str and k not in known
+            and _canon(k.strip()) in known_canon]
+
+
 def _section(snap: dict, key: str) -> dict | None:
     value = snap.get(key)
     if value is None:
@@ -375,6 +388,26 @@ def _risk_checks(snap: dict) -> list[Check]:
         return [Check("risk halt", FAIL,
                       "risk state unreadable — halt state "
                       "cannot be proven")]
+    # Respelled duplicate keys are a second read of the halt
+    # state ("hаlted"=True beside halted=False read PASS,
+    # risk6c) — in the snapshot sections, the risk fields, or
+    # the account equity/balance the drawdown judgement uses.
+    _resp = (
+        _respelled_keys(snap, ("risk", "account"))
+        + _respelled_keys(risk, (
+            "halted", "halt_reason", "halt_causes",
+            "day_start_balance", "equity", "balance",
+            "peak_drawdown_pct", "max_drawdown_pct",
+            "consecutive_losses", "max_consecutive_losses"))
+        + _respelled_keys(_section(snap, "account") or {}, (
+            "equity", "balance", "margin_free", "free_margin",
+            "trade_mode", "connected", "currency", "leverage",
+            "login")))
+    if _resp:
+        return [Check("risk halt", FAIL,
+                      "respelled duplicate halt/risk key(s): "
+                      f"{', '.join(_resp)} — halt state "
+                      "contradicts itself")]
     halted = _flag(risk.get("halted"))
     if halted is True:
         reason = risk.get("halt_reason")
@@ -1091,6 +1124,19 @@ def render_preflight(checks, *, code_version: str = "") -> str:
             # check ran — it must not count green (c5b2).
             _readable = bool(_name) and _name != "?" \
                 and type(detail) is str
+            if status == PASS and type(status) is str \
+                    and _readable and re.search(
+                        r"\bhalt(?:ed)?\s+(?:latched|active)\b|"
+                        r"\bengine takes nothing\b|"
+                        r"\bguard state inconsistent\b|"
+                        r"\bpreflight failed\b",
+                        _canon(f"{_name} {detail}")):
+                # A PASS row whose own text says the halt is
+                # latched (any respelling, risk6c) contradicts
+                # itself — the detail is the evidence, never a
+                # green headline beside it.  Honest PASS text
+                # ("not halted, loss streak 1") does not match.
+                status = FAIL
             rows.append(Check(
                 _name if _name else "?",
                 # Exact str only: an object whose __eq__ claims

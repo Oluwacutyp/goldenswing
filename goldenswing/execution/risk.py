@@ -49,6 +49,7 @@ from __future__ import annotations
 import functools
 import math
 import threading
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -139,6 +140,31 @@ def _count_value(v):
                 and plain == int(plain):
             return min(int(plain), 10 ** 9)
     return None
+
+
+_HOMOGLYPHS = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0456": "i",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y",
+    "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u0455": "s", "\u0458": "j", "\u0501": "d",
+    "\u0261": "g", "\u2113": "l", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03c9": "w"})
+
+
+def _norm_vocab(v) -> str:
+    """Respelling-proof vocabulary key (risk6a): NFKC (fullwidth),
+    zero-width/BOM stripped, homoglyphs folded, case/space/
+    underscore/hyphen erased — "Halted", "halted\u200b" and the
+    Cyrillic-а spelling all normalize to "halted"."""
+    if not isinstance(v, str):
+        return ""
+    out = unicodedata.normalize("NFKC", v)
+    for zw in ("\u200b", "\u200c", "\u200d", "\ufeff"):
+        out = out.replace(zw, "")
+    out = out.casefold().translate(_HOMOGLYPHS)
+    return "".join(c for c in out if c not in " _-\t")
 
 
 # ------------------------------------------------------------ symbol spec
@@ -407,12 +433,19 @@ class RiskConfig:
     def sanitized(self) -> RiskConfig:
         """A re-validated copy — config mutated after construction
         (cfg.max_drawdown_pct = nan) is re-sanitized at use."""
+        # Stored fields only (risk6a): a subclass property
+        # claiming max_drawdown_pct=0.99 / max_positions=100
+        # while storing nothing governed at the claimed values.
+        stored = self.__dict__ if isinstance(
+            getattr(self, "__dict__", None), dict) else {}
         return RiskConfig(
-            max_drawdown_pct=self.max_drawdown_pct,
-            max_consecutive_losses=self.max_consecutive_losses,
-            max_positions=self.max_positions,
-            max_total_risk_pct=self.max_total_risk_pct,
-            require_stops=self.require_stops)
+            max_drawdown_pct=stored.get("max_drawdown_pct", 0.15),
+            max_consecutive_losses=stored.get(
+                "max_consecutive_losses", 6),
+            max_positions=stored.get("max_positions", 3),
+            max_total_risk_pct=stored.get(
+                "max_total_risk_pct", 0.03),
+            require_stops=stored.get("require_stops", True))
 
 
 @dataclass
@@ -444,17 +477,16 @@ def drawdown_snapshot(*, day_start_balance: float | None, balance: float,
     rather than as 0.00).  The all-time peak never enters this
     arithmetic; it is display information only.
     """
-    if not _finite_num(day_start_balance) \
-            or float(day_start_balance) <= 0 \
-            or not _finite_num(balance) \
-            or not _finite_num(limit) \
-            or not 0 < float(limit) <= 1:
+    day_start_balance, balance, limit = (
+        _plain_num(day_start_balance), _plain_num(balance),
+        _plain_num(limit))
+    if day_start_balance is None or day_start_balance <= 0 \
+            or balance is None or limit is None \
+            or not 0 < limit <= 1:
         # Degenerate display inputs are absent, never a fabricated
         # breach (negative limit) or a crash (string balance).
         return {"drawdown_pct": None, "distance_pct": None,
                 "breached": False}
-    day_start_balance, balance, limit = (float(day_start_balance),
-                                         float(balance), float(limit))
     dd = (day_start_balance - balance) / day_start_balance
     if not math.isfinite(dd):
         # Overflow arithmetic (denormal anchor, huge negative
@@ -535,7 +567,21 @@ class RiskGuards:
             return RiskConfig()
         # A sanitized() returning junk (forged config object)
         # binds the defaults, never a crash on attribute read.
-        return cfg if isinstance(cfg, RiskConfig) else RiskConfig()
+        # A RiskConfig subclass whose properties claim weaker
+        # limits than it stores is re-read from stored fields
+        # only (risk6a), then re-validated by construction.
+        if not isinstance(cfg, RiskConfig):
+            return RiskConfig()
+        stored = cfg.__dict__ if isinstance(
+            getattr(cfg, "__dict__", None), dict) else {}
+        return RiskConfig(
+            max_drawdown_pct=stored.get("max_drawdown_pct", 0.15),
+            max_consecutive_losses=stored.get(
+                "max_consecutive_losses", 6),
+            max_positions=stored.get("max_positions", 3),
+            max_total_risk_pct=stored.get(
+                "max_total_risk_pct", 0.03),
+            require_stops=stored.get("require_stops", True))
 
     def _cfg(self) -> RiskConfig:
         if self._active_cfg is not None:
@@ -650,33 +696,52 @@ class RiskGuards:
                 halt_causes=["state_corrupt"])
             return state
         state = self._fresh_state()
+        fresh_day = state["day"]
         invalid: list[str] = []
+        # Critical-field corruption fails closed (risk6a): a
+        # respelled critical key ("Halted", zero-width/fullwidth/
+        # homoglyph variants) loaded as not-halted with its
+        # causes discarded; an invalid streak/anchor/causes
+        # field reset to a value that allowed new risk.  Unknown
+        # extra keys stay honest forward-compat.
+        _critical_keys = ("halted", "halt_causes", "halt_reason",
+                          "day", "day_start_balance",
+                          "consecutive_losses")
+        _critical_norm = {_norm_vocab(k) for k in _critical_keys}
+        critical: list[str] = [
+            k for k in raw
+            if k not in _critical_keys
+            and _norm_vocab(k) in _critical_norm]
+        anchor_invalid = False
 
         def _num(key, *, positive=False):
             if key not in raw:
-                return
+                return True
             v = raw[key]
             if v is None and positive:
                 state[key] = None
-                return
+                return True
             # _finite_num, never bare math.isfinite: a huge-int
             # field (10**400 in the JSON) raised OverflowError
             # out of the constructor (size4a).
-            if not _finite_num(v) or (positive and float(v) <= 0):
+            plain = _plain_num(v)
+            if plain is None or (positive and plain <= 0):
                 invalid.append(key)
-                return
-            state[key] = float(v)
+                return False
+            state[key] = plain
+            return True
 
         def _count(key):
             if key not in raw:
-                return
+                return True
             # An integral float (6.0) is the same count, not a
             # reason to reset a loss streak to zero at load.
             v = _count_value(raw[key])
             if v is None:
                 invalid.append(key)
-                return
+                return False
             state[key] = v
+            return True
 
         for key in ("day", "week"):
             if key in raw:
@@ -684,7 +749,17 @@ class RiskGuards:
                     state[key] = raw[key]
                 else:
                     invalid.append(key)
-        _num("day_start_balance", positive=True)
+                    if key == "day":
+                        critical.append(key)
+        if isinstance(raw.get("day"), str) and raw["day"]:
+            try:
+                date.fromisoformat(raw["day"])
+            except ValueError:
+                # An unparseable stored day cannot prove the
+                # anchor/halt belong to yesterday (risk6a).
+                critical.append("day")
+        anchor_invalid = not _num("day_start_balance",
+                                  positive=True)
         _num("week_start_balance", positive=True)
         _num("peak_balance", positive=True)
         _num("peak_drawdown_pct")
@@ -707,8 +782,10 @@ class RiskGuards:
         _num("day_realized")
         _num("week_realized")
         for key in ("day_pnl_unknown", "week_pnl_unknown",
-                    "consecutive_losses", "trades_today"):
+                    "trades_today"):
             _count(key)
+        if not _count("consecutive_losses"):
+            critical.append("consecutive_losses")
         if "halted" in raw:
             if isinstance(raw["halted"], bool):
                 state["halted"] = raw["halted"]
@@ -738,6 +815,7 @@ class RiskGuards:
                         dict.fromkeys(causes))
             else:
                 invalid.append("halt_causes")
+                critical.append("halt_causes")
                 if state["halted"]:
                     # A halt whose causes cannot be read is not
                     # a legacy peak-era halt (those carry an
@@ -757,6 +835,31 @@ class RiskGuards:
                 state["halt_reason"] = (
                     "risk state corrupt at load — halt status "
                     "unknown, fail closed")
+        if anchor_invalid:
+            # A corrupt anchor for TODAY (or an unprovable day)
+            # re-anchored at the depressed balance and masked
+            # the drawdown; yesterday's corrupt anchor rolls
+            # clear with its day and never halts today (risk6a).
+            try:
+                stored = date.fromisoformat(state["day"])
+                is_past = stored < date.fromisoformat(fresh_day)
+            except ValueError:
+                is_past = False
+            if not is_past:
+                critical.append("day_start_balance")
+        if critical:
+            state["halted"] = True
+            causes = list(state.get("halt_causes") or [])
+            if "state_corrupt" not in causes:
+                state["halt_causes"] = causes + ["state_corrupt"]
+            note = ("critical risk state unreadable at load ("
+                    + ", ".join(sorted(set(critical)))
+                    + ") — fail closed until human reset")
+            if note not in (state.get("halt_reason") or ""):
+                state["halt_reason"] = (
+                    f"{state['halt_reason']}; {note}"
+                    if state.get("halt_reason") else note)[:2000]
+            invalid.extend(critical)
         if not state["halted"] and state["halt_causes"] \
                 and state["halt_causes"] != ["state_corrupt"]:
             # Causes/reason without a halt are stale display
@@ -806,10 +909,11 @@ class RiskGuards:
         st = self._state
         causes = list(st.get("halt_causes") or [])
         anchor = st.get("day_start_balance")
+        plain_anchor = _plain_num(anchor)
         if st["halted"] and "drawdown" in causes \
                 and "state_corrupt" not in causes \
-                and not (_finite_num(anchor)
-                         and float(anchor) > 0):
+                and not (plain_anchor is not None
+                         and plain_anchor > 0):
             st["halt_causes"] = causes + ["state_corrupt"]
             note = ("day anchor missing at load — recovery "
                     "cannot clear this halt, human reset "
@@ -957,9 +1061,10 @@ class RiskGuards:
         is never touched.
         """
         st = self._state
-        anchor = st["day_start_balance"]
-        if not _finite_num(anchor) or anchor <= 0 \
-                or not _finite_num(current) or current <= 0:
+        anchor = _plain_num(st["day_start_balance"])
+        current = _plain_num(current)
+        if anchor is None or anchor <= 0 \
+                or current is None or current <= 0:
             return False
         ratio = max(anchor, current) / min(anchor, current)
         if ratio < 100.0:
@@ -969,23 +1074,23 @@ class RiskGuards:
         # re-anchoring erased the sole drawdown halt.  Only an
         # anchor outside sane account magnitude (cent / trillion
         # first reads, exec3 shapes) is the broken read.
-        if 1.0 <= float(anchor) <= 1e9:
+        if 1.0 <= anchor <= 1e9:
             return False
         if st["halted"] or st.get("trades_today") \
                 or st.get("day_pnl_unknown") \
                 or st.get("day_realized"):
             return False
-        old = float(anchor)
-        st["day_start_balance"] = float(current)
+        old = anchor
+        st["day_start_balance"] = current
         # The same bogus first read anchored the week / peak:
         # correct those too when they still carry the bogus
         # value and no week money is booked against them.
         if st.get("week_start_balance") == old \
                 and not st.get("week_realized") \
                 and not st.get("week_pnl_unknown"):
-            st["week_start_balance"] = float(current)
+            st["week_start_balance"] = current
         if st.get("peak_balance") == old:
-            st["peak_balance"] = float(current)
+            st["peak_balance"] = current
         st["anchor_corrected_note"] = (
             f"day anchor re-anchored: {old:g} -> {current:.2f} "
             f"({source} read {ratio:.0f}x off the anchor, no halt "
@@ -1004,7 +1109,9 @@ class RiskGuards:
         if not _finite_num(balance):
             return  # degenerate read is absent, never a crash
                     # and never a bool anchoring the day at 1.0
-        balance = float(balance)  # lying float subclass (size4a)
+        # Stored value only: float() dispatched to a lying
+        # __float__ claim (risk6a; size6a closed sizing only).
+        balance = _plain_num(balance)
         changed = False
         if balance > 0 and self._maybe_reanchor(balance, "balance"):
             changed = True
@@ -1060,10 +1167,10 @@ class RiskGuards:
             return GuardDecision(
                 False, "non-finite account/risk read — new risk refused")
         balance, open_risk_money, new_risk_money = (
-            float(balance), float(open_risk_money),
-            float(new_risk_money))
+            _plain_num(balance), _plain_num(open_risk_money),
+            _plain_num(new_risk_money))
         if equity is not None:
-            equity = float(equity)
+            equity = _plain_num(equity)
         if open_risk_money < 0 or new_risk_money < 0:
             # Negative risk money minted exposure-cap headroom:
             # open 99999 + new -99999 read as zero exposure.
@@ -1194,10 +1301,11 @@ class RiskGuards:
         drawdown latches the halt even though the position is
         still open."""
         st = self._state
-        start = st["day_start_balance"]
+        start = _plain_num(st["day_start_balance"])
+        balance = _plain_num(balance)
         limit = self._cfg().max_drawdown_pct
-        if _finite_num(start) and start > 0 and limit and \
-                _finite_num(balance):
+        if start is not None and start > 0 and limit and \
+                balance is not None:
             dd = (start - balance) / start
             if dd >= limit:
                 shown = f"{dd:.1%}" if math.isfinite(dd) \
@@ -1214,17 +1322,18 @@ class RiskGuards:
         return max(0.0, limit - 0.05) if limit else 0.0
 
     def _peak_dd(self) -> float:
-        peak = self._state.get("peak_drawdown_pct")
-        return float(peak) if _finite_num(peak) else 0.0
+        peak = _plain_num(self._state.get("peak_drawdown_pct"))
+        return peak if peak is not None else 0.0
 
     def _observe(self, current: float,
                  record_equity: bool = True) -> float | None:
         """Record last equity + peak drawdown; return current dd."""
         st = self._state
-        if record_equity and _finite_num(current) and current > 0:
-            st["last_equity"] = float(current)
-        start = st["day_start_balance"]
-        if _finite_num(start) and start > 0 and _finite_num(current):
+        current = _plain_num(current)
+        if record_equity and current is not None and current > 0:
+            st["last_equity"] = current
+        start = _plain_num(st["day_start_balance"])
+        if start is not None and start > 0 and current is not None:
             dd = (start - current) / start
             # Persisted state stays finite: an overflowing dd
             # (denormal anchor, huge current) is never stored.
@@ -1247,15 +1356,37 @@ class RiskGuards:
         clears, journaled via halt_cleared_note.  Never clears
         while still breached; a streak cause keeps its latch."""
         st = self._state
+        current = _plain_num(current)
         dd = self._observe(current)
-        if not st["halted"] or dd is None:
+        if not st["halted"] or dd is None or current is None:
             return False
         causes = list(st.get("halt_causes") or [])
         if "drawdown" not in causes:
             return False
+        start = _plain_num(st["day_start_balance"])
+        if start is not None and start > 0 and current > 0 \
+                and not 1.0 <= start <= 1e9 \
+                and max(start, current) / min(start, current) \
+                >= 100.0 and "state_corrupt" not in causes:
+            # Bogus-magnitude anchor (cent/denormal first read)
+            # beside a latched halt: a sane equity computes a
+            # hugely negative dd and self-cleared the latch
+            # (risk6a).  Same-magnitude small-account recovery
+            # (ratio < 100x) still clears below.
+            st["halt_causes"] = causes + ["state_corrupt"]
+            note = ("day anchor magnitude unreadable — recovery "
+                    "cannot clear this halt, human reset "
+                    "required")
+            st["halt_reason"] = (
+                f"{st['halt_reason']}; {note}"
+                if st.get("halt_reason") else note)[:2000]
+            self._save()
+            return False
+        if not math.isfinite(dd):
+            # A non-finite dd is unreadable, never a recovery.
+            return False
         if dd >= self._clear_threshold():
             return False
-        start = st["day_start_balance"]
         note = (f"drawdown halt cleared on recovery: equity "
                 f"{current:.2f} vs day start {start:.2f} "
                 f"(drawdown {dd:.1%}, peak "
@@ -1276,11 +1407,12 @@ class RiskGuards:
     def halt_detail(self, current: float | None = None) -> str:
         """Latched-halt verdict WITH numbers + clear condition."""
         st = self._state
-        start = st["day_start_balance"]
-        cur = float(current) if _finite_num(current) \
-            else st.get("last_equity")
+        start = _plain_num(st["day_start_balance"])
+        cur = _plain_num(current)
+        if cur is None:
+            cur = _plain_num(st.get("last_equity"))
         parts = [f"risk halt latched: {st['halt_reason']}"]
-        if _finite_num(cur) and _finite_num(start) and start > 0:
+        if cur is not None and start is not None and start > 0:
             dd = (start - cur) / start
             shown = f"{dd:.1%}" if math.isfinite(dd) else "unknown"
             parts.append(
@@ -1312,47 +1444,47 @@ class RiskGuards:
         cleared the latch, so callers journal the clear once —
         never re-journal a stale halt_cleared_note per restart."""
         self._roll_periods()
-        if not _finite_num(equity) or float(equity) <= 0:
+        equity = _plain_num(equity)
+        if equity is None or equity <= 0:
             return False  # degenerate read is absent, never a clear
-        equity = float(equity)
-        if _finite_num(balance):
-            balance = float(balance)
+        balance = _plain_num(balance)
         # Inflated equity (cents/unit error) is a broken read,
         # uniformly with check_new_trade (exec4 closed check
         # only; risk4): >20x the corroborating balance — or the
         # day anchor when no balance read exists — never clears
         # a latch and never anchors/observes as recovery.
-        corroboration = balance if _finite_num(balance) \
-            and balance > 0 else self._state.get("day_start_balance")
-        if _finite_num(corroboration) and corroboration > 0 \
+        corroboration = balance if balance is not None \
+            and balance > 0 else _plain_num(
+                self._state.get("day_start_balance"))
+        if corroboration is not None and corroboration > 0 \
                 and equity > 20.0 * corroboration:
             return False
         if self._state["day_start_balance"] is None:
-            anchor = balance if _finite_num(balance) \
+            anchor = balance if balance is not None \
                 and balance > 0 else equity
-            self._state["day_start_balance"] = float(anchor)
-        elif _finite_num(balance) and balance > 0:
+            self._state["day_start_balance"] = anchor
+        elif balance is not None and balance > 0:
             # Balance corroborates (or corrects) the anchor; an
             # equity far below a balance-corroborated anchor is a
             # real floating collapse, never a re-anchor (exec3).
-            self._maybe_reanchor(float(balance), "balance")
+            self._maybe_reanchor(balance, "balance")
         else:
             # Equity is the only read: a bogus anchor orders of
             # magnitude off it corrects to it, same guard.
-            self._maybe_reanchor(float(equity), "equity")
+            self._maybe_reanchor(equity, "equity")
         # A breached live equity LATCHES here too (risk5a):
         # startup preflight feeds equity through this seam and
         # then reports halted — observing a -20% equity without
         # latching reported an unhalted account until the first
         # check.  Equity is the account value, same rule as
         # check_new_trade.
-        self._observe(float(equity))
-        reason = self._drawdown_reason(float(equity))
+        self._observe(equity)
+        reason = self._drawdown_reason(equity)
         if reason:
             self._latch([reason], ["drawdown"])
             self._save()
             return False
-        cleared = self._maybe_clear_recovery(float(equity))
+        cleared = self._maybe_clear_recovery(equity)
         self._save()
         return cleared
 
@@ -1400,7 +1532,7 @@ class RiskGuards:
                               # (bool True booked +1 and reset a
                               # loss streak; a string crashed)
         if pnl_money is not None:
-            pnl_money = float(pnl_money)
+            pnl_money = _plain_num(pnl_money)
         self._book_pnl(pnl_money)
         # Recovery clears only on supplied live EQUITY (rehearse2
         # 2026-12-14): a balance-only outcome (paper/confluence
@@ -1422,15 +1554,18 @@ class RiskGuards:
         # equity >20x the balance (or day anchor) is a broken
         # read — the balance leg is judged instead, so it can
         # neither clear a latch nor prevent one.
-        if _finite_num(equity) and float(equity) > 0:
-            corroboration = balance if _finite_num(balance) \
-                and float(balance) > 0 else \
-                self._state.get("day_start_balance")
-            if not (_finite_num(corroboration)
-                    and float(corroboration) > 0
-                    and float(equity) > 20.0 * float(corroboration)):
-                return float(equity), True
-        return (float(balance) if _finite_num(balance)
+        equity = _plain_num(equity)
+        plain_balance = _plain_num(balance)
+        if equity is not None and equity > 0:
+            corroboration = plain_balance \
+                if plain_balance is not None \
+                and plain_balance > 0 else _plain_num(
+                    self._state.get("day_start_balance"))
+            if not (corroboration is not None
+                    and corroboration > 0
+                    and equity > 20.0 * corroboration):
+                return equity, True
+        return (plain_balance if plain_balance is not None
                 else balance), False
 
     @_locked
@@ -1454,7 +1589,7 @@ class RiskGuards:
             # Degenerate money is UNKNOWN money, same as None.
             pnl_money = None
         if pnl_money is not None:
-            pnl_money = float(pnl_money)
+            pnl_money = _plain_num(pnl_money)
         self._book_pnl(pnl_money)
         st["trades_today"] += 1
         if pnl_money is not None and pnl_money < 0:

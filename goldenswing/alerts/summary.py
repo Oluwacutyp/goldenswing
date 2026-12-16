@@ -13,6 +13,7 @@ import re
 from datetime import date, datetime, timezone
 
 from ..live.market_hours import trading_day
+from ..live.preflight import _respelled_keys
 from .model import MAX_MONEY, MAX_R, bounded_number, exact_int, single_line_text
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -58,7 +59,11 @@ def _day_of(rec: dict) -> str | None:
 
 def _fin(x, cap=MAX_MONEY):
     """Bounded finite number or None: bool/str refused, huge
-    magnitude unknown (never a 300-digit formatted lie)."""
+    magnitude unknown (never a 300-digit formatted lie).
+    Exact types only: a float subclass lying in __float__
+    reported 0% drawdown over a stored 50% (risk6c)."""
+    if type(x) not in (int, float):
+        return None
     return bounded_number(x, cap)
 
 
@@ -119,6 +124,15 @@ def build_daily_summary(*, day: str | None = None,
         except Exception:  # noqa: BLE001 — torn journal is unknown
             record_list = []
             records_known = False
+    if records_known and any(
+            _respelled_keys(r, ("type", "ts", "timestamp",
+                                "alert_id", "pnl_money",
+                                "r_net"))
+            for r in record_list if type(r) is dict):
+        # A respelled duplicate field ("tуpe"="open" beside
+        # type="close", risk6c) is a second read of the row;
+        # counting the exact spelling fabricates the day.
+        records_known = False
     # Duplicate journal rows (same type + alert_id) count once:
     # a replayed close is not a second trade.  Id-less rows
     # cannot be told apart and all count.
@@ -201,20 +215,45 @@ def build_daily_summary(*, day: str | None = None,
         lines.append("Open positions: unknown")
     elif positions_count:
         lines.append(f"Open positions: {positions_count}")
-    if _fin(balance) is not None:
-        lines.append(f"Balance: {_fin(balance):,.2f}")
+    if balance is not None:
+        # Present-but-corrupt balance was silently omitted
+        # beside a healthy-looking recap (risk6c).
+        lines.append(f"Balance: {_fin(balance):,.2f}"
+                     if _fin(balance) is not None
+                     else "Balance: unknown")
     drawdown = _fin(drawdown_pct)
-    if drawdown is not None and 0.0 <= drawdown <= 1.0:
-        lines.append(f"Drawdown today: {drawdown:.1%}")
+    if drawdown_pct is not None:
+        # Same for drawdown: NaN/negative/>100%/junk omitted
+        # the line entirely — unknown, never absent.
+        lines.append(f"Drawdown today: {drawdown:.1%}"
+                     if drawdown is not None
+                     and 0.0 <= drawdown <= 1.0
+                     else "Drawdown today: unknown")
+    halt_unknown = halted is not True and halted is not False
     if halted is True:
         reason = single_line_text(halt_reason, "", 200) \
             or "no reason given"
         lines.append("")
         lines.append(f"⛔ RISK HALT ACTIVE — {reason}")
         lines.append("new risk denied until a human resets the halt")
-    if halted is not True and halted is not False:
+    elif halted is False and (
+            (type(halt_reason) is str and halt_reason.strip())
+            or (halt_reason is not None
+                and type(halt_reason) is not str)):
+        # A recorded halt reason beside "not halted" is a
+        # contradiction, not a healthy recap (risk6c).
+        halt_unknown = True
+    if halted is False and drawdown is not None \
+            and drawdown >= 0.15:
+        # 15% is the sole drawdown halt: at/over it with no
+        # halt flagged, the guard state contradicts itself.
+        lines.append("⚠️ Drawdown at/over the 15% limit but "
+                     "no halt flagged — halt state unproven")
+        halt_unknown = True
+    if halt_unknown:
         lines.append("Halt state: unknown")
-    if halted is not True and known and records_known:
+    if halted is not True and not halt_unknown \
+            and known and records_known:
         wr = len(wins) / len(known)
         suffix = " (partial — PnL unknown excluded)" \
             if pnl_unknown else ""

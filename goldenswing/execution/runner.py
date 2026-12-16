@@ -879,8 +879,18 @@ class LiveRunner:
         # executor (dry mode); on the live host paper is a side book
         # and must not halt real trading.
         if self.live_executor is self.paper:
+            # Risk6b: book even when the account read is
+            # junk/raising — the dropped outcome never tripped
+            # the consecutive-loss halt.  Unknown balance books
+            # as 0.0; the streak/latch legs still run.
+            try:
+                _bal = _finite_float(
+                    getattr(self.paper.account_state(),
+                            "balance", None))
+            except Exception:  # noqa: BLE001 — book without it
+                _bal = None
             self.guards.record_outcome(
-                record.pnl_money, self.paper.account_state().balance)
+                record.pnl_money, _bal or 0.0)
 
     # ------------------------------------------------------------ helpers
     @staticmethod
@@ -2114,7 +2124,14 @@ class LiveRunner:
             records = self.journal.records()
         except Exception:
             records = []
-        gst = self.guards.state
+        try:
+            gst = self.guards.state
+        except Exception:  # noqa: BLE001 — unknown, not unhalted
+            gst = {"halted": True,
+                   "halt_reason": "risk guards unreadable"}
+        if not isinstance(gst, dict):
+            gst = {"halted": True,
+                   "halt_reason": "risk guards unreadable"}
         balance = None
         drawdown = None
         open_pos = 0
@@ -2133,7 +2150,8 @@ class LiveRunner:
             pass
         text = build_daily_summary(
             day=day,
-            records=records, halted=bool(gst.get("halted")),
+            records=records,
+            halted=gst.get("halted") is not False,
             halt_reason=str(gst.get("halt_reason") or ""),
             balance=balance, drawdown_pct=drawdown,
             open_positions=open_pos, alerts_sent=n_alerts_sent)
@@ -2812,8 +2830,16 @@ class _LiveManager:
             exit_price=exit_price, reason=ev.reason, pnl_money=pnl,
             r_net=r_net, hold_bars=hold_bars,
             instrument=pos.symbol)
-        acct = self.mt5.account_state()
-        self.runner.guards.record_outcome(pnl, acct.balance)
+        # Risk6b: book even when the account read is
+        # junk/raising (see _on_paper_close) — never crash the
+        # close path after the journal record, never drop the
+        # streak outcome.
+        try:
+            _bal = _finite_float(
+                getattr(self.mt5.account_state(), "balance", None))
+        except Exception:  # noqa: BLE001 — book without it
+            _bal = None
+        self.runner.guards.record_outcome(pnl, _bal or 0.0)
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -54,10 +54,29 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
+from ..live.preflight import _respelled_keys
 from .bundle import (BUNDLE_MANIFEST_NAME, _validate_member_name,
                      bundle_manifest_bytes, bytes_member)
 from .callbacks import _redact_text, _safe_exc
 from .markup import _clean_text
+
+
+def _exact_text(value) -> str | None:
+    """A str's stored text, never a subclass override: a
+    lying strip() once turned "hello" into "/pause" and a
+    lying __eq__/__hash__ claimed "/status" was the public
+    "/help" for reply routing (risk6c)."""
+    if not isinstance(value, str):
+        return None
+    return str.__getitem__(value, slice(None))
+
+
+def _shape_ok(container, known) -> bool:
+    """Exact dict with no respelled duplicate authority keys
+    ("frоm"/"sender_chаt"/"is_bоt" beside the exact field,
+    risk6c): a second read of who sent this is refused."""
+    return type(container) is dict \
+        and not _respelled_keys(container, known)
 
 _log = logging.getLogger(__name__)
 
@@ -168,7 +187,7 @@ def _normalize_command_name(name) -> str | None:
     then the result must be a reachable Telegram command name."""
     if not isinstance(name, str):
         return None
-    text = name.strip().lower()
+    text = _exact_text(name).strip().lower()
     if text and not text.startswith("/"):
         text = "/" + text
     return text if _COMMAND_NAME_RE.match(text) else None
@@ -819,14 +838,26 @@ def _msg_of(update) -> dict:
 
 
 def _msg_and_edited(update) -> tuple[dict, bool]:
-    """(message dict, came-from-edited_message)."""
-    if not isinstance(update, dict):
+    """(message dict, came-from-edited_message).
+
+    Exact shapes only (risk6c): a dict subclass lying in
+    .get named the owner over a stored mirror sender; both
+    message AND edited_message present re-executed a write
+    command as a fresh one; respelled duplicate keys are a
+    second read of the update.  All refused as no message."""
+    if not _shape_ok(update, ("message", "edited_message",
+                              "callback_query", "update_id")):
         return {}, False
-    for key in ("message", "edited_message"):
-        msg = update.get(key)
-        if isinstance(msg, dict):
-            return msg, key == "edited_message"
-    return {}, False
+    present = [k for k in ("message", "edited_message")
+               if k in update]
+    if len(present) != 1:
+        return {}, False
+    key = present[0]
+    msg = update.get(key)
+    if not _shape_ok(msg, ("text", "from", "chat",
+                           "sender_chat")):
+        return {}, False
+    return msg, key == "edited_message"
 
 
 def _norm_bot_username(value, *, strip_at: bool = True) -> str | None:
@@ -842,7 +873,7 @@ def _norm_bot_username(value, *, strip_at: bool = True) -> str | None:
     Telegram never sends, not this bot (tg5b)."""
     if not isinstance(value, str):
         return None
-    name = value.strip()
+    name = _exact_text(value).strip()
     if strip_at:
         name = name.removeprefix("@")
     if not name or not all(c.isascii() and (c.isalnum() or c == "_")
@@ -852,8 +883,8 @@ def _norm_bot_username(value, *, strip_at: bool = True) -> str | None:
 
 
 def _sub_id(container, key: str) -> str | None:
-    sub = container.get(key) if isinstance(container, dict) else None
-    if not isinstance(sub, dict):
+    sub = container.get(key) if type(container) is dict else None
+    if not _shape_ok(sub, ("id", "is_bot", "type")):
         return None
     return _valid_tg_id(sub.get("id"))
 
@@ -868,22 +899,26 @@ def _authority_junk(container) -> bool:
     - ``from.is_bot`` set (anything but exactly False/absent) —
       a bot account never commands the engine, owner id or not.
     """
-    if not isinstance(container, dict):
+    if not _shape_ok(container, ("text", "from", "chat",
+                                 "sender_chat", "message")):
         return True
     if container.get("sender_chat") is not None:
         return True
     sender = container.get("from")
-    return isinstance(sender, dict) and "is_bot" in sender \
+    if sender is not None and not _shape_ok(
+            sender, ("id", "is_bot", "type")):
+        return True
+    return type(sender) is dict and "is_bot" in sender \
         and sender.get("is_bot") is not False
 
 
 def _chat_type(container) -> str | None:
     """The ``chat.type`` of a message dict, None when absent/junk."""
-    chat = container.get("chat") if isinstance(container, dict) else None
-    if not isinstance(chat, dict):
+    chat = container.get("chat") if type(container) is dict else None
+    if not _shape_ok(chat, ("id", "is_bot", "type")):
         return None
-    ctype = chat.get("type")
-    return ctype if isinstance(ctype, str) and ctype else None
+    ctype = _exact_text(chat.get("type"))
+    return ctype if ctype else None
 
 
 def _is_owner(update: dict, owner_chat_id: str | int | None,
@@ -944,8 +979,12 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     does the old shape apply: the tapper must be the chat id (a DM)
     and the message must sit in the owner chat.
     """
-    query = update.get("callback_query") if isinstance(update, dict) else None
-    if not isinstance(query, dict):
+    if not _shape_ok(update, ("message", "edited_message",
+                              "callback_query", "update_id")):
+        return False
+    query = update.get("callback_query")
+    if not _shape_ok(query, ("from", "message", "sender_chat",
+                             "text", "chat")):
         return False
     if _authority_junk(query):
         # Tapper shape only: the button MESSAGE's from is the bot
@@ -965,7 +1004,8 @@ def is_owner_callback(update: dict, owner_chat_id: str | int | None,
     if from_id != chat:
         return False
     msg = query.get("message")
-    if not isinstance(msg, dict):
+    if not _shape_ok(msg, ("text", "from", "chat",
+                           "sender_chat")):
         return False
     # Legacy trusts the chat: a present chat.type must be private.
     ctype = _chat_type(msg)
@@ -1019,7 +1059,10 @@ def reply_chat_for_command(name, chat_id, owner_chat_id,
     _chat, user, _source = effective_owner_gate(
         owner_chat_id, owner_user_id)
     asking = _valid_tg_id(chat_id)
-    if isinstance(name, str) and name in _PUBLIC_COMMANDS \
+    # Stored text only: a subclass claiming "/help" over a
+    # stored "/status" routed the sensitive reply into the
+    # asking chat (risk6c).
+    if _exact_text(name) in _PUBLIC_COMMANDS \
             and asking is not None:
         return asking
     # Sensitive, junk-named, or junk-chat: the owner's DM when
@@ -1112,8 +1155,8 @@ class CommandRouter:
         non-text text, junk chat/from) is ignored, never raised
         into the poll loop."""
         msg, edited = _msg_and_edited(update)
-        raw_text = msg.get("text")
-        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        raw_text = _exact_text(msg.get("text"))
+        text = raw_text.strip() if raw_text is not None else ""
         via_alias = False
         if not text.startswith("/"):
             alias = self.aliases.get(" ".join(text.lower().split()))

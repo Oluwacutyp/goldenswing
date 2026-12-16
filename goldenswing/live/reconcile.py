@@ -33,7 +33,8 @@ from goldenswing.live.monitor import (
     append_trade_to_journal,
 )
 from goldenswing.live.journal_lock import journal_transaction, append_journal_record
-from ..state_io import atomic_write_json
+from goldenswing.live.preflight import _canon, _respelled_keys
+from ..state_io import atomic_write_json, loads_state_json
 
 # Reconciliation event types.
 STOP_EXECUTED = "broker_stop_executed"
@@ -57,11 +58,16 @@ _EVENTS = frozenset({
 
 def _finite(value, *, positive=False, nonnegative=False):
     """A finite number or None: bools/strings/NaN/inf are
-    corrupt broker facts, never coerced into a journal fact."""
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float)):
+    corrupt broker facts, never coerced into a journal fact.
+    Exact types only (risk6c): a float subclass lying in
+    __float__ reported 0% heat over a stored 5%, and a huge
+    int crashed float() instead of reading corrupt."""
+    if type(value) not in (int, float):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(out):
         return None
     if positive and out <= 0:
@@ -72,19 +78,39 @@ def _finite(value, *, positive=False, nonnegative=False):
 
 
 def _clean_id(value) -> str | None:
-    return value if isinstance(value, str) and value.strip() \
-        else None
+    # Exact str, stored value: a subclass lying in strip/eq
+    # named a different trade than it carries (risk6c).
+    return value if type(value) is str and value.strip() \
+        and len(value) <= 512 else None
 
 
 def _exact_int(value) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
+    if type(value) is int:
         return value
-    if isinstance(value, float) and math.isfinite(value) \
+    if type(value) is float and math.isfinite(value) \
             and value.is_integer():
         return int(value)
     return None
+
+
+_JOURNAL_KEYS = ("v", "seq", "type", "trade_id", "event",
+                 "needs_review", "blind_window", "side", "qty",
+                 "gap_start", "started_at", "ended_at", "kind")
+
+
+def _loads_journal_line(line: str) -> dict | None:
+    """One journal record, strict (risk6c): duplicate keys
+    last-wins cleared a needs-review divergence, NaN/1e999
+    poisoned facts, and a respelled duplicate key is a second
+    read of the record.  Corrupt -> None, never a fact."""
+    try:
+        d = loads_state_json(line)
+    except ValueError:
+        return None
+    if type(d) is not dict \
+            or _respelled_keys(d, _JOURNAL_KEYS):
+        return None
+    return d
 
 
 def append_reconciliation_to_journal(
@@ -108,21 +134,28 @@ def append_reconciliation_to_journal(
     """
     if _clean_id(trade_id) is None:
         raise ValueError("reconciliation trade_id is corrupt")
-    if event not in _EVENTS:
+    if type(event) is not str or event not in _EVENTS:
         raise ValueError(f"reconciliation event unknown: "
                          f"{event!r}")
-    if not isinstance(broker_ts, str) or not broker_ts.strip():
+    if type(broker_ts) is not str or not broker_ts.strip():
         raise ValueError("reconciliation broker_ts is corrupt")
-    if not isinstance(blind_window, (tuple, list)) \
+    if type(blind_window) not in (tuple, list) \
             or len(blind_window) != 2 or any(
-                not isinstance(x, str) or not x.strip()
+                type(x) is not str or not x.strip()
                 for x in blind_window) \
             or blind_window[0] > blind_window[1]:
         raise ValueError("reconciliation blind window corrupt")
+    if type(needs_review) is not bool:
+        # "yes" silently wrote needs_review=False and the
+        # divergence never blocked startup (risk6c).
+        raise ValueError("reconciliation needs_review corrupt")
+    if type(note) is not str:
+        raise ValueError("reconciliation note corrupt")
     if close_price is not None and _finite(
             close_price, positive=True) is None:
         raise ValueError("reconciliation close_price corrupt")
-    if close_qty is not None and _finite(close_qty) is None:
+    if close_qty is not None and _finite(
+            close_qty, nonnegative=True) is None:
         raise ValueError("reconciliation close_qty corrupt")
     clean_range = None
     if traversed_range is not None:
@@ -148,8 +181,8 @@ def append_reconciliation_to_journal(
         "traversed_range": clean_range,
         "ticks_observed": False,
         "bars_observed": False,
-        "needs_review": needs_review is True,
-        "note": note if isinstance(note, str) else "",
+        "needs_review": needs_review,
+        "note": note,
     }
     return append_journal_record(journal_path, record)
 
@@ -188,7 +221,7 @@ def _open_trade_ids(journal_path: str) -> dict:
             if not line:
                 continue
             try:
-                d = upcast_trade_record(json.loads(line))
+                d = upcast_trade_record(_loads_journal_line(line))
             except (json.JSONDecodeError, ValueError, TypeError,
                     AttributeError):
                 continue
@@ -231,18 +264,21 @@ def _validate_broker_payload(broker_open, broker_closed,
     journal write: a duplicate or corrupt entry discovered
     halfway would leave a half-reconciled journal (and a
     duplicate close would write a duplicate trade summary)."""
-    if not isinstance(broker_open, (list, tuple)) \
-            or not isinstance(broker_closed, (list, tuple)):
+    if type(broker_open) not in (list, tuple) \
+            or type(broker_closed) not in (list, tuple):
         raise TypeError("broker state is not a list")
-    if not isinstance(gap_start, str) or not gap_start.strip() \
-            or not isinstance(gap_end, str) \
+    if type(gap_start) is not str or not gap_start.strip() \
+            or type(gap_end) is not str \
             or not gap_end.strip() or gap_start > gap_end:
         raise ValueError("blind window is corrupt")
     if _finite(last_observed_price, positive=True) is None:
         raise ValueError("last observed price is corrupt")
     seen: set = set()
     for entry in list(broker_open) + list(broker_closed):
-        if not isinstance(entry, dict):
+        if type(entry) is not dict or _respelled_keys(entry, (
+                "trade_id", "qty", "risk_pct", "close_price",
+                "close_qty", "close_time", "reason",
+                "r_multiple")):
             raise TypeError("broker entry is not a mapping")
         tid = _clean_id(entry.get("trade_id"))
         if tid is None:
@@ -269,12 +305,13 @@ def _validate_broker_payload(broker_open, broker_closed,
         r_mult = entry.get("r_multiple", 0.0)
         if _finite(r_mult) is None or abs(float(r_mult)) > 1e6:
             raise ValueError("broker r_multiple is corrupt")
-        if entry.get("reason", "unknown") not in (
-                "stop", "target", "unknown"):
+        if type(entry.get("reason", "unknown")) is not str \
+                or entry.get("reason", "unknown") not in (
+                    "stop", "target", "unknown"):
             raise ValueError("broker close reason is corrupt")
         close_time = entry.get("close_time")
         if close_time is not None and (
-                not isinstance(close_time, str)
+                type(close_time) is not str
                 or not close_time.strip()):
             raise ValueError("broker close_time is corrupt")
 
@@ -468,7 +505,7 @@ def _has_reconciliation_event(journal_path: str, trade_id: str,
             if not line:
                 continue
             try:
-                d = upcast_trade_record(json.loads(line))
+                d = upcast_trade_record(_loads_journal_line(line))
             except (json.JSONDecodeError, ValueError, TypeError,
                     AttributeError):
                 continue
@@ -494,7 +531,7 @@ def _has_reconnection_marker(journal_path: str, gap_start: str) -> bool:
             if not line:
                 continue
             try:
-                d = upcast_trade_record(json.loads(line))
+                d = upcast_trade_record(_loads_journal_line(line))
             except (json.JSONDecodeError, ValueError, TypeError,
                     AttributeError):
                 continue
@@ -546,7 +583,7 @@ def resolve_divergence(journal_path: str, trade_id: str, note: str,
         resolve_divergence(jp, "t-0007", "closed stray broker position manually")
     """
     if _clean_id(trade_id) is None \
-            or not isinstance(note, str) or not note.strip():
+            or type(note) is not str or not note.strip():
         raise ValueError("divergence clearance is corrupt")
     now = now or datetime.now(timezone.utc)
     record = {
@@ -574,19 +611,48 @@ def _unresolved_divergences(journal_path: str) -> dict:
             line = line.strip()
             if not line:
                 continue
-            try:
-                d = upcast_trade_record(json.loads(line))
-            except (json.JSONDecodeError, ValueError, TypeError,
-                    AttributeError):
+            d = _loads_journal_line(line)
+            if d is None:
+                # Corrupt line (risk6c): duplicate keys
+                # last-wins cleared needs_review, a respelled
+                # needs_review key hid it.  A corrupt line
+                # that names a reconciliation/divergence is
+                # pending review, never silence; it can never
+                # act as a clearance.
+                try:
+                    raw = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    raw = None
+                if type(raw) is dict:
+                    canon_keys = {_canon(k) for k in raw
+                                  if type(k) is str}
+                    canon_vals = {_canon(v) for v in raw.values()
+                                  if type(v) is str}
+                    if "needs_review" in canon_keys \
+                            or "reconciliation" in canon_vals \
+                            or DIVERGENCE in canon_vals:
+                        tid = _clean_id(raw.get("trade_id")) \
+                            or "<corrupt-journal-line>"
+                        pending[tid] = {
+                            "event": raw.get("event")
+                            if type(raw.get("event")) is str
+                            else DIVERGENCE}
                 continue
-            if not isinstance(d, dict):
+            try:
+                d = upcast_trade_record(d)
+            except (ValueError, TypeError, AttributeError):
                 continue
             t = d.get("type")
             tid = _clean_id(d.get("trade_id"))
             if tid is None:
                 continue
-            if t == "reconciliation" \
-                    and d.get("needs_review") is True:
+            if type(t) is str \
+                    and _canon(t) == "reconciliation" \
+                    and d.get("needs_review") is not False \
+                    and "needs_review" in d:
+                # Exact True, "true", 1, any junk: review
+                # state unknown fails closed.  Only an exact
+                # False carries no obligation (risk6c).
                 pending[tid] = d
             elif (t == "review"
                     and d.get("event") == DIVERGENCE_CLEARED
@@ -606,7 +672,7 @@ def _closed_trade_ids(journal_path: str) -> set:
             if not line:
                 continue
             try:
-                d = upcast_trade_record(json.loads(line))
+                d = upcast_trade_record(_loads_journal_line(line))
             except (json.JSONDecodeError, ValueError, TypeError,
                     AttributeError):
                 continue
@@ -626,12 +692,15 @@ def compute_heat(broker_open: list[dict]) -> float:
     compares False against every limit and negative heat
     offsets real exposure, so either would silently
     over-leverage."""
-    if not isinstance(broker_open, (list, tuple)):
+    if type(broker_open) not in (list, tuple):
         raise TypeError("broker_open is not a list")
     total = 0.0
     for entry in broker_open:
-        if not isinstance(entry, dict):
+        if type(entry) is not dict:
             raise TypeError("broker entry is not a mapping")
+        if _respelled_keys(entry, ("trade_id", "qty",
+                                   "risk_pct")):
+            raise ValueError("risk_pct is corrupt")
         if entry.get("risk_pct") is None:
             continue
         risk = _finite(entry["risk_pct"], nonnegative=True)
@@ -797,19 +866,19 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    e = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(e, dict):
+                # Strict (risk6c): duplicate/respelled keys
+                # in a gap sidecar could erase an ended gap
+                # and skip its reconciliation entirely.
+                e = _loads_journal_line(line)
+                if e is None:
                     continue
                 started, ended_at = (e.get("started_at"),
                                      e.get("ended_at"))
                 if e.get("kind") == "ended" \
-                        and isinstance(started, str) \
+                        and type(started) is str \
                         and started.strip() \
                         and (ended_at is None or (
-                            isinstance(ended_at, str)
+                            type(ended_at) is str
                             and ended_at >= started)):
                     ended.append(e)
     ended.sort(key=lambda e: e["started_at"])

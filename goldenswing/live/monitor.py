@@ -35,6 +35,44 @@ from goldenswing.live.journal_lock import (
 from enum import Enum
 from ..state_io import (atomic_write_json, loads_state_json,
                         read_state_text)
+from .preflight import _canon, _respelled_keys
+
+
+def _exact_int(value) -> int | None:
+    """Exact int (never bool/subclass) or None (risk6c)."""
+    return value if type(value) is int else None
+
+
+def _finite(value, cap: float = 1e6) -> float | None:
+    """Exact finite bounded number or None: a float subclass
+    lying in __float__, NaN/inf/1e999 and junk are corrupt,
+    never a metric the monitor can judge NOMINAL on."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) and abs(out) <= cap \
+        else None
+
+
+def _parse_stamp(value):
+    """An ISO datetime stamp or None.  Date-only is a guess,
+    junk is unknown — neither is a halt clock (risk6c)."""
+    from datetime import datetime, timezone
+    if type(value) is not str or ":" not in value:
+        return None
+    text = value.strip()
+    try:
+        ts = datetime.fromisoformat(
+            text[:-1] + "+00:00" if text.endswith(("Z", "z"))
+            else text)
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts
 
 
 class Status(Enum):
@@ -125,6 +163,10 @@ class LiveStats:
     reconciliations: int = 0
 
     def record_zone_outcome(self, respected: bool):
+        if type(respected) is not bool:
+            # "false" is truthy: junk counted as a respected
+            # zone and diluted the fast layer (risk6c).
+            raise ValueError("zone outcome is not a bool")
         self.zones_touched += 1
         if respected:
             self.zones_respected += 1
@@ -136,6 +178,11 @@ class LiveStats:
 
     def record_trade(self, r_multiple: float, record: dict | None = None):
         """Record a closed trade. Call for every trade, probation or not."""
+        if _finite(r_multiple) is None:
+            # NaN R poisoned total_r and every later check
+            # compared False into NOMINAL (risk6c).
+            raise ValueError("trade R is corrupt")
+        r_multiple = float(r_multiple)
         self.trades += 1
         self.total_r += r_multiple
         if r_multiple > 0:
@@ -190,8 +237,8 @@ class LiveStats:
         start_seq = 0
         if snapshot_path and os.path.exists(snapshot_path):
             try:
-                with open(snapshot_path, encoding="utf-8-sig") as f:
-                    snap = json.load(f)
+                snap = loads_state_json(
+                    read_state_text(snapshot_path))
                 if _snapshot_usable(snap, total):
                     stats.trades = int(snap["trades"])
                     stats.wins = int(snap["wins"])
@@ -205,7 +252,7 @@ class LiveStats:
                     stats.trades_with_exec_data = int(snap.get("trades_with_exec_data", 0))
                     start_seq = int(snap["journal_seq"])
                 # else: stale/future snapshot -> fall through to full replay
-            except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+            except (OSError, KeyError, ValueError, TypeError):
                 pass  # corrupt snapshot -> full replay below
 
         if total == 0:
@@ -216,14 +263,24 @@ class LiveStats:
                 if not line:
                     continue
                 try:
-                    d = json.loads(line)
-                except json.JSONDecodeError:
+                    # Strict: duplicate keys last-wins forged
+                    # R (-5 then +5), NaN/1e999 poisoned the
+                    # projection into NOMINAL (risk6c).
+                    d = loads_state_json(line)
+                except ValueError:
                     continue  # corrupt line -> skip, never abort rebuild
+                if type(d) is not dict or _respelled_keys(d, (
+                        "v", "seq", "type", "trade_id",
+                        "r_multiple")):
+                    continue
                 try:
                     d = upcast_trade_record(d)
                 except ValueError:
                     raise  # future-version record -> fail closed, no silent skip
-                if int(d.get("seq", 0)) <= start_seq:
+                _seq = _exact_int(d.get("seq", 0))
+                if _seq is None or _seq < 0:
+                    continue
+                if _seq <= start_seq:
                     continue  # already covered by snapshot
                 # Three record types, one journal:
                 #   "trade"         -> P&L projection (r_multiple on actual fills)
@@ -241,10 +298,14 @@ class LiveStats:
                 if rtype in ("reconciliation", "reconnection", "review"):
                     stats.reconciliations += 1
                     continue
-                r = d.get("r_multiple")
+                if rtype != "trade":
+                    # A respelled/invented type ("trаde") fell
+                    # through and counted as a trade (risk6c).
+                    continue
+                r = _finite(d.get("r_multiple"))
                 if r is None:
                     continue
-                stats.record_trade(float(r), record=d)
+                stats.record_trade(r, record=d)
         return stats
 
     def record_fill(self, fill: dict):
@@ -322,8 +383,10 @@ def upcast_trade_record(d: dict) -> dict:
     this mechanically: same trades in old vs new shape must yield identical
     LiveStats on the overlapping metric set.
     """
+    if type(d) is not dict:
+        raise ValueError("trade record is not a mapping")
     v = d.get("v", 1)  # v1 records predate the version field
-    if not isinstance(v, int) or v < 1:
+    if type(v) is not int or v < 1:
         raise ValueError(f"invalid trade record version: {v!r} — refusing to guess")
     if v > JOURNAL_RECORD_VERSION:
         raise ValueError(
@@ -357,10 +420,39 @@ def upcast_trade_record(d: dict) -> dict:
 
 def _snapshot_usable(snap: dict, journal_len: int) -> bool:
     """A snapshot is usable only if its schema matches AND it doesn't claim
-    more history than the journal contains."""
-    if snap.get("schema_v", 1) != SNAPSHOT_SCHEMA_VERSION:
+    more history than the journal contains.  Every counter is
+    validated (risk6c): wins>trades / NaN total_r in a forged
+    snapshot projected straight into a NOMINAL check."""
+    if type(snap) is not dict or _respelled_keys(snap, (
+            "schema_v", "journal_seq", "trades", "wins",
+            "total_r", "gross_win_r", "gross_loss_r",
+            "recent_rs", "recent_records", "field_counts",
+            "total_execution_cost_r",
+            "trades_with_exec_data")):
+        return False
+    if snap.get("schema_v", 1) != SNAPSHOT_SCHEMA_VERSION \
+            or type(snap.get("schema_v", 1)) is not int:
         return False  # stale projection format -> discard, full replay
-    sseq = int(snap.get("journal_seq", 0))
+    sseq = _exact_int(snap.get("journal_seq", 0))
+    trades = _exact_int(snap.get("trades"))
+    wins = _exact_int(snap.get("wins"))
+    if sseq is None or trades is None or wins is None \
+            or trades < 0 or not 0 <= wins <= trades:
+        return False
+    if any(_finite(snap.get(k)) is None for k in (
+            "total_r", "gross_win_r", "gross_loss_r")):
+        return False
+    recent = snap.get("recent_rs")
+    if type(recent) is not list or len(recent) > 60 \
+            or any(_finite(r) is None for r in recent):
+        return False
+    if type(snap.get("recent_records", [])) is not list \
+            or type(snap.get("field_counts", {})) is not dict:
+        return False
+    if _finite(snap.get("total_execution_cost_r", 0.0)) is None \
+            or _exact_int(snap.get(
+                "trades_with_exec_data", 0)) is None:
+        return False
     return 0 < sseq <= journal_len
 
 
@@ -485,6 +577,12 @@ def write_snapshot(snapshot_path: str, live: "LiveStats", journal_seq: int) -> N
 
 def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     """95% Wilson score interval for a binomial rate. Safe at small n."""
+    if _exact_int(k) is None or _exact_int(n) is None \
+            or n < 0 or not 0 <= k <= n \
+            or _finite(z, 100.0) is None or z <= 0:
+        # wins>trades crashed math.sqrt mid-check; corrupt
+        # counts are refused, never an interval (risk6c).
+        raise ValueError("wilson counts corrupt")
     if n == 0:
         return (0.0, 1.0)
     p = k / n
@@ -549,7 +647,51 @@ class DivergenceMonitor:
         # backtests when a new schema field goes live.
         self.segment_baselines = segment_baselines or {}
 
+    def _corrupt_inputs(self, live, segment_checks) -> bool:
+        """Junk/raising stats read NOMINAL (NaN total_r) or
+        crashed the check (wins>trades) before risk6c: corrupt
+        evidence is HALT-shaped, never nominal, never a crash
+        the caller might swallow into full risk."""
+        try:
+            counts = (live.trades, live.wins, live.zones_touched,
+                      live.zones_respected,
+                      live.consecutive_violations)
+            if any(_exact_int(c) is None or c < 0
+                   or c > 10_000_000 for c in counts):
+                return True
+            if live.wins > live.trades \
+                    or live.zones_respected > live.zones_touched:
+                return True
+            if _finite(live.total_r) is None:
+                return True
+            b = self.baseline
+            if _finite(b.zone_respect, 1.0) is None \
+                    or not 0.0 <= b.zone_respect <= 1.0 \
+                    or _finite(b.win_rate, 1.0) is None \
+                    or not 0.0 <= b.win_rate <= 1.0 \
+                    or _finite(b.avg_r) is None:
+                return True
+            for c in (segment_checks or []):
+                if type(c) is not Check \
+                        or type(c.metric) is not str \
+                        or _exact_int(c.n) is None or c.n < 0 \
+                        or type(c.escalation_eligible) is not bool \
+                        or c.segment_status not in (
+                            None, "OK", "THIN", "INSUFFICIENT",
+                            "N/A") \
+                        or any(_finite(v) is None for v in (
+                            c.live, c.baseline, c.low_95,
+                            c.high_95, c.low_99, c.high_99)) \
+                        or c.low_95 > c.high_95 \
+                        or c.low_99 > c.high_99:
+                    return True
+        except Exception:  # noqa: BLE001 — raising property
+            return True
+        return False
+
     def check(self, live: LiveStats, segment_checks: list[Check] | None = None) -> tuple[Status, list[Check]]:
+        if self._corrupt_inputs(live, segment_checks):
+            return Status.HALT, []
         checks = self._build_checks(live)
         # Graduation quarantine: resolve escalation rights for segmented
         # checks BEFORE partitioning. The streak file persists across restarts.
@@ -634,9 +776,33 @@ class DivergenceMonitor:
             return {}
         try:
             data = loads_state_json(read_state_text(p))
-            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
+        if type(data) is not dict:
+            return {}
+        # Junk entries granted graduation or crashed the
+        # update (risk6c): only sane streak/last_n pairs load,
+        # and a respelled duplicate metric drops both reads.
+        canon_names = {}
+        for name in data:
+            if type(name) is str:
+                canon_names.setdefault(_canon(name), []).append(name)
+        out = {}
+        for name, entry in data.items():
+            if type(name) is not str \
+                    or len(canon_names.get(_canon(name), [])) != 1 \
+                    or type(entry) is not dict \
+                    or _respelled_keys(entry, ("streak", "last_n")):
+                continue
+            streak = _exact_int(entry.get("streak"))
+            last_n = _exact_int(entry.get("last_n"))
+            if streak is None or last_n is None \
+                    or not 0 <= streak <= 10_000 \
+                    or last_n < 0 \
+                    or (streak > 0 and last_n == 0):
+                continue
+            out[name] = {"streak": streak, "last_n": last_n}
+        return out
 
     def _save_segment_streaks(self, streaks: dict) -> None:
         # Seam write (win5c): fixed tmp was a symlink
@@ -655,6 +821,10 @@ class DivergenceMonitor:
             streaks.pop(name, None)
             return streaks
         entry = streaks.get(name, {"streak": 0, "last_n": 0})
+        if type(entry) is not dict \
+                or _exact_int(entry.get("streak")) is None \
+                or _exact_int(entry.get("last_n")) is None:
+            entry = {"streak": 0, "last_n": 0}
         if c.n != entry["last_n"]:
             entry = {"streak": entry["streak"] + 1, "last_n": c.n}
             streaks[name] = entry
@@ -670,7 +840,11 @@ class DivergenceMonitor:
             # Graduated, but the transition moment itself must not escalate:
             # require a persistent divergent signal, not a single boundary
             # crossing.
-            return streaks.get(c.metric, {}).get("streak", 0) >= self.SEGMENT_GRADUATION_CONFIRMATIONS
+            entry = streaks.get(c.metric)
+            streak = (_exact_int(entry.get("streak"))
+                      if type(entry) is dict else None)
+            return streak is not None \
+                and streak >= self.SEGMENT_GRADUATION_CONFIRMATIONS
         return False  # INSUFFICIENT/N/A never arrive as checks
 
     def check_segmented(self, result: MetricResult, baseline: float,
@@ -736,9 +910,33 @@ class DivergenceMonitor:
         # flag and default to eligible (core metrics always were).
         bad_windows = 0
         for line in lines:
-            d = json.loads(line)
-            eligible = [c for c in d["checks"]
-                        if c.get("escalation_eligible", True)]
+            try:
+                # Strict: a duplicate "checks" key last-wins
+                # erased three degraded windows, and a junk
+                # line crashed the check (risk6c).  Corrupt
+                # history is unknown, never clean.
+                d = loads_state_json(line)
+                if type(d) is not dict \
+                        or type(d.get("checks")) is not list:
+                    raise ValueError("history line corrupt")
+                eligible = []
+                for c in d["checks"]:
+                    if type(c) is not dict or _respelled_keys(
+                            c, ("live", "baseline", "low_95",
+                                "high_95",
+                                "escalation_eligible")) \
+                            or any(_finite(c.get(k)) is None
+                                   for k in ("live", "baseline",
+                                             "low_95",
+                                             "high_95")) \
+                            or c.get("escalation_eligible", True) \
+                            not in (True, False):
+                        raise ValueError("history check corrupt")
+                    if c.get("escalation_eligible", True):
+                        eligible.append(c)
+            except ValueError:
+                bad_windows += 1
+                continue
             n_bad95 = sum(1 for c in eligible
                           if c["live"] < c["baseline"]
                           and (c["baseline"] < c["low_95"]
@@ -782,7 +980,7 @@ class DivergenceMonitor:
 # Second HALT within 30 days requires manual clearance (escalation).
 # ---------------------------------------------------------------------------
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 @dataclass
@@ -810,14 +1008,58 @@ class RecoveryState:
 
     @classmethod
     def from_dict(cls, d: dict) -> "RecoveryState":
+        """Strict state read (risk6c): a respelled status, a
+        999 clean-streak, "false" probation or a junk halt
+        stamp once loaded as NOMINAL/full-risk or crashed
+        recovery.  Anything corrupt raises; the loader fails
+        closed to HALT."""
+        if type(d) is not dict or _respelled_keys(d, (
+                "status", "consecutive_clean", "halt_since",
+                "halt_timestamps", "probation_start_trades",
+                "is_probation", "probation_snapshot")):
+            raise ValueError("recovery state corrupt")
+        status_raw = d.get("status", "nominal")
+        if type(status_raw) is not str \
+                or status_raw not in {s.value for s in Status}:
+            raise ValueError("recovery status corrupt")
+        status = Status(status_raw)
+        clean = _exact_int(d.get("consecutive_clean", 0))
+        # Saved clean streaks are 0 or 1 (2 transitions and
+        # resets); 999 recovered DEGRADED in one check.
+        if clean is None or not 0 <= clean <= 1:
+            raise ValueError("consecutive_clean corrupt")
+        halt_since = d.get("halt_since")
+        if halt_since is not None \
+                and _parse_stamp(halt_since) is None:
+            raise ValueError("halt_since corrupt")
+        if status == Status.HALT and halt_since is None:
+            raise ValueError("halt without a halt stamp")
+        stamps = d.get("halt_timestamps", [])
+        if type(stamps) is not list or len(stamps) > 1000 \
+                or any(_parse_stamp(t) is None for t in stamps):
+            raise ValueError("halt_timestamps corrupt")
+        probation_start = _exact_int(
+            d.get("probation_start_trades", 0))
+        if probation_start is None \
+                or not 0 <= probation_start <= 10_000_000:
+            raise ValueError("probation_start_trades corrupt")
+        is_probation = d.get("is_probation", False)
+        if type(is_probation) is not bool \
+                or (is_probation and status != Status.DEGRADED):
+            raise ValueError("is_probation corrupt")
+        snapshot = d.get("probation_snapshot", {})
+        if type(snapshot) is not dict:
+            raise ValueError("probation_snapshot corrupt")
         return cls(
-            status=Status(d.get("status", "nominal")),
-            consecutive_clean=d.get("consecutive_clean", 0),
-            halt_since=d.get("halt_since"),
-            halt_timestamps=d.get("halt_timestamps", []),
-            probation_start_trades=d.get("probation_start_trades", 0),
-            is_probation=d.get("is_probation", False),
-            probation_snapshot=d.get("probation_snapshot", {}),
+            status=status,
+            consecutive_clean=clean,
+            halt_since=halt_since,
+            # One halt, one stamp: duplicates double-counted
+            # into the second-halt escalation.
+            halt_timestamps=list(dict.fromkeys(stamps)),
+            probation_start_trades=probation_start,
+            is_probation=is_probation,
+            probation_snapshot=snapshot,
         )
 
 
@@ -841,21 +1083,70 @@ class RecoveryController:
 
     def _load(self) -> RecoveryState:
         if os.path.exists(self.state_path):
-            with open(self.state_path, encoding="utf-8-sig") as f:
-                return RecoveryState.from_dict(json.load(f))
+            try:
+                # Strict seam: duplicate keys last-wins
+                # cleared a latched halt to nominal (risk6c).
+                state = RecoveryState.from_dict(loads_state_json(
+                    read_state_text(self.state_path)))
+            except (OSError, ValueError):
+                return self._corrupt_halt()
+            now = datetime.now(timezone.utc)
+            stamps = [_parse_stamp(t)
+                      for t in state.halt_timestamps]
+            if state.halt_since is not None:
+                stamps.append(_parse_stamp(state.halt_since))
+            if any(t is not None
+                   and t > now + timedelta(days=1)
+                   for t in stamps):
+                return self._corrupt_halt()  # future halt clock
+            if state.status != Status.HALT and any(
+                    t is not None
+                    and now - t < timedelta(
+                        days=self.PROBATION_MIN_DAYS)
+                    for t in stamps):
+                # NOMINAL beside a halt from yesterday: the
+                # 7-day observation + probation path cannot
+                # have completed — the state contradicts
+                # itself and reads full-risk (risk6c).
+                return self._corrupt_halt()
+            return state
         return RecoveryState()
 
+    def _corrupt_halt(self) -> RecoveryState:
+        now = self._now()
+        return RecoveryState(status=Status.HALT,
+                             halt_since=now,
+                             halt_timestamps=[now])
+
     def _save(self):
-        with open(self.state_path, "w", encoding="utf-8", errors="replace") as f:
-            json.dump(self.state.to_dict(), f)
+        atomic_write_json(self.state_path, self.state.to_dict())
 
     def _now(self) -> str:
         return datetime.now(timezone.utc).isoformat()
 
     def evaluate(self, live: LiveStats) -> tuple[Status, str]:
         """Advance the state machine. Returns (status, reason)."""
-        signal, checks = self.monitor.check(live)
         st = self.state
+        if type(st) is not RecoveryState \
+                or st.status not in tuple(Status) \
+                or _exact_int(st.consecutive_clean) is None \
+                or not 0 <= st.consecutive_clean <= 1 \
+                or _exact_int(st.probation_start_trades) is None \
+                or st.probation_start_trades < 0 \
+                or type(st.is_probation) is not bool:
+            # Mutated/corrupt in-memory state must not ride
+            # into NOMINAL (risk6c).
+            self.state = self._corrupt_halt()
+            self._save()
+            return Status.HALT, ("HALT: recovery state corrupt "
+                                 "— manual review required")
+        signal, checks = self.monitor.check(live)
+        if signal == Status.HALT and st.status != Status.HALT \
+                and not checks:
+            # Corrupt live evidence (check() HALT with no
+            # checks): latch, never follow a junk signal
+            # into a lesser state.
+            return self._enter_halt("corrupt live evidence")
         reason = ""
 
         if st.status == Status.HALT:
@@ -901,13 +1192,15 @@ class RecoveryController:
         st = self.state
         st.status = Status.HALT
         st.halt_since = self._now()
+        if type(st.halt_timestamps) is not list:
+            st.halt_timestamps = []
         st.halt_timestamps.append(st.halt_since)
-        # keep 30-day window
-        cutoff = datetime.now(timezone.utc).timestamp() - 30 * 86400
-        st.halt_timestamps = [
+        # keep 30-day window; junk stamps drop, never crash
+        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+        st.halt_timestamps = list(dict.fromkeys(
             t for t in st.halt_timestamps
-            if datetime.fromisoformat(t).timestamp() > cutoff
-        ]
+            if _parse_stamp(t) is not None
+            and _parse_stamp(t) > cutoff))
         st.consecutive_clean = 0
         self._save()
         return Status.HALT, f"HALT: {reason} — new entries stopped"
@@ -915,13 +1208,27 @@ class RecoveryController:
     def _recover_from_halt(self, live: LiveStats) -> tuple[Status, str]:
         """HALT recovery: observation first, then probationary capital."""
         st = self.state
+        now = datetime.now(timezone.utc)
         # Escalation: second halt in 30 days needs a human.
-        if len(st.halt_timestamps) >= 2:
+        # Ancient stamps expire from the window — two halts
+        # from last quarter required manual clearance forever
+        # (risk6c); junk/future stamps count against recovery.
+        recent = [t for t in (st.halt_timestamps
+                              if type(st.halt_timestamps)
+                              is list else [])
+                  if _parse_stamp(t) is None
+                  or _parse_stamp(t) > now - timedelta(days=30)]
+        if len(set(map(str, recent))) >= 2:
             return Status.HALT, "HALT: second halt in 30d — manual clearance required"
 
-        # 7-day minimum prevents intraday whipsaw.
-        halt_dt = datetime.fromisoformat(st.halt_since)
-        days_halted = (datetime.now(timezone.utc) - halt_dt).total_seconds() / 86400
+        # 7-day minimum prevents intraday whipsaw.  A junk or
+        # future halt stamp is unknown elapsed time, never a
+        # crash and never served time (risk6c).
+        halt_dt = _parse_stamp(st.halt_since)
+        if halt_dt is None or halt_dt > now:
+            return Status.HALT, ("HALT: halt stamp unreadable/"
+                                 "future — manual review required")
+        days_halted = (now - halt_dt).total_seconds() / 86400
         if days_halted < self.PROBATION_MIN_DAYS:
             return Status.HALT, f"HALT: {days_halted:.1f}d elapsed, need {self.PROBATION_MIN_DAYS}d"
 
@@ -963,8 +1270,15 @@ class RecoveryController:
         The window slides — no arbitrary reset points.
         """
         st = self.state
+        if st.probation_start_trades > live.trades \
+                or type(live.recent_rs) is not list \
+                or any(_finite(r) is None
+                       for r in live.recent_rs):
+            return self._enter_halt(
+                "probation evidence corrupt")
         # Probation-only slice (deltas not needed — recent_rs is ordered).
-        rs = live.recent_rs[-(live.trades - st.probation_start_trades):]
+        rs = live.recent_rs[-(live.trades - st.probation_start_trades):] \
+            if live.trades > st.probation_start_trades else []
         rs = rs[-20:]  # sliding: most recent 20
         n = len(rs)
         if n < self.PROBATION_MIN_TRADES:
@@ -1043,7 +1357,9 @@ class RecoveryController:
                                  f"{live.trades} journaled trades — manual review required")
 
         # State exists: validate coordinates against the journal.
-        if st.probation_start_trades > live.trades:
+        if _exact_int(st.probation_start_trades) is None \
+                or st.probation_start_trades < 0 \
+                or st.probation_start_trades > live.trades:
             st.status = Status.HALT
             self._save()
             return Status.HALT, ("HALT: state/journal mismatch "
@@ -1070,5 +1386,8 @@ class RecoveryController:
         contract). A probation-era half-size position stays half-size after
         graduation; HALT blocks entries, it does not liquidate.
         """
+        # Junk/mutated status is 0.0, never a KeyError the
+        # caller might swallow into full risk (risk6c).
         return {Status.NOMINAL: 1.0, Status.WATCH: 1.0,
-                Status.DEGRADED: 0.5, Status.HALT: 0.0}[self.state.status]
+                Status.DEGRADED: 0.5, Status.HALT: 0.0}.get(
+                    getattr(self.state, "status", None), 0.0)

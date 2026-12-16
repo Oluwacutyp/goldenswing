@@ -271,6 +271,11 @@ def test_composed_live_shape_rehearsal():
     runner.cfg = NS(paused=False, allow_live=False, symbol="XAUUSD",
                     magic=260101)
     runner._regime_pause = None
+    # Risk6b pin update: send-time halt re-check — a runner with
+    # no guards is unknown risk state and refuses; the composed
+    # rehearsal carries an honest unhalted guards stub.
+    runner.guards = NS(halted=False,
+                       kill_switch_active=lambda: False)
     runner.feed = NS(account_state=lambda: {"trade_mode": 0})
     placed = []
     executor = NS(place_order=lambda req: placed.append(req)

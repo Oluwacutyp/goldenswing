@@ -96,9 +96,12 @@ class GateVerdict:
         # every consumer checking .ready, and ready=True beside
         # a block_reason opened entries on a blocked gate.  A
         # pass is exactly True with no block reason.
-        if not isinstance(self.headline, str):
+        # Exact types (risk6b): a str/list subclass whose
+        # format/iter lie rendered a PASS headline over a
+        # blocked gate.
+        if type(self.headline) is not str:
             self.headline = ""
-        if not isinstance(self.lines, list):
+        if type(self.lines) is not list:
             self.lines = []
         if self.ready is not True or self.block_reason:
             self.ready = False
@@ -208,7 +211,19 @@ def _scan_journal_tail(path: Path,
         if b"close" not in lowered and b"open" not in lowered \
                 and b"ticket" not in lowered \
                 and b"\\u" not in lowered:
-            continue
+            # Risk6b: a fully respelled record (Cyrillic
+            # homoglyphs / fullwidth in BOTH the type value and
+            # the ticket key) carries no ASCII substring and
+            # evaded the prefilter entirely — the close
+            # vanished and a broker-open divergence PASSed.
+            # Non-ASCII lines pay a normalized substring check.
+            if not any(b > 127 for b in line):
+                continue
+            folded = _norm_token(
+                line.decode("utf-8", errors="ignore"))
+            if "close" not in folded and "open" not in folded \
+                    and "ticket" not in folded:
+                continue
         _dup_keys = []
 
         def _pairs(pairs, _dup_keys=_dup_keys):
@@ -355,7 +370,7 @@ def _latest_close(frames: dict, tf: str) -> datetime | None:
     feed freshness)."""
     if not isinstance(frames, dict) or tf not in _TF_MINUTES:
         return None
-    frame = frames.get(tf)
+    frame = dict.get(frames, tf)
     try:
         if frame is None or len(frame) == 0:
             return None
@@ -395,13 +410,13 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
         # broker position out of the divergence scan (PASS with
         # the stray position unseen), junk frames read as a
         # feed gap with entries open.  Both block, named.
-        if isinstance(magic, bool) or not isinstance(magic, int) \
+        if type(magic) is not int \
                 or not 1 <= magic <= 2 ** 31 - 1:
             # Negative/zero/huge magic matches no (or only
             # manual) broker positions: the divergence scan
             # ran blind and PASSed (modes5c).
             raise TypeError(f"magic unreadable: {magic!r}")
-        if not isinstance(symbol, str) \
+        if type(symbol) is not str \
                 or not symbol or symbol != symbol.strip() \
                 or len(symbol) > 32 \
                 or any(not (c.isascii() and c.isalnum() or c in "._-")
@@ -410,7 +425,9 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             # the broker does not have: zero positions,
             # blind PASS (modes5c).
             raise ValueError(f"symbol unreadable: {symbol!r}")
-        if not isinstance(frames, dict):
+        if type(frames) is not dict:
+            # Exact dict (risk6b): a subclass whose get() lies
+            # fabricated feed freshness / hid the H1 price.
             raise TypeError("frames unreadable: not a TF mapping")
         gate_dir = journal_path.parent / "startup_gate"
         gate_journal = gate_dir / "gate_journal.jsonl"
@@ -426,11 +443,13 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
 
         def _fetch_broker_state():
             raw = executor.positions(symbol)
-            if isinstance(raw, (str, bytes, dict)) \
-                    or raw is None:
+            if type(raw) not in (list, tuple):
                 # list("abc")/list({...}) iterated characters/
                 # keys, every one magic-filtered out: blind
                 # PASS with the stray position unseen (modes5c).
+                # Exact containers only (risk6b): a list
+                # subclass whose iter/len lie hid the stray
+                # broker position the same way.
                 raise TypeError(
                     f"broker positions unreadable: "
                     f"{type(raw).__name__}")
@@ -438,7 +457,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
 
         def _last_price():
             try:
-                frame = frames.get("H1")
+                frame = dict.get(frames, "H1")
                 if frame is not None and len(frame):
                     value = float(frame["close"].iloc[-1])
                     return value if math.isfinite(value) else 0.0
@@ -453,6 +472,11 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             # gate aborts fail-closed (entries blocked, reason
             # named) instead of sizing against unknown heat.
             _all = fetch_broker_state()
+            # Snapshot each position's identity ONCE (risk6b):
+            # flipping magic/ticket properties answered the
+            # validation read honestly and the filter/scan
+            # reads with another position's identity.
+            _snap = []
             for p in _all:
                 _m = getattr(p, "magic", None)
                 if type(_m) is not int:
@@ -461,33 +485,36 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                     raise TypeError(
                         f"broker position magic unreadable: "
                         f"{_m!r}")
-            positions = [p for p in _all if p.magic == magic]
-            for p in positions:
-                if _exact_ticket(getattr(p, "ticket", None)) \
-                        is None:
+                _snap.append((p, _m, getattr(p, "ticket", None),
+                              getattr(p, "volume", None),
+                              getattr(p, "symbol", None)))
+            positions = [row for row in _snap if row[1] == magic]
+            for _p, _m, _ticket, _vol, _sym in positions:
+                if _exact_ticket(_ticket) is None:
                     raise TypeError(
-                        f"broker ticket unreadable: "
-                        f"{getattr(p, 'ticket', None)!r}")
-                _vol = getattr(p, "volume", None)
+                        f"broker ticket unreadable: {_ticket!r}")
                 if _vol is not None and (
-                        isinstance(_vol, bool)
-                        or not isinstance(_vol, (int, float))
-                        or not math.isfinite(float(_vol))
+                        type(_vol) not in (int, float)
+                        or not math.isfinite(
+                            float.__float__(_vol)
+                            if type(_vol) is float
+                            else float(_vol))
                         or not 0 < float(_vol) <= 100.0):
                     raise TypeError(
                         f"broker volume unreadable: {_vol!r}")
-                _sym = getattr(p, "symbol", None)
-                if _sym is not None and _sym != symbol:
+                _sym_text = str.__str__(_sym) \
+                    if isinstance(_sym, str) else _sym
+                if _sym is not None and _sym_text != symbol:
                     # Exec6c: a position in another instrument
                     # returned for this symbol is broker-state
                     # corruption, not agreement.
                     raise TypeError(
                         f"broker symbol unreadable: {_sym!r}")
-            broker_tickets = {int(p.ticket) for p in positions}
+            broker_tickets = {int(row[2]) for row in positions}
             unresolved = _unresolved_divergences(str(gate_journal))
             divergent = []
-            for pos in positions:
-                ticket = int(pos.ticket)
+            for _pos, _m, _ticket, _vol, _sym in positions:
+                ticket = int(_ticket)
                 if ticket in scan.closed_tickets \
                         and str(ticket) not in unresolved:
                     append_reconciliation_to_journal(
@@ -495,7 +522,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         broker_ts=now.isoformat(),
                         blind_window=(now.isoformat(), now.isoformat()),
                         close_price=None,
-                        close_qty=float(getattr(pos, "volume", 0.0) or 0.0),
+                        close_qty=float(_vol or 0.0),
                         needs_review=True,
                         note=("journal recorded ticket closed but the "
                               "broker still shows it open at startup; "

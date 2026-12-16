@@ -643,6 +643,49 @@ def _stored_items(mapping) -> list:
     return list(dict.items(mapping))
 
 
+#: Cyrillic/Greek lookalikes folded for account-key respelling
+#: (risk6b): "balаnce" with a Cyrillic а is the balance row
+#: wearing a costume, never a second harmless field.
+_KEY_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
+
+
+def _norm_acct_key(value) -> str:
+    """Account key normalized for respelling detection (risk6b):
+    NFKC folds fullwidth, zero-width strips, casefolds, and
+    homoglyphs fold — judged on the STORED text."""
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize("NFKC", str.__str__(value))
+    text = "".join(c for c in text
+                   if c not in "\u200b\u200c\u200d\ufeff")
+    return "".join(_KEY_CONFUSABLES.get(c, c)
+                   for c in text.strip().lower())
+
+
+def _respelled_acct_keys(acct, known) -> list:
+    """Stored keys that respell a known account field (risk6b):
+    a "Trade_Mode": 2 beside (or instead of) trade_mode hid a
+    real account from the demo re-check, and an "Equity": 8000
+    beside equity made the snapshot ambiguous — either way the
+    read is corrupt, never a pass.  Exact stored keys stand."""
+    if not isinstance(acct, dict):
+        return []
+    out = []
+    for key in dict.keys(acct):
+        if type(key) is str and key in known:
+            continue
+        if _norm_acct_key(key) in known:
+            out.append(key)
+    return out
+
+
 _PB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
@@ -12727,14 +12770,23 @@ class MT5Runner:
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: leg store failed for ticket {ticket}: {exc}")
+        # Risk6b: the leg books even when the account read is
+        # junk/raising — gating on balance > 0 dropped a real
+        # partial loss from day/week and the drawdown latch.
+        # Unknown balance books as 0.0 (note_balance ignores it;
+        # the money and the latch legs still run).
         try:
             _acct = self.feed.account_state() \
                 if self.feed is not None else {}
-            balance = float(_acct.get("balance", 0.0))
-            if balance > 0:
-                self.guards.record_partial(
-                    None if leg is None else float(leg), balance,
-                    equity=_acct.get("equity"))
+        except Exception:  # noqa: BLE001 — book without it
+            _acct = {}
+        try:
+            self.guards.record_partial(
+                _finite_float(leg),
+                _finite_float(_stored_get(_acct, "balance"))
+                or 0.0,
+                equity=_finite_float(
+                    _stored_get(_acct, "equity")))
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: partial P&L not booked for ticket {ticket}: "
@@ -12979,9 +13031,10 @@ class MT5Runner:
             # Booking the unsigned value would count every losing
             # long as a win — in the journal, the recaps, and the
             # RiskGuards outcome feed.
-            remainder_pnl = spec.money_for_move(
-                price - pos.entry_price, pos.volume)
-            if d * (price - pos.entry_price) < 0:
+            remainder_pnl = _finite_float(spec.money_for_move(
+                price - pos.entry_price, pos.volume))
+            if remainder_pnl is not None \
+                    and d * (price - pos.entry_price) < 0:
                 remainder_pnl = -remainder_pnl
         except Exception as exc:  # noqa: BLE001 — booked money
             # The remainder books UNKNOWN below: the journal total
@@ -12994,9 +13047,10 @@ class MT5Runner:
                 "totals and counted, never $0)",
                 exc, alert=True)
         _banked = getattr(pos, "banked_pnl", 0.0)
-        pnl_money = (None if _banked is None
+        _banked_f = _finite_float(_banked)
+        pnl_money = (None if _banked_f is None
                      or remainder_pnl is None
-                     else float(_banked) + float(remainder_pnl))
+                     else _banked_f + remainder_pnl)
         # Volume-weighted total R (live/exit.realized_r — the same
         # formula the paper path uses): banked fractions at their
         # leg R plus the remainder fraction at the final R.
@@ -13210,14 +13264,23 @@ class MT5Runner:
         # carries the trade TOTAL (banked + remainder, as the
         # paper CloseRecord does); the ledger increment here is
         # the remainder, so both surfaces reconcile to the total.
+        # Risk6b: the outcome books even when the account read
+        # is junk/raising — gating on balance > 0 dropped the
+        # close from the loss streak, so the 6th consecutive
+        # loss never tripped the halt and the next candidate
+        # placed.  Unknown balance books as 0.0 (ignored by
+        # note_balance; streak + latch legs still run).
         try:
             _acct = self.feed.account_state()
-            balance = float(_acct.get("balance", 0.0))
-            if balance > 0:
-                self.guards.record_outcome(
-                    None if remainder_pnl is None
-                    else float(remainder_pnl), balance,
-                    equity=_acct.get("equity"))
+        except Exception:  # noqa: BLE001 — book without it
+            _acct = {}
+        try:
+            self.guards.record_outcome(
+                remainder_pnl,
+                _finite_float(_stored_get(_acct, "balance"))
+                or 0.0,
+                equity=_finite_float(
+                    _stored_get(_acct, "equity")))
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: risk outcome not booked for ticket {ticket}: "
@@ -27847,19 +27910,35 @@ class MT5Runner:
         unstopped = 0
 
         def _pos_num(v):
-            # Finite positive real or None: NaN risk_price/entry/
-            # volume previously read as ZERO exposure (every NaN
-            # comparison False, money_for_move 0.0) — an unreadable
-            # held position must count unstopped, never free
-            # (risk/sizing lane 2026-12-13).
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                return None
-            f = float(v)
-            return f if math.isfinite(f) and f > 0 else None
+            # Stored finite positive real or None (risk6b): a
+            # float subclass whose __float__ claimed ~0 shrank a
+            # held position's risk to nothing; _finite_float
+            # reads the stored value exactly.
+            f = _finite_float(v)
+            return f if f is not None and f > 0 else None
 
-        for ticket in self.tick_manager.tickets():
-            pos = self.tick_manager.position(ticket)
+        # Risk6b: exact containers only, mirroring
+        # _open_slot_count — a list subclass whose iter/len lie
+        # read a held unstopped book as empty, and a LAYER
+        # (exempt from max_positions) then rode over it.  An
+        # unreadable book is unstopped, never free.
+        try:
+            tickets = self.tick_manager.tickets()
+        except Exception:  # noqa: BLE001 — unreadable = unstopped
+            return 0.0, 999
+        if type(tickets) not in (list, tuple, set, frozenset) \
+                or any(type(t) is not int for t in tickets) \
+                or len(set(tickets)) != len(tickets):
+            return 0.0, 999
+        for ticket in tickets:
+            try:
+                pos = self.tick_manager.position(ticket)
+            except Exception:  # noqa: BLE001 — unreadable held
+                unstopped += 1
+                continue
             if pos is None:
+                # Listed but unreadable: exposure unknowable.
+                unstopped += 1
                 continue
             # risk_price <= 0 = no measurable stop (e.g. adopted
             # without an SL): exposure unknowable, counts unstopped.
@@ -27872,8 +27951,16 @@ class MT5Runner:
             if risk_price is None or volume is None:
                 unstopped += 1
             else:
-                open_risk += spec.money_for_move(risk_price, volume)
-        for pos in getattr(self, "_foreign_positions", []) or []:
+                money = _finite_float(
+                    spec.money_for_move(risk_price, volume))
+                if money is None or money < 0:
+                    unstopped += 1
+                else:
+                    open_risk += money
+        foreign = getattr(self, "_foreign_positions", [])
+        if type(foreign) not in (list, tuple, set, frozenset):
+            return open_risk, unstopped + 999
+        for pos in foreign:
             # Adopted/foreign exposure counts in full: a junk SL
             # raised ValueError out of the guard path, and a
             # stopped foreign position on ANOTHER symbol counted
@@ -27887,19 +27974,33 @@ class MT5Runner:
                 unstopped += 1
                 continue
             symbol = getattr(pos, "symbol", None)
-            if symbol == self.cfg.symbol:
-                open_risk += spec.money_for_move(
-                    abs(entry - sl), volume)
+            # Stored symbol text exactly (risk6b): a str
+            # subclass whose __eq__ claimed the configured
+            # symbol booked foreign risk through the wrong spec.
+            symbol = str.__str__(symbol) \
+                if isinstance(symbol, str) else None
+            cfg_symbol = getattr(self.cfg, "symbol", None)
+            cfg_symbol = str.__str__(cfg_symbol) \
+                if isinstance(cfg_symbol, str) else None
+            if symbol is not None and symbol == cfg_symbol:
+                money = _finite_float(spec.money_for_move(
+                    abs(entry - sl), volume))
+                if money is None or money < 0:
+                    unstopped += 1
+                else:
+                    open_risk += money
                 continue
             try:
                 foreign_spec = self.executor.symbol_spec(symbol)
-                money = foreign_spec.money_for_move(
-                    abs(entry - sl), volume)
+                money = _finite_float(foreign_spec.money_for_move(
+                    abs(entry - sl), volume))
             except Exception:  # noqa: BLE001 - unreadable foreign
                 # exposure is unstopped, never zero, never a crash
                 unstopped += 1
                 continue
-            if _pos_num(getattr(foreign_spec, "tick_value", None)) \
+            if money is not None and money >= 0 \
+                    and _pos_num(getattr(foreign_spec, "tick_value",
+                                         None)) \
                     and _pos_num(getattr(foreign_spec, "tick_size",
                                          None)):
                 # money == 0 with a sound spec is honest (stop
@@ -27976,10 +28077,17 @@ class MT5Runner:
         # lots, and NaN/500-lot sizes straight into the guard —
         # junk reads refuse named here, the last gate before send.
         _lots = _strict_volume(lots)
-        _bal = _finite_float(acct.get("balance")) \
-            if isinstance(acct, dict) else None
-        _eq = _finite_float(acct.get("equity")) \
-            if isinstance(acct, dict) else None
+        # Risk6b: STORED account rows only — a dict subclass
+        # whose get() minted $10k equity over a stored $8k
+        # breached book cleared the halt at this seam; a
+        # respelled balance/equity/free_margin row beside the
+        # exact one makes the snapshot ambiguous.  Both refuse.
+        _respelled = _respelled_acct_keys(
+            acct, ("balance", "equity", "free_margin"))
+        _bal = _finite_float(_stored_get(acct, "balance")) \
+            if isinstance(acct, dict) and not _respelled else None
+        _eq = _finite_float(_stored_get(acct, "equity")) \
+            if isinstance(acct, dict) and not _respelled else None
         _entry = _strict_price(getattr(sig, "entry_ref", None))
         _stop = _strict_price(stop0)
         if _lots is None or _bal is None or _eq is None \
@@ -27989,38 +28097,60 @@ class MT5Runner:
             self._record_blocked(
                 f"risk_guard: unreadable lots/account read (lots "
                 f"{lots!r}, balance "
-                f"{acct.get('balance') if isinstance(acct, dict) else acct!r}, "
+                f"{_stored_get(acct, 'balance') if isinstance(acct, dict) else acct!r}, "
                 f"equity "
-                f"{acct.get('equity') if isinstance(acct, dict) else None!r}) "
+                f"{_stored_get(acct, 'equity') if isinstance(acct, dict) else None!r}) "
                 "— no order", pb.name)
             self.journal.log_note(
                 f"mt5: order refused {pb.name}: risk guard — "
                 "unreadable lots/account snapshot, no order")
             return False
         lots = _lots
-        open_risk, unstopped = self._open_risk_state(spec)
-        new_risk = spec.money_for_move(abs(_entry - _stop), lots)
-        decision = self.guards.check_new_trade(
-            balance=_bal, equity=_eq,
-            open_risk_money=open_risk, new_risk_money=new_risk,
-            open_count=self._open_slot_count(),
-            unstopped_positions=unstopped,
-            new_position=not is_layer)
-        if decision.allowed:
+        try:
+            open_risk, unstopped = self._open_risk_state(spec)
+            new_risk = _finite_float(spec.money_for_move(
+                abs(_entry - _stop), lots))
+            if new_risk is None or new_risk < 0:
+                raise ValueError("new risk money unreadable")
+            decision = self.guards.check_new_trade(
+                balance=_bal, equity=_eq,
+                open_risk_money=open_risk, new_risk_money=new_risk,
+                open_count=self._open_slot_count(),
+                unstopped_positions=unstopped,
+                new_position=not is_layer)
+        except NativeCallKilled:
+            raise
+        except Exception as exc:  # noqa: BLE001 — guard cannot
+            # answer = refusal named, never a crash, never a pass
+            # (risk6b: a raising guards object crashed dispatch).
+            self._record_blocked(
+                f"risk_guard: check failed ({exc}) — no order",
+                pb.name)
+            self.journal.log_note(
+                f"mt5: order refused {pb.name}: risk guard check "
+                f"failed ({exc}) — no order")
+            return False
+        # Exact True only (risk6b): allowed="false" is truthy
+        # and placed over a latched halt.
+        if getattr(decision, "allowed", None) is True:
             return True
-        _free = _finite_float(acct.get("free_margin")) or 0.0
+        _reason = getattr(decision, "reason", "")
+        _reason = str.__str__(_reason) \
+            if isinstance(_reason, str) else "risk guard refused"
+        _free = _finite_float(
+            _stored_get(acct, "free_margin")) or 0.0
         _nums = (
             f"balance {_bal:.2f}, equity {_eq:.2f}, "
             f"free margin {_free:.2f}, "
             f"lots {float(lots):.2f}, new risk {new_risk:.2f}, "
             f"open risk {open_risk:.2f}, open positions "
             f"{self._open_slot_count()}, unstopped {unstopped}, "
-            f"halted {bool(self.guards._state.get('halted'))}")
+            f"halted {getattr(self.guards, 'halted', 'unknown')}")
         self._record_blocked(
-            f"risk_guard: {decision.reason} [{_nums}]", pb.name)
+            f"risk_guard: {_reason} [{_nums}]", pb.name)
         self.journal.log_note(
             f"mt5: order refused {pb.name}: risk guard — "
-            f"{decision.reason} [{_nums}]")
+            f"{_reason} [{_nums}]")
         return False
 
     def _decision_solvency(self, pb, sig, score=None
@@ -28071,10 +28201,17 @@ class MT5Runner:
                 if score is not None else 75.0
             band = 1.0 if total >= 75.0 else (
                 0.75 if total >= 60.0 else 0.5)
-            _eq = _finite_float(acct.get("equity")) \
-                if isinstance(acct, dict) else None
-            _bal = _finite_float(acct.get("balance")) \
-                if isinstance(acct, dict) else None
+            # Risk6b: stored rows only + respelled-row refusal,
+            # same as the order path — a lying get() minted
+            # solvency at decision stage.
+            _respelled = _respelled_acct_keys(
+                acct, ("balance", "equity", "free_margin"))
+            _eq = _finite_float(_stored_get(acct, "equity")) \
+                if isinstance(acct, dict) \
+                and not _respelled else None
+            _bal = _finite_float(_stored_get(acct, "balance")) \
+                if isinstance(acct, dict) \
+                and not _respelled else None
             if _eq is None or _bal is None \
                     or not 0.0 < _eq <= 1e12 \
                     or not 0.0 <= _bal <= 1e12:
@@ -28082,9 +28219,9 @@ class MT5Runner:
                 # solvency budget on a fabricated book.
                 return False, (
                     "account snapshot unreadable (balance "
-                    f"{acct.get('balance') if isinstance(acct, dict) else acct!r}, "
+                    f"{_stored_get(acct, 'balance') if isinstance(acct, dict) else acct!r}, "
                     "equity "
-                    f"{acct.get('equity') if isinstance(acct, dict) else None!r}) "
+                    f"{_stored_get(acct, 'equity') if isinstance(acct, dict) else None!r}) "
                     "— fail closed, no order")
             new_risk = _eq \
                 * self._dynamic_risk_fraction()[0] * band
@@ -28097,15 +28234,19 @@ class MT5Runner:
                 new_risk_money=new_risk,
                 open_count=self._open_slot_count(),
                 unstopped_positions=unstopped)
-            if decision.allowed:
+            if getattr(decision, "allowed", None) is True:
                 return True, ""
+            _dreason = getattr(decision, "reason", "")
+            _dreason = str.__str__(_dreason) \
+                if isinstance(_dreason, str) \
+                else "risk guard refused"
             return False, (
-                f"{decision.reason} [decision-stage solvency: "
+                f"{_dreason} [decision-stage solvency: "
                 f"{sizing_desc}, planned stop {stop0:.2f}, "
                 f"new risk {new_risk:.2f}, open risk "
                 f"{open_risk:.2f}, balance {_bal:.2f}, "
                 f"equity {_eq:.2f}, free margin "
-                f"{_finite_float(acct.get('free_margin')) or 0.0:.2f}, "
+                f"{_finite_float(_stored_get(acct, 'free_margin')) or 0.0:.2f}, "
                 f"open positions {self._open_slot_count()}, "
                 f"unstopped {unstopped}]")
         except NativeCallKilled:
@@ -28149,10 +28290,13 @@ class MT5Runner:
         buffer_pct = _pct("margin_buffer_pct", 5.0)
         shield_pct = _pct("margin_shield_pct", 40.0)
         lots_f = _strict_volume(lots)
-        free = _finite_float(acct.get("free_margin")) \
-            if isinstance(acct, dict) else None
-        equity = _finite_float(acct.get("equity")) \
-            if isinstance(acct, dict) else None
+        # Risk6b: stored rows only; respelled margin rows refuse.
+        _respelled = _respelled_acct_keys(
+            acct, ("balance", "equity", "free_margin", "margin"))
+        free = _finite_float(_stored_get(acct, "free_margin")) \
+            if isinstance(acct, dict) and not _respelled else None
+        equity = _finite_float(_stored_get(acct, "equity")) \
+            if isinstance(acct, dict) and not _respelled else None
         if lots_f is None or free is None \
                 or equity is None or equity <= 0 or free < 0 \
                 or free > equity + 0.01:
@@ -28797,35 +28941,82 @@ class MT5Runner:
                     message="reentrant dispatch inside a broker "
                             "send — refused, one send in flight",
                     reason_code="order.duplicate_inflight")
+            # Risk6b: halt re-check at broker send, inside the
+            # mutation lock — the pause-window shape applied to
+            # the risk halt.  A candidate validated pre-halt and
+            # dispatched post-halt (close recorded / drawdown
+            # latched between _check_risk_guards and send, or a
+            # ladder rung, which never re-asks the guards) placed
+            # over a latched halt.  Exact False only: a junk /
+            # raising / absent guards read is UNKNOWN risk state
+            # and refuses, never places.
+            _guards = getattr(self, "guards", None)
+            try:
+                _halted = getattr(_guards, "halted", None)
+                _kill_fn = getattr(
+                    _guards, "kill_switch_active", None)
+                _kill = _kill_fn() if callable(_kill_fn) else None
+            except Exception:  # noqa: BLE001 — unknown = refuse
+                _halted, _kill = None, None
+            if _halted is not False or _kill is not False:
+                return OrderResult(
+                    False,
+                    message="risk halt re-check at broker send: "
+                            f"halted={_halted!r} "
+                            f"kill_switch={_kill!r} — not proven "
+                            "unhalted, refused",
+                    reason_code="path.halt")
             # Exec5: demo gate was startup-only on the feed
             # account — account switched to real mid-run (or
             # executor terminal != feed) still placed orders.
             # Re-check any source that reports trade_mode.
+            # Risk6b: a source that EXISTS but raises, returns
+            # junk, or respells trade_mode is an unreadable
+            # account, not "no report" — it refuses.  Only a
+            # well-formed report with no mode row at all (the
+            # acceptance/paper shape) still skips.
             if getattr(self.cfg, "allow_live", None) is not True:
                 _modes = []
+                _demo_unknown = False
+
+                def _read_mode(state, *, dict_contract):
+                    nonlocal _demo_unknown
+                    if isinstance(state, dict):
+                        if _respelled_acct_keys(
+                                state, ("trade_mode",)):
+                            _demo_unknown = True
+                        elif dict.__contains__(state, "trade_mode"):
+                            _modes.append(
+                                dict.get(state, "trade_mode"))
+                        return
+                    if dict_contract or state is None or \
+                            isinstance(state, (list, tuple, set,
+                                              str, bytes, int,
+                                              float, bool)):
+                        _demo_unknown = True
+                        return
+                    _mode = getattr(state, "trade_mode", None)
+                    if _mode is not None:
+                        _modes.append(_mode)
+
                 _feed = getattr(self, "feed", None)
                 if _feed is not None and callable(
                         getattr(_feed, "account_state", None)):
                     try:
-                        _acct = _feed.account_state()
+                        _read_mode(_feed.account_state(),
+                                   dict_contract=True)
                     except Exception:  # noqa: BLE001 unreadable
-                        _acct = None
-                    if isinstance(_acct, dict) and \
-                            dict.__contains__(_acct, "trade_mode"):
-                        _modes.append(
-                            dict.get(_acct, "trade_mode"))
-                if callable(getattr(executor, "account_state", None)):
+                        _demo_unknown = True
+                if callable(getattr(executor, "account_state",
+                                    None)):
                     try:
-                        _estate = executor.account_state()
+                        _read_mode(executor.account_state(),
+                                   dict_contract=False)
                     except Exception:  # noqa: BLE001
-                        _estate = None
-                    _emode = (dict.get(_estate, "trade_mode")
-                              if isinstance(_estate, dict)
-                              else getattr(_estate, "trade_mode", None))
-                    if _emode is not None:
-                        _modes.append(_emode)
-                if any(type(m) is not int or m != TRADE_MODE_DEMO
-                       for m in _modes):
+                        _demo_unknown = True
+                if _demo_unknown or any(
+                        type(m) is not int
+                        or m != TRADE_MODE_DEMO for m in _modes):
                     return OrderResult(
                         False,
                         message="demo gate re-check at broker "
@@ -37847,16 +38038,19 @@ class MT5Runner:
             # Recovery-clear at startup: a drawdown latch whose
             # equity has recovered (manual trade in profit) must
             # not report latched while the account is up.
-            _eq = acct.get("equity") if isinstance(acct, dict) else None
-            if isinstance(_eq, (int, float)) \
-                    and not isinstance(_eq, bool):
-                _bal = acct.get("balance") \
-                    if isinstance(acct, dict) else None
+            # Risk6b: stored rows + stored numbers only — a
+            # lying dict get() or a float subclass whose
+            # __float__ claimed recovered equity cleared a
+            # latched drawdown halt at startup preflight.
+            _respelled = _respelled_acct_keys(
+                acct, ("balance", "equity"))
+            _eq = _finite_float(_stored_get(acct, "equity")) \
+                if isinstance(acct, dict) \
+                and not _respelled else None
+            if _eq is not None:
+                _bal = _finite_float(_stored_get(acct, "balance"))
                 _cleared = self.guards.note_equity(
-                    float(_eq),
-                    balance=float(_bal) if isinstance(
-                        _bal, (int, float))
-                    and not isinstance(_bal, bool) else None)
+                    _eq, balance=_bal)
                 # Journal the clear only when THIS startup
                 # cleared it — a stale note re-journaled on every
                 # restart reads as a fresh recovery each time.
@@ -38384,46 +38578,70 @@ class MT5Runner:
         as unavailable, never as 0.00.
         """
         from .risk import drawdown_snapshot
-        out: dict = {"ok": False, "error": "account read unavailable"}
+        out: dict = {"ok": False, "error": "account read unavailable",
+                     "halted": True}
         try:
             state = self.feed.account_state()
         except Exception as exc:  # noqa: BLE001 — account read failure surfaced as error
             out["error"] = f"account read failed: {exc}"
             return out
-        if not isinstance(state, dict) or state.get("balance") is None \
-                or state.get("equity") is None:
+        # Risk6b: stored rows + stored finite numbers only — a
+        # string/NaN balance or a lying get() read as a healthy
+        # ok=True book, and unreadable guards read halted=False.
+        if not isinstance(state, dict) or _respelled_acct_keys(
+                state, ("balance", "equity", "free_margin",
+                        "margin")):
             out["error"] = "account read returned no balance/equity"
             return out
-        balance = float(state["balance"])
-        equity = float(state["equity"])
-        guards_state = {}
-        limit = 0.15
+        balance = _finite_float(_stored_get(state, "balance"))
+        equity = _finite_float(_stored_get(state, "equity"))
+        if balance is None or equity is None \
+                or abs(balance) > 1e12 or abs(equity) > 1e12:
+            out["error"] = "account read returned no balance/equity"
+            return out
         try:
-            guards_state = self.guards.state or {}
-            limit = float(self.guards.cfg.max_drawdown_pct)
-        except Exception:  # noqa: BLE001 — guards read is best-effort
-            guards_state = {}
-        peak = guards_state.get("peak_balance")
-        day_start = guards_state.get("day_start_balance")
+            guards_state = self.guards.state
+            limit = _finite_float(
+                getattr(self.guards.cfg, "max_drawdown_pct", None))
+        except Exception:  # noqa: BLE001 — unknown risk state
+            out["error"] = "risk guards unreadable"
+            return out
+        if not isinstance(guards_state, dict):
+            out["error"] = "risk guards unreadable"
+            return out
+        if limit is None or not 0.0 < limit <= 0.15:
+            limit = 0.15
+        peak = _finite_float(_stored_get(guards_state,
+                                         "peak_balance"))
+        day_start = _finite_float(_stored_get(
+            guards_state, "day_start_balance"))
         snap = drawdown_snapshot(
-            day_start_balance=(float(day_start) if day_start else None),
+            day_start_balance=(day_start if day_start
+                               and day_start > 0 else None),
             balance=balance, limit=limit)
+        _halted = _stored_get(guards_state, "halted")
+        _reason = _stored_get(guards_state, "halt_reason")
+        _currency = _stored_get(state, "currency")
         out.update({
             "ok": True, "error": "",
             "balance": balance, "equity": equity,
             "floating_pnl": equity - balance,
-            "margin": state.get("margin"),
-            "free_margin": state.get("free_margin"),
-            "currency": state.get("currency") or "",
-            "peak_balance": (float(peak) if peak else None),
-            "day_start_balance": (float(day_start)
-                                  if day_start else None),
+            "margin": _finite_float(_stored_get(state, "margin")),
+            "free_margin": _finite_float(
+                _stored_get(state, "free_margin")),
+            "currency": (str.__str__(_currency)
+                         if isinstance(_currency, str) else ""),
+            "peak_balance": (peak if peak and peak > 0 else None),
+            "day_start_balance": (day_start if day_start
+                                  and day_start > 0 else None),
             "drawdown_pct": snap["drawdown_pct"],
             "distance_pct": snap["distance_pct"],
             "limit_pct": limit,
             "breached": snap["breached"],
-            "halted": bool(guards_state.get("halted")),
-            "halt_reason": guards_state.get("halt_reason") or "",
+            # Exact False only reads unhalted; junk is halted.
+            "halted": _halted is not False,
+            "halt_reason": (str.__str__(_reason)
+                            if isinstance(_reason, str) else ""),
         })
         return out
 
