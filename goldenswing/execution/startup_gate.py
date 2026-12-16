@@ -48,6 +48,8 @@ import json
 import logging
 import math
 import os
+import stat as _stat
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -89,6 +91,20 @@ class GateVerdict:
     block_reason: str | None = None   # set when entries are blocked
     report: InitReport | None = None
 
+    def __post_init__(self):
+        # Exec6c forged verdict: ready="false"/1 read truthy at
+        # every consumer checking .ready, and ready=True beside
+        # a block_reason opened entries on a blocked gate.  A
+        # pass is exactly True with no block reason.
+        if not isinstance(self.headline, str):
+            self.headline = ""
+        if not isinstance(self.lines, list):
+            self.lines = []
+        if self.ready is not True or self.block_reason:
+            self.ready = False
+            if not self.block_reason:
+                self.block_reason = "startup gate not ready"
+
 
 @dataclass
 class _JournalScan:
@@ -119,6 +135,30 @@ def _exact_ticket(value) -> int | None:
     return None
 
 
+_CONFUSABLES = {
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u0432": "b", "\u0454": "e", "\u0455": "s",
+}
+
+
+def _norm_token(value) -> str:
+    """Respelled token normalized (exec6c): NFKC, zero-width
+    strip, casefold, Cyrillic/Greek homoglyphs folded — a
+    "cl\u200bose" type or "Ticket" key is the same word
+    wearing a costume, never a different record."""
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize("NFKC", value)
+    text = "".join(c for c in text
+                   if c not in "\u200b\u200c\u200d\ufeff")
+    return "".join(_CONFUSABLES.get(c, c)
+                   for c in text.strip().lower())
+
+
 def _scan_journal_tail(path: Path,
                        max_bytes: int = JOURNAL_TAIL_BYTES) -> _JournalScan:
     if isinstance(max_bytes, bool) \
@@ -126,11 +166,18 @@ def _scan_journal_tail(path: Path,
         max_bytes = JOURNAL_TAIL_BYTES
     scan = _JournalScan()
     try:
-        size = path.stat().st_size
+        _st = path.stat()
+        size = _st.st_size
     except OSError as exc:
         scan.error = str(exc)
         return scan
     scan.exists = True
+    if not _stat.S_ISREG(_st.st_mode):
+        # Exec6c: a FIFO/device squatting on the journal path
+        # blocked the gate forever on open; exists-but-not-a-
+        # file is unreadable, HALT-shaped.
+        scan.error = "journal path is not a regular file"
+        return scan
     start = max(0, size - max_bytes)
     scan.truncated = start > 0
     scan.window_mb = (size - start) / (1024 * 1024)
@@ -159,10 +206,18 @@ def _scan_journal_tail(path: Path,
         # vanished — broker-open ticket read agreement, PASS.
         lowered = line.lower()
         if b"close" not in lowered and b"open" not in lowered \
+                and b"ticket" not in lowered \
                 and b"\\u" not in lowered:
             continue
+        _dup_keys = []
+
+        def _pairs(pairs, _dup_keys=_dup_keys):
+            keys = [k for k, _v in pairs]
+            if len(keys) != len(set(keys)):
+                _dup_keys.append(True)
+            return dict(pairs)
         try:
-            rec = json.loads(line)
+            rec = json.loads(line, object_pairs_hook=_pairs)
         except ValueError:
             # A torn FINAL line (crash mid-append, no trailing
             # newline) is the known crash shape, noted via
@@ -171,29 +226,44 @@ def _scan_journal_tail(path: Path,
             if not (scan.torn_tail and idx == len(lines) - 1):
                 scan.bad_lines += 1
             continue
-        _type = rec.get("type") if isinstance(rec, dict) else None
-        _type = (_type.strip().lower()
-                 if isinstance(_type, str) else None)
-        if not isinstance(rec, dict) \
-                or _type not in ("open", "close"):
-            # A line carrying the substring but no open/close
-            # record shape (note text, torn JSON array): not
-            # ticket truth, and not silently counted either.
-            if isinstance(rec, dict):
-                continue
+        if not isinstance(rec, dict):
             scan.bad_lines += 1
+            continue
+        if _dup_keys:
+            # Exec6c: duplicate keys — {"type":"close",
+            # "type":"note"} parsed last-wins and the close
+            # vanished.  Ambiguous record = bad line.
+            scan.bad_lines += 1
+            continue
+        # Exec6c respelled keys/type: a near-miss "Ticket"/
+        # "cl\u200bose" is close truth in costume; counting
+        # it as a note PASSed a broker-open divergence.
+        _near = [k for k in rec
+                 if _norm_token(k) in ("type", "ticket")
+                 and k not in ("type", "ticket")]
+        _type_raw = rec.get("type")
+        _type = _norm_token(_type_raw) \
+            if isinstance(_type_raw, str) else None
+        if _near or (_type in ("open", "close")
+                     and _type_raw.strip().lower() != _type):
+            scan.bad_lines += 1
+            continue
+        if _type not in ("open", "close"):
             continue
         ticket = _exact_ticket(rec.get("ticket"))
         if rec.get("ticket") is not None and ticket is None:
             scan.bad_lines += 1
+        # Sequence truth (exec6c): the LAST record per ticket
+        # governs — a close followed by a re-open (ticket
+        # reuse) is open, not a divergence.
         if _type == "close":
-            # A ticketless close (paper) is still close history;
-            # only its ticket truth is absent.
             scan.closes += 1
             if ticket is not None:
                 scan.closed_tickets.add(ticket)
+                scan.open_tickets.discard(ticket)
         elif ticket is not None:
             scan.open_tickets.add(ticket)
+            scan.closed_tickets.discard(ticket)
     return scan
 
 
@@ -385,8 +455,7 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
             _all = fetch_broker_state()
             for p in _all:
                 _m = getattr(p, "magic", None)
-                if isinstance(_m, bool) \
-                        or not isinstance(_m, int):
+                if type(_m) is not int:
                     # Junk magic filters a position out of the
                     # scan unseen; broker magic is always int.
                     raise TypeError(
@@ -404,9 +473,16 @@ def run_startup_gate(*, journal_path, symbol: str, magic: int,
                         isinstance(_vol, bool)
                         or not isinstance(_vol, (int, float))
                         or not math.isfinite(float(_vol))
-                        or float(_vol) < 0):
+                        or not 0 < float(_vol) <= 100.0):
                     raise TypeError(
                         f"broker volume unreadable: {_vol!r}")
+                _sym = getattr(p, "symbol", None)
+                if _sym is not None and _sym != symbol:
+                    # Exec6c: a position in another instrument
+                    # returned for this symbol is broker-state
+                    # corruption, not agreement.
+                    raise TypeError(
+                        f"broker symbol unreadable: {_sym!r}")
             broker_tickets = {int(p.ticket) for p in positions}
             unresolved = _unresolved_divergences(str(gate_journal))
             divergent = []

@@ -77,7 +77,28 @@ def _ticket(value) -> int | None:
 
 
 def _flag(value, default: bool = True) -> bool:
-    return value if isinstance(value, bool) else default
+    if isinstance(value, bool):
+        return value
+    # Exec6c: "false" spelled as a string re-enabled a
+    # disabled profit-lock/panic/chandelier (junk read as the
+    # True default).  False words mean themselves.
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in ("0", "false", "no", "off"):
+            return False
+        if word in ("1", "true", "yes", "on"):
+            return True
+    return default
+
+
+def _pb(value) -> str:
+    """Playbook identity normalized (exec6c): whitespace /
+    zero-width / case respellings bypassed the earned-lock,
+    progress-exclusion and fixed-bracket lists."""
+    if not isinstance(value, str):
+        return ""
+    return "".join(c for c in value.strip().lower()
+                   if c not in "\u200b\u200c\u200d\ufeff")
 
 
 def _is_true(value) -> bool:
@@ -139,9 +160,9 @@ def _cfg_cap(obj, name: str, default: float, *,
 
 def _playbooks(value) -> tuple:
     if isinstance(value, str):
-        return (value,)
+        return (_pb(value),)
     if isinstance(value, (list, tuple)):
-        return tuple(x for x in value if isinstance(x, str))
+        return tuple(_pb(x) for x in value if isinstance(x, str))
     return ()
 
 
@@ -164,7 +185,19 @@ def _clean_tiers(raw) -> tuple:
                 or not 0 < frac <= 1:
             continue
         tiers.append((trig, frac))
-    return tuple(sorted(tiers))
+    # Exec6c: fractions are of ORIG volume — a ladder summing
+    # past 1.0 (0.6+0.6+0.6) banked the whole position by
+    # tier 2 and left the runner leg nothing.  Truncate the
+    # rung that crosses 1.0, drop the rest.
+    out, total = [], 0.0
+    for trig, frac in sorted(tiers):
+        if total >= 1.0:
+            break
+        frac = min(frac, 1.0 - total)
+        if frac > 0:
+            out.append((trig, frac))
+            total += frac
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -1246,6 +1279,16 @@ class TickManager:
         if sl is not None and (entry_price - sl) * direction \
                 > entry_price * _STOP_DIST_MAX_REL:
             sl = None
+        if sl is not None and (
+                (sl - entry_price) * direction
+                > entry_price * _STOP_DIST_MAX_REL
+                or 0 < (sl - entry_price) * direction
+                <= entry_price * _EPS_REL):
+            # Exec6c: a favourable SL >50% past entry (or an
+            # epsilon past it) stop-hit the adoption at its
+            # first tick at a fabricated level.  Naked +
+            # protection lane, never a fiction stop.
+            sl = None
         tp = _price(tp)
         targets: tuple[float, ...] = ()
         if tp is not None and direction * (tp - entry_price) \
@@ -1524,7 +1567,7 @@ class TickManager:
         breakeven, layer-fill rolls) consult this BEFORE touching
         the broker stop."""
         st = self._state(ticket)
-        return st is not None and st.playbook in _playbooks(
+        return st is not None and _pb(st.playbook) in _playbooks(
             getattr(self.tick_cfg, "fixed_bracket_playbooks", ()))
 
     @_locked
@@ -1550,6 +1593,13 @@ class TickManager:
         if level is not None and lvl is None:
             # Junk level (NaN/inf/negative) is not a removal —
             # booking it as one erased the broker-stop record.
+            return False
+        _d = _direction(getattr(st.pos, "direction", None))
+        _entry = _price(getattr(st.pos, "entry_price", None))
+        if lvl is not None and _d is not None and _entry is not None \
+                and abs(lvl - _entry) > _entry * _STOP_DIST_MAX_REL:
+            # Exec6c: an external level >50% from entry is
+            # corrupt evidence, not broker truth to record.
             return False
         st.broker_sl = lvl
         st.last_sl_reason = "external"
@@ -1813,8 +1863,12 @@ class TickManager:
         pos.worst_r = worst_r if worst_r is not None \
             and 0 < worst_r <= _max_r else 0.0
         atr = _fin(pos.atr)
-        pos.atr = atr if atr is not None and 0 < atr <= entry \
-            else 0.0
+        # Exec6c: epsilon ATR (1e-9) made panic severity
+        # astronomical on a 0.1R dip and glued the Chandelier
+        # to the best price.  Sub-quote-precision ATR is
+        # unknown ATR.
+        pos.atr = atr if atr is not None \
+            and entry * _EPS_REL < atr <= entry else 0.0
         pos.targets = tuple(t for t in _clean_targets(pos.targets)
                             if _price(t) is not None)
         _pp = _price(pos.partial_price)
@@ -1872,8 +1926,11 @@ class TickManager:
         adverse_r = _fin(-d * (price - entry) / risk)
         if adverse_r is not None:
             pos.worst_r = min(max(pos.worst_r, adverse_r), 1e6)
-        panic_mult = _cfg_num(tcfg, "panic_mult", 3.0)
-        panic_severity = _cfg_num(tcfg, "panic_severity", 1.5)
+        panic_mult = _cfg_cap(tcfg, "panic_mult", 3.0, lo=0.0,
+                              hi=100.0, lo_exclusive=True)
+        panic_severity = _cfg_cap(tcfg, "panic_severity", 1.5,
+                                  lo=0.0, hi=100.0,
+                                  lo_exclusive=True)
         if _flag(getattr(tcfg, "panic_enabled", True)) \
                 and pos.atr > 0 and panic_mult > 0 \
                 and panic_severity > 0:
@@ -1889,7 +1946,12 @@ class TickManager:
             now_ts = _pos_fin(now)
             if now_ts is None:
                 now_ts = time.time()
-            cap = _cfg_num(tcfg, "scalp_cap_minutes", 15.0)
+            if pos.opened_at > now_ts + 3600.0:
+                # Exec6c: a future open stamp disabled the cap
+                # forever; the cap runs from first sight.
+                pos.opened_at = now_ts
+            cap = _cfg_cap(tcfg, "scalp_cap_minutes", 15.0,
+                           lo=0.0, hi=10080.0, lo_exclusive=True)
             if cap > 0 and now_ts - pos.opened_at >= cap * 60.0:
                 return [TickAction("scalp_cap", level=price,
                                    volume=volume,
@@ -1906,8 +1968,13 @@ class TickManager:
         for layer in layers[1:]:
             layer_sl = _price(getattr(layer, "sl", None))
             layer_vol = _pos_fin(getattr(layer, "volume", None))
+            layer_entry = _price(getattr(layer, "entry", None))
             if layer_sl is None or layer_vol is None \
-                    or _layer_left <= 0:
+                    or layer_entry is None or _layer_left <= 0 \
+                    or d * (layer_entry - layer_sl) \
+                    <= layer_entry * _EPS_REL:
+                # Exec6c: a mutated layer SL on the favourable
+                # side of its entry layer-stopped at any price.
                 continue
             hit = (d == 1 and price <= layer_sl) or \
                 (d == -1 and price >= layer_sl)
@@ -1947,7 +2014,8 @@ class TickManager:
             tiers = _clean_tiers(st.ladder_tiers)
         else:
             tiers = _clean_tiers(getattr(tcfg, "partial_tiers", ()))
-        tier_min = _cfg_num(tcfg, "tier_min_volume", 0.03, lo=0.0)
+        tier_min = _cfg_cap(tcfg, "tier_min_volume", 0.03,
+                            lo=0.0, hi=_VOLUME_MAX)
         if (tiers or ladder_owns) and not pos.no_partial \
                 and orig >= tier_min:
             # Corrupt tiers_done (-1 fired the LAST tier first,
@@ -1981,7 +2049,7 @@ class TickManager:
         #    candidates at all — the placement bracket is the whole
         #    exit policy.  Partial actions computed above still
         #    stand (they close volume; they never move the stop).
-        if st.playbook in _playbooks(
+        if _pb(st.playbook) in _playbooks(
                 getattr(tcfg, "fixed_bracket_playbooks", ())):
             return actions
 
@@ -2013,7 +2081,7 @@ class TickManager:
             # breakeven by itself — an earning event (funding /
             # TP1) or the backstop excursion does.  "touch" (late
             # profile): the threshold arms it, as before.
-            if str(plan.get("be_mode", "touch")) == "earned":
+            if _pb(plan.get("be_mode", "touch")) == "earned":
                 backstop = _fin(plan.get("be_backstop_r"))
                 backstop = backstop if backstop is not None \
                     and 0 <= backstop <= 10.0 else _cfg_num(
@@ -2050,7 +2118,7 @@ class TickManager:
                 # was underwater.
                 progress = d * (price - entry) / target_dist \
                     if target_dist > 0 else 0.0
-                if st.playbook in _playbooks(getattr(
+                if _pb(st.playbook) in _playbooks(getattr(
                         tcfg, "profit_lock_earned_playbooks", ())):
                     # EARNED lock (P3 mirror): the +1R touch alone
                     # does NOT arm it — an acceptance close beyond
@@ -2080,12 +2148,12 @@ class TickManager:
                             # Manual intent (adopt2): no lock
                             # before +1R — progress alone never
                             # tightens an owner's trade.
-                            and st.playbook != "manual"
+                            and _pb(st.playbook) != "manual"
                             and st.playbook not in _playbooks(getattr(
                                 tcfg,
                                 "profit_lock_progress_excluded_playbooks",
                                 ())))
-                if st.playbook == "manual" and pos.best_r < 1.0:
+                if _pb(st.playbook) == "manual" and pos.best_r < 1.0:
                     # Size5c owner invariant: a manual trade's
                     # stop is never tightened by profit-lock
                     # before +1R, whatever trigger is configured.
@@ -2177,7 +2245,8 @@ class TickManager:
             # (default TickConfig — the runner opts into earned).
             # Size5c: a 0R trigger moved the stop on an adverse
             # tick; degenerate reads as the standing default.
-            if getattr(tcfg, "breakeven_mode", "touch") == "earned":
+            if _pb(getattr(tcfg, "breakeven_mode", "touch")) \
+                    == "earned":
                 be_armed = st.be_earned or pos.best_r >= _cfg_cap(
                     tcfg, "breakeven_backstop_r", 2.0, lo=0.0,
                     hi=10.0, lo_exclusive=True)
@@ -2187,15 +2256,17 @@ class TickManager:
                     hi=10.0, lo_exclusive=True)
             if not st.breakeven_done and be_armed:
                 candidates.append((
-                    entry + d * _cfg_num(
-                        tcfg, "breakeven_offset_r", 0.0) * risk,
+                    entry + d * _cfg_cap(
+                        tcfg, "breakeven_offset_r", 0.0,
+                        lo=-1.0, hi=1.0) * risk,
                     "breakeven"))
             if pos.best_r >= _cfg_cap(ex, "trail_trigger_r", 1.5,
                                       lo=0.0, hi=10.0,
                                       lo_exclusive=True):
                 candidates.append((
-                    entry + d * (pos.best_r - _cfg_num(
-                        ex, "trail_dist_r", 1.0, lo=0.0)) * risk,
+                    entry + d * (pos.best_r - _cfg_cap(
+                        ex, "trail_dist_r", 1.0, lo=0.0,
+                        hi=100.0)) * risk,
                     "trail"))
             if _flag(getattr(tcfg, "chandelier_enabled", True)) \
                     and pos.atr > 0 and pos.best_r >= _cfg_cap(
@@ -2203,8 +2274,9 @@ class TickManager:
                         lo=0.0, hi=10.0, lo_exclusive=True):
                 best_price = entry + d * pos.best_r * risk
                 candidates.append((
-                    best_price - d * _cfg_num(
-                        tcfg, "chandelier_atr_mult", 3.0, lo=0.0)
+                    best_price - d * _cfg_cap(
+                        tcfg, "chandelier_atr_mult", 3.0, lo=0.0,
+                        hi=100.0)
                     * pos.atr, "chandelier"))
         tighter = [(lvl, rsn) for lvl, rsn in candidates
                    if _price(lvl) is not None
@@ -2242,6 +2314,8 @@ class TickManager:
             # applied after it banked volume nobody held.
             return
         kind = getattr(action, "kind", None)
+        if not isinstance(kind, str):
+            return  # lying-__eq__ kind (exec6c)
         reason = getattr(action, "reason", "")
         reason = reason if isinstance(reason, str) else ""
         if kind == "modify_sl":
@@ -2259,7 +2333,26 @@ class TickManager:
                     # Size5c: a sub-entry "profit" lock burned
                     # the one-shot with no profit locked.
                     return
-            if st.playbook in _playbooks(getattr(
+            # Exec6c level coherence: a modify locking >50% of
+            # entry, or (trail/chandelier/unearned lock) more
+            # than the best excursion ever seen + 1R, is a
+            # fabricated stop — broker_sl booked it and the
+            # next tick stop-hit at the fiction level.
+            _entry = _price(pos.entry_price)
+            _risk = _pos_fin(pos.risk_price)
+            _best = _fin(pos.best_r)
+            if _entry is not None and (level - _entry) * d \
+                    > _entry * _STOP_DIST_MAX_REL:
+                return
+            if reason in ("trail", "chandelier", "profit_lock") \
+                    and _entry is not None and _risk is not None \
+                    and not (reason == "profit_lock"
+                             and _is_true(st.pl_earned)) \
+                    and (level - _entry) * d > max(
+                        _best if _best is not None and _best > 0
+                        else 0.0, 1.0) * _risk:
+                return
+            if _pb(st.playbook) in _playbooks(getattr(
                     self.tick_cfg, "fixed_bracket_playbooks", ())):
                 # Step 13 defense in depth: a fixed-bracket position's
                 # stop is never booked as moved, whatever path built
@@ -2292,7 +2385,7 @@ class TickManager:
                     st.be_earned_by = st.be_earned_by or "backstop"
             if reason == "profit_lock":
                 pos.profit_lock_done = True
-                if not st.pl_earned and st.playbook in _playbooks(
+                if not st.pl_earned and _pb(st.playbook) in _playbooks(
                         getattr(self.tick_cfg,
                                 "profit_lock_earned_playbooks", ())):
                     # Fired on the backstop excursion (the in-tick
@@ -2319,24 +2412,27 @@ class TickManager:
                     reason == "partial"
                     or reason.startswith("partial_tier_")):
                 return
+            # Exec6c: level required, volume may not exceed
+            # what the position holds (capping a forged
+            # 100-lot partial closed the whole book).
             if vol is None or current is None \
-                    or (level is not None
-                        and _pos_fin(level) is None):
+                    or vol > current + 1e-9 \
+                    or _pos_fin(level) is None:
                 return
-            if level is not None:
-                _entry = _price(pos.entry_price)
-                _d = _direction(pos.direction)
-                if _entry is None or _d is None \
-                        or (_pos_fin(level) - _entry) * _d <= 0:
-                    return
+            _entry = _price(pos.entry_price)
+            _d = _direction(pos.direction)
+            if _entry is None or _d is None \
+                    or (_pos_fin(level) - _entry) * _d <= 0:
+                return
             if reason == "partial" and _is_true(pos.partial_done):
                 # Idempotent apply (order4c): the legacy single
                 # partial re-applied banked volume twice.
                 return
             if reason.startswith("partial_tier_"):
-                tier_no = _integral(
-                    int(reason.rsplit("_", 1)[-1])
-                    if reason.rsplit("_", 1)[-1].isdigit() else None)
+                _suffix = reason.rsplit("_", 1)[-1]
+                if not _suffix.isdigit() or int(_suffix) < 1:
+                    return  # malformed tier reason never banks
+                tier_no = _integral(int(_suffix))
                 done = _integral(pos.tiers_done)
                 base = done if done is not None and done >= 0 else 0
                 if tier_no is not None and tier_no <= base:
@@ -2434,6 +2530,11 @@ class TickManager:
             if pos.volume <= 0:
                 pos.closed = True
         elif kind in ("stop_hit", "timeout", "panic", "scalp_cap"):
+            # Exec6c: the reason must name the mechanism — a
+            # forged action with a junk reason closed the book.
+            if reason not in (kind, "stop" if kind == "stop_hit"
+                              else kind):
+                return
             pos.closed = True
 
     # ----------------------------------------------------------- bar close
@@ -2457,9 +2558,11 @@ class TickManager:
         volume = _pos_fin(pos.volume)
         if _is_true(pos.closed) or volume is None:
             return []
+        volume = min(volume, _pos_fin(pos.orig_volume)
+                     or _VOLUME_MAX, _VOLUME_MAX)
         horizon = _integral(getattr(self.exits, "horizon", None))
-        if horizon is None or horizon < 1:
-            horizon = 72
+        if horizon is None or horizon < 1 or horizon > 10000:
+            horizon = 72  # junk magnitude disables no time stop
         # A narrative plan owns the time-stop: its time_stop_h1
         # (tier- and ATR-scaled at fill) replaces both the fixed
         # horizon and the regime-structure map for this position.
@@ -2467,7 +2570,7 @@ class TickManager:
             if isinstance(st.narrative_plan, dict) else None
         if plan is not None:
             ts = _integral(plan.get("time_stop_h1"))
-            if ts is not None and ts >= 1:
+            if ts is not None and 1 <= ts <= 10000:
                 horizon = ts
         else:
             time_map = getattr(self.tick_cfg, "time_exit_bars", None)
@@ -2476,7 +2579,7 @@ class TickManager:
             if isinstance(time_map, dict) \
                     and isinstance(regime_structure, str):
                 mapped = _integral(time_map.get(regime_structure))
-                if mapped is not None and mapped >= 1:
+                if mapped is not None and 1 <= mapped <= 10000:
                     horizon = mapped
         bars_held = _integral(pos.bars_held)
         pos.bars_held = (bars_held if bars_held is not None

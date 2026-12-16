@@ -23,6 +23,7 @@ defence between steps.
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass, field
 
 from ..backtest.harness import ExitConfig
@@ -34,8 +35,12 @@ def _fin(value) -> float | None:
     absent, never coerced into geometry (mirror of
     executor._finite_positive: a numeric string is a corrupt
     shape, not a producer price — _fin("95") used to return 95.0
-    despite this docstring, exec3 audit)."""
-    if isinstance(value, (bool, str, bytes)):
+    despite this docstring, exec3 audit).  Exec6c: only a real
+    number counts — Decimal and a hostile ``__float__`` object
+    coerced here while the friction gate refused both; the
+    hostile hook is never invoked."""
+    if isinstance(value, bool) \
+            or not isinstance(value, numbers.Real):
         return None
     try:
         out = float(value)
@@ -55,8 +60,11 @@ def _integral(value) -> int | None:
     ticket 1 and raised outright on NaN/inf)."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, int):
+    if type(value) is int:
         return value
+    if isinstance(value, numbers.Integral) \
+            and not isinstance(value, int):
+        return int(value)  # numpy integer: normalize, never alias
     out = _fin(value)
     if out is None or out != int(out):
         return None
@@ -64,10 +72,14 @@ def _integral(value) -> int | None:
 
 
 def _direction(value) -> int | None:
-    """+1/-1 as a real int, else None (True == 1 stepped long)."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    """+1/-1 as a real int, else None (True == 1 stepped long).
+    Exec6c: an int subclass with a lying ``__eq__`` (value 2,
+    equal to everything) passed ``in (1, -1)`` and rode into
+    arithmetic as 2 — exact int (or a normalized numpy int)."""
+    iv = _integral(value)
+    if iv is None or isinstance(value, float):
         return None
-    return value if value in (1, -1) else None
+    return iv if iv in (1, -1) else None
 
 
 def _cfg_num(obj, name: str, default: float,
@@ -84,7 +96,10 @@ def _cfg_num(obj, name: str, default: float,
 def _clean_targets(raw) -> tuple[float, ...]:
     if not isinstance(raw, (list, tuple)):
         return ()
-    return tuple(t for t in (_pos_fin(x) for x in raw) if t is not None)
+    # Exec6c: price envelope too — a 1e12 target rode into the
+    # close classifier / profit-lock progress as a real pool.
+    return tuple(t for t in (_pos_fin(x) for x in raw)
+                 if t is not None and 1e-4 <= t <= 1e7)
 
 
 @dataclass
@@ -322,26 +337,33 @@ class ExitStepper:
         pos.closed = False
         if (entry - stop0) * d <= 0 or entry > 1e7 or stop0 > 1e7:
             return []
-        volume = min(volume, orig)
+        # Exec6c: volume envelope at use too — a mutated
+        # 1000-lot book dispatched a 1000-lot stop close.
+        volume = min(volume, orig, 100.0)
+        orig = min(orig, 100.0)
         if not isinstance(bar, dict):
             return []
         o = _pos_fin(bar.get("open"))
         h = _pos_fin(bar.get("high"))
         l = _pos_fin(bar.get("low"))
         c = _pos_fin(bar.get("close"))
-        if None in (o, h, l, c) or h < l or max(o, h, l, c) > 1e7 \
-                or min(o, h, l, c) < 1e-4 or not l <= o <= h \
-                or not l <= c <= h \
-                or (h - entry if d == 1 else entry - l) > entry * 0.5:
-            # Corrupt bar = absent: no stop/partial/trail read and
-            # it does not count toward the horizon.  Size5c:
-            # open/close outside [low, high] means the extremes
-            # are fabricated (a 130 high on a 100 close minted a
-            # partial + trail), and a >50%-of-entry FAVOURABLE
-            # excursion is a corrupt print, not a bar.  The
-            # adverse side stays live: a real gap through the
-            # stop must still stop-close (protective, capped).
-            return []
+        bar_ok = None not in (o, h, l, c) and h >= l \
+            and max(o, h, l, c) <= 1e7 \
+            and min(o, h, l, c) >= 1e-4 and l <= o <= h \
+            and l <= c <= h \
+            and (h - entry if d == 1 else entry - l) <= entry * 0.5
+        # Corrupt bar: no partial/trail read and it does not
+        # count toward the horizon.  Size5c: open/close outside
+        # [low, high] means the extremes are fabricated (a 130
+        # high on a 100 close minted a partial + trail), and a
+        # >50%-of-entry FAVOURABLE excursion is a corrupt
+        # print, not a bar.  Exec6c: the adverse side stays
+        # live in fact, not just in comment — a fabricated
+        # favourable extreme (or junk open/close) used to VETO
+        # the stop close on a bar whose adverse extreme had
+        # crossed the stop, riding the position through it.
+        # The protective stop below reads the adverse extreme
+        # alone; everything else needs a sane bar.
         ex = self.exits
         best_r = _fin(getattr(pos, "best_r", None))
         # Size5c: only a real True is a flag — partial_done=
@@ -357,6 +379,17 @@ class ExitStepper:
         _trail = _pos_fin(getattr(pos, "trail_level", None))
         if _trail is not None and (_trail - entry) * d > entry * 0.5:
             _trail = None   # fabricated trail, never earned
+        # Exec6c trail/best coherence: a trail locking more
+        # than the best excursion ever seen (plus 1R of
+        # profit-lock allowance) was never earned — trail=140
+        # on entry=100/best_r=0 stop-closed a flat trade at a
+        # fabricated level.  The structural stop governs.
+        if _trail is not None and (_trail - entry) * d \
+                > max(pos.best_r, 1.0) * risk:
+            _trail = None
+        if _trail is not None and (_trail - entry) * d > 0 \
+                and not entry * 1e-5 < risk <= entry * 0.5:
+            _trail = None   # junk R basis earns no trail
         pos.trail_level = _trail
         pp = _pos_fin(getattr(pos, "partial_price", None))
         pos.partial_price = pp if pp is not None \
@@ -371,23 +404,37 @@ class ExitStepper:
         pos.entry_price, pos.risk_price = entry, risk
         pos.invalidation, pos.stop0 = invalidation, stop0
 
-        if (d == 1 and l < invalidation) or (d == -1 and h > invalidation):
+        adverse = l if d == 1 else h
+        if bar_ok and ((d == 1 and l < invalidation)
+                       or (d == -1 and h > invalidation)):
             pos.wicked_inv = True
 
         # 1. stops first — buffered structural stop or the trail level
-        #    set from bars BEFORE this one.
+        #    set from bars BEFORE this one.  Reads the adverse
+        #    extreme alone (exec6c): a corrupt favourable leg
+        #    never vetoes protection.
         stop = pos.active_stop
-        stop_hit = l <= stop if d == 1 else h >= stop
-        if stop_hit:
+        if adverse is not None and 1e-4 <= adverse <= 1e7 \
+                and stop > 0 and ((d == 1 and adverse <= stop)
+                                  or (d == -1 and adverse >= stop)):
             pos.closed = True
             return [ExitEvent(
                 "close", "trail" if pos.stop_is_trail else "stop",
                 volume, stop, pos.wicked_inv)]
+        if not bar_ok:
+            return []
+        # Exec6c junk-R: an epsilon/huge risk basis (mutated or
+        # forged-imported) minted best_r=1000 and a trail glued
+        # to price off a 0.1% move.  R-rules (partial/trail)
+        # stay off; the stop above and the time stop below —
+        # the protective legs — still govern.
+        risk_ok = entry * 1e-5 < risk <= entry * 0.5
 
         events: list[ExitEvent] = []
         remaining = volume
         # 2. partial bank at the first liquidity pool
-        if not pos.partial_done and pos.partial_price is not None:
+        if risk_ok and not pos.partial_done \
+                and pos.partial_price is not None:
             crossed = h >= pos.partial_price if d == 1 \
                 else l <= pos.partial_price
             if crossed:
@@ -417,12 +464,12 @@ class ExitStepper:
                             pos.partial_price, pos.wicked_inv))
         # 3. trailing update from THIS bar's excursion (active next bar)
         fav = h if d == 1 else l
-        excursion = _fin(d * (fav - entry) / risk)
+        excursion = _fin(d * (fav - entry) / risk) if risk_ok else None
         if excursion is not None:
             pos.best_r = min(max(pos.best_r, excursion), 1e6)
         _trig = _fin(getattr(ex, "trail_trigger_r", None))
         trigger = _trig if _trig is not None and _trig > 0 else 1.5
-        if pos.best_r >= trigger:
+        if risk_ok and pos.best_r >= trigger:
             dist = _cfg_num(ex, "trail_dist_r", 1.0, lo=0.0)
             lvl = _pos_fin(entry + d * (pos.best_r - dist) * risk)
             if lvl is not None and (pos.trail_level is None
@@ -433,7 +480,9 @@ class ExitStepper:
         # 4. time stop: horizon bars after the SIGNAL bar (backtest parity)
         pos.bars_held += 1
         horizon = _integral(getattr(ex, "horizon", None))
-        if horizon is None or horizon < 1:
+        if horizon is None or horizon < 1 or horizon > 10000:
+            # Exec6c: a mutated horizon=1e9 disabled the time
+            # stop forever; junk magnitude reads as default.
             horizon = 72
         idx = _integral(bar_index)
         age = pos.bars_held
@@ -451,6 +500,10 @@ class ExitStepper:
     def apply(pos: TrackedPosition, event: ExitEvent) -> None:
         """Reduce the tracked volume after an event was executed."""
         kind = getattr(event, "kind", None)
+        if not isinstance(kind, str):
+            # Exec6c: a lying-__eq__ kind object equalled both
+            # "partial" and "close" and drained the book.
+            return
         # Union idempotency (exec5 + size5c + battery36): hold
         # the event OBJECTS, never id(event) — a discarded
         # event's id is reused by the next event, which silently
@@ -491,14 +544,22 @@ class ExitStepper:
                 return
             if orig is not None:
                 current = min(current, orig)
-            if level is not None:
-                lvl = _pos_fin(level)
-                if lvl is None or entry is None or d is None \
-                        or (lvl - entry) * d <= 0:
-                    return
+            # Exec6c: a partial with NO level banked volume at
+            # no price — the stepper always names its pool.
+            lvl = _pos_fin(level)
+            if lvl is None or entry is None or d is None \
+                    or (lvl - entry) * d <= 0:
+                return
             pos.partial_done = True
             pos._partial_applied = True
             pos.volume = max(0.0, current - min(vol, current))
         elif kind == "close":
+            # Exec6c: a forged close with a junk reason closed
+            # the book; the stepper's reasons are a closed set.
+            # (Junk volume still closes — protective bookkeeping
+            # pinned by exec3 — the reason names the mechanism.)
+            if getattr(event, "reason", None) not in (
+                    "stop", "trail", "timeout", "partial", "manual"):
+                return
             pos.volume = 0.0
             pos.closed = True

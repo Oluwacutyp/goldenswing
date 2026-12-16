@@ -88,7 +88,15 @@ def _valid_bar(bar) -> tuple[int, float, float, float, float] | None:
     idx = _integral(bar.get("index"))
     o, h, l, c = (_pos_fin(bar.get(k))
                   for k in ("open", "high", "low", "close"))
-    if idx is None or None in (o, h, l, c) or h < l:
+    # Exec6c coherence: open/close outside [low, high] or
+    # outside the price envelope filled/closed at fabricated
+    # prices (open=200 on a 90-110 bar filled at 200) while
+    # the stepper refused the same bar — the pump and the
+    # manager must read one bar truth.  A negative index is
+    # not a bar either.
+    if idx is None or idx < 0 or None in (o, h, l, c) or h < l \
+            or not l <= o <= h or not l <= c <= h \
+            or max(o, h, l, c) > 1e7 or min(o, h, l, c) < 1e-4:
         return None
     return idx, o, h, l, c
 
@@ -172,6 +180,10 @@ class PaperExecutor(Executor):
                 continue
             last = _pos_fin(self._last_close.get(
                 getattr(pos, "symbol", ""), entry)) or entry
+            # Exec6c: a mutated/imported last_close at 1e12
+            # minted floating equity from nothing.
+            if last > 1e7 or abs(last - entry) > entry * 0.5:
+                last = entry
             pnl = self._pnl(d, entry, last, volume)
             if pnl is not None:
                 floating += pnl
@@ -194,7 +206,8 @@ class PaperExecutor(Executor):
                 continue
             meta = self._meta.get(ticket) or _Meta()
             entry = _pos_fin(getattr(pos, "entry_price", None)) or 0.0
-            volume = _pos_fin(getattr(pos, "volume", None)) or 0.0
+            volume = min(_pos_fin(getattr(pos, "volume", None))
+                         or 0.0, 100.0)
             stop = pos.active_stop
             out.append(Position(
                 ticket=ticket, symbol=pos.symbol,
@@ -282,6 +295,11 @@ class PaperExecutor(Executor):
                         f"wrong side of {ref}",
                 reason_code="order.invalid_stops")
         pos.stop0 = new_sl   # manual stop replaces the structural one
+        if tp is not None:
+            # Exec6c: the TP leg was validated then silently
+            # dropped — ok=True with no target booked.  It
+            # rides as the position's target book.
+            pos.targets = (float(tp),)
         return OrderResult(True, ticket=tkt,
                            message="stop updated (paper)")
 
@@ -296,6 +314,25 @@ class PaperExecutor(Executor):
                 reason_code="order.invalid_close_volume")
         if tkt is None or tkt not in self._tracked:
             return OrderResult(False, message=f"no open position {ticket}")
+        # Exec6c: an oversize / duplicate close queue (100 lots
+        # + a full close on a 0.10 position) booked whatever
+        # the pump capped it to.  Pending closes may not claim
+        # more than the position holds.
+        current = _pos_fin(self._tracked[tkt].volume)
+        if current is None:
+            return OrderResult(False, ticket=tkt,
+                               message="position volume degenerate")
+        claimed = 0.0
+        for _t, _v in self._pending_closes:
+            if _t == tkt:
+                claimed += _v if _v is not None else current
+        want = float(volume) if volume is not None else current
+        if claimed + want > current + 1e-9:
+            return OrderResult(
+                False, ticket=tkt,
+                message=f"close volume {want} exceeds remaining "
+                        f"{max(0.0, current - claimed)} lots",
+                reason_code="order.invalid_close_volume")
         self._pending_closes.append(
             (tkt, float(volume) if volume is not None else None))
         return OrderResult(True, ticket=tkt,
@@ -314,7 +351,12 @@ class PaperExecutor(Executor):
         """
         valid = _valid_bar(bar)
         if valid is None:
-            return []
+            # Exec6c: a corrupt bar is absent for fills/closes,
+            # but its adverse extreme never vetoes protection —
+            # a fabricated favourable leg rode a position
+            # through its stop.  Stop-only pass, priced at the
+            # stop level (the open is unreadable).
+            return self._protective_advance(bar)
         idx, o, _h, _l, c = valid
         self._last_close[self._spec.name] = c
         events: list[dict] = []
@@ -352,6 +394,40 @@ class PaperExecutor(Executor):
             raise errors[0]
         return events
 
+    def _protective_advance(self, bar) -> list[dict]:
+        """Stop-only pass over a corrupt bar (exec6c): the
+        stepper reads the adverse extreme alone; a stop close
+        prices at its level.  No fills, no manual closes, no
+        last_close, no horizon count — pending work survives."""
+        events: list[dict] = []
+        if not isinstance(bar, dict):
+            return events
+        idx = _integral(bar.get("index"))
+        for ticket in list(self._tracked):
+            pos = self._tracked.get(ticket)
+            if pos is None:
+                continue
+            for ev in self._stepper.step(
+                    pos, bar, idx if idx is not None and idx >= 0
+                    else 0):
+                if ev.kind != "close" or ticket not in self._tracked:
+                    continue
+                d = _direction(pos.direction) or 1
+                level = _pos_fin(ev.level)
+                if level is None:
+                    continue
+                self._close_volume(
+                    pos, None, self._exit_price(level, d),
+                    ev.reason if isinstance(ev.reason, str)
+                    else "stop",
+                    idx if idx is not None and idx >= 0
+                    else (_integral(pos.signal_bar) or 0),
+                    events, wicked=ev.wicked_inv is True)
+        if self._callback_errors:
+            errors, self._callback_errors = self._callback_errors, []
+            raise errors[0]
+        return events
+
     def _fill(self, ticket: int, req: OrderRequest, bar: dict,
               idx: int, o: float, events: list[dict]) -> None:
         # Re-validate at fill: a pending request mutated (or
@@ -364,6 +440,22 @@ class PaperExecutor(Executor):
         fill = _pos_fin(o + d * self._half_spread)
         if fill is None:
             return
+        # Exec6c gap-through-target: an open beyond the first
+        # target is no longer the setup that was sized — the
+        # fill booked entry past TP with the target book
+        # filtered wrong-side and risk multiples of planned.
+        _targets = [t for t in _clean_targets(
+            getattr(req, "targets", None))]
+        _entry_ref = _pos_fin(getattr(req, "entry_ref", None))
+        if _targets and _entry_ref is not None:
+            _ahead = [t for t in _targets
+                      if (t - _entry_ref) * d > 0]
+            if _ahead and (fill - min(
+                    _ahead, key=lambda t: abs(t - _entry_ref))) * d > 0:
+                events.append({"kind": "fill_refused",
+                               "ticket": ticket, "price": fill,
+                               "reason": "gapped through target"})
+                return
         pos = self._stepper.open(ticket=ticket, request=req,
                                  fill_price=fill, entry_bar=idx)
         events.append({"kind": "fill", "ticket": ticket,
@@ -413,10 +505,18 @@ class PaperExecutor(Executor):
         volume = _pos_fin(ev.volume)
         if d is None or entry is None or volume is None:
             return
+        if not isinstance(getattr(ev, "kind", None), str):
+            return  # lying-__eq__ kind (exec6c)
         if ev.kind == "partial":
             level = _pos_fin(ev.level)
-            if level is None:
+            # Exec6c: partial volume capped at what the
+            # position holds (a 100-lot partial on 0.10 lots
+            # credited ~$95k) and the level must sit in favour.
+            current = _pos_fin(pos.volume)
+            if level is None or current is None \
+                    or (level - entry) * d <= 0:
                 return
+            volume = min(volume, current)
             raw = level
             if (d == 1 and o > level) or (d == -1 and o < level):
                 raw = o                      # gapped through: take the open
@@ -430,6 +530,8 @@ class PaperExecutor(Executor):
             self._stepper.apply(pos, ev)
             events.append({"kind": "partial", "ticket": pos.ticket,
                            "price": price, "volume": volume, "pnl": pnl})
+            return
+        if ev.kind != "close":
             return
         # close
         if ev.level is None:
@@ -556,8 +658,20 @@ class PaperExecutor(Executor):
                 if tkt is not None and tkt in tracked \
                         and isinstance(raw, dict):
                     meta[tkt] = _sanitize_meta(raw)
-        for tkt in tracked:
+        for tkt, _pos in tracked.items():
             meta.setdefault(tkt, _Meta())
+            # Exec6c forged-money coherence: initial risk is
+            # geometry (risk x orig), never an imported claim
+            # (0.01 minted r_net ~1e11); banked P&L beyond a
+            # 50%-of-entry move on the whole position is not
+            # money this trade could have banked.
+            _m = meta[tkt]
+            _m.initial_risk_money = self._money(
+                _pos.risk_price, _pos.orig_volume)
+            _bank_cap = self._money(_pos.entry_price * 0.5,
+                                    _pos.orig_volume)
+            if abs(_m.banked_pnl) > _bank_cap:
+                _m.banked_pnl = 0.0
 
         pending_orders: list[tuple[int, OrderRequest]] = []
         raw_orders = state.get("pending_orders")
@@ -608,7 +722,8 @@ class PaperExecutor(Executor):
         if isinstance(raw_last, dict):
             for symbol, value in raw_last.items():
                 px = _pos_fin(value)
-                if isinstance(symbol, str) and px is not None:
+                if isinstance(symbol, str) and px is not None \
+                        and px <= 1e7:
                     last_close[symbol] = px
         if "last_close" in state:
             self._last_close = last_close
@@ -644,11 +759,33 @@ class PaperExecutor(Executor):
         symbol = raw.get("symbol")
         if not isinstance(symbol, str) or not symbol.strip():
             symbol = self._spec.name
+        # Exec6c: wrong-side targets are not targets; a
+        # partial price that is not one of the declared pools
+        # (101 against a 110 target) banked early on import;
+        # a trail beyond the best excursion (+1R allowance)
+        # stop-closed at a fabricated level; best_r beyond a
+        # 50% excursion is corrupt.
+        targets = tuple(
+            t for t in _clean_targets(raw.get("targets"))
+            if (t - entry) * d > 0)
+        partial_price = _pos_fin(raw.get("partial_price"))
+        if partial_price is not None and partial_price not in targets:
+            partial_price = None
+        _best = _fin(raw.get("best_r"))
+        _max_r = entry * 0.5 / risk if risk > 0 else 0.0
+        best_r_clean = _best if _best is not None \
+            and 0 < _best <= _max_r else 0.0
+        trail_level = _pos_fin(raw.get("trail_level"))
+        if trail_level is not None and (
+                (trail_level - entry) * d
+                > max(best_r_clean, 1.0) * risk
+                or not entry * 1e-5 < risk <= entry * 0.5
+                and (trail_level - entry) * d > 0):
+            trail_level = None
         signal_bar = _integral(raw.get("signal_bar"))
         entry_bar = _integral(raw.get("entry_bar"))
         bars_held = _integral(raw.get("bars_held"))
         tiers_done = _integral(raw.get("tiers_done"))
-        best_r = _fin(raw.get("best_r"))
         worst_r = _fin(raw.get("worst_r"))
         atr = _fin(raw.get("atr"))
         banked = raw.get("banked_pnl", 0.0)
@@ -664,11 +801,11 @@ class PaperExecutor(Executor):
             else (signal_bar or 0),
             invalidation=invalidation, stop0=stop0, risk_price=risk,
             alert_id=alert_id if isinstance(alert_id, str) else "",
-            targets=_clean_targets(raw.get("targets")),
-            partial_price=_pos_fin(raw.get("partial_price")),
+            targets=targets,
+            partial_price=partial_price,
             partial_done=raw.get("partial_done") is True,
-            best_r=best_r if best_r is not None and best_r > 0 else 0.0,
-            trail_level=_pos_fin(raw.get("trail_level")),
+            best_r=best_r_clean,
+            trail_level=trail_level,
             wicked_inv=raw.get("wicked_inv") is True,
             closed=False,
             atr=atr if atr is not None and atr > 0 else 0.0,
@@ -682,7 +819,10 @@ class PaperExecutor(Executor):
             is_scalp=raw.get("is_scalp") is True,
             opened_at=opened_at,
             profit_lock_done=raw.get("profit_lock_done") is True,
-            banked_pnl=_fin(banked),
+            banked_pnl=(_fin(banked) if _fin(banked) is not None
+                        and abs(_fin(banked)) <= self._money(
+                            entry * 0.5, max(orig, volume))
+                        else None),
             banked_legs=[leg for leg in legs if isinstance(leg, dict)]
             if isinstance(legs, list) else [],
             management_horizon=raw.get("management_horizon")

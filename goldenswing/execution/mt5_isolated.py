@@ -53,6 +53,7 @@ from .executor import (
     Position,
     _finite_positive,
     _integral,
+    _num,
     validate_order_request,
 )
 from .mt5 import sanitize_deviation, sanitize_magic
@@ -74,6 +75,9 @@ _TIMEOUTS: dict[str, float] = {
     "feed.tick": 10.0,
 }
 _DEFAULT_TIMEOUT = 60.0
+#: One JSON-lines reply cap (warmup frames are the big ones;
+#: 64MiB is far beyond a real reply, far below memory death).
+_MAX_LINE = 64 * 1024 * 1024
 
 
 class NativeCallKilled(RuntimeError):
@@ -171,8 +175,12 @@ class _WorkerClient:
         def _read() -> None:
             try:
                 while True:
-                    line = proc.stdout.readline()
-                    if not line:
+                    # Bounded line (exec6a): an unbounded
+                    # readline let a runaway worker grow parent
+                    # memory without limit.  An over-cap line is
+                    # protocol death (EOF shape), never a reply.
+                    line = proc.stdout.readline(_MAX_LINE + 1)
+                    if not line or len(line) > _MAX_LINE:
                         self._put_line(lines, abandon, None)
                         return
                     if not self._put_line(lines, abandon, line):
@@ -278,16 +286,28 @@ class _WorkerClient:
             except Exception:  # noqa: BLE001, S112 - a stray line
                 # is not our reply; keep waiting for it.
                 continue
+            # Exact reply identity (exec6a): id=True / 1.0 ==
+            # req_id 1 matched a forged/stray reply, and
+            # ok="false" (truthy) read as success.  A reply
+            # naming this request with a junk ok is corrupt —
+            # loud, never success, never silently skipped into
+            # a timeout that kills a healthy worker.
             if not isinstance(reply, dict) \
+                    or type(reply.get("id")) is not int \
                     or reply.get("id") != req_id:
                 continue
-            if reply.get("symbol"):
-                self._last_symbol = reply["symbol"]
-            if not reply.get("ok"):
+            symbol = reply.get("symbol")
+            if isinstance(symbol, str) and 1 <= len(symbol) <= 32:
+                self._last_symbol = symbol
+            if reply.get("ok") is True:
+                return reply.get("result")
+            if reply.get("ok") is False:
                 raise RuntimeError(
                     f"worker error in {method}: "
                     f"{reply.get('error')}")
-            return reply.get("result")
+            raise RuntimeError(
+                f"worker reply corrupt in {method}: "
+                f"ok={reply.get('ok')!r}")
 
     def call(self, method: str, args: dict | None = None,
              timeout: float | None = None,
@@ -417,34 +437,87 @@ class _WorkerClient:
 
 # ------------------------------------------------------------ wire types
 def _frame_from_wire(data) -> pd.DataFrame:
-    if isinstance(data, dict) and data.get("__dataframe__"):
+    if isinstance(data, dict) and data.get("__dataframe__") is True:
+        rows = data.get("rows")
+        columns = data.get("columns")
+        index = data.get("index")
+        if not isinstance(rows, list) \
+                or not isinstance(columns, list) \
+                or not isinstance(index, list) \
+                or len(rows) != len(index) \
+                or any(not isinstance(r, list)
+                       or len(r) != len(columns) for r in rows) \
+                or any(not isinstance(c, str) for c in columns):
+            raise RuntimeError(
+                "worker dataframe reply corrupt — bars unknown, "
+                "never fabricated")
         idx = pd.DatetimeIndex(
             [pd.Timestamp(v) if v is not None else pd.NaT
-             for v in data.get("index") or []])
-        return pd.DataFrame(data.get("rows") or [],
-                            columns=data.get("columns") or [],
-                            index=idx)
-    return pd.DataFrame(data)
+             for v in index])
+        return pd.DataFrame(rows, columns=columns, index=idx)
+    if data is None or (isinstance(data, list) and not data):
+        return pd.DataFrame()
+    raise RuntimeError(
+        f"worker dataframe reply unreadable "
+        f"({type(data).__name__}) — bars unknown")
 
 
 def _frames_from_wire(data) -> dict:
-    return {k: _frame_from_wire(v)
-            for k, v in (data or {}).items()}
+    if not isinstance(data, dict):
+        raise TypeError(
+            f"worker frames reply unreadable "
+            f"({type(data).__name__})")
+    return {k: _frame_from_wire(v) for k, v in data.items()
+            if isinstance(k, str)}
 
 
 def _tick_from_wire(data):
-    if data is None:
+    # Junk tick (exec6a): bid="x"/ask=None/time="not-a-date"
+    # raised or rode into pricing.  No sane tick is None.
+    if not isinstance(data, dict):
         return None
-    tick = dict(data)
-    if tick.get("time") is not None:
-        tick["time"] = datetime.fromisoformat(tick["time"])
+    bid, ask = _num(data.get("bid")), _num(data.get("ask"))
+    if bid is None or ask is None or bid <= 0 or ask < bid \
+            or ask > 1e7:
+        return None
+    tick = dict(data, bid=bid, ask=ask)
+    when = tick.get("time")
+    if when is not None:
+        if not isinstance(when, str):
+            return None
+        try:
+            tick["time"] = datetime.fromisoformat(when)
+        except ValueError:
+            return None
     return tick
 
 
 def _as_tuple(result, length: int = 2) -> tuple:
-    if isinstance(result, (list, tuple)):
+    # Exact shape (exec6a): [True] raised on unpack and
+    # [True, "ok", "extra"] likewise; junk is (False, reason).
+    if isinstance(result, (list, tuple)) \
+            and len(result) == length:
         return tuple(result)
-    return (result,) * length
+    return (False, f"worker reply unreadable ({result!r})")
+
+
+def _wire_symbol(value) -> str | None:
+    if isinstance(value, str) and 1 <= len(value) <= 32 \
+            and all(33 <= ord(c) <= 126 for c in value):
+        return value
+    return None
+
+
+def _wire_price(value) -> float | None:
+    v = _num(value)
+    return v if v is not None and 1e-4 <= v <= 1e7 else None
+
+
+def _wire_opt_price(value) -> float | None:
+    """Optional stop/target: None/0 absent, else envelope."""
+    if value is None or value == 0:
+        return None
+    return _wire_price(value)
 
 
 # ------------------------------------------------------------------- feed
@@ -487,7 +560,8 @@ class IsolatedMT5Feed:
     # -------------------------------------------------------------- feed
     def available(self) -> bool:
         try:
-            return bool(self._call("feed.available"))
+            # Strict bool (exec6a): "false" read available.
+            return self._call("feed.available") is True
         except Exception:  # noqa: BLE001 - availability never raises
             return False
 
@@ -497,8 +571,8 @@ class IsolatedMT5Feed:
         the current cfg so the result is never stale."""
         result = self._call("feed.connect")
         ok, msg = _as_tuple(result)
-        self._connected = bool(ok)
-        return bool(ok), str(msg)
+        self._connected = ok is True
+        return ok is True, str(msg)
 
     def shutdown(self) -> None:
         try:
@@ -535,7 +609,12 @@ class IsolatedMT5Feed:
         deduped list :meth:`goldenswing.feed.mt5.MT5Feed.warm_tfs`
         returns, via the worker.  The runner loops this list and
         warms one TF at a time with progress."""
-        return tuple(self._call("feed.warm_tfs") or ())
+        result = self._call("feed.warm_tfs")
+        if not isinstance(result, (list, tuple)) or any(
+                not isinstance(tf, str) for tf in result):
+            raise RuntimeError(
+                f"worker warm_tfs reply unreadable ({result!r})")
+        return tuple(result)
 
     def warm_one(self, tf: str) -> pd.DataFrame:
         """One TF's warmup bars (closed-only), via the worker — the
@@ -590,22 +669,43 @@ class IsolatedMT5Feed:
 
     def market_open(self) -> tuple[bool, str]:
         ok, msg = _as_tuple(self._call("feed.market_open"))
-        return bool(ok), str(msg or "")
+        return ok is True, str(msg or "")
 
     def order_margin(self, *, volume: float, price: float,
                      direction: int) -> float | None:
+        # Junk in/out (exec6a): float("5")/NaN/negative margin
+        # rode into sizing; junk inputs raised on coercion.
+        vol, px = _num(volume), _wire_price(price)
+        dir_i = _integral(direction)
+        if vol is None or not 0 < vol <= 10_000 or px is None \
+                or dir_i not in (1, -1):
+            return None
         result = self._call(
             "feed.order_margin",
-            {"volume": float(volume), "price": float(price),
-             "direction": int(direction)})
-        return None if result is None else float(result)
+            {"volume": vol, "price": px, "direction": dir_i})
+        margin = _num(result)
+        return margin if margin is not None \
+            and 0 <= margin <= 1e15 else None
 
     def account_state(self) -> dict:
-        return dict(self._call("feed.account_state") or {})
+        result = self._call("feed.account_state")
+        acct = dict(result) if isinstance(result, dict) else {}
+        # Junk/missing trade_mode is the UNKNOWN sentinel -1
+        # (exec6a), never "0"/absent at the demo gate.
+        if type(acct.get("trade_mode")) is not int \
+                or acct.get("trade_mode") not in (0, 1, 2):
+            acct["trade_mode"] = -1
+        return acct
 
     def open_positions(self, symbol: str | None = None) -> list[dict]:
-        return list(self._call("feed.open_positions",
-                               {"symbol": symbol}) or [])
+        result = self._call("feed.open_positions",
+                            {"symbol": symbol})
+        if not isinstance(result, list) or any(
+                not isinstance(d, dict) for d in result):
+            raise RuntimeError(
+                f"worker open_positions reply unreadable "
+                f"({result!r}) — book unknown, never empty")
+        return result
 
 
 def _wire_order_request(request):
@@ -701,21 +801,68 @@ class IsolatedMT5Executor:
         return self.client.call(method, args, timeout=timeout)
 
     @staticmethod
-    def _wire_result(result, what: str) -> OrderResult:
+    def _unknown(what: str, detail, ticket=None) -> OrderResult:
+        return OrderResult(
+            False, ticket=ticket,
+            message=f"worker {what} {detail} — outcome unknown, "
+                    "reconcile against positions/orders",
+            reason_code="order.unknown_broker")
+
+    @classmethod
+    def _wire_result(cls, result, what: str, *,
+                     ticket: int | None = None,
+                     need_fill: bool = False,
+                     max_volume: float | None = None,
+                     done_retcodes=(10008, 10009, 10010)
+                     ) -> OrderResult:
         # Exec5: junk worker replies failed open (ok="False"
         # success, corrupt close reply raised post-send).
         # Corrupt post-send reply = unknown, reconcile.
+        # Exec6a phantom success: ok=True with no ticket / no
+        # fill price / zero or over-requested volume / a
+        # failure retcode / another ticket's identity booked
+        # as done.  Success must carry its facts.
         try:
             if not isinstance(result, dict):
                 raise TypeError("not a dict")
-            return OrderResult(**result)
+            res = OrderResult(**result)
         except Exception:  # noqa: BLE001
-            return OrderResult(
-                False,
-                message=f"worker {what} reply unreadable "
-                        f"({result!r}) — outcome unknown, "
-                        "reconcile against positions",
-                reason_code="order.unknown_broker")
+            return cls._unknown(
+                what, f"reply unreadable ({result!r})", ticket)
+        if not res.ok:
+            if not res.reason_code:
+                res.reason_code = "order.unknown_broker"
+            return res
+        if res.ticket is None \
+                or (ticket is not None and res.ticket != ticket) \
+                or res.retcode not in done_retcodes \
+                or (need_fill and (_wire_price(res.price) is None
+                                   or res.volume <= 0)) \
+                or (max_volume is not None
+                    and res.volume > max_volume * (1 + 1e-9)):
+            return cls._unknown(
+                what,
+                f"success reply without sane facts ({result!r})",
+                ticket if ticket is not None else res.ticket)
+        return res
+
+    def _send_call(self, method: str, args: dict, what: str,
+                   **wire_kw) -> OrderResult:
+        """One order-path worker call.  A worker Python error
+        (exec6a) may land AFTER order_send executed (result
+        conversion in the worker) — raising invites a caller
+        retry into a duplicate; it is unknown-outcome instead.
+        NativeCallKilled still propagates named (the runner's
+        designed hard-death path)."""
+        try:
+            result = self._call(method, args)
+        except NativeCallKilled:
+            raise
+        except Exception as exc:  # noqa: BLE001 — post-send unknown
+            return self._unknown(
+                what, f"call raised {type(exc).__name__}: {exc}",
+                wire_kw.get("ticket"))
+        return self._wire_result(result, what, **wire_kw)
 
     @staticmethod
     def _wire_rows(result, what: str) -> list:
@@ -751,51 +898,190 @@ class IsolatedMT5Executor:
 
     def copy_rates_h1(self, symbol: str,
                       count: int = 1500) -> pd.DataFrame:
+        count_i = _integral(count)
+        if count_i is None or not 0 < count_i <= 100_000:
+            raise TypeError(f"count {count!r} is not sane")
         return _frame_from_wire(self._call(
             "executor.copy_rates_h1",
-            {"symbol": symbol, "count": int(count)}))
+            {"symbol": symbol, "count": count_i}))
 
     def symbol_spec(self, symbol: str) -> SymbolSpec:
         result = self._call("executor.symbol_spec",
                             {"symbol": symbol})
+        # Wire spec validation (exec6a): a foreign name, NaN
+        # tick_value or zero volume_step rode into sizing.
         if not isinstance(result, dict):
             raise TypeError(
                 f"worker symbol_spec reply unreadable ({result!r})")
-        return SymbolSpec(**result)
+        try:
+            spec = SymbolSpec(**result)
+        except Exception as exc:
+            raise TypeError(
+                f"worker symbol_spec reply unreadable ({result!r})"
+            ) from exc
+        digits = _integral(spec.digits)
+        point = _num(spec.point)
+        tick_value, tick_size = _num(spec.tick_value), \
+            _num(spec.tick_size)
+        vol_min, vol_max, vol_step = (_num(spec.volume_min),
+                                      _num(spec.volume_max),
+                                      _num(spec.volume_step))
+        coherent = (
+            spec.name == symbol and digits is not None
+            and 0 <= digits <= 8 and point is not None
+            and abs(point - 10.0 ** (-digits))
+            <= 10.0 ** (-digits) * 1e-6
+            and tick_value is not None and tick_value > 0
+            and tick_size is not None and tick_size > 0
+            and tick_value / tick_size <= 1e7
+            and vol_min is not None and vol_min >= 1e-8
+            and vol_max is not None and vol_min <= vol_max <= 100_000
+            and vol_step is not None and 1e-8 <= vol_step <= vol_max)
+        if not coherent:
+            raise TypeError(
+                f"worker symbol_spec reply corrupt ({result!r})")
+        return SymbolSpec(
+            name=symbol, tick_value=tick_value, tick_size=tick_size,
+            volume_min=vol_min, volume_max=vol_max,
+            volume_step=vol_step, digits=digits, point=point)
 
     def account_state(self) -> AccountState:
         result = self._call("executor.account_state")
+        # Wire account validation (exec6a): balance="x",
+        # equity=NaN, connected="false" and trade_mode="0"
+        # rode verbatim into sizing and the demo gate.
         if not isinstance(result, dict):
             raise TypeError(
                 f"worker account_state reply unreadable ({result!r})")
-        return AccountState(**result)
+        balance = _num(result.get("balance"))
+        equity = _num(result.get("equity"))
+        free = _num(result.get("free_margin"))
+        currency = result.get("currency")
+        if balance is None or equity is None or free is None \
+                or max(abs(balance), abs(equity), abs(free)) > 1e15 \
+                or free > equity + max(1.0, abs(equity) * 1e-9) \
+                or not (isinstance(currency, str)
+                        and 1 <= len(currency) <= 8
+                        and all(33 <= ord(c) <= 126
+                                for c in currency)):
+            raise TypeError(
+                f"worker account_state reply corrupt ({result!r})")
+        leverage = _num(result.get("leverage"))
+        if leverage is None or not 0 < leverage <= 1_000_000:
+            leverage = None
+        login = _integral(result.get("login"))
+        mode = result.get("trade_mode")
+        return AccountState(
+            balance=balance, equity=equity, free_margin=free,
+            currency=currency,
+            connected=result.get("connected") is True,
+            login=login if login is not None
+            and 0 < login < 2 ** 63 else None,
+            leverage=leverage,
+            # Junk mode = UNKNOWN sentinel, never absent/demo.
+            trade_mode=mode if type(mode) is int
+            and mode in (0, 1, 2) else -1)
+
+    @staticmethod
+    def _wire_position(d: dict, symbol) -> Position:
+        ticket = _integral(d.get("ticket"))
+        psymbol = _wire_symbol(d.get("symbol"))
+        direction = d.get("direction")
+        volume = _num(d.get("volume"))
+        entry = _wire_price(d.get("entry_price"))
+        sl = _wire_opt_price(d.get("sl"))
+        tp = _wire_opt_price(d.get("tp"))
+        magic = _integral(d.get("magic", 0))
+        alert_id = d.get("alert_id", "")
+        open_time = d.get("open_time")
+        risk = _num(d.get("risk_money", 0.0))
+        if ticket is None or not 0 < ticket < 2 ** 63 \
+                or psymbol is None \
+                or (symbol is not None and psymbol != symbol) \
+                or type(direction) is not int \
+                or direction not in (1, -1) \
+                or volume is None or not 0 < volume <= 10_000 \
+                or entry is None \
+                or (d.get("sl") not in (None, 0) and sl is None) \
+                or (d.get("tp") not in (None, 0) and tp is None) \
+                or magic is None or magic < 0 \
+                or not isinstance(alert_id, str) \
+                or len(alert_id) > 255 \
+                or (open_time is not None
+                    and (type(open_time) is not int
+                         or open_time < 0)) \
+                or risk is None or not 0 <= risk <= 1e15:
+            raise RuntimeError(
+                f"worker positions row corrupt ({d!r}) — book "
+                "unknown, never fabricated")
+        return Position(
+            ticket=ticket, symbol=psymbol, direction=direction,
+            volume=volume, entry_price=entry, sl=sl, tp=tp,
+            magic=magic, alert_id=alert_id, open_time=open_time,
+            risk_money=risk)
 
     def positions(self, symbol: str | None = None) -> list[Position]:
-        return [Position(**d) for d in self._wire_rows(
+        rows = self._wire_rows(
             self._call("executor.positions", {"symbol": symbol}),
-            "positions")]
+            "positions")
+        out = [self._wire_position(d, symbol) for d in rows]
+        tickets = [p.ticket for p in out]
+        if len(set(tickets)) != len(tickets):
+            raise RuntimeError(
+                "worker positions reply has duplicate tickets — "
+                "book unknown, never doubled exposure")
+        return out
 
     def place_order(self, request: OrderRequest) -> OrderResult:
         wire = _wire_order_request(request)
         if isinstance(wire, OrderResult):
             return wire
-        result = self._call("executor.place_order",
-                            {"request": asdict(wire)})
-        try:
-            return OrderResult(**result)
-        except Exception:  # noqa: BLE001 — corrupt reply post-send
-            return OrderResult(
-                False,
-                message=f"worker place_order reply unreadable "
-                        f"({result!r}) — outcome unknown, "
-                        f"reconcile against positions",
-                reason_code="order.unknown_broker")
+        return self._send_call(
+            "executor.place_order", {"request": asdict(wire)},
+            "place_order", need_fill=True,
+            max_volume=float(wire.volume),
+            done_retcodes=(10008, 10009, 10010))
 
     def pending_orders(self, symbol: str | None = None
                        ) -> list[PendingOrder]:
-        return [PendingOrder(**d) for d in self._wire_rows(
+        rows = self._wire_rows(
             self._call("executor.pending_orders",
-                       {"symbol": symbol}), "pending_orders")]
+                       {"symbol": symbol}), "pending_orders")
+        out = []
+        seen = set()
+        for d in rows:
+            ticket = _integral(d.get("ticket"))
+            osymbol = _wire_symbol(d.get("symbol"))
+            kind = d.get("kind")
+            direction = d.get("direction")
+            price = _wire_price(d.get("price"))
+            volume = _num(d.get("volume"))
+            sl = _wire_opt_price(d.get("sl"))
+            tp = _wire_opt_price(d.get("tp"))
+            magic = _integral(d.get("magic", 0))
+            alert_id = d.get("alert_id", "")
+            if ticket is None or not 0 < ticket < 2 ** 63 \
+                    or ticket in seen or osymbol is None \
+                    or (symbol is not None and osymbol != symbol) \
+                    or kind not in ("limit", "stop") \
+                    or type(direction) is not int \
+                    or direction not in (1, -1) \
+                    or price is None or volume is None \
+                    or not 0 < volume <= 10_000 \
+                    or (d.get("sl") not in (None, 0) and sl is None) \
+                    or (d.get("tp") not in (None, 0) and tp is None) \
+                    or magic is None or magic < 0 \
+                    or not isinstance(alert_id, str) \
+                    or len(alert_id) > 255:
+                raise RuntimeError(
+                    f"worker pending_orders row corrupt ({d!r}) "
+                    "— book unknown, never fabricated")
+            seen.add(ticket)
+            out.append(PendingOrder(
+                ticket=ticket, symbol=osymbol, kind=kind,
+                direction=direction, price=price, volume=volume,
+                sl=sl, tp=tp, magic=magic, alert_id=alert_id))
+        return out
 
     def cancel_pending(self, ticket: int) -> OrderResult:
         ticket_i = _integral(ticket)
@@ -804,9 +1090,10 @@ class IsolatedMT5Executor:
                 False, message=f"cancel refused: ticket {ticket!r} "
                                f"is not a positive integer",
                 reason_code="order.invalid_request")
-        return self._wire_result(self._call(
-            "executor.cancel_pending", {"ticket": ticket_i}),
-            "cancel_pending")
+        return self._send_call(
+            "executor.cancel_pending", {"ticket": ticket_i},
+            "cancel_pending", ticket=ticket_i,
+            done_retcodes=(10009,))
 
     def modify_sl(self, ticket: int, sl: float,
                   tp: float | None = None) -> OrderResult:
@@ -823,16 +1110,29 @@ class IsolatedMT5Executor:
                 message=f"modify_sl refused: sl {sl!r} / tp {tp!r} "
                         f"is not a finite positive price",
                 reason_code="order.invalid_stops")
-        return self._wire_result(self._call(
+        return self._send_call(
             "executor.modify_sl",
             {"ticket": ticket_i, "sl": float(sl),
-             "tp": float(tp) if tp is not None else None}),
-            "modify_sl")
+             "tp": float(tp) if tp is not None else None},
+            "modify_sl", ticket=ticket_i,
+            done_retcodes=(10009,))
 
     def sl_constraints(self, symbol: str) -> dict | None:
         result = self._call("executor.sl_constraints",
                             {"symbol": symbol})
-        return dict(result) if isinstance(result, dict) else None
+        # Junk constraints (exec6a) rode into stop-distance
+        # arithmetic; corrupt is None (spread-margin fallback).
+        if not isinstance(result, dict):
+            return None
+        stops = _integral(result.get("stops_level_points"))
+        freeze = _integral(result.get("freeze_level_points"))
+        point = _num(result.get("point"))
+        if stops is None or not 0 <= stops <= 10_000_000 \
+                or freeze is None or not 0 <= freeze <= 10_000_000 \
+                or point is None or not 0 < point <= 1:
+            return None
+        return {"stops_level_points": stops,
+                "freeze_level_points": freeze, "point": point}
 
     def close_position(self, ticket: int,
                        volume: float | None = None) -> OrderResult:
@@ -848,18 +1148,30 @@ class IsolatedMT5Executor:
                 message=f"close volume {volume!r} is not a finite "
                         f"positive lot size",
                 reason_code="order.invalid_close_volume")
-        return self._wire_result(self._call(
+        return self._send_call(
             "executor.close_position",
             {"ticket": ticket_i,
-             "volume": float(volume) if volume is not None else None}),
-            "close_position")
+             "volume": float(volume) if volume is not None else None},
+            "close_position", ticket=ticket_i, need_fill=True,
+            max_volume=float(volume) if volume is not None else None,
+            done_retcodes=(10009, 10010))
 
     def close_all(self, symbol: str | None = None
                   ) -> list[OrderResult]:
-        return [self._wire_result(d, "close_all")
-                for d in self._wire_rows(
-                    self._call("executor.close_all",
-                               {"symbol": symbol}), "close_all")]
+        try:
+            rows = self._wire_rows(
+                self._call("executor.close_all",
+                           {"symbol": symbol}), "close_all")
+        except NativeCallKilled:
+            raise
+        except Exception as exc:  # noqa: BLE001 — post-send unknown
+            return [self._unknown(
+                "close_all",
+                f"call raised {type(exc).__name__}: {exc}")]
+        return [self._wire_result(
+                    d, "close_all", need_fill=True,
+                    done_retcodes=(10009, 10010))
+                for d in rows]
 
     def closing_deal(self, ticket: int) -> dict | None:
         ticket_i = _integral(ticket)
@@ -867,7 +1179,21 @@ class IsolatedMT5Executor:
             return None
         result = self._call("executor.closing_deal",
                             {"ticket": ticket_i})
-        return dict(result) if isinstance(result, dict) else None
+        # Junk exit facts (exec6a) priced the journal exit.
+        if not isinstance(result, dict):
+            return None
+        price = _wire_price(result.get("price"))
+        profit = _num(result.get("profit"))
+        reason = result.get("reason")
+        when = result.get("time")
+        if price is None or profit is None or abs(profit) > 1e15 \
+                or reason not in ("client", "mobile", "web",
+                                  "expert", "sl", "tp", "rollover",
+                                  "vmargin", "split", "other") \
+                or type(when) is not int or when < 0:
+            return None
+        return {"price": price, "profit": profit,
+                "reason": reason, "time": when}
 
 
 # -------------------------------------------------------------------- pair

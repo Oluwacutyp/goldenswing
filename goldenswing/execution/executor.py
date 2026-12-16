@@ -376,21 +376,35 @@ class OrderResult:
         # Exec5 forged result: ok="false"/1 read truthy-success
         # at every `if not res.ok` consumer.  ok is True only;
         # ticket positive-or-None; price/volume finite-or-0.
+        # Exec6a magnitude envelope: a forged ticket at/above
+        # 2**63, price/volume/bid/ask at 1e308 and a retcode
+        # outside the trade-server range rode verbatim into
+        # journals and R arithmetic.
         self.ok = self.ok is True
         t = _integral(self.ticket)
-        self.ticket = t if t is not None and t > 0 else None
-        for name in ("price", "volume"):
-            v = _num(getattr(self, name))
-            setattr(self, name, v if v is not None and v >= 0 else 0.0)
+        self.ticket = t if t is not None and 0 < t < 2 ** 63 \
+            else None
+        price = _num(self.price)
+        self.price = price if price is not None \
+            and 0 <= price <= _PRICE_MAX else 0.0
+        volume = _num(self.volume)
+        self.volume = volume if volume is not None \
+            and 0 <= volume <= 10_000 else 0.0
         rc = _integral(self.retcode)
-        self.retcode = rc
+        self.retcode = rc if rc is not None \
+            and 0 <= rc < 2 ** 31 else None
         if not isinstance(self.message, str):
             self.message = ""
-        if not isinstance(self.reason_code, (str, type(None))):
+        elif len(self.message) > 10_000:
+            self.message = self.message[:10_000]
+        if not isinstance(self.reason_code, (str, type(None))) \
+                or (isinstance(self.reason_code, str)
+                    and not 1 <= len(self.reason_code) <= 64):
             self.reason_code = None
         for name in ("bid", "ask"):
             v = _num(getattr(self, name))
-            setattr(self, name, v if v is not None and v > 0 else None)
+            setattr(self, name, v if v is not None
+                    and 0 < v <= _PRICE_MAX else None)
 
 
 @dataclass

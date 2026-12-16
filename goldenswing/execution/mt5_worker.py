@@ -64,10 +64,21 @@ _FEED_TUPLE_FIELDS = ("granularities", "auxiliary_tfs", "macro_tfs")
 
 
 # ------------------------------------------------------------------ JSON
+_MAX_LINE = 64 * 1024 * 1024
+
+
 def _json_safe(value):
-    """Any worker result -> JSON-safe (never raises on known shapes)."""
-    if value is None or isinstance(value, (str, bool, int)):
+    """Any worker result -> JSON-safe (never raises on known shapes).
+    Exec6a: huge ints rode verbatim, an arbitrary object's
+    __str__ could raise AFTER an order executed (turning a fill
+    into a worker-error reply), and unbounded strings bloated
+    the pipe."""
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        return value if -2 ** 63 < value < 2 ** 63 else None
+    if isinstance(value, str):
+        return value[:100_000]
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, (np.integer,)):
@@ -96,14 +107,24 @@ def _json_safe(value):
         return [_json_safe(v) for v in value]
     if is_dataclass(value):
         return _json_safe(asdict(value))
-    return str(value)
+    try:
+        return str(value)[:10_000]
+    except Exception:  # noqa: BLE001 — unreadable object
+        return None
 
 
 def _feed_cfg(data) -> MT5FeedConfig:
     """MT5FeedConfig dict (JSON round-trip) -> config."""
+    if data is not None and not isinstance(data, dict):
+        raise TypeError("feed cfg is not an object")
     d = dict(data or {})
     for f in _FEED_TUPLE_FIELDS:
         if d.get(f) is not None:
+            # A bare string tuple-ised into per-char TFs
+            # (exec6a: "M1" -> ("M", "1")).
+            if not isinstance(d[f], (list, tuple)) or any(
+                    not isinstance(v, str) for v in d[f]):
+                raise ValueError(f"feed cfg {f} is not a TF list")
             d[f] = tuple(d[f])
     return MT5FeedConfig(**d)
 
@@ -114,6 +135,8 @@ def _load_mt5_module(spec, kwargs):
     None -> None (the feed/executor lazy-import the real package)."""
     if not spec:
         return None
+    if not isinstance(spec, str):
+        raise TypeError("mt5_module spec is not a string")
     mod_name, _, attr = spec.partition(":")
     mod = importlib.import_module(mod_name)
     obj = getattr(mod, attr) if attr else mod
@@ -131,6 +154,8 @@ class _Worker:
 
     # ------------------------------------------------------------ hello
     def hello(self, args: dict) -> dict:
+        if not isinstance(args, dict):
+            raise TypeError("hello args are not an object")
         feed_cfg = _feed_cfg(args.get("feed") or {})
         mt5 = _load_mt5_module(args.get("mt5_module"),
                                args.get("mt5_kwargs") or {})
@@ -215,16 +240,23 @@ class _Worker:
             # the box it exists to test.  os._exit is the
             # hard kill on every platform.
             os._exit(137)
-        args = self._coerce_args(method, dict(args or {}))
-        if method.startswith("feed."):
-            if self.feed is None:
-                raise RuntimeError("worker feed not built (no hello)")
-            return getattr(self.feed, method[5:])(**args)
-        if method.startswith("executor."):
-            if self.executor is None:
-                raise RuntimeError(
-                    "worker executor not built (no hello)")
-            return getattr(self.executor, method[9:])(**args)
+        if not isinstance(method, str) or not isinstance(args, dict):
+            raise TypeError(f"unknown worker method {method!r}")
+        args = self._coerce_args(method, dict(args))
+        # Public methods only (exec6a): executor.__init__ /
+        # feed._private dispatched by getattr name.
+        for prefix, owner in (("feed.", self.feed),
+                              ("executor.", self.executor)):
+            if method.startswith(prefix):
+                name = method[len(prefix):]
+                if not name.isidentifier() \
+                        or name.startswith("_"):
+                    raise RuntimeError(
+                        f"unknown worker method {method!r}")
+                if owner is None:
+                    raise RuntimeError(
+                        f"worker {prefix[:-1]} not built (no hello)")
+                return getattr(owner, name)(**args)
         raise RuntimeError(f"unknown worker method {method!r}")
 
 
@@ -249,27 +281,42 @@ def _write_line(out, text: str) -> bool:
 def main() -> int:
     worker = _Worker()
     out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
+    while True:
+        # Bounded line (exec6a): an over-cap request desyncs
+        # the protocol — end the loop, parent respawns.
+        raw = sys.stdin.readline(_MAX_LINE + 1)
+        if not raw or len(raw) > _MAX_LINE:
+            break
+        line = raw.strip()
         if not line:
             continue
         try:
             req = json.loads(line)
+            if not isinstance(req, dict):
+                raise TypeError("request is not an object")
         except Exception as exc:  # noqa: BLE001 - malformed line
+            # A non-dict line (exec6a: [1,2]) crashed the loop
+            # on req.get — the worker died on junk input.
             if not _write_line(out, json.dumps(
                     {"id": None, "ok": False,
                      "error": f"bad request line: {exc}"})):
                 break
             continue
         req_id = req.get("id")
+        if type(req_id) is not int:
+            req_id = None
         method = req.get("method", "")
+        args = req.get("args")
+        if args is None:
+            args = {}
         try:
+            if not isinstance(args, dict):
+                raise TypeError("request args are not an object")
             if method == "hello":
-                result = worker.hello(req.get("args") or {})
+                result = worker.hello(args)
             else:
                 worker._apply_feed_cfg(req.get("feed_cfg"))
-                result = worker.dispatch(
-                    method, req.get("args") or {})
+                result = worker.dispatch(method, args)
             reply = {"id": req_id, "ok": True,
                      "result": _json_safe(result),
                      "symbol": (worker.feed.cfg.symbol

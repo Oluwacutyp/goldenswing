@@ -44,8 +44,13 @@ from __future__ import annotations
 import math
 
 from ..backtest.harness import ExitConfig
-from .executor import AccountState, OrderRequest, OrderResult
-from .manager import _direction
+from .executor import (
+    AccountState,
+    OrderRequest,
+    OrderResult,
+    validate_order_request,
+)
+from .manager import _direction, _fin, _integral, _pos_fin
 from .paper import PaperExecutor, _Meta, _valid_bar
 from .risk import SymbolSpec, gold_spec
 
@@ -111,14 +116,18 @@ def stop_out_price(entry: float, direction: int, balance_before: float,
     vals = [entry, balance_before, spread, lot_oz]
     if any(isinstance(v, bool) or not isinstance(v, (int, float))
            or not math.isfinite(float(v)) for v in vals) \
-            or float(entry) <= 0 or float(lot_oz) <= 0 \
-            or float(spread) < 0:
+            or float(entry) <= 0 or float(entry) > 1e7 \
+            or float(lot_oz) <= 0 or float(spread) < 0 \
+            or float(balance_before) < 0:
+        # Exec6c: a negative balance minted a stop-out price
+        # BEYOND entry (long 105.2 on entry 100) — a fabricated
+        # profit level.  Unmeasurable reads 0.0, as junk does.
         return 0.0
     spread_total = float(spread * lot_oz)
     room = float(balance_before - spread_total)
-    if direction == 1:
-        return max(0.0, float(entry - room / lot_oz))
-    return float(entry + room / lot_oz)
+    out = float(entry - room / lot_oz) if direction == 1 \
+        else float(entry + room / lot_oz)
+    return out if 0.0 < out <= 1e7 else 0.0
 
 
 class ExnessPaperExecutor(PaperExecutor):
@@ -166,12 +175,12 @@ class ExnessPaperExecutor(PaperExecutor):
 
     def margin_for(self, entry: float, volume_lots: float) -> float:
         """Margin for ``volume_lots`` at ``entry`` under this leverage."""
-        try:
-            return margin_required(
-                entry, lot_oz=volume_lots * OZ_PER_LOT,
-                leverage=self._leverage)
-        except (ValueError, TypeError):
-            return 1e18
+        vol = _pos_fin(volume_lots)
+        if vol is None:
+            return 1e18  # bool/str/NaN lots are unmeasurable
+        return margin_required(
+            entry, lot_oz=vol * OZ_PER_LOT,
+            leverage=self._leverage)
 
     def account_state(self) -> AccountState:
         """Balance + equity + free margin (equity - used margin).
@@ -191,16 +200,32 @@ class ExnessPaperExecutor(PaperExecutor):
 
     # -------------------------------------------------------- Executor API
     def place_order(self, request: OrderRequest) -> OrderResult:
-        if self._balance <= 0:
+        # Exec6c: validate BEFORE touching request fields — a
+        # junk volume raised ValueError out of place_order, and
+        # a NaN balance/half-spread compared False through
+        # every margin check and queued on no evidence.
+        if not isinstance(request, OrderRequest):
+            return OrderResult(False, message="not an OrderRequest",
+                               reason_code="order.invalid_request")
+        refusal = validate_order_request(request)
+        if refusal is not None:
+            return refusal
+        balance = _fin(self._balance)
+        half = _fin(self._half_spread)
+        if balance is None or half is None or half < 0:
+            return OrderResult(
+                False, message="insufficient margin: account "
+                               "state unmeasurable — refused")
+        if balance <= 0:
             return OrderResult(
                 False, message="account blown (balance <= 0) — "
                                "Exness stop-out already hit, no new risk")
         oz = float(request.volume) * OZ_PER_LOT
-        spread_total = float(self._half_spread * 2.0 * oz)
-        if self._balance <= spread_total:
+        spread_total = float(half * 2.0 * oz)
+        if balance <= spread_total:
             return OrderResult(
                 False, message="insufficient_for_spread: balance "
-                               f"{self._balance:.2f} <= spread "
+                               f"{balance:.2f} <= spread "
                                f"{spread_total:.2f}")
         # Exec5: entry_ref=0 (the default) skipped margin
         # entirely.  Fall back to stop distance scale / refuse
@@ -220,16 +245,32 @@ class ExnessPaperExecutor(PaperExecutor):
                 False, message="insufficient margin: entry "
                                "unmeasurable — refused")
         entry_ref = _ref
-        if True:
-            margin = self.margin_for(entry_ref, request.volume)
-            equity = self.account_state().equity
-            if not math.isfinite(margin) or equity < margin:
-                return OrderResult(
-                    False, message="insufficient margin: equity "
-                                   f"{equity:.2f} < margin {margin:.2f} "
-                                   f"(entry {entry_ref:.1f}, "
-                                   f"{request.volume:.2f} lots, "
-                                   f"leverage 1:{self._leverage:.0f})")
+        margin = self.margin_for(entry_ref, request.volume)
+        # Exec6c: FREE margin, with pending orders reserved —
+        # equity alone let 20 queued orders each pass against
+        # the same $12 and fill together on credit, and an
+        # open position's used margin was never subtracted.
+        free = self.account_state().free_margin
+        for _t, _req in self._pending_orders:
+            _pref = None
+            for _v in (getattr(_req, "entry_ref", None),
+                       getattr(_req, "order_price", None),
+                       getattr(_req, "stop_loss", None)):
+                _pv = _pos_fin(_v)
+                if _pv is not None:
+                    _pref = _pv
+                    break
+            free -= self.margin_for(
+                _pref if _pref is not None else entry_ref,
+                getattr(_req, "volume", None))
+        if not math.isfinite(margin) or not math.isfinite(free) \
+                or free < margin:
+            return OrderResult(
+                False, message="insufficient margin: free margin "
+                               f"{free:.2f} < margin {margin:.2f} "
+                               f"(entry {entry_ref:.1f}, "
+                               f"{request.volume:.2f} lots, "
+                               f"leverage 1:{self._leverage:.0f})")
         return super().place_order(request)
 
     # ------------------------------------------------------------ bar pump
@@ -250,7 +291,32 @@ class ExnessPaperExecutor(PaperExecutor):
         # re-validated and fill-through-stop closed immediately.
         valid = _valid_bar(bar)
         if valid is None:
-            return []
+            # Stop-out leg of the protective pass: a corrupt
+            # favourable leg never vetoes liquidation either.
+            events = []
+            if isinstance(bar, dict):
+                for ticket in list(self._tracked):
+                    pos = self._tracked.get(ticket)
+                    if pos is None:
+                        continue
+                    so_price = self._stop_out_price(pos)
+                    d = _direction(pos.direction)
+                    adverse = _pos_fin(bar.get(
+                        "low" if d == 1 else "high")) \
+                        if d is not None else None
+                    if so_price is not None and adverse is not None \
+                            and ((d == 1 and adverse <= so_price)
+                                 or (d == -1
+                                     and adverse >= so_price)):
+                        self._close_volume(
+                            pos, None,
+                            self._exit_price(so_price, d),
+                            "stop_out_blowup",
+                            _integral(bar.get("index")) or 0,
+                            events)
+                        if self._balance < 0:
+                            self._balance = 0.0
+            return events + self._protective_advance(bar)
         idx, o, h, l, c = valid
         self._last_close[self._spec.name] = c
         events: list[dict] = []
@@ -267,8 +333,20 @@ class ExnessPaperExecutor(PaperExecutor):
                 self._exit_price(o, _direction(pos.direction) or 1),
                 "manual", idx, events)
 
-        # 2. pending orders fill at the open (base behaviour)
+        # 2. pending orders fill at the open (base behaviour).
+        # Exec6c fill-time margin: an imported/forged pending
+        # queue bypassed place_order's reserve — each fill
+        # must still meet margin at the open price against
+        # free margin, or it is refused named, never credited.
         for ticket, req in pending_orders:
+            _need = self.margin_for(o, getattr(req, "volume", None))
+            _free = self.account_state().free_margin
+            if not math.isfinite(_need) or not math.isfinite(_free) \
+                    or _free < _need:
+                events.append({"kind": "fill_refused",
+                               "ticket": ticket, "price": o,
+                               "reason": "insufficient margin at fill"})
+                continue
             self._fill(ticket, req, bar, idx, o, events)
 
         # 3. stop-out first, then the stepper, per open position
@@ -310,8 +388,17 @@ class ExnessPaperExecutor(PaperExecutor):
         CURRENT balance (banked partials included) and remaining
         volume, so a position that banked profit stops out later.
         """
-        oz = float(pos.volume) * OZ_PER_LOT
-        if oz <= 0:
+        vol = _pos_fin(getattr(pos, "volume", None))
+        entry = _pos_fin(getattr(pos, "entry_price", None))
+        d = _direction(getattr(pos, "direction", None))
+        balance = _fin(self._balance)
+        half = _fin(self._half_spread)
+        if vol is None or entry is None or d is None \
+                or balance is None or half is None or half < 0:
             return None
-        return float(pos.entry_price - pos.direction
-                     * (self._balance - self._half_spread * oz) / oz)
+        oz = vol * OZ_PER_LOT
+        raw = float(entry - d * (balance - half * oz) / oz)
+        # Exec6c: a balance already <= 0 puts the raw level
+        # beyond entry — clamp to entry, never fabricate a
+        # profit stop-out price.
+        return min(raw, entry) if d == 1 else max(raw, entry)

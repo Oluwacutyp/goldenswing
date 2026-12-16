@@ -2543,7 +2543,10 @@ class _LiveManager:
         # management state (partial/trail history lost).
         if getattr(position, "ticket", None) in self.tracked:
             return
-        alert = self.runner._alerts.get(position.alert_id)
+        try:
+            alert = self.runner._alerts.get(position.alert_id)
+        except Exception:  # noqa: BLE001 - unhashable alert id
+            return
         if alert is None:
             return          # not ours to manage beyond its broker SL
         req = OrderRequest(
@@ -2572,11 +2575,28 @@ class _LiveManager:
         bar_index = _exact_int(bar.get("index"))
         if bar_index is None or bar_index < 0:
             return
+        # Exec6c: a junk/raising positions fetch read as "every
+        # position vanished" and dropped all tracking (banked
+        # P&L included).  Unknowable broker state keeps the
+        # book and journals, never fabricates broker closes.
+        try:
+            _raw_positions = self.mt5.positions()
+        except Exception as exc:  # noqa: BLE001
+            self.runner.journal.log_note(
+                f"positions fetch failed ({exc}) — tracking kept")
+            return
+        if not isinstance(_raw_positions, (list, tuple)):
+            self.runner.journal.log_note(
+                "positions fetch unreadable "
+                f"({type(_raw_positions).__name__}) — tracking kept")
+            return
         positions = {}
-        for p in self.mt5.positions() or []:
+        for p in _raw_positions:
             ticket = _exact_int(getattr(p, "ticket", None))
+            _magic = getattr(p, "magic", None)
             if ticket is None or ticket <= 0 \
-                    or getattr(p, "magic", None) != self.mt5.magic \
+                    or type(_magic) is not int \
+                    or _magic != self.mt5.magic \
                     or ticket in positions:
                 # Duplicate ticket rows: first wins, never a
                 # silent overwrite of the live row.
@@ -2642,7 +2662,11 @@ class _LiveManager:
                     pnl = (pos.direction * (fill - pos.entry_price)
                            / _ts * _tv * filled
                            if _ts and _ts > 0 and _tv is not None
-                           and math.isfinite(fill) else float("nan"))
+                           and _tv > 0 and math.isfinite(fill)
+                           and fill <= 1e7
+                           and abs(fill - pos.entry_price)
+                           <= pos.entry_price * 0.5
+                           else float("nan"))
                     if not math.isfinite(pnl):
                         pos.partial_done = False
                         self.runner.journal.log_note(
@@ -2659,7 +2683,7 @@ class _LiveManager:
                         direction=pos.direction, fill_price=fill,
                         volume_closed=filled, pnl_money=pnl,
                         instrument=pos.symbol)
-                else:
+                elif ev.kind == "close":
                     res = self.mt5.close_position(ticket)
                     if getattr(res, "ok", None) is not True:
                         pos.closed = False
@@ -2669,9 +2693,28 @@ class _LiveManager:
                             ticket=ticket,
                             reason_code=getattr(res, "reason_code", None))
                         break
+                    _filled = _finite_float(
+                        getattr(res, "volume", None))
+                    if _filled is not None and 0 < _filled \
+                            < ev.volume - 1e-9:
+                        # Exec6c DONE_PARTIAL on a full close:
+                        # journaling it closed deleted tracking
+                        # for the remainder still at the broker.
+                        pos.closed = False
+                        pos.volume = max(0.0, pos.volume - _filled)
+                        self.runner.journal.log_note(
+                            "full close PARTIALLY filled — "
+                            "remainder still tracked",
+                            ticket=ticket)
+                        break
                     self._journal_close(pos, ev, res, bar)
                     self._last_trail_r.pop(ticket, None)
                     del self.tracked[ticket]
+                    break
+                else:
+                    self.runner.journal.log_note(
+                        f"unknown exit event kind {ev.kind!r} — "
+                        "nothing dispatched", ticket=ticket)
                     break
             else:
                 if ticket in self.tracked and pos.active_stop != prev_stop \
@@ -2732,8 +2775,10 @@ class _LiveManager:
             _vol = min(_vol, _orig)
         final = (pos.direction * (exit_price - pos.entry_price)
                  / _ts * _tv * _vol
-                 if _ts and _ts > 0 and _tv is not None
-                 and _vol is not None and exit_price > 0
+                 if _ts and _ts > 0 and _tv is not None and _tv > 0
+                 and _vol is not None and 0 < exit_price <= 1e7
+                 and abs(exit_price - pos.entry_price)
+                 <= pos.entry_price * 0.5
                  else float("nan"))
         banked = self._banked.pop(pos.ticket, 0.0)
         pnl = banked + final

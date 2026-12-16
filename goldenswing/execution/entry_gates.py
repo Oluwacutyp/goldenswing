@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import math
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -163,19 +164,23 @@ def _identity_key(value) -> str:
     identities stay distinct without unbounded memory."""
     if value is None or (isinstance(value, str) and not value):
         return ""
+    # Exec6c respelling: whitespace / zero-width / fullwidth
+    # variants of one identity bypassed dedup, and 1.0 vs 1
+    # vs "1" were three identities for one trigger.
+    if isinstance(value, float) and math.isfinite(value) \
+            and value == int(value) and abs(value) < 1e15:
+        value = int(value)
     try:
-        return _bounded_identity(str(value))
+        text = unicodedata.normalize("NFKC", str(value))
+        text = "".join(c for c in text
+                       if c not in "\u200b\u200c\u200d\ufeff")
+        return _bounded_identity(text.strip())
     except Exception:  # noqa: BLE001 - unreadable identity
         return f"<unreadable:{type(value).__name__}>"
 
 
 def _fingerprint_key(value) -> str:
-    if value is None:
-        return ""
-    try:
-        return _bounded_identity(str(value))
-    except Exception:  # noqa: BLE001 - unreadable identity
-        return f"<unreadable:{type(value).__name__}>"
+    return _identity_key(value)
 
 
 def _trading_day_key(now: float) -> str:
@@ -306,6 +311,7 @@ class EntryGate:
         day = _trading_day_key(now)
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
+        self._sanitize_state()
         self._prune(now, day, hour)
         if cfg.max_daily_trades > 0 and \
                 self._day_counts.get(day, 0) >= cfg.max_daily_trades:
@@ -354,6 +360,7 @@ class EntryGate:
         day = _trading_day_key(now)
         hour = datetime.fromtimestamp(
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H")
+        self._sanitize_state()
         self._prune(now, day, hour)
         self._day_counts[day] = self._day_counts.get(day, 0) + 1
         self._hour_counts[hour] = self._hour_counts.get(hour, 0) + 1
@@ -379,6 +386,35 @@ class EntryGate:
         self._last_close_trigger_key = _identity_key(trigger_key)
 
     # ------------------------------------------------------------ prune
+    def _sanitize_state(self) -> None:
+        """Mutated gate state reads fail-closed (exec6c): a
+        negative/junk day count refunded the cap, a junk
+        fingerprint stamp crashed or never expired, a junk
+        last-close stamp crashed the cooldown read."""
+        for name in ("_day_counts", "_hour_counts"):
+            counts = getattr(self, name, None)
+            if not isinstance(counts, dict):
+                setattr(self, name, {})
+                continue
+            for key in list(counts):
+                v = counts[key]
+                if isinstance(v, bool) or not isinstance(v, int) \
+                        or v < 0:
+                    counts[key] = 10 ** 9  # cap reached, never refunded
+        fps = getattr(self, "_fingerprints", None)
+        if not isinstance(fps, dict):
+            self._fingerprints = {}
+        else:
+            for key in list(fps):
+                if not _valid_now(fps[key]):
+                    # Unreadable stamp: keep the dedup record
+                    # (never expires into a re-fire).
+                    fps[key] = float("inf")
+        if self._last_close_at is not None \
+                and not _valid_now(self._last_close_at):
+            self._last_close_at = self._max_seen
+        self._last_close_won = self._last_close_won is True
+
     def _prune(self, now: float, day: str, hour: str) -> None:
         for key in list(self._day_counts):
             if key != day:
@@ -451,8 +487,15 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
             d = iv if iv in (1, -1) else 0
         except Exception:  # noqa: BLE001 - not an exact int
             d = 0
-    name = playbook if isinstance(playbook, str) \
-        and 0 < len(playbook) <= 128 else "invalid"
+    # Exec6c: respelled playbook (case/whitespace/zero-width/
+    # fullwidth) was a second fingerprint for one setup.
+    _name = ""
+    if isinstance(playbook, str):
+        _name = unicodedata.normalize("NFKC", playbook)
+        _name = "".join(c for c in _name
+                        if c not in "\u200b\u200c\u200d\ufeff")
+        _name = _name.strip().lower()
+    name = _name if 0 < len(_name) <= 128 else "invalid"
     e_lvl, i_lvl = _pair(entry_ref, invalidation)
     return f"{name}:{d:+d}:{e_lvl}:{i_lvl}"
 

@@ -210,8 +210,11 @@ def assess_entry_friction(*, entry, stop, spread_price=None,
         # Unit sanity (size4c): point=1e-12 turned a 240-point
         # spread into 2.4e-10; point=1e308 x points=1e-308
         # minted a plausible spread from two corrupt units.
+        # Exec6c: a point size beyond 0.1% of entry is a unit
+        # fiction (point=1.0 on a 100 entry minted the spread).
         if pts is not None and pt is not None \
-                and 0 <= pts <= 1e7 and 1e-8 <= pt <= 1.0:
+                and 0 <= pts <= 1e7 and 1e-8 <= pt <= 1.0 \
+                and pt <= max(entry_f * 0.001, _EPSILON_FLOOR):
             spread = pts * pt
             spread_src = f"points {pts:g} x point {pt:g}"
             if not math.isfinite(spread):
