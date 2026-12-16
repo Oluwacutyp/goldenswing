@@ -113,6 +113,37 @@ def _clean_symbol(value) -> str:
     return label if _SYMBOL_RE.match(label) else ""
 
 
+def _plain_str(value) -> str:
+    """Underlying string value; a lying str subclass's
+    reflected comparisons/format never decide a span/label."""
+    return str.__str__(value) if isinstance(value, str) \
+        else str(value)
+
+
+def _clean_retain(value) -> int:
+    """Underlying retain_days int or the default (feed6r-c:
+    a lying int subclass evicted inside retention)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        plain = int.__int__(value)
+        if 0 <= plain <= 3650:
+            return plain
+    return TICK_CSV_RETAIN_DAYS
+
+
+def _dir_under_symlink(directory) -> bool:
+    """True when the warehouse dir or any parent is a symlink
+    (feed6r-c: only the leaf was checked, so a symlinked
+    parent wrote/pruned through to outside the warehouse)."""
+    try:
+        path = Path(directory)
+        absolute = path if path.is_absolute() \
+            else Path.cwd() / path
+        return any(p.is_symlink()
+                   for p in (absolute, *absolute.parents))
+    except (OSError, ValueError):
+        return True
+
+
 def _spread_degenerate(bid: float, ask: float) -> bool:
     # Floor capped at the bid (feed4a audit): bid 0.01 /
     # ask 1.01 passed under a flat 1.0 floor.
@@ -142,8 +173,10 @@ def tick_csv_day(name: str) -> str | None:
     Only the logger's own ``mt5_ticks_YYYYMMDD.csv`` shape matches;
     anything else is never a prune candidate.
     """
-    if not isinstance(name, str) \
-            or not name.startswith("mt5_ticks_") \
+    if not isinstance(name, str):
+        return None
+    name = _plain_str(name)
+    if not name.startswith("mt5_ticks_") \
             or not name.endswith(".csv"):
         return None
     day = name[len("mt5_ticks_"):-len(".csv")]
@@ -178,13 +211,28 @@ def _tick_ts_key(ts, ts_txt: str):
     ancient / far-future stamps are corrupt, not order keys."""
     try:
         if isinstance(ts, datetime):
-            if ts != ts:  # noqa: PLR0124 — NaT self-inequality
-                return None
-            dt = ts
+            # Rebuild a plain datetime from the underlying
+            # fields (feed6r-c): a lying subclass's
+            # astimezone/year re-stamped the tick, and NaT's
+            # underlying year 1 fails the year bound below.
+            tz = datetime.tzinfo.__get__(ts)
+            if isinstance(tz, timezone):
+                offset = timezone.utcoffset(tz, None)
+                tz = timezone(offset) if offset is not None \
+                    else None
+            dt = datetime(
+                datetime.year.__get__(ts),
+                datetime.month.__get__(ts),
+                datetime.day.__get__(ts),
+                datetime.hour.__get__(ts),
+                datetime.minute.__get__(ts),
+                datetime.second.__get__(ts),
+                datetime.microsecond.__get__(ts),
+                tzinfo=tz, fold=datetime.fold.__get__(ts))
         elif isinstance(ts, date):
             return None
         else:
-            txt = str(ts_txt).strip()
+            txt = _plain_str(ts_txt).strip()
             if ":" not in txt:
                 return None
             dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
@@ -230,12 +278,15 @@ class TickLogger:
         self._disabled = False
         try:
             if not isinstance(directory, (str, Path)) \
-                    or not str(directory):
+                    or not _plain_str(directory):
                 raise ValueError("directory must be a path")
-            self.directory = Path(directory)
-            if self.directory.is_symlink():
-                # Symlinked warehouse dir (feed6b audit):
-                # every day file wrote through it.
+            self.directory = Path(_plain_str(directory)
+                                  if isinstance(directory, str)
+                                  else directory)
+            if _dir_under_symlink(self.directory):
+                # Symlinked warehouse dir or parent (feed6b/
+                # feed6r-c audits): every day file wrote
+                # through it, outside the warehouse.
                 raise ValueError("tick directory is a symlink")
             self.directory.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError):
@@ -255,12 +306,14 @@ class TickLogger:
             self._disabled = True
         # retain_days=0 is explicit (today only, pinned);
         # negative/junk crashed init or wiped by guess.
-        self.retain_days = retain_days if isinstance(
-            retain_days, int) and not isinstance(retain_days, bool) \
-            and 0 <= retain_days <= 3650 else TICK_CSV_RETAIN_DAYS
+        self.retain_days = _clean_retain(retain_days)
         self._day: str | None = None
         self._fh = None
         self._writer = None
+        # Byte size of the open day file as this logger last
+        # left it; a mismatch means another writer appended
+        # (feed6r-c: two loggers interleaved an inversion).
+        self._expected_size: int | None = None
         self.rows = 0
         self.dropped_foreign = 0
         self.dropped_out_of_order = 0
@@ -296,16 +349,25 @@ class TickLogger:
                 "ask": None, "tick_volume": None,
                 "real_volume": None, "anchor_bid": None,
                 "jump_anchor": None, "jump_count": 0,
+                "seen": set(), "jump_seen": set(), "sig": None,
                 "blocked": False}
         try:
-            if path.is_symlink() or (path.exists() and not stat.S_ISREG(
-                    path.lstat().st_mode)):
-                # A symlinked/FIFO/device day file is never read,
-                # truncated or appended through (feed5c audit):
-                # a dangling link created its target, a FIFO
-                # blocked the tick loop forever on open.
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if info is not None and (
+                    stat.S_ISLNK(info.st_mode)
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink > 1):
+                # A symlinked/FIFO/device/hardlinked day file
+                # is never read, truncated or appended through
+                # (feed5c/feed6r-c audits): a dangling link
+                # created its target, a FIFO blocked the tick
+                # loop forever on open, a hardlink appended
+                # into the victim inode.
                 tail["blocked"] = True
-            elif path.exists() and path.stat().st_size > 0:
+            elif info is not None and info.st_size > 0:
                 # Bounded tail read: a full tick day is hundreds
                 # of MB; read_text() of the whole file on restart
                 # was an OOM/slow-start trap.  Header from the
@@ -326,8 +388,10 @@ class TickLogger:
                     chunk = fh.read()
                 header = tuple(next(csv.reader(io.StringIO(
                     head.decode("utf-8-sig", "replace"))), []))
-                if header in (TICK_CSV_COLUMNS,
-                              LEGACY_TICK_CSV_COLUMNS):
+                header_known = header in (
+                    TICK_CSV_COLUMNS, LEGACY_TICK_CSV_COLUMNS)
+                retired_empty = False
+                if header_known:
                     tail["cols"] = header
                 elif head.strip():
                     # Unknown layout: appending current-shape
@@ -357,6 +421,7 @@ class TickLogger:
                                          | _O_NOFOLLOW)
                             with os.fdopen(fd, "r+b") as fh:
                                 fh.truncate(0)
+                            retired_empty = True
                         except OSError:
                             tail["blocked"] = True
                         chunk = b""
@@ -364,6 +429,11 @@ class TickLogger:
                         # Partial line longer than the window:
                         # cannot truncate safely, do not append.
                         tail["blocked"] = True
+                if not header_known and not retired_empty:
+                    # Blank/whitespace-only file (feed6r-c):
+                    # size > 0 meant no header was ever written
+                    # and rows appended headerless.
+                    tail["blocked"] = True
                 if start and prev != b"\n":
                     # Chunk begins mid-line: its first line is a
                     # fragment, never a seed candidate.
@@ -392,6 +462,30 @@ class TickLogger:
                     tail["blocked"] = True
                     valid = []
                 if valid:
+                    # Stored exact duplicates / divergent
+                    # same-stamp prints (feed6r-c): the logger
+                    # never writes either, so the series is
+                    # poisoned — its tail also bricked real
+                    # ticks as jump prints.  Blocked.
+                    seen_rows = set()
+                    anchor_key = anchor_bid = None
+                    for row in valid:
+                        if row in seen_rows:
+                            tail["blocked"] = True
+                            break
+                        seen_rows.add(row)
+                        if row[0] == anchor_key and abs(
+                                row[1] - anchor_bid) > max(
+                                DIVERGENT_DUPLICATE_FLOOR,
+                                DIVERGENT_DUPLICATE_FRACTION
+                                * abs(anchor_bid)):
+                            tail["blocked"] = True
+                            break
+                        if row[0] != anchor_key:
+                            anchor_key, anchor_bid = row[0], row[1]
+                    if tail["blocked"]:
+                        valid = []
+                if valid:
                     key, bid, ask, tvol, rvol = valid[-1]
                     tail["key"] = key
                     tail["bid"] = bid
@@ -401,12 +495,33 @@ class TickLogger:
                     # Anchor: FIRST bid at the seeded stamp.
                     tail["anchor_bid"] = next(
                         b for k, b, *_ in valid if k == key)
+                    tail["seen"] = {row for row in valid
+                                    if row[0] == key}
                 elif lines:
                     tail["blocked"] = True
         except OSError:
             tail["blocked"] = True
+        tail["sig"] = self._file_sig(path)
         self._tails[day] = tail
         return tail
+
+    @staticmethod
+    def _file_sig(path: Path):
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        return (info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, info.st_nlink, info.st_mode)
+
+    def _seed_fresh(self, day: str, path: Path) -> dict:
+        """Seeded tail, re-seeded when the file changed under
+        us (another writer / external edit — feed6r-c)."""
+        cached = self._tails.get(day)
+        if cached is not None \
+                and cached.get("sig") == self._file_sig(path):
+            return cached
+        return self._seed_tail(day, path)
 
     def _valid_seed_row(self, line: str, cols, day: str,
                         now: datetime):
@@ -486,10 +601,9 @@ class TickLogger:
         # audit): keep scanning until a valid key joins the
         # floor.
         for later_day in later:
-            if later_day not in self._tails:
-                self._seed_tail(
-                    later_day,
-                    self.directory / tick_csv_name(later_day))
+            self._seed_fresh(
+                later_day,
+                self.directory / tick_csv_name(later_day))
             key = self._tails[later_day].get("key")
             if key is not None:
                 self._note_floor(key)
@@ -501,11 +615,32 @@ class TickLogger:
         cannot be opened — the caller counts the refusal."""
         if self._day == day and self._fh is not None \
                 and not self._fh.closed:
-            return True
+            try:
+                size = os.fstat(self._fh.fileno()).st_size
+            except (OSError, ValueError):
+                size = None
+            if size is not None and size == self._expected_size:
+                return True
+            # Another writer appended/truncated under our open
+            # handle (feed6r-c): fall through, re-seed, and let
+            # the guards judge against the file's real tail.
         self.close()
         path = self.directory / tick_csv_name(day)
-        if day not in self._tails:
-            self._seed_tail(day, path)
+        old = self._tails.get(day)
+        tail = self._seed_fresh(day, path)
+        if old is not None and tail is not old \
+                and not tail.get("blocked") \
+                and old.get("key") is not None \
+                and (tail.get("key") is None
+                     or old["key"] > tail["key"]):
+            # File deleted/rolled back under us: in-memory
+            # guards (floor stamp, duplicates) still apply,
+            # under the fresh file's column layout.
+            merged = dict(old)
+            merged["cols"] = tail["cols"]
+            merged["blocked"] = False
+            merged["sig"] = tail.get("sig")
+            self._tails[day] = merged
         if self._tails[day].get("blocked"):
             return False
         try:
@@ -520,7 +655,8 @@ class TickLogger:
             return False
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(info.st_mode) \
+                    or info.st_nlink > 1:
                 os.close(fd)
                 self._tails[day]["blocked"] = True
                 return False
@@ -541,6 +677,11 @@ class TickLogger:
                 self.close()
                 return False
             self._tails[day]["cols"] = TICK_CSV_COLUMNS
+        try:
+            self._expected_size = os.fstat(
+                self._fh.fileno()).st_size
+        except (OSError, ValueError):
+            self._expected_size = None
         self._day = day
         return True
 
@@ -551,7 +692,7 @@ class TickLogger:
         try:
             if self._disabled or not isinstance(tick, dict):
                 return False
-            if Path(self.directory).is_symlink() \
+            if _dir_under_symlink(self.directory) \
                     or _clean_symbol(self.symbol) != self.symbol:
                 # Mutated warehouse dir/label (feed6b audit):
                 # a symlinked dir wrote through, an injected
@@ -575,11 +716,16 @@ class TickLogger:
                 # that mints a plausible-looking wrong row.
                 self.dropped_corrupt += 1
                 return False
-            else:
-                key0 = _tick_ts_key(None, str(ts))
+            elif isinstance(ts, str):
+                key0 = _tick_ts_key(None, _plain_str(ts))
                 if key0 is None:
                     self.dropped_corrupt += 1
                     return False
+            else:
+                # A junk object's __str__ fabricating a stamp
+                # is not a timestamp (feed6r-c).
+                self.dropped_corrupt += 1
+                return False
             if key0 > datetime.now(timezone.utc) \
                     + timedelta(seconds=60):
                 self.dropped_future += 1
@@ -625,6 +771,13 @@ class TickLogger:
             # differing below 5dp wrote identical duplicate
             # rows (feed5c audit).
             bid, ask = round(bid, 5), round(ask, 5)
+            if bid < MIN_PRICE or ask <= bid \
+                    or ask > MAX_PRICE \
+                    or _spread_degenerate(bid, ask):
+                # Sub-resolution spread rounded to a locked
+                # bid == ask warehouse row (feed6r-c).
+                self.dropped_corrupt += 1
+                return False
             # Spread is recomputed, never trusted (feed4a
             # audit): a supplied spread inconsistent with
             # ask-bid was warehoused verbatim.
@@ -672,17 +825,16 @@ class TickLogger:
             tvol = _vol("tick_volume")
             rvol = _vol("real_volume")
             key = _tick_ts_key(ts, ts_txt)
+            exact = (key, bid, ask, tvol, rvol)
             if key is not None and tail["key"] is not None:
                 if key < tail["key"]:
                     self.dropped_out_of_order += 1
                     return False
                 if key == tail["key"] \
-                        and bid == tail.get("bid") \
-                        and ask == tail.get("ask") \
-                        and tvol == tail.get("tick_volume") \
-                        and rvol == tail.get("real_volume"):
-                    # Exact re-send (feed4a audit): one print,
-                    # one warehouse row.
+                        and exact in tail.get("seen", ()):
+                    # Exact re-send (feed4a audit), including
+                    # a non-tail print at this stamp
+                    # (feed6r-c): one print, one row.
                     self.dropped_duplicate += 1
                     return False
                 if key == tail["key"] and tail["bid"] is not None:
@@ -703,23 +855,33 @@ class TickLogger:
                     # print is not warehoused; a sustained
                     # cluster at the new level re-anchors.
                     jump_anchor = tail.get("jump_anchor")
+                    jump_seen = tail.setdefault("jump_seen", set())
+                    if exact in jump_seen:
+                        # One jump print re-sent exactly is
+                        # one print, never a cluster (feed6r-c).
+                        self.dropped_divergent += 1
+                        return False
                     if jump_anchor is not None and abs(
                             bid - jump_anchor) \
                             <= MAX_TICK_JUMP_FRACTION \
                             * jump_anchor:
                         tail["jump_count"] = \
                             tail.get("jump_count", 0) + 1
+                        jump_seen.add(exact)
                     else:
                         tail["jump_anchor"] = bid
                         tail["jump_count"] = 1
+                        tail["jump_seen"] = {exact}
                     if tail["jump_count"] < JUMP_CONFIRM_PRINTS:
                         self.dropped_divergent += 1
                         return False
                     tail["jump_anchor"] = None
                     tail["jump_count"] = 0
+                    tail["jump_seen"] = set()
                 else:
                     tail["jump_anchor"] = None
                     tail["jump_count"] = 0
+                    tail["jump_seen"] = set()
             values = {
                 "symbol": self.symbol,
                 "time": ts_txt,
@@ -739,9 +901,17 @@ class TickLogger:
                 # next tick reopens.
                 self.close()
                 raise
+            try:
+                self._expected_size = os.fstat(
+                    self._fh.fileno()).st_size
+            except (OSError, ValueError):
+                self._expected_size = None
             if key is not None:
                 if tail.get("key") != key:
                     tail["anchor_bid"] = bid
+                    tail["seen"] = {exact}
+                else:
+                    tail.setdefault("seen", set()).add(exact)
                 tail["key"] = key
                 tail["bid"] = bid
                 tail["ask"] = ask
@@ -783,24 +953,30 @@ class TickLogger:
         touched.
         """
         try:
-            if self._disabled or Path(self.directory).is_symlink():
+            if self._disabled \
+                    or _dir_under_symlink(self.directory):
                 return []
-            retain = self.retain_days if isinstance(
-                self.retain_days, int) and not isinstance(
-                self.retain_days, bool) \
-                and 0 <= self.retain_days <= 3650 \
-                else TICK_CSV_RETAIN_DAYS
+            retain = _clean_retain(self.retain_days)
             if today is None:
                 today = datetime.now(timezone.utc).strftime("%Y%m%d")
             if not isinstance(today, str) or (
                     keep_since_day is not None
                     and not isinstance(keep_since_day, str)):
                 return []  # junk-typed span: never evict on a guess
+            # Underlying values only (feed6r-c): a lying str
+            # subclass's reflected comparisons evicted the
+            # open-position span it claimed to protect.
+            today = _plain_str(today)
+            if keep_since_day is not None:
+                keep_since_day = _plain_str(keep_since_day)
             if tick_csv_day(f"mt5_ticks_{today}.csv") is None:
                 return []
-            if keep_since_day is not None and \
-                    tick_csv_day(f"mt5_ticks_{keep_since_day}.csv") \
-                    is None:
+            if keep_since_day is not None and (
+                    tick_csv_day(
+                        f"mt5_ticks_{keep_since_day}.csv") is None
+                    or keep_since_day > today):
+                # Malformed or future open day: corrupt span,
+                # never evict on a guess.
                 return []
             cutoff = _shift_day(today, -(retain - 1))
             if cutoff is None:
@@ -840,6 +1016,7 @@ class TickLogger:
         self._fh = None
         self._writer = None
         self._day = None
+        self._expected_size = None
 
 
 def _clean_numeric(series):
@@ -902,12 +1079,19 @@ def _tick_times(series):
     def _one(v):
         if isinstance(v, datetime):
             return _tick_ts_key(v, "")
-        if isinstance(v, str) and ":" in v:
-            return _tick_ts_key(None, v)
+        if isinstance(v, str):
+            return _tick_ts_key(None, _plain_str(v))
         if isinstance(v, bool) or not isinstance(v, numbers.Real):
             return None
         try:
-            f = float(v)
+            # Underlying epoch (feed6r-c): a lying float/int
+            # subclass re-stamped the tick into the window.
+            if isinstance(v, float):
+                f = float.__float__(v)
+            elif isinstance(v, int):
+                f = float(int.__int__(v))
+            else:
+                f = float(v)
         except (OverflowError, ValueError):
             return None
         lo = datetime(MIN_TICK_YEAR, 1, 1,
@@ -966,7 +1150,10 @@ def normalize_tick_frame(df, symbol: str = ""):
         src = col if col in df.columns else alias
         work[col] = _clean_numeric(df[src]) \
             if src in df.columns else 0.0
-    times = _tick_times(df["time"])
+    # Microsecond warehouse resolution (feed6r-c): ns stamps
+    # exported as one us stamp, so dedupe/divergence must
+    # judge the stamp that will actually be stored.
+    times = _tick_times(df["time"]).dt.floor("us")
     now = pd.Timestamp.now(tz="UTC")
     label = _clean_symbol(symbol)
     spread_bound = work["bid"].clip(upper=1.0)
@@ -1044,6 +1231,18 @@ def normalize_tick_frame(df, symbol: str = ""):
             if jump_anchor is not None and abs(
                     bid - jump_anchor) \
                     <= MAX_TICK_JUMP_FRACTION * jump_anchor:
+                # Divergent against the first pending print
+                # at this stamp (feed6r-c): never enters the
+                # export and never counts toward confirmation.
+                stamp_anchor = next(
+                    (b for _j, ts_, b in pending if ts_ == ts),
+                    None)
+                if stamp_anchor is not None and abs(
+                        bid - stamp_anchor) > max(
+                        DIVERGENT_DUPLICATE_FLOOR,
+                        DIVERGENT_DUPLICATE_FRACTION
+                        * abs(stamp_anchor)):
+                    continue
                 pending.append((i, ts, bid))
             else:
                 jump_anchor = bid
@@ -1103,15 +1302,10 @@ def export_tick_history(feed, start: datetime, end: datetime,
     import pandas as pd
 
     def _utc(value):
-        if not isinstance(value, datetime) \
-                or value != value:  # noqa: PLR0124 — NaT
-            return None
-        try:
-            return (value if value.tzinfo is not None else
-                    value.replace(tzinfo=timezone.utc)
-                    ).astimezone(timezone.utc)
-        except Exception:  # noqa: BLE001 — degenerate window
-            return None
+        # Plain-datetime rebuild (feed6r-c): a lying subclass
+        # window never reaches the feed.
+        return _tick_ts_key(value, "") \
+            if isinstance(value, datetime) else None
     start_utc, end_utc = _utc(start), _utc(end)
     if start_utc is None or end_utc is None or end_utc <= start_utc:
         raise ValueError("export_tick_history needs start < end")
@@ -1124,11 +1318,13 @@ def export_tick_history(feed, start: datetime, end: datetime,
             getattr(feed, "ticks_range", None)):
         raise ValueError(
             "export_tick_history needs a feed with ticks_range")
-    if not isinstance(out_path, (str, Path)) or not str(out_path):
+    if not isinstance(out_path, (str, Path)) \
+            or not _plain_str(out_path):
         raise ValueError(
             f"export_tick_history out_path must be a path, "
             f"got {out_path!r}")
-    out_path = Path(out_path)
+    out_path = Path(_plain_str(out_path)
+                    if isinstance(out_path, str) else out_path)
     if out_path.is_dir():
         raise ValueError(
             f"export_tick_history out_path is a directory: "
@@ -1170,14 +1366,26 @@ def export_tick_history(feed, start: datetime, end: datetime,
             "empty export refused")
     # Atomic via mkstemp: a predictable tmp name could be a
     # planted symlink written through; a failed export never
-    # truncates the prior file.
+    # truncates the prior file.  Write through the held fd
+    # (feed6r-c): closing it and writing by name let a swapped
+    # symlink/FIFO/hardlink tmp receive the export.
     import tempfile
     fd, tmp_name = tempfile.mkstemp(
         dir=str(out_path.parent), prefix=out_path.name + ".",
         suffix=".tmp")
-    os.close(fd)
     try:
-        norm.to_csv(tmp_name, index=False)
+        with os.fdopen(fd, "w", newline="",
+                       encoding="utf-8") as fh:
+            norm.to_csv(fh, index=False)
+            fh.flush()
+            written = os.fstat(fh.fileno())
+        swapped = os.lstat(tmp_name)
+        if not stat.S_ISREG(swapped.st_mode) \
+                or (swapped.st_dev, swapped.st_ino) \
+                != (written.st_dev, written.st_ino):
+            raise ValueError(
+                f"export_tick_history tmp {tmp_name} was "
+                "swapped; refusing to publish it")
         if out_path.is_symlink():
             raise ValueError(
                 f"export_tick_history path {out_path} became "

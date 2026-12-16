@@ -164,7 +164,9 @@ def test_oanda_fetch_alignment_and_monthly_identity(monkeypatch):
     with pytest.raises(RuntimeError):
         oanda.fetch_oanda("XAU_USD", "M", count=500)
     # H4 on an offset hour grid (daily-alignment) is honest.
-    h4 = [NOW - pd.Timedelta(hours=h) for h in (14, 10, 6, 2)]
+    # (feed6r: last bar period-elapsed; a complete=True bar
+    # opened 2h ago on H4 is a lying forming bar.)
+    h4 = [NOW - pd.Timedelta(hours=h) for h in (17, 13, 9, 5)]
     monkeypatch.setattr(oanda, "_get", lambda *a, **k: payload(h4))
     assert len(oanda.fetch_oanda("XAU_USD", "H4", count=500)) == 4
 

@@ -460,16 +460,20 @@ def candles_to_frame(candles: Sequence[CandleLike],
     # absent whole — keeping the first print kept the poison
     # whenever it arrived first.  Non-divergent keeps the last.
     deduped = []
-    anchor_ts, anchor_close = None, None
+    anchor_ts, anchor_rec = None, None
     divergent_ts = set()
     for r in rows:
         if r["time"] != anchor_ts:
-            anchor_ts, anchor_close = r["time"], r["close"]
+            anchor_ts, anchor_rec = r["time"], r
             deduped.append(r)
             continue
-        if abs(r["close"] - anchor_close) > max(
+        # OHLC-wide (feed6r audit): same-close divergent-high
+        # prints kept the poison high.
+        if any(abs(r[c] - anchor_rec[c]) > max(
                 DIVERGENT_DUPLICATE_FLOOR,
-                DIVERGENT_DUPLICATE_FRACTION * abs(anchor_close)):
+                DIVERGENT_DUPLICATE_FRACTION
+                * abs(anchor_rec["close"]))
+               for c in ("open", "high", "low", "close")):
             divergent_ts.add(r["time"])
             continue
         deduped[-1] = r
@@ -484,31 +488,35 @@ def candles_to_frame(candles: Sequence[CandleLike],
     # Provisional head (feed5b): 1-2 bars divergent from the
     # sustained level behind them are the poison, not the
     # anchor the legit series must re-anchor against.
+    # 25% step bound (feed6r audit): a 40%-per-bar ramp
+    # stepped inside the old 50% band from bar one.  Weekly/
+    # monthly closes keep the wider band.
+    _frac = 0.5 if timeframe in ("W1", "MN1") else 0.25
     while len(deduped) >= 5:
         run = 1
         while run < len(deduped) and abs(
                 deduped[run]["close"] - deduped[0]["close"]) \
-                <= 0.5 * deduped[0]["close"]:
+                <= _frac * deduped[0]["close"]:
             run += 1
         if run >= 3:
             break
         nxt = deduped[run]["close"]
         if abs(nxt - deduped[0]["close"]) \
-                <= 0.5 * deduped[0]["close"] or any(
+                <= _frac * deduped[0]["close"] or any(
                     abs(deduped[run + i]["close"] - nxt)
-                    > 0.5 * nxt for i in range(3)):
+                    > _frac * nxt for i in range(3)):
             break
         deduped = deduped[run:]
     keep, pending, anchor = [], [], None
     for r in deduped:
         close = r["close"]
-        if anchor is None or abs(close - anchor) <= 0.5 * anchor:
+        if anchor is None or abs(close - anchor) <= _frac * anchor:
             pending = []
             keep.append(r)
             anchor = close
             continue
         if pending and abs(close - pending[0]["close"]) \
-                > 0.5 * pending[0]["close"]:
+                > _frac * pending[0]["close"]:
             pending = []
         pending.append(r)
         if len(pending) >= 3:
@@ -640,6 +648,10 @@ class WebTerminalFeed:
         self._client = client
         self._get_candles = get_candles
         self.symbol = str.__str__(symbol)
+        # Pinned identity (feed6r audit): mutating .symbol
+        # after construction fetched a foreign series under
+        # this feed's name; every seam uses the pin.
+        self._symbol = self.symbol
         self._utc_offset_seconds = _offset(utc_offset_seconds)
         self._last_tick: dict | None = None
         self._last_tick_ts: datetime | None = None
@@ -670,7 +682,7 @@ class WebTerminalFeed:
             # cached a foreign quote as this symbol's).
             parsed = tick_to_dict(
                 tick, self._utc_offset_seconds,
-                expected_symbol=self.symbol)
+                expected_symbol=self._symbol)
         except Exception:  # noqa: BLE001 - corrupt print absent
             return
         with self._tick_lock:
@@ -766,7 +778,7 @@ class WebTerminalFeed:
         if count is None or not 1 <= count <= 100000:
             raise MT5Unavailable("invalid bar count")
         try:
-            reply = self._get_candles(self.symbol, tf,
+            reply = self._get_candles(self._symbol, tf,
                                              count=count)
         except Exception as exc:
             raise MT5Unavailable(
@@ -775,26 +787,26 @@ class WebTerminalFeed:
         candles = _candle_list(reply)
         if not candles:
             raise MT5Unavailable(
-                f"web-terminal get_candles({self.symbol} {tf}) "
+                f"web-terminal get_candles({self._symbol} {tf}) "
                 "returned nothing usable")
         frame = candles_to_frame(candles, self._utc_offset_seconds,
                                  timeframe=tf,
-                                 expected_symbol=self.symbol)
+                                 expected_symbol=self._symbol)
         if not len(frame):
             # All-corrupt reply: never silently used as history,
             # exactly like an empty raw reply.
             raise MT5Unavailable(
-                f"web-terminal get_candles({self.symbol} {tf}) "
+                f"web-terminal get_candles({self._symbol} {tf}) "
                 f"returned {len(candles)} corrupt record(s)")
         if len(frame) > count:
             frame = frame.tail(count)
-        _check_gap(frame, tf, self.symbol)
-        _check_spacing(frame, tf, self.symbol, median=True)
-        _check_freshness(frame, tf, self.symbol)
+        _check_gap(frame, tf, self._symbol)
+        _check_spacing(frame, tf, self._symbol, median=True)
+        _check_freshness(frame, tf, self._symbol)
         if len(frame) < count and warn_short:
             _log.warning(
                 "web-terminal %s %s: %d bars, requested %d — short "
-                "history", self.symbol, tf, len(frame), count)
+                "history", self._symbol, tf, len(frame), count)
         return frame
 
     def bars_range(self, tf: str, start: datetime,
@@ -830,7 +842,7 @@ class WebTerminalFeed:
         if (end_utc - start_utc).total_seconds() \
                 > _MAX_CANDLES * _TF_SECONDS[tf]:
             raise MT5Unavailable(
-                f"web-terminal bars_range({self.symbol} {tf}) "
+                f"web-terminal bars_range({self._symbol} {tf}) "
                 "window exceeds the candle cap")
         offset = self._utc_offset_seconds
         floor = datetime(2000, 1, 1, tzinfo=timezone.utc)
@@ -838,7 +850,7 @@ class WebTerminalFeed:
         from_ts = int(max(start_utc, floor).timestamp()) + offset
         to_ts = int(min(end_utc, ceil).timestamp()) + offset
         try:
-            reply = self._get_candles(self.symbol, tf,
+            reply = self._get_candles(self._symbol, tf,
                                              from_ts=from_ts,
                                              to_ts=to_ts)
         except Exception as exc:
@@ -848,15 +860,15 @@ class WebTerminalFeed:
         candles = _candle_list(reply)
         if candles is None:
             raise MT5Unavailable(
-                f"web-terminal get_candles({self.symbol} {tf}) "
+                f"web-terminal get_candles({self._symbol} {tf}) "
                 "returned an unusable reply shape")
         if not candles:
             return candles_to_frame([], offset)
         frame = candles_to_frame(candles, offset, timeframe=tf,
-                                 expected_symbol=self.symbol)
+                                 expected_symbol=self._symbol)
         if not len(frame):
             raise MT5Unavailable(
-                f"web-terminal get_candles({self.symbol} {tf}) "
+                f"web-terminal get_candles({self._symbol} {tf}) "
                 f"returned {len(candles)} corrupt record(s)")
         lo, hi = pd.Timestamp(start_utc), pd.Timestamp(end_utc)
         frame = frame[(frame.index >= lo) & (frame.index < hi)]
@@ -867,10 +879,10 @@ class WebTerminalFeed:
             # (web4c).  A genuinely empty window is the
             # client's empty reply, handled above.
             raise MT5Unavailable(
-                f"web-terminal get_candles({self.symbol} {tf}) "
+                f"web-terminal get_candles({self._symbol} {tf}) "
                 "returned only bars outside the requested window")
-        _check_gap(frame, tf, self.symbol)
-        _check_spacing(frame, tf, self.symbol, median=False)
+        _check_gap(frame, tf, self._symbol)
+        _check_spacing(frame, tf, self._symbol, median=False)
         return frame
 
     def tick(self) -> dict | None:
@@ -901,15 +913,19 @@ class WebTerminalFeed:
                      for k in ("tick_volume", "real_volume")]
             _time_ok = dict.get(self._last_tick, "time") \
                 == self._last_tick_ts
-            _sym = dict.get(self._last_tick, "symbol", self.symbol)
+            _sym = dict.get(self._last_tick, "symbol", self._symbol)
             sound = (
-                _time_ok and _sym == self.symbol
+                _time_ok and _sym == self._symbol
                 and all(v is not None and 0 <= v <= MAX_VOLUME
                         for v in _vols)
                 and bid is not None and ask is not None
                 and MIN_PRICE <= bid < ask <= MAX_PRICE
                 and ask - bid <= max(0.05 * bid, 1.0)
                 and mid is not None and bid <= mid <= ask
+                # Mid is the midpoint, not any in-spread value
+                # (feed6r audit): mid=bid served as the quote.
+                and abs(mid - (bid + (ask - bid) / 2.0)) <= max(
+                    1e-9, 1e-9 * ask)
                 and spread is not None
                 and abs(spread - (ask - bid)) <= max(
                     1e-9, 1e-9 * ask))

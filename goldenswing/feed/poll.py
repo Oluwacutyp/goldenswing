@@ -91,9 +91,11 @@ _DIVERGENT_FLOOR = 1.0
 _DIVERGENT_FRACTION = 0.0025
 
 
-def _continuity_keep(closes):
-    """50% close-jump continuity (webterminal parity, feed5b):
-    a lone print >50% from the anchor is corrupt; a sustained
+def _continuity_keep(closes, frac=0.25):
+    """Close-jump continuity (webterminal parity, feed5b):
+    a lone print >frac from the anchor is corrupt (frac=0.25,
+    feed6r audit: a 40%-per-bar ramp stepped inside the old
+    50% band from bar one); a sustained
     cluster of 3 at the new level re-anchors.  A provisional
     first segment (<3 bars) divergent from the sustained level
     behind it is the poison, not the anchor."""
@@ -104,26 +106,26 @@ def _continuity_keep(closes):
         run = 1
         while start + run < n and abs(
                 closes[start + run] - closes[start]) \
-                <= 0.5 * closes[start]:
+                <= frac * closes[start]:
             run += 1
         if run >= 3:
             break
         nxt = closes[start + run]
-        if abs(nxt - closes[start]) <= 0.5 * closes[start] \
+        if abs(nxt - closes[start]) <= frac * closes[start] \
                 or any(abs(closes[start + run + i] - nxt)
-                       > 0.5 * nxt for i in range(3)):
+                       > frac * nxt for i in range(3)):
             break
         start += run
     anchor, pending = None, []
     for i in range(start, n):
         close = closes[i]
-        if anchor is None or abs(close - anchor) <= 0.5 * anchor:
+        if anchor is None or abs(close - anchor) <= frac * anchor:
             pending = []
             keep[i] = True
             anchor = close
             continue
         if pending and abs(close - closes[pending[0]]) \
-                > 0.5 * closes[pending[0]]:
+                > frac * closes[pending[0]]:
             pending = []
         pending.append(i)
         if len(pending) >= 3:
@@ -209,10 +211,12 @@ class FeedConfig:
              lo_exclusive=True)
         if isinstance(self.recent_days, bool) \
                 or not isinstance(self.recent_days, int) \
-                or not 1 <= self.recent_days <= 3650:
+                or not 1 <= int.__int__(self.recent_days) <= 3650:
             _log.warning("FeedConfig recent_days=%r invalid "
                          "— default 5 stands", self.recent_days)
             self.recent_days = 5
+        else:
+            self.recent_days = int.__int__(self.recent_days)
         _num("stale_poll_minutes", 30.0, 0.0, 10080.0,
              lo_exclusive=True)
         _num("stale_bar_hours", 8.0, 0.0, 8760.0,
@@ -311,6 +315,8 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
         return empty
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
+    else:
+        df.index = df.index.tz_convert("UTC")
     df = df[_EMPTY_BARS]
     for col in _EMPTY_BARS:
         df[col] = _numeric_series(df[col])
@@ -327,8 +333,11 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
         & (df["low"] <= df[["open", "close"]].min(axis=1)) \
         & (df["high"] <= df["low"] * 1.5 + 1.0)
     df = df[ok]
+    # Fractional volume is corrupt (feed6r audit, oanda gate
+    # parity): counts are whole; 1.9 served as a real volume.
     bad_vol = df["volume"].isna() | (df["volume"] < 0) \
-        | (df["volume"] > _MAX_VOLUME)
+        | (df["volume"] > _MAX_VOLUME) \
+        | (df["volume"] % 1 != 0)
     if bool(bad_vol.any()):
         df.loc[bad_vol, "volume"] = 0
     df = df.sort_index(kind="mergesort")
@@ -336,10 +345,13 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     # a small revision keeps the last print.
     divergent = set()
     for ts, grp in df.groupby(level=0):
-        if len(grp) > 1 and grp["close"].max() \
-                - grp["close"].min() > max(
+        # OHLC-wide (feed6r audit): same-close divergent-high
+        # prints kept the poison high.
+        if len(grp) > 1 and any(
+                grp[col].max() - grp[col].min() > max(
                     _DIVERGENT_FLOOR,
-                    _DIVERGENT_FRACTION * abs(grp["close"].iloc[0])):
+                    _DIVERGENT_FRACTION * abs(grp["close"].iloc[0]))
+                for col in ("open", "high", "low", "close")):
             divergent.add(ts)
     if divergent:
         df = df[~df.index.isin(divergent)]
@@ -361,12 +373,15 @@ def fetch_recent(symbol: str, days: int = 5,
     it and treat the rest as closed.
     """
     if isinstance(days, bool) or not isinstance(days, int) \
-            or not 1 <= days <= 3650:
+            or not 1 <= int.__int__(days) <= 3650:
         raise ValueError(f"invalid fetch days {days!r}")
-    if not isinstance(symbol, str) or not symbol.strip() \
-            or not isinstance(interval, str) or not interval.strip():
+    days = int.__int__(days)  # lying int subclass __str__
+    if not isinstance(symbol, str) or not str.__str__(symbol).strip() \
+            or not isinstance(interval, str) \
+            or not str.__str__(interval).strip():
         raise ValueError("invalid fetch symbol/interval")
-    symbol = symbol.strip()
+    symbol = str.__str__(symbol).strip()
+    interval = str.__str__(interval).strip()
     import yfinance as yf
 
     raw = yf.download(symbol, period=f"{days}d", interval=interval,
@@ -389,7 +404,7 @@ def fetch_recent(symbol: str, days: int = 5,
                 raise ValueError(
                     f"yfinance ticker mismatch: requested "
                     f"{symbol}, payload {sorted(_vals)}")
-    if interval.strip().lower() in ("1h", "60m") \
+    if interval.lower() in ("1h", "60m") \
             and isinstance(raw, pd.DataFrame) \
             and isinstance(raw.index, pd.DatetimeIndex) \
             and len(raw) >= 3:
@@ -415,7 +430,7 @@ def fetch_recent(symbol: str, days: int = 5,
                 f"{float(_raw_diffs.median()):.0f}s) "
                 "— wrong series")
     df = normalize_bars(raw)
-    if interval.strip().lower() in ("1h", "60m") and len(df) >= 3:
+    if interval.lower() in ("1h", "60m") and len(df) >= 3:
         # Spacing identity (feed5b): M5/daily bars wearing the
         # H1 request were served as the H1 series.
         diffs = df.index.to_series().diff() \
@@ -505,9 +520,10 @@ class PollingFeed:
     def poll_interval(self) -> float:
         # Capped exponent: 2**2000 failures OverflowError'd the
         # loop's sleep computation.  Config re-validated at use.
-        base = _fin(self.cfg.poll_seconds, 300.0)
+        base = _fin(getattr(self.cfg, "poll_seconds", None), 300.0)
         base = base if 0 < base <= 86400.0 else 300.0
-        cap = _fin(self.cfg.max_backoff_seconds, 900.0)
+        cap = _fin(getattr(self.cfg, "max_backoff_seconds", None),
+                   900.0)
         cap = cap if 0 <= cap <= 86400.0 else 900.0
         failures = self._failures if isinstance(
             self._failures, int) and self._failures > 0 else 0
@@ -527,7 +543,8 @@ class PollingFeed:
             history = _empty_bars()
         try:
             recent = drop_forming_bar(normalize_bars(
-                fetch_recent("GC=F", self.cfg.recent_days,
+                fetch_recent("GC=F",
+                             getattr(self.cfg, "recent_days", 5),
                              self._interval())))
             df = pd.concat([history, recent])
             df = df[~df.index.duplicated(keep="last")].sort_index()
@@ -538,6 +555,15 @@ class PollingFeed:
                 # still served; health says so honestly.
                 self._note_failure(
                     "empty fetch on warm start (no bars delivered)")
+            elif len(df) < 100:
+                # Thin warm (feed6r audit, oanda parity): a
+                # handful of bars against the 2y history
+                # contract read healthy.  Served degraded.
+                self._warm_error = (
+                    f"short warmup depth {len(df)}/100")
+                self._note_failure(self._warm_error)
+                if self._last_bar_time is None and len(df):
+                    self._last_bar_time = df.index[-1]
             elif len(df) >= 3 and float(
                     df.index.to_series().diff()
                     .dt.total_seconds().max()) > 7 * 86400.0:
@@ -564,7 +590,8 @@ class PollingFeed:
             return _empty_bars()
         try:
             recent = drop_forming_bar(normalize_bars(
-                fetch_recent("GC=F", self.cfg.recent_days,
+                fetch_recent("GC=F",
+                             getattr(self.cfg, "recent_days", 5),
                              self._interval())))
         except Exception as exc:
             self._note_failure(str(exc))
@@ -594,6 +621,8 @@ class PollingFeed:
         return recent[recent.index > cursor]
 
     def poll_status(self) -> dict:
+        if not isinstance(getattr(self, "cfg", None), FeedConfig):
+            return {"ok": False, "reason": "feed config unreadable"}
         now = time.time()
         if self._last_poll_ok is None:
             reason = "no successful poll yet"
@@ -682,10 +711,12 @@ class ReplayFeed:
         # Negative warm_bars released most of the frame as
         # "warm" and started the cursor inside it; junk chunk
         # crashed slicing.
-        warm = warm_bars if isinstance(warm_bars, int) \
+        warm = int.__int__(warm_bars) \
+            if isinstance(warm_bars, int) \
             and not isinstance(warm_bars, bool) else 1500
         self._warm_bars = min(max(warm, 0), len(self._df))
-        chunk = chunk_bars if isinstance(chunk_bars, int) \
+        chunk = int.__int__(chunk_bars) \
+            if isinstance(chunk_bars, int) \
             and not isinstance(chunk_bars, bool) else 1
         self._chunk = max(1, chunk)
         self._cursor = self._warm_bars
