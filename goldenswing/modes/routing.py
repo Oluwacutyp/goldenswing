@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from numbers import Real
 
 from ..golden.detector import PLAYBOOKS, playbook_of
 
@@ -47,6 +48,30 @@ _PHASE_GROUPS = {
 
 PHASE_GROUPS = ("accumulation", "distribution", "consolidation",
                 "manipulation", "expansion", "trend", "unknown")
+
+
+def _finite(v) -> float | None:
+    """Finite float or None — a huge int (10**400) is corrupt,
+    not an OverflowError escaping math.isfinite."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _cap_below(threshold: float) -> float:
+    """Score cap strictly inside (0, threshold): threshold - 1 for
+    the normal gate, half the gate when the gate itself is <= 1,
+    and one ULP below when threshold - 1 == threshold in float
+    (huge gates, where the old cap muted nothing while the cell
+    still read muted)."""
+    if threshold <= 1.0:
+        return threshold / 2.0
+    cap = threshold - 1.0
+    return cap if cap < threshold else math.nextafter(threshold, 0.0)
 
 
 def phase_group(raw: str | None) -> str:
@@ -74,7 +99,15 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
     so the matrix and the router can never drift apart.
     """
     agg: dict[tuple[str, str], list[float]] = {}
-    if not outcomes or not states:
+    if not isinstance(states, (list, tuple)) or not states \
+            or outcomes is None \
+            or isinstance(outcomes, (str, bytes, dict)):
+        # States are indexed by signal position: a generator /
+        # string / dict has no honest slot for a signal bar.
+        return {}
+    try:
+        outcomes = list(outcomes)
+    except TypeError:
         return {}
     for o in outcomes:
         # A negative index must not wrap to the LAST state (phase
@@ -90,16 +123,32 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
         if st is None:
             continue
         r = getattr(o, "r_net", None)
-        if isinstance(r, bool):
+        if isinstance(r, bool) or not isinstance(r, Real):
+            # A string R ("-1.5") was coerced into the matrix and
+            # muted cells on fabricated stats.
             continue
+        r = _finite(r)
+        if r is None:
+            continue
+        kind = getattr(o.signal, "kind", None)
+        if not isinstance(kind, str) or not kind:
+            continue
+        features = getattr(st, "features", None)
+        if features is None:
+            raw = None
+        elif not hasattr(getattr(features, "phase", None), "phase"):
+            # A corrupt feature read is absent, not "unknown"
+            # phase evidence (features=None is the honest absent).
+            continue
+        else:
+            raw = features.phase.phase
         try:
-            r = float(r)
-        except (TypeError, ValueError):
+            playbook = playbook_of(st, kind)
+        except (AttributeError, TypeError, ValueError):
             continue
-        if not math.isfinite(r):
+        if not isinstance(playbook, str) or not playbook:
             continue
-        raw = st.features.phase.phase if st.features is not None else None
-        key = (phase_group(raw), playbook_of(st, o.signal.kind))
+        key = (phase_group(raw), playbook)
         agg.setdefault(key, []).append(r)
     cells: dict[tuple[str, str], CellStats] = {}
     for key, rs in agg.items():
@@ -119,7 +168,7 @@ def build_matrix(outcomes, states) -> dict[tuple[str, str], CellStats]:
     return cells
 
 
-@dataclass
+@dataclass(frozen=True)
 class RouteTable:
     """Muting rules derived from a measured matrix.
 
@@ -142,33 +191,49 @@ class RouteTable:
         # mutes nothing while reading muted.  Junk muted
         # entries (unknown phase vocabulary) can never match
         # honestly — phase_group only ever returns PHASE_GROUPS.
-        if isinstance(self.golden_threshold, bool) \
-                or not isinstance(self.golden_threshold,
-                                  (int, float)) \
-                or not math.isfinite(self.golden_threshold) \
-                or self.golden_threshold <= 0:
-            self.golden_threshold = 60.0
-        if isinstance(self.cap, bool) \
-                or not isinstance(self.cap, (int, float)) \
-                or not math.isfinite(self.cap) or self.cap <= 0 \
-                or self.cap >= self.golden_threshold:
-            self.cap = (self.golden_threshold - 1.0
-                        if self.golden_threshold > 1.0
-                        else self.golden_threshold / 2.0)
+        # Frozen + copied cells: mutating the caller's dict (or
+        # table.cap = nan after construction) used to rewrite the
+        # measured table under the detector.
+        thr = _finite(self.golden_threshold)
+        object.__setattr__(
+            self, "golden_threshold",
+            thr if thr is not None and thr > 0 else 60.0)
+        cap = _finite(self.cap)
+        object.__setattr__(
+            self, "cap",
+            cap if cap is not None and 0 < cap < self.golden_threshold
+            else _cap_below(self.golden_threshold))
+        if isinstance(self.min_n, bool) \
+                or not isinstance(self.min_n, int) or self.min_n < 1:
+            object.__setattr__(self, "min_n", MUTE_MIN_N)
+        object.__setattr__(
+            self, "cells",
+            dict(self.cells) if isinstance(self.cells, dict) else {})
+        muted = self.muted
+        if isinstance(muted, (str, bytes, dict)):
+            muted = ()
         try:
-            self.muted = frozenset(
-                k for k in self.muted
-                if isinstance(k, tuple) and len(k) == 2
-                and k[0] in PHASE_GROUPS
-                and isinstance(k[1], str) and k[1])
+            entries = list(muted)
         except TypeError:
-            self.muted = frozenset()
+            entries = []
+        object.__setattr__(self, "muted", frozenset(
+            (k[0], k[1]) for k in entries
+            if isinstance(k, (tuple, list)) and len(k) == 2
+            and k[0] in PHASE_GROUPS
+            and isinstance(k[1], str) and k[1]))
 
     def cap_for(self, phase_raw: str | None, playbook: str) -> float | None:
         if not isinstance(playbook, str):
             return None
         if (phase_group(phase_raw), playbook) in self.muted:
-            return self.cap
+            # Re-validate at call time: a forged cap (object
+            # __setattr__ past the frozen gate) must not un-mute.
+            thr = _finite(self.golden_threshold)
+            thr = thr if thr is not None and thr > 0 else 60.0
+            cap = _finite(self.cap)
+            if cap is None or not 0 < cap < thr:
+                cap = _cap_below(thr)
+            return cap
         return None
 
 
@@ -179,11 +244,8 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
     sample: avg R < 0 AND n >= min_n.  Nothing else is touched."""
     if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
         min_n = MUTE_MIN_N
-    if isinstance(golden_threshold, bool) \
-            or not isinstance(golden_threshold, (int, float)) \
-            or not math.isfinite(golden_threshold) \
-            or golden_threshold <= 0:
-        golden_threshold = 60.0
+    thr = _finite(golden_threshold)
+    golden_threshold = thr if thr is not None and thr > 0 else 60.0
     cells = cells if isinstance(cells, dict) else {}
     muted = frozenset(
         key for key, c in cells.items()
@@ -193,14 +255,8 @@ def derive_route_table(cells: dict[tuple[str, str], CellStats],
         and isinstance(getattr(c, "n", None), int)
         and not isinstance(c.n, bool)
         and c.n >= min_n
-        and isinstance(getattr(c, "avg_r", None), (int, float))
-        and not isinstance(c.avg_r, bool)
-        and math.isfinite(c.avg_r) and c.avg_r < 0.0)
-    # Cap strictly inside (0, threshold): threshold - 1 for the
-    # normal gate, half the gate when the gate itself is <= 1
-    # (threshold - 1 would be <= 0, no cap at all).
-    cap = (golden_threshold - 1.0 if golden_threshold > 1.0
-           else golden_threshold / 2.0)
+        and (_finite(getattr(c, "avg_r", None)) or 0.0) < 0.0)
+    cap = _cap_below(golden_threshold)
     return RouteTable(cells=dict(cells), muted=muted, min_n=min_n,
                       cap=cap, golden_threshold=golden_threshold)
 

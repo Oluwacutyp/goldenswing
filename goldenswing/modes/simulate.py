@@ -41,7 +41,12 @@ def _fin_pos(v) -> float | None:
     # geometry, never coerced into a price.
     if isinstance(v, bool) or not isinstance(v, Real):
         return None
-    f = float(v)
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        # A huge int price/cost (10**400) is corrupt geometry,
+        # not an OverflowError escaping the simulator.
+        return None
     return f if math.isfinite(f) and f > 0 else None
 
 
@@ -60,11 +65,21 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
         # bool/string OHLC columns would coerce into fabricated
         # prices (True -> 1.0, "100" -> 100.0): absent, not traded.
         return None
+    if not isinstance(df.index, pd.DatetimeIndex) \
+            or df.index.tz is None or df.index.hasnans \
+            or not df.index.is_monotonic_increasing \
+            or df.index.duplicated().any():
+        # The clock is part of the geometry: a reversed frame
+        # books past bars as the future, a naive/RangeIndex clock
+        # is fabricated, and duplicate stamps invent sequential
+        # bars at one instant.  Absent, never simulated.
+        return None
     t = getattr(sig, "index", None)
     if isinstance(t, bool) or not isinstance(t, int) or t < 0:
         return None
     d = getattr(sig, "direction", None)
-    if isinstance(d, bool) or d not in (1, -1):
+    if isinstance(d, bool) or not isinstance(d, int) \
+            or d not in (1, -1):
         return None
     if isinstance(horizon, bool) or not isinstance(horizon, int) \
             or horizon < 1:
@@ -107,12 +122,15 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
             or risk < 1e-6:
         return None
 
-    try:
-        raw_targets = list(sig.targets)
-    except TypeError:
+    raw_targets = getattr(sig, "targets", None)
+    if not isinstance(raw_targets, (list, tuple)):
+        # A dict's keys / a string's characters are not pools.
         return None
-    targets = [p for p in (_fin_pos(p) for p in raw_targets)
-               if p is not None]
+    targets = [_fin_pos(p) for p in raw_targets]
+    if any(p is None for p in targets):
+        # One corrupt pool voids the target map: dropping it used
+        # to trade the next, farther pool as if it were nearest.
+        return None
     ahead = [p for p in targets if (p - entry) * d > 0]
     if not ahead:
         return None  # no mapped pool ahead — no scalp target, no trade

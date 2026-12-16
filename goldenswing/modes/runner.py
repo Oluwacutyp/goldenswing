@@ -31,6 +31,23 @@ from .routing import RouteTable, build_matrix, derive_route_table
 from .simulate import simulate_scalp
 
 
+def _finite(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _score_at_least(outcome, threshold) -> bool:
+    score = _finite(getattr(getattr(outcome, "signal", None),
+                            "score", None))
+    thr = _finite(threshold)
+    return score is not None and thr is not None and score >= thr
+
+
 def signal_passes_mode(mode: ModeConfig, state: MarketState,
                        sig: GoldenSignal) -> bool:
     """The mode's entry filters, applied to a scanned signal.
@@ -45,8 +62,18 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
     # NaN read used to clear the fast-scalp strength gate).
     if state is None or sig is None or mode is None:
         return False
+    sig_index = getattr(sig, "index", None)
+    state_index = getattr(state, "index", None)
+    if isinstance(sig_index, bool) or not isinstance(sig_index, int) \
+            or sig_index < 0 or state_index != sig_index \
+            or isinstance(state_index, bool):
+        # The state must be THIS signal bar's read: a later bar's
+        # killzone/displacement passing the filter is lookahead,
+        # and a junk state passed swing mode (no filters) outright.
+        return False
     d = getattr(sig, "direction", None)
-    if isinstance(d, bool) or d not in (1, -1):
+    if isinstance(d, bool) or not isinstance(d, int) \
+            or d not in (1, -1):
         return False
     kind = getattr(sig, "kind", None)
     if not isinstance(kind, str) or not kind:
@@ -71,13 +98,16 @@ def signal_passes_mode(mode: ModeConfig, state: MarketState,
         return False
     md = getattr(mode, "min_displacement", None)
     if isinstance(md, bool) or not isinstance(md, (int, float)) \
-            or not math.isfinite(md):
+            or _finite(md) is None or md < 0:
+        # A negative displacement floor on a duck-typed mode used
+        # to switch the strength filter OFF (md > 0 was the only
+        # gate); a huge int crashed math.isfinite.
         return False
     if md > 0.0:
         disp = getattr(state, "bull_disp_3", None) if d == 1 \
             else getattr(state, "bear_disp_3", None)
         if isinstance(disp, bool) or not isinstance(disp, (int, float)) \
-                or not math.isfinite(disp) or disp < md:
+                or _finite(disp) is None or disp < md:
             return False
     return True
 
@@ -89,7 +119,12 @@ def _years(df: pd.DataFrame) -> float:
     try:
         if df is None or len(df) < 2 \
                 or not isinstance(df.index, pd.DatetimeIndex) \
-                or not df.index.is_monotonic_increasing:
+                or df.index.tz is None or df.index.hasnans \
+                or not df.index.is_monotonic_increasing \
+                or df.index.duplicated().any():
+            # A naive clock has no honest span either (data.py
+            # refuses to localize one by guess); duplicate stamps
+            # invent bars at one instant.
             return 0.0
         span_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
     except (TypeError, ValueError, AttributeError):
@@ -99,16 +134,22 @@ def _years(df: pd.DataFrame) -> float:
 
 
 def _simulate(mode: ModeConfig, df: pd.DataFrame, signals, cost: float):
+    cost_f = _finite(cost)
+    if cost_f is None or cost_f < 0:
+        raise ValueError(f"cost must be finite and >= 0, got {cost!r}")
+    exit_style = getattr(mode, "exit_style", None)
+    if exit_style not in ("swing_v2", "nearest_pool"):
+        raise ValueError(f"unknown exit_style {exit_style!r} "
+                         f"— refusing to guess a simulator")
     out = []
     for sig in signals:
-        if mode.exit_style == "swing_v2":
-            o = simulate_signal_v2(df, sig, ExitConfig(cost=cost))
-        elif mode.exit_style != "nearest_pool":
-            raise ValueError(f"unknown exit_style {mode.exit_style!r} "
-                             f"— refusing to guess a simulator")
+        if exit_style == "swing_v2":
+            o = simulate_signal_v2(df, sig, ExitConfig(cost=cost_f))
         else:
-            o = simulate_scalp(df, sig, horizon=mode.horizon, cost=cost,
-                               stop_buffer_atr=mode.stop_buffer_atr)
+            o = simulate_scalp(
+                df, sig, horizon=getattr(mode, "horizon", None),
+                cost=cost_f,
+                stop_buffer_atr=getattr(mode, "stop_buffer_atr", None))
         if o is not None:
             out.append(o)
     return out
@@ -136,12 +177,21 @@ class ModeRun:
 
 
 def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
+    if not isinstance(mode, ModeConfig):
+        raise ValueError(  # noqa: TRY004 - refusal shape
+            f"mode must be a ModeConfig, got {mode!r}")
+    if not isinstance(refresh, bool):
+        raise ValueError(  # noqa: TRY004 - refusal shape
+            f"refresh must be bool, got {refresh!r}")
     if mode.interval == "1h":
         df = load_gold_h1(refresh=refresh)
         peers = load_peers(refresh=refresh)
     else:
         df, peers = load_mode_universe(mode.interval, mode.period,
                                        refresh=refresh)
+    if df is None or len(df) == 0:
+        raise RuntimeError(
+            f"gold {mode.interval} data unavailable — mode cannot run")
     years = _years(df)
     states = read_and_featurize(df, peers)
     detector = GoldenSwingDetector(mode.detector_config())
@@ -158,8 +208,10 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
     run = ModeRun(
         mode=mode, bars=len(df), start=str(df.index[0]),
         end=str(df.index[-1]), years=years,
-        peers_available={k: bool(v is not None and len(v) > 100)
-                         for k, v in (peers or {}).items()},
+        peers_available={
+            k: bool(isinstance(v, pd.DataFrame) and len(v) > 100)
+            for k, v in (peers.items()
+                         if isinstance(peers, dict) else [])},
         n_scanned=len(scanned), n_filtered=len(signals),
         n_simulated=len(outcomes),
         book=book_metrics(build_book(outcomes, mode.threshold), years),
@@ -167,16 +219,12 @@ def run_mode(mode: ModeConfig, refresh: bool = False) -> ModeRun:
             build_book(outcomes0, mode.threshold), years),
         shadow=slice_stats(outcomes),
         shadow60=slice_stats([o for o in outcomes
-                              if isinstance(o.signal.score, (int, float))
-                              and math.isfinite(o.signal.score)
-                              and o.signal.score >= mode.threshold]),
+                              if _score_at_least(o, mode.threshold)]),
     )
-    if outcomes and hasattr(outcomes[0], "cost_r") and any(
-            isinstance(o.cost_r, (int, float))
-            and math.isfinite(o.cost_r) for o in outcomes):
-        crs = np.array([o.cost_r for o in outcomes
-                        if isinstance(o.cost_r, (int, float))
-                        and math.isfinite(o.cost_r)])
+    cost_rs = [_finite(getattr(o, "cost_r", None)) for o in outcomes]
+    cost_rs = [c for c in cost_rs if c is not None and 0 <= c <= 1e6]
+    if cost_rs:
+        crs = np.array(cost_rs)
         run.cost_r_mean = float(crs.mean())
         run.cost_r_median = float(np.median(crs))
         run.cost_r_p90 = float(np.percentile(crs, 90))
@@ -211,8 +259,14 @@ class RoutingStudy:
 def run_swing_routing(refresh: bool = False) -> RoutingStudy:
     """OFF run (Combo A, no routing) → matrix from its shadow book →
     route table → ON run (fresh read, same config + table)."""
+    if not isinstance(refresh, bool):
+        raise ValueError(  # noqa: TRY004 - refusal shape
+            f"refresh must be bool, got {refresh!r}")
     df = load_gold_h1(refresh=refresh)
     peers = load_peers(refresh=refresh)
+    if df is None or len(df) == 0:
+        raise RuntimeError("gold 1h data unavailable — routing "
+                           "study cannot run")
     years = _years(df)
 
     # OFF — an independent read, exactly the validated Combo A run.
@@ -238,13 +292,9 @@ def run_swing_routing(refresh: bool = False) -> RoutingStudy:
         off_book60=book_metrics(build_book(outcomes_off, 60.0), years),
         off_book50=book_metrics(build_book(outcomes_off, 50.0), years),
         off_shadow60=slice_stats([o for o in outcomes_off
-                                  if isinstance(o.signal.score, (int, float))
-                                  and math.isfinite(o.signal.score)
-                                  and o.signal.score >= 60.0]),
+                                  if _score_at_least(o, 60.0)]),
         on_book60=book_metrics(build_book(outcomes_on, 60.0), years),
         on_book50=book_metrics(build_book(outcomes_on, 50.0), years),
         on_shadow60=slice_stats([o for o in outcomes_on
-                                 if isinstance(o.signal.score, (int, float))
-                                 and math.isfinite(o.signal.score)
-                                 and o.signal.score >= 60.0]),
+                                 if _score_at_least(o, 60.0)]),
     )

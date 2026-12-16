@@ -199,7 +199,7 @@ def _warmup_checks(snap: dict) -> list[Check]:
                 or not isinstance(name, str) or not name.strip():
             not_warmed.append(name if isinstance(name, str)
                               and name.strip() else "?")
-    names = [row.get("playbook").strip() for row in report
+    names = [row.get("playbook").strip().lower() for row in report
              if isinstance(row, dict)
              and isinstance(row.get("playbook"), str)
              and row.get("playbook").strip()]
@@ -259,7 +259,23 @@ def _risk_checks(snap: dict) -> list[Check]:
     _start = _finite(risk.get("day_start_balance"))
     _equity = _finite(risk.get("equity"))
     _limit = _finite(risk.get("max_drawdown_pct"))
-    if _limit is not None and not 0 <= _limit <= 1:
+    # Present-but-corrupt drawdown inputs read PASS (modes5c):
+    # a 0 limit, a negative/string day start, or junk equity
+    # beside a sane start+limit all skipped the drawdown
+    # judgement entirely.  Absent/None is honestly unknown
+    # (day start anchors on first equity read); corrupt is not.
+    for _key, _val in (("day_start_balance", _start),
+                       ("equity", _equity),
+                       ("max_drawdown_pct", _limit)):
+        if risk.get(_key) is not None and _val is None:
+            return [Check("risk halt", WARN,
+                          f"{_key} unreadable/corrupt — "
+                          "halt proximity unproven")]
+    if _start is not None and _start <= 0:
+        return [Check("risk halt", WARN,
+                      "day_start_balance corrupt (<= 0) — "
+                      "halt proximity unproven")]
+    if _limit is not None and not 0 < _limit <= 1:
         return [Check("risk halt", WARN,
                       "max_drawdown_pct unreadable/corrupt — "
                       "halt proximity unproven")]
@@ -270,9 +286,12 @@ def _risk_checks(snap: dict) -> list[Check]:
             f"drawdown {(_start - _equity) / _start:.1%} at/over "
             f"the {_limit:.0%} limit but no halt latched — "
             "guard state inconsistent")]
-    if halted is None and "halted" in risk:
+    if halted is None:
+        # Absent read PASS beside a sane streak/cap (modes5c):
+        # no halt flag is no halt proof, present or not.
         return [Check("risk halt", WARN,
-                      "halt flag unreadable — halt state unproven")]
+                      "halt flag unreadable/absent — halt "
+                      "state unproven")]
     streak = _exact_int(risk.get("consecutive_losses"))
     cap = _exact_int(risk.get("max_consecutive_losses"))
     if streak is not None and streak < 0:
@@ -372,6 +391,10 @@ def _telegram_checks(snap: dict) -> list[Check]:
         return [Check("telegram", FAIL,
                       "sender in outbox mode only — nothing reaches "
                       "the phone (token/chat id missing?)")]
+    if len(set(modes)) != len(modes):
+        return [Check("telegram", WARN,
+                      "duplicate sender modes — alerts would "
+                      "double-send, delivery unproven")]
     unknown = [m for m in modes if m not in _KNOWN_SENDER_MODES]
     if unknown:
         return [Check("telegram", WARN,
@@ -439,6 +462,19 @@ def _autostart_checks(snap: dict) -> list[Check]:
                       "autostart journal last line is Devon-only "
                       f"({last[:80]}) — GoldenSwing task "
                       "survival unproven")]
+    # Negation/death words read PASS (modes5c): "tasks NOT
+    # present", "watchdog stopped, tasks present".  The one
+    # legit death line is the recovery spawn that follows it.
+    _neg = re.sub(r"was dead\s*[—-]\s*started detached", "",
+                  last, flags=re.IGNORECASE)
+    if re.search(r"\bnot\s+(present|running|alive|installed|"
+                 r"registered)\b|\bno\s+(watchdog|task|tick|"
+                 r"supervisor)\b|\b(dead|stopped|disabled|"
+                 r"exited|crashed|missing|absent|killed)\b",
+                 _neg, re.IGNORECASE):
+        return [Check("autostart", FAIL,
+                      f"autostart journal last line reports "
+                      f"not-alive: {last[:120]}")]
     if re.search(r"\bfail\w*\b|\braised\b|\berror\b|"
                  r"\bunknown\b|refusing to start",
                  last, re.IGNORECASE):
@@ -538,7 +574,8 @@ def _registry_checks(snap: dict) -> list[Check]:
                       f"{executing}/{total} executing; disabled "
                       "list unreadable")]
     if disabled:
-        if len(set(disabled)) != len(disabled) \
+        if len({d.strip().lower() for d in disabled}) \
+                != len(disabled) \
                 or any(not d.strip() for d in disabled):
             return [Check("registry", FAIL,
                           f"{executing}/{total} executing; "
@@ -600,6 +637,16 @@ def _account_checks(snap: dict) -> list[Check]:
                 "account", FAIL if key != "balance" else WARN,
                 f"{key} {val:.2f} — account read inconsistent "
                 "with a healthy demo"))
+        elif key in ("margin_free", "free_margin") \
+                and equity is not None and equity > 0 \
+                and val > equity + 0.01:
+            # Free margin is equity minus used margin; above
+            # equity the read is fabricated/corrupt (modes5c:
+            # margin_free 99999 beside equity 52.79 read PASS).
+            out.append(Check(
+                "account", WARN,
+                f"{key} {val:.2f} above equity {equity:.2f} — "
+                "account read inconsistent"))
     if not out:
         out.append(Check("account", PASS,
                          f"demo, equity {equity}"))

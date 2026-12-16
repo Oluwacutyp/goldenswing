@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from datetime import timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -45,6 +46,44 @@ def _safe_tag(tag) -> str:
     return cleaned.strip("._") or "cache"
 
 
+_TZ_SUFFIX = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
+_INTERVAL_RE = re.compile(r"^(\d+)(m|h|d)$")
+
+
+def _has_tz_clock(index) -> bool:
+    """Every stamp carries an explicit timezone.  clean_bars
+    localizes a naive DatetimeIndex to UTC, so checking only
+    AFTER clean_bars (the old _no_future composition) served
+    naive cache/fetch stamps as UTC bars — a fabricated clock.
+    The raw index is judged here, before any cleaning."""
+    if isinstance(index, pd.DatetimeIndex):
+        return index.tz is not None and not index.hasnans
+    try:
+        stamps = list(index)
+    except TypeError:
+        return False
+    return bool(stamps) and all(
+        isinstance(v, str) and _TZ_SUFFIX.search(v.strip())
+        for v in stamps)
+
+
+def _drop_forming(df: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """Drop the still-forming bar: a bar stamped at its start is
+    lookahead until start + interval has passed — its close is
+    not a close yet.  An interval whose length cannot be known
+    has no honest forming-bar boundary: absent frame."""
+    m = _INTERVAL_RE.match(interval) if isinstance(interval, str) \
+        else None
+    if m is None or not len(df):
+        return df.iloc[0:0]
+    unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]
+    step = timedelta(**{unit: int(m.group(1))})
+    if step <= timedelta(0):
+        return df.iloc[0:0]
+    now = pd.Timestamp.now(tz="UTC")
+    return df[df.index + step <= now]
+
+
 def _numeric_ohlcv(df: pd.DataFrame) -> bool:
     """OHLCV columns are real numeric dtypes: bool/string columns
     would be coerced by clean_bars into fabricated prices."""
@@ -64,7 +103,10 @@ def fetch_intraday(symbol: str, interval: str, period: str,
                    for v in (symbol, interval, period)):
             return None
         cache_path = Path(cache_path)
-        if cache_path.is_symlink() or cache_path.is_dir():
+        if cache_path.is_symlink() or cache_path.is_dir() \
+                or cache_path.parent.is_symlink():
+            # A symlinked parent redirects the cache write outside
+            # the data dir exactly as a symlinked file does.
             return None
         import yfinance as yf
 
@@ -75,13 +117,13 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
         raw = raw.rename(columns=str.lower)
-        if not _numeric_ohlcv(raw):
+        if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
-        df = _no_future(clean_bars(raw))
+        df = _drop_forming(_no_future(clean_bars(raw)), interval)
         if len(df) == 0:
             return None
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        if cache_path.is_symlink():
+        if cache_path.is_symlink() or cache_path.parent.is_symlink():
             return None
         # Unpredictable temp + atomic replace: a planted
         # "<cache>.tmp" symlink is never written through, and a
@@ -92,7 +134,8 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         try:
             os.close(fd)
             df.to_csv(tmp)
-            if cache_path.is_symlink():
+            if cache_path.is_symlink() \
+                    or cache_path.parent.is_symlink():
                 os.unlink(tmp)
                 return None
             os.replace(tmp, cache_path)
@@ -107,14 +150,19 @@ def fetch_intraday(symbol: str, interval: str, period: str,
         return None
 
 
-def _load_cached(cache_path: Path) -> pd.DataFrame | None:
-    if cache_path.is_symlink() or not cache_path.is_file():
+def _load_cached(cache_path: Path,
+                 interval: str | None = None) -> pd.DataFrame | None:
+    cache_path = Path(cache_path)
+    if cache_path.is_symlink() or cache_path.parent.is_symlink() \
+            or not cache_path.is_file():
         return None
     try:
         raw = pd.read_csv(cache_path, index_col=0)
-        if not _numeric_ohlcv(raw):
+        if not _numeric_ohlcv(raw) or not _has_tz_clock(raw.index):
             return None
         df = _no_future(clean_bars(raw))
+        if interval is not None:
+            df = _drop_forming(df, interval)
         if len(df) > 100:
             return df
     except Exception:
@@ -149,16 +197,53 @@ def load_intraday(symbol: str, interval: str, period: str, tag: str,
             f"(expected {_tag(symbol, interval, period)!r})")
     cache_path = REPO_ROOT / "data" / f"{tag}.csv"
     if not refresh:
-        df = _load_cached(cache_path)
+        df = _load_cached(cache_path, interval)
         if df is not None:
             return df
     return fetch_intraday(symbol, interval, period, cache_path)
 
 
+_KNOWN_SYMBOLS = {"GC=F": "GCF", "SI=F": "SILVER",
+                  "DX-Y.NYB": "DOLLAR"}
+_KNOWN_INTERVALS = {"1h": "1H", "15m": "15M", "5m": "5M"}
+
+
+def _encode_component(text: str) -> str:
+    """Injective safe-token encoding: alphanumerics pass, ``_``
+    doubles, anything else becomes ``_x<hex>_`` — distinct inputs
+    can never sanitize onto one cache file."""
+    out = []
+    for ch in text:
+        if ch.isascii() and ch.isalnum():
+            out.append(ch)
+        elif ch == "_":
+            out.append("__")
+        else:
+            out.append(f"_x{ord(ch):x}_")
+    return "".join(out) or "_empty_"
+
+
 def _tag(symbol: str, interval: str, period: str) -> str:
-    sym = {"GC=F": "GCF", "SI=F": "SILVER", "DX-Y.NYB": "DOLLAR"}.get(
-        symbol, _safe_tag(symbol))
-    return _safe_tag(f"{sym}_{str(interval).upper()}_{period}")
+    """Cache identity for (symbol, interval, period), injective.
+
+    The legacy readable tag is kept only for the exact known
+    triples the modes fetch (GCF_15M_60d ...).  Everything else is
+    length-prefixed encoded, because the old sanitizing tag
+    aliased distinct identities onto one file: symbol "GCF" read
+    GC=F's cache, "SILVER" read SI=F's, interval "15M" read
+    "15m"'s, and "GC/F" / "GC_F" (likewise "60/d" / "60_d")
+    collided."""
+    if not all(isinstance(v, str) and v
+               for v in (symbol, interval, period)):
+        raise ValueError(
+            f"symbol/interval/period must be non-empty str, got "
+            f"{(symbol, interval, period)!r}")
+    if symbol in _KNOWN_SYMBOLS and interval in _KNOWN_INTERVALS \
+            and period.isascii() and period.isalnum():
+        return (f"{_KNOWN_SYMBOLS[symbol]}_"
+                f"{_KNOWN_INTERVALS[interval]}_{period}")
+    parts = [_encode_component(v) for v in (symbol, interval, period)]
+    return "ENC_" + "_".join(f"{len(part)}-{part}" for part in parts)
 
 
 def load_mode_universe(interval: str, period: str,

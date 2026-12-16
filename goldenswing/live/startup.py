@@ -222,8 +222,28 @@ def initialize_engine(*, journal_path: str,
         now = datetime.now(timezone.utc)
     elif now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    monitor = recovery.monitor
     report = InitReport()
+    # Junk collaborators/clock report not-ready, never raise
+    # raw and never ready (modes5c: recovery=None raised
+    # AttributeError before the try; gap_tracker=None read
+    # ready with no sidecar ever written; a forged future
+    # now poisoned gap sidecars a year ahead).  Historical
+    # now stays legal — replay/tests drive it by design.
+    _wall = datetime.now(timezone.utc)
+    if now.year > 2100 or now > _wall + timedelta(days=14):
+        report.error = f"now unreadable/forged future: {now!r}"
+        report.ready_reason = ("startup clock forged/unreadable "
+                               "— not ready; next run retries")
+        return report
+    if recovery is None \
+            or not callable(getattr(recovery, "startup_check", None)) \
+            or gap_tracker is None \
+            or not callable(getattr(gap_tracker, "update", None)):
+        report.error = "recovery/gap_tracker unreadable"
+        report.ready_reason = ("startup collaborators unreadable "
+                               "— not ready; next run retries")
+        return report
+    monitor = getattr(recovery, "monitor", None)
     # The whole sequence runs inside one journal_transaction: init is a
     # read-modify-write transaction across the journal and the sidecars, and
     # the lock is what makes it atomic w.r.t. concurrent boots and ticks.
@@ -307,6 +327,17 @@ def initialize_engine(*, journal_path: str,
                 report.ready = False
                 report.ready_reason = (
                     f"startup_check HALT: {report.startup_reason}")
+                return report
+            if status_name not in ("NOMINAL", "WATCH", "DEGRADED", "OK"):
+                # Unknown status read ready (modes5c: None /
+                # "GARBAGE" / 123 all started the engine).
+                # Only the monitor's known non-HALT states may
+                # proceed; anything else is unproven.
+                report.ready = False
+                report.ready_reason = (
+                    f"startup_check status unreadable: "
+                    f"{status_name!r} — manual review required")
+                report.error = report.ready_reason
                 return report
 
             # Phase 1 — sidecar alignment.
@@ -429,9 +460,16 @@ def initialize_engine(*, journal_path: str,
                     tier1_fn=tier1_fn, tier2_fn=tier2_fn,
                     now=now)
             for gs, _status, rep in recovered:
+                _closed = getattr(rep, "trades_closed", None)
+                if not isinstance(_closed, (list, tuple)):
+                    # A string trades_closed list()ed into
+                    # characters and read recovered (modes5c).
+                    raise TypeError(
+                        f"recovered trades_closed unreadable: "
+                        f"{_closed!r}")
                 report.gaps_recovered.append(
                     (gs, _status.name if _status is not None else None,
-                     list(rep.trades_closed)))
+                     list(_closed)))
             _check_deadline("phase-3")
 
             if open_gap is not None:
@@ -440,7 +478,9 @@ def initialize_engine(*, journal_path: str,
             # Phase 4 — divergence gate.
             report.needs_review = _unresolved_divergences(journal_path)
             report.blocking_divergences = [
-                tid for tid, ev in report.needs_review.items() if ev == DIVERGENCE
+                tid for tid, ev in report.needs_review.items()
+                if isinstance(ev, str)
+                and ev.strip().lower() == DIVERGENCE
             ]
             if report.needs_review:
                 _alert(f"startup: {len(report.needs_review)} unresolved "

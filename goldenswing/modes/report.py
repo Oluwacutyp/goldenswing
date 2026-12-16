@@ -91,16 +91,40 @@ def _book_row(label: str, b: dict) -> str:
             f"{_fmt(_num(b, 'avg_hold', 0.0), '{:.1f}')} |")
 
 
-def _strict(obj):
+def _strict(obj, _seen=None):
     """Strict-JSON seam: non-finite floats become null, never bare
-    NaN/Infinity tokens that blank strict parsers."""
+    NaN/Infinity tokens that blank strict parsers.
+
+    Unknown types and unrenderable ints become null (unknown),
+    never a default=str repr dressed as a stat; a non-str key or
+    a circular structure is refused loudly — {1: "a", "1": "b"}
+    used to stringify-collide and silently drop a value, a set
+    crashed dumps, and 10**5000 crashed on the int digit limit."""
+    if obj is None or isinstance(obj, (bool, str)):
+        return obj
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {str(k): _strict(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_strict(v) for v in obj]
-    return obj
+    if isinstance(obj, int):
+        return obj if abs(obj) <= 10 ** 15 else None
+    if isinstance(obj, (dict, list, tuple)):
+        seen = set() if _seen is None else _seen
+        if id(obj) in seen:
+            raise ValueError("circular structure is not strict JSON")
+        seen.add(id(obj))
+        try:
+            if isinstance(obj, dict):
+                out = {}
+                for k, v in obj.items():
+                    if not isinstance(k, str):
+                        raise ValueError(  # noqa: TRY004 - refusal
+                            f"non-str JSON key {k!r} would collide "
+                            f"or fabricate on stringification")
+                    out[k] = _strict(v, seen)
+                return out
+            return [_strict(v, seen) for v in obj]
+        finally:
+            seen.discard(id(obj))
+    return None
 
 
 def _mode_section(r: ModeRun) -> list[str]:
@@ -110,12 +134,21 @@ def _mode_section(r: ModeRun) -> list[str]:
     peers = getattr(r, "peers_available", None)
     peers = peers if isinstance(peers, dict) else {}
     kinds = getattr(m, "allowed_kinds", None)
-    kinds_txt = (", ".join(sorted(_line(k, 64) for k in kinds))
-                 if isinstance(kinds, (set, frozenset, list, tuple))
-                 and kinds else "all")
+    if kinds is None:
+        kinds_txt = "all"
+    elif isinstance(kinds, str):
+        kinds_txt = _line(kinds, 64) or "unknown"
+    elif isinstance(kinds, (set, frozenset, list, tuple)):
+        # An empty kind set blocks EVERY kind — it rendered "all",
+        # the exact opposite of the filter that ran.
+        kinds_txt = (", ".join(sorted(_line(k, 64) for k in kinds
+                                      if isinstance(k, str)))
+                     or "none (every kind blocked)")
+    else:
+        kinds_txt = "unknown"
     cost = _num({"c": getattr(m, "cost_per_oz", None)}, "c", 0.0)
     horizon = _count(getattr(m, "horizon", None))
-    disp = _num({"d": getattr(m, "min_displacement", None)}, "d")
+    disp = _num({"d": getattr(m, "min_displacement", None)}, "d", 0.0)
     n_scan = _count(getattr(r, "n_scanned", None))
     n_filt = _count(getattr(r, "n_filtered", None))
     n_sim = _count(getattr(r, "n_simulated", None))
@@ -202,7 +235,7 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         f"continuation). Muting rule: avg R < 0 AND n ≥ "
         f"{_n(getattr(st.table, 'min_n', None)) if st.table else 30} "
         f"→ the playbook is capped at "
-        f"{_fmt(_num({'v': getattr(st.table, 'cap', None)}, 'v', 0.0, 100.0), '{:.0f}') if st.table else '59'} "
+        f"{_fmt(_num({'v': getattr(st.table, 'cap', None)}, 'v', 0.0, 100.0), '{:g}') if st.table else '59'} "
         f"in that phase.",
         "",
         "| Phase | " + " | ".join(
@@ -210,9 +243,12 @@ def _routing_section(st: RoutingStudy) -> list[str]:
         "|---|" + "---|" * len(PLAYBOOKS),
     ]
     cells = st.cells if isinstance(st.cells, dict) else {}
-    muted_set = getattr(st.table, "muted", None) if st.table else None
-    if not isinstance(muted_set, (set, frozenset, list, tuple)):
-        muted_set = ()
+    muted_raw = getattr(st.table, "muted", None) if st.table else None
+    muted_set = frozenset(
+        (k[0], k[1]) for k in muted_raw
+        if isinstance(k, (tuple, list)) and len(k) == 2) \
+        if isinstance(muted_raw, (set, frozenset, list, tuple)) \
+        else frozenset()
     for ph in PHASE_GROUPS:
         row = [f"| {_md(ph)}"]
         for pb in PLAYBOOKS:
@@ -226,8 +262,8 @@ def _routing_section(st: RoutingStudy) -> list[str]:
                 muted = (ph, pb) in muted_set
                 row.append(
                     f"{n} / "
-                    f"{_fmt(_num({'v': c.win_rate}, 'v', 0.0, 100.0), '{:.1f}')} / "
-                    f"{_fmt(_num({'v': c.avg_r}, 'v'), '{:+.3f}')}"
+                    f"{_fmt(_num({'v': getattr(c, 'win_rate', None)}, 'v', 0.0, 100.0), '{:.1f}')} / "
+                    f"{_fmt(_num({'v': getattr(c, 'avg_r', None)}, 'v'), '{:+.3f}')}"
                     + (" **MUTED**" if muted else ""))
         lines.append(" | ".join(row) + " |")
     lines += [
@@ -323,8 +359,12 @@ def _write_atomic(path: Path, text: str) -> None:
     symlink there redirected the report into its target.  Unique
     O_EXCL temp (mkstemp) in the parent, refuse a symlinked parent
     or result, re-check both before the replace."""
+    if not isinstance(text, str):
+        raise TypeError(f"report text must be str, got {type(text)}")
     path = Path(path)
     parent = path.parent
+    if path.is_dir():
+        raise ValueError(f"refusing to replace a directory: {path}")
     if parent.is_symlink() or path.is_symlink():
         raise ValueError(f"refusing to write through symlink: {path}")
     parent.mkdir(parents=True, exist_ok=True)
@@ -390,11 +430,16 @@ def main5(argv: list[str] | None = None) -> None:
             "on_shadow60": routing.on_shadow60,
         },
     }
-    results = REPO_ROOT / "data" / "modes_results.json"
-    _write_atomic(results, json.dumps(_strict(payload), indent=2,
-                                      default=str, allow_nan=False))
-
+    # Build and serialize EVERYTHING before writing anything: the
+    # results JSON used to land first, so a report-build failure
+    # left fresh numbers beside a stale MODES.md, reading as a
+    # completed run.  No default=str — a junk stat is null via
+    # _strict, never a repr dressed as a number.
     report = build_modes_report(swing, scalp, fast, routing)
+    results_text = json.dumps(_strict(payload), indent=2,
+                              allow_nan=False)
+    results = REPO_ROOT / "data" / "modes_results.json"
+    _write_atomic(results, results_text)
     out = REPO_ROOT / "MODES.md"
     _write_atomic(out, report)
     print(report)

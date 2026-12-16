@@ -276,10 +276,13 @@ class HealthMonitor:
             self._market_open = is_open
         elif isinstance(is_open, (int, float)):
             try:
-                finite = math.isfinite(float(is_open))
+                v = float(is_open)
             except (OverflowError, ValueError):
-                finite = False  # huge int: unknown, never a crash
-            self._market_open = bool(is_open) if finite else None
+                v = None  # huge int: unknown, never a crash
+            # Exactly 0/1 only: 2/-1/0.5 read "open" (modes5c)
+            # — a junk numeric is unknown, never a market state.
+            self._market_open = (bool(v) if v in (0.0, 1.0)
+                                 else None)
         else:
             self._market_open = None
         self._market_open_at = datetime.now(timezone.utc)

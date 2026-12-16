@@ -110,7 +110,9 @@ def _valid_task_user(value) -> str | None:
            or c in _USER_BAD for c in user):
         return None
     parts = user.split("\\")
-    if len(parts) > 2 or any(not part for part in parts):
+    if len(parts) > 2 or any(
+            not part or part in (".", "..")
+            or part != part.rstrip(".") for part in parts):
         return None
     return user
 
@@ -176,6 +178,37 @@ def _is_abs_text(text: str) -> bool:
 
 _DOT_PATHS = {".", "..", "./", "../", ".\\", "..\\"}
 
+_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(10)}
+    | {f"LPT{i}" for i in range(10)})
+
+
+def _path_junk(text: str) -> bool:
+    """A spelling Windows would reinterpret: control chars, an
+    ADS colon, a reserved device component, a trailing dot/space
+    component (stripped by the loader), a drive-relative C:foo
+    or root-relative \\foo (cwd/drive dependent).  Such a path
+    registered in a task is a ghost: it verifies string-perfect
+    and runs somewhere else, or nowhere."""
+    if not text or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        return True
+    if re.match(r"^[A-Za-z]:(?![\\/])", text):
+        return True
+    if text.startswith("\\") and not text.startswith("\\\\"):
+        return True
+    body = text[2:] if re.match(r"^[A-Za-z]:", text) else text
+    if ":" in body or any(c in text for c in '<>"|?*'):
+        return True
+    for comp in re.split(r"[\\/]+", text):
+        if comp in ("", ".", ".."):
+            continue
+        if comp != comp.rstrip(". "):
+            return True
+        if comp.split(".", 1)[0].upper() in _RESERVED_NAMES:
+            return True
+    return False
+
 
 def gs_spec(user: str | None = None,
             repo: Path | None = None) -> TaskSpec:
@@ -183,7 +216,8 @@ def gs_spec(user: str | None = None,
     # a task whose working dir depends on the supervisor's cwd
     # at register time: fall back to this checkout.
     text = _clean_path_text(repo)
-    if text and text not in _DOT_PATHS and _is_abs_text(text):
+    if text and text not in _DOT_PATHS and _is_abs_text(text) \
+            and not _path_junk(text):
         repo = Path(text)
     else:
         repo = repo_root()
@@ -206,7 +240,7 @@ def devon_dir() -> Path:
     # happened to start.  A relative override resolves absolute
     # NOW, for the same reason.
     text = _clean_path_text(os.environ.get("GS_DEVON_DIR", ""))
-    if not text or text in _DOT_PATHS:
+    if not text or text in _DOT_PATHS or _path_junk(text):
         return Path(r"C:\devon\nomorals-2.0")
     if _is_abs_text(text):
         return Path(text)
@@ -389,6 +423,37 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
             stderr=f"powershell unavailable: {exc}")
 
 
+def append_regular(path: Path, text: str) -> bool:
+    """Append to a REGULAR file only, never through a symlink
+    and never into a FIFO/device (opening one blocks the tick
+    forever; a symlink writes the journal into its target).
+    A missing file is created; anything else present is refused.
+    Returns False instead of raising."""
+    import stat as _stat
+
+    try:
+        path = Path(path)
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not _stat.S_ISREG(mode):
+            return False
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(path, flags, 0o644)
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            os.write(fd, text.encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def journal(journal_dir: Path, text: str) -> None:
     try:
         journal_dir = Path(journal_dir)
@@ -397,9 +462,8 @@ def journal(journal_dir: Path, text: str) -> None:
         # One decision, one line: embedded newlines in evidence
         # (cmdlines, stderr) must not forge journal entries.
         line = " ".join(str(text).splitlines())[:2000]
-        with open(journal_dir / "autostart.log", "a",
-                  encoding="utf-8") as fh:
-            fh.write(f"{stamp} {line}\n")
+        append_regular(journal_dir / "autostart.log",
+                       f"{stamp} {line}\n")
     except (OSError, TypeError, ValueError):
         pass  # journaling never blocks a start
 
@@ -433,8 +497,19 @@ def _ghost_reason(spec) -> str | None:
     before any PowerShell, present task or not."""
     if not isinstance(spec, TaskSpec):
         return f"unreadable spec {spec!r:.80}"
-    if not (isinstance(spec.name, str) and spec.name.strip()):
-        return "blank task name"
+    if not isinstance(spec.name, str) or not spec.name.strip() \
+            or spec.name != spec.name.strip() \
+            or spec.name != spec.name.rstrip(". ") \
+            or any(c in spec.name for c in '\\/:*?"<>|') \
+            or any(ord(c) < 32 or ord(c) == 127
+                   for c in spec.name) \
+            or spec.name.split(".", 1)[0].upper() \
+            in _RESERVED_NAMES:
+        # A separator in the name registers into a task
+        # subfolder (TaskPath is pinned to root, so the query
+        # never verifies it); padding/trailing dots are
+        # stripped by Windows into a different name.
+        return f"unreadable task name {spec.name!r:.80}"
     if not _valid_task_user(spec.user):
         return f"unreadable principal {spec.user!r:.80}"
     if not isinstance(spec.arguments, str) \
@@ -449,8 +524,18 @@ def _ghost_reason(spec) -> str | None:
     if args.startswith('"'):
         end = args.find('"', 1)
         script = args[1:end] if end > 0 else ""
+        rest = args[end + 1:].split() if end > 0 else []
     else:
-        script = args.split()[0].strip('"\'') if args else ""
+        parts = args.split()
+        script = parts[0].strip('"\'') if parts else ""
+        rest = parts[1:]
+    # Exactly the watchdog shape: "<script> --gs|--devon".  A
+    # --help / missing / extra token verifies string-perfect
+    # after register and then never starts anything.
+    if rest not in (["--gs"], ["--devon"]):
+        return f"unreadable arguments {spec.arguments!r:.80}"
+    if re.split(r"[\\/]", script)[-1] != "autostart_watchdog.py":
+        return f"arguments script is not the watchdog: {script}"
     for label, path, want_dir in (
             ("python", python, False),
             ("working_dir", working_dir, True),
@@ -458,6 +543,12 @@ def _ghost_reason(spec) -> str | None:
              False)):
         if path is None:
             return f"{label} missing from arguments"
+        # Relative paths resolve against the registering
+        # process's cwd now and the task's cwd at boot: a
+        # relative python/working/script that exists here is a
+        # ghost there.
+        if not _is_abs_text(str(path)) or _path_junk(str(path)):
+            return f"{label} {path} is not a clean absolute path"
         try:
             ok = path.is_dir() if want_dir else \
                 path.is_file() and path.stat().st_size > 0
@@ -542,6 +633,8 @@ OPT_OUT_VALUES = ("0", "false", "no", "off", "disabled",
 
 def opted_out(env: dict | None = None) -> bool:
     env = os.environ if env is None else env
+    if not hasattr(env, "get"):
+        return True  # unreadable env: fail closed, do not install
     return str(env.get("GS_AUTOSTART_SELF_INSTALL", "")
                ).strip().lower() in OPT_OUT_VALUES
 
@@ -558,7 +651,7 @@ def self_install(journal_dir: Path, *, runner=run_ps,
     out that only governs unattended self-install.  Devon is
     skipped (journaled) when its directory is not on this box.
     """
-    if not force and opted_out(env):
+    if force is not True and opted_out(env):
         return {"GoldenSwing": "opted-out", "Devon": "opted-out"}
     results = {"GoldenSwing": ensure_installed(
         gs_spec(), journal_dir, runner=runner, platform=platform)}

@@ -132,7 +132,8 @@ def status() -> int:
         current = lib._clean_line(res.stdout or "")
         if current == lib.expected_action_line(spec):
             print(f"{spec.name}: present, conforming")
-        elif spec.name == "Devon" and current == "MISSING":
+        elif spec.name == "Devon" and current == "MISSING" \
+                and not lib.devon_dir().is_dir():
             print("Devon: absent (not on this box) — ok")
         else:
             print(f"{spec.name}: drifted/missing: "

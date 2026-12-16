@@ -54,9 +54,17 @@ class ModeConfig:
         # into the scalp simulator in the runner.
         for name in ("name", "interval", "period"):
             v = getattr(self, name)
-            if not isinstance(v, str) or not v:
+            # Padded tokens are refused, never stripped into a
+            # different mode: interval=" 1h " used to miss the
+            # runner's == "1h" swing branch and silently run the
+            # intraday path; a newline name injects report lines.
+            if not isinstance(v, str) or not v.strip() \
+                    or v != v.strip() \
+                    or any(not ch.isprintable() for ch in v) \
+                    or (name != "name"
+                        and any(ch.isspace() for ch in v)):
                 raise ValueError(f"ModeConfig.{name} must be a "
-                                 f"non-empty str, got {v!r}")
+                                 f"non-empty unpadded str, got {v!r}")
         if self.exit_style not in ("swing_v2", "nearest_pool"):
             raise ValueError(f"ModeConfig.exit_style unknown: "
                              f"{self.exit_style!r}")
@@ -70,12 +78,27 @@ class ModeConfig:
         if isinstance(kinds, str):
             kinds = frozenset({kinds})
         elif kinds is not None:
+            # Junk entries are refused, never silently dropped:
+            # [123, "continuation"] used to reshape into a clean
+            # filter, b"continuation" into block-everything, and a
+            # dict into its keys.  An empty set blocks every kind
+            # while reading as a configured mode — degenerate.
+            if isinstance(kinds, (bytes, bytearray, dict)) \
+                    or not isinstance(kinds, (set, frozenset, list,
+                                              tuple)):
+                raise ValueError(  # noqa: TRY004 - refusal shape
+                    "ModeConfig.allowed_kinds must be "
+                                 "None, a kind, or a collection of kinds")
             try:
-                kinds = frozenset(k for k in kinds
-                                  if isinstance(k, str))
+                kinds = frozenset(kinds)
             except TypeError:
-                raise ValueError("ModeConfig.allowed_kinds must be "
-                                 "None, a kind, or an iterable of kinds")
+                raise ValueError("ModeConfig.allowed_kinds entries "
+                                 "must be kind names")
+        if kinds is not None and (not kinds or any(
+                not isinstance(k, str) or not k or k != k.strip()
+                for k in kinds)):
+            raise ValueError("ModeConfig.allowed_kinds entries must "
+                             f"be non-empty kind names, got {kinds!r}")
         object.__setattr__(self, "allowed_kinds", kinds)
         if isinstance(self.horizon, bool) \
                 or not isinstance(self.horizon, int) or self.horizon < 1:
@@ -87,14 +110,27 @@ class ModeConfig:
                                  ("cost_per_oz", 0.0, False)):
             v = getattr(self, name)
             # threshold <= 0 trades every scanned signal: refused.
+            # A huge int (10**400) is degenerate too — math.isfinite
+            # raised OverflowError on it instead of refusing.
+            try:
+                finite = math.isfinite(v)
+            except (OverflowError, TypeError):
+                finite = False
             if isinstance(v, bool) or not isinstance(v, (int, float)) \
-                    or not math.isfinite(v) \
+                    or not finite \
                     or (v <= lo if strict else v < lo):
                 raise ValueError(f"ModeConfig.{name} degenerate: {v!r}")
 
     def detector_config(self, route_table: object = None) -> DetectorConfig:
         """The one detector every mode shares (Combo A + Phase-2
         flags), optionally carrying a Phase-5 route table."""
+        if route_table is not None and not callable(
+                getattr(route_table, "cap_for", None)):
+            # A junk route table used to ride into the detector and
+            # crash (or worse, be ignored) at cap time, far from
+            # the seam that accepted it.
+            raise ValueError("route_table must be None or carry a "
+                             f"callable cap_for, got {route_table!r}")
         return DetectorConfig(
             emit_floor=35.0, golden_threshold=self.threshold,
             feature_families=COMBO_A, route_table=route_table,

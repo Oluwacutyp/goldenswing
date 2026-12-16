@@ -115,10 +115,38 @@ def gs_supervisor_pid(journal_dir: Path) -> int | None:
     return rec["pid"] if rec else None
 
 
+def _read_regular_capped(path, cap: int = 65536) -> str | None:
+    """A regular file's text, capped: None when missing, a
+    symlink/FIFO/device/dir (read_text on a FIFO blocks the
+    tick forever; a symlink reads its target as identity
+    evidence), or oversized.  Never raises."""
+    import stat as _stat
+
+    try:
+        if not _stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            data = os.read(fd, cap + 1)
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError):
+        return None
+    if len(data) > cap:
+        return None
+    return data.decode("utf-8-sig", errors="replace")
+
+
 def gs_pid_record(journal_dir: Path) -> dict | None:
     try:
-        text = (Path(journal_dir) / "mt5_SUPERVISOR").read_text(
-            encoding="utf-8")
+        text = _read_regular_capped(
+            Path(journal_dir) / "mt5_SUPERVISOR")
+        if text is None:
+            return None
         rec = json.loads(text)
         pid = rec.get("pid") if isinstance(rec, dict) else None
     except (OSError, ValueError, TypeError, AttributeError):
@@ -151,14 +179,62 @@ _PYTHON_EXE = re.compile(
     r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?)?(?:\.exe)?")
 
 
-def _is_python_exe(token: str) -> bool:
+def _base(token: str) -> str:
+    """Path basename as Windows resolves it: trailing dots/
+    spaces stripped, an ADS suffix (run_mt5.py:hidden executes
+    the stream) dropped, case-folded."""
     base = _norm(token).rsplit("/", 1)[-1]
-    return bool(_PYTHON_EXE.fullmatch(base))
+    return base.split(":", 1)[0].rstrip(". ")
+
+
+def _is_python_exe(token: str) -> bool:
+    return bool(_PYTHON_EXE.fullmatch(_base(token)))
+
+
+def _interp_script_index(tokens) -> int | None:
+    """Index of the script token a python interpreter executes,
+    or None for -m/-c/--help/junk flags.  Short-option clusters
+    (-uX utf8, -WX utf8), --check-hash-based-pycs[=...] and the
+    py launcher selectors (-3.12-64, -64) are real start shapes:
+    missing one read a live supervisor as dead and the watchdog
+    started a duplicate beside it."""
+    exe = _base(tokens[0])
+    i = 1
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            return i + 1 if i + 1 < len(tokens) else None
+        if not token.startswith("-") or token == "-":
+            return i
+        if exe in ("py", "py.exe") and re.fullmatch(
+                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
+            i += 1
+            continue
+        if token.startswith("--check-hash-based-pycs"):
+            i += 1 if "=" in token else 2
+            continue
+        if token in ("-h", "--help", "-V", "--version"):
+            return None
+        cluster = token[1:]
+        if not cluster or cluster.startswith("-"):
+            return None
+        consumed_next = False
+        for j, ch in enumerate(cluster):
+            if ch in "mc":
+                return None
+            if ch in "XW":
+                consumed_next = j == len(cluster) - 1
+                break
+            if ch not in "bBdEIOPqsRuvxi":
+                return None
+        i += 2 if consumed_next else 1
+    return None
 
 
 def _executed_script(cmdline) -> tuple[str, list[str]] | None:
     """(script token, args) when a python interpreter EXECUTES a
-    script: interpreter is the first token, script is its first
+    script (or the script itself is executed directly):
+    interpreter is the first token, script is its first
     non-option argument.  ``python -m pytest run_mt5.py``, an
     editor with run_mt5.py open, ``python editor.py run_mt5.py``
     and ``echo python run_mt5.py`` execute something else — a
@@ -167,27 +243,14 @@ def _executed_script(cmdline) -> tuple[str, list[str]] | None:
     if not isinstance(cmdline, str):
         return None
     tokens = _cmdline_tokens(cmdline)
-    if not tokens or not _is_python_exe(tokens[0]):
+    if not tokens:
         return None
-    i = 1
-    while i < len(tokens) and tokens[i].startswith("-") \
-            and tokens[i] != "-":
-        opt = tokens[i].lower()
-        if opt == "--":
-            i += 1
-            break
-        if opt in ("-m", "-c", "-h", "--help", "-v", "--version"):
-            return None
-        if opt in ("-x", "-w", "--check-hash-based-pycs"):
-            i += 2
-            continue
-        if re.fullmatch(r"-[ubesiopq]+", opt) \
-                or re.fullmatch(r"-\d+(?:\.\d+)?", opt) \
-                or opt.startswith(("-x", "-w")):
-            i += 1
-            continue
+    if _base(tokens[0]) == "run_mt5.py":
+        return tokens[0], tokens[1:]
+    if not _is_python_exe(tokens[0]):
         return None
-    if i >= len(tokens):
+    i = _interp_script_index(tokens)
+    if i is None or i >= len(tokens):
         return None
     return tokens[i], tokens[i + 1:]
 
@@ -201,7 +264,7 @@ def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
     if got is None:
         return None
     script, args = got
-    if _norm(script).rsplit("/", 1)[-1] != "run_mt5.py":
+    if _base(script) != "run_mt5.py":
         return None
     for arg in args:
         low = arg.lower()
@@ -211,8 +274,42 @@ def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
     return script, args
 
 
-_GS_RELATIVE_OK = {"run_mt5.py", "./run_mt5.py",
-                   "scripts/run_mt5.py", "./scripts/run_mt5.py"}
+_GS_RELATIVE_OK = {"run_mt5.py", "scripts/run_mt5.py"}
+
+
+def _canon_path(value) -> str:
+    """Lexically canonical path for copy comparison: extended
+    \\\\?\\ / \\\\.\\ prefixes dropped, '.' dropped, '..'
+    folded, trailing dots/spaces and ADS suffixes stripped per
+    component, case-folded.  Without this, the same checkout
+    spelled \\\\?\\C:\\gs\\... or C:\\gs\\scripts\\..\\scripts
+    read as a foreign copy and the watchdog started a duplicate
+    beside the live supervisor."""
+    text = _norm(str(value))
+    for prefix in ("//?/unc/", "//./unc/"):
+        if text.startswith(prefix):
+            text = "//" + text[len(prefix):]
+            break
+    else:
+        for prefix in ("//?/", "//./"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+    unc = text.startswith("//")
+    parts: list[str] = []
+    for comp in text.split("/"):
+        if comp not in (".", "..") \
+                and not re.fullmatch(r"[a-z]:", comp):
+            comp = comp.split(":", 1)[0].rstrip(". ")
+        if comp in ("", "."):
+            continue
+        if comp == "..":
+            if parts and not re.fullmatch(r"[a-z]:", parts[-1]):
+                parts.pop()
+            continue
+        parts.append(comp)
+    joined = "/".join(parts)
+    return ("//" + joined) if unc else joined
 
 
 def is_gs_cmdline(cmdline: str) -> bool:
@@ -225,7 +322,7 @@ def is_gs_cmdline(cmdline: str) -> bool:
     # Relative spellings are this copy only in the shapes a
     # manual start from the repo root produces; ../other/... or
     # other/run_mt5.py is a foreign checkout, not alive for us.
-    return script in _GS_RELATIVE_OK
+    return _canon_path(script) in _GS_RELATIVE_OK
 
 
 def is_devon_cmdline(cmdline: str) -> bool:
@@ -236,31 +333,51 @@ def is_devon_cmdline(cmdline: str) -> bool:
         return False
     if any(t.lower() in ("--help", "-h") for t in tokens[1:]):
         return False
-    if _norm(tokens[0]).rsplit("/", 1)[-1] == "nomorals.exe":
+    if _base(tokens[0]) == "nomorals.exe":
         return True
     if not _is_python_exe(tokens[0]):
         return False
+    # -m may ride a cluster (python -um nomorals); other flags
+    # follow the same interpreter grammar as the GS matcher.
+    exe = _base(tokens[0])
     i = 1
-    while i < len(tokens) and tokens[i].startswith("-") \
-            and tokens[i] != "-":
-        opt = tokens[i].lower()
-        if opt == "-m":
-            return i + 1 < len(tokens) \
-                and tokens[i + 1].lower() == "nomorals"
-        if opt in ("-c", "-h", "--help", "-v", "--version"):
-            return False
-        if opt in ("-x", "-w", "--check-hash-based-pycs"):
-            i += 2
-            continue
-        if re.fullmatch(r"-[ubesiopq]+", opt) \
-                or re.fullmatch(r"-\d+(?:\.\d+)?", opt) \
-                or opt.startswith(("-x", "-w")):
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            i += 1
+            break
+        if not token.startswith("-") or token == "-":
+            break
+        if exe in ("py", "py.exe") and re.fullmatch(
+                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)", token):
             i += 1
             continue
-        return False
+        if token.startswith("--check-hash-based-pycs"):
+            i += 1 if "=" in token else 2
+            continue
+        if token in ("-h", "--help", "-V", "--version"):
+            return False
+        cluster = token[1:]
+        if not cluster or cluster.startswith("-"):
+            return False
+        consumed_next = False
+        for j, ch in enumerate(cluster):
+            if ch == "m":
+                rest = cluster[j + 1:]
+                module = rest or (tokens[i + 1]
+                                  if i + 1 < len(tokens) else "")
+                return module.lower() == "nomorals"
+            if ch == "c":
+                return False
+            if ch in "XW":
+                consumed_next = j == len(cluster) - 1
+                break
+            if ch not in "bBdEIOPqsRuvxi":
+                return False
+        i += 2 if consumed_next else 1
     if i >= len(tokens):
         return False
-    return _norm(tokens[i]).endswith("nomorals/__main__.py")
+    return _canon_path(tokens[i]).endswith("nomorals/__main__.py")
 
 
 def scan_processes(runner=lib.run_ps,
@@ -383,8 +500,9 @@ def _gs_foreign_copy(cmdline: str, repo: Path) -> bool:
         return False
     script = _norm(got[0])
     if re.match(r"^[a-z]:/", script) or script.startswith("/"):
-        return script != _norm(str(repo / "scripts" / "run_mt5.py"))
-    return script not in _GS_RELATIVE_OK
+        return _canon_path(script) != _canon_path(
+            str(repo / "scripts" / "run_mt5.py"))
+    return _canon_path(script) not in _GS_RELATIVE_OK
 
 
 def _clean_procs(procs) -> list[dict] | None:
@@ -588,7 +706,10 @@ def tick_lock(journal_dir: Path, name: str):
     finally:
         os.close(fd)
         with contextlib.suppress(OSError):
-            if lock.read_text(encoding="utf-8") == token:
+            # Capped regular-file read: a lock swapped for a
+            # symlink/FIFO during the tick must neither block
+            # the release nor delete through the link.
+            if _read_regular_capped(lock) == token:
                 lock.unlink()
 
 
@@ -619,7 +740,10 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
 
 def _load_starts(state: Path) -> list[float]:
     try:
-        raw = json.loads(state.read_text(encoding="utf-8"))
+        text = _read_regular_capped(state)
+        if text is None:
+            return []
+        raw = json.loads(text)
         if not isinstance(raw, list):
             return []
         return [float(t) for t in raw
@@ -648,9 +772,17 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
                  and not isinstance(t, bool)
                  and math.isfinite(t)][-20:]
         state.parent.mkdir(parents=True, exist_ok=True)
+        # Unique O_EXCL tmp: a pre-planted symlink at the old
+        # predictable tmp name was written through into its
+        # target, then replaced onto the state path as a link.
         tmp = state.with_name(
-            f"{state.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(clean), encoding="utf-8")
+            f"{state.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o644)
+        try:
+            os.write(fd, json.dumps(clean).encode("utf-8"))
+        finally:
+            os.close(fd)
         for attempt in range(12):
             try:
                 os.replace(tmp, state)
@@ -680,8 +812,26 @@ def spawn_detached(argv: list[str], cwd: Path,
             | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
+    log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as fh:
+    import stat as _stat
+
+    try:
+        mode = os.lstat(log_path).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not _stat.S_ISREG(mode):
+        # Symlink/FIFO/device log: writing through it corrupts
+        # its target or blocks the tick forever.
+        raise ValueError(f"spawn log is not a regular file: "
+                         f"{log_path}")
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0), 0o644)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError(
+                f"spawn log is not a regular file: {log_path}")
         kwargs["stdout"] = fh
         kwargs["stderr"] = subprocess.STDOUT
         return subprocess.Popen(argv, **kwargs).pid
@@ -701,6 +851,10 @@ def check_and_start(name: str, alive, argv: list[str],
     name = name.strip() if isinstance(name, str) \
         and name.strip() else "System"
     evidence = " ".join(str(evidence).splitlines())
+    if isinstance(journal_dir, str) and journal_dir.strip():
+        journal_dir = Path(journal_dir)
+    if not isinstance(journal_dir, Path):
+        return "unknown"  # unreadable journal dir: never start
     with tick_lock(journal_dir, name) as held:
         if not held:
             lib.journal(journal_dir,
@@ -757,11 +911,16 @@ def check_and_start(name: str, alive, argv: list[str],
             return "stopped"
         if isinstance(now, bool) \
                 or not isinstance(now, (int, float)) \
-                or not math.isfinite(now) or now <= 0:
+                or not math.isfinite(now) or now <= 0 \
+                or now > time.time() + 300:
+            # A far-future now recorded into the starts file is
+            # filtered by backoff forever: the crash-loop record
+            # poisons itself and every tick hammers.
             now = time.time()
         safe = re.sub(r"[^a-z0-9_-]+", "_", name.lower()) or "tick"
         state = journal_dir / f"autostart_{safe}_starts.json"
-        starts = _load_starts(state)
+        starts = [t for t in _load_starts(state)
+                  if t <= now + 300]
         wait = backoff_wait_s(starts, now)
         if wait > 0:
             lib.journal(journal_dir,
@@ -804,7 +963,8 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"[evidence: {evidence}]")
             return "spawn-failed"
         if isinstance(pid, bool) or not isinstance(pid, int) \
-                or pid <= 0:
+                or pid <= 0 or pid == os.getpid() \
+                or pid >= 2 ** 31:
             # A spawner returning None started nothing; reading
             # it as "started (pid None)" hid a dead system.
             lib.journal(journal_dir,

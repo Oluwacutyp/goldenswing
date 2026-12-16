@@ -517,8 +517,7 @@ def _enable_faulthandler(journal_dir: Path) -> None:
     with contextlib.suppress(Exception):  # best-effort, never raises
         import faulthandler
 
-        fh = open(journal_dir / "mt5_FAULT.log", "a",  # noqa: SIM115
-                  encoding="utf-8")
+        fh = _open_append_regular(journal_dir / "mt5_FAULT.log")
         faulthandler.enable(file=fh)
         globals()["_FAULT_LOG_HANDLE"] = fh
 
@@ -548,6 +547,30 @@ def _enable_faulthandler(journal_dir: Path) -> None:
 # (2026-12-07 19:17 MST).  The supervisor went back to the plain
 # start; the clear is the only duplicate mechanism.
 # ---------------------------------------------------------------
+
+
+def _open_append_regular(path):
+    """Append-mode handle to a REGULAR file only: a symlink log
+    writes through into its target, a FIFO log blocks the
+    supervisor forever.  Raises OSError/ValueError on either;
+    a missing file is created."""
+    import stat as _stat
+
+    path = Path(path)
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not _stat.S_ISREG(mode):
+        raise ValueError(f"log is not a regular file: {path}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0), 0o644)
+    fh = os.fdopen(fd, "a", encoding="utf-8")
+    if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+        fh.close()
+        raise ValueError(f"log is not a regular file: {path}")
+    return fh
 
 
 def _default_spawn(argv, env=None, log_path=None):
@@ -582,7 +605,7 @@ def _default_spawn(argv, env=None, log_path=None):
     # The child inherits its own handle to the log file, so the
     # parent's copy can close once Popen returns (the with exits
     # after the child is created).
-    with open(log_path, "a", encoding="utf-8") as fh:
+    with _open_append_regular(log_path) as fh:
         kwargs["stdout"] = fh
         kwargs["stderr"] = subprocess.STDOUT
         return subprocess.Popen(argv, env=env, **kwargs)
@@ -875,8 +898,8 @@ def _append_supervisor_log(journal_dir: Path, text: str) -> None:
     with contextlib.suppress(OSError, TypeError, ValueError):
         stamp = datetime.now(timezone.utc).isoformat()
         line = " ".join(str(text).splitlines())[:2000]
-        with open(Path(journal_dir) / "mt5_SUPERVISOR.log", "a",
-                  encoding="utf-8") as fh:
+        with _open_append_regular(
+                Path(journal_dir) / "mt5_SUPERVISOR.log") as fh:
             fh.write(f"{stamp} {line}\n")
 
 
@@ -988,6 +1011,11 @@ def _read_heartbeat_phase(journal_dir: Path, expected_pid=None,
             return None
         if beat > time.time() + 5.0:
             return None
+    if expected_pid is not None and (
+            isinstance(expected_pid, bool)
+            or not isinstance(expected_pid, int)
+            or expected_pid <= 0):
+        return None  # a claimed-but-junk pid proves nothing
     if isinstance(expected_pid, int) \
             and not isinstance(expected_pid, bool) \
             and expected_pid > 0:
@@ -1053,14 +1081,20 @@ def _marker_pid_binding_ok(text: str, expected_pid) -> bool:
     (pid=<twin>) must not stop THIS child, and a binding that
     cannot be checked (expected pid unknown) is not honored
     either.  Unbound markers keep the lifetime rule alone."""
-    bindings = re.findall(r"(?<![A-Za-z0-9_])pid=([0-9]{1,10})",
-                          text or "")
+    # Case/spacing spellings (PID=999, pid = 999) and junk
+    # values (pid=999x, pid=-1) are bindings too: ignoring one
+    # honored a twin's marker as this child's deliberate stop.
+    bindings = re.findall(
+        r"(?<![A-Za-z0-9_])pid\s*=\s*([^\s]+)",
+        text or "", flags=re.IGNORECASE)
     if not bindings:
         return True
     if isinstance(expected_pid, bool) \
             or not isinstance(expected_pid, int):
         return False
-    return all(int(b) == expected_pid for b in bindings)
+    return all(re.fullmatch(r"[0-9]{1,10}", b)
+               and int(b) == expected_pid and int(b) > 0
+               for b in bindings)
 
 
 def _deliberate_stop_reason(journal_dir: Path,
@@ -1130,9 +1164,24 @@ def _supervisor_give_up(journal_dir: Path, named: str,
             f"{_SUPERVISOR_GIVE_UP_RAPID} consecutive rapid "
             f"engine deaths: {named}")
     print(f"MT5 supervisor: {text}", flush=True)
-    with contextlib.suppress(OSError):
-        (journal_dir / "mt5_DEATH").write_text(
-            f"{stamp} {text}\n", encoding="utf-8")
+    with contextlib.suppress(OSError, ValueError):
+        import stat as _stat
+
+        death = Path(journal_dir) / "mt5_DEATH"
+        try:
+            mode = os.lstat(death).st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is None or _stat.S_ISREG(mode):
+            fd = os.open(death, os.O_WRONLY | os.O_CREAT
+                         | os.O_TRUNC
+                         | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0), 0o644)
+            try:
+                if _stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.write(fd, f"{stamp} {text}\n".encode())
+            finally:
+                os.close(fd)
     with contextlib.suppress(Exception):  # never raises
         alert_fn(text)
     return 1
@@ -2176,7 +2225,7 @@ def _basename(token: str) -> str:
     # Windows strips trailing dots/spaces from a path component:
     # run_mt5.py. and "run_mt5.py " ARE run_mt5.py to the loader.
     return token.replace("\\", "/").rsplit("/", 1)[-1] \
-        .rstrip(". ").lower()
+        .split(":", 1)[0].rstrip(". ").lower()
 
 
 def _executed_script(cmdline) -> tuple[str, int] | None:
@@ -2259,9 +2308,24 @@ def _canonical_script_path(value) -> str:
     case-folded (Windows paths compare case-insensitively —
     C:\\GS\\RUN_MT5.PY is this copy)."""
     text = str(value).replace("\\", "/")
+    # Extended-length / device prefixes (\\?\C:\..., \\.\C:\...)
+    # name the same file: without dropping them the same copy
+    # read as foreign and was never cleared (duplicate trader).
+    for prefix in ("//?/unc/", "//./unc/"):
+        if text.lower().startswith(prefix):
+            text = "//" + text[len(prefix):]
+            break
+    else:
+        for prefix in ("//?/", "//./"):
+            if text.lower().startswith(prefix):
+                text = text[len(prefix):]
+                break
     unc = text.startswith("//")
     parts: list[str] = []
     for comp in text.split("/"):
+        if comp not in (".", "..") \
+                and not re.fullmatch(r"[A-Za-z]:", comp):
+            comp = comp.split(":", 1)[0]  # ADS stream suffix
         comp = comp.rstrip(". ") if comp not in (".", "..") else comp
         if comp in ("", "."):
             continue
@@ -2417,7 +2481,7 @@ def _append_journal_record(journal_file: Path, record: dict) -> None:
     with contextlib.suppress(OSError, TypeError, ValueError):
         stamp = datetime.now(timezone.utc).isoformat()
         payload = {"ts": stamp, **record}
-        with open(journal_file, "a", encoding="utf-8") as fh:
+        with _open_append_regular(journal_file) as fh:
             fh.write(json.dumps(payload) + "\n")
 
 
@@ -3240,6 +3304,14 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
     # named, not just its HEAD (2026-12-07 round 3: the box ran
     # stale code after a ship and the screenshot could not say
     # which code it was on).
+    if not isinstance(argv, (list, tuple)) or not all(
+            isinstance(a, str) for a in argv):
+        # A bare string argv iterated into per-character child
+        # arguments; junk argv is a loud refusal, never a spawn.
+        print(f"MT5 supervisor: unreadable argv {argv!r:.80} — "
+              f"not starting", flush=True)
+        return 1
+    argv = list(argv)
     print(f"MT5 supervisor: code version: {_engine_code_version()} "
           f"— {Path(__file__).resolve()}", flush=True)
     # The supervisor's OWN alerts (give-up, live twin) read
@@ -3380,8 +3452,8 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             # the RDP session, so RDP going down killed the
             # engine and the supervisor with it).
             engine_log = journal_dir / "mt5_engine.log"
-            with contextlib.suppress(OSError), open(
-                    engine_log, "a", encoding="utf-8") as fh:
+            with contextlib.suppress(OSError, ValueError), \
+                    _open_append_regular(engine_log) as fh:
                 fh.write(
                     f"\n--- engine attempt {attempt} "
                     f"(code version: {_ver}) ---\n")
@@ -3450,9 +3522,21 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 # fail toward give-up, never an infinite
                 # crash loop at minimum backoff.
                 lived = 0.0
+            # A child handle claiming our own pid (or a junk
+            # pid) proves nothing: its heartbeat phase and any
+            # pid-bound marker are another process's evidence.
+            _child_pid = getattr(proc, "pid", None)
+            if _child_pid is not None and (
+                    isinstance(_child_pid, bool)
+                    or not isinstance(_child_pid, int)
+                    or _child_pid <= 0 or _child_pid >= 2 ** 31
+                    or _child_pid == os.getpid()):
+                # Claimed-but-unprovable: -1 refuses phase/marker
+                # binding; a missing pid stays best-effort None.
+                _child_pid = -1
             phase = _read_heartbeat_phase(
                 journal_dir,
-                expected_pid=getattr(proc, "pid", None),
+                expected_pid=_child_pid,
                 since_wall_ts=child_start)
             named = _describe_returncode(rc)
             if phase:
@@ -3476,10 +3560,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                 _snapshot_process_table(
                     journal_dir, journal_file, run=proc_run,
                     attempt=attempt, death=named,
-                    child_pid=getattr(proc, "pid", None))
+                    child_pid=_child_pid if _child_pid and _child_pid > 0 else None)
             stop_reason = _deliberate_stop_reason(
                 journal_dir, child_start,
-                expected_pid=getattr(proc, "pid", None))
+                expected_pid=_child_pid)
             if stop_reason is not None:
                 print(f"MT5 supervisor: deliberate stop "
                       f"({stop_reason}) — not restarting",
@@ -3741,6 +3825,9 @@ def main(argv: list[str] | None = None) -> int:
     The owner runs the same command as always."""
     if argv is None:
         argv = sys.argv[1:]
+    if not isinstance(argv, (list, tuple)) or not all(
+            isinstance(a, str) for a in argv):
+        raise SystemExit(2)
     argv = list(argv)
     # Fate flag ONLY as the first argv token (the spawn shape):
     # --engine-child later, after --, or as a flag value is
@@ -3772,9 +3859,16 @@ def main(argv: list[str] | None = None) -> int:
         env = {**os.environ, "GS_MT5_DETACHED": "1",
                "PYTHONUTF8": "1",
                "PYTHONIOENCODING": "utf-8:replace"}
-        _default_spawn(
-            [sys.executable, str(Path(__file__).resolve()), *argv],
-            env=env, log_path=console_log)
+        try:
+            _default_spawn(
+                [sys.executable,
+                 str(Path(__file__).resolve()), *argv],
+                env=env, log_path=console_log)
+        except (OSError, ValueError) as exc:
+            print(f"MT5 supervisor: detach spawn FAILED "
+                  f"({type(exc).__name__}: {exc}) — no supervisor "
+                  f"was started", flush=True)
+            return 1
         print("MT5 supervisor: detached — running outside the "
               "RDP console; console output now in "
               f"{console_log}", flush=True)
