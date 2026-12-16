@@ -254,7 +254,9 @@ def test_measure_outcome_causality_and_target_side():
 
 
 def test_summarize_family_forged_rows():
-    good = {"mfe_r": 2.0, "mae_r": 0.5, "realized_r": 1.0,
+    good = {"playbook": "p", "signal_index": 1, "entry_index": 2,
+            "exit_index": 3, "exit_reason": "target", "risk": 1.25,
+            "mfe_r": 2.0, "mae_r": 0.5, "realized_r": 1.0,
             "potential_r": 2.0, "tp1_reached": True,
             "tp2_reached": False}
     forged = [
@@ -366,8 +368,9 @@ def test_hierarchy_report_never_prints_nan():
               "gate_counts": {"passed": 1}, "gate_block_rate": {},
               "by_entry_clock": {"M15": z, "M30": z},
               "by_direction": {"long": z, "short": z}}
-    text = mh.format_report(result)
-    assert "nan" not in text.lower()
+    # bt6: a forged/NaN report is a named refusal, never printed.
+    with pytest.raises(ValueError):
+        mh.format_report(result)
 
 
 # ---------------------------------------------------------- walkforward

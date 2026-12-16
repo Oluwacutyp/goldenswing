@@ -103,6 +103,15 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
         raise ValueError(
             f"make_folds: initial_train must be a count, "
             f"got {initial_train!r}")
+    if int(initial_train) <= h:
+        # The first test block would have no purged training
+        # rows (train is t < start - horizon): it was silently
+        # skipped and absorbed into later training, renumbering
+        # folds as if OOS coverage started where asked (bt6b).
+        raise ValueError(
+            f"make_folds: initial_train={initial_train!r} does "
+            f"not cover the purge horizon={horizon!r} — the "
+            "first test block would have no training rows")
     known = np.asarray(label_known)
     if known.shape != (int(n),):
         raise ValueError(

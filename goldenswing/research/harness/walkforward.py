@@ -168,11 +168,16 @@ class WalkForwardEngine:
 
     @staticmethod
     def _check_fraction(value) -> float:
+        # The stated pass fraction is a floor, not a suggestion
+        # (bt6b): tightening is legal, loosening below it —
+        # by constructor or by mutating the attribute — would
+        # let a minority of passing folds carry the verdict.
         v = finite_number(value)
-        if v is None or not 0.0 < v <= 1.0:
+        if v is None or not MIN_PASS_FRACTION <= v <= 1.0:
             raise ValueError(
-                f"min_pass_fraction must be finite in (0, 1], got "
-                f"{value!r}")
+                f"min_pass_fraction must be finite in "
+                f"[{MIN_PASS_FRACTION}, 1], got {value!r} — the "
+                "stated floor may be tightened, never loosened")
         return v
 
     def validate(self, samples: list[TradeSample], playbook: str,
@@ -283,14 +288,20 @@ class OOSGate:
         # NaN thresholds made every comparison False, so the
         # gate passed losers.  Exact finite only.
         floor, cap = finite_number(min_oos), finite_number(max_deg)
-        if floor is None:
+        # Stated floors/caps may be tightened, never loosened
+        # (bt6b): a negative economic floor or a degradation
+        # cap of 99 waved losing OOS tails through a gate whose
+        # whole purpose is refusing them — including via a
+        # mutated attribute, rechecked here at use.
+        if floor is None or floor < MIN_ECONOMIC_OOS_EXPECTANCY_R:
             raise ValueError(
-                f"min_oos_expectancy_r must be finite exact, got "
-                f"{min_oos!r}")
-        if cap is None or cap < 0:
+                f"min_oos_expectancy_r must be finite and >= "
+                f"the economic floor "
+                f"{MIN_ECONOMIC_OOS_EXPECTANCY_R}R, got {min_oos!r}")
+        if cap is None or not 0 <= cap <= MAX_OOS_DEGRADATION:
             raise ValueError(
-                f"max_degradation must be finite and >= 0, got "
-                f"{max_deg!r}")
+                f"max_degradation must be finite in "
+                f"[0, {MAX_OOS_DEGRADATION}], got {max_deg!r}")
         return floor, cap
 
     def evaluate(self, samples: list[TradeSample], playbook: str,

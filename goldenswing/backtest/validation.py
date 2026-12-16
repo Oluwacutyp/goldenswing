@@ -291,10 +291,15 @@ def _suite_tables(s: SuiteResult) -> list[str]:
         "Sharpe | Book avg R | Shadow @≥60 avg R | Book@50 return |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
+    # The config set is exact (bt6b): a missing config is
+    # subset omission and an extra config is a result the
+    # report silently drops — both refuse, in tables and JSON.
+    if set(s.results) != {name for name, _ in CONFIGS}:
+        raise ValueError(
+            f"suite {s.label!r} results must carry exactly the "
+            f"declared configs {[n for n, _ in CONFIGS]}, got "
+            f"{sorted(s.results)}")
     for name, _ in CONFIGS:
-        if name not in (s.results or {}):
-            raise ValueError(f"suite {s.label!r} is missing config "
-                             f"{name!r}")
         r = s.results[name]
         b = r.book60
         if not isinstance(b, dict) or not isinstance(
@@ -356,7 +361,11 @@ def suite_to_json(s: SuiteResult) -> dict:
     if not isinstance(s, SuiteResult) \
             or not isinstance(s.results, dict) or any(
                 not isinstance(r, ValResult)
-                for r in s.results.values()):
+                for r in s.results.values()) \
+            or set(s.results) != {name for name, _ in CONFIGS}:
+        # Exact config set (bt6b): JSON that omits a combo (or
+        # carries an undeclared extra) is subset omission
+        # dressed as a measured suite.
         raise ValueError("suite result is not a measured suite")
     return _jsonable({
         "label": s.label, "instrument": s.instrument, "bars": s.bars,

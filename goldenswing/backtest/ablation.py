@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -69,14 +70,23 @@ def window_key(df) -> tuple:
 
 
 def window_ok(window) -> bool:
-    """A well-formed window identity (see :func:`window_key`).
-    Absent/malformed windows are unmeasured — the legacy bypass
-    let a result with no window at all verdict against any book."""
-    return (isinstance(window, tuple) and len(window) in (3, 4)
-            and isinstance(window[0], str)
-            and isinstance(window[1], str)
+    """A well-formed window identity (see :func:`window_key`):
+    exactly (start, end, bars, sha256 price digest) with a real
+    start<end clock.  Absent/malformed windows are unmeasured —
+    the legacy 3-tuple (clock+bars, no digest) compared across
+    instruments sharing a clock, and an empty/junk digest or a
+    bars count below the book counts verdicts on unknown data."""
+    if not (isinstance(window, tuple) and len(window) == 4
+            and type(window[0]) is str and type(window[1]) is str
             and _int_ok(window[2]) is not None and window[2] > 0
-            and (len(window) == 3 or isinstance(window[3], str)))
+            and type(window[3]) is str
+            and re.fullmatch(r"[0-9a-f]{64}", window[3])):
+        return False
+    try:
+        start, end = pd.Timestamp(window[0]), pd.Timestamp(window[1])
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return not (pd.isna(start) or pd.isna(end)) and start < end
 
 
 PEER_NAMES = ("silver", "dollar")
@@ -108,14 +118,36 @@ def _peer_frame_ok(frame) -> bool:
     return bool(np.isfinite(vals).all() and (vals > 0).all())
 
 
-def peers_available(peers) -> dict:
+def _peer_usable(frame, df) -> bool:
+    """>100 sound bars that actually overlap the measured frame
+    on a comparable clock: a peer tape from 2030, a 30-day-spaced
+    tape dressed as the H1 peer, or a tz-naive tape against a
+    tz-aware frame carries no RS information for this window —
+    available was a lie that made RS rows read as measured."""
+    if frame is None or not _peer_frame_ok(frame) or len(frame) <= 100:
+        return False
+    diffs = frame.index.to_series().diff().dropna()
+    if len(diffs) and diffs.median() > pd.Timedelta(days=2):
+        return False            # not an intraday/daily peer tape
+    if df is None or not isinstance(df, pd.DataFrame) or not len(df) \
+            or not isinstance(df.index, pd.DatetimeIndex):
+        return True
+    if str(frame.index.tz) != str(df.index.tz):
+        return False
+    overlap = frame.index[(frame.index >= df.index[0])
+                          & (frame.index <= df.index[-1])]
+    return len(overlap) > 100
+
+
+def peers_available(peers, df=None) -> dict:
     """{silver, dollar} -> usable peer frame present (>100 sound
-    bars).  Always both keys: an absent peer reads UNAVAILABLE in
-    reports, never silently omitted."""
-    peers = peers if isinstance(peers, dict) else {}
-    return {name: bool(_peer_frame_ok(peers.get(name))
-                       and peers.get(name) is not None
-                       and len(peers[name]) > 100)
+    bars overlapping ``df`` when given).  Always both keys: an
+    absent peer reads UNAVAILABLE in reports, never silently
+    omitted.  The mapping is snapshotted plain first: a lying
+    dict subclass whose get() invents frames crashed / forged
+    availability."""
+    peers = dict(peers) if isinstance(peers, dict) else {}
+    return {name: bool(_peer_usable(peers.get(name), df))
             for name in PEER_NAMES}
 
 
@@ -154,7 +186,7 @@ def check_families(families, *, allow_none: bool = True):
                          f"got {type(families).__name__}")
     fams = list(families)
     if not fams or len(set(fams)) != len(fams) or any(
-            not isinstance(f, str) or f not in FAMILIES for f in fams):
+            type(f) is not str or f not in FAMILIES for f in fams):
         raise ValueError(f"unknown/duplicate feature families: {fams!r}")
     return frozenset(fams)
 
@@ -165,8 +197,11 @@ def check_peers(peers) -> None:
     or an unknown peer name is a named refusal."""
     if peers is None:
         return
-    if not isinstance(peers, dict) or any(
-            k not in PEER_NAMES for k in peers):
+    if not isinstance(peers, dict):
+        raise ValueError("peers must map silver/dollar to frames")  # noqa: TRY004
+    peers = dict(peers)     # plain snapshot: lying get/keys cannot
+                            # change the mapping mid-check
+    if any(k not in PEER_NAMES for k in peers):
         raise ValueError("peers must map silver/dollar to frames")
     for name, frame in peers.items():
         if frame is not None and not _peer_frame_ok(frame):
@@ -193,8 +228,12 @@ def check_states(df, states, families=None) -> None:
         if id(state) in seen:
             raise ValueError("states must align 1:1 with df bars")
         seen.add(id(state))
+        stamp = getattr(state, "timestamp", None)
+        atr = _fin(getattr(state, "atr", None))
         if _int_ok(getattr(state, "index", None)) != i \
-                or getattr(state, "timestamp", None) != df.index[i]:
+                or not isinstance(stamp, pd.Timestamp) \
+                or stamp != df.index[i] \
+                or atr is None or atr < 0:
             raise ValueError(
                 "states were not read from this frame (identity)")
         if closes is not None:
@@ -260,6 +299,11 @@ def book_consistent(book, count_key: str = "trades") -> bool:
     if "max_dd_pct" in book and (dd is None or not 0.0 <= dd <= 100.0):
         return False
     sharpe = _fin(book.get("sharpe")) if "sharpe" in book else None
+    if "sharpe" in book and sharpe is None:
+        return False        # NaN/inf sharpe is forged, not absent
+    hold = _fin(book.get("avg_hold")) if "avg_hold" in book else None
+    if "avg_hold" in book and (hold is None or hold < 0):
+        return False
     if sharpe is not None and avg is not None and (
             (avg > 0 and sharpe < 0) or (avg < 0 and sharpe > 0)
             or (avg == 0 and sharpe != 0)):
@@ -377,6 +421,7 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
     if len(df) < 60:
         raise ValueError("ablation frame too short to measure")
     check_peers(peers)
+    peers = dict(peers) if isinstance(peers, dict) else peers
     check_families(families, allow_none=False)
     families = tuple(families)
 
@@ -392,7 +437,7 @@ def run_ablation(df: pd.DataFrame, peers: dict | None = None,
     all_res = _run_config(df, featured_states, years,
                           frozenset(families), "ALL families")
 
-    peers_avail = peers_available(peers)
+    peers_avail = peers_available(peers, df)
     return AblationResult(
         bars=len(df), start=str(df.index[0]), end=str(df.index[-1]),
         years=years, peers_available=peers_avail, base=base,
@@ -427,6 +472,8 @@ def verdict_for(base: ConfigResult, res: ConfigResult) -> str:
             return "UNMEASURED"
         if not (result_counts_ok(base) and result_counts_ok(res)):
             return "UNMEASURED"
+        if max(base.n_signals, res.n_signals) > wa[2]:
+            return "UNMEASURED"  # more signals than bars in window
         if not (book_consistent(books[0])
                 and book_consistent(books[1])
                 and book_consistent(books[2], "n")
@@ -462,6 +509,11 @@ def check_anchor(res, return_pct: float, pf: float,
     """An anchor row must reproduce its documented numbers or the
     whole comparison is invalid — a drifted anchor (-50% / 3
     trades) used to print under a "must reproduce" heading."""
+    if _fin(return_pct) is None or return_pct < -100.0 \
+            or _fin(pf) is None or pf < 0 \
+            or _int_ok(trades) is None or trades <= 0:
+        raise ValueError("anchor expectation itself is forged "
+                         "(NaN params passed every comparison)")
     book = getattr(res, "book60", None)
     if not isinstance(book, dict) \
             or _int_ok(book.get("trades")) != trades \
@@ -503,6 +555,8 @@ def check_report_row(res) -> None:
 
 
 def _row(label: str, base: ConfigResult, res: ConfigResult) -> str:
+    if type(label) is not str or "|" in label or "\n" in label:
+        raise ValueError("report row label would forge table rows")
     check_report_row(base)
     check_report_row(res)
     b, r = res.book60, res.book50
@@ -539,6 +593,21 @@ def build_features_report(r: AblationResult) -> str:
         raise ValueError("ablation report needs base + every family "
                          "+ all-features results")
     check_peers_available(r.peers_available)
+    rows = [base, r.all_features, *r.families.values()]
+    if len({id(x) for x in rows}) != len(rows):
+        raise ValueError("ablation rows are the same result object "
+                         "respelled as every config")
+    if not window_ok(getattr(base, "window", None)) \
+            or any(getattr(x, "window", None) != base.window
+                   for x in rows) \
+            or r.bars != base.window[2] or r.start != base.window[0] \
+            or r.end != base.window[1]:
+        raise ValueError("ablation header does not match the window "
+                         "the configs ran on")
+    span_years = (pd.Timestamp(r.end) - pd.Timestamp(r.start)) \
+        .total_seconds() / (365.25 * 86400)
+    if abs(r.years - span_years) > max(0.05, 0.1 * span_years):
+        raise ValueError("ablation years do not match its window")
     check_anchor(base, 18.17, 1.16)
     lines = [
         "# GoldenSwing — Feature Layer (Phase 3)",

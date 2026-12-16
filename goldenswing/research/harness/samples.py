@@ -133,8 +133,11 @@ class ExecutionAssumptions:
 def validate_assumptions(assumptions) -> None:
     """Exact-type check, re-run at use so a mutated/forged
     bundle (inf/bool/str friction) never prices a run."""
-    if not isinstance(assumptions, ExecutionAssumptions):
-        raise ValueError(  # noqa: TRY004 - domain validation
+    # Exact type: a subclass can override friction_usd /
+    # with_perturbation to lie about the friction it charges
+    # while its fields read clean (bt6b).
+    if type(assumptions) is not ExecutionAssumptions:
+        raise ValueError(
             f"assumptions must be ExecutionAssumptions, got "
             f"{type(assumptions).__name__}")
     for name in ("spread_usd", "slippage_usd"):
@@ -226,8 +229,10 @@ def validate_trade_sample(sample) -> None:
     can still be mutated via object.__setattr__).  A negative/
     NaN/inf per-trade spread fabricated r_net; direction
     True/1.0 and NaT/string timestamps are corrupt reads."""
-    if not isinstance(sample, TradeSample):
-        raise ValueError(  # noqa: TRY004 - domain validation
+    # Exact type: a subclass can override r_net/friction_usd
+    # to report a net the fields never earned (bt6b).
+    if type(sample) is not TradeSample:
+        raise ValueError(
             f"expected TradeSample, got {type(sample).__name__}")
     if not isinstance(sample.sample_id, str) \
             or not sample.sample_id.strip() \
@@ -307,6 +312,18 @@ def validate_samples(samples) -> list:
         raise ValueError(
             "duplicate sample_id in population — the same "
             "observation must not appear twice (train/OOS leak)")
+    # A respelled id is the same duplicate (bt6b): "s19",
+    # " S19 " and "s19 " are one observation wearing three
+    # ids — exact-string dedupe let it double-count and
+    # straddle a split.  (Identical fields under genuinely
+    # distinct ids are distinct same-bar setups, bt4b.)
+    normalized = [" ".join(s.sample_id.split()).casefold()
+                  for s in out]
+    if len(set(normalized)) != len(normalized):
+        raise ValueError(
+            "duplicate sample_id in population under a "
+            "respelled id — the same observation must not "
+            "appear twice (train/OOS leak)")
     # Mixed naive/aware timestamps crash sorting with TypeError
     # and, worse, compare on different clocks if coerced.
     if out and len({_tz_aware(s.decision_ts) for s in out}) > 1:

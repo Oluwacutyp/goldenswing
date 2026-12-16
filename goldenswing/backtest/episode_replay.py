@@ -83,6 +83,43 @@ _TS_RE = re.compile(
     r"(Z|[+-]\d{2}:?\d{2})?$")
 
 
+def _plain_str(value) -> str | None:
+    return str.__str__(value) if isinstance(value, str) else None
+
+
+def _plain_dict(value) -> dict | None:
+    """Underlying dict storage, plain-str keys; respelled
+    duplicate keys are ambiguous and absent (bt6a)."""
+    if not isinstance(value, dict):
+        return None
+    out: dict = {}
+    for k, v in dict.items(value):
+        pk = _plain_str(k) if isinstance(k, str) else k
+        try:
+            if pk in out:
+                return None
+        except TypeError:
+            return None
+        out[pk] = v
+    return out
+
+
+def _plain_items(value) -> list | None:
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    return None
+
+
+def _canon(value) -> str:
+    """Canonical JSON identity for exact-duplicate detection."""
+    try:
+        return json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
 def _ts(value) -> pd.Timestamp:
     """Strict stamp: Timestamp/datetime/full ISO datetime string
     only.  Epoch numbers, bools, None/NaT, junk and RELATIVE
@@ -94,9 +131,10 @@ def _ts(value) -> pd.Timestamp:
         t = value
     elif isinstance(value, datetime):
         t = pd.Timestamp(value)
-    elif isinstance(value, str) and _TS_RE.match(value.strip()):
+    elif isinstance(value, str) and _TS_RE.match(
+            _plain_str(value).strip()):
         try:
-            t = pd.Timestamp(value.strip())
+            t = pd.Timestamp(_plain_str(value).strip())
         except (ValueError, TypeError, OverflowError) as exc:
             raise ValueError(f"unreadable timestamp {value!r}") from exc
     else:
@@ -107,10 +145,19 @@ def _ts(value) -> pd.Timestamp:
 
 
 def _num(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, float, np.integer, np.floating)):
+    if isinstance(value, (bool, np.bool_)):
         return None
-    v = float(value)
+    try:
+        if isinstance(value, int):
+            v = float(int.__int__(value))
+        elif isinstance(value, float):
+            v = float.__float__(value)
+        elif isinstance(value, (np.integer, np.floating)):
+            v = float(value.item())
+        else:
+            return None
+    except (OverflowError, ValueError):
+        return None
     return v if math.isfinite(v) else None
 
 
@@ -142,15 +189,16 @@ class Tape:
     """
 
     def __init__(self, records: list[dict]):
-        if not isinstance(records, (list, tuple)):
-            raise ValueError(  # noqa: TRY004 - named refusal contract
-                "tape records must be a list of dicts")
+        items = _plain_items(records)
+        if items is None:
+            raise ValueError("tape records must be a list of dicts")
         copied = []
-        for r in records:
-            if not isinstance(r, dict) or "available_ts" not in r:
+        for r in items:
+            plain = _plain_dict(r)
+            if plain is None or "available_ts" not in plain:
                 raise ValueError("tape record lacks available_ts")
-            _ts(r["available_ts"])  # strict: NaT/epoch/junk refused
-            copied.append(copy.deepcopy(r))
+            _ts(plain["available_ts"])  # strict: NaT/epoch/junk
+            copied.append(copy.deepcopy(plain))
         # Deep copies both ways: caller mutation after construction
         # (or of a view) must not rewrite the tape's history.
         self._records = sorted(
@@ -162,21 +210,33 @@ class Tape:
                 if _ts(r["available_ts"]) <= clock]
 
     def require(self, record: dict, at) -> dict:
-        if not isinstance(record, dict) \
-                or "available_ts" not in record:
+        plain = _plain_dict(record)
+        if plain is None or "available_ts" not in plain:
             raise ValueError("record lacks available_ts")
-        if _ts(record["available_ts"]) > _ts(at):
+        if _ts(plain["available_ts"]) > _ts(at):
             raise HindsightError(
-                f"record available {_ts(record['available_ts'])} "
+                f"record available {_ts(plain['available_ts'])} "
                 f"consumed at {_ts(at)}")
-        return copy.deepcopy(record)
+        return copy.deepcopy(plain)
 
 
 def load_episode(name: str) -> dict:
-    if not isinstance(name, str) or name not in _FILES:
+    if type(name) is not str or name not in _FILES:
         raise ValueError(f"unknown episode {name!r}")
     path = EPISODES_DIR / _FILES[name]
-    ep = json.loads(path.read_text(encoding="utf-8-sig"))
+
+    def _no_dup_keys(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(
+                    f"episode {name!r} fixture has duplicate "
+                    f"key {k!r} (respelled duplicate)")
+            out[k] = v
+        return out
+
+    ep = json.loads(path.read_text(encoding="utf-8-sig"),
+                    object_pairs_hook=_no_dup_keys)
     if not isinstance(ep, dict):
         raise ValueError(  # noqa: TRY004 - named refusal contract
             f"episode {name!r} fixture is not an object")
@@ -200,41 +260,53 @@ def forecast_records(ep: dict) -> list[dict]:
     True), an unparseable generated_at, or availability before
     the input cutoff (bar close) used to pass as journal fact."""
     out = []
-    if not isinstance(ep, dict):
+    ep = _plain_dict(ep)
+    if ep is None:
         return out
-    raw = ep.get("forecasts")
-    if not isinstance(raw, (list, tuple)):
+    raw = _plain_items(ep.get("forecasts"))
+    if raw is None:
         return out
-    for f in raw:
-        if not isinstance(f, dict):
+    seen: set = set()
+    for f0 in raw:
+        f = _plain_dict(f0)
+        if f is None:
             continue
         cadence = f.get("cadence")
         close = _pos_num(f.get("close"))
         horizons = f.get("horizons")
         alert = f.get("alert_fired", False)
-        if not isinstance(cadence, str) or not cadence \
-                or close is None or not isinstance(horizons, dict) \
+        cadence = _plain_str(cadence)
+        horizons = _plain_dict(horizons)
+        if cadence not in ("H1", "D1") \
+                or close is None or horizons is None \
                 or not isinstance(alert, bool) \
                 or not isinstance(f.get("generated_at"), str):
             continue
         clean_horizons = {}
         bad = False
-        for key, val in horizons.items():
-            # horizon keys are hour counts; ranks are percentiles
-            if not isinstance(val, dict) \
-                    or not str(key).isdigit() or int(key) < 1:
+        for key, val0 in horizons.items():
+            # horizon keys are canonical hour counts ("024" is a
+            # respelled duplicate of "24"); ranks are percentiles
+            val = _plain_dict(val0)
+            pkey = _plain_str(key) if isinstance(key, str) else None
+            if val is None or pkey is None \
+                    or not pkey.isascii() or not pkey.isdigit() \
+                    or str(int(pkey)) != pkey \
+                    or not 1 <= int(pkey) <= 10000 \
+                    or pkey in clean_horizons:
                 bad = True
                 break
             entry = {}
             for k2, v2 in val.items():
                 num = _num(v2)
-                if num is None or not 0.0 <= num <= 100.0:
+                if _plain_str(k2) not in ("up", "dn") \
+                        or num is None or not 0.0 <= num <= 100.0:
                     bad = True
                     break
-                entry[k2] = num
+                entry[_plain_str(k2)] = num
             if bad:
                 break
-            clean_horizons[str(key)] = entry
+            clean_horizons[pkey] = entry
         if bad or _num((clean_horizons.get("24") or {}).get("up")) is None:
             continue
         try:
@@ -249,11 +321,16 @@ def forecast_records(ep: dict) -> list[dict]:
         # is equally impossible.
         if avail < bar + pd.Timedelta(hours=1) or generated > avail:
             continue
+        identity = (cadence, bar.isoformat(), avail.isoformat(),
+                    _canon(clean_horizons), close, alert)
+        if identity in seen:
+            continue  # exact duplicate journal fact counts once
+        seen.add(identity)
         out.append({
             "cadence": cadence,
             "forecast_bar_ts": bar.isoformat(),
             "forecast_input_cutoff_ts": (bar + pd.Timedelta(hours=1)).isoformat(),
-            "forecast_generated_ts": f["generated_at"],
+            "forecast_generated_ts": _plain_str(f["generated_at"]),
             "forecast_available_ts": avail.isoformat(),
             "close": close,
             "horizons": clean_horizons,
@@ -268,7 +345,8 @@ def forecast_leg(ep: dict) -> tuple[list[dict], dict]:
     rally."""
     rows: list[dict] = []
     facts: dict = {"forecasts": forecast_records(ep)}
-    if not isinstance(ep, dict):
+    ep = _plain_dict(ep)
+    if ep is None:
         return rows, facts
     try:
         win_start = _ts((ep.get("window") or {}).get("start"))
@@ -370,20 +448,27 @@ def thesis_leg(ep: dict) -> tuple[list[dict], dict]:
     keeper = ThesisKeeper(ThesisConfig())
     events: list[dict] = []
     gates: list[dict] = []
-    if not isinstance(ep, dict):
+    ep = _plain_dict(ep)
+    if ep is None:
         return rows, {"events": events, "gates": gates,
                       "status": keeper.status(), "live_events": []}
     ep_name = ep.get("name") if isinstance(ep.get("name"), str) else "?"
 
     def _clean_cycles():
-        raw = ep.get("thesis_cycles")
+        raw = _plain_items(ep.get("thesis_cycles"))
         out = []
-        if not isinstance(raw, (list, tuple)):
+        if raw is None:
             return out
-        for cyc in raw:
-            if not isinstance(cyc, dict) \
-                    or not isinstance(cyc.get("assessment"), dict):
+        seen = set()
+        for cyc0 in raw:
+            cyc = _plain_dict(cyc0)
+            if cyc is None \
+                    or _plain_dict(cyc.get("assessment")) is None:
                 continue
+            identity = _canon(cyc)
+            if identity in seen:
+                continue  # exact duplicate cycle replays once
+            seen.add(identity)
             try:
                 ts = _ts(cyc.get("record_ts"))
             except ValueError:
@@ -395,17 +480,24 @@ def thesis_leg(ep: dict) -> tuple[list[dict], dict]:
         return sorted(out, key=lambda x: x[0])
 
     def _clean_probes():
-        raw = ep.get("gate_probes")
+        raw = _plain_items(ep.get("gate_probes"))
         out = []
-        if not isinstance(raw, (list, tuple)):
+        if raw is None:
             return out
-        for probe in raw:
-            if not isinstance(probe, dict) \
-                    or not isinstance(probe.get("playbook"), str) \
+        seen = set()
+        for probe0 in raw:
+            probe = _plain_dict(probe0)
+            if probe is None \
+                    or not _plain_str(probe.get("playbook")) \
                     or isinstance(probe.get("direction"), bool) \
+                    or type(probe.get("direction")) is not int \
                     or probe.get("direction") not in (1, -1) \
                     or _pos_num(probe.get("entry")) is None:
                 continue
+            identity = _canon(probe)
+            if identity in seen:
+                continue
+            seen.add(identity)
             try:
                 ts = _ts(probe.get("ts"))
             except ValueError:
@@ -494,30 +586,97 @@ class _ReplayExecutor:
 
     def place_order(self, request):
         from goldenswing.execution.executor import OrderResult, Position
+        # A recording executor that fills junk and lies about
+        # close/modify fabricates replay dispositions (bt6a).
+        direction = getattr(request, "direction", None)
+        volume = _pos_num(getattr(request, "volume", None))
+        price = _pos_num(getattr(request, "entry_ref", None)) \
+            or _pos_num(getattr(request, "order_price", None))
+        sl = _pos_num(getattr(request, "stop_loss", None))
+        tp = _pos_num(getattr(request, "take_profit", None))
+        symbol = _plain_str(getattr(request, "symbol", None))
+        if isinstance(direction, bool) or direction not in (1, -1) \
+                or volume is None or price is None or not symbol \
+                or (sl is not None
+                    and (sl - price) * direction >= 0) \
+                or (tp is not None
+                    and (tp - price) * direction <= 0):
+            return OrderResult(
+                False, message="replay executor refused junk order",
+                reason_code="replay.junk_order")
+        direction = int(direction)
         self._ticket += 1
         self.orders.append({"ticket": self._ticket,
                             "alert_id": request.alert_id})
         self._positions.append(Position(
-            ticket=self._ticket, symbol=request.symbol,
-            direction=request.direction, volume=request.volume,
-            entry_price=request.entry_ref or request.order_price,
-            sl=request.stop_loss, tp=request.take_profit,
+            ticket=self._ticket, symbol=symbol,
+            direction=direction, volume=volume,
+            entry_price=price, sl=sl, tp=tp,
             magic=request.magic, alert_id=request.alert_id))
         return OrderResult(True, ticket=self._ticket,
-                           price=request.entry_ref or request.order_price,
-                           volume=request.volume)
+                           price=price, volume=volume)
+
+    def _find(self, ticket):
+        for pos in self._positions:
+            if pos.ticket == ticket:
+                return pos
+        return None
 
     def modify_sl(self, ticket, sl, tp=None):
         from goldenswing.execution.executor import OrderResult
+        pos = self._find(ticket)
+        sl_f = _pos_num(sl)
+        if pos is None or sl_f is None or (
+                sl_f - pos.entry_price) * pos.direction >= 0:
+            return OrderResult(
+                False, ticket=ticket,
+                message="replay modify refused",
+                reason_code="replay.modify_refused")
+        pos.sl = sl_f
+        if tp is not None:
+            tp_f = _pos_num(tp)
+            if tp_f is None or (tp_f - pos.entry_price) \
+                    * pos.direction <= 0:
+                return OrderResult(
+                    False, ticket=ticket,
+                    message="replay modify refused",
+                    reason_code="replay.modify_refused")
+            pos.tp = tp_f
         return OrderResult(True, ticket=ticket)
 
     def cancel_pending(self, ticket):
         from goldenswing.execution.executor import OrderResult
+        pos = self._find(ticket)
+        if pos is None:
+            return OrderResult(
+                False, ticket=ticket,
+                message="replay cancel: unknown ticket",
+                reason_code="replay.unknown_ticket")
+        self._positions.remove(pos)
         return OrderResult(True, ticket=ticket)
 
     def close_position(self, ticket, volume=None):
         from goldenswing.execution.executor import OrderResult
-        return OrderResult(True, ticket=ticket)
+        pos = self._find(ticket)
+        if pos is None:
+            return OrderResult(
+                False, ticket=ticket,
+                message="replay close: unknown ticket",
+                reason_code="replay.unknown_ticket")
+        if volume is not None:
+            vol = _pos_num(volume)
+            if vol is None or vol > pos.volume + 1e-12:
+                return OrderResult(
+                    False, ticket=ticket,
+                    message="replay close volume refused",
+                    reason_code="replay.close_volume")
+            if vol < pos.volume - 1e-12:
+                pos.volume = pos.volume - vol
+                return OrderResult(True, ticket=ticket,
+                                   volume=vol)
+        self._positions.remove(pos)
+        return OrderResult(True, ticket=ticket,
+                           volume=pos.volume)
 
 
 class _ReplayPB:
@@ -554,10 +713,19 @@ def _replay_runner(workdir: Path):
 
 
 def _count(value, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(
-            value, (int, np.integer)) or int(value) < 1:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(  # noqa: TRY004 - named refusal contract
+            f"{label} must be a positive int")
+    if isinstance(value, int):
+        n = int.__int__(value)
+    elif isinstance(value, np.integer):
+        n = int(value.item())
+    else:
+        raise ValueError(  # noqa: TRY004 - named refusal contract
+            f"{label} must be a positive int")
+    if not 1 <= n <= 100000:
         raise ValueError(f"{label} must be a positive int")
-    return int(value)
+    return n
 
 
 def _flat_frame(anchor: float, last_bar_ts: str, final_close: float,
@@ -601,25 +769,30 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
     from goldenswing.execution import setup_lifecycle as slc
 
     rows: list[dict] = []
-    if not isinstance(ep, dict):
+    ep = _plain_dict(ep)
+    if ep is None:
         return rows, {"finals": {}, "orders_placed": 0}
     runner = _replay_runner(workdir)
     store = runner._setup_store
     def _readable_cand(c):
-        if not isinstance(c, dict) \
-                or not isinstance(c.get("playbook"), str) \
-                or not isinstance(c.get("candidate"), dict):
+        c = _plain_dict(c)
+        if c is None or not _plain_str(c.get("playbook")) \
+                or _plain_dict(c.get("candidate")) is None:
             return False
-        cand = c["candidate"]
+        cand = _plain_dict(c["candidate"])
         entry = _pos_num(cand.get("entry"))
         stop = _pos_num(cand.get("stop"))
         targets = cand.get("targets")
-        if isinstance(cand.get("direction"), bool) \
+        score = _num(cand.get("score"))
+        target_items = _plain_items(targets)
+        if type(cand.get("direction")) is not int \
                 or cand.get("direction") not in (1, -1) \
                 or entry is None or stop is None \
-                or _num(cand.get("score")) is None \
-                or not isinstance(targets, (list, tuple)) \
-                or any(_pos_num(t) is None for t in targets) \
+                or score is None or not 0.0 <= score <= 101.0 \
+                or target_items is None \
+                or any(_pos_num(t) is None for t in target_items) \
+                or any((_pos_num(t) - entry) * cand["direction"]
+                       <= 0 for t in target_items) \
                 or (cand["direction"] == 1 and not stop < entry) \
                 or (cand["direction"] == -1 and not stop > entry):
             return False
@@ -633,7 +806,8 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
         return eval_ts >= last_bar + pd.Timedelta(hours=1)
 
     def _readable_fact(f):
-        if not isinstance(f, dict) or _pos_num(f.get("close")) is None:
+        f = _plain_dict(f)
+        if f is None or _pos_num(f.get("close")) is None:
             return False
         try:
             _ts(f.get("ts"))
@@ -641,19 +815,37 @@ def handoff_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
             return False
         return True
 
-    raw_cands = ep.get("scan_candidates")
-    cands = sorted(
-        [c for c in raw_cands if _readable_cand(c)]
-        if isinstance(raw_cands, (list, tuple)) else [],
-        key=lambda c: _ts(c["eval_ts"]))
-    raw_tape = ep.get("price_tape")
+    raw_cands = _plain_items(ep.get("scan_candidates")) or []
+    cand_seen: set = set()
+    cands = []
+    for c0 in raw_cands:
+        c = _plain_dict(c0)
+        if c is None or not _readable_cand(c):
+            continue
+        c["candidate"] = _plain_dict(c["candidate"])
+        identity = _canon(c)
+        if identity in cand_seen:
+            continue  # exact duplicate candidate registers once
+        cand_seen.add(identity)
+        cands.append(c)
+    cands.sort(key=lambda c: _ts(c["eval_ts"]))
+    raw_tape = _plain_items(ep.get("price_tape")) or []
+    fact_by_ts: dict = {}
+    conflict_ts: set = set()
+    for f0 in raw_tape:
+        f = _plain_dict(f0)
+        if f is None or not _readable_fact(f):
+            continue
+        key = _ts(f["ts"]).isoformat()
+        if key in fact_by_ts and _pos_num(
+                fact_by_ts[key]["close"]) != _pos_num(f["close"]):
+            conflict_ts.add(key)  # conflicting closes: ambiguous
+        else:
+            fact_by_ts.setdefault(key, f)
     tape_facts = sorted(
-        [f for f in raw_tape if _readable_fact(f)]
-        if isinstance(raw_tape, (list, tuple)) else [],
+        [f for k, f in fact_by_ts.items() if k not in conflict_ts],
         key=lambda f: _ts(f["ts"]))
-    live = ep.get("live_setup")
-    if not isinstance(live, dict):
-        live = {}
+    live = _plain_dict(ep.get("live_setup")) or {}
     finals: dict[str, dict] = {}
     seen_stages: dict[str, str] = {}
 
@@ -800,14 +992,42 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
 
     rows: list[dict] = []
     exhibits: list[dict] = []
-    if not isinstance(ep, dict):
+    ep = _plain_dict(ep)
+    if ep is None:
         return rows, {"exhibits": exhibits, "census": {},
                       "geometry_blocked_by_direction": {},
                       "geometry_blocked_total": None}
-    raw_exhibits = ep.get("hot_scalp_exhibits")
-    for i, ex in enumerate(
-            raw_exhibits if isinstance(raw_exhibits, (list, tuple))
-            else []):
+    raw_exhibits = _plain_items(ep.get("hot_scalp_exhibits")) or []
+    seen_ids: set = set()
+    for i, ex0 in enumerate(raw_exhibits):
+        ex = _plain_dict(ex0)
+        if ex is None or _plain_dict(ex.get("setup")) is None \
+                or _plain_dict(ex.get("frames")) is None \
+                or not _plain_str(ex.get("id")) \
+                or not _plain_str(ex.get("setup_id")) \
+                or _plain_str(ex.get("id")) in seen_ids:
+            continue  # junk/duplicate exhibit is absent, not a crash
+        seen_ids.add(_plain_str(ex.get("id")))
+        ex["setup"] = _plain_dict(ex["setup"])
+        ex["frames"] = _plain_dict(ex["frames"])
+        try:
+            _ts(ex.get("creation_end"))
+            if _plain_items(ex.get("creation_highs")) is None \
+                    or _plain_items(ex.get("touch_highs")) is None:
+                continue
+        except ValueError:
+            continue
+        _setup = ex["setup"]
+        _frames = ex["frames"]
+        if type(_setup.get("direction")) is not int \
+                or _setup.get("direction") not in (1, -1) \
+                or _pos_num(_setup.get("zone_low")) is None \
+                or _pos_num(_setup.get("zone_high")) is None \
+                or not _plain_str(_setup.get("symbol")) \
+                or _plain_dict(_frames.get("M1")) is None \
+                or _plain_dict(_frames.get("M15")) is None \
+                or "M5_end" not in _frames:
+            continue
         setup = copy.deepcopy(ex["setup"])
         creation = _m5_frame(ex["creation_highs"], ex["creation_end"])
         setup["target_hierarchy"] = _target_hierarchy(
@@ -828,10 +1048,18 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
                               hi=ex["frames"]["M15"]["hi"])}
         events: list[dict] = []
         # ticks replay in tape order, never list order
-        ticks = sorted(
-            [t for t in ex.get("ticks") or []
-             if isinstance(t, dict)],
-            key=lambda t: _ts(t["time"]))
+        tick_items = _plain_items(ex.get("ticks")) or []
+        clean_ticks = []
+        for t0 in tick_items:
+            t = _plain_dict(t0)
+            if t is None:
+                continue
+            try:
+                _ts(t.get("time"))
+            except ValueError:
+                continue
+            clean_ticks.append(t)
+        ticks = sorted(clean_ticks, key=lambda t: _ts(t["time"]))
         for tick in ticks:
             events.extend(engine.on_tick(
                 symbol=setup["symbol"], tick=tick, frames=frames,
@@ -870,12 +1098,17 @@ def hot_scalp_leg(ep: dict, workdir: Path) -> tuple[list[dict], dict]:
             f"hierarchy {[o['price'] for o in setup['target_hierarchy']]} · "
             f"plan {result.get('plan_kind')} · legs "
             f"{[(l['price'], l['verdict'], round(l['net_rr'], 3)) for l in result.get('legs') or []]}"))
-    census = ep.get("hot_scalp_census") or {}
+    census = _plain_dict(ep.get("hot_scalp_census")) or {}
+    geo = _plain_dict(
+        ep.get("hot_scalp_geometry_blocked_by_direction")) or {}
+    geo = {k: v for k, v in geo.items()
+           if _plain_str(k) and type(v) is int and v >= 0}
+    total = ep.get("hot_scalp_geometry_blocked_nov3_4_total")
     facts = {"exhibits": exhibits, "census": census,
-             "geometry_blocked_by_direction":
-                 ep.get("hot_scalp_geometry_blocked_by_direction") or {},
+             "geometry_blocked_by_direction": geo,
              "geometry_blocked_total":
-                 ep.get("hot_scalp_geometry_blocked_nov3_4_total")}
+                 total if type(total) is int and total >= 0
+                 else None}
     return rows, facts
 
 
@@ -901,17 +1134,25 @@ def signal_chain_leg(ep: dict) -> tuple[list[dict], dict]:
 
     rows: list[dict] = []
     chains: list[dict] = []
-    if not isinstance(ep, dict):
+    ep = _plain_dict(ep)
+    if ep is None:
         return rows, {"chains": chains, "filled": 0, "rejected": 0,
                       "accepted_unfilled": 0, "unaccounted": 0,
                       "filled_r_sum": 0.0}
     ep_name = ep.get("name") if isinstance(ep.get("name"), str) else "?"
-    raw_pairs = ep.get("trade_pairs")
-    pairs = list(raw_pairs) if isinstance(
-        raw_pairs, (list, tuple)) else []
-    raw_signals = ep.get("signals")
-    signals = list(raw_signals) if isinstance(
-        raw_signals, (list, tuple)) else []
+    def _dedupe(items):
+        out, seen = [], set()
+        for item in items or []:
+            plain = _plain_dict(item)
+            identity = _canon(plain if plain is not None else item)
+            if identity in seen:
+                continue  # exact duplicate journal fact counts once
+            seen.add(identity)
+            out.append(plain if plain is not None else item)
+        return out
+
+    pairs = _dedupe(_plain_items(ep.get("trade_pairs")))
+    signals = _dedupe(_plain_items(ep.get("signals")))
     used: set[int] = set()
 
     def _pair_ok(pair, sig, sig_ts):
@@ -1137,10 +1378,14 @@ def run_episode(name: str, workdir: Path) -> dict:
 
 
 def _verdicts(result: dict) -> dict:
-    legs = result["legs"]
+    result = _plain_dict(result) or {}
+    legs = _plain_dict(result.get("legs")) or {}
     out: dict[str, dict] = {}
-    if "thesis" in legs:
-        events = legs["thesis"]["events"]
+    if "thesis" in legs and _plain_dict(legs["thesis"]):
+        thesis = _plain_dict(legs["thesis"])
+        events = [e for e in (_plain_items(thesis.get("events"))
+                              or []) if _plain_dict(e)]
+        events = [_plain_dict(e) for e in events]
         kinds = [e.get("event") for e in events]
         inv = next((e for e in events
                     if e.get("event") == "thesis_invalidated"), None)
@@ -1148,7 +1393,9 @@ def _verdicts(result: dict) -> dict:
                      if e.get("event") == "thesis_weakened"), None)
         orph = next((e for e in events
                      if "orphan" in str(e.get("event"))), None)
-        live_kinds = [e["event"] for e in legs["thesis"]["live_events"]]
+        live_kinds = [e.get("event") for e in (
+            _plain_dict(x) for x in
+            (_plain_items(thesis.get("live_events")) or [])) if e]
         out["WS1 thesis revision"] = {
             "verdict": "DEMONSTRATED" if inv else (
                 "PARTIAL" if weak else "NOT DEMONSTRATED"),
@@ -1160,10 +1407,15 @@ def _verdicts(result: dict) -> dict:
                    f"{inv.get('reason')}" if inv else "")
                 + (f"; orphan cut journaled: {orph.get('event')}"
                    if orph else ""))}
-    if "hot_scalp" in legs:
-        ex = {e["id"]: e for e in legs["hot_scalp"]["exhibits"]}
+    if "hot_scalp" in legs and _plain_dict(legs["hot_scalp"]):
+        hs_leg = _plain_dict(legs["hot_scalp"])
+        ex = {}
+        for e0 in _plain_items(hs_leg.get("exhibits")) or []:
+            e = _plain_dict(e0)
+            if e and _plain_str(e.get("id")):
+                ex[_plain_str(e["id"])] = e
         a, b = ex.get("A"), ex.get("B")
-        geo = legs["hot_scalp"]["geometry_blocked_by_direction"]
+        geo = hs_leg.get("geometry_blocked_by_direction")
         # Owner order 2026-12-07: 1.50R planned-objective floor.
         # Exhibit A still candidates — its first leg (1.456R) is
         # rejected and the continuation objective (3.03R) is the
@@ -1171,21 +1423,28 @@ def _verdicts(result: dict) -> dict:
         # objective (1.126R) is below the floor, so it stays
         # blocked with the named geometry reason; no target is
         # invented and the floor is not lowered for the exhibit.
+        def _legs(e):
+            return [_plain_dict(x) for x in
+                    (_plain_items((e or {}).get("legs")) or [])
+                    if _plain_dict(x)]
+
         ok_a = bool(a and a.get("event") == "candidate"
-                    and a.get("legs")
+                    and _legs(a)
                     and any(leg.get("verdict") == "selected"
-                            and leg["net_rr"] >= 1.50
-                            for leg in a["legs"]))
+                            and (_num(leg.get("net_rr")) or 0) >= 1.50
+                            for leg in _legs(a)))
+        b_legs = _legs(b)
         ok_b = bool(b and b.get("event") == "candidate_blocked"
                     and b.get("reason_code")
                     == "geometry.below_planned_floor"
-                    and b.get("legs")
-                    and 0 < b["legs"][0]["net_rr"] < 1.50)
+                    and b_legs
+                    and _num(b_legs[0].get("net_rr")) is not None
+                    and 0 < _num(b_legs[0]["net_rr"]) < 1.50)
         out["WS2 Hot Scalp targets"] = {
             "verdict": "DEMONSTRATED" if (ok_a and ok_b) else "PARTIAL",
             "evidence": (
                 f"window geometry blocks by direction: {geo} (of "
-                f"{legs['hot_scalp']['geometry_blocked_total']} across "
+                f"{hs_leg.get('geometry_blocked_total')} across "
                 f"Nov 3-4); Exhibit A (hs-63dc10ef): live-blocked at "
                 f"net_rr 0.0764 against a spent micro-swing — current "
                 f"engine emits {a.get('event') if a else '?'}, plan "
@@ -1195,14 +1454,19 @@ def _verdicts(result: dict) -> dict:
                 f"({b.get('event') if b else '?'}, "
                 f"{b.get('reason_code') if b else '?'}), its one "
                 f"true objective pricing "
-                f"{(b.get('legs') or [{}])[0].get('net_rr') if b else '?'} "
+                f"{(b_legs or [{}])[0].get('net_rr') if b else '?'} "
                 f"— below the 1.50R planned floor (owner order "
                 f"2026-12-07); the block is named, no target "
                 f"invented")}
-    if "handoff" in legs:
-        finals = legs["handoff"]["finals"]
-        named = all(f["terminal"] for f in finals.values())
-        stages = {sid: f["stage"] for sid, f in finals.items()}
+    if "handoff" in legs and _plain_dict(legs["handoff"]):
+        handoff = _plain_dict(legs["handoff"])
+        finals_raw = _plain_dict(handoff.get("finals")) or {}
+        finals = {k: _plain_dict(v) for k, v in finals_raw.items()}
+        named = bool(finals) and all(
+            f is not None and f.get("terminal") is True
+            for f in finals.values())
+        stages = {sid: (f or {}).get("stage")
+                  for sid, f in finals.items()}
         out["WS3 H1 handoff"] = {
             "verdict": "DEMONSTRATED" if named and finals else "PARTIAL",
             "evidence": (
@@ -1210,13 +1474,24 @@ def _verdicts(result: dict) -> dict:
                 f"observed / not_attempted, then silence) are preserved "
                 f"as tracked instances and end in named terminals: "
                 f"{stages}; orders placed by the scan path: "
-                f"{legs['handoff']['orders_placed']} (registration is "
+                f"{handoff.get('orders_placed')} (registration is "
                 f"not authority — routing still requires a trigger "
                 f"fire)")}
-    if "forecast" in legs and legs["forecast"].get("centerpiece_forecast"):
-        fc = legs["forecast"]
+    fc_leg = _plain_dict(legs.get("forecast")) or {}
+    if fc_leg.get("centerpiece_forecast"):
+        fc = fc_leg
+        _fc = _plain_dict(fc.get("centerpiece_forecast")) or {}
+        try:
+            _ordered = _ts(_fc.get("forecast_bar_ts")) \
+                < _ts(_fc.get("forecast_input_cutoff_ts")) \
+                <= _ts(_fc.get("forecast_available_ts"))
+        except ValueError:
+            _ordered = False
+        _law_ok = _ordered \
+            and fc.get("visible_at_bar_time") is False \
+            and fc.get("visible_at_1852") is True
         out["Timestamp law / forecast availability"] = {
-            "verdict": "DEMONSTRATED",
+            "verdict": "DEMONSTRATED" if _law_ok else "PARTIAL",
             "evidence": (
                 f"the 17:00Z bar's forecast exists in four timestamps "
                 f"(bar {fc['centerpiece_forecast']['forecast_bar_ts']}, "
@@ -1232,12 +1507,26 @@ def _verdicts(result: dict) -> dict:
                 f"before the 06:00Z scan; as-of-bar it called the rally "
                 f"(12h run_up "
                 f"{fc['as_of_bar']['realized_12h_run_up']}pts)")}
-    if "signals" in legs:
-        s = legs["signals"]
+    if "signals" in legs and _plain_dict(legs["signals"]):
+        s = _plain_dict(legs["signals"])
+        counts = [s.get(k) for k in (
+            "filled", "rejected", "accepted_unfilled",
+            "unaccounted")]
+        counts_ok = all(type(c) is int and c >= 0 for c in counts) \
+            and _num(s.get("filled_r_sum")) is not None
+        chains = _plain_items(s.get("chains"))
+        if chains is not None and counts_ok \
+                and sum(counts) != len(chains):
+            counts_ok = False
+        if not counts_ok:
+            counts = [0, 0, 0, 1]
+            s = {**s, "filled": 0, "rejected": 0,
+                 "accepted_unfilled": 0, "unaccounted": 1,
+                 "filled_r_sum": 0.0}
         total = (s["filled"] + s["rejected"]
                  + s["accepted_unfilled"] + s.get("unaccounted", 0))
         unaccounted = s.get("unaccounted", 0)
-        out[f"Signal chains ({result['name']})"] = {
+        out[f"Signal chains ({result.get('name')})"] = {
             # unaccounted chains downgrade the verdict: ACCOUNTED
             # with unnamed chains was the accounting lying
             "verdict": "ACCOUNTED" if not unaccounted else "PARTIAL",
@@ -1379,6 +1668,15 @@ def run_all(workdir: Path) -> list[dict]:
 
 # ------------------------------------------------------------- report
 
+def _md(value) -> str:
+    """One-line markdown-safe text: forged titles/evidence cannot
+    inject headings, rows or table breaks into the report."""
+    text = _plain_str(value) if isinstance(value, str) \
+        else str(value)
+    return text.replace("\\", "/").replace("|", "/") \
+        .replace("\r", " ").replace("\n", " ")
+
+
 def render_markdown(results: list[dict]) -> str:
     lines: list[str] = []
     lines.append("# GoldenSwing — Episode Replay (WS4 acceptance battery)")
@@ -1405,25 +1703,33 @@ def render_markdown(results: list[dict]) -> str:
     lines.append("| Workstream | Verdict | Evidence |")
     lines.append("|---|---|---|")
     seen: set[str] = set()
+    results = [_plain_dict(r) or {} for r in
+               (_plain_items(results) or [])]
     for res in results:
-        for name, v in res["verdicts"].items():
+        verdicts = _plain_dict(res.get("verdicts")) or {}
+        for name, v0 in verdicts.items():
+            v = _plain_dict(v0) or {}
             if name in seen:
                 continue
             seen.add(name)
-            lines.append(f"| {name} | **{v['verdict']}** | "
-                         f"{v['evidence']} |")
+            lines.append(f"| {_md(name)} | **{_md(v.get('verdict'))}** | "
+                         f"{_md(v.get('evidence'))} |")
     lines.append("")
     for res in results:
-        lines.append(f"## Episode: {res['title']}")
+        window = _plain_dict(res.get("window")) or {}
+        lines.append(f"## Episode: {_md(res.get('title'))}")
         lines.append("")
-        lines.append(f"Window: {res['window']['start']} -> "
-                     f"{res['window']['end']}")
+        lines.append(f"Window: {_md(window.get('start'))} -> "
+                     f"{_md(window.get('end'))}")
         lines.append("")
         lines.append("Why this episode (journal evidence):")
-        for j in res["justification"]:
-            lines.append(f"- {j}")
+        justification = res.get("justification")
+        items = _plain_items(justification) \
+            if not isinstance(justification, str) else [justification]
+        for j in items or []:
+            lines.append(f"- {_md(j)}")
         lines.append("")
-        legs = res["legs"]
+        legs = _plain_dict(res.get("legs")) or {}
         if "forecast" in legs and legs["forecast"].get("centerpiece_forecast"):
             fc = legs["forecast"]
             c = fc["centerpiece_forecast"]
@@ -1483,15 +1789,18 @@ def render_markdown(results: list[dict]) -> str:
         lines.append("")
         lines.append("| Time (UTC) | Subject | Stage | Source | Detail |")
         lines.append("|---|---|---|---|---|")
-        for r in res["stage_table"]:
-            detail = str(r["detail"]).replace("|", "/")[:200]
-            lines.append(f"| {r['ts']} | {r['subject']} | {r['stage']} "
-                         f"| {r['source']} | {detail} |")
+        for r0 in _plain_items(res.get("stage_table")) or []:
+            r = _plain_dict(r0) or {}
+            detail = _md(r.get("detail"))[:200]
+            lines.append(f"| {_md(r.get('ts'))} | "
+                         f"{_md(r.get('subject'))} | "
+                         f"{_md(r.get('stage'))} "
+                         f"| {_md(r.get('source'))} | {detail} |")
         lines.append("")
         lines.append("### Honest residuals")
         lines.append("")
-        for item in res["residuals"]:
-            lines.append(f"- {item}")
+        for item in _plain_items(res.get("residuals")) or []:
+            lines.append(f"- {_md(item)}")
         lines.append("")
     lines.append("## Method notes")
     lines.append("")

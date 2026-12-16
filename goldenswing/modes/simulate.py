@@ -22,11 +22,22 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from numbers import Real
 
 import pandas as pd
 
-from ..backtest.harness import Outcome
+from ..backtest.harness import (
+    Outcome,
+    _atr_buffer,
+    _dir_ok,
+    _fin,
+    _frame_arrays,
+    _friction_ok,
+    _int_ok,
+    _pos,
+    _risk_ok,
+    _snapshot_signal,
+    _targets,
+)
 from ..golden.detector import GoldenSignal
 
 
@@ -39,113 +50,89 @@ class ScalpOutcome(Outcome):
 def _fin_pos(v) -> float | None:
     # Real numbers only: a string target ("102.0") or bool is corrupt
     # geometry, never coerced into a price.
-    if isinstance(v, bool) or not isinstance(v, Real):
-        return None
-    try:
-        f = float(v)
-    except (OverflowError, ValueError):
-        # A huge int price/cost (10**400) is corrupt geometry,
-        # not an OverflowError escaping the simulator.
-        return None
-    return f if math.isfinite(f) and f > 0 else None
+    f = _fin(v)
+    return f if f is not None and f > 0 else None
 
 
 def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
                    cost: float = 0.45, stop_buffer_atr: float = 0.25
                    ) -> ScalpOutcome | None:
-    # Degenerate geometry is absent, never a fabricated outcome: a
-    # negative index must not wrap to the last bars, direction is
-    # exactly +/-1 (2 used to run the short branch at double risk),
-    # horizon < 1 must not book R off a bar at/before the signal.
-    if not isinstance(df, pd.DataFrame) \
-            or not {"open", "high", "low", "close"} <= set(df.columns) \
-            or df.columns.duplicated().any() \
-            or any(df[c].dtype.kind not in "fiu"
-                   for c in ("open", "high", "low", "close")):
-        # bool/string OHLC columns would coerce into fabricated
-        # prices (True -> 1.0, "100" -> 100.0): absent, not traded.
+    # Shared harness seams (bt6a): scalp previously re-implemented
+    # degenerate checks and missed truncated-horizon timeouts,
+    # behind-entry pool re-planning, friction (cost >> risk booked
+    # -451R), negative buffered stops, corrupt signal bars, clock
+    # gaps and lying subclasses.  One seam, same law as swing.
+    if type(df) is not pd.DataFrame \
+            or type(df.index) is not pd.DatetimeIndex \
+            or df.index.tz is None:
+        # The clock is part of the geometry: a naive/RangeIndex
+        # clock is fabricated.  Absent, never simulated.
         return None
-    if not isinstance(df.index, pd.DatetimeIndex) \
-            or df.index.tz is None or df.index.hasnans \
-            or not df.index.is_monotonic_increasing \
-            or df.index.duplicated().any():
-        # The clock is part of the geometry: a reversed frame
-        # books past bars as the future, a naive/RangeIndex clock
-        # is fabricated, and duplicate stamps invent sequential
-        # bars at one instant.  Absent, never simulated.
+    arrs = _frame_arrays(df)
+    t = _int_ok(getattr(sig, "index", None))
+    d_raw = getattr(sig, "direction", None)
+    hz = _int_ok(horizon)
+    cost_f = _fin(cost)
+    buffer_atr = _fin(stop_buffer_atr)
+    if arrs is None or t is None or hz is None or hz < 1 \
+            or not _dir_ok(d_raw) or cost_f is None or cost_f < 0 \
+            or buffer_atr is None or buffer_atr < 0:
         return None
-    t = getattr(sig, "index", None)
-    if isinstance(t, bool) or not isinstance(t, int) or t < 0:
-        return None
-    d = getattr(sig, "direction", None)
-    if isinstance(d, bool) or not isinstance(d, int) \
-            or d not in (1, -1):
-        return None
-    if isinstance(horizon, bool) or not isinstance(horizon, int) \
-            or horizon < 1:
-        return None
-    if isinstance(cost, bool) or not isinstance(cost, Real) \
-            or isinstance(stop_buffer_atr, bool) \
-            or not isinstance(stop_buffer_atr, Real):
-        return None
-    cost_f = _fin_pos(cost) if cost != 0 else 0.0
-    buffer_atr = _fin_pos(stop_buffer_atr) \
-        if stop_buffer_atr != 0 else 0.0
-    if cost_f is None or buffer_atr is None:
-        return None
+    d = _int_ok(d_raw)
     n = len(df)
-    if t + 1 >= n:
+    if not (0 <= t < n - 1):
         return None
-    try:
-        open_ = df["open"].to_numpy(dtype=float)
-        high = df["high"].to_numpy(dtype=float)
-        low = df["low"].to_numpy(dtype=float)
-        close = df["close"].to_numpy(dtype=float)
-    except (TypeError, ValueError):
+    open_, high, low, close, valid = arrs
+    if not valid[t] or not valid[t + 1]:
+        return None  # corrupt signal/entry bar: no signal, no fill
+    entry = float(open_[t + 1])
+    invalidation = _pos(getattr(sig, "invalidation", None))
+    if invalidation is None:
         return None
-
-    entry = _fin_pos(open_[t + 1])
-    invalidation = _fin_pos(getattr(sig, "invalidation", None))
-    if entry is None or invalidation is None:
-        return None
-    atr = _fin_pos(getattr(sig, "atr", None))
-    if buffer_atr > 0 and atr is None:
-        # A corrupt ATR with a buffer configured used to drop the
-        # buffer silently and trade a tighter stop than configured.
-        return None
-    buffer = buffer_atr * atr if atr is not None else 0.0
+    buffer = _atr_buffer(sig, buffer_atr)
+    if buffer is None:
+        return None  # corrupt ATR: no silent zero buffer
     stop = invalidation - d * buffer
+    if stop <= 0:
+        return None  # buffered stop at/below zero is not a price
     risk = (entry - stop) * d
-    # Tiny risk (float noise, far below any broker point) mints
-    # astronomical R from ordinary moves: absent, not an outcome.
-    if not math.isfinite(stop) or not math.isfinite(risk) \
-            or risk < 1e-6:
+    if not _risk_ok(risk, entry) or not _friction_ok(cost_f, risk):
         return None
+    # Behind/at-entry pools are spent geometry: refuse, never
+    # re-plan to a farther pool the signal did not declare first.
+    targets = _targets(sig, entry, d)
+    if not targets:
+        return None  # no mapped pool ahead — no scalp target
+    target = float(min(targets, key=lambda p: abs(p - entry)))
+    last = min(t + hz, n - 1)
+    if last > t:
+        gaps = df.index[t + 1:last + 1] - df.index[t:last]
+        if len(gaps) and gaps.max() > pd.Timedelta(days=4):
+            return None  # clock hole read as adjacent bars
+    # A present real timestamp must be the signal bar's stamp.
+    # (Non-timestamp placeholders carry no clock claim here; the
+    # swing harness is stricter for its own callers.)
+    stamp = getattr(sig, "timestamp", None)
+    if stamp is not None and not isinstance(stamp, str):
+        try:
+            ts = pd.Timestamp(stamp)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        bar = df.index[t]
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is None and bar.tzinfo is not None:
+            ts = ts.tz_localize("UTC")
+        elif ts.tzinfo is not None and bar.tzinfo is None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        if ts != bar:
+            return None
 
-    raw_targets = getattr(sig, "targets", None)
-    if not isinstance(raw_targets, (list, tuple)):
-        # A dict's keys / a string's characters are not pools.
-        return None
-    targets = [_fin_pos(p) for p in raw_targets]
-    if any(p is None for p in targets):
-        # One corrupt pool voids the target map: dropping it used
-        # to trade the next, farther pool as if it were nearest.
-        return None
-    ahead = [p for p in targets if (p - entry) * d > 0]
-    if not ahead:
-        return None  # no mapped pool ahead — no scalp target, no trade
-    target = float(min(ahead, key=lambda p: abs(p - entry)))
-
-    last = min(t + horizon, n - 1)
     exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     for k in range(t + 1, last + 1):
-        o, h, lo, c = open_[k], high[k], low[k], close[k]
-        # Corrupt bar in the walk voids the outcome (an inf high used
-        # to mint a target fill; a NaN timeout close booked NaN R).
-        # An exit on an earlier sound bar still books.
-        if not all(math.isfinite(v) and v > 0 for v in (o, h, lo, c)) \
-                or h < lo or not lo <= o <= h or not lo <= c <= h:
-            return None
+        if not valid[k]:
+            return None  # corrupt bar in the walk voids the outcome
+        o, h, lo = open_[k], high[k], low[k]
         if d == 1:
             if lo <= stop:                # stop first — wins ties
                 exit_price = stop if o > stop else o
@@ -165,19 +152,19 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
                 exit_idx, reason = k, "target"
                 break
     else:
-        if _fin_pos(exit_price) is None:
-            return None
+        if last < t + hz:
+            return None  # truncated horizon: unmeasured, not timeout
+        exit_price, exit_idx, reason = float(close[last]), last, "timeout"
 
     r_gross = d * (exit_price - entry) / risk
     cost_r = cost_f / risk
     target_r = d * (target - entry) / risk
     if not all(math.isfinite(v) and abs(v) <= 1e6
                for v in (r_gross - cost_r, cost_r, target_r)):
-        # Non-finite (or astronomically finite) R is corrupt
-        # geometry, not a measured outcome.
         return None
     return ScalpOutcome(
-        signal=sig, entry_index=t + 1, exit_index=exit_idx,
+        signal=_snapshot_signal(sig, t, d, invalidation, targets),
+        entry_index=t + 1, exit_index=exit_idx,
         exit_reason=reason, r_net=float(r_gross - cost_r),
         hold_bars=exit_idx - t,
         cost_r=float(cost_r),

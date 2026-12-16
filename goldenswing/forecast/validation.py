@@ -943,11 +943,14 @@ def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
         _record("coverage", ok, iv["coverage"], iv["n"],
                 iv["n"] >= seg_rows)
     if pr["n"] >= REPORT_MIN_N and pr["ece"] is not None:
-        ok = pr["ece"] <= ECE_MAX
-        checks["ece"] = {"ok": ok, "value": pr["ece"],
-                         "n": pr["n"]}
-        if not ok:
-            fails.append("ece")
+        # Same subset-omission rule as every other component
+        # (bt6b): calibrated probabilities stated on only part
+        # of the segment are a selectively-omitted subset — a
+        # passing ECE there is unmeasured, never within band
+        # on the rows that happened to state calibrated probs.
+        # A measured ECE fail still fails.
+        _record("ece", pr["ece"] <= ECE_MAX, pr["ece"], pr["n"],
+                pr["n"] >= seg_rows)
     if di["calls"] >= REPORT_MIN_N and di["hit_rate"] is not None:
         ok = di["hit_rate"] > DIRECTION_MIN_HIT
         stated = di["calls"] + (di.get("neutral_n") or 0)
@@ -1189,8 +1192,9 @@ def battery_summary(result: dict[str, Any], *,
     is a candidate winner for a horizon only when its cell
     verdict is a CONSISTENT ``within_band``; exactly one
     candidate → that method wins; both → the head-to-head
-    leader wins when it names a real method (a junk/absent
-    leader crowns nobody — never a default baseline); neither
+    leader wins when the head-to-head was actually contested
+    and names a real method (a junk/absent/uncontested leader
+    crowns nobody — never a default baseline); neither
     → ``insufficient_data``. The summary is measurement: it
     promotes nothing by itself; a FIRM ``outside_band``
     verdict for the trained method is the one battery outcome
@@ -1226,7 +1230,8 @@ def battery_summary(result: dict[str, Any], *,
         leader = leader if leader in _METHOD_WINNER else None
         if len(within) == 1:
             winner = _METHOD_WINNER[within[0]]
-        elif len(within) == 2 and leader in within:
+        elif len(within) == 2 and leader in within \
+                and head.get("contested") is True:
             winner = _METHOD_WINNER[leader]
         else:
             winner = WINNER_NONE

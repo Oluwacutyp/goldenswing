@@ -36,6 +36,7 @@ from .ablation import (
     check_states,
     peers_available,
     peers_line,
+    window_key,
 )
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
 from .harness import _check_run_frame, _fin, _int_ok
@@ -80,6 +81,7 @@ def run_aoc(df: pd.DataFrame, peers: dict | None) -> dict:
     if len(df) < 60:
         raise ValueError("aoc frame too short to measure")
     check_peers(peers)
+    peers = dict(peers) if isinstance(peers, dict) else peers
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
     FeatureEngine().attach(df, featured_states, peers)
@@ -97,11 +99,15 @@ def run_aoc(df: pd.DataFrame, peers: dict | None) -> dict:
         _gate_hits(df, featured_states, COMBO_A | {"patterns_ctx"},
                    "pivot zone")
     return {"results": results, "diag": diag,
-            "peers_available": peers_available(peers)}
+            "peers_available": peers_available(peers, df)}
 
 
 def _row(label: str, base: ValResult, res: ValResult,
          verdict: str) -> str:
+    if type(label) is not str or "|" in label or "\n" in label \
+            or type(verdict) is not str or "|" in verdict \
+            or "\n" in verdict:
+        raise ValueError("report row would forge table rows")
     check_report_row(base)
     check_report_row(res)
     b = res.book60
@@ -126,17 +132,27 @@ def build_aoc_report(bundle: dict, df: pd.DataFrame) -> str:
             or not isinstance(bundle.get("results"), dict) \
             or not isinstance(bundle.get("diag"), dict):
         raise ValueError("aoc report needs a results+diag bundle")  # noqa: TRY004
-    results = bundle["results"]
-    diag = bundle["diag"]
-    if any(k not in results or results[k] is None
-           for k, _ in CONFIGS):
+    results = dict(bundle["results"])
+    diag = dict(bundle["diag"])
+    if set(results) != {k for k, _ in CONFIGS} or any(
+            results[k] is None for k, _ in CONFIGS):
         raise ValueError("aoc report is missing config results")
+    if len({id(results[k]) for k, _ in CONFIGS}) != len(CONFIGS):
+        raise ValueError("aoc rows are the same result object "
+                         "respelled as every config")
+    if any(getattr(results[k], "window", None) != window_key(df)
+           for k, _ in CONFIGS):
+        raise ValueError("aoc results did not run on this frame")
     counts = [_int_ok(diag.get(k)) for k in
               ("aoc_gate_hits", "n_signals", "patterns_gate_hits",
                "patterns_n_signals")]
     if any(c is None or c < 0 for c in counts) \
             or counts[0] > counts[1] or counts[2] > counts[3] \
-            or counts[1] > len(df) or counts[3] > len(df):
+            or counts[1] > len(df) or counts[3] > len(df) \
+            or counts[1] < _int_ok(
+                getattr(results["aoc"], "n_signals", None) or 0) \
+            or counts[3] < _int_ok(getattr(
+                results["patterns_ctx"], "n_signals", None) or 0):
         raise ValueError("aoc gate diagnostics are forged counts")
     peers_avail = check_peers_available(
         bundle.get("peers_available") or {})

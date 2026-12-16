@@ -189,7 +189,14 @@ def walkforward(pb: Playbook, ctx: EngineContext,
         if pb.live_threshold > 0:  # threshold playbooks only
             for th in THRESHOLD_GRID:
                 m = _window_book(is_c, th, start / 12.0)
-                if m["trades"] >= MIN_IS_TRADES:
+                # A fit must earn in-sample (bt6b): the least-
+                # losing threshold on an all-losing IS book is
+                # not a fit — labelling it FIT dressed a losing
+                # threshold up as walk-forward evidence.  No
+                # earning threshold => live-threshold fallback.
+                if m["trades"] >= MIN_IS_TRADES \
+                        and np.isfinite(m["return_pct"]) \
+                        and m["return_pct"] > 0:
                     sh = m["sharpe"] if np.isfinite(m["sharpe"]) else -9e9
                     if best_sharpe is None or sh > best_sharpe:
                         best_sharpe, best_t = sh, th

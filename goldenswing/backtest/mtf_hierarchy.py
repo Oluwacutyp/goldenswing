@@ -53,6 +53,7 @@ from .mtf12 import (
     MAX_BAND_REL,
     MIN_RISK_ABS,
     MIN_RISK_REL,
+    _check_summary,
     _check_tz,
     _geometry_ok,
     _spacing_ok,
@@ -154,7 +155,11 @@ def build_hierarchy_frames(h1: pd.DataFrame, m15: pd.DataFrame,
         frames["M5"] = m5[~m5.index.duplicated(keep="last")].sort_index()
     for tf in ("H1", "M15", "M5"):
         if tf in frames:
-            frames[tf].attrs.setdefault("stamp", "open")
+            # Provenance: CSV-native frames are OPEN-stamped.  A
+            # caller-set attrs["stamp"]="close" on native bars
+            # put the future HTF bar into the stack (lookahead);
+            # only the resampled H4/D1/M30 carry close stamps.
+            frames[tf].attrs["stamp"] = "open"
     # Intersection window across all supplied frames.  A disjoint
     # or degenerate intersection used to return all-empty frames
     # that crashed (or silently evaluated nothing) downstream.
@@ -309,6 +314,7 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
     """
     if not isinstance(frames, dict):
         raise ValueError("frames must be a dict of TF frames")  # noqa: TRY004
+    frames = dict(frames)       # plain snapshot of the mapping
     missing = [tf for tf in STACK_TFS if tf not in frames]
     if missing:
         raise ValueError(f"missing frames for TFs {missing}; call "
@@ -410,8 +416,11 @@ def run_hierarchy_backtest(frames: dict[str, pd.DataFrame], *,
         qm_d = verdict.get("qm") \
             if isinstance(verdict.get("qm"), dict) else {}
         blocked = verdict.get("blocked_leg")
-        if blocked is not None and not isinstance(blocked, str):
-            blocked = "degenerate"
+        if not isinstance(blocked, str) or not blocked:
+            # A blocked bar with no leg named is degenerate, and
+            # a None gate key forged the report's gate table.
+            blocked = "degenerate" \
+                if verdict.get("allowed") is not True else None
         # MT5 volume on the trigger frame (same helper as live).
         vol = volume_features(stack_frames["H1"])
         if not isinstance(vol, dict):
@@ -610,13 +619,9 @@ def _fmt(v, spec: str) -> str:
 
 
 def _row(label: str, s: dict) -> str:
-    if not isinstance(s, dict) or any(
-            k not in s for k in ("total_trades", "win_rate",
-                                 "total_R", "avg_R",
-                                 "max_drawdown_R", "profit_factor",
-                                 "dollar_pnl")) \
-            or _int_ok(s["total_trades"]) is None:
-        raise ValueError("hierarchy report summary forged")
+    if type(label) is not str or "|" in label or "\n" in label:
+        raise ValueError("hierarchy report row would forge rows")
+    _check_summary(s)   # typed, finite, internally consistent
     return (f"| {label} | {s['total_trades']} | "
             f"{_fmt(s['win_rate'], '.1f')} | "
             f"{_fmt(s['total_R'], '+.2f')} | {_fmt(s['avg_R'], '+.3f')} | "
@@ -633,14 +638,61 @@ def format_report(result: dict) -> str:
              "skipped_bad_stop", "start_balance", "risk_pct",
              "risk_money", "cost_per_oz", "summary",
              "feasible_1unit", "qm_confirmed", "gate_counts",
-             "gate_block_rate", "by_entry_clock", "by_direction")) \
-            or not isinstance(result["gate_counts"], dict) \
-            or not isinstance(result["gate_block_rate"], dict) \
-            or any(_int_ok(v) is None
-                   for v in result["gate_counts"].values()) \
-            or not isinstance(result["by_entry_clock"], dict) \
-            or not isinstance(result["by_direction"], dict):
+             "gate_block_rate", "by_entry_clock", "by_direction")):
         raise ValueError("hierarchy report needs a measured result")
+    result = dict(result)
+    counts = result["gate_counts"]
+    rates = result["gate_block_rate"]
+    if not isinstance(counts, dict) or not isinstance(rates, dict) \
+            or not isinstance(result["by_entry_clock"], dict) \
+            or not isinstance(result["by_direction"], dict) \
+            or set(result["by_entry_clock"]) != {"M15", "M30"} \
+            or set(result["by_direction"]) != {"long", "short"} \
+            or result["veto_enabled"] is not False \
+            or _int_ok(result["swing_n"]) is None \
+            or result["swing_n"] < 1 \
+            or any(_int_ok(result[k]) is None or result[k] < 0
+                   for k in ("n_h1_bars", "evaluated_bars",
+                             "skipped_gap_out_of_poi",
+                             "skipped_bad_stop")) \
+            or result["evaluated_bars"] == 0 \
+            or result["evaluated_bars"] > result["n_h1_bars"] \
+            or any(_fin(result[k]) is None for k in
+                   ("start_balance", "risk_pct", "risk_money",
+                    "cost_per_oz")) \
+            or result["start_balance"] <= 0 \
+            or not 0 < result["risk_pct"] <= 1 \
+            or result["cost_per_oz"] < 0 \
+            or abs(result["risk_money"] - result["start_balance"]
+                   * result["risk_pct"]) > 1e-9 * max(
+                       1.0, result["risk_money"]):
+        # evaluated==0 as a result, veto claimed ON (hierarchy
+        # never enables it), NaN economics: forged, not measured.
+        raise ValueError("hierarchy report needs a measured result")
+    evaluated = result["evaluated_bars"]
+    if any(type(k) is not str or _int_ok(v) is None or v < 0
+           for k, v in counts.items()) \
+            or sum(counts.values()) != evaluated \
+            or set(rates) != set(counts) \
+            or any(_fin(rates[k]) is None or abs(
+                rates[k] - round(100.0 * counts[k] / evaluated, 1))
+                > 1e-9 for k in counts):
+        raise ValueError("hierarchy gate counts do not sum to "
+                         "the evaluated bars")
+    for key in ("summary", "feasible_1unit", "qm_confirmed"):
+        _check_summary(result[key])
+    if "candle_confirmed" in result:
+        _check_summary(result["candle_confirmed"])
+    total = result["summary"]["total_trades"]
+    if total > evaluated \
+            or result["feasible_1unit"]["total_trades"] > total \
+            or result["qm_confirmed"]["total_trades"] > total \
+            or sum(result["by_direction"][k]["total_trades"]
+                   for k in ("long", "short")) != total \
+            or sum(result["by_entry_clock"][k]["total_trades"]
+                   for k in ("M15", "M30")) > total:
+        raise ValueError("hierarchy report slices do not sum "
+                         "to the book")
     lines = [
         "# GoldenSwing — All-Timeframe Hierarchy Backtest",
         "",

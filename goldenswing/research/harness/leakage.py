@@ -59,20 +59,22 @@ def assert_no_outcome_leakage(train: list[TradeSample],
     for s in train:
         if (s.decision_ts.tzinfo is None) != (boundary.tzinfo is None):
             raise ValueError("boundary tz mismatch with samples")
-        if s.decision_ts > boundary:
-            # Decided after the boundary: future information in
-            # the train set outright (the crossing check below
-            # alone let it through).
+        if s.decision_ts >= boundary:
+            # Decided on/after the boundary bar: that bar is
+            # the later segment's first bar, so its information
+            # is future information in the train set outright
+            # (bt6b: equality passed before — the splitter drops
+            # shared-boundary decisions, this assertion must too).
             raise ValueError(
                 f"Leakage violation in {label}: sample "
                 f"{s.sample_id} decided "
-                f"{s.decision_ts.isoformat()} after boundary "
+                f"{s.decision_ts.isoformat()} on/after boundary "
                 f"{boundary.isoformat()}")
-        if s.decision_ts <= boundary < s.outcome_ts:
+        if s.outcome_ts >= boundary:
             raise ValueError(
                 f"Leakage violation in {label}: sample {s.sample_id} "
                 f"decided {s.decision_ts.isoformat()} has outcome "
-                f"{s.outcome_ts.isoformat()} crossing boundary "
+                f"{s.outcome_ts.isoformat()} on/after boundary "
                 f"{boundary.isoformat()}")
 
 
@@ -84,6 +86,10 @@ class ForwardStats:
     std: float
 
     def __post_init__(self) -> None:
+        # Exact type at construction: a subclass overriding
+        # apply() never runs the base apply's check (bt6b).
+        if type(self) is not ForwardStats:
+            raise ValueError("ForwardStats subclass refused")
         if finite_number(self.mean) is None:
             raise ValueError(f"mean must be finite, got {self.mean!r}")
         std = finite_number(self.std)
@@ -91,6 +97,10 @@ class ForwardStats:
             raise ValueError(f"std must be finite and > 0, got {self.std!r}")
 
     def apply(self, value: float) -> float:
+        # Exact type: a subclass overriding apply/__post_init__
+        # can report any normalized value it likes (bt6b).
+        if type(self) is not ForwardStats:
+            raise ValueError("ForwardStats subclass refused")
         self.__post_init__()
         v = finite_number(value)
         if v is None:
@@ -120,14 +130,22 @@ def fit_forward_stats(values: Sequence[float]) -> ForwardStats:
             # over a different population than claimed).
             raise ValueError(f"train value not finite exact: {v!r}")
         vals.append(fv)
-    if not vals:
-        raise ValueError("cannot fit forward stats on zero values")
+    if len(vals) < 2:
+        raise ValueError(
+            "cannot fit forward stats on fewer than two values "
+            "— a single value has no measured scale")
     mean = sum(vals) / len(vals)
     var = sum((v - mean) ** 2 for v in vals) / len(vals)
     if not (math.isfinite(mean) and math.isfinite(var)):
         raise ValueError("forward stats overflowed to non-finite")
     std = math.sqrt(var)
-    return ForwardStats(mean, std if std > 0 else 1.0)
+    if std <= 0:
+        # Constant train values have no measured scale; the
+        # old fabricated std=1.0 invented one (bt6b).
+        raise ValueError(
+            "cannot fit forward stats on constant values — "
+            "zero measured variance, no honest scale")
+    return ForwardStats(mean, std)
 
 
 def validate_no_oos_contamination(oos_result_used_in_train: bool = False,
@@ -166,6 +184,10 @@ def assert_causal(feature_fn: Callable[[pd.DataFrame], pd.DataFrame],
         raise ValueError("bars must be a non-empty DataFrame")
     if bars.columns.duplicated().any():
         raise ValueError("bars has duplicate columns")
+    if bars.index.has_duplicates:
+        raise ValueError(
+            "bars has duplicate index labels — positional "
+            "alignment to bars is ambiguous")
     if not callable(feature_fn):
         raise ValueError("feature_fn must be callable")  # noqa: TRY004 - domain validation
     if not isinstance(indices, (list, tuple)) or not indices:
@@ -176,17 +198,29 @@ def assert_causal(feature_fn: Callable[[pd.DataFrame], pd.DataFrame],
         if ti is None or ti < 0 or ti >= len(bars):
             raise ValueError(f"index {t!r} outside bars (n={len(bars)})")
         checked_idx.append(ti)
-    full = feature_fn(bars)
+    # Copies, never the caller's frame: a feature function
+    # that mutates its input must not poison the truncated
+    # recomputation or the caller's bars (bt6b).
+    full = feature_fn(bars.copy(deep=True))
     if not isinstance(full, pd.DataFrame) or len(full) != len(bars):
         raise ValueError("feature_fn must return one row per bar")
+    if len(full.columns) == 0:
+        raise ValueError(
+            "feature_fn returned zero feature columns — "
+            "causality of nothing is not a proof")
+    if not full.index.equals(bars.index):
+        raise ValueError(
+            "feature_fn returned a misaligned index — values "
+            "joined on index would attach to the wrong bars")
     if full.columns.duplicated().any():
         raise ValueError("feature_fn returned duplicate columns")
     checked: list[int] = []
     for t in checked_idx:
-        trunc = feature_fn(bars.iloc[:t + 1])
+        trunc = feature_fn(bars.iloc[:t + 1].copy(deep=True))
         if not isinstance(trunc, pd.DataFrame) \
                 or len(trunc) != t + 1 \
-                or list(trunc.columns) != list(full.columns):
+                or list(trunc.columns) != list(full.columns) \
+                or not trunc.index.equals(bars.index[:t + 1]):
             raise ValueError(
                 "feature_fn truncated frame shape/columns differ")
         for col in full.columns:

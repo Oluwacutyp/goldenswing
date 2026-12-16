@@ -101,8 +101,12 @@ def _spacing_ok(frame, tf: str) -> bool:
     label = TF_MINUTES[tf]
     median_min = diffs.median().total_seconds() / 60.0
     min_min = diffs.min().total_seconds() / 60.0
-    return 0.9 * label <= median_min <= 1.1 * label \
-        and min_min >= 0.9 * label
+    # Tight: regular 54/66-minute bars passed as H1 under the old
+    # 0.9-1.1 band — a mislabelled clock whose causal slices and
+    # holds all lie.  Real TF tapes (weekend gaps included) have
+    # an exact median step.
+    return 0.98 * label <= median_min <= 1.02 * label \
+        and min_min >= 0.98 * label
 
 
 def _geometry_ok(frame) -> bool:
@@ -318,14 +322,15 @@ def resample_bars(df: pd.DataFrame, tf: str) -> pd.DataFrame:
         out.loc[resampled["volume"].count() == 0, "volume"] = float("nan")
     out = out.dropna(subset=["open", "high", "low", "close"])
     # Partial buckets are dropped: a bucket built from a minority
-    # of its bars (1 of 4 M15 bars dressed as an H1 bar, a Sunday
-    # stub dressed as D1) is not that timeframe's bar.  A majority
-    # bucket is honest (gold H4 buckets routinely miss the 21:00
-    # break bar; D1 buckets carry 23 of 24 hours).
+    # of its bars (1-2 of 4 M15 bars dressed as an H1 bar, a Sunday
+    # stub dressed as D1) is not that timeframe's bar — its
+    # high/low/close describe half a period.  Three quarters is
+    # honest (gold H4 buckets routinely miss the 21:00 break bar;
+    # D1 buckets carry 23 of 24 hours).
     expected = TF_MINUTES[tf] / step_min
     if expected > 1:
         counts = resampled["open"].count()
-        keep = counts >= math.ceil(expected / 2)
+        keep = counts >= math.ceil(0.75 * expected)
         out = out[keep.reindex(out.index, fill_value=False)]
     # A bucket whose surviving bars are geometrically impossible
     # (e.g. open from one bar, close outside the range) is absent.
@@ -361,12 +366,17 @@ def build_tf_frames(frames: dict[str, pd.DataFrame],
                    for tf in veto_tfs):
         raise ValueError("preset names an unknown timeframe")
     have = {}
-    for tf, frame in frames.items():
+    for tf, frame in dict(frames).items():
         if tf not in TF_MINUTES:
             raise ValueError(f"unknown timeframe frame {tf!r}")
         _check_tf_frame(tf, frame)
         marked = frame.copy()
-        marked.attrs.setdefault("stamp", "open")
+        # Provenance, not caller assertion: a SUPPLIED frame is
+        # native/open-stamped.  Honouring a caller-set
+        # attrs["stamp"]="close" on open bars put the future HTF
+        # bar containing the trigger into the stack (lookahead).
+        # Only frames resampled HERE carry close stamps.
+        marked.attrs["stamp"] = "open"
         have[tf] = marked
     _check_tz(have)
     for tf in needed:
@@ -399,8 +409,20 @@ def _summarize(trades: list[dict], risk_money: float) -> dict:
     unmeasured and excluded (it used to poison every total), and a
     degenerate risk budget reports dollar_pnl 0, never sign-flipped."""
     rs = []
+    seen_ids: set[int] = set()
+    seen_keys: set = set()
     for t in trades or []:
-        r = _fin(t.get("r_net")) if isinstance(t, dict) else None
+        if not isinstance(t, dict) or id(t) in seen_ids:
+            continue           # same trade object listed twice
+        seen_ids.add(id(t))
+        from .harness import _int_ok
+        sig_i, ent_i = (_int_ok(t.get("signal_index")),
+                        _int_ok(t.get("entry_index")))
+        if sig_i is not None and ent_i is not None:
+            if (sig_i, ent_i) in seen_keys:
+                continue       # respelled duplicate of one trade
+            seen_keys.add((sig_i, ent_i))
+        r = _fin(t.get("r_net"))
         if r is not None and abs(r) <= MAX_R:
             rs.append(r)       # beyond MAX_R: forged, sums overflow
     if not rs:
@@ -458,6 +480,7 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
     if not isinstance(df_by_tf, dict):
         raise ValueError(  # noqa: TRY004 - named refusal
             "frames must be a dict of TF frames")
+    df_by_tf = dict(df_by_tf)   # plain snapshot of the mapping
     needed = [getattr(preset, a, None)
               for a in ("bias_tf", "zone_tf", "trigger_tf")]
     veto_tfs = [getattr(preset, a, None)
@@ -466,6 +489,10 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
             or any(tf is not None and tf not in TF_MINUTES
                    for tf in veto_tfs):
         raise ValueError("preset names an unknown timeframe")
+    from .harness import _int_ok as _iok
+    if _iok(getattr(preset, "swing_n", None)) is None \
+            or preset.swing_n < 1:
+        raise ValueError("preset swing_n must be a positive integer")
     missing = [tf for tf in needed if tf not in df_by_tf]
     if missing:
         raise ValueError(f"missing frames for TFs {missing}; call "
@@ -488,8 +515,14 @@ def run_mtf12_backtest(df_by_tf: dict[str, pd.DataFrame],
             veto_dfs[vtf] = df_by_tf[vtf].sort_index()
     _check_tz({preset.trigger_tf: trigger, preset.zone_tf: zone,
                preset.bias_tf: bias_df, **veto_dfs})
+    # A veto frame too short to judge (check_hard_veto needs
+    # 2*swing_n+5 bars and ATR14) is no veto frame: labelling it
+    # ON claimed protection that could never fire.
+    veto_min = max(15, 2 * preset.swing_n + 5)
     veto_available = bool(veto_tfs) and all(
-        tf is None or tf in veto_dfs for tf in veto_tfs) and any(
+        tf is None or (tf in veto_dfs
+                       and len(veto_dfs[tf]) >= veto_min)
+        for tf in veto_tfs) and any(
         tf is not None for tf in veto_tfs)
     veto_on = enable_veto and veto_available
 
@@ -734,6 +767,19 @@ def _check_summary(s) -> None:
             or (n and abs(s["avg_R"] - s["total_R"] / n) > 1e-6) \
             or (not n and (s["total_R"] != 0 or s["avg_R"] != 0)):
         raise ValueError("report summary numbers inconsistent")
+    wins = s.get("wins")
+    if wins is not None:
+        from .harness import _int_ok
+        if _int_ok(wins) is None or not 0 <= wins <= n \
+                or (n and abs(s["win_rate"]
+                              - 100.0 * wins / n) > 1e-6):
+            raise ValueError("report summary wins forged")
+        if math.isinf(pf) and wins != n:
+            raise ValueError("report summary pf inf with losses")
+    if (s["total_R"] > 0 and s["dollar_pnl"] < 0) \
+            or (s["total_R"] < 0 and s["dollar_pnl"] > 0) \
+            or (s["total_R"] == 0 and s["dollar_pnl"] != 0):
+        raise ValueError("report summary dollar sign forged")
 
 
 def _row(label: str, s: dict) -> str:
@@ -748,7 +794,7 @@ def _row(label: str, s: dict) -> str:
 def format_report(result: dict) -> str:
     if not isinstance(result, dict) \
             or not isinstance(result.get("preset"), dict) \
-            or any(not isinstance(result["preset"].get(k), str)
+            or any(result["preset"].get(k) not in TF_MINUTES
                    for k in ("bias_tf", "zone_tf", "trigger_tf")) \
             or any(_fin(result.get(k)) is None for k in
                    ("start_balance", "risk_pct", "risk_money",
@@ -757,7 +803,27 @@ def format_report(result: dict) -> str:
                    or isinstance(result.get(k), bool)
                    or result[k] < 0 for k in
                    ("n_trigger_bars", "evaluated_bars",
-                    "skipped_gap_out_of_poi", "skipped_bad_stop")):
+                    "skipped_gap_out_of_poi", "skipped_bad_stop",
+                    "veto_blocked")) \
+            or not isinstance(result.get("veto_enabled"), bool) \
+            or not isinstance(result.get("veto_available"), bool):
+        raise ValueError("mtf12 report needs a measured result")
+    from .harness import _int_ok
+    if _int_ok(result["preset"].get("swing_n")) is None \
+            or result["preset"]["swing_n"] < 1 \
+            or result["evaluated_bars"] == 0 \
+            or result["evaluated_bars"] > result["n_trigger_bars"] \
+            or result["start_balance"] <= 0 \
+            or not 0 < result["risk_pct"] <= 1 \
+            or result["cost_per_oz"] < 0 \
+            or result["slippage_per_oz"] < 0 \
+            or abs(result["risk_money"] - result["start_balance"]
+                   * result["risk_pct"]) > 1e-9 * max(
+                       1.0, result["risk_money"]) \
+            or (result["veto_enabled"]
+                and not result["veto_available"]):
+        # evaluated==0, absent veto read as ON, and a risk_money
+        # that is not balance x pct are forged results.
         raise ValueError("mtf12 report needs a measured result")
     for key in ("summary", "feasible_1unit"):
         _check_summary(result.get(key))
@@ -772,6 +838,19 @@ def format_report(result: dict) -> str:
             raise ValueError(f"mtf12 report missing {group}")
         for k in keys:
             _check_summary(sub[k])
+    total = result["summary"]["total_trades"]
+    if total > result["evaluated_bars"] \
+            or result["feasible_1unit"]["total_trades"] > total \
+            or sum(result[g][k]["total_trades"] for k in
+                   ("long", "short")
+                   for g in ("by_direction",)) != total \
+            or sum(result["by_half"][k]["total_trades"]
+                   for k in ("first", "second")) != total \
+            or sum(result["by_session"][k]["total_trades"]
+                   for k in ("Asia", "London", "Overlap", "NY")) != total \
+            or sum(result["by_regime"][k]["total_trades"]
+                   for k in ("trend", "range")) > total:
+        raise ValueError("mtf12 report slices do not sum to the book")
     p = result["preset"]
     lines = [
         "# GoldenSwing — Multi-TF $12 Backtest",
@@ -782,8 +861,8 @@ def format_report(result: dict) -> str:
         f"{result['evaluated_bars']:,}, skipped (gap out of POI): "
         f"{result['skipped_gap_out_of_poi']}, skipped (bad stop): "
         f"{result['skipped_bad_stop']}, hard-veto blocked: "
-        f"{result.get('veto_blocked', 0)} "
-        f"(veto {'ON' if result.get('veto_enabled', True) else 'OFF'}).",
+        f"{result['veto_blocked']} "
+        f"(veto {'ON' if result['veto_enabled'] else 'OFF'}).",
         "",
         f"**Balance:** ${result['start_balance']:.2f} | "
         f"**Risk:** {result['risk_pct']:.1%} = "

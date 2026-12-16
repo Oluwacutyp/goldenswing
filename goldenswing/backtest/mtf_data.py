@@ -40,7 +40,7 @@ _GRANULARITIES = {"M1", "M5", "M15", "M30", "H1", "H2", "H3", "H4",
 # Canonical OANDA instrument only: a respelled lowercase
 # "xau_usd" passed to the API under an XAU_USD cache name is
 # a symbol-identity lie, refused rather than normalized.
-_INSTRUMENT_OK = re.compile(r"^[A-Z0-9]+(_[A-Z0-9]+)*$")
+_INSTRUMENT_OK = re.compile(r"^[A-Z0-9]+_[A-Z0-9]+(_[A-Z0-9]+)?$")
 _EPOCH_FLOOR = pd.Timestamp("1980-01-01", tz="UTC")
 _TIME_CEIL = pd.Timestamp("2100-12-31", tz="UTC")
 _GRAN_MINUTES = {"S5": 5 / 60, "S10": 10 / 60, "S15": 0.25,
@@ -75,11 +75,14 @@ def _spacing_proves(df: pd.DataFrame, granularity: str) -> bool:
         .dt.total_seconds() / 60.0
     if (diffs < 0.9 * minutes).any():
         return False
-    # Median step IS the granularity: regular 54/90-minute
+    # Median step IS the granularity: regular 54/66/90-minute
     # bars are not H1 however complete their coverage looks.
+    # MN1 months genuinely vary (28-31d); every other tape has
+    # an exact median step (DST moves two D1/W1 steps a year).
     if len(df) < 10:
         return bool(diffs.min() <= 1.1 * minutes)
-    return bool(0.9 * minutes < diffs.median() < 1.1 * minutes)
+    lo, hi = (0.9, 1.1) if granularity == "MN1" else (0.98, 1.02)
+    return bool(lo * minutes < diffs.median() < hi * minutes)
 
 
 def _strict_ts(value, what: str) -> pd.Timestamp:

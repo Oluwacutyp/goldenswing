@@ -158,12 +158,33 @@ def _validate_bars(bars) -> None:
     if np.any(highs < lows):
         raise ValueError("bars high < low")
     # Row order IS time order for labeling: an unsorted or
-    # duplicated time index labels the future as the past.
-    if isinstance(bars.index, pd.DatetimeIndex) and (
-            not bars.index.is_monotonic_increasing
-            or bars.index.has_duplicates):
+    # duplicated index labels the future as the past.  The
+    # index IS the chronology claim whatever its dtype (bt6b,
+    # same rule as forecast walk-forward): only a strictly
+    # increasing datetime or finite numeric index is a time
+    # order this labeler will trust — a reversed numeric or
+    # lexical string index states no honest order.
+    idx = bars.index
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.hasnans or not idx.is_monotonic_increasing \
+                or idx.has_duplicates:
+            raise ValueError(
+                "bars time index must be strictly increasing")
+    elif pd.api.types.is_numeric_dtype(idx.dtype) \
+            and not pd.api.types.is_bool_dtype(idx.dtype) \
+            and not pd.api.types.is_complex_dtype(idx.dtype):
+        vals = idx.to_numpy(dtype=float)
+        if not np.all(np.isfinite(vals)) or (
+                len(vals) > 1 and not np.all(np.diff(vals) > 0)):
+            raise ValueError(
+                "bars numeric index must be finite and strictly "
+                "increasing (reversed/shuffled rows label the "
+                "future as the past)")
+    else:
         raise ValueError(
-            "bars time index must be strictly increasing")
+            f"bars index dtype {idx.dtype} states no verifiable "
+            "chronology — datetime or strictly increasing "
+            "numeric index required")
     # A close/open outside [low, high] is a corrupt bar; it
     # minted SELL labels from a close 10x above the high.
     if np.any(closes < lows) or np.any(closes > highs):
@@ -197,8 +218,10 @@ class TripleBarrierLabeler:
     """
 
     def __init__(self, config: TripleBarrierConfig | None = None) -> None:
+        # Exact type: a subclass overriding validate() can
+        # mint labels from a NaN/negative config (bt6b).
         if config is not None \
-                and not isinstance(config, TripleBarrierConfig):
+                and type(config) is not TripleBarrierConfig:
             raise ValueError(
                 f"config must be TripleBarrierConfig, got "
                 f"{type(config).__name__}")
@@ -207,6 +230,10 @@ class TripleBarrierLabeler:
         self.config.validate()
 
     def label_bars(self, bars: pd.DataFrame) -> pd.DataFrame:
+        if type(self.config) is not TripleBarrierConfig:
+            raise ValueError(
+                "config must be TripleBarrierConfig, got "
+                f"{type(self.config).__name__}")
         self.config.validate()
         _validate_bars(bars)
         cfg = self.config
@@ -375,20 +402,59 @@ class TripleBarrierLabeler:
         pu_mask = labeled["is_purged"].tolist() \
             if labeled["is_purged"].dtype == bool else []
         hold_list = labeled["holding_bars"].tolist()
+        # Label/reason/R consistency (bt6b): the labeler can
+        # only mint the combinations below.  A BUY stopped out,
+        # a NO_TRADE carrying hindsight profit, an invented
+        # exit reason, or a row neither evaluated nor purged
+        # is a forged frame — its expectancy is not evidence.
+        r_list = labeled["realized_r"].tolist()
+        directional_reasons = {
+            LABEL_BUY: {"BUY_TP_HIT", "TIME_EXPIRY_BUY"},
+            LABEL_SELL: {"SELL_TP_HIT", "TIME_EXPIRY_SELL"}}
+        no_trade_reasons = {"DUAL_HIT_NEUTRALIZED", "SL_HIT",
+                            "TIME_EXPIRY_NO_TRADE"}
+        unevaluated_reasons = {"NOT_EVALUATED", "INVALID_ATR",
+                               "FEASIBILITY_SKIPPED",
+                               "TRUNCATED_HORIZON"}
         for j in range(n):
-            if ev_mask and pu_mask and ev_mask[j] and pu_mask[j]:
-                corrupt.append("row both evaluated and purged")
-                break
-            if ev_mask and ev_mask[j] and reasons_all[j] in (
-                    "NOT_EVALUATED", "INVALID_ATR",
-                    "FEASIBILITY_SKIPPED", "TRUNCATED_HORIZON"):
-                corrupt.append("evaluated row not evaluated")
+            if ev_mask and pu_mask and ev_mask[j] == pu_mask[j]:
+                corrupt.append(
+                    "row not exactly one of evaluated/purged")
                 break
             if labels[j] in (LABEL_BUY, LABEL_SELL) and (
                     not ev_mask or not ev_mask[j]
                     or hold_list[j] == 0):
                 corrupt.append(
                     "directional label without evaluated holding")
+                break
+            if not ev_mask:
+                continue
+            reason, r_val = reasons_all[j], r_list[j]
+            if ev_mask[j]:
+                if hold_list[j] == 0:
+                    corrupt.append("evaluated row with no holding")
+                    break
+                if labels[j] in directional_reasons:
+                    if reason not in directional_reasons[labels[j]] \
+                            or not (isinstance(r_val, (int, float))
+                                    and r_val > 0):
+                        corrupt.append(
+                            "directional label/reason/R "
+                            "inconsistent")
+                        break
+                elif reason not in no_trade_reasons or not (
+                        isinstance(r_val, (int, float))
+                        and r_val <= 0) or (
+                        reason == "TIME_EXPIRY_NO_TRADE"
+                        and r_val != 0):
+                    corrupt.append(
+                        "NO_TRADE label/reason/R inconsistent")
+                    break
+            elif labels[j] != LABEL_NO_TRADE \
+                    or reason not in unevaluated_reasons \
+                    or hold_list[j] != 0 or r_val != 0:
+                corrupt.append("unevaluated row carries a label/"
+                               "outcome")
                 break
         if corrupt:
             return TripleBarrierMetrics(

@@ -71,6 +71,9 @@ def measure_outcome(df, cand) -> dict | None:
     ``r_net``, potential R the MFE (the best the trade ever
     offered).  None when the risk cannot be formed.
     """
+    playbook = getattr(cand, "playbook", None)
+    if type(playbook) is not str or not playbook.strip():
+        return None        # unidentified family: unmeasured row
     oc = getattr(cand, "outcome", None)
     if oc is None:
         return None
@@ -97,6 +100,15 @@ def measure_outcome(df, cand) -> dict | None:
     if str(getattr(oc, "exit_reason", "")) not in (
             "target", "stop", "trail", "timeout", "partial"):
         return None
+    # A signal stamp, when carried, must BE the signal bar's stamp
+    # (a 2030 stamp measured on a 2026 frame is another signal).
+    stamp = getattr(sig, "timestamp", None)
+    if stamp is not None:
+        import pandas as _pd
+        if not isinstance(df.index, _pd.DatetimeIndex) \
+                or not isinstance(stamp, _pd.Timestamp) \
+                or stamp != df.index[sig_idx]:
+            return None
     arrs = _frame_arrays(df)
     if arrs is None:
         return None
@@ -166,13 +178,19 @@ def measure_outcome(df, cand) -> dict | None:
     # Banked-leg flags must be corroborated by the bars (or by
     # the planned leg price touching): a forged tp_taken on flat
     # bars inflated reach rates.  TP2 without TP1 is corrupt.
-    for flag, price_attr, reached in (
-            ("tp1_taken", "tp1_price", tp1_reached),
-            ("tp2_taken", "tp2_price", tp2_reached)):
+    for flag, price_attr, reached, planned in (
+            ("tp1_taken", "tp1_price", tp1_reached, tp1),
+            ("tp2_taken", "tp2_price", tp2_reached, tp2)):
         taken = getattr(oc, flag, False)
         if taken is True and not reached:
+            # Corroboration needs the PLANNED leg: a forged leg
+            # price a tick past the fill "reached" on any bar and
+            # inflated reach rates.  The banked leg must sit at or
+            # beyond its planned target and have traded there.
             leg = _fin(getattr(oc, price_attr, None))
-            if leg is None or not _reached(leg):
+            if leg is None or planned is None \
+                    or (leg - planned) * d < -1e-9 \
+                    or not _reached(leg):
                 return None
         elif taken not in (True, False):
             return None
@@ -182,7 +200,7 @@ def measure_outcome(df, cand) -> dict | None:
     if tp2_reached and not tp1_reached:
         return None
     return {
-        "playbook": getattr(cand, "playbook", None),
+        "playbook": playbook.strip(),
         "signal_index": sig_idx,
         "entry_index": entry_idx,
         "exit_index": exit_idx,
@@ -221,13 +239,28 @@ def summarize_family(rows) -> dict:
         if not isinstance(r, dict) or id(r) in seen_ids:
             continue
         seen_ids.add(id(r))
+        # Identity is required, exact and consistent: a row with
+        # no playbook/signal/entry identity (or a respelled
+        # "1" signal, entry not signal+1, exit before entry,
+        # epsilon risk, junk reason) is unmeasured — absent
+        # identity used to bypass dedupe and count twice.
+        playbook = r.get("playbook")
         sig_idx = _int_ok(r.get("signal_index"))
-        if sig_idx is not None and "playbook" in r:
-            key = (str(r.get("playbook")), sig_idx,
-                   _int_ok(r.get("entry_index")))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
+        entry_idx = _int_ok(r.get("entry_index"))
+        exit_idx = _int_ok(r.get("exit_index"))
+        risk = _fin(r.get("risk"))
+        if type(playbook) is not str or not playbook.strip() \
+                or sig_idx is None or sig_idx < 0 \
+                or entry_idx != sig_idx + 1 \
+                or exit_idx is None or exit_idx < entry_idx \
+                or r.get("exit_reason") not in (
+                    "target", "stop", "trail", "timeout", "partial") \
+                or risk is None or risk < MIN_RISK_ABS:
+            continue
+        key = (playbook.strip().casefold(), sig_idx, entry_idx)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         vals = {k: _fin(r.get(k)) for k in
                 ("mfe_r", "mae_r", "realized_r", "potential_r")}
         if any(v is None or abs(v) > MAX_R for v in vals.values()):

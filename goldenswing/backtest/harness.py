@@ -45,12 +45,41 @@ RISK_PCT = 0.01       # 1% of equity per trade
 # Clean inputs pass through byte-identical.
 
 def _fin(x) -> float | None:
-    """Finite float or None.  Bools and strings are not numbers here."""
-    if isinstance(x, bool) or not isinstance(
-            x, (int, float, np.integer, np.floating)):
+    """Finite float or None.  Bools and strings are not numbers here.
+
+    Lying subclasses read at their UNDERLYING value (bt6a): a float
+    subclass whose __float__ claims 999 over a stored 90, or an int
+    subclass whose __eq__ claims every direction, must never mint
+    geometry the stored value does not carry."""
+    if isinstance(x, (bool, np.bool_)):
         return None
-    v = float(x)
+    try:
+        if isinstance(x, int):
+            v = float(int.__int__(x))
+        elif isinstance(x, float):
+            v = float.__float__(x)
+        elif isinstance(x, (np.integer, np.floating)):
+            v = float(x.item())
+        else:
+            return None
+    except (OverflowError, ValueError):
+        return None
     return v if math.isfinite(v) else None
+
+
+def _plain_str(x) -> str | None:
+    """Underlying plain str, or None (a strip/eq lie reads as stored)."""
+    return str.__str__(x) if isinstance(x, str) else None
+
+
+def _plain_items(x):
+    """Underlying list/tuple items, or None.  A list subclass whose
+    __iter__ yields targets it does not store is read as stored."""
+    if isinstance(x, list):
+        return list(list.__iter__(x))
+    if isinstance(x, tuple):
+        return list(tuple.__iter__(x))
+    return None
 
 
 def _pos(x) -> float | None:
@@ -59,13 +88,17 @@ def _pos(x) -> float | None:
 
 
 def _dir_ok(d) -> bool:
-    return isinstance(d, (int, np.integer)) \
-        and not isinstance(d, bool) and d in (1, -1)
+    v = _int_ok(d)
+    return v in (1, -1)
 
 
 def _int_ok(i) -> int | None:
-    if isinstance(i, (int, np.integer)) and not isinstance(i, bool):
-        return int(i)
+    if isinstance(i, (bool, np.bool_)):
+        return None
+    if isinstance(i, int):
+        return int.__int__(i)
+    if isinstance(i, np.integer):
+        return int(i.item())
     return None
 
 
@@ -83,10 +116,11 @@ def _targets(sig, entry: float | None = None,
     raw = getattr(sig, "targets", None)
     if raw is None:
         return []
-    if not isinstance(raw, (list, tuple)):
+    items = _plain_items(raw)
+    if items is None:
         return None
     out = []
-    for p in raw:
+    for p in items:
         v = _pos(p)
         if v is None or (entry is not None and d is not None
                          and (v - entry) * d <= 0):
@@ -117,32 +151,38 @@ def _frame_arrays(df):
     possible bars (finite positive OHLC, body inside [low, high]);
     a corrupt bar inside a trade's walk voids the outcome — unknown
     is not a hold, and it is not a fill either."""
-    if not isinstance(df, pd.DataFrame) or not len(df):
+    # Exact frame type: a DataFrame subclass overriding __getitem__
+    # fabricated a high column (bt6a) — its stored bars are not
+    # what the simulator would read, so it reads absent.
+    if type(df) is not pd.DataFrame or not len(df):
         return None
     # A datetime clock that is unsorted, duplicated or NaT makes
     # positional order a lie (future bars read as past): absent.
     # Non-datetime indexes (positional fixtures) carry no clock claim.
-    if isinstance(df.index, pd.DatetimeIndex) and (
+    if type(df.index) is pd.DatetimeIndex and (
             df.index.isna().any()
             or not df.index.is_monotonic_increasing
             or df.index.has_duplicates):
         return None
     cols = ("open", "high", "low", "close")
-    if any(c not in df.columns for c in cols) \
-            or df.columns.duplicated().any():
+    plain_cols = [_plain_str(c) for c in df.columns]
+    if any(c is None for c in plain_cols) \
+            or len(set(plain_cols)) != len(plain_cols) \
+            or any(c not in plain_cols for c in cols):
         return None
     arrs = []
     for c in cols:
+        series = df.iloc[:, plain_cols.index(c)]
         # String/bool/object prices are not prices: pd.to_numeric
         # would happily coerce "100" and True into fills.
-        if not pd.api.types.is_numeric_dtype(df[c]) \
-                or pd.api.types.is_bool_dtype(df[c]) \
-                or pd.api.types.is_complex_dtype(df[c]):
+        if not pd.api.types.is_numeric_dtype(series) \
+                or pd.api.types.is_bool_dtype(series) \
+                or pd.api.types.is_complex_dtype(series):
             return None  # complex prices: the imaginary part is not
             # discarded into a fill
         try:
             arrs.append(pd.to_numeric(
-                df[c], errors="coerce").to_numpy(dtype=float))
+                series, errors="coerce").to_numpy(dtype=float))
         except (TypeError, ValueError):
             return None
     o, h, l, cl = arrs
@@ -176,7 +216,7 @@ def _signal_head(df, sig, horizon):
     last = min(t + hz, n - 1)
     if not _clock_ok(df, sig, t, last):
         return None
-    return arrs, t, int(d), entry, inv, last
+    return arrs, t, _int_ok(d), entry, inv, last
 
 
 def _risk_ok(risk: float, entry: float) -> bool:
@@ -207,11 +247,13 @@ def _clock_ok(df, sig, t: int, last: int) -> bool:
     weekends included) — a 6-week hole read as adjacent bars
     fabricated next-bar entry and hold time.  Positional frames
     and unstamped signals carry no clock claim."""
-    if not isinstance(df.index, pd.DatetimeIndex):
+    if type(df.index) is not pd.DatetimeIndex:
         return True
     idx = df.index
     stamp = getattr(sig, "timestamp", None)
     if stamp is not None:
+        if isinstance(stamp, str):
+            stamp = _plain_str(stamp)
         try:
             ts = pd.Timestamp(stamp)
         except (ValueError, TypeError, OverflowError):
@@ -230,6 +272,36 @@ def _clock_ok(df, sig, t: int, last: int) -> bool:
         if len(gaps) and gaps.max() > pd.Timedelta(days=4):
             return False
     return True
+
+
+def _snapshot_signal(sig, t, d, inv, targets):
+    """Plain copy of the signal facts the trade was measured on.
+
+    The outcome must not alias the caller's signal: mutating
+    sig.score/index/targets after simulation rewrote book metrics
+    (bt6a).  Fields are the plain values actually read."""
+    score = _fin(getattr(sig, "score", None))
+    kind = _plain_str(getattr(sig, "kind", None)) or ""
+    atr = _fin(getattr(sig, "atr", None))
+    entry_ref = _fin(getattr(sig, "entry_ref", None))
+    broker = _fin(getattr(sig, "broker_stop", None))
+    factors = _plain_items(getattr(sig, "factors", None)) or []
+    zone = _plain_items(getattr(sig, "entry_zone", None)) or []
+    zone_f = tuple(v for v in (_pos(z) for z in zone) if v)
+    stamp = getattr(sig, "timestamp", None)
+    if isinstance(stamp, str):
+        stamp = _plain_str(stamp)
+    return GoldenSignal(
+        index=t, timestamp=stamp, direction=d,
+        score=score if score is not None else 0.0, kind=kind,
+        factors=[f for f in (_plain_str(x) for x in factors) if f],
+        entry_zone=zone_f if len(zone_f) == 2 else (0.0, 0.0),
+        entry_ref=entry_ref if entry_ref is not None else 0.0,
+        invalidation=inv,
+        broker_stop=broker if broker is not None else 0.0,
+        targets=list(targets),
+        atr=atr if atr is not None else 0.0,
+        sweep_index=_int_ok(getattr(sig, "sweep_index", None)))
 
 
 # --------------------------------------------------------------- simulation
@@ -307,7 +379,8 @@ def simulate_signal(df: pd.DataFrame, sig: GoldenSignal,
     r_net = d * (exit_price - entry) / risk - cost_f / risk
     if not math.isfinite(r_net):
         return None
-    return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
+    return Outcome(signal=_snapshot_signal(sig, t, d, stop, targets),
+                   entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t)
 
@@ -422,7 +495,7 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
     TP2/runner +1.0R steps).  Refusals are visible as ``None``
     outcomes, so a re-validation can count them.
     """
-    if not isinstance(exits, ExitConfig) or not exits.usable():
+    if not isinstance(exits, ExitConfig) or not ExitConfig.usable(exits):
         return None
     head = _signal_head(df, sig, exits.horizon)
     if head is None:
@@ -554,7 +627,8 @@ def _simulate_signal_v2_ladder(df: pd.DataFrame, sig: GoldenSignal,
         - exits.cost * (1.0 + 0.5 * banked_frac) / risk
     if not math.isfinite(r_net):
         return None
-    return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
+    return Outcome(signal=_snapshot_signal(sig, t, d, inv, targets),
+                   entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=tp1_done,
                    wicked_inv=wicked, ladder=True,
@@ -566,7 +640,7 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
                        exits: ExitConfig | None = None) -> Outcome | None:
     if exits is None:
         exits = ExitConfig()
-    if not isinstance(exits, ExitConfig) or not exits.usable():
+    if not isinstance(exits, ExitConfig) or not ExitConfig.usable(exits):
         return None
     if exits.nina_ladder:
         return _simulate_signal_v2_ladder(df, sig, exits)
@@ -662,7 +736,8 @@ def simulate_signal_v2(df: pd.DataFrame, sig: GoldenSignal,
         - exits.cost * (1.0 + 0.5 * banked_frac) / risk
     if not math.isfinite(r_net):
         return None
-    return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
+    return Outcome(signal=_snapshot_signal(sig, t, d, inv, targets),
+                   entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=partial_done,
                    wicked_inv=wicked)
@@ -678,6 +753,15 @@ def _geometry_ok(o) -> bool:
     idx = _int_ok(getattr(sig, "index", None)) if sig is not None else None
     entry = _int_ok(getattr(o, "entry_index", None))
     exit_idx = _int_ok(getattr(o, "exit_index", None))
+    reason = _plain_str(getattr(o, "exit_reason", None))
+    if hasattr(o, "exit_reason") and reason not in (
+            "target", "stop", "timeout", "trail", "partial"):
+        return False  # forged exit vocabulary is not a trade
+    for flag in ("partial_taken", "wicked_inv", "ladder",
+                 "tp1_taken", "tp2_taken"):
+        if hasattr(o, flag) and not isinstance(
+                getattr(o, flag), bool):
+            return False
     return not (
         (sig is not None and idx is None)
         or (hasattr(o, "entry_index") and entry is None)
@@ -841,8 +925,8 @@ def _check_run_frame(df, primary_threshold, thresholds=()):
     """Named refusal for frames a backtest cannot honestly run on:
     no clock, an unsorted/duplicated clock (span and signal indices
     would lie), or a degenerate threshold.  Returns the span years."""
-    if not isinstance(df, pd.DataFrame) or len(df) < 2 \
-            or not isinstance(df.index, pd.DatetimeIndex) \
+    if type(df) is not pd.DataFrame or len(df) < 2 \
+            or type(df.index) is not pd.DatetimeIndex \
             or df.index.isna().any() \
             or not df.index.is_monotonic_increasing \
             or df.index.has_duplicates:
@@ -1033,7 +1117,7 @@ def run_backtest2(df: pd.DataFrame, primary_threshold: float = 60.0,
         raise ValueError("confirm_window must be a non-negative int")
     confirm_window = cw
     if exits is not None and (not isinstance(exits, ExitConfig)
-                              or not exits.usable()):
+                              or not ExitConfig.usable(exits)):
         raise ValueError(
             "exits must be a usable ExitConfig (junk exits used to "
             "silently run zero signals)")

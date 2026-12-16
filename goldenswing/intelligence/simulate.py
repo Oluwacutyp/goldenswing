@@ -88,6 +88,13 @@ class SimulatedOutcome:
             raise ValueError("expired outcome carries exit price/R")
         if self.exit_ts is not None and self.exit_ts < self.fill_ts:
             raise ValueError("outcome exit precedes its fill")
+        if self.exit_ts is not None \
+                and self.exit_ts > self.fill_ts \
+                and self.bars_held == 0:
+            # A later exit bar was held at least one bar; zero
+            # held with a later exit stamp is forged coherence.
+            raise ValueError(
+                "outcome bars_held incoherent with exit_ts")
         if self.exit == "stop" and self.r_net is not None \
                 and self.r_net > 0:
             raise ValueError("stop outcome cannot pay positive R")
@@ -181,12 +188,33 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
         from .data import load_forward
         forward = load_forward(as_of, entry_tf, hours=8.0)
     forward_raw = forward
+    if isinstance(forward, pd.DataFrame) and len(forward) \
+            and isinstance(forward.index, pd.DatetimeIndex) \
+            and forward.index.has_duplicates:
+        # Duplicate forward stamps (two truths for one bar) used
+        # to drop the whole forward stream silently and fabricate
+        # an expiry (bt6a).
+        raise ValueError(
+            "forward bars carry duplicate timestamps — "
+            "outcome cannot be recorded honestly")
     forward = sound_bars(forward)
     if len(forward):
         # Pre-as_of bars supplied as forward are lookahead into
         # the decision window: absent (the closed frame is
         # their only honest source).
         forward = forward[forward.index >= as_of]
+        # A forward bar restating a closed bar with different
+        # OHLC is a conflicting duplicate (bt6a): silently
+        # keep-first hid which bar actually traded.
+        overlap = frame.index.intersection(forward.index)
+        if len(overlap):
+            cols = ["open", "high", "low", "close"]
+            closed_ohlc = frame.loc[overlap, cols]
+            forward_ohlc = forward.loc[overlap, cols]
+            if not closed_ohlc.equals(forward_ohlc):
+                raise ValueError(
+                    "forward bars conflict with closed bars at "
+                    f"{overlap[0]} — duplicate bar, two truths")
         frame = pd.concat([frame, forward]).sort_index()
         frame = frame[~frame.index.duplicated(keep="first")]
     if entry_tf not in frames and not len(frame):
@@ -292,7 +320,11 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
         op = float(row["open"])
         stop_hit = row["low"] <= stop if direction > 0 \
             else row["high"] >= stop
-        target_hit = target is not None and (
+        # Fill-bar target excluded (bt6a, real_trader parity):
+        # the favourable extreme may precede the intrabar limit
+        # touch, so booking target R on the fill bar fabricates
+        # sequence.  Stop on the fill bar still books (conservative).
+        target_hit = j > fill_idx and target is not None and (
             row["high"] >= target if direction > 0
             else row["low"] <= target)
         if stop_hit:

@@ -162,7 +162,8 @@ def test_native_corrupt_absent_or_loud():
 def test_mtf12_resample_unsorted_corrupt_downward():
     shuffled = _corrupt().sample(frac=1.0, random_state=1)
     out = mtf12_resample(shuffled, "H4")
-    assert len(out) >= 1
+    # bt6: buckets left partial by corrupt bars are absent, never
+    # dressed as full H4 bars; whatever survives is finite.
     assert np.isfinite(out[["open", "high", "low", "close"]]
                        .to_numpy()).all()
     with pytest.raises(ValueError):

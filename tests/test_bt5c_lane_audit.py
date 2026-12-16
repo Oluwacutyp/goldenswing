@@ -34,7 +34,7 @@ from goldenswing.features import FAMILIES
 from goldenswing.live.multitf import TimeframeConfig
 
 W = ("2026-01-01 00:00:00+00:00", "2026-01-13 11:00:00+00:00", 300,
-     "deadbeef")
+     "d" * 64)
 
 
 def _df(n=300, start="2026-01-01", freq="1h", price=100.0):
@@ -256,11 +256,18 @@ def test_family_index_stale_epsilon_forged():
 
 
 def test_summarize_family_dedupe_bounds_overflow():
-    row = {"mfe_r": 2.0, "mae_r": 0.5, "realized_r": 1.0,
+    row = {"playbook": "p", "signal_index": 1, "entry_index": 2,
+           "exit_index": 3, "exit_reason": "target", "risk": 1.25,
+           "mfe_r": 2.0, "mae_r": 0.5, "realized_r": 1.0,
            "potential_r": 2.0, "tp1_reached": True,
            "tp2_reached": False}
     assert summarize_family([row, row, row])["n"] == 1   # alias dedupe
-    assert summarize_family([dict(row), dict(row)])["n"] == 2
+    # bt6: same playbook/signal identity is one trade, respelled
+    # or copied; a different signal is a second trade.
+    assert summarize_family([dict(row), dict(row)])["n"] == 1
+    assert summarize_family(
+        [dict(row), dict(row, signal_index=5, entry_index=6,
+                         exit_index=7)])["n"] == 2
     forged = {**row, "realized_r": 100.0}                # realized > MFE
     assert summarize_family([forged])["n"] == 0
     huge = {"mfe_r": 1e308, "mae_r": 0.0, "realized_r": 1e308,
@@ -465,8 +472,8 @@ def test_hierarchy_stamps_from_attrs_and_verdict_guard(monkeypatch):
 
 
 # ---------------------------------------------------------- reports
-def _anchor(ret, pf, avg):
-    return _vr(ret, 10.0, trades=199, n_signals=199,
+def _anchor(ret, pf, avg, window=W):
+    return _vr(ret, 10.0, trades=199, n_signals=199, window=window,
                book=_book(ret, pf=pf, avg=avg, trades=199, wins=100))
 
 
@@ -475,7 +482,8 @@ def test_features_report_completeness_and_anchor():
                book=_book(18.17, pf=1.16, avg=0.08, trades=199,
                           wins=100))
     fams = {fam: _cr() for fam in FAMILIES}
-    r = AblationResult(bars=300, start="a", end="b", years=0.03,
+    r = AblationResult(bars=300, start=W[0], end=W[1],
+                       years=12.458 / 365.25,
                        peers_available={"silver": True,
                                         "dollar": False},
                        base=base, families=fams, all_features=_cr())
@@ -494,31 +502,33 @@ def test_features_report_completeness_and_anchor():
 
 
 def test_context_aoc_report_peers_anchors_diag():
-    results = {"phase2": _anchor(18.17, 1.16, 0.08),
-               "combo_a": _anchor(25.62, 1.22, 0.1),
-               "full_stack": _vr()}
+    wk = window_key(_df())
+    results = {"phase2": _anchor(18.17, 1.16, 0.08, window=wk),
+               "combo_a": _anchor(25.62, 1.22, 0.1, window=wk),
+               "full_stack": _vr(window=wk)}
     for name in context_ablation.ADDITIONS:
-        results[name] = _vr()
+        results[name] = _vr(window=wk)
     text = context_ablation.build_context_report(
         results, _df(), {"silver": False, "dollar": False})
     assert "UNAVAILABLE" in text
-    drift = dict(results, phase2=_anchor(-50.0, 0.5, -0.1))
+    drift = dict(results, phase2=_anchor(-50.0, 0.5, -0.1, window=wk))
     with pytest.raises(ValueError):
         context_ablation.build_context_report(
             drift, _df(), {"silver": True, "dollar": True})
-    bundle = {"results": {"phase2": _anchor(18.17, 1.16, 0.08),
-                          "combo_a": _anchor(25.62, 1.22, 0.1),
-                          "aoc": _vr(), "patterns_ctx": _vr(),
-                          "patterns_ctx+aoc": _vr()},
-              "diag": {"aoc_gate_hits": 1, "n_signals": 3,
+    bundle = {"results": {"phase2": _anchor(18.17, 1.16, 0.08, window=wk),
+                          "combo_a": _anchor(25.62, 1.22, 0.1, window=wk),
+                          "aoc": _vr(window=wk),
+                          "patterns_ctx": _vr(window=wk),
+                          "patterns_ctx+aoc": _vr(window=wk)},
+              "diag": {"aoc_gate_hits": 1, "n_signals": 250,
                        "patterns_gate_hits": 999999,
-                       "patterns_n_signals": 3},
+                       "patterns_n_signals": 250},
               "peers_available": {"silver": False, "dollar": True}}
     with pytest.raises(ValueError):           # patterns hits unchecked
         aoc_ablation.build_aoc_report(bundle, _df())
     bundle["diag"]["patterns_gate_hits"] = 2
     text = aoc_ablation.build_aoc_report(bundle, _df())
     assert "UNAVAILABLE" in text
-    bundle["results"]["phase2"] = _anchor(-50.0, 0.5, -0.1)
+    bundle["results"]["phase2"] = _anchor(-50.0, 0.5, -0.1, window=wk)
     with pytest.raises(ValueError):           # anchor drift
         aoc_ablation.build_aoc_report(bundle, _df())

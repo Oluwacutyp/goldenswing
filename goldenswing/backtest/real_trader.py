@@ -51,7 +51,17 @@ from ..live.multitf import (
     find_swings,
     get_preset,
 )
-from .harness import _dir_ok, _fin, _frame_arrays, _int_ok, _pos
+from .harness import (
+    _dir_ok,
+    _fin,
+    _frame_arrays,
+    _friction_ok,
+    _int_ok,
+    _plain_items,
+    _plain_str,
+    _pos,
+    _risk_ok,
+)
 from .mtf12 import (
     TF_MINUTES,
     _closed_pos,
@@ -108,8 +118,8 @@ def _utc_index(frame) -> pd.DatetimeIndex | None:
     (non-datetime, NaT, unsorted, duplicated).  Naive stamps are
     read as UTC (repo convention); aware stamps convert — Asia
     pools keyed on local hour were session lookahead/mislabels."""
-    if not isinstance(frame, pd.DataFrame) \
-            or not isinstance(frame.index, pd.DatetimeIndex) \
+    if type(frame) is not pd.DataFrame \
+            or type(frame.index) is not pd.DatetimeIndex \
             or frame.index.isna().any() \
             or not frame.index.is_monotonic_increasing \
             or frame.index.has_duplicates:
@@ -230,10 +240,12 @@ def find_fvgs(bars: pd.DataFrame) -> list[dict]:
     for i in range(2, len(bars)):
         if not (valid[i] and valid[i - 1] and valid[i - 2]):
             continue
-        if lows[i] > highs[i - 2]:
+        # Epsilon gaps are float dust, not displacement (bt6a).
+        dust = max(1e-7, abs(float(lows[i])) * 1e-10)
+        if lows[i] - highs[i - 2] > dust:
             out.append({"direction": 1, "top": float(lows[i]),
                         "bottom": float(highs[i - 2]), "index": i})
-        elif highs[i] < lows[i - 2]:
+        elif lows[i - 2] - highs[i] > dust:
             out.append({"direction": -1, "top": float(lows[i - 2]),
                         "bottom": float(highs[i]), "index": i})
     return out
@@ -259,10 +271,12 @@ def detect_sweep(trig_win: pd.DataFrame, pools: list[float],
     _o, highs, lows, closes, valid = arrs
     n = len(trig_win)
     start = max(0, n - 20)
-    if not isinstance(pools, (list, tuple)):
+    items = _plain_items(pools)
+    if items is None:
         return None
-    clean_pools = [p for p in (_pos(x) for x in pools)
-                   if p is not None]
+    clean_pools = [_pos(x) for x in items]
+    if any(p is None for p in clean_pools):
+        return None  # corrupt pool voids the map, never dropped
     best = None
     for k in range(start, n):
         if not valid[k]:
@@ -290,13 +304,15 @@ def detect_displacement(trig_win: pd.DataFrame, atr: float,
     """
     atr = _pos(atr)
     if atr is None or not _dir_ok(direction) \
-            or not isinstance(trig_win, pd.DataFrame) \
+            or type(trig_win) is not pd.DataFrame \
             or len(trig_win) < 5:
         return None
     arrs = _frame_arrays(trig_win)
     if arrs is None or not arrs[4][-1]:
         return None
     o_arr, h_arr, l_arr, c_arr, _valid = arrs
+    if not _risk_ok(atr, float(c_arr[-1])):
+        return None  # epsilon ATR makes any body "displacement"
     body = abs(float(c_arr[-1]) - float(o_arr[-1]))
     rng = float(h_arr[-1]) - float(l_arr[-1])
     if rng <= 0:
@@ -345,11 +361,13 @@ def limit_fill_scan(opens, highs, lows, valid, *, start, last,
     limit outside the POI band filled at invented prices."""
     start_i, last_i = _int_ok(start), _int_ok(last)
     limit_f, top_f, bot_f = _pos(limit), _pos(poi_top), _pos(poi_bottom)
+
+    def _arr(x):
+        items = _plain_items(x)
+        return np.asarray(items if items is not None else x)
+
     try:
-        o = np.asarray(opens)
-        h = np.asarray(highs)
-        l = np.asarray(lows)
-        v = np.asarray(valid)
+        o, h, l, v = _arr(opens), _arr(highs), _arr(lows), _arr(valid)
     except (TypeError, ValueError):
         return None, True
     if start_i is None or last_i is None or not _dir_ok(direction) \
@@ -397,15 +415,19 @@ def _select_target(cands, *, entry, direction, stop_dist):
     farther pool booked target R through a level price had to
     pass first.  Pools behind entry are not opposing pools."""
     entry_f, stop_f = _pos(entry), _pos(stop_dist)
+    items = _plain_items(cands)
     if entry_f is None or stop_f is None or not _dir_ok(direction) \
-            or not isinstance(cands, (list, tuple)):
+            or items is None or not _risk_ok(stop_f, entry_f):
         return None
-    ahead = [p for p in (_pos(c) for c in cands)
-             if p is not None and direction * (p - entry_f) > 0]
+    parsed = [_pos(c) for c in items]
+    if any(p is None for p in parsed):
+        return None  # corrupt candidate voids the map, never dropped
+    ahead = [p for p in parsed
+             if _int_ok(direction) * (p - entry_f) > 0]
     if not ahead:
         return None
     nearest = min(ahead, key=lambda p: abs(p - entry_f))
-    if direction * (nearest - entry_f) / stop_f < MIN_TARGET_R:
+    if _int_ok(direction) * (nearest - entry_f) / stop_f < MIN_TARGET_R:
         return None
     return float(nearest)
 
@@ -425,6 +447,17 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
     are fail-open (no veto), so callers that pass only
     bias/zone/trigger frames still run.
     """
+    # Lying dict subclass reads as its underlying storage (bt6a);
+    # respelled duplicate keys after plain-str canonicalization
+    # are ambiguous and refused.
+    if isinstance(df_by_tf, dict):
+        plain_frames: dict = {}
+        for _k, _v in dict.items(df_by_tf):
+            _pk = _plain_str(_k)
+            if _pk is None or _pk in plain_frames:
+                raise ValueError("df_by_tf keys must be plain TF names")
+            plain_frames[_pk] = _v
+        df_by_tf = plain_frames
     if not isinstance(df_by_tf, dict) \
             or not isinstance(enable_veto, bool):
         raise ValueError(  # noqa: TRY004 - named refusal contract
@@ -433,6 +466,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
     swing_n = _int_ok(getattr(preset, "swing_n", None))
     if swing_n is None or swing_n < 1:
         raise ValueError("preset swing_n must be a positive int")
+    for _tf in (preset.bias_tf, preset.zone_tf, preset.trigger_tf):
+        if type(_tf) is not str or _tf not in TF_MINUTES:
+            raise ValueError(f"unknown preset timeframe {_tf!r}")
     missing = [tf for tf in (preset.bias_tf, preset.zone_tf,
                              preset.trigger_tf) if tf not in df_by_tf]
     if missing:
@@ -442,8 +478,8 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
     def _prep(frame, label):
         # Sort is honest normalization; a duplicated/NaT clock is
         # not — same-timestamp bars are future information twice.
-        if not isinstance(frame, pd.DataFrame) \
-                or not isinstance(frame.index, pd.DatetimeIndex) \
+        if type(frame) is not pd.DataFrame \
+                or type(frame.index) is not pd.DatetimeIndex \
                 or frame.index.isna().any() \
                 or frame.index.has_duplicates:
             raise ValueError(f"{label} frame needs a deduplicated "
@@ -510,6 +546,7 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
                 f"{label} frame clock does not overlap the "
                 "trigger window (stale/future HTF)")
 
+    _check_htf(trigger, "trigger", preset.trigger_tf, trig_dur)
     _check_htf(bias_df, "bias", preset.bias_tf, bias_dur)
     _check_htf(zone, "zone", preset.zone_tf, zone_dur)
     for vtf, vdf in veto_dfs.items():
@@ -703,6 +740,36 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
             i = i + 1 if shadow_blocked else filled_idx + 1
             continue
         target_r = direction * (target - entry) / stop_dist
+        if not _friction_ok(cost_f + slip_f, stop_dist):
+            rejects["friction"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
+        # Clock/spent geometry between signal and fill: a >4d hole
+        # read as adjacent bars, or price already crossing target
+        # or stop before the limit filled, spends the setup —
+        # booking it later fabricates the trade (bt6a).
+        spent = False
+        for k in range(i + 1, filled_idx):
+            if not valid[k] or (times[k] - times[k - 1]) \
+                    > pd.Timedelta(days=4):
+                spent = True
+                break
+            if direction == 1 and (highs[k] >= target
+                                   or lows[k] <= stop):
+                spent = True
+                break
+            if direction == -1 and (lows[k] <= target
+                                    or highs[k] >= stop):
+                spent = True
+                break
+        if filled_idx > i and (times[filled_idx]
+                               - times[filled_idx - 1]) \
+                > pd.Timedelta(days=4):
+            spent = True
+        if spent:
+            rejects["spent_before_fill"] += 1
+            i = i + 1 if shadow_blocked else filled_idx + 1
+            continue
 
         # ---- exit scan: stop wins ties, then target, then opposing
         # structural break, then emergency time stop ----
@@ -710,7 +777,9 @@ def run_real_trader_backtest(df_by_tf: dict[str, pd.DataFrame],
         exit_price, exit_idx, reason = float(closes[last]), last, "timeout"
         corrupt_walk = False
         for k in range(filled_idx, last + 1):
-            if not valid[k]:
+            if not valid[k] or (k > filled_idx and (times[k]
+                                - times[k - 1])
+                                > pd.Timedelta(days=4)):
                 corrupt_walk = True
                 break
             if direction == 1:
@@ -879,7 +948,62 @@ def _row(label: str, s: dict) -> str:
             f"${s['dollar_pnl']:+.2f} |")
 
 
+def _report_slice(s) -> dict:
+    if not isinstance(s, dict):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "report slice must be a dict")
+    out = {}
+    for k in ("total_trades", "win_rate", "total_R", "avg_R",
+               "max_drawdown_R", "profit_factor", "dollar_pnl"):
+        v = dict.get(s, k)
+        if k == "profit_factor" and isinstance(v, float) \
+                and math.isinf(v) and v > 0:
+            out[k] = v
+            continue
+        f = _fin(v)
+        if f is None:
+            raise ValueError(f"report slice {k} must be finite")
+        out[k] = f
+    if out["total_trades"] < 0 or out["total_trades"] % 1:
+        raise ValueError("report total_trades must be a count")
+    return out
+
+
 def format_report(result: dict) -> str:
+    if not isinstance(result, dict):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "report result must be a dict")
+    result = {(_plain_str(k) or k): v
+              for k, v in dict.items(result)}
+    preset = dict.get(result, "preset")
+    if not isinstance(preset, dict):
+        raise ValueError(  # noqa: TRY004 - named refusal
+            "report preset must be a dict")
+    for _k in ("bias_tf", "zone_tf", "trigger_tf"):
+        if _plain_str(dict.get(preset, _k)) is None:
+            raise ValueError("report preset TFs must be plain names")
+    if _int_ok(dict.get(preset, "swing_n")) is None:
+        raise ValueError("report preset swing_n must be an int")
+    for _k in ("summary", "feasible_1unit", "blocked_summary",
+               "blocked_long", "blocked_short"):
+        if _k in result:
+            result[_k] = _report_slice(result[_k])
+    for _group in ("by_direction", "by_killzone", "by_session",
+                   "by_regime", "by_amd", "blocked_by_direction"):
+        grp = dict.get(result, _group)
+        if grp is not None:
+            if not isinstance(grp, dict):
+                raise ValueError(f"report {_group} must be a dict")
+            result[_group] = {
+                (_plain_str(k) or k): _report_slice(v)
+                for k, v in dict.items(grp)}
+    for _k in ("n_trigger_bars", "evaluated_bars", "veto_blocked"):
+        if _k in result and _int_ok(result[_k]) is None:
+            raise ValueError(f"report {_k} must be an int")
+    for _k in ("start_balance", "risk_pct", "risk_money",
+               "cost_per_oz", "slippage_per_oz"):
+        if _k in result and _fin(result[_k]) is None:
+            raise ValueError(f"report {_k} must be finite")
     p = result["preset"]
     lines = [
         "# GoldenSwing — Real-Trader $12 Backtest",
@@ -903,7 +1027,8 @@ def format_report(result: dict) -> str:
         "",
         "| Slice | Trades | Win% | Total R | Avg R | MaxDD R | PF | $ P&L |",
         "|---|---|---|---|---|---|---|---|",
-        _row("ALL (fractional-unit R)", result["summary"]),
+        _row("ALL (fractional-unit R)",
+             _report_slice(result.get("summary"))),
         _row("OANDA 1-unit feasible", result["feasible_1unit"]),
         "",
         "## By direction (shorts are NOT hidden)",

@@ -36,6 +36,7 @@ from .ablation import (
     peers_available,
     peers_line,
     verdict_for,
+    window_key,
 )
 from .data import DEFAULT_CACHE, REPO_ROOT, load_gold_h1, load_peers
 from .harness import _check_run_frame, _fin
@@ -52,6 +53,7 @@ def run_phase4(df: pd.DataFrame, peers: dict | None) -> dict:
     if len(df) < 60:
         raise ValueError("phase4 frame too short to measure")
     check_peers(peers)
+    peers = dict(peers) if isinstance(peers, dict) else peers
     plain_states = MarketReader().read(df)
     featured_states = MarketReader().read(df)
     FeatureEngine().attach(df, featured_states, peers)
@@ -70,6 +72,10 @@ def run_phase4(df: pd.DataFrame, peers: dict | None) -> dict:
 
 
 def _row(label: str, base, res, verdict: str) -> str:
+    if type(label) is not str or "|" in label or "\n" in label \
+            or type(verdict) is not str or "|" in verdict \
+            or "\n" in verdict:
+        raise ValueError("report row would forge table rows")
     check_report_row(base)
     check_report_row(res)
     b = res.book60
@@ -122,10 +128,20 @@ def build_context_report(results: dict, df: pd.DataFrame,
                          peers_available: dict) -> str:
     _check_run_frame(df, 60.0)
     need = ("phase2", "combo_a", "full_stack") + ADDITIONS
-    if not isinstance(results, dict) or any(
-            k not in results or results[k] is None for k in need):
+    if not isinstance(results, dict):
+        raise ValueError("context report needs phase2/combo_a/"  # noqa: TRY004
+                         "additions/full_stack results")
+    results = dict(results)
+    if set(results) != set(need) or any(
+            results[k] is None for k in need):
         raise ValueError("context report needs phase2/combo_a/"
                          "additions/full_stack results")
+    if len({id(results[k]) for k in need}) != len(need):
+        raise ValueError("context rows are the same result object "
+                         "respelled as every config")
+    if any(getattr(results[k], "window", None) != window_key(df)
+           for k in need):
+        raise ValueError("context results did not run on this frame")
     check_peers_available(peers_available)
     base = results["combo_a"]
     anchor = results["phase2"]
@@ -216,7 +232,7 @@ def main4(argv: list[str] | None = None) -> None:
     df = load_gold_h1(Path(args.cache), refresh=args.refresh_data)
     peers = load_peers(refresh=args.refresh_data)
     results = run_phase4(df, peers)
-    peers_avail = peers_available(peers)
+    peers_avail = peers_available(peers, df)
     report = build_context_report(results, df, peers_avail)
     out = REPO_ROOT / "CONTEXT.md"
     out.write_text(report, encoding="utf-8")

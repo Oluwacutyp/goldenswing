@@ -159,10 +159,15 @@ def test_godce_allow_bull_bias_allows_long_blocks_short():
 
 # ------------------------------------------------------------------ variant plumbing
 def _flat_frames(n=400):
-    idx = pd.date_range("2026-01-01", periods=n, freq="15min", tz="UTC")
-    df = pd.DataFrame({"open": 4000.0, "high": 4000.5, "low": 3999.5,
-                       "close": 4000.0, "volume": 10}, index=idx)
-    return {"H4": df, "H1": df, "M15": df, "D1": df, "M5": df, "M1": df}
+    # Each TF on its own honest clock (bt6: mislabelled spacing refused).
+    out = {}
+    for tf, freq in (("H4", "4h"), ("H1", "1h"), ("M15", "15min"),
+                     ("D1", "1D"), ("M5", "5min"), ("M1", "1min")):
+        idx = pd.date_range("2026-01-01", periods=n, freq=freq, tz="UTC")
+        out[tf] = pd.DataFrame(
+            {"open": 4000.0, "high": 4000.5, "low": 3999.5,
+             "close": 4000.0, "volume": 10}, index=idx)
+    return out
 
 
 @pytest.mark.parametrize("variant", list(VARIANTS))

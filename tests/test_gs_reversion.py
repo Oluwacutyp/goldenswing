@@ -719,10 +719,14 @@ def test_family_measurement_unreached_targets():
 
 def test_summarize_family_aggregates():
     rows = [
-        {"mfe_r": 2.0, "mae_r": 0.5, "tp1_reached": True,
+        {"playbook": "p", "signal_index": 1, "entry_index": 2,
+         "exit_index": 3, "exit_reason": "target", "risk": 1.25,
+         "mfe_r": 2.0, "mae_r": 0.5, "tp1_reached": True,
          "tp2_reached": False, "realized_r": 1.0,
          "potential_r": 2.0},
-        {"mfe_r": 0.4, "mae_r": 1.0, "tp1_reached": False,
+        {"playbook": "p", "signal_index": 5, "entry_index": 6,
+         "exit_index": 7, "exit_reason": "stop", "risk": 1.25,
+         "mfe_r": 0.4, "mae_r": 1.0, "tp1_reached": False,
          "tp2_reached": False, "realized_r": -1.0,
          "potential_r": 0.4},
     ]

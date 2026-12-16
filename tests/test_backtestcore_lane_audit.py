@@ -233,7 +233,9 @@ def test_family_measurement_degenerates():
     s = summarize_family([
         {"mfe_r": float("nan"), "mae_r": 1, "tp1_reached": True,
          "tp2_reached": False, "realized_r": 1, "potential_r": 2},
-        {"mfe_r": 2.0, "mae_r": 0.5, "tp1_reached": True,
+        {"playbook": "p", "signal_index": 1, "entry_index": 2,
+         "exit_index": 3, "exit_reason": "target", "risk": 1.25,
+         "mfe_r": 2.0, "mae_r": 0.5, "tp1_reached": True,
          "tp2_reached": False, "realized_r": 1.0, "potential_r": 2.0},
         "junk"])
     assert s["n"] == 1 and s["mean_mfe_r"] == 2.0

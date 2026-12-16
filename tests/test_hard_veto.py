@@ -264,11 +264,29 @@ def test_real_trader_flat_veto_changes_nothing():
     assert on["summary"]["total_trades"] == off["summary"]["total_trades"]
 
 
+
+def _exness_frames(up, veto):
+    """Honest per-TF clocks (bt6: mislabelled spacing is refused):
+    same values, each frame on its own TF spacing with history
+    before the M15 trigger window so closed HTF windows are full."""
+    def relabel(frame, freq, start):
+        out = frame.copy()
+        out.index = pd.date_range(start, periods=len(frame),
+                                  freq=freq, tz="UTC")
+        # Geometrically possible bars (body inside [low, high]).
+        out["high"] = out[["open", "high", "close"]].max(axis=1)
+        out["low"] = out[["open", "low", "close"]].min(axis=1)
+        return out
+    return {"H4": relabel(up, "4h", "2025-09-01"),
+            "H1": relabel(up, "1h", "2025-12-01"),
+            "M15": relabel(up, "15min", "2026-01-05"),
+            "D1": relabel(veto, "1D", "2024-06-01")}
+
+
 def test_exness_strong_veto_blocks_all():
     up = _trend_frames(up=True)
     veto = _downtrend_veto_frame()
-    frames = {"H4": up.copy(), "H1": up.copy(), "M15": up.copy(),
-              "D1": veto}
+    frames = _exness_frames(up, veto)
     preset = PRESETS["intraday"]
     on = run_exness_backtest(frames, preset, enable_veto=True)
     assert on["veto_blocked"] > 0
@@ -291,8 +309,7 @@ def test_exness_flat_veto_changes_nothing():
     flat = pd.DataFrame({"open": 2000.0, "high": 2000.5, "low": 1999.5,
                          "close": 2000.0},
                         index=up.index)
-    frames = {"H4": up.copy(), "H1": up.copy(), "M15": up.copy(),
-              "D1": flat}
+    frames = _exness_frames(up, flat)
     preset = PRESETS["intraday"]
     on = run_exness_backtest(frames, preset, enable_veto=True)
     off = run_exness_backtest(frames, preset, enable_veto=False)
