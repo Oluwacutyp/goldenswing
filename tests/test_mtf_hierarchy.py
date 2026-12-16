@@ -454,12 +454,25 @@ def test_multi_oanda_feed_interface(monkeypatch):
         step = pd.Timedelta(minutes={"D": 1440, "H4": 240, "H1": 60,
                                      "M30": 30, "M15": 15,
                                      "M5": 5}[gran])
+        # Newest bar one full period back: complete=True means its
+        # period has ELAPSED (feed6r lying-complete gate) — a D/H4/H1
+        # bar opened at the current hour is still forming, however
+        # the flag reads, and is rightly dropped as lookahead.
         now = pd.Timestamp.now(tz="UTC").floor("h")
-        return [{"time": (now - step * (n - 1 - i)).isoformat(),
-                 "complete": True,
-                 "mid": {"o": base, "h": base + 1, "l": base - 1,
-                         "c": base + 0.05},
-                 "volume": 10} for i in range(n)]
+        closed = [{"time": (now - step * (n - i)).isoformat(),
+                   "complete": True,
+                   "mid": {"o": base, "h": base + 1, "l": base - 1,
+                           "c": base + 0.05},
+                   "volume": 10} for i in range(n)]
+        # Real OANDA payloads also carry the forming bar
+        # (complete=False, opened at the current period): warm
+        # drops it as lookahead, fetch_new's pricing cross-check
+        # requires its stamp current (battery41).
+        forming = {"time": now.isoformat(), "complete": False,
+                   "mid": {"o": base, "h": base + 1, "l": base - 1,
+                           "c": base + 0.05},
+                   "volume": 10}
+        return closed + [forming]
 
     def _fake_get(path, params, timeout=15.0):
         if path == "/v3/accounts":

@@ -82,6 +82,52 @@ def _plain_items(x):
     return None
 
 
+def _plain_context(x, _seen=frozenset()):
+    """Plain unaliased copy of a signal's declared live_context.
+
+    The coil/impulse facts the ladder TP geometry was measured
+    from ride here; dropping them (the old snapshot) left the
+    outcome signal unable to explain its own targets, while
+    aliasing them would let caller mutation rewrite the book
+    (bt6a).  Only plain fact data survives: dicts with plain
+    str keys, lists/tuples, plain str/int, finite floats,
+    bool/None.  Junk values and cycles read absent, never as
+    evidence."""
+    if isinstance(x, dict):
+        if id(x) in _seen:
+            return {}
+        seen = _seen | {id(x)}
+        out = {}
+        for k in dict.__iter__(x):
+            key = _plain_str(k)
+            if key is None:
+                continue
+            val = _plain_context(dict.__getitem__(x, k), seen)
+            if val is not _CONTEXT_DROP:
+                out[key] = val
+        return out
+    items = _plain_items(x)
+    if items is not None:
+        if id(x) in _seen:
+            return [] if isinstance(x, list) else ()
+        seen = _seen | {id(x)}
+        vals = [_plain_context(v, seen) for v in items]
+        vals = [v for v in vals if v is not _CONTEXT_DROP]
+        return vals if isinstance(x, list) else tuple(vals)
+    if isinstance(x, str):
+        return str.__str__(x)
+    if isinstance(x, bool) or x is None:
+        return x
+    if isinstance(x, (int, np.integer)):
+        iv = _int_ok(x)
+        return iv if iv is not None else _CONTEXT_DROP
+    v = _fin(x)
+    return v if v is not None else _CONTEXT_DROP
+
+
+_CONTEXT_DROP = object()
+
+
 def _pos(x) -> float | None:
     v = _fin(x)
     return v if v is not None and v > 0 else None
@@ -301,7 +347,15 @@ def _snapshot_signal(sig, t, d, inv, targets):
         broker_stop=broker if broker is not None else 0.0,
         targets=list(targets),
         atr=atr if atr is not None else 0.0,
-        sweep_index=_int_ok(getattr(sig, "sweep_index", None)))
+        sweep_index=_int_ok(getattr(sig, "sweep_index", None)),
+        # The setup facts ride the snapshot (battery41): dropping
+        # them left outcome.signal without the impulse geometry
+        # its consumers index, and trend management stamping
+        # into a missing attribute.
+        live_context=_plain_context(
+            getattr(sig, "live_context", None))
+        if isinstance(getattr(sig, "live_context", None), dict)
+        else {})
 
 
 # --------------------------------------------------------------- simulation

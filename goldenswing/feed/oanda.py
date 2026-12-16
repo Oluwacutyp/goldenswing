@@ -638,6 +638,20 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
         raise RuntimeError("OANDA candles reply too large")
     df = normalize_oanda_candles(
         payload, complete_only=complete_only is not False)
+    if complete_only is not False and len(df):
+        # Lying complete flag (feed6r audit): the still-forming
+        # bar stamped complete=True was served as closed
+        # (lookahead).  A closed bar's period has elapsed.
+        # BEFORE the over-return cap (battery41): capping first
+        # let the forming bar eat a slot, so count=5 over a
+        # 1000-candle over-return served 4 closed bars while a
+        # fifth closed bar sat in the payload.
+        _now = pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW
+        if granularity in ("M", "MN1"):
+            df = df[df.index + pd.DateOffset(months=1) <= _now]
+        else:
+            _per = _GRANULARITY_PERIOD_S.get(granularity, 3600)
+            df = df[df.index + pd.Timedelta(seconds=_per) <= _now]
     # Over-return cap: count=5 returning 1000 candles served
     # all 1000; the latest `count` is the contract.
     if len(df) > count:
@@ -698,16 +712,6 @@ def fetch_oanda(instrument: str = INSTRUMENT, granularity: str = "H1",
             raise RuntimeError(
                 f"OANDA candles gap {float(diffs.max()):.0f}s "
                 f"in {granularity} series (spliced history)")
-    if complete_only is not False and len(df):
-        # Lying complete flag (feed6r audit): the still-forming
-        # bar stamped complete=True was served as closed
-        # (lookahead).  A closed bar's period has elapsed.
-        _now = pd.Timestamp.now(tz="UTC") + _FUTURE_SKEW
-        if granularity in ("M", "MN1"):
-            df = df[df.index + pd.DateOffset(months=1) <= _now]
-        else:
-            _per = _GRANULARITY_PERIOD_S.get(granularity, 3600)
-            df = df[df.index + pd.Timedelta(seconds=_per) <= _now]
     return df
 
 

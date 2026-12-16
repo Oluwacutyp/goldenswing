@@ -102,7 +102,16 @@ def _idx_ok(i, n):
 def _summ(rs):
     rs, _nf, _cen = _finite_rs(rs)
     if not rs:
-        return {"n": 0, "nonfinite": _nf, "censored": _cen}
+        # Same shape as the populated summary, stats None:
+        # the |R| cap in _finite_rs drops overflow-scale Rs
+        # (1e308) before _stat ever sees them, and a
+        # zero-candidate playbook row missing exp_r/total_r
+        # crashed any consumer indexing them.  Undefined is
+        # None, never a missing key and never inf in JSON.
+        return {"n": 0, "nonfinite": _nf, "censored": _cen,
+                "exp_r": None, "total_r": None,
+                "h1_exp": None, "h2_exp": None,
+                "win_rate": None}
     h = len(rs) // 2
 
     def _stat(values, fn, digits):

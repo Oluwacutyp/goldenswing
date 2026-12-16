@@ -395,14 +395,21 @@ def test_worker_client_line_queue_bounded(monkeypatch):
         def __init__(self):
             self.n = 0
 
-        def readline(self):
+        def readline(self, size=-1):
+            # Mirror BufferedReader.readline(size): the reader
+            # thread passes the exec6a line cap (_MAX_LINE + 1);
+            # a no-arg fake raised TypeError there, which the
+            # reader reported as EOF and hello died as
+            # NativeCallKilled before the queue ever filled.
             self.n += 1
             if self.n == 1:
-                return hello.encode()
-            if self.n <= 5001:
-                return b"stray worker print\n"
-            release.wait(5)
-            return b""
+                line = hello.encode()
+            elif self.n <= 5001:
+                line = b"stray worker print\n"
+            else:
+                release.wait(5)
+                line = b""
+            return line[:size] if size >= 0 else line
 
     proc = SimpleNamespace(
         stdout=Stdout(), stdin=io.BytesIO(), pid=4242,
@@ -421,6 +428,7 @@ def test_worker_client_line_queue_bounded(monkeypatch):
         assert client._lines.qsize() <= client._lines.maxsize
     finally:
         release.set()
+        client.stop()  # abandon the blocked reader; no leak
 
 
 def test_worker_client_stop_unblocks_pending_call():

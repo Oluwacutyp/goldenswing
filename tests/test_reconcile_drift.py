@@ -209,6 +209,20 @@ def test_tp_drift_journaled_when_both_set(tmp_path):
         in _journal_text(tmp_path)
 
 
+def test_ticket_reuse_foreign_symbol_still_closes_tracked(tmp_path):
+    # The identity guard compares against the TRACKED symbol
+    # (XAUUSDm here, not the cfg default XAUUSD): a same-ticket
+    # row on a genuinely foreign symbol is reuse, never drift.
+    ex = FakeExecutor(positions=[_broker_position(symbol="EURUSD")])
+    runner = _runner(tmp_path, ex)
+    _open_tracked(runner)
+    runner._reconcile(4042.89, {"reconciled_closed": 0})
+    text = _journal_text(tmp_path)
+    assert "ticket 7 identity mismatch / ticket reuse" in text
+    assert "broker drift" not in text
+    assert _records(tmp_path, "close")
+
+
 def test_pending_price_drift_journaled_once(tmp_path):
     order = SimpleNamespace(ticket=99, kind="limit", price=4036.00,
                             sl=4041.44, magic=260101)

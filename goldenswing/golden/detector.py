@@ -76,6 +76,13 @@ class GoldenSignal:
     targets: list[float] = field(default_factory=list)  # liquidity pools ahead
     atr: float = 0.0                # ATR at the signal bar
     sweep_index: int | None = None  # bar of the sweep (sweep_reversal only)
+    #: Setup facts the producer declares (impulse/pullback geometry,
+    #: clocks, ladder, regime...).  A real field, not a dynamic
+    #: attribute: consumers index it directly (trend management
+    #: stamps into it) and the backtest snapshot must carry it —
+    #: as a bolted-on attribute it silently vanished whenever a
+    #: signal was rebuilt (battery41).
+    live_context: dict = field(default_factory=dict)
 
     def __post_init__(self):
         # Producers that never set a zone get the entry point as

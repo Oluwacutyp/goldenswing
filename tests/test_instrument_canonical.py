@@ -19,7 +19,17 @@ from goldenswing.playbooks.retracement_trap import RetracementTrapPlaybook
 
 
 def _ctx(instrument):
-    return EngineContext(df=pd.DataFrame(), states=[], years=0.0,
+    # A real chart frame covering the signal bar (index 14): the
+    # shared signal-sanity gate bounds the signal bar to bars that
+    # exist, and an empty frame bounds every index out — the
+    # tripwire under test is the instrument, not a missing chart.
+    df = pd.DataFrame(
+        {"open": [4100.0] * 15, "high": [4106.0] * 15,
+         "low": [4094.0] * 15, "close": [4105.0] * 15,
+         "volume": [10.0] * 15},
+        index=pd.date_range("2026-01-01", periods=15, freq="h",
+                            tz="UTC"))
+    return EngineContext(df=df, states=[], years=0.0,
                          instrument=instrument)
 
 

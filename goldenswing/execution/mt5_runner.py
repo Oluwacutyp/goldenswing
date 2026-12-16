@@ -12141,11 +12141,22 @@ class MT5Runner:
             # drift-synced / closed a stranger's trade while our
             # real close never booked.  The tracked trade is
             # broker-closed; the row is adopted/protected below
-            # on its own identity.
+            # on its own identity.  Identity is the TRACKED
+            # position's own symbol, never cfg.symbol: the broker
+            # spelling a position was opened/adopted under
+            # (XAUUSDm on Exness, an adopted foreign symbol) may
+            # legitimately differ from the configured default,
+            # and comparing to cfg false-closed every such live
+            # position as "reuse" instead of drift-syncing it
+            # (battery41 slice D).
+            tracked_symbol = _symbol_shape(
+                getattr(tracked, "symbol", None)) \
+                or self.cfg.symbol
             identity_mismatch = (
                 broker is not None and tracked is not None
-                and (getattr(broker, "symbol", None)
-                     != self.cfg.symbol
+                and (_symbol_shape(
+                         getattr(broker, "symbol", None))
+                     != tracked_symbol
                      or _exact_direction(
                          getattr(broker, "direction", None))
                      != _exact_direction(
@@ -12158,7 +12169,7 @@ class MT5Runner:
                         f"{getattr(broker, 'symbol', None)!r} "
                         f"direction "
                         f"{getattr(broker, 'direction', None)!r}, "
-                        f"tracked is {self.cfg.symbol} direction "
+                        f"tracked is {tracked_symbol} direction "
                         f"{getattr(tracked, 'direction', None)!r}; "
                         "tracked trade broker-closed, row judged "
                         "on its own identity")

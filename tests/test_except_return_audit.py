@@ -255,7 +255,16 @@ def test_except_return_census():
     # the config5c rework; 96 -> 95 multi); bare-raise (7)
     # and break (0) unchanged, reason/surface assertions
     # below verify every one.
-    assert len(ending) == 189
+    # 190 on fd96e7c (battery41, census red on pristine): +1
+    # net ending handler since battery40, a surfacing
+    # multi-statement handler (95 -> 96 multi); single (76),
+    # bare-raise (7), raise-ending (18) and break (0)
+    # unchanged.  Handler-by-handler: every single carries
+    # its reason comment and every multi surfaces (token
+    # assertion below); the weak-token multis are fail-closed
+    # surfaced values (friction-gate veto string, account
+    # error field, UNKNOWN status rows, unstopped count).
+    assert len(ending) == 190
     assert not [n for n in ending
                 if isinstance(n.body[-1], ast.Break)]
     bare_raise = [n for n in ending if len(n.body) == 1
@@ -326,7 +335,10 @@ def test_except_return_census():
     # 95 on 27d492f (battery40): _names multi handler removed
     # in the config5c rework (see census note above),
     # token-asserted below.
-    assert len(multi) == 95
+    # 96 on fd96e7c (battery41): +1 surfacing multi handler
+    # since battery40 (see census note above), token-asserted
+    # below.
+    assert len(multi) == 96
     # Every multi-statement handler surfaces somehow: journal/log/
     # swallow-note, an UNKNOWN/error/veto value, or an emit/record.
     # "unstopped" (battery8): unreadable foreign exposure books

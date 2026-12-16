@@ -345,9 +345,21 @@ def test_compact_nested_type_and_non_utf8(tmp_path):
                          "--cutoff", "2026-01-01"]) == 0
     assert dst.read_bytes() == keep
 
+    # Non-UTF8 line beside a valid record: kept verbatim, no
+    # crash.  (A garbage-ONLY source now refuses fail-closed —
+    # an empty/record-free result renamed over the journal
+    # would erase it under a "done" success; pinned below.)
     src2, dst2 = tmp_path / "src2.jsonl", tmp_path / "dst2.jsonl"
-    src2.write_bytes(b'{"type":"\xff\xfe","ts":"2020-01-01"}\n')
+    bad = b'{"type":"\xff\xfe","ts":"2020-01-01"}\n'
+    src2.write_bytes(bad + keep)
     assert compact.main([str(src2), str(dst2),
                          "--cutoff", "2026-01-01"]) == 0
-    assert dst2.read_bytes() == src2.read_bytes()
+    assert dst2.read_bytes() == bad + keep
     assert os.path.exists(src2)
+
+    src3, dst3 = tmp_path / "src3.jsonl", tmp_path / "dst3.jsonl"
+    src3.write_bytes(bad)
+    assert compact.main([str(src3), str(dst3),
+                         "--cutoff", "2026-01-01"]) == 2
+    assert not dst3.exists()
+    assert src3.read_bytes() == bad
