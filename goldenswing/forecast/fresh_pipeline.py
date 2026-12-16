@@ -91,6 +91,12 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     else:
         index = pd.RangeIndex(len(close)) \
             if hasattr(close, "__len__") else pd.RangeIndex(0)
+    if index.has_duplicates or not index.is_monotonic_increasing:
+        # Duplicate/reversed stamps are bars in no order: EMA
+        # over them minted trend=up from a shuffled series.
+        return pd.DataFrame(
+            {"trend": pd.Series(0, index=index, dtype=int),
+             "vol": pd.Series(-1, index=index, dtype=int)})
     close = _series(close, index)
     atr = _series(atr, index)
     # Corrupt bars are absent, never a fabricated downtrend /
@@ -101,8 +107,10 @@ def regime_labels(close: pd.Series, atr: pd.Series) -> pd.DataFrame:
     clean_close = close.where(sound)
     ema = clean_close.ewm(span=200, adjust=False,
                           ignore_na=True, min_periods=200).mean()
-    trend = np.where(sound & np.isfinite(ema),
-                     np.where(close >= ema, 1, -1), 0)
+    # Flat (close == EMA, a constant series) is no trend, not
+    # up: >= minted trend=1 on a dead-flat tape.
+    trend = np.where(sound & np.isfinite(ema) & (close != ema),
+                     np.where(close > ema, 1, -1), 0)
     atr_pct = (atr.where(np.isfinite(atr) & (atr > 0))
                / clean_close)
     median = atr_pct.rolling(500, min_periods=50).median()
@@ -156,7 +164,19 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
             f"plan_blocks: block_bars {block_bars!r} is not a "
             "positive bar count")
     block_bars = bb
-    times = pd.DatetimeIndex(times)
+    if isinstance(fresh_start, (bool, int, float)) \
+            or fresh_start is None:
+        raise ValueError(
+            "plan_blocks: fresh_start is not a timestamp")
+    try:
+        times = pd.DatetimeIndex(times)
+    except Exception as exc:
+        raise ValueError(
+            "plan_blocks: times are not timestamps") from exc
+    if times.dtype.kind != "M":
+        raise ValueError(
+            "plan_blocks: times are not timestamps — an integer "
+            "index is not a clock")
     # dtype=bool coerces "False" and NaN to True — a known
     # mask is exact booleans or it is corrupt.
     known_raw = np.asarray(known, dtype=object)
@@ -182,7 +202,11 @@ def plan_blocks(times, known, fresh_start=FRESH_START,
     if times.has_duplicates:
         raise ValueError(
             "plan_blocks: duplicate decision instants")
-    start = pd.Timestamp(fresh_start)
+    try:
+        start = pd.Timestamp(fresh_start)
+    except Exception as exc:
+        raise ValueError(
+            "plan_blocks: fresh_start is not a timestamp") from exc
     if pd.isna(start) or (times.tz is None) != (start.tzinfo is None):
         raise ValueError(
             "plan_blocks: fresh_start timezone disagrees with "
@@ -300,7 +324,14 @@ def fresh_gate_live(state) -> bool:
             return False
     if "trigger_blocks" in state:
         trigger = _exact_count(state.get("trigger_blocks"))
-        if trigger is None or trigger < blocks:
+        # The trigger counts complete fresh blocks that exist:
+        # bounded by the wall clock since FRESH_START (a forged
+        # 10**9 trigger is a count from the far future).
+        max_trigger = int(
+            (pd.Timestamp.now(tz="UTC") - FRESH_START)
+            / pd.Timedelta(hours=BLOCK_BARS)) + 1
+        if trigger is None or trigger < blocks \
+                or trigger > max(blocks, max_trigger):
             return False
     variants = state.get("variants")
     if not isinstance(variants, dict) \
@@ -321,7 +352,11 @@ def fresh_gate_live(state) -> bool:
             and verdict.get("status") == "live" \
             and verdict.get("blockers") == []
         if name != variant:
-            if passed:
+            # Pass-SHAPED earlier variant (live claim, blockers
+            # key omitted to dodge the check) still breaks
+            # first-in-order: select_live would have picked it.
+            if verdict.get("live_allowed") is True \
+                    and verdict.get("status") == "live":
                 return False
             continue
         if not passed:
@@ -366,6 +401,7 @@ def fresh_gate_live(state) -> bool:
             ece_dn = _unit(entry.get("ece_dn"))
             if ece_dn is None or ece_dn > GATES.cal_max_ece:
                 return False
+        bases = {}
         for key in ("base_up", "base_dn"):
             if key in entry and entry[key] is not None:
                 base = _unit(entry[key])
@@ -373,6 +409,14 @@ def fresh_gate_live(state) -> bool:
                         base * n_scored,
                         round(base * n_scored)):
                     return False
+                bases[key] = base
+        if bases and len(bases) != 2:
+            return False
+        # Up/down labels are mutually exclusive: base rates
+        # summing past 1 claim more outcomes than rows.
+        if bases and bases["base_up"] + bases["base_dn"] \
+                > 1.0 + 1e-6:
+            return False
         measured = {k: g.get("measured")
                     for k, g in gates.items()}
         if any(not isinstance(m, dict)
@@ -414,10 +458,19 @@ def fresh_gate_live(state) -> bool:
                 or not _close(hit,
                               _unit(fric_m.get("hit_rate"))):
             return False
-        if "ece_dn" in cal_m:
-            ece_dn = _unit(cal_m.get("ece_dn"))
-            if ece_dn is None or ece_dn > GATES.cal_max_ece:
-                return False
+        # ece_dn stated twice (entry + calibration measured)
+        # must be the same measurement; one side omitted while
+        # the other states it is a summary that disagrees with
+        # its gate. (Both absent is the pre-ece_dn shape.)
+        entry_ece_dn = _unit(entry.get("ece_dn")) \
+            if entry.get("ece_dn") is not None else None
+        cal_ece_dn = _unit(cal_m.get("ece_dn")) \
+            if cal_m.get("ece_dn") is not None else None
+        if (entry_ece_dn is None) != (cal_ece_dn is None) \
+                or (cal_ece_dn is not None and (
+                    cal_ece_dn > GATES.cal_max_ece
+                    or not _close(entry_ece_dn, cal_ece_dn))):
+            return False
         # Surviving-set hit rate: an integer hit count over
         # the surviving signals, or it was never counted.
         surviving = n_signals - n_refused
@@ -503,7 +556,8 @@ def _ece(probs, labels, n_bins=10):
     # pairs = unmeasured (None), fail-closed at the gate.
     probs = prob_array(probs)
     labels = label_array(labels)
-    if len(probs) != len(labels) or pos_int(n_bins) is None:
+    if len(probs) != len(labels) or pos_int(n_bins) is None \
+            or n_bins > 1000:
         return None
     ok = np.isfinite(probs) & np.isfinite(labels)
     probs, labels = probs[ok], labels[ok]
@@ -561,7 +615,7 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
     """Prequential cumulative verdict over complete fresh
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
     returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
-    if not isinstance(X, pd.DataFrame) \
+    if not isinstance(X, pd.DataFrame) or len(X.columns) == 0 \
             or X.columns.duplicated().any() \
             or any(X[c].dtype.kind not in "fiu" for c in X.columns) \
             or not isinstance(X.index, pd.DatetimeIndex) \
@@ -570,21 +624,39 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         raise ValueError(
             "evaluate_fresh: X is not a clean numeric frame "
             "on a chronological index")
+    if np.isinf(X.to_numpy(dtype=float)).any():
+        raise ValueError(
+            "evaluate_fresh: X carries infinite features — "
+            "corrupt magnitudes are not measurements")
     times = pd.DatetimeIndex(X.index)
-    yu = label_array(y_up)
-    yd = label_array(y_dn)
+
+    def _aligned(values):
+        # A Series is aligned by its stamps, never read
+        # positionally: values in X order under reversed
+        # stamps graded labels against the wrong bars and
+        # still went live. Non-Series arrays are positional.
+        if isinstance(values, pd.Series):
+            if values.index.has_duplicates:
+                return np.full(len(X), np.nan)
+            return values.reindex(X.index)
+        return values
+
+    yu = label_array(_aligned(y_up))
+    yd = label_array(_aligned(y_dn))
     if len(yu) != len(X) or len(yd) != len(X):
         raise ValueError(
             "evaluate_fresh: labels do not align with X")
-    known = np.isfinite(yu) & np.isfinite(yd)
+    # Up/down labels are mutually exclusive: a row claiming
+    # both outcomes is corrupt, not known.
+    known = np.isfinite(yu) & np.isfinite(yd) & (yu + yd <= 1)
     blocks = plan_blocks(times, known, fresh_start, block_bars)
     # No regimes supplied = regimes UNKNOWN (trend 0 / vol -1),
     # never fabricated trend=up/vol=calm for every row: the
     # matched variants then abstain instead of re-grading
     # expanding_all under three more names.
     regimes = _clean_regimes(regimes, X.index)
-    atr_arr = _numeric_array(atr_row)
-    spread_arr = _numeric_array(spread_row)
+    atr_arr = _numeric_array(_aligned(atr_row))
+    spread_arr = _numeric_array(_aligned(spread_row))
     if len(atr_arr) != len(X):
         atr_arr = np.full(len(X), np.nan)
     if len(spread_arr) != len(X):
@@ -644,8 +716,9 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                 # probs states nothing on those rows.
                 up, dn, cal = (prob_array(up), prob_array(dn),
                                prob_array(cal))
-                if not (len(up) == len(dn) == len(cal)
-                        == len(rows)):
+                if any(a.ndim != 1 for a in (up, dn, cal)) \
+                        or not (len(up) == len(dn) == len(cal)
+                                == len(rows)):
                     abstained += len(rows)
                     continue
                 p_up[rows], p_dn[rows], p_cal[rows] = up, dn, cal
@@ -719,7 +792,10 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
         oos={"n_holdout": len(scored), "auc_up": auc_up,
              "auc_dn": auc_dn, "horizon": HORIZON},
         calibration={"n": len(scored),
-                     "ece": _ece(cal, y_u)},
+                     "ece": _ece(cal, y_u),
+                     # Down calibration: complement read
+                     # against down labels, measured in-gate.
+                     "ece_dn": _ece(1.0 - cal, y_d)},
         # n_signals is the fired total (friction.py's
         # convention); surviving here overstated the refused
         # ratio and checked the minimum on the wrong set.
@@ -738,6 +814,7 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
         "fit_failures": fit_failures,
         "auc_up": auc_up, "auc_dn": auc_dn,
         "ece_up": _ece(cal, y_u),
+        "ece_dn": _ece(1.0 - cal, y_d),
         "fired": int(fired.sum()),
         "hit_rate": float(hit[surviving].mean())
         if surviving.sum() else None,
@@ -812,10 +889,19 @@ def fresh_block_count(h1_index, now=None) -> int:
     blocks of fresh rows whose labels can exist (decision +
     horizon bars present). The full evaluation re-plans from
     the MTF frame; this only decides whether to wake it."""
-    times = pd.DatetimeIndex(h1_index)
+    try:
+        times = pd.DatetimeIndex(h1_index)
+    except Exception:  # noqa: BLE001 — junk index counts nothing
+        return 0
+    if times.dtype.kind != "M":
+        return 0
     if times.tz is None:
         times = times.tz_localize("UTC")
     times = times[~times.isna()].unique()
+    if now is None:
+        # Future-dated bars have no labels yet: cap at the
+        # wall clock when the caller states no decision time.
+        now = pd.Timestamp.now(tz="UTC")
     if now is not None:
         cap = pd.Timestamp(now)
         if pd.isna(cap):

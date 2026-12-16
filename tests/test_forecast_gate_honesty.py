@@ -59,7 +59,7 @@ def test_impossible_measurements_never_pass():
 
 
 class _Ranks:
-    bar_time = "t"
+    bar_time = "2026-12-12T00:00:00+00:00"
 
     def rank(self, horizon, word):
         return 90.0 if word == "up" else 10.0

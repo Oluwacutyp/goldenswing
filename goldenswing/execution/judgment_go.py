@@ -30,7 +30,12 @@ import os
 import subprocess
 import sys
 
-from .judgment import CHART_BARS, evaluate_judgment
+from .judgment import (
+    CHART_BARS,
+    CONFIDENCE_UNCALIBRATED_CAP,
+    EXPECTED_R_CAP,
+    evaluate_judgment,
+)
 
 __all__ = [
     "JudgmentGoError",
@@ -307,6 +312,25 @@ def _validate_go_verdict(verdict) -> None:
         raise JudgmentGoError(f"Go rung verdict invalid: {msg}")
     if not isinstance(verdict, dict):
         bad("not an object")
+    # The full verdict shape the Python rung emits (intel5c:
+    # a minimal {decision, direction, reason, confidence,
+    # expected_r} dict with mode/reason_category "evil"
+    # validated as a verdict).  floor_result is the one
+    # optional extra.
+    required = {"mode", "rung", "decision", "direction",
+                "expected_r", "confidence", "confidence_basis",
+                "expected_r_basis", "market_state", "structure",
+                "reason", "reason_category"}
+    if not required <= set(verdict) \
+            or set(verdict) - required - {"floor_result"}:
+        bad("shape")
+    if verdict.get("mode") != "live" \
+            or verdict.get("rung") != "code":
+        bad("mode/rung")
+    category = verdict.get("reason_category")
+    if isinstance(category, bool) \
+            or category not in (3, 4, 5, 6):
+        bad("reason_category")
     if verdict.get("decision") not in ("take", "abstain"):
         bad("decision")
     direction = verdict.get("direction")
@@ -325,25 +349,29 @@ def _validate_go_verdict(verdict) -> None:
     if isinstance(conf, bool) \
             or not isinstance(conf, (int, float)) \
             or not math.isfinite(float(conf)) \
-            or not 0.0 <= float(conf) <= 1.0:
+            or not 0.0 <= float(conf) \
+            <= CONFIDENCE_UNCALIBRATED_CAP:
+        # The read-share confidence is capped at 0.75 by
+        # construction; 1.0 is a forged certainty.
         bad("confidence")
     exp = verdict.get("expected_r")
     if exp is not None and (isinstance(exp, bool)
                             or not isinstance(exp, (int, float))
                             or not math.isfinite(float(exp))
-                            or abs(float(exp)) > 20.0):
+                            or not 0.0 < float(exp)
+                            <= EXPECTED_R_CAP):
+        # Geometric payoff is positive and capped at 20R;
+        # a negative/zero expected_r (even on an abstain)
+        # is a shape the Python rung never emits.
         bad("expected_r")
-    if verdict["decision"] == "take" and exp is not None \
-            and float(exp) <= 0:
-        # Geometric room/stop is positive on every real take;
-        # a non-positive expected_r take is forged/corrupt.
-        bad("take expected_r")
     for key in ("reason", "confidence_basis",
                 "expected_r_basis"):
-        if key in verdict and not isinstance(verdict[key], str):
+        if not isinstance(verdict[key], str) \
+                or not verdict[key].strip() \
+                or len(verdict[key]) > 8192:
             bad(key)
     for key in ("market_state", "structure"):
-        if key in verdict and not isinstance(verdict[key], dict):
+        if not isinstance(verdict[key], dict):
             bad(key)
 
 

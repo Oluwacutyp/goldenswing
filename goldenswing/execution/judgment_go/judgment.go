@@ -174,6 +174,69 @@ func pyInt(v any) (int, error) {
 	return int(f), nil // truncates toward zero, like int(float)
 }
 
+// canonLabel mirrors judgment._canon_label for the label
+// spellings this path sees: fullwidth ASCII folds to ASCII,
+// zero-width/format and combining marks drop, case folds,
+// punctuation/spacing drops. A variant spelling is the
+// same piece/TF — never a second vote (intel5c).
+func canonLabel(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 0xFF01 && r <= 0xFF5E:
+			r -= 0xFEE0
+		case r == 0x00A0:
+			r = ' '
+		case r == 0x00AD || r == 0x180E || r == 0xFEFF ||
+			(r >= 0x200B && r <= 0x200F) ||
+			(r >= 0x202A && r <= 0x202E) ||
+			(r >= 0x2060 && r <= 0x2064) ||
+			(r >= 0x0300 && r <= 0x036F) ||
+			(r >= 0xFE00 && r <= 0xFE0F):
+			continue
+		}
+		r = []rune(strings.ToLower(string(r)))[0]
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
+			r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// exactNum mirrors judgment._exact_f: a real JSON number
+// only (bool/string absent), finite.
+func exactNum(v any) (float64, bool) {
+	switch t := v.(type) {
+	case json.Number:
+		f, err := t.Float64()
+		return f, err == nil && !math.IsNaN(f) &&
+			!math.IsInf(f, 0)
+	case float64:
+		return t, !math.IsNaN(t) && !math.IsInf(t, 0)
+	case int:
+		return float64(t), true
+	case int64:
+		return float64(t), true
+	}
+	return 0, false
+}
+
+// exactDirection mirrors judgment._direction: exactly ±1.
+func exactDirection(v any) int {
+	f, ok := exactNum(v)
+	if !ok {
+		return 0
+	}
+	if f == 1 {
+		return 1
+	}
+	if f == -1 {
+		return -1
+	}
+	return 0
+}
+
 // rawSub returns the verbatim JSON bytes of one key of a raw
 // object — the echo keeps the sender's key order. A decoded
 // map re-encoded with json.Marshal sorts its keys, which
@@ -282,6 +345,11 @@ const atrPeriod = 14
 // the true range. The first bar's prev_close is its own
 // close (live/atr.py true_range).
 func atrLast(bars []Bar) *float64 {
+	// Mirrors live/atr.py exactly: a corrupt bar (non-finite
+	// / non-positive / inverted, or a corrupt prev close)
+	// has no true range; seeding waits for the first 14
+	// finite true ranges; the Wilder recursion then skips
+	// corrupt bars, the last honest ATR carrying.
 	if len(bars) < atrPeriod {
 		return nil
 	}
@@ -292,7 +360,15 @@ func atrLast(bars []Bar) *float64 {
 		if i > 0 {
 			pc = bars[i-1].C
 		}
-		if b.H == nil || b.L == nil || pc == nil {
+		sound := b.H != nil && b.L != nil && b.C != nil &&
+			pc != nil &&
+			!math.IsNaN(*b.H) && !math.IsInf(*b.H, 0) &&
+			!math.IsNaN(*b.L) && !math.IsInf(*b.L, 0) &&
+			!math.IsNaN(*b.C) && !math.IsInf(*b.C, 0) &&
+			!math.IsNaN(*pc) && !math.IsInf(*pc, 0) &&
+			*b.H > 0 && *b.L > 0 && *b.C > 0 && *pc > 0 &&
+			*b.H >= *b.L
+		if !sound {
 			tr[i] = math.NaN()
 			continue
 		}
@@ -301,33 +377,30 @@ func atrLast(bars []Bar) *float64 {
 		c := math.Abs(*b.L - *pc)
 		tr[i] = math.Max(hl, math.Max(a, c))
 	}
-	// Textbook seed: mean of the first 14 true ranges. A
-	// NaN/Inf true range makes the seed non-finite, which
-	// the EWM below skips exactly as pandas does.
 	seed := 0.0
-	for _, v := range tr[:atrPeriod] {
-		seed += v
-	}
-	seed /= atrPeriod
-	const alpha = 1.0 / atrPeriod
-	const f = 1.0 - alpha
-	acc := math.NaN()
-	oldWt := 1.0
-	feed := func(v float64) {
+	seedIdx := -1
+	finite := 0
+	for i, v := range tr {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
-			oldWt *= f
-			return
+			continue
 		}
-		if math.IsNaN(acc) {
-			acc = v
-		} else {
-			acc = (f*oldWt*acc + alpha*v) / (f*oldWt + alpha)
+		finite++
+		if finite <= atrPeriod {
+			seed += v
+			if finite == atrPeriod {
+				seedIdx = i
+			}
 		}
-		oldWt = 1.0
 	}
-	feed(seed)
-	for _, v := range tr[atrPeriod:] {
-		feed(v)
+	if finite < atrPeriod {
+		return nil
+	}
+	acc := seed / atrPeriod
+	for _, v := range tr[seedIdx+1:] {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		acc = (acc*(atrPeriod-1) + v) / atrPeriod
 	}
 	if math.IsNaN(acc) || acc <= 0 {
 		return nil
@@ -351,6 +424,45 @@ type reaction struct {
 	retracementFrac       *float64
 }
 
+// barsSound mirrors displacement._bars_sound: every bar a
+// possible candle (OHLC finite envelope prices, high >=
+// max(open, close), low <= min(open, close)) and timestamp
+// bars strictly increasing. One corrupt bar poisons the
+// ATR and the leg — absent, never a measured displacement
+// around the corruption (intel5c).
+func barsSound(bars []Bar) bool {
+	// OHLC soundness scopes to the leg window (last
+	// dispMaxBars): an older corrupt bar only inflates or
+	// skips in the ATR, understating displacement
+	// fail-closed. Timestamp order is whole-frame.
+	var prevT string
+	for i, b := range bars {
+		if s, ok := b.T.(string); ok {
+			if i > 0 && prevT != "" && s <= prevT {
+				return false
+			}
+			prevT = s
+		}
+		if i < len(bars)-dispMaxBars {
+			continue
+		}
+		if b.O == nil || b.H == nil || b.L == nil ||
+			b.C == nil {
+			return false
+		}
+		for _, v := range []float64{*b.O, *b.H, *b.L, *b.C} {
+			if math.IsNaN(v) || math.IsInf(v, 0) ||
+				v < 1e-4 || v > 1e7 {
+				return false
+			}
+		}
+		if *b.H < *b.C || *b.L > *b.C || *b.H < *b.L {
+			return false
+		}
+	}
+	return len(bars) > 0
+}
+
 func measureReaction(bars []Bar, entry, stop float64, direction int) reaction {
 	out := reaction{
 		displacement: "none", displacementDirection: 0,
@@ -358,15 +470,22 @@ func measureReaction(bars []Bar, entry, stop float64, direction int) reaction {
 		acceptanceCloses: 0, followThrough: "failed",
 		followThroughDir: 0,
 	}
-	_ = stop // the level's stop is the geometry's, not the read's
-	if bars == nil || len(bars) < 2 {
+	priceOK := func(v float64) bool {
+		return !math.IsNaN(v) && !math.IsInf(v, 0) &&
+			v >= 1e-4 && v <= 1e7
+	}
+	if bars == nil || len(bars) < 2 ||
+		(direction != 1 && direction != -1) ||
+		!priceOK(entry) || !priceOK(stop) ||
+		!barsSound(bars) {
 		out.displacement = "absent"
 		out.acceptance = "absent"
 		out.followThrough = "absent"
 		return out
 	}
 	atr := atrLast(bars)
-	if atr == nil {
+	if atr == nil || math.IsNaN(*atr) || math.IsInf(*atr, 0) ||
+		*atr > entry {
 		out.displacement = "absent"
 		out.acceptance = "absent"
 		out.followThrough = "absent"
@@ -662,10 +781,7 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	context := req.Context
 	observed := getMap(evidence, "observed")
 	inferred := getMap(evidence, "inferred")
-	direction, err := pyInt(get(candidate, "direction"))
-	if err != nil {
-		return nil, err
-	}
+	direction := exactDirection(get(candidate, "direction"))
 	entry := optFloat(get(candidate, "entry"))
 	stop := optFloat(get(candidate, "stop"))
 
@@ -688,16 +804,24 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 		stopDist = optFloat(get(observed, "stop_dist"))
 	}
 	targets, _ := get(candidate, "targets").([]any)
+	if len(targets) > 64 {
+		targets = targets[:64]
+	}
 	var targetLevel *float64
 	for _, raw := range targets {
-		t := optFloat(raw)
-		if t != nil && stopDist != nil && *stopDist != 0 {
-			targetLevel = t
+		// First envelope target AHEAD of entry within one
+		// entry distance (judgment.py); room_r is an R
+		// multiple, never a price level.
+		tv, ok := exactNum(raw)
+		if ok && tv >= 1e-4 && tv <= 1e7 &&
+			stopDist != nil && *stopDist != 0 &&
+			entry != nil && direction != 0 &&
+			(tv-*entry)*float64(direction) > 0 &&
+			math.Abs(tv-*entry) <= *entry {
+			t := tv
+			targetLevel = &t
 			break
 		}
-	}
-	if targetLevel == nil {
-		targetLevel = optFloat(get(inferred, "room_r"))
 	}
 
 	scoreTotal := optFloat(get(inferred, "score_total"))
@@ -870,6 +994,15 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	mcRaw := rawSub(req.evidenceRaw, "market_context")
 	readerTF := getMap(reader, "tf_agreement")
 	readerCF := getMap(reader, "confluence")
+	// A junk reader aggregate (no majority / no direction)
+	// is not a measurement and must not mask the snapshot
+	// (intel5c, mirroring judgment.py).
+	if exactDirection(get(readerTF, "majority")) == 0 {
+		readerTF = nil
+	}
+	if exactDirection(get(readerCF, "direction")) == 0 {
+		readerCF = nil
+	}
 	tfAgSource := "absent"
 	cfSource := "absent"
 	if len(readerTF) > 0 {
@@ -894,7 +1027,8 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	if len(conf) == 0 && mc != nil {
 		conf = getMap(mc, "confluence")
 	}
-	if maj, err := pyInt(get(tfAg, "majority")); err == nil && (maj == 1 || maj == -1) && tfAgreementVotes(tfAg) {
+	if maj := exactDirection(get(tfAg, "majority")); maj != 0 &&
+		tfAgreementVotes(tfAg, maj, direction) {
 		note := strOr(get(tfAg, "note"), "TF majority agrees")
 		reads = append(reads, read{"tf_agreement", maj, note})
 	}
@@ -903,7 +1037,7 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	// structure for the journal, but no read joins `reads` —
 	// the verdict cannot claim a structure direction from
 	// lower TFs alone.
-	if cd, err := pyInt(get(conf, "direction")); err == nil && (cd == 1 || cd == -1) {
+	if cd := confluenceVotes(conf, direction); cd != 0 {
 		note := strOr(get(conf, "note"), "confluence votes")
 		reads = append(reads, read{"confluence", cd, note})
 	}
@@ -936,34 +1070,137 @@ func measureDecisionStructure(req *Request) (*structure, error) {
 	return st, nil
 }
 
-func tfAgreementVotes(tfAg map[string]any) bool {
-	// Whether the TF agreement votes: at least one of the
-	// structure timeframes (D1/H4/H1) measured a bias. A
-	// majority computed from the lower TFs alone, with the
-	// HTFs all absent, is not a structure read — it does not
-	// vote, and the verdict says so instead of claiming a
-	// structure direction.
-	voted := map[string]bool{}
-	for _, key := range []string{"agree", "conflict"} {
-		switch list := tfAg[key].(type) {
-		case []any:
-			for _, v := range list {
-				if s, ok := v.(string); ok {
-					voted[s] = true
-				}
+func tfAgreementVotes(tfAg map[string]any, majority, direction int) bool {
+	// Mirrors judgment._tf_agreement_votes: at least one
+	// structure TF on the majority side AND the stated
+	// majority agrees with the agree/conflict counts.
+	// Only known TF names count (canonical spellings),
+	// duplicates once, a TF on both sides is no vote.
+	if tfAg == nil || majority == 0 || direction == 0 {
+		return false
+	}
+	allTFs := map[string]bool{
+		"D1": true, "H4": true, "H2": true, "H1": true,
+		"M30": true, "M15": true, "M5": true, "M3": true,
+		"M1": true,
+	}
+	side := func(key string) (map[string]bool, bool) {
+		raw, ok := tfAg[key].([]any)
+		if !ok {
+			return nil, false
+		}
+		out := map[string]bool{}
+		for _, v := range raw {
+			str, ok := v.(string)
+			if !ok {
+				return nil, false
 			}
-		case []string:
-			for _, s := range list {
-				voted[s] = true
+			tf := strings.ToUpper(canonLabel(str))
+			if !allTFs[tf] {
+				return nil, false
 			}
+			out[tf] = true
+		}
+		return out, true
+	}
+	agree, okA := side("agree")
+	conflict, okC := side("conflict")
+	if !okA || !okC {
+		return false
+	}
+	for tf := range agree {
+		if conflict[tf] {
+			return false
 		}
 	}
+	var majoritySide map[string]bool
+	if majority == direction {
+		if len(agree) <= len(conflict) {
+			return false
+		}
+		majoritySide = agree
+	} else {
+		if len(conflict) <= len(agree) {
+			return false
+		}
+		majoritySide = conflict
+	}
 	for _, tf := range []string{"D1", "H4", "H1"} {
-		if voted[tf] {
+		if majoritySide[tf] {
 			return true
 		}
 	}
 	return false
+}
+
+// confluenceVotes mirrors judgment._confluence_votes:
+// score is a piece count equal to the unique canonical
+// pieces when stated; an against vote needs >= 2 unique
+// against pieces outnumbering the for score.
+func confluenceVotes(conf map[string]any, direction int) int {
+	confDir := exactDirection(get(conf, "direction"))
+	if confDir == 0 {
+		return 0
+	}
+	score, scoreOK := exactNum(get(conf, "score"))
+	hasScore := get(conf, "score") != nil
+	if hasScore && (!scoreOK || score != math.Trunc(score) ||
+		score < 0 || score > 100) {
+		return 0
+	}
+	piecesOf := func(key string) (map[string]bool, bool) {
+		raw, present := conf[key]
+		if !present || raw == nil {
+			return map[string]bool{}, true
+		}
+		list, ok := raw.([]any)
+		if !ok {
+			return nil, false
+		}
+		out := map[string]bool{}
+		for _, v := range list {
+			str, ok := v.(string)
+			if !ok {
+				return nil, false
+			}
+			piece := canonLabel(str)
+			if piece == "" {
+				return nil, false
+			}
+			out[piece] = true
+		}
+		return out, true
+	}
+	pieces, okP := piecesOf("pieces")
+	against, okA := piecesOf("against")
+	if !okP || !okA {
+		return 0
+	}
+	if len(pieces) > 0 {
+		if hasScore && int(score) != len(pieces) {
+			return 0
+		}
+		if !hasScore {
+			score, hasScore = float64(len(pieces)), true
+		}
+	}
+	againstN := len(against)
+	if direction != 0 && confDir == -direction {
+		if againstN < 2 {
+			return 0
+		}
+		if hasScore && float64(againstN) <= score {
+			return 0
+		}
+		return confDir
+	}
+	if !hasScore || score < 2 {
+		return 0
+	}
+	if againstN > 0 && score <= float64(againstN) {
+		return 0
+	}
+	return confDir
 }
 
 func biasOf(v any) *int {
@@ -1507,10 +1744,7 @@ type verdict struct {
 }
 
 func verdictFromStructure(st *structure, candidate map[string]any, decision map[string]any) (*verdict, error) {
-	direction, err := pyInt(get(candidate, "direction"))
-	if err != nil {
-		return nil, err
-	}
+	direction := exactDirection(get(candidate, "direction"))
 	// A reversal candidate (PlaybookSpec.reversal, carried on
 	// the candidate by the runner): the trade is entered
 	// BECAUSE price turned at the zone/level, so disagreement
@@ -1586,8 +1820,21 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 		}
 	}
 
-	// 1. Trade-existence.
-	if direction != 1 && direction != -1 || entry == nil || stop == nil || stopDist == nil || *stopDist == 0 {
+	// 1. Trade-existence: envelope prices, stop on the
+	// adverse side, distance above the float-noise floor
+	// and within magnitude (judgment._geometry_ok).
+	geoOK := direction == 1 || direction == -1
+	if geoOK {
+		if entry == nil || stop == nil ||
+			*entry < 1e-4 || *entry > 1e7 ||
+			*stop < 1e-4 || *stop > 1e7 {
+			geoOK = false
+		} else {
+			dist := (*entry - *stop) * float64(direction)
+			geoOK = dist > *entry*1e-9 && dist <= *entry
+		}
+	}
+	if !geoOK {
 		return block("abstain", catInvalidGeometry,
 			"invalid geometry: direction/entry/stop missing or stop distance is zero — there is no trade to judge",
 			0, nil, 0.0,
@@ -1639,7 +1886,7 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	if tfAgRaw := st.tfAgreement; tfAgRaw != nil {
 		var tfAg map[string]any
 		if err := json.Unmarshal(tfAgRaw, &tfAg); err == nil {
-			if maj, err := pyInt(get(tfAg, "majority")); err == nil && (maj == 1 || maj == -1) && !tfAgreementVotes(tfAg) {
+			if maj := exactDirection(get(tfAg, "majority")); maj != 0 && !tfAgreementVotes(tfAg, maj, direction) {
 				tfNoVoteHTF = true
 			}
 		}
@@ -1706,14 +1953,29 @@ func verdictFromStructure(st *structure, candidate map[string]any, decision map[
 	// realized R.
 	var expectedR *float64
 	expectedRBasis := "absent — no target or room measured; not a calibrated expectation"
-	if st.targetLevel != nil && stopDist != nil && *stopDist != 0 {
-		r := pyRound(math.Abs(*st.targetLevel-*entry) / *stopDist, 4)
-		expectedR = &r
+	var rawR *float64
+	if st.targetLevel != nil && *st.targetLevel > 0 &&
+		stopDist != nil && *stopDist != 0 &&
+		(*st.targetLevel-*entry)*float64(direction) > 0 {
+		r := math.Abs(*st.targetLevel-*entry) / *stopDist
+		rawR = &r
 		expectedRBasis = "geometric — first structural target over stop; not a calibrated expectation of realized R (no out-of-sample realized-R calibration exists yet)"
-	} else if st.roomR != nil {
-		r := pyRound(*st.roomR, 4)
-		expectedR = &r
+	} else if st.roomR != nil && *st.roomR > 0 {
+		r := *st.roomR
+		rawR = &r
 		expectedRBasis = "geometric — journey room; not a calibrated expectation of realized R (no out-of-sample realized-R calibration exists yet)"
+	}
+	if rawR != nil {
+		// Finite and capped at 20R, named (judgment.py).
+		if math.IsNaN(*rawR) || math.IsInf(*rawR, 0) ||
+			*rawR > 20.0 {
+			r := 20.0
+			expectedR = &r
+			expectedRBasis += "; capped at 20R"
+		} else {
+			r := pyRound(*rawR, 4)
+			expectedR = &r
+		}
 	}
 
 	var reactionFor []read

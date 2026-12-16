@@ -386,7 +386,8 @@ def test_calibration_zero_eff_forged_collisions_priors():
                           "situation_id": "s1"}])["cells"] == {}
     assert jc.cell_key("trend|with_bias", "x") != \
         jc.cell_key("trend", "with_bias|x")
-    assert jc.episode_key({"situation_id": 1}) != \
+    # intel5: episode identity canonical - 1 and "1" are one episode
+    assert jc.episode_key({"situation_id": 1}) == \
         jc.episode_key({"situation_id": "1"})
     cal = {"cells": {"trend|with_bias": {
         "priors": {"continuation": 0.9, "reversal": 0.05,

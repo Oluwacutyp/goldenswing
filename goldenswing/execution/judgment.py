@@ -76,6 +76,7 @@ doctrine):
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass, field
 
 from .census_reads import (
@@ -205,6 +206,23 @@ def _dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _canon_label(value) -> str:
+    """One identity for a label's spellings: NFKC (fullwidth
+    ＯＢ = ob), zero-width/format and combining marks
+    stripped (ob\\u200b, o\\u0301b, ob\\ufe0f = ob), casefolded,
+    punctuation/spacing dropped.  A variant spelling is the
+    same piece/TF/read — never a second vote (intel5c)."""
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize("NFKD", value)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in text
+                   if ch.isalnum() or ch == "_")
+
+
 #: The only read names the measurement can produce (census
 #: families join via CENSUS_READ_NAMES when one re-earns a
 #: read).  An unknown/forged name is no evidence; label
@@ -229,7 +247,7 @@ def _clean_reads(reads) -> list:
         name, d, note = r
         if not isinstance(name, str):
             continue
-        name = name.strip().lower()
+        name = _canon_label(name)
         if name not in _KNOWN_READ_NAMES or name in seen:
             continue
         d = _direction(d)
@@ -262,10 +280,17 @@ def _deep(value, _depth=0, _seen=None):
         if id(value) in _seen:
             return {}
         _seen = _seen | {id(value)}
-        return {k.replace("\x00", "")[:256]:
-                _deep(v, _depth + 1, _seen)
-                for k, v in list(value.items())[:1000]
-                if isinstance(k, str)}
+        out = {}
+        for k, v in list(value.items())[:1000]:
+            if not isinstance(k, str):
+                continue
+            # Sanitised-key collision ("a\\x00b" vs "ab", or a
+            # 256-char truncation twin): first voice wins,
+            # never a silent overwrite (intel5c).
+            key = k.replace("\x00", "")[:256]
+            if key not in out:
+                out[key] = _deep(v, _depth + 1, _seen)
+        return out
     if isinstance(value, (list, tuple)):
         if id(value) in _seen:
             return []
@@ -391,10 +416,11 @@ def _tf_agreement_votes(tf_agreement, majority: int,
             return None
         out = set()
         for v in vals:
-            if not isinstance(v, str) \
-                    or v.strip().upper() not in _ALL_TFS:
+            tf = _canon_label(v).upper() \
+                if isinstance(v, str) else ""
+            if tf not in _ALL_TFS:
                 return None
-            out.add(v.strip().upper())
+            out.add(tf)
         return out
 
     agree, conflict = _side("agree"), _side("conflict")
@@ -442,9 +468,10 @@ def _confluence_votes(confluence, direction: int) -> int:
             return None
         out = set()
         for a in raw:
-            if not isinstance(a, str) or not a.strip():
+            piece = _canon_label(a)
+            if not piece:
                 return None
-            out.add(a.strip().lower())
+            out.add(piece)
         return out
 
     pieces = _pieces_of("pieces")
@@ -730,11 +757,12 @@ def measure_decision_structure(*, candidate: dict,
         targets = []
     target_level = None
     for raw in targets[:64]:
-        t = _exact_f(raw)
+        t = _price_f(raw)
         # First target AHEAD of entry: a behind-entry level is
         # not the payoff, and must not mask a real target.
-        if t is not None and t > 0 and stop_dist and entry \
-                and direction and (t - entry) * direction > 0:
+        if t is not None and stop_dist and entry \
+                and direction and (t - entry) * direction > 0 \
+                and abs(t - entry) <= entry:
             target_level = t
             break
     # No target ahead: target_level stays absent.  room_r is
@@ -942,6 +970,16 @@ def measure_decision_structure(*, candidate: dict,
     reader = _dict(reader)
     reader_tf = _dict(reader.get("tf_agreement"))
     reader_cf = _dict(reader.get("confluence"))
+    # A junk reader aggregate ({"note": "junk"} — no majority
+    # / no direction) is not a measurement and must not mask
+    # the snapshot's aggregate (intel5c): only an aggregate
+    # carrying its core field counts as the reader's voice.
+    # A usable-but-non-voting aggregate (score 1, split TFs)
+    # still masks — exactly one source, as designed.
+    if not _direction(reader_tf.get("majority")):
+        reader_tf = {}
+    if not _direction(reader_cf.get("direction")):
+        reader_cf = {}
     if reader_tf:
         tf_agreement = reader_tf
         tf_agreement_source = "reader"

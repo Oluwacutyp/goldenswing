@@ -43,6 +43,7 @@ from .data import (
     closed_bars,
     exact_int,
     finite_number,
+    grid_defects,
     is_stale,
     sound_bars,
     to_utc,
@@ -276,9 +277,10 @@ def _candle_error(c, timeframe, as_of):
         return (f"candle ts {c.get('ts')!r} is not an aware ISO "
                 "instant in [2000, 2100]")
     if valid_tf(timeframe):
-        # A bar opens on its timeframe grid: an M5 candle at :03
-        # is not an M5 bar, whatever its prices claim.
-        if int(ts.timestamp()) % (TF_MINUTES[timeframe] * 60) != 0:
+        # A bar opens on its timeframe grid: an M5 candle at
+        # :03 — or at 11:50:00.500, which second-truncation
+        # dressed as on-grid — is not an M5 bar.
+        if ts.value % (TF_MINUTES[timeframe] * 60 * 10**9) != 0:
             return f"candle {ts} misaligned to {timeframe} grid"
         if as_of is not None and (
                 ts + pd.Timedelta(minutes=TF_MINUTES[timeframe])
@@ -384,6 +386,7 @@ class ChartSpec:
                 f"{MAX_OVERLAYS} overlays)")
         normalized = []
         prev_ts = None
+        gaps = []
         for c in self.candles:
             err = _candle_error(c, self.timeframe, self.as_of)
             if err:
@@ -392,8 +395,22 @@ class ChartSpec:
             if prev_ts is not None and ts <= prev_ts:
                 raise ValueError(
                     f"spec candles unsorted/duplicate at {ts}")
+            if prev_ts is not None:
+                gaps.append((ts - prev_ts).total_seconds())
             prev_ts = ts
             normalized.append(_normalize_candle(c))
+        if len(gaps) >= 3:
+            gaps_sorted = sorted(gaps)
+            median_gap = gaps_sorted[len(gaps_sorted) // 2]
+            if median_gap > 2 * TF_MINUTES[self.timeframe] * 60:
+                # Every-7th-candle / one-bar-a-day M5: interior
+                # bars omitted, time compressed.  A real
+                # chart's median gap is one bar (weekends are
+                # the tail, never the median).
+                raise ValueError(
+                    "spec candles sparse/omitted for "
+                    f"{self.timeframe} (median gap "
+                    f"{median_gap:.0f}s)")
         self.candles = normalized
         cleaned = []
         for o in self.overlays:
@@ -468,12 +485,18 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
     if overlays is not None and not isinstance(overlays, (list, tuple)):
         raise ValueError("overlays must be a list")
     frame = closed_bars(frame, timeframe, as_of)
+    if len(frame) and grid_defects(frame.tail(max(n, 30)),
+                                    timeframe):
+        # Off-grid/overlapping/sparse clock: no honest candles
+        # to draw (the spec is stale-flagged below), never a
+        # compressed subset dressed as the timeframe.
+        frame = frame.iloc[0:0]
     view = frame.tail(n)
     candles = []
     for idx, r in view.iterrows():
         # An off-grid or magnitude-corrupt bar is absent, never
         # drawn and never a construction crash for the spec.
-        if int(idx.timestamp()) % (TF_MINUTES[timeframe] * 60) != 0:
+        if idx.value % (TF_MINUTES[timeframe] * 60 * 10**9) != 0:
             continue
         vals = [_price_ok(float(r[c]))
                 for c in ("open", "high", "low", "close")]
@@ -1286,10 +1309,11 @@ def visual_qa(bundle) -> VisualQAReport:
         frame_ok = isinstance(raw_frame, pd.DataFrame) and len(frame) \
             and len(frame) == len(raw_frame)
         if frame_ok:
-            # Canonical bars open on the timeframe grid (UTC).
-            epoch = frame.index.to_numpy(
-                dtype="datetime64[s]").astype("int64")
-            if bool((epoch % (TF_MINUTES[tf] * 60) != 0).any()):
+            # Canonical bars open on the timeframe grid (UTC),
+            # subsecond opens included, on a non-sparse clock.
+            epoch = frame.index.asi8.astype("int64")
+            if bool((epoch % (TF_MINUTES[tf] * 60 * 10**9)
+                     != 0).any()) or grid_defects(frame, tf):
                 frame_ok = False
         if not frame_ok:
             failures.append(
@@ -1329,6 +1353,20 @@ def visual_qa(bundle) -> VisualQAReport:
                         f"{c.get(mismatch)!r} != canonical bar "
                         f"{row[mismatch]!r} (fabricated candle)")
                     break
+        if frame_ok and seen_ts:
+            # Interior omission: every canonical closed bar
+            # between the first and last candle must be drawn.
+            # Every-7th-candle specs passed candle-by-candle
+            # equality while omitting most of the chart.
+            closed_idx = frame.index[
+                frame.index + pd.Timedelta(
+                    minutes=TF_MINUTES[tf]) <= as_of]
+            inside = [ts for ts in closed_idx
+                      if min(seen_ts) <= ts <= max(seen_ts)]
+            if len(inside) != len(seen_ts):
+                failures.append(
+                    f"{tf}: candles omit {len(inside) - len(seen_ts)}"
+                    " canonical bar(s) inside the visible window")
         seen_ov: set = set()
         kind_counts: dict = {}
         for ov in overlays:
@@ -1384,6 +1422,15 @@ def visual_qa(bundle) -> VisualQAReport:
                             f"{tag} price {clean.price} != bar {col} "
                             f"{bar}")
             elif kind == "zone":
+                try:
+                    formed = to_utc(getattr(setup, "formed_ts",
+                                            None))
+                except ValueError:
+                    formed = None
+                if formed is None or clean.timestamp != formed:
+                    failures.append(
+                        f"{tag} zone time != setup formed_ts "
+                        f"{formed}")
                 if not (visible_price
                         and lo - 1.0 <= clean.price_end <= hi + 1.0):
                     failures.append(
@@ -1439,6 +1486,17 @@ def visual_qa(bundle) -> VisualQAReport:
                                     _price_ok(t) - clean.price) <= 0.01:
                                 want = _price_ok(t)
                                 break
+                if kind in ("entry", "stop", "target"):
+                    try:
+                        formed = to_utc(getattr(
+                            setup, "formed_ts", None))
+                    except ValueError:
+                        formed = None
+                    if formed is None \
+                            or clean.timestamp != formed:
+                        failures.append(
+                            f"{tag} {kind} time != setup "
+                            f"formed_ts {formed}")
                 if want is None or abs(want - clean.price) > 0.01:
                     failures.append(
                         f"{tag} price {clean.price} != setup "
@@ -1473,5 +1531,59 @@ def visual_qa(bundle) -> VisualQAReport:
                 failures.append(
                     f"{tag} price {clean.price} outside visible "
                     f"range [{lo:.2f}, {hi:.2f}]")
+        # Setup-line completeness on a full chart view: where
+        # the setup geometry sits inside the visible range,
+        # its lines (or the one zone instead of the three
+        # lines — never both) must actually be drawn.  A
+        # chart with no setup overlays at all, and a chart
+        # drawing zone+lines together, both passed before.
+        if setup is not None and lo is not None \
+                and len(candles) >= 30:
+            prices = {}
+            for kind, val in (
+                    ("entry", getattr(setup, "entry", None)),
+                    ("stop", getattr(setup, "stop", None))):
+                prices[kind] = _price_ok(val)
+            targets = getattr(setup, "targets", None)
+            prices["target"] = (
+                _price_ok(targets[0])
+                if isinstance(targets, (list, tuple)) and targets
+                else None)
+            expected = {k for k, v in prices.items()
+                        if v is not None
+                        and lo - 1.0 <= v <= hi + 1.0}
+            drawn = {k for k in ("entry", "stop", "target")
+                     if kind_counts.get(k)}
+            has_zone = bool(kind_counts.get("zone"))
+            if has_zone and drawn:
+                failures.append(
+                    f"{tf}: zone and setup lines drawn together "
+                    "(one representation only)")
+            elif has_zone:
+                if expected != {"entry", "stop", "target"}:
+                    failures.append(
+                        f"{tf}: zone drawn but setup geometry "
+                        "not fully inside the visible range")
+            elif drawn != expected:
+                failures.append(
+                    f"{tf}: setup lines {sorted(drawn)} != "
+                    f"geometry inside visible range "
+                    f"{sorted(expected)} (omitted annotation)")
+            # Touch marker where the entry is visible and the
+            # formation sits inside the candle window (the
+            # zone representation carries no touch).
+            try:
+                formed = to_utc(getattr(setup, "formed_ts", None))
+            except ValueError:
+                formed = None
+            if not has_zone and "entry" in expected \
+                    and formed is not None and seen_ts and (
+                        min(seen_ts) <= formed
+                        < max(seen_ts) + pd.Timedelta(
+                            minutes=TF_MINUTES[tf])) \
+                    and not kind_counts.get("touch"):
+                failures.append(
+                    f"{tf}: touch marker omitted for visible "
+                    "setup entry")
     return VisualQAReport(passed=not failures, checked=checked,
                           failures=failures[:100])

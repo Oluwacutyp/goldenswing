@@ -40,6 +40,7 @@ weather, not evidence.
 from __future__ import annotations
 
 import copy
+import datetime as _dt
 import math
 import re
 from typing import Any
@@ -83,11 +84,30 @@ def _f(value: Any) -> float | None:
 
 
 def _count(value: Any) -> int | None:
-    """Bounded exact count (huge int is absent, not a crash)."""
-    f = _f(value)
-    if f is None or f != int(f) or not 0 < f <= 10_000_000:
+    """Bounded exact count (huge int is absent, not a crash).
+    A float count (100.0 resolutions) was typed, not counted —
+    the book view prints ints and JSON preserves them."""
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return int(f)
+    return value if 0 < value <= 10_000_000 else None
+
+
+def _bar_time_ok(value: Any) -> bool:
+    """A sane bar stamp: parseable ISO in [2000, now + 1d].
+    "banana" / year-2999 / 1999 stamps weighed as fresh."""
+    if not isinstance(value, str) or not 0 < len(value) <= 64:
+        return False
+    try:
+        stamp = _dt.datetime.fromisoformat(
+            value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=_dt.timezone.utc)
+    floor = _dt.datetime(2000, 1, 1, tzinfo=_dt.timezone.utc)
+    ceil = _dt.datetime.now(_dt.timezone.utc) \
+        + _dt.timedelta(days=1)
+    return floor <= stamp <= ceil
 
 
 def _hits_possible(rate: float, n: int) -> bool:
@@ -168,9 +188,14 @@ def trust_state(book_view: dict | None, horizon: int,
     seen_bands: set[str] = set()
     bands_in = side.get("bands")
     for band in bands_in if isinstance(bands_in, list) else []:
+        if isinstance(band, dict) \
+                and band.get("band") in seen_bands:
+            # A duplicated trust band is a corrupt view: the
+            # second copy was silently dropped and the first
+            # alone manufactured trust.
+            return state
         if not isinstance(band, dict) \
-                or band.get("band") not in TRUST_BANDS \
-                or band.get("band") in seen_bands:
+                or band.get("band") not in TRUST_BANDS:
             continue
         n_v, rate_v = _count(band.get("n")), \
             _rounded4(band.get("rate"))
@@ -292,6 +317,7 @@ def forecast_block(*, ranks: Any, direction: int,
         "bar_time": None, "dir_rank": None, "opp_rank": None,
         "move_pressure": None, "lean": None,
         "stance": "absent", "trust": "unproven",
+        "direction": None,
         "weighed": False, "text": None,
         "fresh": fresh is True,
         # Post-Dec-11 fresh gate (forecast/fresh_pipeline.py):
@@ -321,6 +347,7 @@ def forecast_block(*, ranks: Any, direction: int,
         return block
     word = "up" if direction == 1 else "dn"
     opp = "dn" if direction == 1 else "up"
+    block["direction"] = word
     try:
         dir_rank = _rank(ranks.rank(horizon, word))
         opp_rank = _rank(ranks.rank(horizon, opp))
@@ -332,7 +359,7 @@ def forecast_block(*, ranks: Any, direction: int,
         _bt = ""
     # A stamp is a short ISO string; a 100k-char or exploding
     # __str__ bar_time crashed / flooded the journal (judge4b).
-    block["bar_time"] = _bt if 0 < len(_bt) <= 64 else None
+    block["bar_time"] = _bt if _bar_time_ok(_bt) else None
     block["dir_rank"] = dir_rank
     block["opp_rank"] = opp_rank
     if dir_rank is None and opp_rank is None:
@@ -352,6 +379,7 @@ def forecast_block(*, ranks: Any, direction: int,
     block["stance"] = stance
     block["trust"] = trust_for(book_view, horizon, word)
     if stance in ("supporting", "contradictory") \
+            and block["bar_time"] is not None \
             and fresh is True \
             and block["trust"] == "trusted" \
             and block["fresh_gate"] == "live":
@@ -402,8 +430,8 @@ def merge_into_evidence(evidence: dict | None,
             or isinstance(block.get("horizon"), bool) \
             or not isinstance(block.get("horizon"), int) \
             or block.get("horizon") not in HORIZON_BY_TF.values() \
-            or not isinstance(block.get("bar_time"), str) \
-            or not block["bar_time"] \
+            or not _bar_time_ok(block.get("bar_time")) \
+            or block.get("direction") not in ("up", "dn") \
             or not isinstance(block.get("text"), str):
         return evidence
     dir_rank, opp_rank = _rank(block.get("dir_rank")), \
@@ -427,7 +455,11 @@ def merge_into_evidence(evidence: dict | None,
     if match is None:
         return evidence
     word, h_s, dir_s, opp, opp_s, pressure_s = match.groups()
-    if opp == word or int(h_s) != block["horizon"] \
+    # The text names the candidate direction first; a
+    # supporting block carrying opposite-direction text voted
+    # the wrong way in words while claiming support.
+    if opp == word or word != block["direction"] \
+            or int(h_s) != block["horizon"] \
             or dir_s != f"{dir_rank:.0f}" \
             or opp_s != f"{opp_rank:.0f}" \
             or pressure_s != f"{pressure:.0f}":

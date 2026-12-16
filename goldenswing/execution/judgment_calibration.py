@@ -103,6 +103,8 @@ from __future__ import annotations
 
 import copy
 import math
+import re
+import unicodedata
 from datetime import timedelta
 from typing import Any
 
@@ -205,8 +207,24 @@ def _priors(v) -> dict | None:
 
 
 def _word(v, limit: int = 256) -> str:
-    return v.replace("\x00", "").strip()[:limit] \
-        if isinstance(v, str) else ""
+    if not isinstance(v, str):
+        return ""
+    # NFKC + invisible-format strip: label variants are
+    # one label, never a second cell/episode (intel5c).
+    text = unicodedata.normalize("NFKC", v)
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cf")
+    return text.replace("\x00", "").strip()[:limit]
+
+
+def _canon_label(v) -> str:
+    text = unicodedata.normalize("NFKD", _word(v, 512))
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in text
+                   if ch.isalnum() or ch == "_")
 
 
 def _eff_n(v) -> float | None:
@@ -232,9 +250,21 @@ def _escape_key_part(text: str) -> str:
         .replace("@", "%40").replace("=", "%3D")
 
 
+_STRUCTURES = ("trend", "range", "compression", "choppy",
+               "reversal", "unknown")
+_REL_DIRS = ("with_bias", "against_bias", "no_bias")
+
+
 def cell_key(structure, rel_dir) -> str:
-    return (f"{_escape_key_part(_word(structure, 128) or 'unknown')}|"
-            f"{_escape_key_part(_word(rel_dir, 64) or 'no_bias')}")
+    """The base cell from the structure/rel vocabularies:
+    label variants ("Trend", "trend\\u200b",
+    "with_bias\\u200b") are the one cell, and a forged
+    vocabulary word ("victim|with_bias") pools into
+    unknown|no_bias, never a victim cell (intel5c)."""
+    s = _canon_label(structure)
+    r = _canon_label(rel_dir)
+    return (f"{s if s in _STRUCTURES else 'unknown'}|"
+            f"{r if r in _REL_DIRS else 'no_bias'}")
 
 
 def classify_outcome(realized_r) -> str | None:
@@ -258,17 +288,35 @@ def classify_outcome(realized_r) -> str | None:
 
 def episode_key(pair: dict) -> str:
     """The correlation key (§A3.2): one market episode = one
-    effective observation."""
+    effective observation.  Identity spellings are one
+    episode (intel5c): 1 / "1" / " 1 " / "sit-1" / "SIT-1"
+    / "sit-1\\u200b" manufactured four effective observations
+    from one situation; the hour fallback reads "T" and
+    space separators (and a Z suffix) as the same hour."""
     if not isinstance(pair, dict):
         return "hour:"
     sit = pair.get("situation_id")
     if isinstance(sit, bool):
         pass
     elif isinstance(sit, int) and abs(sit) <= 10 ** 18:
-        return f"sit:int:{sit}"
+        return f"sit:{sit}"
     elif isinstance(sit, str) and _word(sit, 128):
-        return f"sit:str:{_escape_key_part(_word(sit, 128))}"
-    return f"hour:{_word(pair.get('ts'), 64)[:13]}"
+        canon = _canon_label(sit)
+        for prefix in ("situation", "sit"):
+            if canon.startswith(prefix) \
+                    and canon[len(prefix):].isdigit():
+                canon = canon[len(prefix):]
+                break
+        if canon.isdigit():
+            canon = str(int(canon)) if len(canon) <= 18 \
+                else canon
+        if canon:
+            return f"sit:{_escape_key_part(canon)}"
+    ts = _word(pair.get("ts"), 64)
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2})", ts)
+    if m:
+        return f"hour:{m.group(1)}T{m.group(2)}"
+    return f"hour:{ts[:13]}"
 
 
 def _bounded_expected_r(judgment: dict):
@@ -377,6 +425,15 @@ def build_calibration_pairs(records: list[dict],
     return out
 
 
+def _ts_key(v) -> str:
+    """A timestamp's canonical spelling for identity/order:
+    space and T separators (and a Z suffix) are one time."""
+    ts = _word(v, 64)
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ]"
+                 r"(\d{2}:\d{2}(?::\d{2})?)", ts)
+    return f"{m.group(1)}T{m.group(2)}" if m else ts
+
+
 def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
     """One candidate identity (ts, playbook) counts once:
     copies under forged situation ids manufactured effective
@@ -385,8 +442,8 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
     seen: set = set()
     out: list[dict] = []
     for pair in pairs:
-        ident = (_word(pair.get("ts"), 64),
-                 _word(pair.get("playbook")))
+        ident = (_ts_key(pair.get("ts")),
+                 _canon_label(pair.get("playbook")))
         if ident[0] and ident[1]:
             if ident in seen:
                 continue
@@ -449,7 +506,9 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     for dim, field in dims.items():
         groups: dict[str, list[dict]] = {}
         for pair in classed:
-            value = _word(pair.get(field), 128)
+            value = _canon_label(pair.get(field))
+            if dim == "tf":
+                value = value.upper()
             if not value:
                 continue
             groups.setdefault(
@@ -559,15 +618,15 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
          and classify_outcome(p.get("realized_r"))
          == p.get("outcome")
          and _priors(p.get("scenarios")) is not None),
-        key=lambda p: _word(p.get("ts"), 64)) \
+        key=lambda p: _ts_key(p.get("ts"))) \
         if isinstance(pairs, (list, tuple)) else []
     split = int(len(classed) * (1.0 - 0.30))
     if split:
-        boundary = _word(classed[split - 1].get("ts"), 64)
+        boundary = _ts_key(classed[split - 1].get("ts"))
         eval_pairs = [p for p in classed
-                      if _word(p.get("ts"), 64) <= boundary]
+                      if _ts_key(p.get("ts")) <= boundary]
         holdout = [p for p in classed
-                   if _word(p.get("ts"), 64) > boundary]
+                   if _ts_key(p.get("ts")) > boundary]
     else:
         eval_pairs, holdout = [], list(classed)
     calibration = calibrate(eval_pairs)
@@ -653,6 +712,24 @@ def _cell_servable(cell) -> tuple:
         n = _eff_n(cell.get("n"))
         if n is None or n < eff_n or n != int(n):
             return None, eff_n
+    # Stated aggregates must agree with each other
+    # (intel5c contradiction: episodes=1 with eff_n=1000,
+    # measured reversal=1.0 serving continuation=0.90).
+    if cell.get("episodes") is not None:
+        episodes = _eff_n(cell.get("episodes"))
+        if episodes is None or episodes != eff_n:
+            return None, eff_n
+    if cell.get("measured") is not None:
+        measured = _priors(cell.get("measured"))
+        if measured is None:
+            return None, eff_n
+        denom_m = eff_n + PRIOR_STRENGTH_N0
+        for name in OUTCOMES:
+            expect = (eff_n * measured[name]
+                      + PRIOR_STRENGTH_N0
+                      * STATED_PRIORS[name]) / denom_m
+            if abs(priors[name] - expect) > 0.002:
+                return None, eff_n
     # Shrinkage-possible (journal4c): with N0=100 the served
     # prior for each outcome lies between the stated rate
     # pulled toward 0 and toward 1 by eff_n/(eff_n+N0).  A
@@ -731,7 +808,9 @@ class PriorsProvider:
             for dim, value in (("family", playbook),
                                ("tf", intended_tf),
                                ("regime", volatility)):
-                value = _word(value, 128)
+                value = _canon_label(value)
+                if dim == "tf":
+                    value = value.upper()
                 if not value:
                     continue
                 sub = subs.get(
@@ -739,9 +818,25 @@ class PriorsProvider:
                 if not isinstance(sub, dict) \
                         or sub.get("cleared") is not True:
                     continue
+                # A sub-cell is a subset of its parent
+                # (intel5c forged sub-cell: eff_n 1000 under
+                # a base eff_n 1, pooled_into another cell,
+                # served extreme priors): the parent must
+                # itself serve, pooled_into must name THIS
+                # base, and sub eff/raw n cannot exceed it.
+                if base_priors is None or not base_n \
+                        or sub.get("pooled_into") != base_key:
+                    continue
                 sub_priors, sub_n = _cell_servable(sub)
                 if sub_priors is None or sub_n is None \
-                        or sub_n < SUBCELL_EFF_N_FLOOR:
+                        or sub_n < SUBCELL_EFF_N_FLOOR \
+                        or sub_n > base_n:
+                    continue
+                _sub_raw, _base_raw = (_eff_n(sub.get("n")),
+                                       _eff_n(base.get("n")))
+                if _sub_raw is not None \
+                        and _base_raw is not None \
+                        and _sub_raw > _base_raw:
                     continue
                 return {**sub_priors, "source": "measured",
                         "version": self._version,
@@ -866,6 +961,94 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
     }
 
 
+_COMPACT_KEYS = {
+    "ts", "playbook", "intended_tf", "direction", "structure",
+    "regime_direction", "volatility", "rel_dir", "cell",
+    "judgment_decision", "expected_r", "confidence", "gate",
+    "realized_r", "r_excluded", "hit", "outcome", "mode",
+    "authority", "shadow_only", "situation_id", "scenarios"}
+_GATE_CLASSES = ("executed", "refused_weighed", "refused_hard",
+                 "execution_failed", "not_a_decision",
+                 "unclassified")
+
+
+def _valid_compact_pair(pair) -> bool:
+    """A standing-state pair in exactly the shape
+    ``_compact_pair`` writes, internally consistent.
+    Forged pairs injected into the state (intel5c: 300
+    minimal dicts) manufactured a calibration + a
+    measured_wins verdict from nothing — the fold drops
+    anything the journal join could not have produced."""
+    if not isinstance(pair, dict) \
+            or set(pair) != _COMPACT_KEYS:
+        return False
+    if not _word(pair.get("ts"), 64) \
+            or not _canon_label(pair.get("playbook")):
+        return False
+    direction = pair.get("direction")
+    if direction is not None and (
+            isinstance(direction, bool)
+            or direction not in (1, -1)):
+        return False
+    if _canon_label(pair.get("structure")) not in _STRUCTURES:
+        return False
+    if pair.get("rel_dir") not in _REL_DIRS:
+        return False
+    if pair.get("cell") != cell_key(pair.get("structure"),
+                                    pair.get("rel_dir")):
+        return False
+    if pair.get("rel_dir") != rel_direction(
+            pair.get("regime_direction"), direction):
+        return False
+    if pair.get("judgment_decision") not in (
+            "take", "abstain", None):
+        return False
+    if pair.get("gate") not in _GATE_CLASSES:
+        return False
+    if not isinstance(pair.get("shadow_only"), bool):
+        return False
+    if pair.get("confidence") is not None \
+            and _prob(pair.get("confidence")) is None:
+        return False
+    if pair.get("expected_r") is not None and (
+            _fin(pair.get("expected_r")) is None
+            or abs(float(pair["expected_r"])) > _R_MAX):
+        return False
+    realized = pair.get("realized_r")
+    if realized is not None and (
+            _fin(realized) is None
+            or abs(float(realized)) > _R_MAX):
+        return False
+    if pair.get("r_excluded") is not None and (
+            not isinstance(pair.get("r_excluded"), str)
+            or realized is not None):
+        return False
+    if pair.get("outcome") != classify_outcome(realized):
+        return False
+    hit = pair.get("hit")
+    if realized is None:
+        if hit is not None:
+            return False
+    elif hit is not (float(realized) > 0):
+        return False
+    scenarios = pair.get("scenarios")
+    if not isinstance(scenarios, dict) or (
+            scenarios and _priors(scenarios) is None):
+        return False
+    sit = pair.get("situation_id")
+    if sit is not None and (
+            isinstance(sit, bool)
+            or not isinstance(sit, (str, int))):
+        return False
+    for key in ("intended_tf", "regime_direction", "volatility",
+                "mode", "authority"):
+        if pair.get(key) is not None and (
+                not isinstance(pair.get(key), str)
+                or not _word(pair.get(key), 128)):
+            return False
+    return True
+
+
 def _fold_key(ts, playbook) -> str:
     a, b = _word(ts, 64), _word(playbook)
     return f"{len(a)}:{a}|{len(b)}:{b}"
@@ -879,7 +1062,7 @@ def _fold(state: dict, records: list[dict]) -> None:
     if not isinstance(state.get("pairs"), list):
         state["pairs"] = []
     state["pairs"] = [p for p in state["pairs"]
-                      if isinstance(p, dict)]
+                      if _valid_compact_pair(p)]
     shadows = state["shadows"]
     # Single pass in journal order (journal4c): a
     # reconciliation joins only a shadow already carried or

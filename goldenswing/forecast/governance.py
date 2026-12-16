@@ -26,6 +26,7 @@ fail-closed: live use needs all four gates PASS.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 
 import numpy as np
@@ -321,6 +322,23 @@ def _friction_gate(friction) -> dict:
         return _gate("friction", FAIL,
                      f"surviving-set hit rate {hit_rate:.3f} <= 0.50",
                      measured)
+    # The hit rate is a count over the surviving set, stated
+    # at some precision: 0.51 over 19 survivors is 9.69 hits —
+    # no count rounds to it at 2dp (nearest 10/19 = 0.526).
+    # Tolerance follows the stated precision (0.8 is a 1dp
+    # statement); finer statements are held tighter.
+    surviving = n_c - refused_c
+    decimals = next(
+        (d for d in range(5)
+         if abs(hit_rate * 10 ** d
+                - round(hit_rate * 10 ** d)) < 1e-9), 4)
+    tol = 0.5 * 10 ** -decimals + 0.001
+    if surviving < 1 or abs(
+            hit_rate - round(hit_rate * surviving) / surviving) \
+            > tol:
+        return _gate("friction", FAIL,
+                     "hit rate is not a possible count over the "
+                     "surviving set", measured)
     return _gate("friction", PASS,
                  f"refused ratio {ratio:.3f}, surviving hit rate "
                  f"{hit_rate:.3f} on n={n}", measured)
@@ -333,7 +351,10 @@ def _stability_gate(stability) -> dict:
     chunks = stability.get("chunks")
     if not isinstance(chunks, (list, tuple)):
         chunks = []
-    measured = {"chunks": chunks,
+    # Deep copy: the verdict is a snapshot — aliasing the
+    # caller's chunk dicts let a later mutation rewrite the
+    # measured evidence inside an issued verdict.
+    measured = {"chunks": copy.deepcopy(chunks),
                 "pooled_auc": stability.get("pooled_auc")}
     if len(chunks) != GATES.stability_chunks:
         return _gate("stability", FAIL,
@@ -341,9 +362,14 @@ def _stability_gate(stability) -> dict:
                      f"{GATES.stability_chunks} predeclared",
                      measured)
     pooled = stability.get("pooled_auc")
-    if pooled is not None and not _unit(pooled):
+    if not _unit(pooled):
         return _gate("stability", FAIL,
-                     "pooled AUC is not a valid AUC", measured)
+                     "pooled AUC missing or not a valid AUC",
+                     measured)
+    if pooled < GATES.stability_min_auc:
+        return _gate("stability", FAIL,
+                     f"pooled AUC {pooled:.3f} < "
+                     f"{GATES.stability_min_auc}", measured)
     for i, chunk in enumerate(chunks):
         if not isinstance(chunk, dict):
             return _gate("stability", FAIL,
@@ -388,6 +414,35 @@ def evaluate_gates(*, system: str, oos=None, calibration=None,
     }
     blockers = [name for name, g in gates.items()
                 if g["verdict"] != PASS]
+    # Cross-field: the four measurements describe ONE holdout.
+    # Calibration/stability/friction sets are subsets of it —
+    # cal n=60 over an n=50 holdout, chunks summing past the
+    # holdout, or 999 signals fired from 60 rows are counts no
+    # single evaluation produces, however each gate reads
+    # alone. Pooled AUC pools the direction AUCs: 0.55 pooled
+    # over 0.99 chunks / 0.90 directions is not their pool.
+    def _m(name, key):
+        return gates[name]["measured"].get(key)
+    oos_n = _exact_count(_m("out_of_sample", "n_holdout"))
+    cal_n = _exact_count(_m("calibration", "n"))
+    fric_n = _exact_count(_m("friction", "n_signals"))
+    chunks_m = _m("stability", "chunks")
+    chunk_ns = [_exact_count(c.get("n")) for c in chunks_m] \
+        if isinstance(chunks_m, list) and all(
+            isinstance(c, dict) for c in chunks_m) else [None]
+    pooled = _m("stability", "pooled_auc")
+    auc_min = min(_m("out_of_sample", "auc_up"),
+                  _m("out_of_sample", "auc_dn")) \
+        if _unit(_m("out_of_sample", "auc_up")) \
+        and _unit(_m("out_of_sample", "auc_dn")) else None
+    if oos_n is not None and (
+            (cal_n is not None and cal_n > oos_n)
+            or (fric_n is not None and fric_n > oos_n)
+            or (all(c is not None for c in chunk_ns)
+                and sum(chunk_ns) > oos_n)
+            or (auc_min is not None and _unit(pooled)
+                and abs(pooled - auc_min) > 0.05)):
+        blockers.append("cross_field")
     # A verdict for no named system is not a live verdict:
     # live_use_decision already refused it, but consumers
     # reading live_allowed directly saw True on system=""/None.

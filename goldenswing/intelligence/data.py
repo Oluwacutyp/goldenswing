@@ -162,11 +162,21 @@ def grid_defects(frame, tf) -> int:
             or frame.index.tz is None or frame.index.hasnans:
         # An unsound clock is never a clean clock (0 defects).
         return len(frame)
-    step = TF_MINUTES[tf] * 60
-    epoch = frame.index.to_numpy(dtype="datetime64[s]").astype("int64")
+    # Nanosecond epoch: second-truncation let subsecond bars
+    # (11:50:00.500 filed as M5) pass as on-grid.
+    step = TF_MINUTES[tf] * 60 * 1_000_000_000
+    epoch = frame.index.asi8.astype("int64")
     defects = int((epoch % step != 0).sum())
     if len(epoch) > 1:
-        defects += int((np.diff(epoch) < step).sum())
+        diffs = np.diff(epoch)
+        defects += int((diffs < step).sum())
+        # Sparse clock: bars one-per-day filed as M5 are on-grid
+        # and never overlap, yet every window reads compressed
+        # time as adjacency.  The MEDIAN gap names it — a real
+        # frame's median gap is one bar (weekend/daily-break
+        # gaps are the tail, never the median).
+        if len(diffs) >= 3 and float(np.median(diffs)) > 2 * step:
+            defects += int((diffs > 2 * step).sum())
     return defects
 
 
@@ -186,6 +196,35 @@ def closed_bars(frame, tf, as_of) -> pd.DataFrame:
         return out
     return out[out.index + pd.Timedelta(minutes=TF_MINUTES[tf])
                <= as_of].copy()
+
+def dropped_closed(raw, frame, timeframe, as_of):
+    """(timestamps of closed bars sound_bars dropped as corrupt,
+    count inside the last 64 closed bars).  A dropped corrupt
+    bar compresses time: neighbours become adjacent in every
+    window.  Only the recent window poisons the read; genuinely
+    missing rows are not counted (a spacing gap is the daily
+    break / weekend without a market calendar)."""
+    empty = pd.DatetimeIndex([], tz="UTC")
+    if not valid_tf(timeframe) or not isinstance(raw, pd.DataFrame) \
+            or not len(raw) \
+            or not isinstance(raw.index, pd.DatetimeIndex) \
+            or raw.index.tz is None \
+            or not raw.index.is_monotonic_increasing \
+            or raw.index.has_duplicates or raw.index.isna().any():
+        return empty, 0
+    try:
+        as_of = to_utc(as_of)
+        index = raw.index.tz_convert("UTC")
+    except Exception:  # noqa: BLE001 — unconvertible clock absent
+        return empty, 0
+    closed_idx = index[index + pd.Timedelta(
+        minutes=TF_MINUTES[timeframe]) <= as_of]
+    if not len(closed_idx):
+        return empty, 0
+    dropped = closed_idx.difference(frame.index)
+    recent_start = closed_idx[-min(64, len(closed_idx))]
+    return dropped, int((dropped >= recent_start).sum())
+
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
@@ -288,29 +327,39 @@ def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
     """Sorted frame, duplicate stamps resolved: a later print
     divergent from the first at its stamp is corrupt and
     dropped (keep-last let a 4600 print replace the real 4000
-    bar; a close-only check let a wild high/low duplicate
-    through).  Every OHLC field must agree with the anchor
-    within tolerance; non-divergent re-sends keep the last."""
+    bar).  Every OHLC field must agree with the anchor within
+    a tight tolerance (0.25% of gold is $10 — a different bar,
+    not a re-send) and volume must agree too (a 1e15-volume
+    re-send is not the same bar).  Non-divergent re-sends keep
+    the last."""
     if not len(frame):
         return frame
     fields = [c for c in ("open", "high", "low", "close")
               if c in frame.columns]
-    cols = {c: frame[c].tolist() for c in fields}
+    cols = {c: frame[c].tolist()
+            for c in fields + (["volume"]
+                               if "volume" in frame.columns else [])}
     keep = []
     anchor_ts, anchor = None, None
     for i, ts in enumerate(frame.index):
         if ts != anchor_ts:
             anchor_ts = ts
-            anchor = {c: cols[c][i] for c in fields}
+            anchor = {c: finite_number(cols[c][i]) for c in cols}
             keep.append(i)
-        elif all(
-                isinstance(cols[c][i], (int, float))
-                and isinstance(anchor[c], (int, float))
-                and math.isfinite(cols[c][i])
-                and math.isfinite(anchor[c])
-                and abs(cols[c][i] - anchor[c]) <= max(
-                    1.0, 0.0025 * abs(anchor[c]))
-                for c in fields):
+            continue
+        agree = True
+        for c in fields:
+            v, a = finite_number(cols[c][i]), anchor[c]
+            if v is None or a is None or abs(v - a) > max(
+                    0.05, 1e-5 * abs(a)):
+                agree = False
+                break
+        if agree and "volume" in cols:
+            v, a = finite_number(cols["volume"][i]), anchor["volume"]
+            if v is None or a is None or not 0 <= v <= MAX_VOLUME \
+                    or abs(v - a) > max(1.0, 0.01 * abs(a)):
+                agree = False
+        if agree:
             keep.append(i)
     out = frame.iloc[keep]
     return out[~out.index.duplicated(keep="last")]
@@ -391,6 +440,15 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
                 if d["timestamp"].dtype.kind not in "fiu":
                     raise ValueError(
                         f"{path}: timestamp must be epoch ms numbers")
+                stamps = pd.to_numeric(
+                    d["timestamp"], errors="coerce").astype("float64")
+                # Epoch ms must be exact whole milliseconds on
+                # the minute: a fractional-ms stamp is a
+                # subsecond bar, never an M1 open.
+                if not bool(((stamps % 60000) == 0).all()):
+                    raise ValueError(
+                        f"{path}: timestamp must be whole-minute "
+                        "epoch ms")
                 d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
                                          utc=True, errors="coerce")
                 d = d[d["ts"].notna()]
@@ -427,7 +485,9 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     kept a forming H4 bar whenever as_of fell inside its window).
     When ``as_of`` is None (forward replay), bars are returned by
     their open time with no closed filter — the replay reads them
-    as completed bars, like the native forward frames."""
+    as completed bars, like the native forward frames.  Coverage
+    (below) applies either way: a derived bar is never minted
+    from concentrated, offset, or half-empty lower bars."""
     # Exact rule/minutes pairs only: a mismatch (4h rule, 5
     # minutes) leaked the forming bar past the closed filter, and
     # 1ns/0min/huge rules were an OOM/ZeroDiv/OutOfBounds vector.
@@ -452,28 +512,44 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
     if as_of is not None:
         # Closed bars only: window end <= as_of.
         agg = agg[agg.index + pd.Timedelta(minutes=mins) <= as_of]
-        if len(agg) and len(lower) >= 1:
-            # A closed window must be substantially covered by
-            # lower bars: one H1 bar is not a D1 bar, however
-            # closed the day is.  Edge-completeness is too
-            # strict for real gold hours (the daily break eats
-            # the UTC-midnight/last H1 bars), so coverage is
-            # counted: at least half the window's lower bars
-            # must be present.  A lone lower bar cannot prove
-            # any window wider than itself.
-            diffs = np.diff(lower.index.to_numpy(
-                dtype="datetime64[s]").astype("int64"))
-            step = int(diffs.min()) if len(diffs) else None
-            if step is None or step <= 0 or step >= mins * 60:
-                agg = agg.iloc[0:0]
-            else:
-                expected = mins * 60 / step
-                counts = lower.groupby(
-                    pd.Grouper(freq=rule, origin="start_day")
-                ).size()
-                complete = [ts for ts in agg.index
-                            if counts.get(ts, 0) * 2 >= expected]
-                agg = agg.loc[complete]
+    if len(agg):
+        # Coverage, closed or forward: a derived bar must be
+        # substantially covered by lower bars OF THEIR OWN
+        # CLOCK.  Half-count alone let 12 morning H1 bars pose
+        # as a D1 and 120 M1 bars (2h) pose as an H4; :30-offset
+        # H1 bars are not H1 bars at all.  So: lower bars sit
+        # on the inferred lower grid, at least half the
+        # window's bars are present, they span at least half
+        # the window, and both halves carry bars.
+        # Edge-completeness stays too strict for real gold
+        # hours (the daily break eats the midnight/last H1).
+        epoch = lower.index.asi8.astype("int64")
+        diffs = np.diff(epoch)
+        step = int(diffs.min()) if len(diffs) else None
+        if step is None or step <= 0 or step >= mins * 60 * 10**9 \
+                or (mins * 60 * 10**9) % step != 0 \
+                or bool((epoch % step != 0).any()):
+            agg = agg.iloc[0:0]
+        else:
+            expected = mins * 60 * 10**9 / step
+            complete = []
+            for ts in agg.index:
+                lo_i = int(np.searchsorted(epoch, ts.value))
+                hi_i = int(np.searchsorted(
+                    epoch, ts.value + mins * 60 * 10**9))
+                count = hi_i - lo_i
+                if count * 2 < expected or count == 0:
+                    continue
+                span = (epoch[hi_i - 1] - epoch[lo_i]) / 1e9
+                if span * 2 < mins * 60 - step / 1e9:
+                    continue
+                mid = ts.value + mins * 30 * 10**9
+                first_half = int(np.searchsorted(
+                    epoch, mid)) - lo_i
+                if first_half == 0 or first_half == count:
+                    continue
+                complete.append(ts)
+            agg = agg.loc[complete]
     # Volume sum can overflow to inf/NaN: that bar is absent,
     # never a NaN-volume bar handed downstream.
     return sound_bars(agg)
@@ -544,10 +620,12 @@ def load_forward(as_of: pd.Timestamp, tf: str,
                  hours: float = 8.0,
                  data_dir: Path | str | None = None,
                  m1_dir: Path | str | None = None) -> pd.DataFrame:
-    """Bars AFTER ``as_of`` for the forward replay (simulation only).
-    These are never used for the decision — the decision reads only
-    closed bars at or before ``as_of``.  The replay uses them to
-    record what happened to the setup after the decision instant."""
+    """Forward replay bars in [as_of, as_of+hours) (simulation
+    only).  The bar opening AT as_of is included — it was not
+    closed at the decision instant, so the decision never read
+    it — and no bar (native or derived) carries data from at
+    or after the horizon end.  These are never used for the
+    decision; the replay records what happened after it."""
     as_of = to_utc(as_of)
     if not valid_tf(tf):
         raise ValueError(f"no forward loader for {tf!r}")
@@ -560,6 +638,12 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     if m1_dir is not None:
         _path_or_error(m1_dir, "m1_dir")  # junk refused, any tf
     end = as_of + pd.Timedelta(hours=hrs)
+    # Replay window [as_of, end): the bar OPENING at as_of is
+    # the first forward bar (it was not closed at the decision
+    # instant, so the decision never read it); a bar opening
+    # at end lies wholly beyond the horizon.  Derived bars
+    # must complete inside the window — aggregating the whole
+    # lower file let a D1 bar carry a high from after end.
     if tf == "M1":
         if m1_dir is None:
             m1_dir = default_m1_dir()
@@ -573,28 +657,33 @@ def load_forward(as_of: pd.Timestamp, tf: str,
     elif tf == "H1":
         frame = _load_oanda(
             data_dir / "OANDA_XAU_USD_H1_20241001_20261012.csv")
-    elif tf in ("D1", "H4", "H2"):
-        # Derived from the H1 file (forward replay: bars by open
-        # time, no closed filter — like the native forward frames).
-        h1 = _load_oanda(
-            data_dir / "OANDA_XAU_USD_H1_20241001_20261012.csv")
-        rule = {"D1": "24h", "H4": "4h", "H2": "2h"}[tf]
-        frame = _aggregate(h1, rule, TF_MINUTES[tf])
-        return frame[(frame.index > as_of) & (frame.index <= end)].copy()
-    elif tf == "M30":
-        m15 = _load_oanda(
-            data_dir / "OANDA_XAU_USD_M15_20241001_20261012.csv")
-        frame = _aggregate(m15, "30min", 30)
-        return frame[(frame.index > as_of) & (frame.index <= end)].copy()
-    elif tf == "M3":
-        if m1_dir is None:
-            m1_dir = default_m1_dir()
-        m1 = _load_m1(_path_or_error(m1_dir, "m1_dir"), as_of, end)
-        frame = _aggregate(m1, "3min", 3)
-        return frame[(frame.index > as_of) & (frame.index <= end)].copy()
+    elif tf in ("D1", "H4", "H2", "M30", "M3"):
+        if tf == "M3":
+            if m1_dir is None:
+                m1_dir = default_m1_dir()
+            lower = _load_m1(_path_or_error(m1_dir, "m1_dir"),
+                             as_of, end)
+            rule = "3min"
+        elif tf == "M30":
+            lower = _load_oanda(
+                data_dir / "OANDA_XAU_USD_M15_20241001_20261012.csv")
+            rule = "30min"
+        else:
+            lower = _load_oanda(
+                data_dir / "OANDA_XAU_USD_H1_20241001_20261012.csv")
+            rule = {"D1": "24h", "H4": "4h", "H2": "2h"}[tf]
+        lower = lower[(lower.index >= as_of)
+                      & (lower.index < end)]
+        frame = _aggregate(lower, rule, TF_MINUTES[tf])
+        if not len(frame):
+            return frame
+        return frame[(frame.index >= as_of)
+                     & (frame.index + pd.Timedelta(
+                         minutes=TF_MINUTES[tf]) <= end)].copy()
     else:
         raise ValueError(f"no forward loader for {tf}")
-    return frame[(frame.index > as_of) & (frame.index <= end)].copy()
+    return frame[(frame.index >= as_of)
+                 & (frame.index < end)].copy()
 
 
 def feed_snapshot_id(as_of: pd.Timestamp) -> str:

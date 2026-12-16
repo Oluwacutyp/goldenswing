@@ -429,6 +429,17 @@ def _candidate_ts(cand, trig_frame: pd.DataFrame) -> pd.Timestamp | None:
         return None
 
 
+def _fresh_candidate(ts, frame, as_of) -> bool:
+    """A candidate must come from the frame that was scanned:
+    its signal bar lies inside the trigger frame's span and
+    at or before as_of.  A candidate stamped a year before
+    the frame begins was not found in this scan — evaluating
+    it as the current setup is a stale signal dressed as a
+    live one.  (The latest candidate inside a long frame is
+    the slice's setup, however old within that frame.)"""
+    return bool(len(frame)) and frame.index[0] <= ts <= as_of
+
+
 def _candidate_to_setup(name: str, cand, trig_frame: pd.DataFrame,
                         as_of: pd.Timestamp,
                         role_map: TimeframeRoleMap | None = None) -> Setup:
@@ -549,7 +560,8 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
         at_or_before = []
         for cand in cands:
             ts = _aware(_candidate_ts(cand, frame))
-            if ts is not None and ts <= as_of:
+            if ts is not None and _fresh_candidate(
+                    ts, frame, as_of):
                 at_or_before.append((ts, cand))
         at_or_before.sort(key=lambda pair: pair[0])
         # Why no signal, in the clock's own words: no sequence at
@@ -731,6 +743,28 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
                         f"without featurized MarketStates."))
     try:
         pb = spec.playbook_class()
+        # Aux frames actually threaded must be healthy clocks:
+        # a stale/corrupt H4/M5/H1/D1 handed to set_h4_frame /
+        # set_frames (or narrative's attrs) silently informed
+        # the scan with a 2020 read.  Absent aux stays absent
+        # (optional threading); present-but-unhealthy is error.
+        aux_tfs = []
+        if hasattr(pb, "set_h4_frame"):
+            aux_tfs.append("H4")
+        if hasattr(pb, "set_frames"):
+            aux_tfs += ["M5", "H1", "H4", "D1"]
+        if name == "narrative":
+            aux_tfs += [tf for tf in NINE_TFS if tf in frames]
+        for tf in dict.fromkeys(aux_tfs):
+            if tf in (formation_tf, trigger_tf) \
+                    or tf not in raw_frames:
+                continue
+            health = _frame_health(raw_frames.get(tf),
+                                   frames.get(tf), tf, as_of)
+            if health is not None:
+                return PlaybookResult(
+                    name=name, status="error", role_map=role_map,
+                    reason=f"aux frame unhealthy: {health}")
         # Thread the family's own frame APIs (the runner's shape):
         # two-clock families get their formation frame; the range
         # family gets its H4 frame; vol gets its formation clock.
@@ -780,14 +814,15 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
         ts = _aware(_candidate_ts(cand, trig_frame))
         if ts is None:
             continue
-        if ts <= as_of:
+        if _fresh_candidate(ts, trig_frame, as_of):
             at_or_before.append((ts, cand))
     if not at_or_before:
         return PlaybookResult(
             name=name, status="no_signal", role_map=role_map,
             n_candidates=0,
-            reason=(f"no {name} candidate at or before {as_of} "
-                    f"({len(cands)} in the full frame)"))
+            reason=(f"no fresh {name} candidate at or before "
+                    f"{as_of} ({len(cands)} in the full frame; "
+                    "stale candidates are not current setups)"))
     at_or_before.sort(key=lambda pair: pair[0])
     latest_ts, latest = at_or_before[-1]
     try:

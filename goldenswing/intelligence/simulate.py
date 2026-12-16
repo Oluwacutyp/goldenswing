@@ -15,9 +15,11 @@ import pandas as pd
 
 from .data import (
     MAX_PRICE,
+    TF_MINUTES,
     closed_bars,
     exact_int,
     finite_number,
+    grid_defects,
     sound_bars,
     to_utc,
     valid_tf,
@@ -57,12 +59,37 @@ class SimulatedOutcome:
             if r is None:
                 raise ValueError("outcome r_net must be finite or None")
             self.r_net = r
-        if exact_int(self.bars_held, 0, 10**9) is None:
+        if exact_int(self.bars_held, 0, 100000) is None:
             raise ValueError("outcome bars_held must be an exact count")
-        if not self.filled and (self.fill_price is not None
-                                or self.fill_ts is not None
-                                or self.r_net is not None):
-            raise ValueError("unfilled outcome carries fill facts")
+        if self.r_net is not None and abs(self.r_net) > 1000:
+            raise ValueError("outcome r_net beyond magnitude cap")
+        if not self.filled:
+            # Unfilled is exactly one shape: expired, no facts.
+            if self.exit != "expired" or any(
+                    v is not None for v in (
+                        self.fill_price, self.fill_ts,
+                        self.exit_price, self.exit_ts, self.r_net)) \
+                    or self.bars_held != 0:
+                raise ValueError(
+                    "unfilled outcome carries fill/exit facts")
+            return
+        if self.fill_price is None or self.fill_ts is None:
+            raise ValueError("filled outcome lacks fill facts")
+        if self.exit in ("target", "stop", "invalidated"):
+            if self.exit_price is None or self.exit_ts is None \
+                    or self.r_net is None:
+                raise ValueError(
+                    f"{self.exit} outcome lacks exit facts")
+        elif self.exit_price is not None or self.r_net is not None:
+            raise ValueError("expired outcome carries exit price/R")
+        if self.exit_ts is not None and self.exit_ts < self.fill_ts:
+            raise ValueError("outcome exit precedes its fill")
+        if self.exit == "stop" and self.r_net is not None \
+                and self.r_net > 0:
+            raise ValueError("stop outcome cannot pay positive R")
+        if self.exit == "target" and self.r_net is not None \
+                and self.r_net < 0:
+            raise ValueError("target outcome cannot pay negative R")
 
     def as_dict(self) -> dict:
         # Re-validate: forged fields are refused, not serialized.
@@ -123,27 +150,45 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     entry_tf = setup.role_map.entry_tf
     if not valid_tf(entry_tf):
         raise ValueError(f"unknown entry timeframe {entry_tf!r}")
-    frame = closed_bars(frames.get(entry_tf), entry_tf, as_of)
-    # Replay stream = closed bars (to as_of) + forward bars (after).
-    # If no forward frame is supplied, load it — the decision never
-    # reads it; only the outcome tracking does.
-    if forward is None:
-        from .data import load_forward
-        forward = load_forward(as_of, entry_tf, hours=8.0)
+    if setup.state in ("rejected", "invalidated", "expired"):
+        # A dead setup has no execution to simulate; recording
+        # an "expired, unfilled" outcome for it fabricates one.
+        raise ValueError(
+            f"setup is {setup.state}; nothing to simulate")
     formed = to_utc(setup.formed_ts)
     if formed > as_of:
         # A setup formed after the decision instant cannot be
         # simulated from it — that is lookahead, not a replay.
         raise ValueError(
             f"setup formed {formed} after as_of {as_of}")
+    frame = closed_bars(frames.get(entry_tf), entry_tf, as_of)
+    # Replay stream = closed bars (to as_of) + forward bars.
+    # The bar OPENING at as_of is the first forward bar: it was
+    # not closed at the decision instant, so including it is
+    # not lookahead — dropping it erased fills/stops in it.
+    if forward is None:
+        from .data import load_forward
+        forward = load_forward(as_of, entry_tf, hours=8.0)
     forward = sound_bars(forward)
     if len(forward):
-        # Forward means after as_of.  A pre-as_of bar supplied
-        # as forward (a gap bar backfilled into the replay)
-        # is lookahead into the decision window: absent.
-        forward = forward[forward.index > as_of]
+        # Pre-as_of bars supplied as forward are lookahead into
+        # the decision window: absent (the closed frame is
+        # their only honest source).
+        forward = forward[forward.index >= as_of]
         frame = pd.concat([frame, forward]).sort_index()
         frame = frame[~frame.index.duplicated(keep="first")]
+    if entry_tf not in frames and not len(frame):
+        raise ValueError(
+            f"no {entry_tf} replay data supplied — an outcome "
+            "cannot be recorded from no bars")
+    # The replay stream must be bars OF the entry clock:
+    # 1-minute bars filed as M5, subsecond opens, or a sparse
+    # one-bar-a-day clock compress time into fabricated fills.
+    replay = frame[frame.index >= formed] if len(frame) else frame
+    if len(replay) and grid_defects(replay, entry_tf):
+        raise ValueError(
+            f"replay bars are not a sound {entry_tf} clock "
+            "(off-grid/overlapping/sparse)")
     direction, entry, stop, targets = _validate_geometry(
         setup.direction, setup.entry, setup.stop, setup.targets)
     # A setup may carry no targets (some detector signals have no
@@ -156,11 +201,18 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     if finite_number(risk) is None or risk <= 0:
         raise ValueError("setup risk distance is not finite positive")
 
-    # Fill: first bar at/after formation whose range touches entry.
+    # Fill: first bar at/after formation whose range touches
+    # entry, inside the horizon (max_bars entry bars from
+    # formation — an entry touched a year later is a different
+    # trade, and a bar beyond the horizon is never examined).
+    step = pd.Timedelta(minutes=TF_MINUTES[entry_tf])
+    fill_deadline = formed + step * max_bars
     fill_idx = None
     for i, (ts, row) in enumerate(frame.iterrows()):
         if ts < formed:
             continue
+        if ts > fill_deadline:
+            break
         touched = row["low"] <= entry if direction > 0 \
             else row["high"] >= entry
         if touched:
@@ -172,7 +224,17 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
                                 exit_price=None, exit_ts=None,
                                 r_net=None, bars_held=0)
     fill_ts = frame.index[fill_idx]
-    end_idx = min(fill_idx + max_bars, len(frame))  # exclusive
+    # Fill at the entry level (live parity); a gap through
+    # the stop/target exits at the open, so R can exceed
+    # the planned -1R / target R — slippage is recorded,
+    # never tidied to the level.
+    fill_price = entry
+    exit_deadline = fill_ts + step * max_bars
+    end_idx = fill_idx
+    while end_idx < len(frame) \
+            and frame.index[end_idx] <= exit_deadline \
+            and end_idx - fill_idx <= max_bars:
+        end_idx += 1
     for j in range(fill_idx, end_idx):
         ts, row = frame.index[j], frame.iloc[j]
         op = float(row["open"])
@@ -182,28 +244,34 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
             row["high"] >= target if direction > 0
             else row["low"] <= target)
         if stop_hit:
-            gap = j > fill_idx and (
-                op < stop if direction > 0 else op > stop)
+            # Gap through the stop (including the fill bar
+            # itself gapping through entry AND stop, where
+            # j == fill_idx): exit at the open, the first
+            # tradable price — worse than -1R, honestly.
+            gap = op < stop if direction > 0 else op > stop
             px = op if gap else stop
             return SimulatedOutcome(
-                filled=True, fill_price=entry, fill_ts=fill_ts,
+                filled=True, fill_price=fill_price, fill_ts=fill_ts,
                 exit="stop", exit_price=px, exit_ts=ts,
-                r_net=_r_multiple(px, entry, risk, direction),
+                r_net=_r_multiple(px, fill_price, risk, direction),
                 bars_held=j - fill_idx)
         if target_hit:
             gap = j > fill_idx and (
                 op > target if direction > 0 else op < target)
             px = op if gap else target
             return SimulatedOutcome(
-                filled=True, fill_price=entry, fill_ts=fill_ts,
+                filled=True, fill_price=fill_price, fill_ts=fill_ts,
                 exit="target", exit_price=px, exit_ts=ts,
-                r_net=_r_multiple(px, entry, risk, direction),
+                r_net=_r_multiple(px, fill_price, risk, direction),
                 bars_held=j - fill_idx)
-    # Expiry: only claim the horizon bar if the data reached it.
+    # Expiry: only claim the horizon bar if the data reached it
+    # in TIME (a sparse stream reaching max_bars bars a year
+    # later never reached the horizon).
     examined = end_idx - 1
-    reached = fill_idx + max_bars <= len(frame)
+    reached = examined > fill_idx and \
+        frame.index[examined] >= exit_deadline - step
     return SimulatedOutcome(
-        filled=True, fill_price=entry, fill_ts=fill_ts,
+        filled=True, fill_price=fill_price, fill_ts=fill_ts,
         exit="expired", exit_price=None,
         exit_ts=frame.index[examined] if reached else None,
         r_net=None, bars_held=max(examined - fill_idx, 0))

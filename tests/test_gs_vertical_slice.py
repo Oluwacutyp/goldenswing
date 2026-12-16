@@ -239,9 +239,11 @@ def test_simulated_execution_records_outcome():
     assert outcome.r_net is not None
     # The replayed outcome must match the playbook's own simulation.
     assert outcome.exit == "target"
-    # Gap-through-target fills at the open (4332.33), not the target
-    # level — live parity (intelligence lane); was 2.02 at the level.
-    assert outcome.r_net == pytest.approx(2.64, abs=0.05)
+    # The bar opening AT as_of (08:15) is the first forward bar
+    # and its high reaches the target: exit at the target level,
+    # 2.03R.  (The old 2.64R dropped that bar and exited at the
+    # next bar's gap open — a replay that skipped a real bar.)
+    assert outcome.r_net == pytest.approx(2.03, abs=0.05)
 
 
 def test_run_record_is_reproducible():

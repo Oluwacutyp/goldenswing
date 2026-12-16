@@ -34,7 +34,15 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from .data import MAX_PRICE, exact_int, finite_number, is_stale, to_utc, valid_tf
+from .data import (
+    MAX_PRICE,
+    TF_MINUTES,
+    exact_int,
+    finite_number,
+    is_stale,
+    to_utc,
+    valid_tf,
+)
 from .timeframe import REGIMES, STRUCTURES, TimeframeState
 
 KINDS = ("alignment", "pullback", "conflict", "reversal_attempt",
@@ -58,12 +66,17 @@ class Relationship:
     def __post_init__(self):
         if self.kind not in KINDS:
             raise ValueError(f"unknown relationship kind {self.kind!r}")
-        if not valid_tf(self.from_tf) or not valid_tf(self.to_tf):
-            raise ValueError("relationship timeframes must be known")
+        if not valid_tf(self.from_tf) or not valid_tf(self.to_tf) \
+                or TF_MINUTES[self.from_tf] <= TF_MINUTES[self.to_tf]:
+            raise ValueError(
+                "relationship must run higher -> lower timeframe")
         for name in ("description", "evidence"):
-            if not isinstance(getattr(self, name), str) \
-                    or not getattr(self, name):
-                raise ValueError(f"relationship {name} must be text")
+            v = getattr(self, name)
+            if not isinstance(v, str) or not v or len(v) > 2000 \
+                    or any(ord(c) < 32 and c != "\n"
+                           or ord(c) == 127 for c in v):
+                raise ValueError(
+                    f"relationship {name} must be bounded text")
         conf = finite_number(self.confidence)
         if conf is None or not 0 <= conf <= 1:
             raise ValueError("relationship confidence must be 0..1")
@@ -75,6 +88,13 @@ class Relationship:
                 raise ValueError("relationship expiry precedes it")
 
     def as_dict(self) -> dict:
+        # Re-validate: a forged kind/confidence is refused,
+        # not serialized into the record.
+        Relationship(
+            kind=self.kind, from_tf=self.from_tf, to_tf=self.to_tf,
+            description=self.description, evidence=self.evidence,
+            confidence=self.confidence, timestamp=self.timestamp,
+            expiry=self.expiry)
         return {
             "kind": self.kind,
             "from_tf": self.from_tf,
@@ -93,20 +113,35 @@ class RelationshipExplanation:
     relationships: list = field(default_factory=list)
     plain_language: str = ""
 
+    def __post_init__(self):
+        if not isinstance(self.relationships, (list, tuple)) \
+                or len(self.relationships) > 64 or not all(
+                    isinstance(r, Relationship)
+                    for r in self.relationships):
+            raise ValueError(
+                "explanation relationships must be Relationships")
+        # Copy + re-validate each: caller aliasing / forged
+        # fields cannot rewrite the explanation.
+        self.relationships = [
+            Relationship(**{k: getattr(r, k) for k in (
+                "kind", "from_tf", "to_tf", "description",
+                "evidence", "confidence", "timestamp",
+                "expiry")}) for r in self.relationships]
+        if not isinstance(self.plain_language, str) \
+                or len(self.plain_language) > 20000:
+            raise ValueError(
+                "explanation plain_language must be bounded text")
+
     def as_dict(self) -> dict:
-        rels = self.relationships if isinstance(
-            self.relationships, (list, tuple)) else []
-        out = []
-        for r in rels:
-            if isinstance(r, Relationship):
-                try:
-                    out.append(r.as_dict())
-                except (ValueError, TypeError, AttributeError):
-                    continue
+        # Forged relationships/plain_language are refused by
+        # name, never silently dropped or serialized.
+        clean = RelationshipExplanation(
+            relationships=self.relationships,
+            plain_language=self.plain_language)
         return {
-            "relationships": out,
-            "plain_language": (self.plain_language if isinstance(
-                self.plain_language, str) else ""),
+            "relationships": [r.as_dict()
+                              for r in clean.relationships],
+            "plain_language": clean.plain_language,
         }
 
 
@@ -307,19 +342,19 @@ def explain_relationships(
                       f"M5 {m5.structure}/{m5.regime}"),
             confidence=0.7, timestamp=as_of))
     elif "H4" in states and "M5" in states and not any(
-            r.from_tf == "H4" and r.to_tf == "M5" for r in rels) \
-            and (h4 is None or m5 is None
-                 or not _coherent(h4, m5)
-                 or h4.data_quality != "ok"
-                 or m5.data_quality != "ok"
-                 or h4.structure == "unclear"
-                 or m5.structure == "unclear") and not rels:
-        # Both clocks present but no honest sequence: name the
-        # absence instead of silently dropping the pair (the
-        # adjacent ladder may not cover H4/M5 at all).
-        rels.append(_absent_pair("H4", "M5", as_of,
-                                 "stale/missing/invalid/"
-                                 "incoherent"))
+            r.from_tf == "H4" and r.to_tf == "M5" for r in rels):
+        # Both clocks present but no sequence shape: name the
+        # pair honestly (reversal_attempt / alignment / absent)
+        # instead of dropping it — "no timeframe pair is
+        # present" was false with H4+M5 in hand, and opposite
+        # trends are information, not silence.
+        if h4 is not None and m5 is not None \
+                and _coherent(h4, m5):
+            rels.append(_pair_relation(h4, m5, as_of))
+        elif not rels:
+            rels.append(_absent_pair("H4", "M5", as_of,
+                                     "stale/missing/invalid/"
+                                     "incoherent"))
     if not rels:
         return RelationshipExplanation(
             relationships=[],

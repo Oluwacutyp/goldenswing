@@ -101,6 +101,53 @@ class Regime:
     short_bias: int = 0
     long_bias: int = 0
 
+    def __post_init__(self):
+        # A Regime is bedrock's word: junk vocabulary, a
+        # confidence outside [0, 1], or a route/tradeable pair
+        # the router would never emit (unclear structure
+        # marked TRADEABLE) is a forged label, refused at
+        # construction rather than described as fact.
+        vocab = {
+            "direction": ("up", "down", "flat"),
+            "structure": ("clean_trend", "range", "compression",
+                          "breakout", "reversal", "choppy",
+                          "unclear"),
+            "volatility": ("low", "normal", "high", "spike",
+                           "unclear"),
+            "phase": ("accumulation", "manipulation",
+                      "distribution", "transition", "unclear"),
+            "session": ("asia", "london", "ny", "overlap",
+                        "offhours", "unknown"),
+        }
+        for name, allowed in vocab.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError(
+                    f"Regime {name} {getattr(self, name)!r} "
+                    "is not bedrock vocabulary")
+        conf = self.confidence
+        if isinstance(conf, (bool, np.bool_)) or not isinstance(
+                conf, (int, float, np.integer, np.floating)) \
+                or not np.isfinite(conf) \
+                or not 0.0 <= float(conf) <= 1.0:
+            raise ValueError(
+                f"Regime confidence {conf!r} is not in [0, 1]")
+        if not isinstance(self.reason, str) \
+                or not isinstance(self.tradeable, bool):
+            raise ValueError(  # noqa: TRY004 — guard channel
+                "Regime reason/tradeable malformed")
+        for name in ("short_bias", "long_bias"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or v not in (-1, 0, 1):
+                raise ValueError(f"Regime {name} {v!r} invalid")
+        route, tradeable, _ = route_for_regime(
+            self.direction, self.structure, self.volatility,
+            self.phase, self.session)
+        if self.route != route or self.tradeable != tradeable:
+            raise ValueError(
+                f"Regime route {self.route!r}/tradeable "
+                f"{self.tradeable} incoherent with its axes "
+                f"(router: {route!r}/{tradeable})")
+
     def label(self) -> str:
         return (
             f"{self.direction}/{self.structure}/{self.volatility}/"
@@ -397,15 +444,24 @@ def _bars_sound(bars) -> bool:
         and np.all(o >= l - 0.01 * c))
 
 
-def classify_regime(bars: pd.DataFrame) -> Regime:
+def classify_regime(bars: pd.DataFrame, *, now=None,
+                    max_age_hours: float = 6.0) -> Regime:
     """Classify the regime of the last bars.  Pure, OHLC-only.
 
     ``bars`` must have open/high/low/close columns and a DatetimeIndex
     (for session).  Returns Transition/Unclear with low confidence
     whenever the evidence is mixed, short/long windows disagree, or
     there is not enough data.  Never forces a label.
+
+    ``now`` is the LIVE freshness gate: when stated, the last
+    bar must sit within ``max_age_hours`` before it (and not
+    materially after it) or the read is stale/future-dated
+    and sits out. Default None keeps historical/backtest
+    slicing exact — a 2020 slice classifies as it did then;
+    live callers pass the wall clock.
     """
-    if bars is None or len(bars) < SHORT_WINDOW + 5 \
+    if bars is None or not hasattr(bars, "iloc") \
+            or len(bars) < SHORT_WINDOW + 5 \
             or not _bars_sound(bars.iloc[-LONG_WINDOW:]):
         return Regime(
             direction="flat", structure="unclear", volatility="unclear",
@@ -413,6 +469,31 @@ def classify_regime(bars: pd.DataFrame) -> Regime:
             reason="not enough sound bars",
             route="SIT_OUT", tradeable=False,
         )
+    if now is not None:
+        try:
+            now_ts = pd.Timestamp(now)
+            last = bars.index[-1]
+            last_ts = last if last.tzinfo is not None \
+                else last.tz_localize("UTC")
+            if now_ts.tzinfo is None:
+                now_ts = now_ts.tz_localize("UTC")
+            age_h = (now_ts - last_ts).total_seconds() / 3600.0
+            max_age = float(max_age_hours)
+        except Exception:  # noqa: BLE001 — junk clock sits out
+            age_h, max_age = None, None
+        # Future tolerance covers broker server-time offsets
+        # (bars stamped ahead of UTC); beyond it the frame is
+        # future-dated, not live.
+        if age_h is None or not np.isfinite(age_h) \
+                or age_h > max_age or age_h < -4.0:
+            return Regime(
+                direction="flat", structure="unclear",
+                volatility="unclear", phase="transition",
+                session=session_of(bars.index[-1]),
+                confidence=0.0,
+                reason="stale or future-dated bars — no live read",
+                route="SIT_OUT", tradeable=False,
+            )
     short_bars = bars.iloc[-SHORT_WINDOW:]
     long_bars = bars.iloc[-LONG_WINDOW:] if len(bars) >= LONG_WINDOW else bars
     session = session_of(bars.index[-1])
@@ -543,6 +624,8 @@ def classify_regime(bars: pd.DataFrame) -> Regime:
 
 def describe(regime: Regime) -> str:
     """One-line human summary for logs / paper journal."""
+    if not isinstance(regime, Regime):
+        return "[SIT_OUT] unknown regime — no bedrock read"
     flag = "TRADEABLE" if regime.tradeable else "SIT_OUT"
     return (
         f"[{flag}] {regime.label()} conf={regime.confidence:.2f} "

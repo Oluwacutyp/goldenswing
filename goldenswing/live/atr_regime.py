@@ -60,6 +60,7 @@ IN-TRADE (already open, ATR jumps):
 
 from __future__ import annotations
 
+import copy
 import math
 
 import numpy as np
@@ -104,7 +105,8 @@ def wilder_atr_series(frame) -> pd.Series:
     - 1`` are NaN (unmeasured), so consumers' ``.dropna()`` keeps
     working exactly as before.
     """
-    if frame is None or len(frame) < 2 or not all(
+    if not isinstance(frame, pd.DataFrame) or len(frame) < 2 \
+            or not all(
             col in frame for col in ("high", "low", "close")) \
             or frame.columns.duplicated().any() \
             or any(frame[col].dtype.kind not in "fiu"
@@ -141,16 +143,22 @@ def baseline_atr(h4_frame) -> float:
 
 def atr_regime(current_atr: float, baseline: float) -> dict:
     """Volatility regime from current vs baseline ATR."""
-    # Corrupt (bool/negative/non-finite) ATR is ABSENT, never a
-    # fabricated NORMAL with loosened thresholds off a fake read.
-    current_atr = _num(current_atr) or 0.0
-    baseline = _num(baseline) or 0.0
-    current_atr = max(current_atr, 0.0)
-    baseline = max(baseline, 0.0)
-    if baseline <= 0 or current_atr <= 0:
-        return {"ratio": 0.0, "regime": "NORMAL",
-                "current": current_atr, "baseline": baseline,
-                "log": "ATR regime: NORMAL (no baseline)"}
+    # Corrupt (bool/negative/non-finite) or missing ATR is
+    # UNMEASURED volatility, never a fabricated NORMAL with
+    # loosened thresholds off a fake read: it is treated as
+    # HIGH (tightened demand, fast path) until a real baseline
+    # proves otherwise. Ratio stays None — no measurement was
+    # made, and a sentinel number would be journaled as one.
+    cur_v, base_v = _num(current_atr), _num(baseline)
+    if cur_v is None or base_v is None or cur_v <= 0 \
+            or base_v <= 0:
+        return {"ratio": None, "regime": "HIGH",
+                "current": cur_v if cur_v and cur_v > 0 else None,
+                "baseline": base_v if base_v and base_v > 0
+                else None,
+                "log": "ATR regime: HIGH (unmeasured ATR/baseline"
+                       " — treated HIGH, never NORMAL)"}
+    current_atr, baseline = cur_v, base_v
     ratio = current_atr / baseline
     if ratio > HIGH_MAX:
         regime = "EXTREME"
@@ -186,14 +194,18 @@ def scaled_time_stop(baseline_h1: int, ratio: float) -> int:
     """Time-stop = baseline / ratio, clamped: never below 3
     H1, never above baseline.  8 / 1.67 -> 5, 12 / 1.67 ->
     7, 6 / 1.67 -> 4."""
-    if _num(baseline_h1) is None:
+    base_v = _num(baseline_h1)
+    if base_v is None or base_v != int(base_v):
         return 0
-    baseline_h1 = int(_num(baseline_h1))
-    # Non-finite ratio is unmeasured: no scaling (contract).
-    ratio = _num(ratio)
-    ratio = ratio if ratio is not None else 1.0
+    baseline_h1 = int(base_v)
     if baseline_h1 <= 0:
         return 0
+    # Unmeasured ratio (nan/inf/str/bool/<=0) is not ratio 1.0:
+    # volatility nobody measured gets the SHORTEST stop, never
+    # the full baseline handed back as if calm were proven.
+    ratio = _num(ratio)
+    if ratio is None or ratio <= 0:
+        return min(TIME_STOP_MIN_H1, baseline_h1)
     if ratio <= 1.0:
         return baseline_h1
     scaled = int(round(baseline_h1 / ratio))
@@ -239,10 +251,23 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
     Returns the adjusted plan dict (never mutates input).
     """
     ratio_v = _num(ratio)
-    ratio = ratio_v if ratio_v is not None else 1.0
+    # Unmeasured ratio in-trade is an unmeasured ATR jump:
+    # treated HIGH (shortest stop, tightened trail, early
+    # breakeven), never ratio 1.0 calm.
+    unmeasured = ratio_v is None or ratio_v <= 0
+    ratio = ratio_v if not unmeasured else None
     current_r = _num(current_r) or 0.0
-    elapsed_h1 = max(0, int(_num(elapsed_h1) or 0))
-    out = dict(plan) if isinstance(plan, dict) else {}
+    elapsed_v = _num(elapsed_h1)
+    if not isinstance(plan, dict):
+        # A junk plan is not a plan to fabricate defaults into:
+        # nothing is locked, and the trade exits — the wrapper
+        # cannot state a stop it was never given.
+        return {"sl_locked": False, "exit_now": True,
+                "in_trade_atr_log": "in-trade ATR: plan unmeasured"
+                " — no stop stated, exit now"}
+    # Deep copy: a shallow copy aliased nested plan dicts, so
+    # adjusting the returned plan mutated the caller's.
+    out = copy.deepcopy(plan)
     sl_v = _num(entry_sl)
     if sl_v is not None and sl_v > 0:
         out["sl_locked"] = True
@@ -254,14 +279,28 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
         # named, never locked.
         out["sl_locked"] = False
         out.pop("sl", None)
-    regime = "HIGH" if ratio > ELEVATED_MAX else (
+    regime = "HIGH" if unmeasured or ratio > ELEVATED_MAX else (
         "ELEVATED" if ratio >= NORMAL_MAX else "NORMAL")
     notes = []
-    if ratio > 1.0:
-        new_total = scaled_time_stop(
-            int(_num(out.get("time_stop_h1")) or 12), ratio)
+    jumped = unmeasured or ratio > 1.0
+    if jumped:
+        stop_v = _num(out.get("time_stop_h1"))
+        if stop_v is None or stop_v != int(stop_v) \
+                or stop_v <= 0:
+            # No stated baseline stop: shortest, never a
+            # fabricated 12-bar default.
+            new_total = TIME_STOP_MIN_H1
+            notes.append("time-stop unmeasured — shortest")
+        else:
+            new_total = scaled_time_stop(int(stop_v), ratio)
         out["time_stop_h1"] = new_total
-        remaining = remaining_time_stop(elapsed_h1, new_total)
+        if elapsed_v is None or elapsed_v < 0:
+            # Unmeasured elapsed is not zero elapsed: the stop
+            # is treated as already passed (remaining_time_stop
+            # contract), never the full shortened stop back.
+            remaining = 0
+        else:
+            remaining = remaining_time_stop(elapsed_v, new_total)
         out["time_stop_remaining_h1"] = remaining
         if remaining == 0:
             out["exit_now"] = True
@@ -269,6 +308,8 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
         else:
             notes.append(f"ATR HIGH in-trade, time-stop "
                          f"shortened, remaining {remaining} H1")
+        if unmeasured:
+            notes.append("ATR ratio unmeasured — treated HIGH")
     if regime == "HIGH" and current_r >= EARLY_BREAKEVEN_R:
         out["breakeven_now"] = True
         notes.append("ATR HIGH, early breakeven at +0.5R")
@@ -278,8 +319,10 @@ def apply_in_trade_atr(plan: dict, *, ratio: float,
         notes.append("trailing tightened: 0.25 ATR, M5 structure")
     if not out["sl_locked"]:
         notes.append("entry SL unmeasured — not locked")
-    out["in_trade_atr_log"] = ("ATR jumped in-trade, SL locked, "
-                               "never widens"
+    head = ("ATR jumped in-trade, SL locked, never widens"
+            if jumped else
+            "ATR in-trade, no jump, SL locked, never widens")
+    out["in_trade_atr_log"] = (head
                                + ("; " + "; ".join(notes)
                                   if notes else ""))
     return out

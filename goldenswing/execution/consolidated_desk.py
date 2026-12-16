@@ -53,6 +53,7 @@ import math
 import numbers
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -148,11 +149,44 @@ def _agg_consistent(closed, wins, sum_r) -> bool:
             and c == int(c) and w == int(w)
             and 0 <= w <= c <= 10 ** 9
             and abs(s) <= min(1e12, c * _R_MAX)
+            # Wins bound the positive sum, non-wins the
+            # negative: one win cannot sum past _R_MAX.
+            and s <= w * _R_MAX
+            and s >= -(c - w) * _R_MAX
             and not (c > 0 and w == c and s <= 0)
             and not (c > 0 and w == 0 and s > 0))
 
 
 _IDENTITY_MAX = 512
+
+
+def _canon_label(v) -> str:
+    """One identity for a label's spellings: NFKC (fullwidth
+    ＲＥＤ = RED), zero-width/format and combining marks
+    stripped, casefolded, punctuation/spacing dropped
+    ("R E D", "RED.", "RED\\u200b" are all RED; "QM_M5\\u200b"
+    is qm_m5 — intel5c variant demotion/identity dodge)."""
+    if not isinstance(v, str):
+        return ""
+    text = unicodedata.normalize("NFKD", v)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(ch for ch in text
+                   if ch.isalnum() or ch == "_")
+
+
+def _visible_text(v) -> str:
+    """Text with invisible characters removed: a rule made
+    only of zero-width/BOM characters states nothing."""
+    if not isinstance(v, str):
+        return ""
+    text = unicodedata.normalize("NFKC", v)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) != "Cf")
+    return text.strip()
 
 
 def _identity(v) -> str | None:
@@ -168,9 +202,17 @@ def _identity(v) -> str | None:
         return None
     s = v.strip()
     if not s or len(s) > _IDENTITY_MAX or any(
-            ord(c) < 32 or ord(c) == 127 for c in s):
+            ord(c) < 32 or ord(c) == 127 for c in s) \
+            or not _canon_label(s):
         return None
     return s
+
+
+def _identity_key(v) -> str | None:
+    """The canonical active-set/conflict key for a playbook:
+    case/zero-width/fullwidth spellings are one identity."""
+    ident = _identity(v)
+    return _canon_label(ident) if ident is not None else None
 
 
 def _label(v, default: str = "unknown") -> str:
@@ -187,7 +229,7 @@ def _label(v, default: str = "unknown") -> str:
         v = str(v)
     if not isinstance(v, str):
         return default
-    s = v.strip(" \t\r\n\x00")
+    s = _visible_text(v).strip(" \t\r\n\x00")
     if not s:
         return default
     if len(s) <= _LABEL_MAX:
@@ -467,6 +509,25 @@ class DeskProposal:
             # Sub-tick stop: sizing divides by this distance and
             # mints an astronomical size (size4 slice B).
             return "stop is sub-tick from entry (degenerate R)"
+        if self._spread_f() is not None \
+                and self._spread_f() > self.risk_distance:
+            # A spread wider than the whole risk distance is
+            # corrupt/untradable (the friction gate refuses at
+            # 0.10 of stop): targetless, it priced no net R
+            # and proposed LOW (intel5c).
+            return "spread exceeds the risk distance"
+        if self.invalidation_level not in (0, 0.0):
+            _inv_dist = (float(self.entry)
+                         - float(self.invalidation_level)) \
+                * self.direction
+            if _inv_dist < float(self.entry) * _STOP_REL_MIN:
+                return "invalidation_level is sub-tick from entry"
+            if (float(self.invalidation_level)
+                    - float(self.stop)) * self.direction < 0:
+                # Beyond the broker stop the level can never
+                # trigger first — a level at 1.0 under a 3900
+                # long is corrupt, not structural (intel5c).
+                return "invalidation_level is beyond the stop"
         for name in ("tp1", "tp2", "tp3"):
             v = getattr(self, name)
             if v is not None and \
@@ -537,10 +598,10 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
         high.append("htf_disagrees")
     if proposal.is_first_test is not True:
         high.append("retest")
-    # Canonical zone: padding/NULs never demote RED to
-    # "unknown" MEDIUM (" RED " and "RED\x00" both did).
-    _zone = proposal.opposing_zone.replace("\x00", "").strip().upper() \
-        if isinstance(proposal.opposing_zone, str) else ""
+    # Canonical zone: padding/NULs/zero-width/fullwidth/
+    # spacing never demote RED to "unknown" MEDIUM
+    # ("RED\u200b", "ＲＥＤ", "R E D", "RED." all did — intel5c).
+    _zone = _canon_label(proposal.opposing_zone).upper()
     if _zone == "RED":
         high.append("opposing_red")
     _att = _fin(proposal.attainable_r)
@@ -1331,20 +1392,38 @@ def _agg_split(agg: dict) -> dict:
     out = {}
     if not isinstance(agg, dict):
         return out
+    # Label variants ("qm" / " qm " / "QM" / "qm\u200b") are
+    # ONE aggregate: merging, never overwriting (intel5c:
+    # the padded copy silently replaced the real row).
+    merged: dict[str, list] = {}
     for name in sorted(agg, key=lambda n: _label(n)):
         row = agg[name]
         closed = sum_r = wins = None
         if isinstance(row, (list, tuple)) and len(row) == 3:
             closed, sum_r, wins = row
+        key = _canon_label(_label(name)) or _label(name)
+        display = key.upper() if key in (
+            "low", "medium", "high") else (
+            "__other__" if key == "other"
+            and _label(name) == "__other__" else key)
+        slot = merged.setdefault(
+            key, [display, 0, 0.0, 0, True])
         if not _agg_consistent(closed, wins, sum_r):
+            slot[4] = False
+            continue
+        slot[1] += int(closed)
+        slot[2] += float(sum_r)
+        slot[3] += int(wins)
+    for _key, (label, closed, sum_r, wins, ok) in \
+            sorted(merged.items()):
+        if not ok or not _agg_consistent(closed, wins, sum_r):
             # Forged aggregate: absent, never win_rate 2.5 /
             # expectancy 5e11 / a crash on junk row shapes.
-            out[_label(name)] = {
+            out[label] = {
                 "closed": 0, "expectancy": None,
                 "win_rate": None, "total_r": None}
             continue
-        closed, wins = int(closed), int(wins)
-        out[_label(name)] = {
+        out[label] = {
             "closed": closed,
             "expectancy": sum_r / closed if closed else None,
             "win_rate": wins / closed if closed else 0.0,
@@ -1374,11 +1453,14 @@ def _expectancy_split(outcomes, key) -> dict:
             name = _label(key(o))
         except Exception:  # noqa: BLE001,S112 — junk key, no group
             continue
-        if name not in groups and len(groups) >= _AGG_KEY_CAP:
-            name = "__other__"
-        groups.setdefault(name, []).append((r, result))
+        # Label variants are one group (intel5c).
+        canon = _canon_label(name) or name
+        if canon not in groups and len(groups) >= _AGG_KEY_CAP:
+            canon, name = "__other__", "__other__"
+        slot = groups.setdefault(canon, (name, []))
+        slot[1].append((r, result))
     out = {}
-    for name, rows in sorted(groups.items()):
+    for _canon, (name, rows) in sorted(groups.items()):
         total = sum(r for r, _ in rows)
         finite = math.isfinite(total)
         out[name] = {
@@ -1446,8 +1528,10 @@ class ConsolidatedDesk:
         # Identity (active/conflict/cap key) is separate from
         # the display label; a proposal with no identity is
         # degenerate-rejected below before it can take a slot.
-        _key = _identity(proposal.playbook)
-        _name = _label(_key if _key is not None else proposal.playbook)
+        _ident = _identity(proposal.playbook)
+        _key = _identity_key(proposal.playbook)
+        _name = _label(_ident if _ident is not None
+                       else proposal.playbook)
         # Score-bin calibrated conviction (P2, 2026-12-11): what
         # win rate this playbook's history actually delivered in
         # the candidate's AsymmetryScore bin.  Computed once, it
@@ -1515,8 +1599,8 @@ class ConsolidatedDesk:
             self.ledger.record(proposal, "REJECT", decision.reason,
                                risk.risk_class)
             return decision
-        if not isinstance(proposal.invalidation, str) \
-                or not proposal.invalidation.strip():
+        if not any(ch.isalnum() for ch in _visible_text(
+                proposal.invalidation)):
             decision = DeskDecision(
                 "REJECT",
                 "no invalidation rule — unacceptable regardless of score",
@@ -1661,7 +1745,7 @@ class ConsolidatedDesk:
         """A proposed trade closed (or was cancelled): it leaves
         the active set so later proposals are not conflicted
         against a dead trade."""
-        key = _identity(playbook)
+        key = _identity_key(playbook)
         if key is not None:
             self._active.pop(key, None)
 
@@ -1759,14 +1843,20 @@ class TradeLifecycle:
         never goes backwards."""
         if not isinstance(event, str) or not event.strip():
             raise ValueError(f"lifecycle: bad event {event!r}")
-        nxt = event.strip().upper()
+        nxt = _canon_label(event).upper()
+        # A junk R (NaN/inf/bool/string/absurd) is no outcome
+        # measurement: it must not consume the one recording
+        # slot and block the valid R behind it (intel5c:
+        # CLOSED r=NaN then r=2.0 booked UNKNOWN, lost 2R).
+        _r = _fin(r)
+        r_ok = _r is not None and abs(_r) <= _R_MAX
         if nxt == self.state:
             # Idempotent: a repeated event (double tick action)
             # returns the existing notification, never raises.
             # A CLOSED repeat carrying the R the first close lacked
             # still records the outcome, exactly once (desk lane:
             # close-then-late-r lost the outcome entirely).
-            if nxt == "CLOSED" and r is not None \
+            if nxt == "CLOSED" and r_ok \
                     and self._proposed \
                     and not self._outcome_recorded \
                     and self._ledger is not None:
@@ -1794,7 +1884,7 @@ class TradeLifecycle:
         self.notifications.append(note)
         if nxt == "CLOSED" and self._ledger is not None \
                 and self._proposed \
-                and r is not None and not self._outcome_recorded:
+                and r_ok and not self._outcome_recorded:
             self._outcome_recorded = True
             self._ledger.record_outcome(
                 self.proposal.playbook, self.risk_class, r,
@@ -1919,8 +2009,18 @@ class SetupLifecycle:
         self.ob_top = float(ob_top)
         self.ob_bottom = float(ob_bottom)
         _atr = _fin(atr)
+        # ATR is a move scale relative to price: a stated ATR
+        # above a tenth of the entry price (500 at 3900) is
+        # corrupt evidence, not a buffer — the reclaim stop
+        # sat 150+ points away and still candidated
+        # (intel5c).  0/None is unmeasured (the 1.0 fallback);
+        # a stated corrupt ATR blocks the reclaim candidate
+        # rather than silently falling back.
+        self._atr_corrupt = atr is not None and not (
+            _atr is not None
+            and (_atr == 0 or 0 < _atr <= float(entry) / 10.0))
         self.atr = (_atr if _atr is not None
-                    and 0 < _atr <= _PRICE_MAX else 0.0)
+                    and 0 < _atr <= float(entry) / 10.0 else 0.0)
         self.state = initial_state
         # Deprecated (owner 2026-12-12): age no longer expires a
         # setup.  Kept on the record as the declared horizon
@@ -2029,6 +2129,8 @@ class SetupLifecycle:
         stays INVALIDATED.  Returns None when there is no reclaim.
         """
         if self.state != "INVALIDATED":
+            return None
+        if getattr(self, "_atr_corrupt", False):
             return None
         if not _sound_bar(bar) or not self._reclaimed(bar):
             return None

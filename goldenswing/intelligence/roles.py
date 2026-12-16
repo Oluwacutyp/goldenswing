@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .data import valid_tf
+from .data import TF_MINUTES, valid_tf
 
 
 @dataclass(frozen=True)
@@ -50,14 +50,54 @@ class TimeframeRoleMap:
             raise ValueError(
                 f"role map refinement_tf {self.refinement_tf!r}")
         inv = self.invalidation_tf
-        if not isinstance(inv, str) or not inv or not all(
-                valid_tf(p.strip()) for p in inv.split(",")):
+        parts = [p.strip() for p in inv.split(",")] \
+            if isinstance(inv, str) else []
+        if not parts or not all(valid_tf(p) for p in parts) \
+                or len(set(parts)) != len(parts):
             raise ValueError(f"role map invalidation_tf {inv!r}")
         if not isinstance(self.expected_horizon, str) \
-                or not self.expected_horizon.strip():
-            raise ValueError("role map expected_horizon must be text")
+                or not self.expected_horizon.strip() \
+                or len(self.expected_horizon) > 128 or any(
+                    ord(c) < 32 or ord(c) == 127
+                    for c in self.expected_horizon):
+            raise ValueError(
+                "role map expected_horizon must be bounded text")
+        # Clock coherence (every registered map satisfies it):
+        # context is the broadest clock, formation inside it,
+        # trigger inside formation, entry assessed on the
+        # trigger clock, managed/invalidated on the formation
+        # clock, refinement between trigger and context.  An
+        # M1-context/D1-formation/D1-entry map is incoherent,
+        # not a strategy.
+        m = TF_MINUTES
+        if not (m[self.context_tf] >= m[self.formation_tf]
+                >= m[self.trigger_tf]
+                and self.entry_tf == self.trigger_tf
+                and self.management_tf == self.formation_tf
+                and all(m[self.entry_tf] <= m[p]
+                        <= m[self.context_tf] for p in parts)):
+            raise ValueError(
+                "role map clocks incoherent: "
+                f"{self.context_tf}/{self.formation_tf}/"
+                f"{self.trigger_tf}/{self.entry_tf}/"
+                f"{self.management_tf}/{inv}")
+        if self.refinement_tf is not None and not (
+                m[self.trigger_tf] <= m[self.refinement_tf]
+                <= m[self.context_tf]):
+            raise ValueError(
+                "role map refinement_tf outside trigger..context")
 
     def as_dict(self) -> dict:
+        # Re-validate: fields forged past frozen=True are
+        # refused, not serialized.
+        TimeframeRoleMap(
+            context_tf=self.context_tf,
+            formation_tf=self.formation_tf,
+            refinement_tf=self.refinement_tf,
+            trigger_tf=self.trigger_tf, entry_tf=self.entry_tf,
+            management_tf=self.management_tf,
+            invalidation_tf=self.invalidation_tf,
+            expected_horizon=self.expected_horizon)
         return {
             "context_tf": self.context_tf,
             "formation_tf": self.formation_tf,

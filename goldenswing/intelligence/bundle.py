@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import copy
 import html as _html
+import os
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -79,8 +82,12 @@ class Thesis:
         for name in ("formed", "triggered", "confirms",
                      "invalidates"):
             v = getattr(self, name)
-            if not isinstance(v, str) or not v.strip():
-                raise ValueError(f"thesis {name} must be non-empty text")
+            if not isinstance(v, str) or not v.strip() \
+                    or len(v) > 4000 or any(
+                        ord(c) < 32 and c not in "\n\t"
+                        or ord(c) == 127 for c in v):
+                raise ValueError(
+                    f"thesis {name} must be bounded non-empty text")
 
     def as_dict(self) -> dict:
         Thesis(self.formed, self.triggered, self.confirms,
@@ -111,9 +118,23 @@ class Bundle:
 
     def __post_init__(self):
         self._validate()
-        # Copy: caller mutation must not rewrite the record.
-        self.setups = copy.deepcopy(self.setups)
+        # Own copies of everything mutable: caller mutation
+        # (swapping a state, junking a frame, forging the
+        # setup/role map) must not rewrite the record.
         self.as_of = to_utc(self.as_of)
+        self.charts = copy.deepcopy(self.charts)
+        self.states = copy.deepcopy(self.states)
+        self.frames = {tf: df.copy(deep=True)
+                       for tf, df in self.frames.items()}
+        self.thesis = Thesis(**self.thesis.as_dict())
+        self.role_map = TimeframeRoleMap(**self.role_map.as_dict())
+        self.setup = copy.deepcopy(self.setup)
+        self.relationships = copy.deepcopy(self.relationships)
+        self.outcome = SimulatedOutcome(**{
+            k: getattr(self.outcome, k) for k in (
+                "filled", "fill_price", "fill_ts", "exit",
+                "exit_price", "exit_ts", "r_net", "bars_held")})
+        self.setups = copy.deepcopy(self.setups)
 
     def _validate(self) -> None:
         """Every field is the type it claims — junk symbol /
@@ -123,9 +144,12 @@ class Bundle:
         for name in ("symbol", "feed_snapshot_id",
                      "strategy_version"):
             v = getattr(self, name)
-            if not isinstance(v, str) or not v.strip():
-                raise ValueError(f"bundle {name} must be non-empty text")
-        to_utc(self.as_of)
+            if not isinstance(v, str) or not v.strip() \
+                    or len(v) > 256 or any(
+                        ord(c) < 32 or ord(c) == 127 for c in v):
+                raise ValueError(
+                    f"bundle {name} must be bounded clean text")
+        as_of = to_utc(self.as_of)
         if not isinstance(self.charts, dict) or not isinstance(
                 self.states, dict) or not isinstance(
                 self.frames, dict):
@@ -134,6 +158,10 @@ class Bundle:
             if not valid_tf(tf) or not isinstance(spec, ChartSpec) \
                     or spec.timeframe != tf:
                 raise ValueError(f"bundle chart {tf!r} mismatched")
+            spec._revalidated()
+            if to_utc(spec.as_of) != as_of:
+                raise ValueError(
+                    f"bundle chart {tf} as_of != bundle as_of")
         if not isinstance(self.thesis, Thesis):
             raise ValueError("bundle thesis must be a Thesis")  # noqa: TRY004 - named refusal, not TypeError
         self.thesis.as_dict()
@@ -141,14 +169,25 @@ class Bundle:
             raise ValueError("bundle role_map malformed")  # noqa: TRY004 - named refusal, not TypeError
         TimeframeRoleMap(**self.role_map.as_dict())
         validate_setup(self.setup)
+        if self.role_map != self.setup.role_map:
+            raise ValueError(
+                "bundle role_map != setup role_map (the setup "
+                "carries its own clocks; the bundle must not "
+                "claim different ones)")
         if not callable(getattr(self.relationships, "as_dict",
                                 None)) or not isinstance(
                 self.relationships.as_dict(), dict):
             raise ValueError("bundle relationships malformed")  # noqa: TRY004 - named refusal, not TypeError
+        for tf, df in self.frames.items():
+            if not valid_tf(tf) or not isinstance(df, pd.DataFrame):
+                raise ValueError(f"bundle frame {tf!r} mismatched")
         for tf, st in self.states.items():
             if not valid_tf(tf) or not isinstance(
                     st, TimeframeState) or st.timeframe != tf:
                 raise ValueError(f"bundle state {tf!r} mismatched")
+            if to_utc(st.as_of) != as_of:
+                raise ValueError(
+                    f"bundle state {tf} as_of != bundle as_of")
             # Re-validate forged numeric/clock fields.
             TimeframeState(
                 symbol=st.symbol, timeframe=st.timeframe,
@@ -164,6 +203,42 @@ class Bundle:
         if not isinstance(self.setups, list) or not all(
                 isinstance(x, dict) for x in self.setups):
             raise ValueError("bundle setups must be a list of dicts")
+        for rec in self.setups:
+            # Any field a record claims must be the type it
+            # claims: a forged r_net=NaN / entry="junk" record
+            # is refused, never serialized into the run record.
+            name = rec.get("playbook")
+            if not isinstance(name, str) or not name.strip() \
+                    or len(name) > 128:
+                raise ValueError("bundle setup record playbook")
+            for key in ("entry", "stop", "r_net"):
+                if key in rec and finite_number(rec[key]) is None:
+                    raise ValueError(
+                        f"bundle setup record {key} not finite")
+            if "direction" in rec and exact_int(
+                    rec["direction"], -1, 1) not in (1, -1):
+                raise ValueError("bundle setup record direction")
+            if "targets" in rec and (
+                    not isinstance(rec["targets"], (list, tuple))
+                    or any(finite_number(t) is None
+                           for t in rec["targets"])):
+                raise ValueError("bundle setup record targets")
+            if "outcome" in rec:
+                out = rec["outcome"]
+                if not isinstance(out, dict):
+                    raise ValueError("bundle setup record outcome")
+                SimulatedOutcome(**{
+                    k: out.get(k) for k in (
+                        "filled", "fill_price", "fill_ts", "exit",
+                        "exit_price", "exit_ts", "r_net",
+                        "bars_held")})
+            if "role_map" in rec:
+                if not isinstance(rec["role_map"], dict):
+                    raise ValueError("bundle setup record role_map")
+                TimeframeRoleMap(**rec["role_map"])
+            if "page" in rec and rec["page"] != \
+                    f"setup_{name}.html":
+                raise ValueError("bundle setup record page")
         if not isinstance(self.out_dir, str):
             raise ValueError("bundle out_dir must be text")  # noqa: TRY004 - named refusal, not TypeError
 
@@ -464,7 +539,8 @@ def _build_setup_bundle(symbol: str, as_of: pd.Timestamp,
     if not qa.passed:
         raise ValueError(
             f"visual QA failed for {setup.playbook}: {qa.failures}")
-    bundle.outcome = _simulate_and_walk(setup, as_of, frames, m1_dir)
+    bundle.outcome = _simulate_and_walk(
+        bundle.setup, as_of, frames, m1_dir)
     return bundle
 
 
@@ -604,7 +680,36 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                                or not str(m1_dir)):
         raise ValueError(f"m1_dir must be a path: {m1_dir!r}")
     out_dir = Path(out_dir) if out_dir else Path.cwd() / "slice_bundle"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Validate the results record BEFORE any file is written:
+    # a result filed under another playbook's name, an
+    # evaluated result with no/terminal setup, or a junk
+    # thesis is refused here — never discovered halfway
+    # through rendering, leaving a partial bundle behind.
+    evaluated = []
+    if results is not None:
+        for name in sorted(results, key=lambda n: str(n)):
+            r = results[name]
+            if getattr(r, "status", None) != "evaluated":
+                continue
+            if not isinstance(name, str) or not re.fullmatch(
+                    r"[A-Za-z0-9_.-]+", name) or ".." in name:
+                raise ValueError(f"unsafe setup page name {name!r}")
+            setup_r = getattr(r, "setup", None)
+            if setup_r is None:
+                raise ValueError(
+                    f"evaluated result {name} carries no setup")
+            validate_setup(setup_r)
+            if setup_r.playbook != name:
+                raise ValueError(
+                    f"result filed as {name!r} carries a "
+                    f"{setup_r.playbook!r} setup")
+            if setup_r.state != "candidate":
+                raise ValueError(
+                    f"evaluated result {name} setup is "
+                    f"{setup_r.state}, not a candidate")
+            if not isinstance(getattr(r, "thesis", ""), str):
+                raise ValueError(f"result thesis for {name} not text")  # noqa: TRY004 - named refusal, not TypeError
+            evaluated.append((name, r))
 
     states = {tf: get_timeframe_snapshot(symbol, tf, as_of, frames)
               for tf in SLICE_TFS}
@@ -633,12 +738,7 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                      f"the entry is not reached within the expected "
                      f"horizon ({setup.role_map.expected_horizon})"))
 
-    # Lead charts: the setup's specs, one page per chart (as before).
     charts = _setup_charts(symbol, setup, as_of, frames, states)
-    for tf in SLICE_TFS:
-        render_chart_html(charts[tf],
-                          str(out_dir / f"chart_{tf.lower()}.html"),
-                          symbol=symbol)
 
     bundle = Bundle(
         symbol=symbol, as_of=as_of,
@@ -657,64 +757,75 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
         raise ValueError(f"visual QA failed: {qa.failures}")
 
     # Simulated execution, then the lifecycle follows the outcome.
-    bundle.outcome = _simulate_and_walk(setup, as_of, frames, m1_dir)
+    bundle.outcome = _simulate_and_walk(
+        bundle.setup, as_of, frames, m1_dir)
 
-    # Every evaluated setup gets its own charted + simulated page.
+    # Every evaluated setup gets its own charted + simulated
+    # bundle (computed fully before anything is written).
+    setup_bundles = []
     setup_records: list[dict] = []
-    if results is not None:
-        copy_library(out_dir)
-        for name in sorted(results, key=lambda n: str(n)):
-            r = results[name]
-            if getattr(r, "status", None) != "evaluated" \
-                    or getattr(r, "setup", None) is None:
-                continue
-            # Page name is a file path: a junk playbook name must
-            # never traverse out of out_dir.
-            if not isinstance(name, str) or not re.fullmatch(
-                    r"[A-Za-z0-9_.-]+", name) or ".." in name:
-                raise ValueError(f"unsafe setup page name {name!r}")
-            validate_setup(r.setup)
-            thesis_text = getattr(r, "thesis", "")
-            if not isinstance(thesis_text, str):
-                raise ValueError(f"result thesis for {name} not text")  # noqa: TRY004 - named refusal, not TypeError
-            # The page walks its setup's lifecycle (approved ->
-            # filled -> closed/...); work on a copy so the caller's
-            # results stay pristine and the bundle is rebuildable
-            # from the same record.
-            s = copy.deepcopy(r.setup)
-            sb = _build_setup_bundle(
-                symbol, as_of, frames, states, relationships, s,
-                _setup_thesis(s, states, thesis_text or None),
-                bundle.feed_snapshot_id, s.playbook_version, m1_dir)
-            page = f"setup_{name}.html"
-            render_bundle_page(sb, str(out_dir / page))
-            setup_records.append({
-                "playbook": name, "setup_id": s.setup_id,
-                "direction": s.direction, "entry": s.entry,
-                "stop": s.stop, "targets": list(s.targets),
-                "formed_ts": to_utc(s.formed_ts).isoformat(),
-                "role_map": s.role_map.as_dict(),
-                "outcome": sb.outcome.as_dict(), "page": page})
-        bundle.setups = setup_records
-        _render_index(out_dir, bundle, results, setup_records)
+    for name, r in evaluated:
+        # Work on a copy so the caller's results stay pristine
+        # and the bundle is rebuildable from the same record.
+        s = copy.deepcopy(r.setup)
+        sb = _build_setup_bundle(
+            symbol, as_of, frames, states, relationships, s,
+            _setup_thesis(s, states, r.thesis or None),
+            bundle.feed_snapshot_id, s.playbook_version, m1_dir)
+        setup_bundles.append((name, sb))
+        walked = sb.setup
+        setup_records.append({
+            "playbook": name, "setup_id": walked.setup_id,
+            "direction": walked.direction, "entry": walked.entry,
+            "stop": walked.stop, "targets": list(walked.targets),
+            "formed_ts": to_utc(walked.formed_ts).isoformat(),
+            "role_map": walked.role_map.as_dict(),
+            "outcome": sb.outcome.as_dict(),
+            "page": f"setup_{name}.html"})
+    bundle.setups = setup_records
+    bundle._validate()
 
-    # Persist the run record + the bundle manifest.
-    record = bundle.run_record()
-    (out_dir / "run_record.json").write_text(
-        dumps_strict(record, indent=2, sort_keys=True), encoding="utf-8")
-    (out_dir / "bundle.json").write_text(
-        dumps_strict({
-            "symbol": symbol, "as_of": to_utc(as_of).isoformat(),
-            "feed_snapshot_id": bundle.feed_snapshot_id,
-            "strategy_version": PLAYBOOK_VERSION,
-            "thesis": thesis.as_dict(),
-            "role_map": setup.role_map.as_dict(),
-            "charts": {tf: spec.as_dict()
-                       for tf, spec in charts.items()},
-        }, indent=2, sort_keys=True), encoding="utf-8")
-    # Self-contained HTML bundle: the vendored Lightweight Charts
-    # library beside the pages (offline, no CDN, no build step),
-    # one page with all nine charts, plus one page per chart.
-    copy_library(out_dir)
-    render_bundle_page(bundle, str(out_dir / "bundle.html"))
+    # Publish atomically-ish: render everything into a staging
+    # directory and move it into out_dir only when the whole
+    # bundle succeeded.  A failure anywhere above leaves
+    # out_dir exactly as it was — no partial chart pages.
+    parent = out_dir.parent if str(out_dir.parent) else Path.cwd()
+    parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(
+        prefix=".bundle-stage-", dir=str(parent)))
+    try:
+        for tf in SLICE_TFS:
+            render_chart_html(
+                bundle.charts[tf],
+                str(stage / f"chart_{tf.lower()}.html"),
+                symbol=symbol)
+            # The record names the published path, not staging.
+            bundle.charts[tf].image_path = str(
+                out_dir / f"chart_{tf.lower()}.html")
+        for name, sb in setup_bundles:
+            render_bundle_page(sb, str(stage / f"setup_{name}.html"))
+        if results is not None:
+            _render_index(stage, bundle, results, setup_records)
+        record = bundle.run_record()
+        (stage / "run_record.json").write_text(
+            dumps_strict(record, indent=2, sort_keys=True),
+            encoding="utf-8")
+        (stage / "bundle.json").write_text(
+            dumps_strict({
+                "symbol": symbol,
+                "as_of": to_utc(as_of).isoformat(),
+                "feed_snapshot_id": bundle.feed_snapshot_id,
+                "strategy_version": PLAYBOOK_VERSION,
+                "thesis": bundle.thesis.as_dict(),
+                "role_map": bundle.setup.role_map.as_dict(),
+                "charts": {tf: spec.as_dict() for tf, spec
+                           in bundle.charts.items()},
+            }, indent=2, sort_keys=True), encoding="utf-8")
+        copy_library(stage)
+        render_bundle_page(bundle, str(stage / "bundle.html"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for path in sorted(stage.iterdir()):
+            os.replace(path, out_dir / path.name)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     return bundle

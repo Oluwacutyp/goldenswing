@@ -13995,7 +13995,7 @@ class MT5Runner:
             h1 = frames.get("H1")
             if h1 is None or not len(h1):
                 return
-            self._bedrock = classify_regime(h1)
+            self._bedrock = classify_regime(h1, now=pd.Timestamp.now(tz="UTC"))
             prev_hist = self._day_ctx.day_type_history \
                 if self._day_ctx is not None else None
             self._day_ctx = _day_context.compute_day_context(
@@ -17880,7 +17880,7 @@ class MT5Runner:
         # back to the fixed horizon — never breaks the close).
         regime_structure = None
         try:
-            regime_structure = classify_regime(h1).structure
+            regime_structure = classify_regime(h1, now=pd.Timestamp.now(tz="UTC")).structure
         except Exception as exc:
             self.journal.log_note(
                 f"mt5: regime classify failed, fixed horizon: {exc}")

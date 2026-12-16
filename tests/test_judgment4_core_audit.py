@@ -135,8 +135,8 @@ def test_expected_r_finite_and_capped():
             "targets": [1e308]}
     st = _measure(candidate=cand)
     verdict = verdict_from_structure(st, cand)
-    assert math.isfinite(verdict["expected_r"])
-    assert verdict["expected_r"] <= 20.0
+    # intel5: target beyond the 1e7 geometry envelope is absent, not capped
+    assert verdict["expected_r"] is None
     # A huge room caps the same way.
     cand2 = {"direction": -1, "entry": 3900.0, "stop": 3910.0,
              "targets": []}

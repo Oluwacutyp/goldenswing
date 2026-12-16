@@ -16,6 +16,8 @@ unfiltered by the scan gap rule.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace as NS
+
 import numpy as np
 import pandas as pd
 
@@ -50,7 +52,10 @@ def detector_opinions(states: list[MarketState],
     direction = np.zeros(n, dtype=int)
     is_sweep = np.zeros(n)
     for t, s in enumerate(states):
-        sig = det.evaluate(s)
+        try:
+            sig = det.evaluate(s)
+        except Exception:  # noqa: BLE001,S112 — corrupt state
+            continue
         if sig is not None:
             # Bool direction (True in (1, -1)) read as +1 with a
             # sweep flag; an unbounded score passed through.
@@ -60,8 +65,8 @@ def detector_opinions(states: list[MarketState],
             if d != 0.0 and np.isfinite(sc):
                 score[t] = sc
                 direction[t] = int(d)
-                is_sweep[t] = 1.0 \
-                    if sig.kind == "sweep_reversal" else 0.0
+                is_sweep[t] = 1.0 if getattr(
+                    sig, "kind", None) == "sweep_reversal" else 0.0
     return pd.DataFrame({"det_score": score, "det_dir": direction,
                          "det_sweep": is_sweep})
 
@@ -106,7 +111,8 @@ def _flag(value) -> float:
 
 def _zone_dist(close, bottom, top) -> float:
     c, b, tp = _fin(close), _fin(bottom), _fin(top)
-    if c is None or b is None or tp is None or tp < b:
+    if c is None or b is None or tp is None or tp < b \
+            or b <= 0 or tp <= 0 or c <= 0:
         return np.inf
     if c > tp:
         return c - tp
@@ -120,10 +126,19 @@ def _nearest_dist_atr(state: MarketState, direction: int, which: str,
     """Distance in ATRs from close to the nearest FVG/OB of the given
     direction (0 when inside it); ``cap`` when none is active."""
     items = state.active_fvgs if which == "fvg" else state.active_obs
+    if not isinstance(items, (list, tuple)):
+        items = []
+    state_idx = _fin(getattr(state, "index", None))
     best = np.inf
-    for it in items or []:
-        if getattr(it, "direction", None) != direction:
+    for it in items:
+        d = getattr(it, "direction", None)
+        # True == 1: a bool direction is not a bullish zone.
+        if isinstance(d, (bool, np.bool_)) or d != direction:
             continue
+        created = _fin(getattr(it, "created_at", None))
+        if created is not None and state_idx is not None \
+                and created > state_idx:
+            continue  # zone from a future bar: look-ahead
         best = min(best, _zone_dist(
             state.close, getattr(it, "bottom", None),
             getattr(it, "top", None)))
@@ -158,18 +173,32 @@ def build_feature_frame(states: list[MarketState],
     look-ahead guard) — a feature row built from a later state
     must not score as if it were the decision instant.
     """
+    if not isinstance(states, (list, tuple)) or any(
+            s is None or not hasattr(s, "close")
+            or not hasattr(s, "features") for s in states):
+        raise ValueError(
+            "build_feature_frame: states carry a corrupt entry")
     if as_of is not None:
         from .lookahead import states_cutoff
 
         states_cutoff(states, as_of)
     if opinions is None:
         opinions = detector_opinions(states)
-    if len(opinions) != len(states) \
+    if not isinstance(opinions, pd.DataFrame) \
+            or len(opinions) != len(states) \
             or opinions.columns.duplicated().any() or not {
             "det_score", "det_dir", "det_sweep"} <= set(
                 opinions.columns):
         raise ValueError(
             "detector opinions do not align with states")
+    if not opinions.index.equals(pd.RangeIndex(len(states))):
+        # Opinions are aligned by their index, never read
+        # positionally under shuffled stamps.
+        if opinions.index.has_duplicates or set(
+                opinions.index) != set(range(len(states))):
+            raise ValueError(
+                "detector opinions do not align with states")
+        opinions = opinions.sort_index()
     rows: list[dict] = []
     for t, s in enumerate(states):
         fs = s.features
@@ -195,6 +224,8 @@ def build_feature_frame(states: list[MarketState],
         r["sweep_age"] = _age(s.sweep_age, 50.0)
         r["sweep_dir"] = _dir(s.last_sweep.direction) if s.last_sweep else 0.0
         close_v = _fin(s.close)
+        if close_v is not None and close_v <= 0:
+            close_v = None  # a negative close is no price
 
         above = _nearest_pool(s.pools_above, close_v, 1)
         below = _nearest_pool(s.pools_below, close_v, -1)
@@ -222,13 +253,18 @@ def build_feature_frame(states: list[MarketState],
         r["zone_premium"] = 1.0 if s.zone == "premium" else 0.0
         r["zone_discount"] = 1.0 if s.zone == "discount" else 0.0
         rh, rl = _fin(s.range_high), _fin(s.range_low)
+        # Inverted/non-positive range clipped to range_atr=0 —
+        # a fabricated tight range. Corrupt range is absent.
         rng = (rh - rl) / atr if rh is not None \
-            and rl is not None and atr == atr else np.nan
+            and rl is not None and rh > rl > 0 \
+            and atr == atr else np.nan
         r["range_atr"] = _clip_fin(rng, 0.0, 30.0)
         r["atr_pct"] = _pct100(s.atr_percentile)
+        # Unknown vol regime is absent (imputer), never the
+        # fabricated "normal" ordinal.
         r["vol_regime_ord"] = _ord(
             {"compressed": 0.0, "normal": 1.0, "expanded": 2.0},
-            s.vol_regime, 1.0)
+            s.vol_regime, np.nan)
         r["momentum"] = _clip_fin(s.momentum, -3.0, 3.0)
         r["body_ratio"] = _clip_fin(s.body_ratio, -2.0, 2.0)
 
@@ -240,7 +276,7 @@ def build_feature_frame(states: list[MarketState],
             r[f"sess_{sess}"] = 1.0 if s.session == sess else 0.0
         r["killzone"] = 1.0 if s.killzone is True else 0.0
         sh, sl = _fin(s.session_high), _fin(s.session_low)
-        if sh is not None and sl is not None and sh > sl \
+        if sh is not None and sl is not None and sh > sl > 0 \
                 and close_v is not None:
             r["session_pos"] = float(np.clip(
                 (close_v - sl) / (sh - sl), -0.5, 1.5))
@@ -255,68 +291,95 @@ def build_feature_frame(states: list[MarketState],
         r["det_sweep"] = 1.0 if _fin(sweep_v) == 1.0 else 0.0
 
         if fs is not None:
+            # Nested feature groups may be None on a corrupt
+            # state: absent group = absent features, not a
+            # crash that kills the whole frame.
+            def _g(name, _fs=fs):
+                grp = getattr(_fs, name, None)
+                return grp if grp is not None else NS()
             # ---- phases (AMD) — one-hot + age + event direction
-            ph = fs.phase.phase
+            ph = getattr(_g("phase"), "phase", None)
             for p in _PHASES:
                 r[f"phase_{p}"] = 1.0 if ph == p else 0.0
             if ph not in _PHASES:
                 r["phase_unknown"] = 1.0
-            r["phase_age"] = _age(fs.phase.phase_age, 200.0)
-            r["phase_event_dir"] = _dir(fs.phase.event_direction)
+            r["phase_age"] = _age(
+                getattr(_g("phase"), "phase_age", None), 200.0)
+            r["phase_event_dir"] = _dir(
+                getattr(_g("phase"), "event_direction", None))
 
             # ---- combo A: relative strength
-            rs = fs.relstr
-            r["rs_available"] = 1.0 if rs.available is True else 0.0
-            r["rs_score"] = _clip_fin(rs.score, -100.0, 100.0) \
-                if rs.available is True else np.nan
-            r["rs_silver_pct"] = _pct100(rs.silver.percentile)
-            r["rs_silver_trend"] = _dir(rs.silver.trend)
-            r["rs_dollar_pct"] = _pct100(rs.dollar.percentile)
-            r["rs_dollar_trend"] = _dir(rs.dollar.trend)
+            rs = _g("relstr")
+            r["rs_available"] = 1.0 if getattr(
+                rs, "available", None) is True else 0.0
+            r["rs_score"] = _clip_fin(
+                getattr(rs, "score", None), -100.0, 100.0) \
+                if r["rs_available"] else np.nan
+            _silver = getattr(rs, "silver", None) or NS()
+            _dollar = getattr(rs, "dollar", None) or NS()
+            r["rs_silver_pct"] = _pct100(
+                getattr(_silver, "percentile", None))
+            r["rs_silver_trend"] = _dir(
+                getattr(_silver, "trend", None))
+            r["rs_dollar_pct"] = _pct100(
+                getattr(_dollar, "percentile", None))
+            r["rs_dollar_trend"] = _dir(
+                getattr(_dollar, "trend", None))
 
             # ---- combo A: volume
-            v = fs.volume
-            r["vol_available"] = 1.0 if v.available is True else 0.0
-            r["rvol"] = _clip_fin(v.rvol, 0.0, 5.0) \
-                if v.available is True else np.nan
-            r["climax"] = _flag(v.climax)
-            r["climax_reversal"] = _dir(v.climax_reversal)
-            r["dry_up"] = _flag(v.dry_up)
-            vwap_v = _fin(v.vwap)
+            v = _g("volume")
+            r["vol_available"] = 1.0 if getattr(
+                v, "available", None) is True else 0.0
+            r["rvol"] = _clip_fin(getattr(v, "rvol", None),
+                                  0.0, 5.0) \
+                if r["vol_available"] else np.nan
+            r["climax"] = _flag(getattr(v, "climax", None))
+            r["climax_reversal"] = _dir(
+                getattr(v, "climax_reversal", None))
+            r["dry_up"] = _flag(getattr(v, "dry_up", None))
+            vwap_v = _fin(getattr(v, "vwap", None))
             r["vwap_dist_atr"] = (
                 float(np.clip((close_v - vwap_v) / atr, -5.0, 5.0))
-                if v.available is True and vwap_v is not None
+                if r["vol_available"] and vwap_v is not None
                 and close_v is not None and atr == atr else np.nan)
 
             # ---- bollinger state
-            b = fs.bollinger
-            r["bb_pct_b"] = _clip_fin(b.pct_b, -0.5, 1.5)
-            r["bb_bw_pct"] = _pct100(b.bw_percentile)
-            r["bb_squeeze"] = _flag(b.squeeze)
-            r["bb_walk"] = _dir(b.walk)
-            r["bb_rejection"] = _dir(b.rejection)
+            b = _g("bollinger")
+            r["bb_pct_b"] = _clip_fin(
+                getattr(b, "pct_b", None), -0.5, 1.5)
+            r["bb_bw_pct"] = _pct100(
+                getattr(b, "bw_percentile", None))
+            r["bb_squeeze"] = _flag(getattr(b, "squeeze", None))
+            r["bb_walk"] = _dir(getattr(b, "walk", None))
+            r["bb_rejection"] = _dir(getattr(b, "rejection", None))
 
             # ---- fib / OTE
-            f = fs.fib
-            r["in_ote_long"] = _flag(f.in_ote_long)
-            r["in_ote_short"] = _flag(f.in_ote_short)
-            r["at_fib"] = _flag(f.at_fib)
-            fib_v = _fin(f.nearest_dist_atr)
+            f = _g("fib")
+            r["in_ote_long"] = _flag(getattr(f, "in_ote_long", None))
+            r["in_ote_short"] = _flag(
+                getattr(f, "in_ote_short", None))
+            r["at_fib"] = _flag(getattr(f, "at_fib", None))
+            fib_v = _fin(getattr(f, "nearest_dist_atr", None))
             r["fib_dist_atr"] = (float(np.clip(fib_v, 0.0, 3.0))
                                  if fib_v is not None else 3.0)
 
             # ---- ichimoku
-            i = fs.ichimoku
+            i = _g("ichimoku")
             r["ichi_pos"] = _ord(
-                {"above": 1.0, "below": -1.0}, i.position, 0.0)
-            r["ichi_tk"] = _dir(i.tk_cross)
-            r["ichi_cloud_bull"] = _flag(i.cloud_bullish)
+                {"above": 1.0, "below": -1.0},
+                getattr(i, "position", None), 0.0)
+            r["ichi_tk"] = _dir(getattr(i, "tk_cross", None))
+            r["ichi_cloud_bull"] = _flag(
+                getattr(i, "cloud_bullish", None))
 
             # ---- MTF alignment
-            m = fs.mtf
-            r["mtf_alignment"] = _clip_fin(m.alignment, -1.0, 1.0)
-            r["mtf_h4_bias"] = _clip_fin(m.h4_bias, -1.0, 1.0)
-            r["mtf_d1_bias"] = _clip_fin(m.d1_bias, -1.0, 1.0)
+            m = _g("mtf")
+            r["mtf_alignment"] = _clip_fin(
+                getattr(m, "alignment", None), -1.0, 1.0)
+            r["mtf_h4_bias"] = _clip_fin(
+                getattr(m, "h4_bias", None), -1.0, 1.0)
+            r["mtf_d1_bias"] = _clip_fin(
+                getattr(m, "d1_bias", None), -1.0, 1.0)
 
         rows.append(r)
 

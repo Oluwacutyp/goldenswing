@@ -86,10 +86,12 @@ state file exists.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -263,7 +265,10 @@ class ThesisConfig:
 
 
 # ------------------------------------------------------------ exact seams
-_PRICE_MAX = 1e15
+#: Executor price envelope [1e-4, 1e7] (intel5c: a 1e12
+#: entry / 1e15 target seeded a plan on ratio arithmetic).
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
 _EPOCH_MAX = 253402300799.0
 _COUNT_MAX = 1_000_000
 
@@ -295,7 +300,8 @@ def _prob(v) -> float | None:
 
 def _price(v) -> float | None:
     f = _fin(v)
-    return f if f is not None and 0 < f <= _PRICE_MAX else None
+    return f if f is not None \
+        and _PRICE_MIN <= f <= _PRICE_MAX else None
 
 
 def _epoch(v) -> float | None:
@@ -311,14 +317,30 @@ def _direction(v) -> int:
 def _word(v, limit: int = 128) -> str | None:
     if not isinstance(v, str):
         return None
-    s = v.replace("\x00", "").strip()
+    # NFKC + invisible-format strip: "defensive\u200b" and
+    # fullwidth spellings are the same word; a word made
+    # only of invisibles is absent.
+    s = unicodedata.normalize("NFKC", v)
+    s = "".join(ch for ch in s
+                if unicodedata.category(ch) != "Cf")
+    s = s.replace("\x00", "").strip()
     return s[:limit] if s else None
 
 
 def _name(v) -> str:
-    s = _word(v, 512)
-    return s if s is not None and all(
-        ord(c) >= 32 for c in s) else ""
+    if not isinstance(v, str):
+        return ""
+    s = _word(v, 100000)
+    if s is None or any(ord(c) < 32 for c in s):
+        return ""
+    if len(s) <= 512:
+        return s
+    # Truncation must not collide identities (intel5c: two
+    # 512-char-prefix names linked as one child): a hash
+    # suffix of the FULL name keeps them distinct.
+    digest = hashlib.sha256(
+        s.encode("utf-8", "replace")).hexdigest()
+    return s[:512 - 17] + "~" + digest[:16]
 
 
 def _parse_regime_label(label) -> dict:
@@ -414,26 +436,58 @@ def assess_market(*, context: dict | None,
         _fund(scores, why, "reversal", 0.3,
               "volatility is spiking")
         _fund(scores, why, "range", -0.4, "")
-    # Negated substrings are not evidence: "no divergence,
-    # not confirming" funded reversal; "not defensive"
-    # funded range (intel4c substring negation).
-    def _negated(text, needle):
-        return re.search(
-            r"\b(no|not|never|without|isnt|isn t|dont)\b"
-            r"[^,;]{0,24}" + needle, text) is not None
-    if smt and not _negated(smt, r"(diverg|confirm)"):
+    # Negated substrings are not evidence (intel4c/5c):
+    # "unconfirmed"/"disconfirming" contain "confirm",
+    # "divergence absent"/"divergences ruled out" negate
+    # AFTER the needle, "no, divergence" negates across the
+    # comma, "non-defensive" prefixes the needle.  Token
+    # logic: a needle token funds only when no negation
+    # token sits within three tokens before it and no
+    # absence token within three after it; a prefixed
+    # token (un-/dis-/non-) is not the needle at all.
+    def _tokens(text):
+        return re.findall(r"[a-z]+", text.replace("'", ""))
+
+    _NEG_BEFORE = {"no", "not", "never", "without", "isnt",
+                   "dont", "non", "none", "lack", "lacking",
+                   "absent", "missing"}
+    _NEG_AFTER = {"absent", "missing", "none", "ruled",
+                  "denied", "lacking"}
+
+    def _funded(text, stems):
+        """The first un-negated needle stem in text, or
+        None.  ``stems`` are token prefixes; a ("risk",
+        "off") pair is handled by the caller as one stem
+        "riskoff" over the joined tokens."""
+        toks = _tokens(text)
+        for i, tok in enumerate(toks):
+            for stem in stems:
+                if not tok.startswith(stem):
+                    continue
+                before = toks[max(0, i - 3):i]
+                after = toks[i + 1:i + 4]
+                if any(t in _NEG_BEFORE for t in before) \
+                        or any(t in _NEG_AFTER for t in after):
+                    return None
+                return stem
+        return None
+
+    smt_stem = _funded(smt, ("diverg", "confirm")) if smt \
+        else None
+    if smt_stem:
         # Only a funding SMT read is evidence: junk SMT text
         # ("hello world") inflated evidence_quality/confidence.
-        if "diverg" in smt or "confirm" in smt:
-            evidence_lines += 1
-        if "diverg" in smt:
+        evidence_lines += 1
+        if smt_stem == "diverg":
             _fund(scores, why, "reversal", 0.5,
                   f"SMT divergence ({smt})")
-        elif "confirm" in smt:
+        else:
             _fund(scores, why, "continuation", 0.4,
                   f"SMT confirmation ({smt})")
-    if ("defensive" in posture or "risk_off" in posture) \
-            and not _negated(posture, r"(defensive|risk_off)"):
+    # risk-off / risk_off / risk off are one posture.
+    posture_joined = " ".join(_tokens(posture)).replace(
+        "risk off", "riskoff")
+    if _funded(posture_joined, ("defensive", "riskoff")):
         evidence_lines += 1
         _fund(scores, why, "range", 0.3,
               f"posture is {posture}")
@@ -650,6 +704,8 @@ def _candidate_geometry(cand) -> tuple | None:
         return None
     if abs(entry - stop) < 0.0001 * entry:
         return None  # degenerate stop: not structural geometry
+    if abs(entry - stop) > entry:
+        return None  # stop further than the price: corrupt
     raw = cand.get("targets")
     targets = []
     if raw is not None:
@@ -657,7 +713,8 @@ def _candidate_geometry(cand) -> tuple | None:
             return None
         for t in raw:
             tp = _price(t)
-            if tp is None or (tp - entry) * direction <= 0:
+            if tp is None or (tp - entry) * direction <= 0 \
+                    or abs(tp - entry) > entry:
                 return None
             targets.append(tp)
         if len(set(targets)) != len(targets):
@@ -1033,15 +1090,48 @@ class ThesisKeeper:
                 if plan.get(key) is not None \
                         and _price(plan.get(key)) is None:
                     gap(f"{where} plan {key} is not a price")
+            # The plan's own vocabulary/shape (intel5c forged
+            # restore: sub-tick invalidation, 1e15 target and
+            # a dict playbook all restored as a live plan).
+            if not isinstance(plan.get("playbook"), str) \
+                    or _name(plan.get("playbook")) \
+                    != plan.get("playbook"):
+                gap(f"{where} plan playbook is unreadable")
+            if plan.get("execution_method") not in (
+                    "per playbook intent", "market", "limit"):
+                gap(f"{where} plan execution_method is unreadable")
+            if plan.get("management_horizon") not in (
+                    "standard_v1", "ladder_v1"):
+                gap(f"{where} plan management_horizon is unreadable")
+            for key in ("entry_conditions", "invalidation"):
+                vals = plan.get(key)
+                if not isinstance(vals, list) or len(vals) > 16 \
+                        or any(not isinstance(v, str)
+                               or not v.strip() or len(v) > 512
+                               for v in vals):
+                    gap(f"{where} plan {key} is unreadable")
+            if not isinstance(plan.get("basis"), str) \
+                    or not plan["basis"].strip() \
+                    or len(plan["basis"]) > 1024:
+                gap(f"{where} plan basis is unreadable")
             if plan.get("entry") is not None:
                 stop = plan.get("invalidation_price")
                 if stop is None or (plan["entry"] - stop) \
                         * direction <= 0:
                     gap(f"{where} plan stop is on the wrong side")
+                _dist = abs(plan["entry"] - stop)
+                if _dist < 0.0001 * plan["entry"] \
+                        or _dist > plan["entry"]:
+                    gap(f"{where} plan stop distance is degenerate")
                 if plan.get("target") is not None and (
-                        plan["target"] - plan["entry"]) \
-                        * direction <= 0:
+                        (plan["target"] - plan["entry"])
+                        * direction <= 0
+                        or abs(plan["target"] - plan["entry"])
+                        > plan["entry"]):
                     gap(f"{where} plan target is behind entry")
+            elif plan.get("invalidation_price") is not None \
+                    or plan.get("target") is not None:
+                gap(f"{where} plan prices without an entry")
             children = t.get("children")
             if not isinstance(children, list) or len(children) > 10000:
                 gap(f"{where} 'children' is not a bounded list")
@@ -1297,9 +1387,11 @@ class ThesisKeeper:
         # The closed thesis's children become the recognisable
         # orphans at the order boundary (latest close only — a
         # newer close replaces the set).
-        self._last_orphans = [dict(c)
-                              for c in thesis.get("children")
-                              or []]
+        # Deep copy: a shallow dict(c) shared the targets
+        # list with the history child — mutating an orphan
+        # rewrote history (intel5c aliasing).
+        self._last_orphans = copy.deepcopy(
+            thesis.get("children") or [])
         self._orphan_close = {
             "thesis_id": thesis.get("id"), "status": status,
             "reason": reason, "ts": ts}

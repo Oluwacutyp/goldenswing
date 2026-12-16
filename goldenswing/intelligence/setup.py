@@ -58,15 +58,25 @@ def _validate_geometry(direction, entry, stop, targets):
                          "within magnitude cap")
     if (st - e) * d >= 0:
         raise ValueError("setup stop must sit on the loss side")
+    risk = abs(e - st)
+    # Relative geometry floors: a 1e-9 stop distance on a
+    # 4000 entry (target 1e7) is fabricated R, not a setup;
+    # a stop most of the price away is not risk either.
+    if risk < e * 1e-6 or risk > e * 0.5:
+        raise ValueError(
+            "setup risk distance implausible vs entry")
     if not isinstance(targets, (list, tuple)):
         raise ValueError("setup targets must be a list")  # noqa: TRY004 - named refusal, not TypeError
     ts = []
     for t in targets:
         ft = finite_number(t)
         if ft is None or not 0 < ft <= MAX_PRICE \
-                or (ft - e) * d <= 0:
+                or (ft - e) * d <= 0 \
+                or abs(ft - e) > 200 * risk \
+                or abs(ft - e) > 2 * e:
             raise ValueError(
-                "setup targets must be finite, positive, ahead")
+                "setup targets must be finite, positive, ahead, "
+                "within plausible R")
         ts.append(ft)
     if len(set(ts)) != len(ts):
         raise ValueError("setup targets must not repeat")
@@ -81,20 +91,30 @@ def validate_setup(setup) -> None:
         raise ValueError(f"not a Setup: {type(setup).__name__}")  # noqa: TRY004 - named refusal, not TypeError
     for name in ("setup_id", "playbook", "playbook_version"):
         v = getattr(setup, name)
-        if not isinstance(v, str) or not v.strip():
-            raise ValueError(f"setup {name} must be non-empty text")
+        if not isinstance(v, str) or not v.strip() \
+                or len(v) > 128 or any(
+                    ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError(
+                f"setup {name} must be bounded clean text")
     _validate_geometry(setup.direction, setup.entry, setup.stop,
                        setup.targets)
     if not isinstance(setup.role_map, TimeframeRoleMap):
         raise ValueError("setup role_map must be a TimeframeRoleMap")  # noqa: TRY004 - named refusal, not TypeError
     # Role map fields may have been forged past frozen=True.
     TimeframeRoleMap(**setup.role_map.as_dict())
+    if not isinstance(setup.formed_ts, pd.Timestamp) \
+            and not hasattr(setup.formed_ts, "tzinfo"):
+        # A string formed_ts is forgery: to_utc parsing it in
+        # validation while transition crashed on .isoformat
+        # was two answers for one field.
+        raise ValueError("setup formed_ts must be a timestamp")
     formed = to_utc(setup.formed_ts)
     if setup.state not in LIFECYCLE:
         raise ValueError(f"unknown lifecycle state {setup.state!r}")
     if not isinstance(setup.history, list) or not setup.history:
         raise ValueError("setup history must be a non-empty list")
     prev_state = None
+    prev_ts = None
     for i, h in enumerate(setup.history):
         if not isinstance(h, dict) or set(h) != {"state", "ts",
                                                  "reason"}:
@@ -113,7 +133,22 @@ def validate_setup(setup) -> None:
             raise ValueError(
                 f"illegal transition {prev_state!r} -> "
                 f"{h['state']!r} in history")
+        if prev_ts is not None and ts < prev_ts and h["state"] in (
+                "formed", "refined", "armed", "triggered",
+                "candidate", "approved", "order_pending"):
+            # Lifecycle events occur in order; a refined event
+            # stamped before the formed event is a rewritten
+            # history.  (Fill/exit event times may precede the
+            # candidate's recording instant — those are replay
+            # facts, checked against formation above.)
+            raise ValueError(
+                "setup history ts runs backwards at "
+                f"{h['state']!r}")
+        if not isinstance(h["reason"], str) \
+                or len(h["reason"]) > 1024:
+            raise ValueError(f"setup history[{i}] reason unbounded")
         prev_state = h["state"]
+        prev_ts = ts
     if prev_state != setup.state:
         raise ValueError("setup state does not match its history")
 
@@ -149,6 +184,11 @@ class Setup:
         (self.direction, self.entry, self.stop,
          self.targets) = _validate_geometry(
             self.direction, self.entry, self.stop, self.targets)
+        if isinstance(self.role_map, TimeframeRoleMap):
+            # Own copy: forging the caller's map afterwards
+            # must not rewrite this setup's clocks.
+            self.role_map = TimeframeRoleMap(
+                **self.role_map.as_dict())
         self.formed_ts = to_utc(self.formed_ts)
         if not self.history:
             self.history = [{
@@ -168,8 +208,10 @@ class Setup:
         if not isinstance(new_state, str) \
                 or new_state not in LIFECYCLE:
             raise ValueError(f"unknown lifecycle state {new_state!r}")
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValueError("transition reason must be non-empty text")
+        if not isinstance(reason, str) or not reason.strip() \
+                or len(reason) > 1024:
+            raise ValueError(
+                "transition reason must be bounded non-empty text")
         allowed = _AFTER.get(self.state, ())
         if new_state not in allowed:
             raise ValueError(
@@ -177,7 +219,16 @@ class Setup:
         when = self.formed_ts if ts is None else to_utc(ts)
         # Event time, not recording time: a fill bar can precede
         # the as_of at which the candidate was recorded.  Only
-        # pre-formation is impossible.
+        # pre-formation is impossible — and pre-candidate
+        # lifecycle events cannot run backwards.
+        if new_state in ("formed", "refined", "armed",
+                         "triggered", "candidate", "approved",
+                         "order_pending") and self.history:
+            last_ts = to_utc(self.history[-1]["ts"])
+            if when < last_ts:
+                raise ValueError(
+                    f"transition ts {when} precedes previous "
+                    f"event {last_ts}")
         if when < self.formed_ts:
             raise ValueError(
                 f"transition ts {when} precedes formation "

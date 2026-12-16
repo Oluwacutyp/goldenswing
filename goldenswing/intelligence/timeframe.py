@@ -25,8 +25,8 @@ import pandas as pd
 from .data import (
     MAX_PRICE,
     NINE_TFS,
-    TF_MINUTES,
     closed_bars,
+    dropped_closed,
     exact_int,
     finite_number,
     grid_defects,
@@ -75,8 +75,11 @@ class TimeframeState:
     provenance: str = ""     # feature parameters + data version
 
     def __post_init__(self):
-        if not isinstance(self.symbol, str) or not self.symbol.strip():
-            raise ValueError("state symbol must be non-empty text")
+        if not isinstance(self.symbol, str) \
+                or not self.symbol.strip() or len(self.symbol) > 64 \
+                or any(ord(c) < 32 or ord(c) == 127
+                       for c in self.symbol):
+            raise ValueError("state symbol must be bounded clean text")
         if not valid_tf(self.timeframe):
             raise ValueError(f"unknown timeframe {self.timeframe!r}")
         object.__setattr__(self, "as_of", to_utc(self.as_of))
@@ -103,31 +106,78 @@ class TimeframeState:
             object.__setattr__(self, "last_close", lc)
         if exact_int(self.n_bars, 0, 10**9) is None:
             raise ValueError("state n_bars must be an exact count")
+        if self.data_quality == "missing":
+            # Missing is exactly one shape: no bars, no price,
+            # no structure claim.  A "missing" state carrying
+            # an uptrend, swings and a price is a fabricated
+            # read wearing an absent label.
+            if self.n_bars != 0 or self.structure != "unclear" \
+                    or self.regime != "unclear" or self.atr != 0 \
+                    or self.swings or self.levels \
+                    or (lc is not None and 0 < lc <= MAX_PRICE):
+                raise ValueError(
+                    "missing state carries a fabricated read")
+        elif self.n_bars == 0:
+            raise ValueError(
+                f"{self.data_quality} state with no bars")
         for name, kinds in (("swings", ("high", "low")),
                             ("levels", ("support", "resistance"))):
             v = getattr(self, name)
-            if not isinstance(v, (list, tuple)):
-                raise ValueError(f"state {name} must be a tuple")  # noqa: TRY004 - named refusal, not TypeError
+            if not isinstance(v, (list, tuple)) or len(v) > 64:
+                raise ValueError(f"state {name} must be a bounded tuple")
+            cleaned = []
             for item in v:
+                # Exact shape: a string ts / junk extra keys
+                # stored verbatim crashed or rode downstream.
                 if not isinstance(item, dict) \
+                        or set(item) != {"ts", "price", "kind"} \
                         or item.get("kind") not in kinds:
                     raise ValueError(f"state {name} entry malformed")
                 price = finite_number(item.get("price"))
                 if price is None or not 0 < price <= MAX_PRICE:
                     raise ValueError(f"state {name} price malformed")
-                to_utc(item.get("ts"))
-            # Copy each dict: caller mutation must not rewrite
-            # the frozen state's swings/levels after the fact.
-            object.__setattr__(self, name, tuple(
-                dict(item) for item in v))
+                if not isinstance(item["ts"], pd.Timestamp) \
+                        and not hasattr(item["ts"], "tzinfo"):
+                    raise ValueError(f"state {name} ts must be aware")
+                ts = to_utc(item["ts"])
+                if ts > self.as_of:
+                    raise ValueError(
+                        f"state {name} ts after as_of (lookahead)")
+                cleaned.append({"ts": ts, "price": price,
+                                "kind": item["kind"]})
+            # Normalized copies: caller mutation must not
+            # rewrite the frozen state's swings/levels.
+            object.__setattr__(self, name, tuple(cleaned))
         for name in ("source", "provenance"):
-            if not isinstance(getattr(self, name), str):
-                raise ValueError(f"state {name} must be text")  # noqa: TRY004 - named refusal, not TypeError
+            v = getattr(self, name)
+            if not isinstance(v, str) or len(v) > 2000 or any(
+                    ord(c) < 32 and c not in "\n\t" or ord(c) == 127
+                    for c in v):
+                raise ValueError(f"state {name} must be bounded text")
 
     def summary(self) -> str:
+        # Re-validate: forged fields are refused by name, and
+        # a last close after as_of is future evidence, never
+        # summarized as a read.
+        TimeframeState(
+            symbol=self.symbol, timeframe=self.timeframe,
+            as_of=self.as_of, last_close_ts=self.last_close_ts,
+            last_close=self.last_close, structure=self.structure,
+            regime=self.regime, atr=self.atr, swings=self.swings,
+            levels=self.levels, n_bars=self.n_bars,
+            data_quality=self.data_quality, source=self.source,
+            provenance=self.provenance)
+        if to_utc(self.last_close_ts) > to_utc(self.as_of):
+            raise ValueError(
+                "state last_close_ts after as_of (future evidence)")
+        last = finite_number(self.last_close)
+        if last is None:
+            return (f"{self.timeframe}: {self.data_quality} — "
+                    "no sound closed bars")
         return (f"{self.timeframe}: {self.structure}/{self.regime}, "
-                f"last {self.last_close:.2f} @ {self.last_close_ts}, "
-                f"ATR {self.atr:.2f}, {len(self.swings)} swings")
+                f"last {last:.2f} @ {self.last_close_ts}, "
+                f"ATR {finite_number(self.atr):.2f}, "
+                f"{len(self.swings)} swings")
 
 
 def _atr(frame: pd.DataFrame, n: int = 14, _clean: bool = False,
@@ -299,34 +349,8 @@ def _levels(swings: list[dict]) -> list[dict]:
 
 def _dropped_closed(raw, frame: pd.DataFrame, timeframe: str,
                     as_of: pd.Timestamp):
-    """Timestamps of closed bars ``sound_bars`` dropped as corrupt,
-    plus how many fell in the last 64 closed bars.
-
-    A dropped corrupt bar compresses time: its neighbours become
-    adjacent in every window.  That read is a ``gap``, never
-    dressed as ``ok`` — but only when the drop is inside the
-    recent analysis window; an ancient corrupt bar does not
-    poison a clean recent read.  Genuinely missing rows are NOT
-    counted: a spacing gap is indistinguishable from the daily
-    break / weekend closure without a market calendar."""
-    empty = pd.DatetimeIndex([], tz="UTC")
-    if not isinstance(raw, pd.DataFrame) or not len(raw) \
-            or not isinstance(raw.index, pd.DatetimeIndex) \
-            or raw.index.tz is None \
-            or not raw.index.is_monotonic_increasing \
-            or raw.index.has_duplicates or raw.index.isna().any():
-        return empty, 0
-    try:
-        index = raw.index.tz_convert("UTC")
-    except Exception:  # noqa: BLE001 — unconvertible clock absent
-        return empty, 0
-    closed_idx = index[index + pd.Timedelta(
-        minutes=TF_MINUTES[timeframe]) <= as_of]
-    if not len(closed_idx):
-        return empty, 0
-    dropped = closed_idx.difference(frame.index)
-    recent_start = closed_idx[-min(64, len(closed_idx))]
-    return dropped, int((dropped >= recent_start).sum())
+    """See data.dropped_closed — one owner for the rule."""
+    return dropped_closed(raw, frame, timeframe, as_of)
 
 
 def get_timeframe_snapshot(

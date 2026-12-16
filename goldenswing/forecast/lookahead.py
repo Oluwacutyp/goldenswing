@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 
@@ -39,7 +40,8 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     is refused, never guessed into a timezone."""
     if as_of is None:
         return
-    if isinstance(as_of, (bool, int, float)):
+    if isinstance(as_of, (bool, int, float, np.integer,
+                          np.floating, np.bool_)):
         raise ValueError(  # noqa: TRY004 — guard channel
             f"look-ahead guard: as_of {as_of!r} is not a "
             f"timestamp for {what} — an epoch number admits "
@@ -54,11 +56,16 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
         raise ValueError(
             f"look-ahead guard: as_of is NaT for {what} — "
             "a missing decision instant admits nothing")
+    if timestamps is None or isinstance(
+            timestamps, (str, bytes)):
+        raise ValueError(
+            f"look-ahead guard: no timestamps stated for {what}")
     for ts in timestamps:
         # An int/float stamp is an epoch number (RangeIndex
         # read as 1970), not a bar time; NaT is a missing
         # decision input, not a pass. Both refuse.
-        if isinstance(ts, (bool, int, float)):
+        if isinstance(ts, (bool, int, float, np.integer,
+                           np.floating, np.bool_)):
             raise ValueError(  # noqa: TRY004 — guard channel
                 f"look-ahead guard: timestamp {ts!r} in {what} "
                 "is not a timestamp")
@@ -93,5 +100,6 @@ def frame_cutoff(frame: pd.DataFrame, as_of, *, what: str) -> None:
 
 def states_cutoff(states: Iterable[Any], as_of) -> None:
     """Refuse states dated after ``as_of`` (``MarketState.timestamp``)."""
-    check_cutoff((s.timestamp for s in states), as_of,
+    check_cutoff((getattr(s, "timestamp", None)
+                  for s in states or []), as_of,
                  what="MarketState")

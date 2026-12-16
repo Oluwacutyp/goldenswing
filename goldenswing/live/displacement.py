@@ -58,6 +58,7 @@ Noise vs displacement:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -82,6 +83,58 @@ DISP_OPPOSITE_CLOSE_MAX_ATR = 0.5
 CHOP_OVERLAP = 0.5
 IDM_NOT_TAKEN_ADJ = -5.0
 VERY_STRONG_ADJ = 10.0
+
+#: Executor price envelope: a bar/level outside [1e-4, 1e7]
+#: is a corrupt universe, not a candle (intel5c: closes at
+#: 1e12 / -7 / inf measured "strong" displacement and the
+#: composed verdict took the trade).
+_PRICE_MIN = 1e-4
+_PRICE_MAX = 1e7
+
+
+def _price_ok(value) -> bool:
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            and _PRICE_MIN <= float(value) <= _PRICE_MAX)
+
+
+def _bars_sound(frame, tail: int | None = None) -> bool:
+    """The judged bars are possible candles in time order:
+    OHLC finite envelope prices, close inside [low, high]
+    (the open's containment is not judged — synthetic and
+    some feed bars carry opens outside the range, and no
+    reaction read uses the open), and a timestamp index strictly
+    increasing (a reversed/duplicated index read row order
+    as time and manufactured the leg).  ``tail`` scopes the
+    OHLC check to the leg window the reaction reads: an
+    older corrupt bar only inflates/skips in the ATR
+    (the EWM skip doctrine), which understates displacement
+    fail-closed, and the ATR-relative bound catches a
+    poisoned scale — it must not absent every later read."""
+    try:
+        cols = {}
+        for name in ("open", "high", "low", "close"):
+            cols[name] = frame[name].to_numpy(dtype=float)
+    except Exception:  # noqa: BLE001 - unreadable frame
+        return False
+    if tail is not None:
+        cols = {k: v[-tail:] for k, v in cols.items()}
+    o, h, lo, c = (cols["open"], cols["high"], cols["low"],
+                   cols["close"])
+    if not len(c):
+        return False
+    for arr in (o, h, lo, c):
+        if not np.all(np.isfinite(arr)) \
+                or float(np.min(arr)) < _PRICE_MIN \
+                or float(np.max(arr)) > _PRICE_MAX:
+            return False
+    if np.any(h < c) or np.any(lo > c) or np.any(h < lo):
+        return False
+    idx = frame.index
+    return not (isinstance(idx, pd.DatetimeIndex)
+                and (not idx.is_monotonic_increasing
+                     or idx.has_duplicates))
 
 
 @dataclass
@@ -281,18 +334,32 @@ def evaluate_displacement(frame, *, sweep: dict | None,
     the volume spike 1.5x -> 2.0x.  Defaults are NORMAL.
     """
     base = DisplacementVerdict(direction=direction)
-    if frame is None or len(frame) < 2 or atr <= 0:
+    if frame is None or len(frame) < 2 \
+            or direction not in (1, -1) \
+            or isinstance(direction, bool) \
+            or not _price_ok(atr):
         base.log = "no bars for displacement check"
         return base
     if not sweep or int(sweep.get("bar_pos", -1)) < 0:
         base.log = "no confirmed sweep — STATE 3 needs a sweep"
         return base
     sweep_pos = int(sweep["bar_pos"])
+    if sweep_pos >= len(frame) \
+            or not _bars_sound(frame.iloc[sweep_pos:]):
+        # A corrupt leg bar (close outside its own range,
+        # inf/negative/huge) is no displacement evidence.
+        base.log = "corrupt bars — no displacement check"
+        base.hard = True
+        return base
     sweep_wick = sweep.get("wick")
     if sweep_wick is None:
         row = frame.iloc[sweep_pos]
         sweep_wick = float(row["low"]) if direction > 0 \
             else float(row["high"])
+    if not _price_ok(sweep_wick):
+        base.log = "corrupt sweep wick — no displacement check"
+        base.hard = True
+        return base
     sweep_wick = float(sweep_wick)
     n = len(frame)
     c = frame["close"].to_numpy(dtype=float)
@@ -509,7 +576,8 @@ def _reaction_atr_last(frame) -> float | None:
 
         series = _atr_series(frame)
         value = float(series.iloc[-1])
-        return value if value > 0 else None
+        return value if math.isfinite(value) and value > 0 \
+            else None
     except Exception:  # noqa: BLE001 — an unreadable ATR
         # degrades the reaction read to absent, never invented
         return None
@@ -550,13 +618,18 @@ def measure_reaction(frame, *, entry: float, stop: float,
            "follow_through": "failed",
            "follow_through_direction": 0,
            "retracement_frac": None}
-    if frame is None or len(frame) < 2:
+    if frame is None or len(frame) < 2 \
+            or direction not in (1, -1) \
+            or isinstance(direction, bool) \
+            or not _price_ok(entry) or not _price_ok(stop) \
+            or not _bars_sound(frame, tail=DISP_MAX_M15_BARS):
         out.update({"displacement": "absent",
                     "acceptance": "absent",
                     "follow_through": "absent"})
         return out
     atr = _reaction_atr_last(frame)
-    if atr is None:
+    if atr is None or not math.isfinite(atr) \
+            or atr > float(entry):
         out.update({"displacement": "absent",
                     "acceptance": "absent",
                     "follow_through": "absent"})

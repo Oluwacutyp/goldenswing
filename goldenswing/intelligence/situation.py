@@ -27,6 +27,7 @@ import pandas as pd
 
 from .data import (
     closed_bars,
+    dropped_closed,
     feed_snapshot_id,
     finite_number,
     grid_defects,
@@ -68,10 +69,17 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
         if is_stale(frame.index[-1], tf, as_of):
             per_tf[tf] = {**absent, "data_quality": "stale"}
             continue
-        if len(frame) < 30 or grid_defects(frame, tf):
-            # Too few bars for an ATR14 baseline / structure
-            # read (or bars off this clock's grid): absent,
-            # never an "ok" read with a fabricated atr_state.
+        _dropped, corrupt_recent = dropped_closed(
+            raw, frame, tf, as_of)
+        if len(frame) < 30 or grid_defects(frame, tf) \
+                or corrupt_recent:
+            # Too few bars, bars off/sparse on this clock's
+            # grid, or a corrupt bar dropped in the recent
+            # window (time compressed — a "contracting" read
+            # across the drop is fabricated): absent, never
+            # an "ok" read with a fabricated atr_state.  The
+            # snapshot and playbook health already named this
+            # gap; the situation must not dress it ok.
             per_tf[tf] = {**absent, "data_quality": "gap"}
             continue
         try:

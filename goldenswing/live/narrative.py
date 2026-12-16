@@ -1264,6 +1264,12 @@ def _advance_once(state: NarrativeState, frames: dict,
     if atr_info["regime"] != state.atr_regime:
         state.log(atr_info["log"])
     ratio = _num(atr_info.get("ratio"))
+    if ratio is None and atr_info.get("regime") == "HIGH":
+        # Unmeasured ATR/baseline, treated HIGH (atr_regime):
+        # the HIGH boundary is the policy floor for the ratio
+        # state carries, not a measurement — advance continues
+        # under tightened thresholds instead of stalling.
+        ratio = 1.5
     if ratio is None or ratio < 0 \
             or not isinstance(atr_info.get("regime"), str):
         return state

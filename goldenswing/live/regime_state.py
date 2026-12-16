@@ -32,6 +32,7 @@ start, save on every TF-close refresh).
 """
 from __future__ import annotations
 
+import copy
 import datetime as _dt
 import hashlib
 import json
@@ -98,8 +99,12 @@ class RegimeState:
             "breakout_edge": self.breakout_edge,
             "breakout_first_close_time":
                 self.breakout_first_close_time,
-            "sweep_pending": self.sweep_pending,
-            "cooldown_remaining_h1": self.cooldown_remaining_h1,
+            # Deep copies: payload() aliased the live lists, so
+            # mutating a payload rewrote the state (and the
+            # checksum input) behind the producer's back.
+            "sweep_pending": copy.deepcopy(self.sweep_pending),
+            "cooldown_remaining_h1": copy.deepcopy(
+                self.cooldown_remaining_h1),
             "last_range_high": self.last_range_high,
             "last_range_low": self.last_range_low,
             "last_range_mid": self.last_range_mid,
@@ -125,8 +130,9 @@ class RegimeState:
             breakout_edge=d["breakout_edge"],
             breakout_first_close_time=d[
                 "breakout_first_close_time"],
-            sweep_pending=list(d["sweep_pending"]),
-            cooldown_remaining_h1=dict(d["cooldown_remaining_h1"]),
+            sweep_pending=copy.deepcopy(d["sweep_pending"]),
+            cooldown_remaining_h1=copy.deepcopy(
+                d["cooldown_remaining_h1"]),
             last_range_high=d["last_range_high"],
             last_range_low=d["last_range_low"],
             last_range_mid=d["last_range_mid"],
@@ -179,34 +185,45 @@ def _exact_int(value, lo: int, hi: int) -> bool:
 
 
 def _pos_num(value) -> bool:
-    return isinstance(value, (int, float)) \
-        and not isinstance(value, bool) \
-        and math.isfinite(float(value)) and float(value) > 0
-
-
-def _stamp_ok(value) -> bool:
-    """None, or a parseable timestamp in [2000, now + 1d]."""
-    if value is None:
-        return True
-    if not isinstance(value, str) or not value:
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
         return False
+    try:
+        v = float(value)
+    except OverflowError:
+        return False  # 10**400 is not a price, not a crash
+    return math.isfinite(v) and 0 < v <= 1e12
+
+
+def _stamp(value):
+    """Parsed aware datetime in [2000, now + 1d], else None.
+    None input also returns None — callers distinguish."""
+    if not isinstance(value, str) or not value:
+        return None
     try:
         stamp = _dt.datetime.fromisoformat(
             value.replace("Z", "+00:00"))
     except ValueError:
-        return False
+        return None
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=_dt.timezone.utc)
     floor = _dt.datetime(2000, 1, 1, tzinfo=_dt.timezone.utc)
     ceil = _dt.datetime.now(_dt.timezone.utc) \
         + _dt.timedelta(days=1)
-    return floor <= stamp <= ceil
+    return stamp if floor <= stamp <= ceil else None
+
+
+def _stamp_ok(value) -> bool:
+    """None, or a parseable timestamp in [2000, now + 1d]."""
+    return value is None or _stamp(value) is not None
 
 
 def validate_payload(d) -> str | None:
     """Reason string when a payload is impossible, else None."""
     if not isinstance(d, dict):
         return "regime state is not a JSON object"
+    if any(not isinstance(k, str) for k in d):
+        return "regime state keys are not strings"
     keys = set(d) - {"checksum"}
     if keys != _PAYLOAD_KEYS:
         return (f"regime state keys {sorted(keys)} != "
@@ -227,6 +244,17 @@ def validate_payload(d) -> str | None:
     if d["breakout_confirm_count"] > 0 \
             and d["breakout_edge"] is None:
         return "regime state confirm count without an edge"
+    # Producer coherence (live/range.py): direction and edge
+    # are set/reset together, high <=> +1 and low <=> -1, and
+    # a confirm count stands on a first close. A payload with
+    # direction -1 on the high edge, or confirms with no first
+    # close, is not a state the tracker can emit.
+    edge_dir = {"high": 1, "low": -1}.get(d["breakout_edge"], 0)
+    if d["breakout_direction"] != edge_dir:
+        return "regime state breakout direction/edge mismatch"
+    if d["breakout_confirm_count"] > 0 and \
+            d["breakout_first_close_time"] is None:
+        return "regime state confirm count without first close"
     # breakout_trend with direction 0 / no edge is a real
     # producer shape: the runner persists the setup regime
     # with a default state when no tracker exists.
@@ -242,17 +270,16 @@ def validate_payload(d) -> str | None:
     seen_edges = set()
     for entry in pending:
         if not isinstance(entry, dict) \
-                or not set(entry) <= _SWEEP_KEYS \
+                or set(entry) != _SWEEP_KEYS \
                 or entry.get("edge") not in _EDGES \
                 or entry["edge"] in seen_edges \
                 or not _pos_num(entry.get("wick_price")) \
-                or not isinstance(entry.get("confirmed", False),
-                                  bool) \
+                or not isinstance(entry.get("confirmed"), bool) \
                 or not _exact_int(
-                    entry.get("wick_age_m15", 0), 0,
+                    entry.get("wick_age_m15"), 0,
                     _MAX_SWEEP_BARS_M15) \
                 or not _exact_int(
-                    entry.get("reclaim_bars_confirmed", 0), 0,
+                    entry.get("reclaim_bars_confirmed"), 0,
                     _MAX_SWEEP_BARS_M15) \
                 or not _stamp_ok(entry.get("wick_ts")):
             return "regime state sweep_pending entry invalid"
@@ -265,12 +292,22 @@ def validate_payload(d) -> str | None:
         high, low, mid, _atr = (float(v) for v in range_vals)
         if not high > low or not low <= mid <= high:
             return "regime state last range geometry impossible"
+        # Producer mid is (high + low) / 2 exactly.
+        if abs(mid - (high + low) / 2.0) > 1e-6 * max(high, 1.0):
+            return "regime state last range mid incoherent"
     for key in ("regime_since_ts", "regime_since_bar",
                 "breakout_first_close_time",
                 "last_processed_bar_close",
                 "last_processed_m15_close"):
         if not _stamp_ok(d[key]):
             return f"regime state {key} timestamp insane"
+    # Cursor coherence: M15 closes processed cannot run days
+    # ahead of the H1 cursor — both advance on the same feed.
+    h1_cur = _stamp(d["last_processed_bar_close"])
+    m15_cur = _stamp(d["last_processed_m15_close"])
+    if h1_cur is not None and m15_cur is not None and \
+            m15_cur > h1_cur + _dt.timedelta(hours=2):
+        return "regime state M15 cursor ahead of H1 cursor"
     # saved_at is bookkeeping (the runner writes a time-of-day);
     # type-check only, never a clock the counts depend on.
     if d["saved_at"] is not None \

@@ -381,13 +381,15 @@ func TestAtrLastCanonicalWilder(t *testing.T) {
 	bars := mk(flat(20, 2)...)
 	bars[5].H = nil
 	near("nan seed recovery", bars, 2)
-	// A NaN true range inside the recursion is skipped with
-	// the old weight decayed — pandas EWM ignore_na=False:
-	// [seed 2, NaN, TR 4] lands on 2.153005464480874, not
-	// the held-flat (13*2+4)/14.
+	// A NaN true range inside the recursion is skipped,
+	// the last honest ATR carrying (live/atr.py current
+	// ruler): [seed 2, NaN, TR 4] lands on the held-flat
+	// (13*2+4)/14. The old pandas-EWM decay pin
+	// (2.153005464480874) was factually wrong about the
+	// Python reference after atr.py moved (intel5c).
 	bars = mk(append(flat(14, 2), 2, 4)...)
 	bars[14].H = nil
-	near("nan recursion skip", bars, 2.153005464480874)
+	near("nan recursion skip", bars, 30.0/14.0)
 	// The open never enters the true range.
 	bars = mk(flat(20, 2)...)
 	for i := range bars {
