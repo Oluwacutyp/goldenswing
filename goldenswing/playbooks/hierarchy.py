@@ -803,6 +803,9 @@ class _HierarchyBase(Playbook):
     bias_kind = "ema"       # ema | ha | ema_counter
     trigger_kind = "m1_bos"  # m1_bos | ha_m5
     _scan_tf: ClassVar[str] = "M5"
+    # live scan windows (tail); measurement subclasses widen
+    _scan_tail: ClassVar[dict] = {"M1": 30000, "M15": 4000,
+                                  "H1": 4000}
 
     def __init__(self, *, spread: float = 0.24) -> None:
         self.spread = sound_spread(spread)
@@ -1011,7 +1014,7 @@ class _HierarchyBase(Playbook):
             self.last_error = "mixed naive/aware frame clocks"
             return []
         # live scan windows (tail), warmup preserved by size
-        tail = {"M1": 30000, "M15": 4000, "H1": 4000}
+        tail = self._scan_tail
         fr = {}
         for tf, df in need.items():
             if df is None:
@@ -1278,7 +1281,7 @@ class MacdHierM1Playbook(_HierarchyBase):
     shape = "macd"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.191R n=144 (hierarchy lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.113R PF 0.825 n=132 halves -0.224/-0.002 wire=FAIL (stale-fill number superseded)'
     description = ("MACD engine setups inside D1+H4 EMA200 bias "
                    "with sequenced M1 BOS trigger")
     context_description = (
@@ -1305,7 +1308,7 @@ class CloudHierM1Playbook(_HierarchyBase):
     shape = "cloud"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.319R n=37 (hierarchy lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.002R PF 0.997 n=36 halves +0.189/-0.193 wire=FAIL (stale-fill number superseded)'
     description = ("Ichimoku cloud-break setups inside D1+H4 "
                    "EMA200 bias with M1 BOS trigger sequence")
     context_description = (
@@ -1331,8 +1334,7 @@ class FibHierM1Playbook(_HierarchyBase):
     shape = "fib"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = ("hierarchy ext1618 target +0.280R n=77 "
-                "(deadcensus lane; 1.5R was +0.099R)")
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.037R PF 0.951 n=80 halves -0.191/+0.117 wire=FAIL (stale-fill number superseded)'
     description = ("Fib continuation (50-61.8% hold) inside "
                    "D1+H4 EMA200 bias with M1 BOS trigger")
     context_description = (
@@ -1373,8 +1375,7 @@ class InversionHierM1Playbook(_HierarchyBase):
     base_route = "h1_roster"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = ("hierarchy +0.350R n=30 halves "
-                "+0.549/+0.151 (hierarchy2 lane); solo +0.041R")
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.260R PF 1.539 n=30 halves +0.367/+0.153 wire=pass (stale-fill number superseded)'
     description = ("Inversion setups inside D1+H4 EMA200 bias "
                    "with sequenced M1 BOS trigger")
     context_description = (
@@ -1389,8 +1390,7 @@ class QmM5HierM1Playbook(_HierarchyBase):
     base_tf = "M5"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = ("hierarchy +0.247R n=35 halves "
-                "+0.131/+0.356 (hierarchy2 lane); solo -0.027R")
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.148R PF 0.778 n=37 halves -0.474/+0.161 wire=FAIL (stale-fill number superseded)'
     description = ("QM M5 setups inside D1+H4 EMA200 bias with "
                    "sequenced M1 BOS trigger")
     context_description = (
@@ -1419,7 +1419,7 @@ class IfvgHierM1Playbook(_HierarchyBase):
     shape = "ifvg"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.316R n=55 (deadcensus lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.070R PF 1.121 n=63 halves +0.197/-0.053 wire=FAIL (stale-fill number superseded)'
     description = ("M15 inversion-FVG setups inside D1+H4 "
                    "EMA200 bias with M1 BOS trigger sequence")
     context_description = (
@@ -1432,7 +1432,7 @@ class RsiDivCounterM1Playbook(_HierarchyBase):
     shape = "divergence"
     bias_kind = "ema_counter"
     trigger_kind = "m1_bos"
-    measured = "counter-bias hierarchy +0.250R n=119 (deadcensus)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.050R PF 1.086 n=111 halves +0.023/+0.076 wire=pass (stale-fill number superseded)'
     description = ("M15 RSI divergence against D1+H4 EMA200 "
                    "bias, M1 BOS trigger in trade direction")
     context_description = (
@@ -1445,7 +1445,7 @@ class StochrsiHierM1Playbook(_HierarchyBase):
     shape = "stochrsi"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.291R n=161 (deadcensus lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.115R PF 1.207 n=155 halves +0.012/+0.217 wire=pass (stale-fill number superseded)'
     description = ("M15 StochRSI 80/20 cross setups inside "
                    "D1+H4 EMA200 bias with M1 BOS trigger")
     context_description = (
@@ -1458,7 +1458,7 @@ class RsiCrossHierM1Playbook(_HierarchyBase):
     shape = "ind:rsi_cross"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.563R PF 2.50 n=33 halves +0.842/+0.300; solo -0.098R (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.228R PF 1.445 n=34 halves +0.445/+0.011 wire=pass (stale-fill number superseded)'
     description = ("M15 rsi_cross indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1471,7 +1471,7 @@ class Rsi50HierM1Playbook(_HierarchyBase):
     shape = "ind:rsi_50"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.280R PF 1.57 n=168 halves +0.158/+0.401 (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.042R PF 0.932 n=160 halves -0.218/+0.133 wire=FAIL (stale-fill number superseded)'
     description = ("M15 rsi_50 indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1484,7 +1484,7 @@ class StochHierM1Playbook(_HierarchyBase):
     shape = "ind:stoch_cross"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.149R PF 1.27 n=104 halves +0.027/+0.270; solo -0.027R (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.073R PF 0.885 n=103 halves -0.096/-0.050 wire=FAIL (stale-fill number superseded)'
     description = ("M15 stoch_cross indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1497,7 +1497,7 @@ class CciHierM1Playbook(_HierarchyBase):
     shape = "ind:cci_cross"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.186R PF 1.35 n=138 halves +0.202/+0.169; solo -0.043R (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.086R PF 0.865 n=134 halves -0.092/-0.080 wire=FAIL (stale-fill number superseded)'
     description = ("M15 cci_cross indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1510,7 +1510,7 @@ class VwapHierM1Playbook(_HierarchyBase):
     shape = "ind:vwap_reclaim"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.139R PF 1.25 n=149 halves +0.044/+0.233; solo -0.035R (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.130R PF 0.803 n=142 halves -0.115/-0.145 wire=FAIL (stale-fill number superseded)'
     description = ("M15 vwap_reclaim indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1523,7 +1523,7 @@ class PocHierM1Playbook(_HierarchyBase):
     shape = "ind:poc_reclaim"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.246R PF 1.50 n=81 halves +0.155/+0.336; solo -0.093R (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.001R PF 0.999 n=79 halves -0.064/+0.061 wire=FAIL (stale-fill number superseded)'
     description = ("M15 poc_reclaim indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1536,7 +1536,7 @@ class KeltnerHierM1Playbook(_HierarchyBase):
     shape = "ind:keltner_break"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.309R PF 1.67 n=50 halves +0.145/+0.474 (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.108R PF 1.199 n=50 halves -0.058/+0.275 wire=FAIL (stale-fill number superseded)'
     description = ("M15 keltner_break indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1549,7 +1549,7 @@ class BbSqueezeHierM1Playbook(_HierarchyBase):
     shape = "ind:bb_squeeze_break"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.280R PF 1.57 n=46 halves +0.493/+0.067 (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.034R PF 1.058 n=45 halves +0.339/-0.257 wire=FAIL (stale-fill number superseded)'
     description = ("M15 bb_squeeze_break indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1562,7 +1562,7 @@ class DonchianHierM1Playbook(_HierarchyBase):
     shape = "ind:donchian_break"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.181R PF 1.39 n=64 halves +0.292/+0.071 (indicators lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.009R PF 0.983 n=59 halves +0.043/-0.059 wire=FAIL (stale-fill number superseded)'
     description = ("M15 donchian_break indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1587,7 +1587,7 @@ class SupertrendHierM1Playbook(_HierarchyBase):
     shape = "ind:supertrend_flip"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.074R PF 1.14 n=39 halves +0.012/+0.133 thin (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.082R PF 0.86 n=38 halves -0.208/+0.044 wire=FAIL (stale-fill number superseded)'
     description = ("M15 supertrend_flip indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1600,7 +1600,7 @@ class EmaCrossHierM1Playbook(_HierarchyBase):
     shape = "ind:ema_cross_9_21"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.202R PF 1.40 n=61 halves +0.362/+0.048 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.026R PF 1.045 n=59 halves +0.058/-0.005 wire=FAIL (stale-fill number superseded)'
     description = ("M15 ema_cross_9_21 indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1613,7 +1613,7 @@ class WilliamsHierM1Playbook(_HierarchyBase):
     shape = "ind:williams_r"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.284R PF 1.58 n=198 halves +0.308/+0.260; solo -0.033R (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.121R PF 1.219 n=192 halves +0.172/+0.071 wire=pass (stale-fill number superseded)'
     description = ("M15 williams_r indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1626,7 +1626,7 @@ class AroonHierM1Playbook(_HierarchyBase):
     shape = "ind:aroon_cross"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.092R PF 1.16 n=58 halves +0.178/+0.006 thin (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.126R PF 0.807 n=55 halves -0.120/-0.132 wire=FAIL (stale-fill number superseded)'
     description = ("M15 aroon_cross indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1639,7 +1639,7 @@ class SarHierM1Playbook(_HierarchyBase):
     shape = "ind:sar_flip"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.224R PF 1.46 n=118 halves +0.211/+0.236 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.072R PF 1.133 n=108 halves -0.052/+0.196 wire=FAIL (stale-fill number superseded)'
     description = ("M15 sar_flip indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1665,7 +1665,7 @@ class RocHierM1Playbook(_HierarchyBase):
     shape = "ind:roc_zero"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.294R PF 1.61 n=183 halves +0.203/+0.384 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.108R PF 0.834 n=169 halves -0.254/+0.037 wire=FAIL (stale-fill number superseded)'
     description = ("M15 roc_zero indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1678,7 +1678,7 @@ class TsiHierM1Playbook(_HierarchyBase):
     shape = "ind:tsi_cross"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.374R PF 1.83 n=130 halves +0.351/+0.396 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.138R PF 1.252 n=129 halves +0.105/+0.170 wire=pass (stale-fill number superseded)'
     description = ("M15 tsi_cross indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1691,7 +1691,7 @@ class AoHierM1Playbook(_HierarchyBase):
     shape = "ind:ao_zero"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.116R PF 1.21 n=59 halves +0.178/+0.056 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.067R PF 0.894 n=60 halves -0.025/-0.108 wire=FAIL (stale-fill number superseded)'
     description = ("M15 ao_zero indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1704,7 +1704,7 @@ class MacdHistHierM1Playbook(_HierarchyBase):
     shape = "ind:macd_hist_flip"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.465R PF 2.12 n=117 halves +0.517/+0.413 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.214R PF 1.414 n=115 halves +0.200/+0.228 wire=pass (stale-fill number superseded)'
     description = ("M15 macd_hist_flip indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1717,7 +1717,7 @@ class BbReversionCounterM1Playbook(_HierarchyBase):
     shape = "ind:bb_reversion"
     bias_kind = "ema_counter"
     trigger_kind = "m1_bos"
-    measured = "hierarchy counter-bias +0.400R PF 1.91 n=91 halves +0.302/+0.497 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.033R PF 1.056 n=90 halves -0.080/+0.146 wire=FAIL (stale-fill number superseded)'
     description = ("M15 bb_reversion indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1730,7 +1730,7 @@ class PivotHierM1Playbook(_HierarchyBase):
     shape = "ind:pivot_reclaim"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.561R PF 2.50 n=72 halves +0.627/+0.495 (indicator-depth lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.375R PF 1.857 n=64 halves +0.352/+0.399 wire=pass (stale-fill number superseded)'
     description = ("M15 pivot_reclaim indicator setups in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1760,7 +1760,7 @@ class BearishEngulfingH1HierM1Playbook(_HierarchyBase):
     shape = "candle:H1:bearish_engulfing"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.382R PF 1.88 n=35 halves +0.240/+0.516; solo +0.020R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.248R PF 1.505 n=35 halves +0.257/+0.239 wire=pass (stale-fill number superseded)'
     description = ("candle:H1:bearish_engulfing candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1772,7 +1772,7 @@ class TweezerTopH1HierPlaybook(_HierarchyBase):
     shape = "candle:H1:tweezer_top"
     bias_kind = "ema"
     trigger_kind = "m5_bos"
-    measured = "hierarchy +0.236R PF 1.47 n=32 halves +0.389/+0.082; solo +0.091R (candle-hier lane)"
+    measured = 'hierarchy m5_bos causal remeasure 2026-12-15 +0.067R PF 1.111 n=29 halves +0.149/-0.011 wire=FAIL (stale-fill number superseded)'
     description = ("candle:H1:tweezer_top candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1784,7 +1784,7 @@ class BearishEngulfingM15HierM1Playbook(_HierarchyBase):
     shape = "candle:M15:bearish_engulfing"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.220R PF 1.43 n=148 halves +0.278/+0.161; solo +0.066R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.030R PF 1.05 n=143 halves +0.019/+0.040 wire=pass (stale-fill number superseded)'
     description = ("candle:M15:bearish_engulfing candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1796,7 +1796,7 @@ class BearishHaramiM15HierM1Playbook(_HierarchyBase):
     shape = "candle:M15:bearish_harami"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.274R PF 1.56 n=59 halves +0.246/+0.301; solo -0.107R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.047R PF 0.924 n=61 halves +0.045/-0.137 wire=FAIL (stale-fill number superseded)'
     description = ("candle:M15:bearish_harami candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1808,7 +1808,7 @@ class BullishEngulfingM15HaHierPlaybook(_HierarchyBase):
     shape = "candle:M15:bullish_engulfing"
     bias_kind = "ha"
     trigger_kind = "m5_bos"
-    measured = "hierarchy +0.068R PF 1.12 n=91 halves +0.045/+0.091; solo -0.058R (candle-hier lane)"
+    measured = 'hierarchy m5_bos causal remeasure 2026-12-15 +0.049R PF 1.084 n=91 halves +0.045/+0.053 wire=pass (stale-fill number superseded)'
     description = ("candle:M15:bullish_engulfing candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1820,7 +1820,7 @@ class DarkCloudM15HierM1Playbook(_HierarchyBase):
     shape = "candle:M15:dark_cloud_cover"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.302R PF 1.63 n=45 halves +0.101/+0.495; solo -0.113R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.195R PF 1.371 n=45 halves -0.010/+0.391 wire=FAIL (stale-fill number superseded)'
     description = ("candle:M15:dark_cloud_cover candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1832,7 +1832,7 @@ class HangingManM15HierM1Playbook(_HierarchyBase):
     shape = "candle:M15:hanging_man"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.455R PF 2.09 n=67 halves +0.396/+0.512; solo -0.069R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.062R PF 1.107 n=71 halves +0.108/+0.017 wire=pass (stale-fill number superseded)'
     description = ("candle:M15:hanging_man candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1844,7 +1844,7 @@ class MarubozuBearishM15HierM1Playbook(_HierarchyBase):
     shape = "candle:M15:marubozu_bearish"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.098R PF 1.18 n=32 halves +0.095/+0.101; solo -0.062R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.067R PF 0.896 n=31 halves +0.004/-0.134 wire=FAIL (stale-fill number superseded)'
     description = ("candle:M15:marubozu_bearish candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1856,7 +1856,7 @@ class ShootingStarM15HierM1Playbook(_HierarchyBase):
     shape = "candle:M15:shooting_star"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.268R PF 1.55 n=125 halves +0.326/+0.211; solo -0.002R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.022R PF 0.964 n=114 halves +0.019/-0.064 wire=FAIL (stale-fill number superseded)'
     description = ("candle:M15:shooting_star candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1868,7 +1868,7 @@ class TweezerTopM15HierM1Playbook(_HierarchyBase):
     shape = "candle:M15:tweezer_top"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.371R PF 1.83 n=100 halves +0.460/+0.282; solo -0.018R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.284R PF 1.582 n=93 halves +0.272/+0.296 wire=pass (stale-fill number superseded)'
     description = ("candle:M15:tweezer_top candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1892,7 +1892,7 @@ class HaBearishHaramiM15HierM1Playbook(_HierarchyBase):
     shape = "candleha:M15:bearish_harami"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.299R PF 1.62 n=51 halves +0.071/+0.518; solo +0.031R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.058R PF 1.1 n=51 halves -0.023/+0.136 wire=FAIL (stale-fill number superseded)'
     description = ("candleha:M15:bearish_harami candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1904,7 +1904,7 @@ class HaHangingManM15HierM1Playbook(_HierarchyBase):
     shape = "candleha:M15:hanging_man"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.110R PF 1.20 n=79 halves +0.121/+0.099; solo +0.004R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.095R PF 0.852 n=78 halves -0.001/-0.189 wire=FAIL (stale-fill number superseded)'
     description = ("candleha:M15:hanging_man candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1916,7 +1916,7 @@ class HaInvertedHammerM15HaHierPlaybook(_HierarchyBase):
     shape = "candleha:M15:inverted_hammer"
     bias_kind = "ha"
     trigger_kind = "m5_bos"
-    measured = "hierarchy +0.121R PF 1.22 n=44 halves +0.123/+0.118; solo -0.110R (candle-hier lane)"
+    measured = 'hierarchy m5_bos causal remeasure 2026-12-15 +0.121R PF 1.218 n=44 halves +0.123/+0.118 wire=pass (stale-fill number superseded)'
     description = ("candleha:M15:inverted_hammer candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1928,7 +1928,7 @@ class HaThreeBlackCrowsM15HierM1Playbook(_HierarchyBase):
     shape = "candleha:M15:three_black_crows"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.364R PF 1.83 n=91 halves +0.486/+0.245; solo +0.039R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.196R PF 1.381 n=84 halves +0.382/+0.010 wire=pass (stale-fill number superseded)'
     description = ("candleha:M15:three_black_crows candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1952,7 +1952,7 @@ class HaTweezerTopM15HierM1Playbook(_HierarchyBase):
     shape = "candleha:M15:tweezer_top"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = "hierarchy +0.337R PF 1.74 n=48 halves +0.110/+0.563; solo +0.015R (candle-hier lane)"
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.219R PF 1.427 n=44 halves -0.123/+0.562 wire=FAIL (stale-fill number superseded)'
     description = ("candleha:M15:tweezer_top candlestick setup in "
                    "multi-timeframe hierarchy sequence")
     context_description = (
@@ -1964,11 +1964,70 @@ class BprHierM1Playbook(_HierarchyBase):
     shape = "bpr"
     bias_kind = "ema"
     trigger_kind = "m1_bos"
-    measured = ("hierarchy +0.287R n=102 halves +0.373/+0.201 "
-                "(SMC-depth lane); limit-midpoint form +0.134R")
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.064R PF 1.112 n=98 halves +0.128/+0.001 wire=pass (stale-fill number superseded)'
     description = ("M15 balanced price range setups inside "
                    "D1+H4 EMA200 bias with M1 BOS trigger")
     context_description = (
         "M5 clock. Without threaded M1/M15/H4/D1 frames it "
         "produces nothing.")
 
+
+
+# Remeasure lane 2026-12-15: the play5b causal entry mapping
+# (first M5 close at/after the M1 BOS) collapsed most m1_bos
+# expectancy measured with the stale fill.  The M5 BOS trigger
+# approach (entry at the M5 BOS bar close, causal by
+# construction) rescued four wire earners, registered additive;
+# originals stay, nothing removed/replaced.
+class QmM5HierM5BosPlaybook(QmM5HierM1Playbook):
+    name = "qm_m5_hier_m5bos"
+    trigger_kind = "m5_bos"
+    measured = ('hierarchy m5_bos causal remeasure 2026-12-15 '
+                '+0.261R PF 1.545 n=36 halves +0.092/+0.430 '
+                'wire=pass (m1_bos form -0.148R wire=FAIL)')
+    description = ("QM M5 setups inside D1+H4 EMA200 bias with "
+                   "sequenced M5 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M5/H4/D1 frames it "
+        "produces nothing.")
+
+
+class IfvgHierM5BosPlaybook(IfvgHierM1Playbook):
+    name = "ifvg_hier_m5bos"
+    trigger_kind = "m5_bos"
+    measured = ('hierarchy m5_bos causal remeasure 2026-12-15 '
+                '+0.191R PF 1.367 n=89 halves +0.337/+0.049 '
+                'wire=pass (m1_bos form +0.070R wire=FAIL)')
+    description = ("M15 inversion-FVG setups inside D1+H4 "
+                   "EMA200 bias with sequenced M5 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")
+
+
+class HaBearishHaramiM15HierM5BosPlaybook(
+        HaBearishHaramiM15HierM1Playbook):
+    name = "ha_bearish_harami_m15_hier_m5bos"
+    trigger_kind = "m5_bos"
+    measured = ('hierarchy m5_bos causal remeasure 2026-12-15 '
+                '+0.156R PF 1.293 n=67 halves +0.042/+0.266 '
+                'wire=pass (m1_bos form +0.058R wire=FAIL)')
+    description = ("candleha:M15:bearish_harami candlestick "
+                   "setup in multi-timeframe hierarchy "
+                   "sequence with M5 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M5/M15/H1/H4/D1 frames "
+        "it produces nothing.")
+
+
+class CciHierM5BosPlaybook(CciHierM1Playbook):
+    name = "cci_hier_m5bos"
+    trigger_kind = "m5_bos"
+    measured = ('hierarchy m5_bos causal remeasure 2026-12-15 '
+                '+0.071R PF 1.123 n=183 halves +0.012/+0.128 '
+                'wire=pass (m1_bos form -0.086R wire=FAIL)')
+    description = ("M15 CCI setups inside D1+H4 EMA200 bias "
+                   "with sequenced M5 BOS trigger")
+    context_description = (
+        "M5 clock. Without threaded M5/M15/H4/D1 frames it "
+        "produces nothing.")

@@ -2,7 +2,7 @@
 
 One consolidated trading desk for XAUUSD. **MT5 is the source of
 truth** — prices, bars, ticks, volumes, account, and positions all
-come from the MT5 terminal. The registered playbooks (129,
+come from the MT5 terminal. The registered playbooks (133,
 below) keep their own identities and methodologies; one desk
 evaluates every opportunity,
 one judgment (fixed code — no LLM in the live decision path) decides,
@@ -27,7 +27,7 @@ it runs there.
   stops are trade-existence facts only (location, friction,
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
-- **Registry: 129 playbooks, all live on demo, no shadow tier.**
+- **Registry: 133 playbooks, all live on demo, no shadow tier.**
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
   killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -68,7 +68,9 @@ it runs there.
   ha_inverted_hammer_m15_ha_hier, ha_three_black_crows_m15_hier_m1,
   ha_three_white_soldiers_m15_ha_hier, ha_tweezer_top_m15_hier_m1,
   rbs_ha_hier, left_shoulder_h4_m1, fresh_level_h4,
-  left_shoulder_retest_counter_m1.
+  left_shoulder_retest_counter_m1, qm_m5_hier_m5bos,
+  ifvg_hier_m5bos, ha_bearish_harami_m15_hier_m5bos,
+  cci_hier_m5bos.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
 - **Consolidated desk** (`execution/consolidated_desk.py`): one
@@ -206,7 +208,7 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 
 - `scripts/run_mt5.py` — supervisor + engine entry.
 - `goldenswing/execution/mt5_runner.py` — the engine loop.
-- `goldenswing/execution/playbook_registry.py` — the 129.
+- `goldenswing/execution/playbook_registry.py` — the 133.
 - `goldenswing/execution/consolidated_desk.py` — the desk.
 - `goldenswing/execution/judgment.py` — fixed-code judgment.
 - `goldenswing/execution/census_reads.py`, `conviction.py`,
@@ -222,6 +224,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (9,127 test
-functions in 728 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (9,132 test
+functions in 729 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

@@ -58,6 +58,7 @@ from ..playbooks import (
     BumpRunDnM5Playbook,
     BumpRunDnM15Playbook,
     CciHierM1Playbook,
+    CciHierM5BosPlaybook,
     CisdHaHierPlaybook,
     CloudHaHierPlaybook,
     CloudHierM1Playbook,
@@ -76,6 +77,7 @@ from ..playbooks import (
     FvgMidlineHierPlaybook,
     FVGMidlinePlaybook,
     HaBearishHaramiM15HierM1Playbook,
+    HaBearishHaramiM15HierM5BosPlaybook,
     HaHangingManM15HierM1Playbook,
     HaInvertedHammerM15HaHierPlaybook,
     HangingManM15HierM1Playbook,
@@ -85,6 +87,7 @@ from ..playbooks import (
     HaTweezerTopM15HierM1Playbook,
     HullHaHierPlaybook,
     IfvgHierM1Playbook,
+    IfvgHierM5BosPlaybook,
     InversionHierM1Playbook,
     InversionPlaybook,
     JudasSwingPlaybook,
@@ -116,6 +119,7 @@ from ..playbooks import (
     PocHierM1Playbook,
     QMD1Playbook,
     QmM5HierM1Playbook,
+    QmM5HierM5BosPlaybook,
     QmM5HierPlaybook,
     QMM5Playbook,
     QmM15DailyHierPlaybook,
@@ -1115,6 +1119,17 @@ PLAYBOOK_REGISTRY: tuple[PlaybookSpec, ...] = (
                  management_horizon="intraday", reversal=True),
     PlaybookSpec("left_shoulder_retest_counter_m1", LeftShoulderRetestCounterM1Playbook, "M5", ROUTE_NATIVE,
                  management_horizon="intraday", reversal=True),
+    # Remeasure lane 2026-12-15: causal entry mapping collapsed
+    # m1_bos expectancy; M5 BOS trigger approach rescued 4 wire
+    # earners, additive; 129 -> 133.  Nothing removed/replaced.
+    PlaybookSpec("qm_m5_hier_m5bos", QmM5HierM5BosPlaybook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday", chase_skip_atr=0.25),
+    PlaybookSpec("ifvg_hier_m5bos", IfvgHierM5BosPlaybook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
+    PlaybookSpec("ha_bearish_harami_m15_hier_m5bos", HaBearishHaramiM15HierM5BosPlaybook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday", reversal=True),
+    PlaybookSpec("cci_hier_m5bos", CciHierM5BosPlaybook, "M5", ROUTE_NATIVE,
+                 management_horizon="intraday"),
 )
 
 # Immutable: a mutated _BY_NAME / authority table forges or

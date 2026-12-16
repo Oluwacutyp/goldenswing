@@ -94,10 +94,10 @@ class _Raises:
 # ---------------------------------------------------------- registry
 
 def test_registry_partitions_cover_every_spec_once():
-    assert len(PLAYBOOK_NAMES) == len(PLAYBOOK_REGISTRY) == 129
-    assert len(set(PLAYBOOK_NAMES)) == 129
+    assert len(PLAYBOOK_NAMES) == len(PLAYBOOK_REGISTRY) == 133
+    assert len(set(PLAYBOOK_NAMES)) == 133
     classes = [s.playbook_class for s in PLAYBOOK_REGISTRY]
-    assert len(set(classes)) == 129
+    assert len(set(classes)) == 133
 
 
 @pytest.mark.parametrize("junk", JUNK + [_Spells(), _Raises()])

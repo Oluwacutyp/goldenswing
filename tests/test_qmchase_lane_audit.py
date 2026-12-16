@@ -55,13 +55,13 @@ def test_default_no_skip_and_market_thesis_exempt():
 
 
 def test_qm_specs_declare_skip_registry_129():
-    assert len(PLAYBOOK_REGISTRY) == 129
+    assert len(PLAYBOOK_REGISTRY) == 133
     declared = {s.name for s in PLAYBOOK_REGISTRY
                 if s.chase_skip_atr == 0.25}
     assert declared == {
         "range_qm", "qm_m5", "qm_m15", "qm_m15_daily", "qm_d1",
         "levels_qm", "qm_m5_hier", "qm_m15_hier",
-        "qm_m15_daily_hier", "qm_m5_hier_m1"}
+        "qm_m15_daily_hier", "qm_m5_hier_m1", "qm_m5_hier_m5bos"}
     assert all(s.chase_skip_atr == 0.0
                for s in PLAYBOOK_REGISTRY
                if s.name not in declared)

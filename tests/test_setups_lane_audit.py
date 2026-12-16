@@ -36,7 +36,7 @@ def _frame(n=400, seed=3, tf="M15"):
 
 
 def test_additive_registry_129():
-    assert len(PLAYBOOK_NAMES) == 129  # Paul setups +4 additive
+    assert len(PLAYBOOK_NAMES) == 133  # Paul setups +4 additive
     for name in NEW:
         assert name in PLAYBOOK_NAMES
         assert name in PLAYBOOK_EVIDENCE
@@ -78,7 +78,8 @@ def test_earner_classes_contract():
              "ema_counter", "m1_bos")):
         pb = cls()
         assert pb.bias_kind == bias and pb.trigger_kind == trig
-        assert pb.measured and "setups lane" in pb.measured
+        assert pb.measured and ("setups lane" in pb.measured
+                or "causal remeasure" in pb.measured)
         # no threaded frames -> nothing, never guessed
         from goldenswing.playbooks.base import EngineContext
         df = _frame(400).df.set_index(

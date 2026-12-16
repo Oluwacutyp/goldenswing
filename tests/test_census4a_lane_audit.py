@@ -193,7 +193,7 @@ def test_preflight_counts_not_fabricated():
         "registry": {"total": 10 ** 30,
                      "executing": 10 ** 30, "disabled": []},
         "warm_report": [{"playbook": "qm_m5", "warmed": True}]
-        * 129,
+        * 133,
         "expected_tfs": ["H1", "H1"],
         "frame_bars": {"H1": 100}}
     by_name = {c.name: c for c in run_preflight(snap)}

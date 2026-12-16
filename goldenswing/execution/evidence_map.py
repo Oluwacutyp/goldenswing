@@ -1000,7 +1000,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (hierarchy lane). "
                  "+0.191R PF 1.36 n=144 halves +0.122/+0.261; "
-                 "engine solo negative, hierarchy earns.",
+                 "engine solo negative, hierarchy earns. Causal remeasure 2026-12-15: -0.113R PF 0.825 n=132 halves -0.224/-0.002 wire=FAIL; stale-fill number above superseded.",
     },
     "cisd_ha_hier": {
         "route": "cisd_ha_hier_native",
@@ -1016,7 +1016,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "bias, M1 BOS trigger sequence",
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (hierarchy lane). "
-                 "+0.319R PF 1.67 n=37 halves +0.497/+0.152.",
+                 "+0.319R PF 1.67 n=37 halves +0.497/+0.152. Causal remeasure 2026-12-15: -0.002R PF 0.997 n=36 halves +0.189/-0.193 wire=FAIL; stale-fill number above superseded.",
     },
     "cloud_ha_hier": {
         "route": "cloud_ha_hier_native",
@@ -1036,7 +1036,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "notes": "Registered 2026-12-12 (hierarchy lane, 1.5R "
                  "+0.099R n=86); target upgraded same day "
                  "(deadcensus lane): ext1618 +0.280R PF 1.37 "
-                 "n=77 halves +0.226/+0.333 on same entries.",
+                 "n=77 halves +0.226/+0.333 on same entries. Causal remeasure 2026-12-15: -0.037R PF 0.951 n=80 halves -0.191/+0.117 wire=FAIL; stale-fill number above superseded.",
     },
     "bpr_hier_m1": {
         "route": "bpr_hier_m1_native",
@@ -1045,7 +1045,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (SMC-depth lane). "
                  "+0.287R n=102 halves +0.373/+0.201 exact "
-                 "pipeline; limit-midpoint form +0.134R n=475.",
+                 "pipeline; limit-midpoint form +0.134R n=475. Causal remeasure 2026-12-15: +0.064R PF 1.112 n=98 halves +0.128/+0.001 wire=pass; stale-fill number above superseded.",
     },
     "ifvg_hier_m1": {
         "route": "ifvg_hier_m1_native",
@@ -1054,7 +1054,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (deadcensus lane). "
                  "+0.316R PF 1.66 n=55 halves +0.436/+0.200; "
-                 "raw iFVG worst SMC trigger solo.",
+                 "raw iFVG worst SMC trigger solo. Causal remeasure 2026-12-15: +0.070R PF 1.121 n=63 halves +0.197/-0.053 wire=FAIL; stale-fill number above superseded.",
     },
     "rsi_div_counter_m1": {
         "route": "rsi_div_counter_m1_native",
@@ -1063,7 +1063,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (deadcensus lane). "
                  "+0.250R PF 1.50 n=119 halves +0.245/+0.256; "
-                 "divergence never measured before.",
+                 "divergence never measured before. Causal remeasure 2026-12-15: +0.050R PF 1.086 n=111 halves +0.023/+0.076 wire=pass; stale-fill number above superseded.",
     },
     "stochrsi_hier_m1": {
         "route": "stochrsi_hier_m1_native",
@@ -1071,61 +1071,61 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
                     "bias, M1 BOS trigger sequence",
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (deadcensus lane). "
-                 "+0.291R PF 1.60 n=161 halves +0.188/+0.393.",
+                 "+0.291R PF 1.60 n=161 halves +0.188/+0.393. Causal remeasure 2026-12-15: +0.115R PF 1.207 n=155 halves +0.012/+0.217 wire=pass; stale-fill number above superseded.",
     },
     "rsi_cross_hier_m1": {
         "route": "rsi_cross_hier_m1_native",
         "detector": "M15 rsi_cross indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.563R PF 2.50 n=33 halves +0.842/+0.300; solo -0.098R.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.563R PF 2.50 n=33 halves +0.842/+0.300; solo -0.098R. Causal remeasure 2026-12-15: +0.228R PF 1.445 n=34 halves +0.445/+0.011 wire=pass; stale-fill number above superseded.",
     },
     "rsi_50_hier_m1": {
         "route": "rsi_50_hier_m1_native",
         "detector": "M15 rsi_50 indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.280R PF 1.57 n=168 halves +0.158/+0.401.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.280R PF 1.57 n=168 halves +0.158/+0.401. Causal remeasure 2026-12-15: -0.042R PF 0.932 n=160 halves -0.218/+0.133 wire=FAIL; stale-fill number above superseded.",
     },
     "stoch_hier_m1": {
         "route": "stoch_hier_m1_native",
         "detector": "M15 stoch_cross indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.149R PF 1.27 n=104 halves +0.027/+0.270; solo -0.027R.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.149R PF 1.27 n=104 halves +0.027/+0.270; solo -0.027R. Causal remeasure 2026-12-15: -0.073R PF 0.885 n=103 halves -0.096/-0.050 wire=FAIL; stale-fill number above superseded.",
     },
     "cci_hier_m1": {
         "route": "cci_hier_m1_native",
         "detector": "M15 cci_cross indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.186R PF 1.35 n=138 halves +0.202/+0.169; solo -0.043R.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.186R PF 1.35 n=138 halves +0.202/+0.169; solo -0.043R. Causal remeasure 2026-12-15: -0.086R PF 0.865 n=134 halves -0.092/-0.080 wire=FAIL; stale-fill number above superseded.",
     },
     "vwap_hier_m1": {
         "route": "vwap_hier_m1_native",
         "detector": "M15 vwap_reclaim indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.139R PF 1.25 n=149 halves +0.044/+0.233; solo -0.035R.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.139R PF 1.25 n=149 halves +0.044/+0.233; solo -0.035R. Causal remeasure 2026-12-15: -0.130R PF 0.803 n=142 halves -0.115/-0.145 wire=FAIL; stale-fill number above superseded.",
     },
     "poc_hier_m1": {
         "route": "poc_hier_m1_native",
         "detector": "M15 poc_reclaim indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.246R PF 1.50 n=81 halves +0.155/+0.336; solo -0.093R.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.246R PF 1.50 n=81 halves +0.155/+0.336; solo -0.093R. Causal remeasure 2026-12-15: -0.001R PF 0.999 n=79 halves -0.064/+0.061 wire=FAIL; stale-fill number above superseded.",
     },
     "keltner_hier_m1": {
         "route": "keltner_hier_m1_native",
         "detector": "M15 keltner_break indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.309R PF 1.67 n=50 halves +0.145/+0.474.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.309R PF 1.67 n=50 halves +0.145/+0.474. Causal remeasure 2026-12-15: +0.108R PF 1.199 n=50 halves -0.058/+0.275 wire=FAIL; stale-fill number above superseded.",
     },
     "bb_squeeze_hier_m1": {
         "route": "bb_squeeze_hier_m1_native",
         "detector": "M15 bb_squeeze_break indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.280R PF 1.57 n=46 halves +0.493/+0.067.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.280R PF 1.57 n=46 halves +0.493/+0.067. Causal remeasure 2026-12-15: +0.034R PF 1.058 n=45 halves +0.339/-0.257 wire=FAIL; stale-fill number above superseded.",
     },
     "donchian_hier_m1": {
         "route": "donchian_hier_m1_native",
         "detector": "M15 donchian_break indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicators lane). +0.181R PF 1.39 n=64 halves +0.292/+0.071.",
+        "notes": "Registered 2026-12-12 (indicators lane). +0.181R PF 1.39 n=64 halves +0.292/+0.071. Causal remeasure 2026-12-15: -0.009R PF 0.983 n=59 halves +0.043/-0.059 wire=FAIL; stale-fill number above superseded.",
     },
     "adx_ha_hier": {
         "route": "adx_ha_hier_native",
@@ -1137,31 +1137,31 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "supertrend_hier_m1_native",
         "detector": "M15 supertrend_flip indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.074R PF 1.14 n=39 halves +0.012/+0.133 thin.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.074R PF 1.14 n=39 halves +0.012/+0.133 thin. Causal remeasure 2026-12-15: -0.082R PF 0.86 n=38 halves -0.208/+0.044 wire=FAIL; stale-fill number above superseded.",
     },
     "ema_cross_hier_m1": {
         "route": "ema_cross_hier_m1_native",
         "detector": "M15 ema_cross_9_21 indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.202R PF 1.40 n=61 halves +0.362/+0.048.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.202R PF 1.40 n=61 halves +0.362/+0.048. Causal remeasure 2026-12-15: +0.026R PF 1.045 n=59 halves +0.058/-0.005 wire=FAIL; stale-fill number above superseded.",
     },
     "williams_hier_m1": {
         "route": "williams_hier_m1_native",
         "detector": "M15 williams_r indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.284R PF 1.58 n=198 halves +0.308/+0.260; solo -0.033R.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.284R PF 1.58 n=198 halves +0.308/+0.260; solo -0.033R. Causal remeasure 2026-12-15: +0.121R PF 1.219 n=192 halves +0.172/+0.071 wire=pass; stale-fill number above superseded.",
     },
     "aroon_hier_m1": {
         "route": "aroon_hier_m1_native",
         "detector": "M15 aroon_cross indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.092R PF 1.16 n=58 halves +0.178/+0.006 thin.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.092R PF 1.16 n=58 halves +0.178/+0.006 thin. Causal remeasure 2026-12-15: -0.126R PF 0.807 n=55 halves -0.120/-0.132 wire=FAIL; stale-fill number above superseded.",
     },
     "sar_hier_m1": {
         "route": "sar_hier_m1_native",
         "detector": "M15 sar_flip indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.224R PF 1.46 n=118 halves +0.211/+0.236.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.224R PF 1.46 n=118 halves +0.211/+0.236. Causal remeasure 2026-12-15: +0.072R PF 1.133 n=108 halves -0.052/+0.196 wire=FAIL; stale-fill number above superseded.",
     },
     "hull_ha_hier": {
         "route": "hull_ha_hier_native",
@@ -1173,37 +1173,37 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "roc_hier_m1_native",
         "detector": "M15 roc_zero indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.294R PF 1.61 n=183 halves +0.203/+0.384.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.294R PF 1.61 n=183 halves +0.203/+0.384. Causal remeasure 2026-12-15: -0.108R PF 0.834 n=169 halves -0.254/+0.037 wire=FAIL; stale-fill number above superseded.",
     },
     "tsi_hier_m1": {
         "route": "tsi_hier_m1_native",
         "detector": "M15 tsi_cross indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.374R PF 1.83 n=130 halves +0.351/+0.396.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.374R PF 1.83 n=130 halves +0.351/+0.396. Causal remeasure 2026-12-15: +0.138R PF 1.252 n=129 halves +0.105/+0.170 wire=pass; stale-fill number above superseded.",
     },
     "ao_hier_m1": {
         "route": "ao_hier_m1_native",
         "detector": "M15 ao_zero indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.116R PF 1.21 n=59 halves +0.178/+0.056.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.116R PF 1.21 n=59 halves +0.178/+0.056. Causal remeasure 2026-12-15: -0.067R PF 0.894 n=60 halves -0.025/-0.108 wire=FAIL; stale-fill number above superseded.",
     },
     "macd_hist_hier_m1": {
         "route": "macd_hist_hier_m1_native",
         "detector": "M15 macd_hist_flip indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.465R PF 2.12 n=117 halves +0.517/+0.413.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.465R PF 2.12 n=117 halves +0.517/+0.413. Causal remeasure 2026-12-15: +0.214R PF 1.414 n=115 halves +0.200/+0.228 wire=pass; stale-fill number above superseded.",
     },
     "bb_reversion_counter_m1": {
         "route": "bb_reversion_counter_m1_native",
         "detector": "M15 bb_reversion indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). counter-bias +0.400R PF 1.91 n=91 halves +0.302/+0.497.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). counter-bias +0.400R PF 1.91 n=91 halves +0.302/+0.497. Causal remeasure 2026-12-15: +0.033R PF 1.056 n=90 halves -0.080/+0.146 wire=FAIL; stale-fill number above superseded.",
     },
     "pivot_hier_m1": {
         "route": "pivot_hier_m1_native",
         "detector": "M15 pivot_reclaim indicator setup in hierarchy",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.561R PF 2.50 n=72 halves +0.627/+0.495.",
+        "notes": "Registered 2026-12-12 (indicator-depth lane). +0.561R PF 2.50 n=72 halves +0.627/+0.495. Causal remeasure 2026-12-15: +0.375R PF 1.857 n=64 halves +0.352/+0.399 wire=pass; stale-fill number above superseded.",
     },
     "obv_ha_hier": {
         "route": "obv_ha_hier_native",
@@ -1215,61 +1215,61 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "bearish_engulfing_h1_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.248R PF 1.505 n=35 halves +0.257/+0.239 wire=pass; stale-fill number above superseded.",
     },
     "tweezer_top_h1_hier": {
         "route": "tweezer_top_h1_hier_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.067R PF 1.111 n=29 halves +0.149/-0.011 wire=FAIL; stale-fill number above superseded.",
     },
     "bearish_engulfing_m15_hier_m1": {
         "route": "bearish_engulfing_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.030R PF 1.05 n=143 halves +0.019/+0.040 wire=pass; stale-fill number above superseded.",
     },
     "bearish_harami_m15_hier_m1": {
         "route": "bearish_harami_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: -0.047R PF 0.924 n=61 halves +0.045/-0.137 wire=FAIL; stale-fill number above superseded.",
     },
     "bullish_engulfing_m15_ha_hier": {
         "route": "bullish_engulfing_m15_ha_hier_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.049R PF 1.084 n=91 halves +0.045/+0.053 wire=pass; stale-fill number above superseded.",
     },
     "dark_cloud_m15_hier_m1": {
         "route": "dark_cloud_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.195R PF 1.371 n=45 halves -0.010/+0.391 wire=FAIL; stale-fill number above superseded.",
     },
     "hanging_man_m15_hier_m1": {
         "route": "hanging_man_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.062R PF 1.107 n=71 halves +0.108/+0.017 wire=pass; stale-fill number above superseded.",
     },
     "marubozu_bearish_m15_hier_m1": {
         "route": "marubozu_bearish_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: -0.067R PF 0.896 n=31 halves +0.004/-0.134 wire=FAIL; stale-fill number above superseded.",
     },
     "shooting_star_m15_hier_m1": {
         "route": "shooting_star_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: -0.022R PF 0.964 n=114 halves +0.019/-0.064 wire=FAIL; stale-fill number above superseded.",
     },
     "tweezer_top_m15_hier_m1": {
         "route": "tweezer_top_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.284R PF 1.582 n=93 halves +0.272/+0.296 wire=pass; stale-fill number above superseded.",
     },
     "ha_three_black_crows_h1_ha_hier": {
         "route": "ha_three_black_crows_h1_ha_hier_native",
@@ -1281,25 +1281,25 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "ha_bearish_harami_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.058R PF 1.1 n=51 halves -0.023/+0.136 wire=FAIL; stale-fill number above superseded.",
     },
     "ha_hanging_man_m15_hier_m1": {
         "route": "ha_hanging_man_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: -0.095R PF 0.852 n=78 halves -0.001/-0.189 wire=FAIL; stale-fill number above superseded.",
     },
     "ha_inverted_hammer_m15_ha_hier": {
         "route": "ha_inverted_hammer_m15_ha_hier_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.121R PF 1.218 n=44 halves +0.123/+0.118 wire=pass; stale-fill number above superseded.",
     },
     "ha_three_black_crows_m15_hier_m1": {
         "route": "ha_three_black_crows_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.196R PF 1.381 n=84 halves +0.382/+0.010 wire=pass; stale-fill number above superseded.",
     },
     "ha_three_white_soldiers_m15_ha_hier": {
         "route": "ha_three_white_soldiers_m15_ha_hier_native",
@@ -1311,7 +1311,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "ha_tweezer_top_m15_hier_m1_native",
         "detector": "Candlestick setup in hierarchy sequence",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-12 (candle-hier lane).",
+        "notes": "Registered 2026-12-12 (candle-hier lane). Causal remeasure 2026-12-15: +0.219R PF 1.427 n=44 halves -0.123/+0.562 wire=FAIL; stale-fill number above superseded.",
     },
     "sweep_reversal_ha_hier": {
         "route": "sweep_reversal_ha_hier_native",
@@ -1329,7 +1329,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (hierarchy2 lane). "
                  "+0.350R PF 1.79 n=30 halves +0.549/+0.151; "
-                 "solo +0.041R.",
+                 "solo +0.041R. Causal remeasure 2026-12-15: +0.260R PF 1.539 n=30 halves +0.367/+0.153 wire=pass; stale-fill number above superseded.",
     },
     "qm_m5_hier_m1": {
         "route": "qm_m5_hier_m1_native",
@@ -1338,7 +1338,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "authority": "desk-native M5 route",
         "notes": "Registered 2026-12-12 (hierarchy2 lane). "
                  "+0.247R PF 1.49 n=35 halves +0.131/+0.356; "
-                 "solo -0.027R unified exits.",
+                 "solo -0.027R unified exits. Causal remeasure 2026-12-15: -0.148R PF 0.778 n=37 halves -0.474/+0.161 wire=FAIL; stale-fill number above superseded.",
     },
     "owner_shape_ha_hier": {
         "route": "owner_shape_ha_hier_native",
@@ -1478,7 +1478,7 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "left_shoulder_h4_m1_native",
         "detector": "M15 left-shoulder level return, H4 EMA200 bias + M1 BOS",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.377R PF 1.83 n=67 halves +0.387/+0.366; solo -0.009R.",
+        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.377R PF 1.83 n=67 halves +0.387/+0.366; solo -0.009R. Causal remeasure 2026-12-15: +0.028R PF 1.047 n=66 halves +0.018/+0.039 wire=pass; stale-fill number above superseded.",
     },
     "fresh_level_h4": {
         "route": "fresh_level_h4_native",
@@ -1490,7 +1490,35 @@ PLAYBOOK_EVIDENCE: dict[str, dict] = {
         "route": "left_shoulder_retest_counter_m1_native",
         "detector": "M15 left-shoulder retest counter-bias + M1 BOS",
         "authority": "desk-native M5 route",
-        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.248R PF 1.49 n=39 halves +0.281/+0.216; solo -0.094R.",
+        "notes": "Registered 2026-12-14 (Paul setups lane, additive). +0.248R PF 1.49 n=39 halves +0.281/+0.216; solo -0.094R. Causal remeasure 2026-12-15: -0.148R PF 0.773 n=38 halves -0.063/-0.234 wire=FAIL; stale-fill number above superseded.",
+    },
+    "qm_m5_hier_m5bos": {
+        "route": "qm_m5_hier_m5bos_native",
+        "detector": "QM M5 setup, D1+H4 EMA200 bias, M5 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-15 (remeasure lane, M5 BOS "
+                 "rescue after causal entry mapping). +0.261R PF 1.545 n=36 halves +0.092/+0.430.",
+    },
+    "ifvg_hier_m5bos": {
+        "route": "ifvg_hier_m5bos_native",
+        "detector": "M15 inversion FVG, D1+H4 EMA200 bias, M5 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-15 (remeasure lane, M5 BOS "
+                 "rescue after causal entry mapping). +0.191R PF 1.367 n=89 halves +0.337/+0.049.",
+    },
+    "ha_bearish_harami_m15_hier_m5bos": {
+        "route": "ha_bearish_harami_m15_hier_m5bos_native",
+        "detector": "HA bearish harami M15, D1+H4 EMA200 bias, M5 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-15 (remeasure lane, M5 BOS "
+                 "rescue after causal entry mapping). +0.156R PF 1.293 n=67 halves +0.042/+0.266.",
+    },
+    "cci_hier_m5bos": {
+        "route": "cci_hier_m5bos_native",
+        "detector": "M15 CCI setup, D1+H4 EMA200 bias, M5 BOS trigger sequence",
+        "authority": "desk-native M5 route",
+        "notes": "Registered 2026-12-15 (remeasure lane, M5 BOS "
+                 "rescue after causal entry mapping). +0.071R PF 1.123 n=183 halves +0.012/+0.128.",
     },
 }
 

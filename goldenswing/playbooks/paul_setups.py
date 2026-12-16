@@ -309,9 +309,7 @@ class LeftShoulderH4M1Playbook(_PaulBase):
     paul_shape = "left_shoulder"
     bias_kind = "h4_ema"
     trigger_kind = "m1_bos"
-    measured = ("hierarchy H4 EMA200 + M1 BOS +0.377R PF 1.83 "
-                "n=67 halves +0.387/+0.366; solo -0.009R "
-                "(setups lane)")
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 +0.028R PF 1.047 n=66 halves +0.018/+0.039 wire=pass (stale-fill number superseded)'
     description = ("M15 H&S left-shoulder level return in H4 "
                    "EMA200 bias + M1 BOS trigger sequence")
     context_description = (
@@ -340,9 +338,7 @@ class LeftShoulderRetestCounterM1Playbook(_PaulBase):
     paul_shape = "left_shoulder_retest"
     bias_kind = "ema_counter"
     trigger_kind = "m1_bos"
-    measured = ("counter-bias hierarchy +0.248R PF 1.49 n=39 "
-                "halves +0.281/+0.216; solo -0.094R "
-                "(setups lane)")
+    measured = 'hierarchy m1_bos causal remeasure 2026-12-15 -0.148R PF 0.773 n=38 halves -0.063/-0.234 wire=FAIL (stale-fill number superseded)'
     description = ("M15 left-shoulder retest (second touch) "
                    "against D1+H4 EMA200 bias + M1 BOS trigger")
     context_description = (

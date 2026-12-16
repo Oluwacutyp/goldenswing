@@ -50,4 +50,4 @@ def test_unregistered_not_in_registry():
     from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
     names = {spec.name for spec in PLAYBOOK_REGISTRY}
     assert not (names & set(UNREGISTERED_CATALOG))
-    assert len(names) == 129  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # registry count pin, updated as earners register  # Paul setups lane +4 additive = 129
+    assert len(names) == 133  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # registry count pin, updated as earners register  # Paul setups lane +4 additive = 129

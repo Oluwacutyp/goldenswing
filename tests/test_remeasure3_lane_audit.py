@@ -33,8 +33,8 @@ ZERO_CANDIDATE = {
 
 def test_registry_129_and_flips_subset():
     names = [s.name for s in PLAYBOOK_REGISTRY]
-    assert len(names) == 129
-    assert len(set(names)) == 129
+    assert len(names) == 133
+    assert len(set(names)) == 133
     assert SIGN_FLIPS <= set(names)
     assert ZERO_CANDIDATE <= set(names)
     assert not (SIGN_FLIPS & ZERO_CANDIDATE)

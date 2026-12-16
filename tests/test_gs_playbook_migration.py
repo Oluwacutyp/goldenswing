@@ -54,7 +54,7 @@ def test_every_playbook_has_a_role_map():
 
     from goldenswing.execution.playbook_registry import PLAYBOOK_NAMES
     from goldenswing.intelligence.playbooks import role_map_for
-    assert len(PLAYBOOK_NAMES) == 129  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87  # Paul setups lane +4 additive = 129
+    assert len(PLAYBOOK_NAMES) == 133  # indicator-depth +13 = 125; qmlevels lane +3 qm hier earners = 112; families lane +1 auction_rejection_hier = 109; roster lane +2 hier earners = 108  # deadcensus merge +3, indicators +10 = 87  # Paul setups lane +4 additive = 129
     for name in PLAYBOOK_NAMES:
         rm = role_map_for(name)
         assert rm.context_tf and rm.formation_tf
@@ -131,11 +131,11 @@ def test_migrated_playbooks_evaluate_through_intelligence():
     frames = _frames()
     states = _states(frames)
     results = evaluate_all(frames, states, AS_OF)
-    assert len(results) == 129  # registry 129 (indicator-depth lane); battery 2026-12-13  # Paul setups lane +4 additive = 129
+    assert len(results) == 133  # registry 129 (indicator-depth lane); battery 2026-12-13  # Paul setups lane +4 additive = 129
     migrated = [n for n, r in results.items() if r.status != "blocked"]
     blocked = [n for n, r in results.items() if r.status == "blocked"]
     assert blocked == []
-    assert len(migrated) == 129  # registry 129; battery 2026-12-13  # Paul setups lane +4 additive = 129
+    assert len(migrated) == 133  # registry 129; battery 2026-12-13  # Paul setups lane +4 additive = 129
     for name, r in results.items():
         assert r.status in ("evaluated", "no_signal"), name
         assert r.role_map is not None, name
@@ -234,7 +234,7 @@ def test_evaluation_never_crashes():
     frames = _frames()
     states = _states(frames)
     results = evaluate_all(frames, states, AS_OF)
-    assert len(results) == 129  # registry 129 (indicator-depth lane); battery 2026-12-13  # Paul setups lane +4 additive = 129
+    assert len(results) == 133  # registry 129 (indicator-depth lane); battery 2026-12-13  # Paul setups lane +4 additive = 129
     for name, r in results.items():
         assert r.status in ("evaluated", "no_signal", "blocked", "error"), name
         if r.status == "error":
