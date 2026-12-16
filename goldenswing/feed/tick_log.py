@@ -47,6 +47,7 @@ import numbers
 import os
 import re
 import stat
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
@@ -333,6 +334,11 @@ class TickLogger:
         # already warehoused — a cross-midnight inversion of
         # the series (battery34 seed tests at 00:0x UTC).
         self._floor_key = None
+        # win6b: no lock at all — log() racing a second log()/
+        # prune()/close() (push callback, command worker) both
+        # passed the dedupe guard, double-wrote ticks, lost
+        # counter increments and could write to a closed handle.
+        self._lock = threading.RLock()
 
     def _seed_tail(self, day: str, path: Path) -> dict:
         """Read an existing day file's layout + last VALID row so
@@ -624,7 +630,7 @@ class TickLogger:
             # Another writer appended/truncated under our open
             # handle (feed6r-c): fall through, re-seed, and let
             # the guards judge against the file's real tail.
-        self.close()
+        self._close_locked()
         path = self.directory / tick_csv_name(day)
         old = self._tails.get(day)
         tail = self._seed_fresh(day, path)
@@ -674,7 +680,7 @@ class TickLogger:
                 self._writer.writerow(TICK_CSV_COLUMNS)
                 self._fh.flush()
             except Exception:  # noqa: BLE001 — caller counts it
-                self.close()
+                self._close_locked()
                 return False
             self._tails[day]["cols"] = TICK_CSV_COLUMNS
         try:
@@ -689,6 +695,10 @@ class TickLogger:
         """Append one tick dict.  Returns False (never raises) on
         bad input or an integrity refusal (foreign symbol,
         out-of-order, divergent duplicate — each counted)."""
+        with self._lock:
+            return self._log_locked(tick)
+
+    def _log_locked(self, tick: dict) -> bool:
         try:
             if self._disabled or not isinstance(tick, dict):
                 return False
@@ -899,7 +909,7 @@ class TickLogger:
                 # A dead handle (disk full / closed under us)
                 # failed every later tick forever; reset so the
                 # next tick reopens.
-                self.close()
+                self._close_locked()
                 raise
             try:
                 self._expected_size = os.fstat(
@@ -933,7 +943,7 @@ class TickLogger:
         written = 0
         try:
             for t in ticks:
-                if self.log(t):
+                if self.log(t):  # RLock: batch stays one writer
                     written += 1
         except Exception:  # noqa: BLE001 — dead stream, keep count
             return written
@@ -952,6 +962,12 @@ class TickLogger:
         deleted filenames for journaling.  Non-tick files are never
         touched.
         """
+        with self._lock:
+            return self._prune_locked(
+                keep_since_day=keep_since_day, today=today)
+
+    def _prune_locked(self, *, keep_since_day=None,
+                      today=None) -> list[str]:
         try:
             if self._disabled \
                     or _dir_under_symlink(self.directory):
@@ -1008,6 +1024,10 @@ class TickLogger:
             return []
 
     def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         if self._fh is not None:
             try:
                 self._fh.close()

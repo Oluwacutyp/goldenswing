@@ -32,7 +32,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..finite import sanitize_finite
-from ..state_io import append_jsonl, atomic_write_text, validate_state_path
+from ..state_io import (
+    append_jsonl,
+    atomic_write_text,
+    loads_state_json,
+    validate_state_path,
+)
 
 
 def _now_iso() -> str:
@@ -173,29 +178,14 @@ def _check_str_keys(value, _seen=None) -> None:
             _check_str_keys(sub, _seen)
 
 
-def _reject_constant(token):
-    raise ValueError(f"non-strict JSON constant {token!r}")
-
-
-def _no_duplicate_keys(pairs):
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        obj[key] = value
-    return obj
-
-
 def _loads_record(raw: bytes):
-    """Strict record parse: bare NaN/Infinity tokens and
-    duplicate keys are corrupt lines, never records — lenient
-    json.loads read NaN back as poison and duplicate keys
-    last-wins, so a forged line could carry two r_net values
-    and every reader picked the second (journal4a)."""
-    return json.loads(raw.decode("utf-8-sig"),
-                      parse_constant=_reject_constant,
-                      object_pairs_hook=_no_duplicate_keys)
-
+    """Strict record parse via the state seam: bare NaN/Infinity,
+    duplicate keys, overflow exponents (1e999 -> inf) and absurd
+    nesting are corrupt lines, never records — lenient parsing
+    read poison back and duplicate keys last-wins, so a forged
+    line could carry two r_net values and every reader picked
+    the second (journal4a/win6c)."""
+    return loads_state_json(raw)
 
 class TradeBookFold:
     """THE open/close identity fold — one seam for every trade
@@ -989,8 +979,12 @@ class TradeJournal:
         ``index_reset()`` when the file is rebuilt.  Subscribing
         after the index is ready does NOT replay history — the
         runner subscribes before the first build."""
-        if subscriber not in self._index_subscribers:
-            self._index_subscribers.append(subscriber)
+        # win6b: check-then-append raced — two concurrent
+        # subscribes of one fold appended it twice and every
+        # record fed twice (double-counted lifecycle).
+        with self._index_lock:
+            if subscriber not in self._index_subscribers:
+                self._index_subscribers.append(subscriber)
 
     def _index_reset_locked(self) -> None:
         """Clear all folded state (file replaced / truncated /

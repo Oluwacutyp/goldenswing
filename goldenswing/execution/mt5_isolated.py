@@ -190,7 +190,20 @@ class _WorkerClient:
 
         reader = threading.Thread(target=_read, daemon=True,
                                   name="mt5-worker-reader")
-        reader.start()
+        try:
+            reader.start()
+        except BaseException:
+            # win6b: a reader that never started left _proc set;
+            # every later call reused a worker nobody read from
+            # and timed out.  Kill and clear like a hello failure.
+            abandon.set()
+            if self._proc is proc:
+                self._proc = None
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001,S110 - already dying
+                pass
+            raise
         self._reader = reader
         try:
             hello = self._request(

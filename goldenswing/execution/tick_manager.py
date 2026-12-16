@@ -665,6 +665,9 @@ def sl_level_valid(direction: int, level: float, bid: float, ask: float,
     return False
 
 
+_LOCK_CREATE_GUARD = threading.Lock()
+
+
 def _locked(fn):
     """Serialise one TickManager method on the instance RLock.
 
@@ -681,7 +684,12 @@ def _locked(fn):
     def wrapper(self, *args, **kwargs):
         lock = self.__dict__.get("_lock")
         if lock is None:      # unpickled / __new__-built instance
-            lock = self._lock = threading.RLock()
+            # win6b: lazy creation raced — two threads minted
+            # two locks and ran "serialised" methods concurrently.
+            with _LOCK_CREATE_GUARD:
+                lock = self.__dict__.get("_lock")
+                if lock is None:
+                    lock = self._lock = threading.RLock()
         with lock:
             return fn(self, *args, **kwargs)
     return wrapper

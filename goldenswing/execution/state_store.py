@@ -36,11 +36,14 @@ import pandas as pd
 
 from ..state_io import (
     atomic_write_json,
+    canonical_lock_key,
     fsync_dir,
     loads_state_json,
     read_state_bytes,
     read_state_text,
     replace_with_retry,
+    validate_state_dir,
+    validate_state_path,
 )
 
 #: Bars kept in the rolling buffer.  Must exceed the reader's deepest
@@ -56,7 +59,7 @@ _STORE_LOCKS_GUARD = threading.Lock()
 
 
 def _store_lock(path: Path) -> threading.RLock:
-    key = str(Path(path).resolve())
+    key = canonical_lock_key(path)
     with _STORE_LOCKS_GUARD:
         return _STORE_LOCKS.setdefault(key, threading.RLock())
 
@@ -73,7 +76,18 @@ def _locked(fn):
 class StateStore:
     def __init__(self, path: str | Path,
                  buffer_bars: int = BUFFER_BARS) -> None:
-        self.path = Path(path)
+        # Degenerate dirs (""/"."/"/"/device) named cwd/root and
+        # clear() deleted store-shaped files there (win6c); a
+        # symlinked store dir writes/deletes through to its
+        # victim.  The HMAC key sibling needs component room.
+        self.path = validate_state_dir(path, what="state store dir")
+        if len(self.path.name.encode(
+                "utf-8", "surrogatepass")) > 246:
+            raise ValueError(
+                "state store dir name too long for its key file")
+        if self.path.is_symlink():
+            raise ValueError(
+                f"state store dir is a symlink: {self.path}")
         # Degenerate config falls back to the default buffer:
         # tail(-2) silently kept almost everything, tail(0)
         # kept nothing — neither is a buffer size.
@@ -98,7 +112,7 @@ class StateStore:
                        for c in name)
         if safe != name or not safe:
             digest = hashlib.sha256(
-                name.encode("utf-8")).hexdigest()[:8]
+                name.encode("utf-8", "surrogatepass")).hexdigest()[:8]
             safe = f"{safe or 'playbook'}-{digest}"
         return self.path / "playbooks" / f"{safe}.json"
 
@@ -138,9 +152,11 @@ class StateStore:
             mode = self._key_path.lstat().st_mode
             if not stat.S_ISREG(mode):
                 return None
-            key = read_state_bytes(self._key_path)
+            # Bounded: a planted multi-MB "key" was read whole
+            # into memory at every load (win6c).
+            key = read_state_bytes(self._key_path, max_bytes=4096)
             return key if len(key) >= 16 else None
-        except OSError:
+        except (OSError, ValueError):
             return None
 
     def _sign_key(self, create: bool = False) -> bytes | None:
@@ -236,7 +252,7 @@ class StateStore:
     def load_bars(self) -> pd.DataFrame | None:
         """The persisted buffer, or None when there is nothing (or it
         is corrupt — corruption is reported, never silently used)."""
-        if not self._bars_path.exists():
+        if not os.path.lexists(self._bars_path):
             return None
         try:
             df = self._load_signed_pickle(self._bars_path)
@@ -265,7 +281,7 @@ class StateStore:
 
     @_locked
     def load_meta(self) -> dict:
-        if not self._meta_path.exists():
+        if not os.path.lexists(self._meta_path):
             return {}
         try:
             data = loads_state_json(read_state_text(self._meta_path))
@@ -282,18 +298,33 @@ class StateStore:
         if not isinstance(state, dict):
             raise TypeError("playbook state must be a dict")
         p = self._playbook_path(name)
+        if os.path.lexists(p.parent) and (
+                p.parent.is_symlink() or not p.parent.is_dir()):
+            # Ancestor-symlink write-through: playbooks/ planted
+            # as a link wrote every playbook into the victim
+            # directory (win6c).
+            raise OSError(
+                f"playbooks dir is not a real directory: {p.parent}")
         p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(p, state, indent=1)
 
     @_locked
     def load_playbook(self, name: str) -> dict:
         p = self._playbook_path(name)
-        if not p.exists():
+        if not os.path.lexists(p):
             # Pre-win5c file for a non-canonical name (e.g.
             # Alpha.json): warm resume must not cold-start
-            # just because the naming got safer.
+            # just because the naming got safer.  A dangling
+            # symlink at either spelling is corrupt state with
+            # a named load_error, never a silent fresh {} — and
+            # a device-shaped legacy name (CON.json) is never
+            # opened at all (win6c).
             legacy = self._legacy_playbook_path(str(name))
-            if legacy != p and legacy.exists():
+            try:
+                validate_state_path(legacy, what="legacy state")
+            except ValueError:
+                return {}
+            if legacy != p and os.path.lexists(legacy):
                 p = legacy
             else:
                 return {}
@@ -326,7 +357,7 @@ class StateStore:
     @_locked
     def load_paper(self) -> dict:
         p = self._paper_path
-        if not p.exists():
+        if not os.path.lexists(p):
             return {}
         try:
             data = loads_state_json(read_state_text(p))
@@ -371,7 +402,7 @@ class StateStore:
         """The persisted stack frames, or None when there is nothing
         (pre-MTF store) or it is corrupt — corruption is reported,
         never silently used."""
-        if not self._stack_path.exists():
+        if not os.path.lexists(self._stack_path):
             return None
         try:
             frames = self._load_signed_pickle(self._stack_path)
@@ -401,6 +432,11 @@ class StateStore:
         foreign files survive, and a dir with no store files
         is untouched."""
         import shutil
+        if self.path.is_symlink():
+            # Swapped for a link after construction: deleting
+            # known names through it wipes the victim store
+            # (win6c).  The link itself is not ours to clear.
+            return
         known = [self._bars_path, self._meta_path,
                  self._paper_path, self._stack_path]
         playbooks = self.path / "playbooks"

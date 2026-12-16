@@ -38,6 +38,7 @@ import os
 import stat
 import struct
 import threading
+import unicodedata
 import zlib
 
 from ..finite import sanitize_finite
@@ -62,13 +63,16 @@ _path_locks_guard = threading.Lock()
 
 
 def _lock_for_path(path: str) -> threading.RLock:
-    key = os.path.realpath(os.path.abspath(path))
+    real = os.path.realpath(os.path.abspath(path))
+    # Case/unicode respellings share one lock (win6c); the real
+    # spelling still stats for the hardlink-inode alias below.
+    key = unicodedata.normalize("NFC", real).casefold()
     # Hardlink aliases share an inode but not a realpath: two
     # spellings took different locks and concurrent appends
     # forked the chain (journal5a).  Alias by (dev, ino) once
     # the file exists; the path key covers pre-creation.
     try:
-        st = os.stat(key)
+        st = os.stat(real)
         inode = (st.st_dev, st.st_ino)
     except OSError:
         inode = None
@@ -403,10 +407,18 @@ class DeterministicJournal:
     # ---------------------------------------------------------- load / verify
     def _load(self) -> None:
         """Load + verify; truncate ONLY a torn final frame."""
-        if not os.path.exists(self.path):
+        if not os.path.lexists(self.path):
             self._fingerprint = None
             return
-        if not stat.S_ISREG(os.stat(self.path).st_mode):
+        try:
+            mode = os.stat(self.path).st_mode
+        except FileNotFoundError:
+            # Dangling symlink (win6c): append would create the
+            # target wherever it points.  A symlink to an
+            # existing regular file is the pinned alias spelling.
+            raise CorruptionError(
+                f"journal path is a dangling symlink: {self.path}")
+        if not stat.S_ISREG(mode):
             # FIFO/device at the journal path hung the open
             # forever instead of failing closed (journal5a).
             raise CorruptionError(
@@ -684,11 +696,15 @@ class DeterministicJournal:
                 # append would reuse their seq/chain and the
                 # file would fail chain verification forever.
                 # Roll the file back to its pre-batch size.
-                existed = os.path.exists(self.path)
+                existed = os.path.lexists(self.path)
                 size_before = (os.path.getsize(self.path)
-                               if existed else 0)
-                if existed and not stat.S_ISREG(
-                        os.stat(self.path).st_mode):
+                               if existed and os.path.exists(self.path)
+                               and stat.S_ISREG(
+                                   os.stat(self.path).st_mode)
+                               else 0)
+                if existed and (not os.path.exists(self.path)
+                                or not stat.S_ISREG(
+                                    os.stat(self.path).st_mode)):
                     raise CorruptionError(
                         "journal path is not a regular file: "
                         f"{self.path}")
@@ -799,7 +815,11 @@ class DeterministicJournal:
             other._idempotency = {}
             other._lock = threading.RLock()
             other.authority = self.authority
-            # Bypass __init__ load (which truncates); do a pure verify.
+            # Bypass __init__ load (which truncates); do a pure
+            # verify.  lstat first: a FIFO swapped in after init
+            # blocked verify's open forever (win6c).
+            if not stat.S_ISREG(os.stat(self.path).st_mode):
+                return False
             with open(self.path, "rb") as fh:
                 buf = fh.read()
             offset = 0

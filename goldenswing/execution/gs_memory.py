@@ -339,8 +339,15 @@ class MemoryWatch:
         set, so the watch never resumed.
         """
         with self._state_lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._thread is not None and self._thread.is_alive() \
+                    and not self._stop.is_set():
                 return self
+            # win6b: alive-but-stopping (stop() then start()
+            # while the old thread was in its final check)
+            # returned as if watching; the old thread then
+            # exited on the set stop event and nothing watched.
+            # Spawn a fresh thread; check_once serialises the
+            # overlap.
             self._stop = threading.Event()
             stop = self._stop
             thread = threading.Thread(

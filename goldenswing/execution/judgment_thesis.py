@@ -87,8 +87,8 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import math
+import os
 import re
 import time
 import unicodedata
@@ -96,7 +96,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..finite import clamp_finite
-from ..state_io import atomic_write_json
+from ..state_io import (
+    atomic_write_json,
+    loads_state_json,
+    read_state_text,
+)
 
 SCENARIOS = ("bullish", "bearish", "range", "reversal",
              "continuation")
@@ -177,7 +181,9 @@ class ThesisStateStore:
         self.path = Path(path)
 
     def exists(self) -> bool:
-        return self.path.exists()
+        # lexists: a dangling symlink is corrupt state to load
+        # (and refuse), not absence (win6c).
+        return os.path.lexists(self.path)
 
     def save(self, state: dict) -> None:
         if not isinstance(state, dict):
@@ -199,12 +205,14 @@ class ThesisStateStore:
 
     def load(self) -> dict:
         try:
-            raw = self.path.read_text(encoding="utf-8-sig")
-        except OSError as exc:
+            # Strict seam (win6c): FIFO blocked, duplicate
+            # kind/version keys read last-wins, 1e999 read inf.
+            raw = read_state_text(self.path)
+        except (OSError, ValueError) as exc:
             raise ThesisStateError(
                 f"thesis state unreadable: {exc}") from exc
         try:
-            state = json.loads(raw)
+            state = loads_state_json(raw)
         except ValueError as exc:
             raise ThesisStateError(
                 f"thesis state is torn (invalid JSON: {exc})"

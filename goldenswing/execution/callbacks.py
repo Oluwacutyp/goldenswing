@@ -157,6 +157,22 @@ class ExecutionCallbackHandler:
         key = (str(getattr(alert, "alert_id", ""))[:128],
                action.value)
         with self._acted_lock:
+            # win6b: claims were per (alert, action) — a Skip tap
+            # landing while Execute was at the broker logged a
+            # skip for a trade that then filled, and a Paper tap
+            # queued behind it placed a second book entry.  Any
+            # action in flight for this alert blocks the others;
+            # a DONE action still only blocks itself (Paper then
+            # Skip remains the owner's choice).
+            for (old_id, old_action), old_state \
+                    in list(self._acted.items()):
+                if old_id == key[0] and old_state == "inflight" \
+                        and old_action != action.value:
+                    return key, (
+                        f"⏭ {action.value} already in progress "
+                        f"for this alert ({old_action} is acting) "
+                        "— duplicate tap ignored, nothing acted "
+                        "twice.")
             state = self._acted.get(key)
             if state is not None:
                 return key, (
@@ -203,9 +219,11 @@ class ExecutionCallbackHandler:
                         mode=alert.mode, direction=alert.direction,
                         score=alert.score, phase=ctx["phase"],
                         playbook=ctx["playbook"])
-                except Exception:  # noqa: BLE001 — claim kept
+                except BaseException:  # noqa: BLE001 — claim kept
                     # The skip may have landed before the journal
-                    # died; keep the claim, never log it twice.
+                    # died (win6b: SystemExit included — it
+                    # propagated and released the claim); keep
+                    # the claim, never log it twice.
                     self._finish_action(key, success=True)
                     return ("⏭ Skipped — journal write failed; "
                             "duplicate tap blocked.")
@@ -436,9 +454,10 @@ class ExecutionCallbackHandler:
         # second order on top of a fill nobody recorded.
         try:
             result = executor.place_order(request)
-        except BaseException as exc:  # ambiguous outcome
-            if isinstance(exc, KeyboardInterrupt):
-                raise
+        except BaseException as exc:  # noqa: BLE001 — ambiguous outcome
+            # win6b: KeyboardInterrupt included — re-raising it
+            # released the claim in handle(), so a re-tap placed
+            # a second order on top of a possible fill.
             return False, (
                 f"⛔ {label} {alert.instrument} outcome unknown "
                 f"({type(exc).__name__}: {exc}) — the order may "
@@ -456,11 +475,20 @@ class ExecutionCallbackHandler:
                 "duplicate tap blocked, reconcile the book "
                 "before re-tapping."), True
         icon = "✅" if source == "execute" else "📄"
-        text = (f"{icon} {label} {alert.direction_label} "
-                f"{alert.instrument}: {sizing.lots:.2f} lots @ "
-                f"~{entry:,.1f}, stop {stop:,.1f}, risk "
-                f"{sizing.risk_money:,.0f} {acct.currency} "
-                f"(ticket {result.ticket}).")
+        try:
+            text = (f"{icon} {label} {alert.direction_label} "
+                    f"{alert.instrument}: {sizing.lots:.2f} lots @ "
+                    f"~{entry:,.1f}, stop {stop:,.1f}, risk "
+                    f"{sizing.risk_money:,.0f} {acct.currency} "
+                    f"(ticket {result.ticket}).")
+        except BaseException:  # noqa: BLE001 — fill stands
+            # The fill stands whatever reporting does (win6b: a
+            # raise here propagated and released the claim).
+            return True, (
+                f"{icon} {label} {alert.instrument} placed "
+                f"(ticket {getattr(result, 'ticket', '?')}) — "
+                "report rendering failed; duplicate tap "
+                "blocked."), True
         try:
             self.journal.log_open(
                 alert_id=alert.alert_id, instrument=alert.instrument,
@@ -474,7 +502,9 @@ class ExecutionCallbackHandler:
                 forecaster_rank=ctx["forecaster_rank"],
                 risk_atr=(risk_distance / _fin(alert.atr))
                 if _fin(alert.atr) else None)
-        except Exception as exc:  # noqa: BLE001 — fill stands
+        except BaseException as exc:  # noqa: BLE001 — fill stands
+            # win6b: SystemExit from the journal propagated and
+            # released the claim on a placed order.
             text += (f" ⚠️ journal log_open failed "
                      f"({type(exc).__name__}) — order IS placed; "
                      "duplicate tap blocked.")

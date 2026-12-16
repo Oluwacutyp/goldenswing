@@ -76,7 +76,7 @@ import socket
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Lock, Thread
 from urllib.parse import parse_qs, urlparse
 
 from ..reader import session_timeframes as sessions
@@ -1297,6 +1297,9 @@ class TerminalServer:
         self.port = self._httpd.server_address[1]
         self._thread: Thread | None = None
         self._closed = False
+        # win6b: concurrent start()/stop() raced check-then-act
+        # and spawned two serve_forever threads on one socket.
+        self._lifecycle_lock = Lock()
 
     def _bind(self):
         # An IPv6 host ("::1", "::") needs AF_INET6:
@@ -1324,24 +1327,26 @@ class TerminalServer:
         socket died in the thread while start() still returned
         the URL as if live.
         """
-        if self.running:
+        with self._lifecycle_lock:
+            if self.running:
+                return self.url
+            if self._closed:
+                self._httpd = self._bind()
+                self.port = self._httpd.server_address[1]
+                self._closed = False
+            self._thread = Thread(
+                target=self._httpd.serve_forever,
+                kwargs={"poll_interval": 0.25}, daemon=True)
+            self._thread.start()
             return self.url
-        if self._closed:
-            self._httpd = self._bind()
-            self.port = self._httpd.server_address[1]
-            self._closed = False
-        self._thread = Thread(target=self._httpd.serve_forever,
-                              kwargs={"poll_interval": 0.25},
-                              daemon=True)
-        self._thread.start()
-        return self.url
 
     def stop(self) -> None:
         """Stop serving; safe to call when never started, twice."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._thread is not None:
-            self._httpd.shutdown()
-            self._thread = None
-        self._httpd.server_close()
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._thread is not None:
+                self._httpd.shutdown()
+                self._thread = None
+            self._httpd.server_close()

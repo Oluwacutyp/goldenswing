@@ -990,7 +990,7 @@ def _remove_supervisor_pid_file(pid_file: Path,
             # no run_id still reads as stale and is removed).
             try:
                 plain = json.loads(content)
-            except ValueError:
+            except (ValueError, RecursionError):
                 plain = None
             if isinstance(plain, dict) and "run_id" in plain:
                 return
@@ -1014,13 +1014,26 @@ def _remove_supervisor_pid_file(pid_file: Path,
               "may survive", flush=True)
 
 
+def _sanitize_one_line(text, cap: int = 2000) -> str:
+    """One printable line: ANSI escapes and Cf format chars
+    (bidi/zero-width) stripped so marker/heartbeat/cmdline
+    text cannot forge supervisor lines visually or literally."""
+    line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(text))
+    line = re.sub(r"\x1b.", "", line)
+    line = "".join(
+        ch if unicodedata.category(ch) != "Cf"
+        and (ord(ch) >= 32 or ch in "\t") and ord(ch) != 127
+        else " " for ch in line)
+    line = " ".join(line.splitlines())[:cap]
+    return line.replace("\r", " ").replace("\n", " ")
+
+
 def _append_supervisor_log(journal_dir: Path, text: str) -> None:
     """One line in mt5_SUPERVISOR.log (the restart history).
     Best-effort, never raises."""
     with contextlib.suppress(OSError, TypeError, ValueError):
         stamp = datetime.now(timezone.utc).isoformat()
-        line = " ".join(str(text).splitlines())[:2000]
-        line = line.replace("\r", " ").replace("\n", " ")
+        line = _sanitize_one_line(text)
         with _open_append_regular(
                 Path(journal_dir) / "mt5_SUPERVISOR.log") as fh:
             fh.write(f"{stamp} {line}\n")
@@ -1093,7 +1106,11 @@ def _loads_no_dup(text):
     """json.loads refusing duplicate keys at any level: a
     duplicated "pid" read last-wins manufactured identity
     evidence from an ambiguous record (a unicode-escaped
-    respelling is the same key).  Raises ValueError."""
+    respelling is the same key).  Raises ValueError.  A
+    huge-digit number becomes an inf sentinel so row-level
+    pid/field checks drop exactly that field/row instead of
+    int()'s digit cap poisoning the whole table; deep nesting
+    is ValueError, never a RecursionError out of the loop."""
     def hook(pairs):
         obj = {}
         for key, value in pairs:
@@ -1101,7 +1118,17 @@ def _loads_no_dup(text):
                 raise ValueError(f"duplicate key {key!r}")
             obj[key] = value
         return obj
-    return json.loads(text, object_pairs_hook=hook)
+
+    def bounded_int(token):
+        if len(token.lstrip("-")) > 18:
+            return math.inf
+        return int(token)
+
+    try:
+        return json.loads(text, object_pairs_hook=hook,
+                          parse_int=bounded_int)
+    except RecursionError as exc:
+        raise ValueError("json nested too deep") from exc
 
 
 def _read_process_heartbeat(journal_dir: Path) -> dict | None:
@@ -1177,7 +1204,7 @@ def _read_heartbeat_phase(journal_dir: Path, expected_pid=None,
         return None
     if any(c in phase for c in "\r\n\x00"):
         return None
-    return phase.strip()[:200]
+    return _sanitize_one_line(phase.strip(), 200) or None
 
 
 def _read_fresh_marker(journal_dir: Path, name: str,
@@ -1224,9 +1251,13 @@ def _marker_pid_binding_ok(text: str, expected_pid) -> bool:
     # Case/spacing spellings (PID=999, pid = 999) and junk
     # values (pid=999x, pid=-1) are bindings too: ignoring one
     # honored a twin's marker as this child's deliberate stop.
+    # NFKC folds fullwidth pid/equals/digits respellings; a
+    # colon binding (pid:999) is a binding too.  Ignoring any
+    # of them honored a twin's marker as this child's stop.
+    normalized = unicodedata.normalize("NFKC", text or "")
     bindings = re.findall(
-        r"(?<![A-Za-z0-9_])pid\s*=\s*([^\s]+)",
-        text or "", flags=re.IGNORECASE)
+        r"(?<![A-Za-z0-9_])pid\s*[:=]\s*([^\s]+)",
+        normalized, flags=re.IGNORECASE)
     if not bindings:
         return True
     if isinstance(expected_pid, bool) \
@@ -1249,7 +1280,8 @@ def _deliberate_stop_reason(journal_dir: Path,
             and _marker_pid_binding_ok(stopped, expected_pid):
         # An EMPTY stopped marker is a torn/planted file, not a
         # clean-stop record — never deliberate on its own.
-        return f"clean stop (mt5_STOPPED): {stopped.strip()}"
+        return ("clean stop (mt5_STOPPED): "
+                f"{_sanitize_one_line(stopped.strip(), 500)}")
     death = _read_fresh_marker(journal_dir, "mt5_DEATH", child_start)
     if death is not None \
             and _marker_pid_binding_ok(death, expected_pid):
@@ -1263,7 +1295,8 @@ def _deliberate_stop_reason(journal_dir: Path,
         message = parts[2] if len(parts) > 2 else ""
         if exc_type == "KeyboardInterrupt" \
                 or "kill switch present" in message.lower():
-            return f"deliberate stop (mt5_DEATH): {first}"
+            return ("deliberate stop (mt5_DEATH): "
+                    f"{_sanitize_one_line(first, 500)}")
     return None
 
 
@@ -1405,14 +1438,17 @@ _PS_LIST = [
     "powershell", "-NoProfile", "-NonInteractive", "-Command",
     ("Get-CimInstance Win32_Process -Filter "
      "\"Name LIKE 'python%.exe' OR Name='py.exe' "
-     "OR Name='pyw.exe'\" | "
+     "OR Name='pyw.exe' OR Name='py_d.exe' "
+     "OR Name='pyw_d.exe'\" | "
      "Select-Object ProcessId, CreationDate, CommandLine, "
      "SessionId, ParentProcessId | "
      "ConvertTo-Json -Compress"),
 ]
 _WMIC_LIST = [
     "wmic", "process", "where",
-    "name like 'python%.exe' or name='py.exe' or name='pyw.exe'",
+    ("name like 'python%.exe' or name='py.exe' "
+     "or name='pyw.exe' or name='py_d.exe' "
+     "or name='pyw_d.exe'"),
     "get", ("ProcessId,CreationDate,CommandLine,SessionId,"
            "ParentProcessId"), "/FORMAT:CSV",
 ]
@@ -1534,7 +1570,9 @@ def _first_line(text: str) -> str:
     present (that IS the refusal reason — 'Reason: Access is
     denied.'), else the first non-empty line."""
     first = ""
-    for line in (text or "").splitlines():
+    if not isinstance(text, str):
+        return ""
+    for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -1551,7 +1589,9 @@ def _is_access_denied(attempt: _KillAttempt) -> bool:
     privileged kill."""
     if attempt.method == "WMI terminate" and attempt.returncode in (2, 3):
         return True
-    return "access is denied" in (attempt.stderr or "").lower()
+    stderr = attempt.stderr
+    return isinstance(stderr, str) \
+        and "access is denied" in stderr.lower()
 
 
 def _run_kill_command(run, template, pid):
@@ -1564,20 +1604,22 @@ def _run_kill_command(run, template, pid):
         # Never interpolate an unvalidated pid into a kill /
         # PowerShell template (injection via a junk pid).
         return None, "", "", "junk pid — kill command not run"
-    argv = [a.replace("{pid}", str(pid)) for a in template]
     try:
+        argv = [a.replace("{pid}", str(pid)) for a in template]
         res = run(argv)
+        rc = getattr(res, "returncode", 1)
+        if isinstance(rc, bool) or not isinstance(rc, int):
+            rc = 1  # junk code is a failure, never rc=0 success
+        def _text(value):
+            if isinstance(value, bytes):
+                return value.decode("utf-8", errors="replace")
+            return value if isinstance(value, str) else ""
+        return (rc, _text(getattr(res, "stdout", "")),
+                _text(getattr(res, "stderr", "")), "")
     except Exception as exc:  # noqa: BLE001 - record, never raise
+        # A result whose properties raise is a command that
+        # never verifiably ran, never a clear crash.
         return None, "", "", str(exc) or repr(exc)
-    rc = getattr(res, "returncode", 1)
-    if isinstance(rc, bool) or not isinstance(rc, int):
-        rc = 1  # junk code is a failure, never rc=0 success
-    def _text(value):
-        if isinstance(value, bytes):
-            return value.decode("utf-8", errors="replace")
-        return value if isinstance(value, str) else ""
-    return (rc, _text(getattr(res, "stdout", "")),
-            _text(getattr(res, "stderr", "")), "")
 
 
 def _terminate_process_privileged(pid: int) -> tuple[bool, str]:
@@ -1672,11 +1714,12 @@ def _describe_process_owner(pid, run) -> str:
         return ""
     try:
         res = run([a.replace("{pid}", str(pid)) for a in _PS_OWNER])
+        rc = getattr(res, "returncode", 1)
+        raw = getattr(res, "stdout", "")
     except Exception:  # noqa: BLE001 - unknown owner, never raise
         return ""
-    if getattr(res, "returncode", 1) != 0:
+    if type(rc) is not int or rc != 0:
         return ""
-    raw = getattr(res, "stdout", "")
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", errors="replace")
     text = raw.strip() if isinstance(raw, str) else ""
@@ -1964,6 +2007,20 @@ def _fill_row(primary: _ProcRow, secondary: _ProcRow) -> _ProcRow:
         # cmdline with the other's CreationDate into a killable
         # identity.  Primary stands alone.
         return primary
+    if p_cmd.strip() and s_cmd.strip() \
+            and primary.created is not None \
+            and secondary.created is not None \
+            and not _same_start_time(primary.created,
+                                     secondary.created):
+        # Same cmdline, sources disagree on when this pid was
+        # born by more than precision skew: two incarnations
+        # of a reused pid.  Keeping either date dates the
+        # other incarnation into a killable identity — the
+        # merged row is dateless and unidentified.
+        return _ProcRow(pid=primary.pid,
+                        command_line=p_cmd or s_cmd,
+                        created=None, session_id=None,
+                        parent_pid=None)
     if not p_cmd.strip() and s_cmd.strip():
         # Cmdline comes from secondary: its date/session/parent
         # are that incarnation's; primary's fields may belong to
@@ -1971,21 +2028,24 @@ def _fill_row(primary: _ProcRow, secondary: _ProcRow) -> _ProcRow:
         return _ProcRow(
             pid=primary.pid, command_line=s_cmd,
             created=secondary.created,
-            session_id=secondary.session_id
-            if secondary.session_id is not None
-            else primary.session_id,
-            parent_pid=secondary.parent_pid
-            if secondary.parent_pid is not None
-            else primary.parent_pid)
+            session_id=secondary.session_id,
+            parent_pid=secondary.parent_pid)
+    def _agree(a, b):
+        # A field both sources carry but disagree on is
+        # unknown, never whichever source came first.
+        if a is not None and b is not None and a != b:
+            return None
+        return a if a is not None else b
+
     return _ProcRow(
         pid=primary.pid,
         command_line=p_cmd,
         created=primary.created if primary.created is not None
         else secondary.created,
-        session_id=primary.session_id
-        if primary.session_id is not None else secondary.session_id,
-        parent_pid=primary.parent_pid
-        if primary.parent_pid is not None else secondary.parent_pid)
+        session_id=_agree(primary.session_id,
+                          secondary.session_id),
+        parent_pid=_agree(primary.parent_pid,
+                          secondary.parent_pid))
 
 
 def _merge_proc_rows(primary, secondary):
@@ -2015,13 +2075,14 @@ def _list_wmic_processes(run):
     try:
         res = run(_WMIC_LIST)
         procs = _parse_wmic_csv_rows(getattr(res, "stdout", "") or "")
-        if getattr(res, "returncode", 1) == 0:
+        rc = getattr(res, "returncode", 1)
+        if type(rc) is int and rc == 0:
             return procs, ""
         if procs:
             # Rows AND a failure: partial table, named degraded —
             # the rows count, the absence of a row proves nothing.
             return procs, ("wmic enumeration degraded "
-                           f"(rc={getattr(res, 'returncode', 1)})")
+                           f"(rc={rc!r:.40})")
     except Exception as exc:  # noqa: BLE001 - report, never raise
         return [], f"wmic enumeration failed: {exc}"
     # rc!=0 with no rows: wmic answered unavailable (absent/
@@ -2055,11 +2116,13 @@ def _list_python_processes(run=None) -> tuple[list[_ProcRow], str]:
         rows = cim
         # rc!=0 WITH rows: degraded/partial.  rc!=0 with no
         # rows: answered unavailable, like wmic — single-source
-        # table, not partial.
-        if getattr(res, "returncode", 1) != 0 and cim:
+        # table, not partial.  A bool/float rc (False == 0) is
+        # not a success code.
+        rc = getattr(res, "returncode", 1)
+        if not (type(rc) is int and rc == 0) and cim:
             errors.append(
                 "powershell enumeration degraded "
-                f"(rc={getattr(res, 'returncode', 1)})")
+                f"(rc={rc!r:.40})")
     except Exception as exc:  # noqa: BLE001 - fall through to wmic
         errors.append(f"powershell enumeration failed: {exc}")
     wmic_rows, wmic_err = _list_wmic_processes(run)
@@ -2147,6 +2210,14 @@ def _verify_row_identity_rows(pid, run, expected=None):
             return "gone", rows  # different fate: different start
         if not _same_start_time(expected.created, row.created):
             return "gone", rows  # pid reused by a different start
+        if expected.session_id is not None \
+                and row.session_id is not None \
+                and expected.session_id != row.session_id:
+            return "gone", rows  # reused in another session
+        if expected.parent_pid is not None \
+                and row.parent_pid is not None \
+                and expected.parent_pid != row.parent_pid:
+            return "gone", rows  # reused under another parent
         return "match", rows
     # Pid unseen: on a partial/degraded table that proves
     # nothing — 'unknown', never 'gone'.
@@ -2183,11 +2254,17 @@ def _pid_still_present(pid, run, expected=None) -> bool:
                 or row.created is None:
             return True  # empty/dateless: unknown counts present
         # Pid reused (foreign copy / different fate / different
-        # start): original proven gone.
-        return bool(_row_identified(row)
-                    and _row_fate(row) == _row_fate(expected)
-                    and _same_start_time(expected.created,
-                                         row.created))
+        # start / session / parent): original proven gone.
+        return bool(
+            _row_identified(row)
+            and _row_fate(row) == _row_fate(expected)
+            and _same_start_time(expected.created, row.created)
+            and (expected.session_id is None
+                 or row.session_id is None
+                 or expected.session_id == row.session_id)
+            and (expected.parent_pid is None
+                 or row.parent_pid is None
+                 or expected.parent_pid == row.parent_pid))
     # Unseen on a partial/degraded table is unknown, not dead.
     return bool(err)
 
@@ -2343,6 +2420,10 @@ def _terminate_pid_escalated(pid, run, expected=None,
             return blocked
         try:
             killed, detail = privileged_kill(pid)
+            # A truthy string ("false") is not a kill report.
+            killed = killed is True
+            if not isinstance(detail, str):
+                detail = str(detail)
         except Exception as exc:  # noqa: BLE001 - record, never raise
             killed, detail = False, str(exc) or repr(exc)
         if killed:
@@ -2435,8 +2516,9 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
     if _basename(tokens[0]) == _ENGINE_SCRIPT:
         return tokens[0], 0
     exe = _basename(tokens[0])
-    if not re.fullmatch(r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?)?(?:\.exe)?",
-                        exe):
+    if not re.fullmatch(
+            r"(?:pythonw?|pyw?)"
+            r"(?:\d+(?:\.\d+)?(?:t|_d)?|_d)?(?:\.exe)?", exe):
         return None
     i = 1
     while i < len(tokens):
@@ -2446,7 +2528,9 @@ def _executed_script(cmdline) -> tuple[str, int] | None:
             break
         if not token.startswith("-") or token == "-":
             break
-        if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
+        if exe in ("py", "py.exe", "pyw", "pyw.exe", "py_d",
+                   "py_d.exe", "pyw_d", "pyw_d.exe") \
+                and re.fullmatch(
                 r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
                 token):
             # py launcher version selector: py -3 / -3.12 /
@@ -2515,7 +2599,8 @@ def _canonical_script_path(value) -> str:
                 break
     # Admin-share spelling of a local drive (\\localhost\C$\gs)
     # is this checkout, not a foreign copy.
-    m = re.match(r"^//(?:localhost|127\.0\.0\.1)/([A-Za-z])\$"
+    m = re.match(r"^//(?:localhost|127\.0\.0\.1|127\.1|"
+                 r"0\.0\.0\.0|\[::1\])/([A-Za-z])\$"
                  r"(/.*)?$", text, flags=re.IGNORECASE)
     if m:
         text = m.group(1) + ":" + (m.group(2) or "")
@@ -2559,7 +2644,10 @@ def _canonical_script_path(value) -> str:
         joined = "//" + joined
     elif text.startswith("/"):
         joined = "/" + joined
-    return joined.casefold()
+    # lower(), never casefold(): NTFS upcases ß to ß, not SS,
+    # so casefold equated a foreign straße checkout with an
+    # own STRASSE one (a kill target).
+    return joined.lower()
 
 
 def _windows_resolved_path(value) -> str | None:
@@ -2804,7 +2892,7 @@ def _snapshot_process_table(journal_dir: Path, journal_file: Path,
     def _hb_field(key):
         value = child_hb.get(key) if child_hb else None
         text = value if isinstance(value, str) else repr(value)
-        return " ".join(text.splitlines())[:120]
+        return _sanitize_one_line(text, 120)
 
     if child_hb is not None and (child_pid is None or hb_pid_matches):
         _emit(f"  snapshot: child last heartbeat: phase "
@@ -3616,8 +3704,11 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
         except Exception:  # noqa: BLE001 - junk clock, named below
             return None
         if isinstance(value, bool) \
-                or not isinstance(value, (int, float)) \
-                or not math.isfinite(value):
+                or not isinstance(value, (int, float)):
+            return None
+        # Bound BEFORE isfinite/float: a huge int clock raised
+        # OverflowError and killed the supervisor loop.
+        if not -1e11 < value < 1e11 or not math.isfinite(value):
             return None
         return float(value)
 
@@ -3639,7 +3730,7 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
         _spawn_takes_log = "log_path" in _params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD
             for p in _params.values())
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001 - junk spawn callable
         _spawn_takes_log = True
     if alert_fn is None:
         alert_fn = _send_supervisor_alert
@@ -3748,8 +3839,12 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
                     return 130
                 backoff = min(backoff * 2, 60.0)
                 continue
-            if proc is None or not callable(
-                    getattr(proc, "poll", None)):
+            try:
+                _poll = getattr(proc, "poll", None) \
+                    if proc is not None else None
+            except Exception:  # noqa: BLE001 - junk handle
+                _poll = None
+            if proc is None or not callable(_poll):
                 # A spawn that returned no process handle is a
                 # spawn failure, not a supervisor crash on
                 # proc.poll() with the engine never started.
@@ -3796,7 +3891,10 @@ def _supervise(argv, *, spawn=None, sleep_fn=None,
             # A child handle claiming our own pid (or a junk
             # pid) proves nothing: its heartbeat phase and any
             # pid-bound marker are another process's evidence.
-            _child_pid = getattr(proc, "pid", None)
+            try:
+                _child_pid = getattr(proc, "pid", None)
+            except Exception:  # noqa: BLE001 - junk handle
+                _child_pid = -1
             if _child_pid is not None and (
                     isinstance(_child_pid, bool)
                     or not isinstance(_child_pid, int)

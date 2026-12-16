@@ -8780,6 +8780,8 @@ class MT5Runner:
         block has accumulated. Never raises into the tick
         loop; a failed evaluation leaves the previous verdict
         (blocked until an honest PASS) untouched."""
+        _fresh_armed_here = False
+        _fresh_thread_started = False
         try:
             if not getattr(
                     self.cfg, "forecast_fresh_gate_enabled", True):
@@ -8815,6 +8817,7 @@ class MT5Runner:
             if st.get("fresh_gate_failed_trigger") == trigger:
                 return
             self._fresh_gate_running = True
+            _fresh_armed_here = True
             frames_copy = dict(frames)
 
             def _run() -> None:
@@ -8832,8 +8835,15 @@ class MT5Runner:
             threading.Thread(
                 target=_run, name="forecast-fresh-gate",
                 daemon=True).start()
+            _fresh_thread_started = True
         except Exception as exc:  # noqa: BLE001
-            self._fresh_gate_running = False
+            # win6b: clear only a flag THIS call armed without a
+            # thread owning it.  The blanket clear also fired
+            # when journaling a previous result failed while a
+            # worker was still evaluating — a second worker then
+            # spawned and the two results raced.
+            if _fresh_armed_here and not _fresh_thread_started:
+                self._fresh_gate_running = False
             self._swallow_note(
                 'forecast_fresh_gate_cycle',
                 'forecast fresh gate cycle (verdict stays '
@@ -27148,8 +27158,16 @@ class MT5Runner:
             self._confirm_tokens[token] = {
                 "action": action, "arg": arg}
             while len(self._confirm_tokens) > 64:
-                self._confirm_tokens.pop(
-                    next(iter(self._confirm_tokens)))
+                # win6b: never evict a token whose action is
+                # executing — eviction re-armed duplicate staging
+                # of the same trim/cancel mid-flight.
+                evictable = [k for k, v
+                             in self._confirm_tokens.items()
+                             if not (isinstance(v, dict)
+                                     and v.get("_executing"))]
+                if not evictable:
+                    break
+                self._confirm_tokens.pop(evictable[0])
         return token
 
     def confirm_pending(self, token: str,
@@ -27167,15 +27185,33 @@ class MT5Runner:
             return False, ("confirmation expired — nothing acted. "
                            "Send the command again.")
         with _runner_lock(self, "_token_lock"):
-            staged = self._confirm_tokens.pop(token, None)
-        if staged is None:
-            return False, ("confirmation expired — nothing acted. "
-                           "Send the command again.")
-        if not isinstance(staged, dict) \
-                or not isinstance(staged.get("action"), str):
-            return False, ("unknown staged action — not acted. "
-                           "Send the command again.")
+            staged = self._confirm_tokens.get(token)
+            if staged is None:
+                return False, ("confirmation expired — nothing "
+                               "acted. Send the command again.")
+            if not isinstance(staged, dict) \
+                    or not isinstance(staged.get("action"), str):
+                self._confirm_tokens.pop(token, None)
+                return False, ("unknown staged action — not "
+                               "acted. Send the command again.")
+            if staged.get("_executing"):
+                return False, ("already running — duplicate "
+                               "confirm ignored, nothing acted "
+                               "twice.")
+            # win6b: the token stays outstanding (marked
+            # executing) until the action finishes.  Popping it
+            # first let a duplicate staging tap mid-trim mint a
+            # second token and trim a second layer.
+            staged["_executing"] = True
         action, arg = staged["action"], staged.get("arg")
+        try:
+            return self._execute_staged(action, arg)
+        finally:
+            with _runner_lock(self, "_token_lock"):
+                if self._confirm_tokens.get(token) is staged:
+                    self._confirm_tokens.pop(token, None)
+
+    def _execute_staged(self, action, arg) -> tuple[bool, str]:
         try:
             if action == "pause":
                 ok, text = True, self.pause_engine()
@@ -27206,9 +27242,18 @@ class MT5Runner:
         if not isinstance(token, str) or not token:
             return "nothing to cancel (confirmation already expired)"
         with _runner_lock(self, "_token_lock"):
-            staged = self._confirm_tokens.pop(token, None)
-        if staged is None:
-            return "nothing to cancel (confirmation already expired)"
+            staged = self._confirm_tokens.get(token)
+            if staged is None:
+                return ("nothing to cancel (confirmation "
+                        "already expired)")
+            if isinstance(staged, dict) \
+                    and staged.get("_executing"):
+                # win6b: cancelling mid-execution popped the
+                # token and reported "nothing changed" while
+                # the trim/cancel ran anyway.
+                return ("already running — too late to cancel; "
+                        "the action is executing")
+            self._confirm_tokens.pop(token, None)
         return "cancelled — nothing changed"
 
     # ------------------------------------------------- safety wiring
@@ -38500,7 +38545,10 @@ class MT5Runner:
         # silently drop it behind 8 slow reads.  It bypasses the
         # worker cap (the RW writer lock still serialises it;
         # duplicate staging reuses one confirm token).
-        _critical = command.split()[0] in ("/pause",)
+        # win6b: /trim and /cancel_pending are the other
+        # risk-reducing controls; they were still dropped busy.
+        _critical = command.split()[0] in (
+            "/pause", "/trim", "/cancel_pending")
         _sem_held = sem.acquire(blocking=False) if not _critical \
             else False
         if not _critical and not _sem_held:

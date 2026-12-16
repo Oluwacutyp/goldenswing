@@ -4019,9 +4019,10 @@ def start_backtest_job(ctx: CommandContext, *, days: int,
     job.thread = thread
     try:
         thread.start()
-    except Exception:
+    except BaseException:
         # A thread that never starts must not wedge /backtest
-        # as "already running" for the process life.
+        # as "already running" for the process life (win6b:
+        # BaseException included).
         with _BACKTEST_LOCK:
             if _BACKTEST_JOBS.get("global") is job:
                 _BACKTEST_JOBS.pop("global", None)

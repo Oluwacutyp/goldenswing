@@ -70,6 +70,18 @@ def _path_or_none(value):
     return None
 
 
+def _under_symlinked_ancestor(path) -> bool:
+    """True when any ancestor of the absolute path is a
+    symlink: reading/writing through it touches the link
+    target's files exactly like a symlinked final component."""
+    try:
+        absolute = Path(path) if Path(path).is_absolute() \
+            else Path.cwd() / Path(path)
+        return any(a.is_symlink() for a in absolute.parents)
+    except (OSError, TypeError, ValueError):
+        return True
+
+
 def _read_regular_capped(path, cap: int = 65536) -> str | None:
     """A regular file's text, capped: None when missing, a
     symlink/FIFO/device/dir (read_text on a FIFO blocks the
@@ -78,6 +90,10 @@ def _read_regular_capped(path, cap: int = 65536) -> str | None:
     import stat as _stat
 
     try:
+        if type(cap) is not int or not 0 < cap <= 10_000_000:
+            return None
+        if _under_symlinked_ancestor(path):
+            return None
         if not _stat.S_ISREG(os.lstat(path).st_mode):
             return None
         fd = os.open(path, os.O_RDONLY
@@ -103,6 +119,8 @@ def _append_regular(path, text: str) -> bool:
     import stat as _stat
 
     try:
+        if _under_symlinked_ancestor(path):
+            return False
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
@@ -113,7 +131,11 @@ def _append_regular(path, text: str) -> bool:
                      | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0), 0o644)
         try:
-            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not _stat.S_ISREG(info.st_mode) \
+                    or info.st_nlink > 1:
+                # A hardlinked outbox is its victim's other
+                # name: appending writes through into it.
                 return False
             os.write(fd, text.encode("utf-8", "replace"))
         finally:
@@ -129,18 +151,26 @@ def _write_regular(path, text: str) -> bool:
     import stat as _stat
 
     try:
+        if _under_symlinked_ancestor(path):
+            return False
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
             mode = None
         if mode is not None and not _stat.S_ISREG(mode):
             return False
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        # No O_TRUNC at open: a hardlinked marker is its
+        # victim's other name, and truncating first destroyed
+        # the victim before any check could run.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT
                      | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_NONBLOCK", 0), 0o644)
         try:
-            if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not _stat.S_ISREG(info.st_mode) \
+                    or info.st_nlink > 1:
                 return False
+            os.ftruncate(fd, 0)
             os.write(fd, text.encode("utf-8", "replace"))
         finally:
             os.close(fd)
@@ -306,7 +336,7 @@ class FeedWatchdog:
         tmp+replace so the external watcher never reads a torn
         stamp and reads the loop as unknown."""
         p = _creatable(_path_or_none(self.cfg.heartbeat_path))
-        if p is None:
+        if p is None or _under_symlinked_ancestor(p):
             return
         tmp = None
         try:
@@ -378,7 +408,8 @@ class FeedWatchdog:
             return
         marker = _creatable(Path(str(outbox) + ".armed"))
         try:
-            if marker is not None:
+            if marker is not None \
+                    and not _under_symlinked_ancestor(marker):
                 marker.unlink(missing_ok=True)
         except OSError:
             pass  # a stuck marker reads as unclean death, loud

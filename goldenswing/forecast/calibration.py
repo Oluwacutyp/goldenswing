@@ -41,15 +41,20 @@ from, and the raw material F3 scores the outlook against.
 """
 from __future__ import annotations
 
-import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from ..state_io import atomic_write_json, quarantine
+from ..state_io import (
+    atomic_write_json,
+    loads_state_json,
+    quarantine,
+    read_state_text,
+)
 from ._guard import (
     count,
     fin,
@@ -724,10 +729,17 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
     field by field: a string ``pending`` or ``resolved_total``
     used to crash the resolution cycle far from the load."""
     state = fresh_state()
-    if not path.exists():
+    # lexists + strict seam (win6c): dangling symlink read as
+    # fresh-unquarantined, FIFO blocked, duplicate keys and
+    # 1e999 poisoned field validation downstream.
+    if not os.path.lexists(path):
         return state, False
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+        # Non-finite field values degrade to absent for the
+        # field-by-field validation below (pinned semantics);
+        # duplicate keys/deep nesting still quarantine.
+        loaded = loads_state_json(
+            read_state_text(path), nonfinite_as_none=True)
         if not isinstance(loaded, dict):
             raise TypeError("state is not an object")
     except Exception:

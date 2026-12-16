@@ -173,21 +173,23 @@ def _loads_no_dup(text):
     def reject_constant(token):
         raise ValueError(token)
 
-    def bounded_float(token):
-        value = float(token)
-        if not math.isfinite(value):
-            raise ValueError(token)
-        return value
-
     def bounded_int(token):
+        # A huge-digit field is a junk FIELD, not a junk table:
+        # an inf sentinel lets the row-level pid/field checks
+        # drop exactly that row instead of poisoning the whole
+        # scan into UNKNOWN (or crashing on int()'s digit cap).
         if len(token.lstrip("-")) > 18:
-            raise ValueError(token)
+            return math.inf
         return int(token)
 
-    return json.loads(text, object_pairs_hook=hook,
-                      parse_constant=reject_constant,
-                      parse_float=bounded_float,
-                      parse_int=bounded_int)
+    try:
+        return json.loads(text, object_pairs_hook=hook,
+                          parse_constant=reject_constant,
+                          parse_int=bounded_int)
+    except RecursionError as exc:
+        # Deeply nested junk within the size cap recursed the
+        # JSON scanner out of the tick.
+        raise ValueError("json nested too deep") from exc
 
 
 def gs_pid_record(journal_dir: Path) -> dict | None:
@@ -227,7 +229,7 @@ def _norm(cmdline: str) -> str:
 
 
 _PYTHON_EXE = re.compile(
-    r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?)?(?:\.exe)?")
+    r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?(?:t|_d)?|_d)?(?:\.exe)?")
 
 
 def _base(token: str) -> str:
@@ -257,7 +259,8 @@ def _interp_script_index(tokens) -> int | None:
             return i + 1 if i + 1 < len(tokens) else None
         if not token.startswith("-") or token == "-":
             return i
-        if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
+        if exe in ("py", "py.exe", "pyw", "pyw.exe",
+                "py_d", "py_d.exe", "pyw_d", "pyw_d.exe") and re.fullmatch(
                 r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
                 token):
             i += 1
@@ -371,7 +374,8 @@ def _canon_path(value) -> str:
                 break
     # Admin-share spelling of a local drive (\\localhost\C$\gs,
     # \\127.0.0.1\C$\gs) is this checkout, not a foreign copy.
-    m = re.match(r"^//(?:localhost|127\.0\.0\.1)/([a-z])\$"
+    m = re.match(r"^//(?:localhost|127\.0\.0\.1|127\.1|"
+                 r"0\.0\.0\.0|\[::1\])/([a-z])\$"
                  r"(/.*)?$", text)
     if m:
         text = m.group(1) + ":" + (m.group(2) or "")
@@ -452,7 +456,8 @@ def is_devon_cmdline(cmdline: str) -> bool:
             break
         if not token.startswith("-") or token == "-":
             break
-        if exe in ("py", "py.exe", "pyw", "pyw.exe") and re.fullmatch(
+        if exe in ("py", "py.exe", "pyw", "pyw.exe",
+                "py_d", "py_d.exe", "pyw_d", "pyw_d.exe") and re.fullmatch(
                 r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
                 token):
             i += 1
@@ -471,7 +476,8 @@ def is_devon_cmdline(cmdline: str) -> bool:
                 rest = cluster[j + 1:]
                 module = rest or (tokens[i + 1]
                                   if i + 1 < len(tokens) else "")
-                return module.lower() == "nomorals"
+                return module.lower() in (
+                    "nomorals", "nomorals.__main__")
             if ch == "c":
                 return False
             if ch in "XW":
@@ -649,6 +655,7 @@ def _clean_procs(procs) -> list[dict] | None:
     if type(procs) is not list:
         return None
     clean = []
+    seen: dict[int, dict] = {}
     for row in procs:
         if type(row) is not dict:
             continue
@@ -656,10 +663,20 @@ def _clean_procs(procs) -> list[dict] | None:
         if not _valid_pid(pid):
             continue
         cmdline = row.get("cmdline")
-        clean.append({
+        entry = {
             "pid": pid,
             "cmdline": cmdline if type(cmdline) is str else "",
-            "created": row.get("created")})
+            "created": row.get("created")}
+        prior = seen.get(pid)
+        if prior is None:
+            seen[pid] = entry
+            clean.append(entry)
+        elif prior["cmdline"] != entry["cmdline"]:
+            # Two rows, one pid, different identities: unknown,
+            # never alive evidence from whichever came first
+            # (and never double-counted in the verdict).
+            prior["cmdline"] = ""
+            prior["created"] = None
     return clean
 
 
@@ -756,6 +773,23 @@ def devon_running(runner=lib.run_ps,
 LOCK_STALE_S = 120.0
 
 
+def _safe_tick_name(name) -> str:
+    """Lock/state filename stem for a system name.  Plain names
+    keep their historical stem; a name whose sanitized form
+    loses information (punctuation folded, truncation) carries
+    a hash of the full name, so two systems never share one
+    tick lock or crash-loop record."""
+    import hashlib
+
+    raw = str(name)
+    safe = re.sub(r"[^a-z0-9_-]+", "_", raw.lower()) or "tick"
+    if safe == raw.lower() and len(safe) <= 64:
+        return safe
+    digest = hashlib.sha256(raw.encode("utf-8", "replace")) \
+        .hexdigest()[:8]
+    return f"{safe[:55]}_{digest}"
+
+
 @contextlib.contextmanager
 def tick_lock(journal_dir: Path, name: str):
     """Single-instance lock per system.  Yields True when held
@@ -766,8 +800,7 @@ def tick_lock(journal_dir: Path, name: str):
     started anything again.  Release deletes only OUR lock
     (token-checked): a lock broken as stale and recreated by
     another tick must survive our exit."""
-    safe = (re.sub(r"[^a-z0-9_-]+", "_", str(name).lower())
-            or "tick")[:64]
+    safe = _safe_tick_name(name)
     try:
         if type(journal_dir) is not str and type(journal_dir) \
                 not in (Path, PosixPath, WindowsPath):
@@ -812,7 +845,8 @@ def tick_lock(journal_dir: Path, name: str):
                 # read as "locked" until stale, then left a
                 # trash dir behind.  Break it by rename now.
                 trash = journal_dir / (
-                    f"autostart_{safe}.{os.getpid()}.dirlock")
+                    f"autostart_{safe}.{os.getpid()}."
+                    f"{time.time_ns()}.dirlock")
                 try:
                     os.rename(lock, trash)
                 except OSError:
@@ -836,7 +870,8 @@ def tick_lock(journal_dir: Path, name: str):
             # fresh, it was a competitor's new lock — restore it
             # and lose.
             trash = journal_dir / (
-                f"autostart_{safe}.{os.getpid()}.stale")
+                f"autostart_{safe}.{os.getpid()}."
+                f"{time.time_ns()}.stale")
             try:
                 os.rename(lock, trash)
             except OSError:
@@ -895,7 +930,7 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
     extra = len(recent) - CRASH_FREE_STARTS
     if extra <= 0:
         return 0.0
-    wait = min(5 * 60 * (2 ** (extra - 1)), 60 * 60)
+    wait = min(5 * 60 * (2 ** min(extra - 1, 10)), 60 * 60)
     return max(0.0, wait - (now - max(recent)))
 
 
@@ -904,13 +939,13 @@ def _load_starts(state: Path) -> list[float]:
         text = _read_regular_capped(state)
         if text is None:
             return []
-        raw = json.loads(text)
+        raw = _loads_no_dup(text)
         if type(raw) is not list:
             return []
         return sorted(float(t) for t in raw
                       if type(t) in (int, float)
                       and 0 < t < 1e11 and math.isfinite(t))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return []
 
 
@@ -1130,8 +1165,7 @@ def check_and_start(name: str, alive, argv: list[str],
             # filtered by backoff forever: the crash-loop record
             # poisons itself and every tick hammers.
             now = time.time()
-        safe = (re.sub(r"[^a-z0-9_-]+", "_", name.lower())
-                or "tick")[:64]
+        safe = _safe_tick_name(name)
         state = journal_dir / f"autostart_{safe}_starts.json"
         starts = [t for t in _load_starts(state)
                   if t <= now + 300]
@@ -1143,6 +1177,17 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"{len(starts)} recent starts) — not "
                         f"starting this tick")
             return "backoff"
+        if type(argv) not in (list, tuple) or not argv \
+                or not all(type(a) is str and a
+                           and "\x00" not in a for a in argv):
+            # Junk argv is not a start attempt: recording it
+            # consumed crash-loop backoff and masked the real
+            # start behind junk ticks.
+            lib.journal(journal_dir,
+                        f"{name}: spawn FAILED (unreadable "
+                        f"argv {argv!r:.120}) "
+                        f"[evidence: {evidence}]")
+            return "spawn-failed"
         # Record the attempt BEFORE spawning and require the
         # record to persist: if backoff state cannot be written
         # (state path is a non-empty directory, read-only, …)
@@ -1157,13 +1202,6 @@ def check_and_start(name: str, alive, argv: list[str],
                         f"with no crash-loop record) "
                         f"[evidence: {evidence}]")
             return "unknown"
-        if type(argv) not in (list, tuple) or not argv \
-                or not all(type(a) is str and a for a in argv):
-            lib.journal(journal_dir,
-                        f"{name}: spawn FAILED (unreadable "
-                        f"argv {argv!r:.120}) "
-                        f"[evidence: {evidence}]")
-            return "spawn-failed"
         try:
             pid = spawner(list(argv), cwd,
                           journal_dir / "autostart_spawn.log")

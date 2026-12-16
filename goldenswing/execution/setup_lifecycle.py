@@ -54,13 +54,17 @@ trigger handoff; runner flag ``h1_trigger_handoff_enabled``):
 from __future__ import annotations
 
 import copy
-import json
 import math
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from ..state_io import atomic_write_json
+from ..state_io import (
+    atomic_write_json,
+    loads_state_json,
+    read_state_text,
+)
 
 #: Lifecycle stages (the journaled event names).
 STAGE_DETECTED = "candidate_detected"
@@ -495,8 +499,12 @@ class SetupLifecycleStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._setups: dict[str, TrackedSetup] = {}
-        if self.path.exists():
-            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        # lexists + strict seam (win6c): a dangling symlink read
+        # as a fresh empty roster, a FIFO blocked startup, and
+        # duplicate "setups" keys dropped the live roster
+        # last-wins.
+        if os.path.lexists(self.path):
+            raw = loads_state_json(read_state_text(self.path))
             if not isinstance(raw, dict) or not isinstance(
                     raw.get("setups"), list):
                 raise TypeError(

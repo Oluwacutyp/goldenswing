@@ -28,10 +28,12 @@ from pathlib import Path
 
 from ..state_io import (
     atomic_write_json,
+    canonical_lock_key,
     loads_state_json,
     read_state_text,
     replace_with_retry,
     safe_tmp_prefix,
+    validate_state_dir,
     validate_state_path,
 )
 from ..state_io import fsync_dir as _fsync_dir
@@ -183,7 +185,7 @@ _STORE_LOCKS_GUARD = threading.Lock()
 
 
 def _store_lock(directory: Path) -> threading.RLock:
-    key = str(directory.resolve())
+    key = canonical_lock_key(directory)
     with _STORE_LOCKS_GUARD:
         return _STORE_LOCKS.setdefault(key, threading.RLock())
 
@@ -192,15 +194,63 @@ class SnapshotStore:
     """Retains N and N_prev; prunes hot copies only after the safe order."""
 
     def __init__(self, directory: str | Path):
-        self.dir = Path(directory)
+        # ""/"."/"/" named cwd/root: cleanup_orphans then
+        # deleted every *.tmp there (win6c).
+        self.dir = validate_state_dir(
+            directory, what="snapshot store dir")
+        if self.dir.is_symlink():
+            raise ValueError(
+                f"snapshot store dir is a symlink: {self.dir}")
         self.dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.dir / "manifest.json"
         self._lock = _store_lock(self.dir)
 
     # ---------------------------------------------------------- manifest
+    @staticmethod
+    def _validate_manifest(manifest) -> dict:
+        if not isinstance(manifest, dict) \
+                or not isinstance(
+                    manifest.get("snapshots", []), list) \
+                or not isinstance(
+                    manifest.get("cold_ranges", []), list):
+            raise ValueError(  # noqa: TRY004 - corrupt file
+                "snapshot manifest corrupt: not a manifest "
+                "object with list snapshots/cold_ranges")
+        seen_watermarks = set()
+        seen_paths = set()
+        for snap in manifest.get("snapshots", []):
+            if not isinstance(snap, dict) \
+                    or not isinstance(snap.get("path"), str):
+                raise ValueError(  # noqa: TRY004 - corrupt file
+                    "snapshot manifest corrupt: bad snapshot entry")
+            try:
+                _valid_watermark(snap.get("watermark"))
+                validate_state_path(snap["path"],
+                                    what="snapshot path")
+            except ValueError as exc:
+                raise ValueError(
+                    "snapshot manifest corrupt: bad "
+                    "watermark/path") from exc
+            # Duplicate watermark/path entries (win6c): load
+            # took the first, retention kept both, and which
+            # snapshot a watermark meant was spelling order.
+            folded = canonical_lock_key(snap["path"]) \
+                if os.path.isabs(snap["path"]) else \
+                snap["path"].casefold()
+            if snap["watermark"] in seen_watermarks \
+                    or folded in seen_paths:
+                raise ValueError(
+                    "snapshot manifest corrupt: duplicate "
+                    "snapshot entry")
+            seen_watermarks.add(snap["watermark"])
+            seen_paths.add(folded)
+        manifest.setdefault("snapshots", [])
+        manifest.setdefault("cold_ranges", [])
+        return manifest
+
     def read_manifest(self) -> dict:
         with self._lock:
-            if not self.manifest_path.exists():
+            if not os.path.lexists(self.manifest_path):
                 return {"snapshots": [], "cold_ranges": []}
             try:
                 manifest = loads_state_json(
@@ -208,37 +258,15 @@ class SnapshotStore:
             except Exception as exc:
                 raise ValueError(
                     f"snapshot manifest corrupt: {exc}") from exc
-            # Shape-validate (win5c): a list manifest / junk
-            # entries crashed .get/KeyError far from the seam,
-            # and write_snapshot then overwrote retention
-            # history it could not read.
-            if not isinstance(manifest, dict) \
-                    or not isinstance(
-                        manifest.get("snapshots", []), list) \
-                    or not isinstance(
-                        manifest.get("cold_ranges", []), list):
-                raise ValueError(  # noqa: TRY004 - corrupt file, not caller type
-                    "snapshot manifest corrupt: not a manifest "
-                    "object with list snapshots/cold_ranges")
-            for snap in manifest.get("snapshots", []):
-                if not isinstance(snap, dict) \
-                        or not isinstance(snap.get("path"), str):
-                    raise ValueError(  # noqa: TRY004 - corrupt file
-                        "snapshot manifest corrupt: bad snapshot "
-                        "entry")
-                try:
-                    _valid_watermark(snap.get("watermark"))
-                except ValueError as exc:
-                    raise ValueError(
-                        "snapshot manifest corrupt: bad "
-                        "watermark") from exc
-            manifest.setdefault("snapshots", [])
-            manifest.setdefault("cold_ranges", [])
-            return manifest
+            return self._validate_manifest(manifest)
 
     def write_manifest(self, manifest: dict) -> None:
         if not isinstance(manifest, dict):
             raise TypeError("manifest must be a dict")
+        # Shape-validate BEFORE persisting (win6c): a junk
+        # manifest written whole read back as corruption and
+        # retention history was gone either way.
+        manifest = self._validate_manifest(dict(manifest))
         with self._lock:
             # Strict JSON seam (win5c): bare json.dumps wrote
             # NaN tokens strict readers reject.
@@ -259,9 +287,13 @@ class SnapshotStore:
             meta = build_snapshot(pages, watermark, chain_n)
             if not verify_snapshot(meta, pages):
                 raise ValueError("snapshot self-verification failed")
+            # Read the manifest BEFORE overwriting the snapshot
+            # file (win6c): a corrupt manifest raised after the
+            # retained snapshot was already replaced, destroying
+            # the very copy retention existed to keep.
+            manifest = self.read_manifest()
             snap_path = self.dir / f"snapshot-{watermark}.json"
             atomic_write_json(snap_path, meta, sort_keys=True)
-            manifest = self.read_manifest()
             snaps = [s for s in manifest.get("snapshots", [])
                      if s["watermark"] != watermark]
             snaps.append({"watermark": watermark,
@@ -314,7 +346,14 @@ class SnapshotStore:
         the manifest already pointing at cold) + grace/restart cycle
         + reader drainage.  Returns False (refused) if any gate fails.
         """
-        if not (cold_verified and grace_passed and readers_drained):
+        try:
+            _valid_watermark(watermark)
+        except ValueError:
+            return False
+        # Exact True only: "false"/1 truthy strings passed every
+        # gate and fabricated the safe order (win6c).
+        if not (cold_verified is True and grace_passed is True
+                and readers_drained is True):
             return False
         return True  # caller deletes the hot copy; this gate is the guard
 
@@ -327,10 +366,10 @@ class SnapshotStore:
             referenced = set()
             for s in manifest.get("snapshots", []):
                 try:
-                    referenced.add(str(Path(s.get("path")).resolve()))
-                except OSError:
+                    referenced.add(canonical_lock_key(s.get("path")))
+                except (OSError, TypeError, ValueError):
                     pass
-            referenced.add(str(self.manifest_path.resolve()))
+            referenced.add(canonical_lock_key(self.manifest_path))
             removed: list[str] = []
             for suffix in (".tmp", ".part", ".shadow"):
                 for path in self.dir.glob(f"*{suffix}"):
@@ -342,7 +381,10 @@ class SnapshotStore:
                         if not (stat.S_ISREG(mode)
                                 or stat.S_ISLNK(mode)):
                             continue
-                        if str(path.resolve()) in referenced:
+                        # Case-respelled reference (win6c): on a
+                        # case-insensitive filesystem Keep.tmp IS
+                        # the referenced keep.tmp.
+                        if canonical_lock_key(path) in referenced:
                             continue
                         path.unlink(missing_ok=True)
                     except OSError:

@@ -45,9 +45,9 @@ class FakePS:
                 f"{q(r'-Execute')}|{q(r'-Argument')}"
                 f"|wd={q(r'-WorkingDirectory')}"
                 "|actions=1|triggers=3"
-                "|triggertypes=MSFT_TaskBootTrigger:True:::,"
-                "MSFT_TaskLogonTrigger:True:::,"
-                f"MSFT_TaskTimeTrigger:True::PT{lib.WATCHDOG_MINUTES}M:"
+                "|triggertypes=MSFT_TaskBootTrigger:True::::PT1M:,"
+                "MSFT_TaskLogonTrigger:True:::::,"
+                f"MSFT_TaskTimeTrigger:True::PT{lib.WATCHDOG_MINUTES}M:::"
                 f"|rep=PT{lib.WATCHDOG_MINUTES}M"
                 "|repduration=P3650D"
                 "|state=Ready|enabled=True"
@@ -61,6 +61,7 @@ class FakePS:
                 "|runonlyifnetworkavailable=False"
                 "|runonlyifidle=False"
                 "|disallowstartonremoteappsession=False"
+                "|allowhardterminate=True|timestart="
                 "|taskpath=\\|")
             return _res()
         return _res()

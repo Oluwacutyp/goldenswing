@@ -188,6 +188,11 @@ class MT5Forecaster:
     # guarded by the same lock (assign only if not older).
     _train_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False)
+    # win6b: _above crossing state + _last_evaluation had no
+    # lock — concurrent scorings of one crossing both alerted,
+    # and score_and_record could journal the other call's ranks.
+    _alert_lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False)
 
     def _load_bundle(self) -> tuple[dict | None, str]:
         if isinstance(self.bundle_path,
@@ -326,6 +331,11 @@ class MT5Forecaster:
 
     def _decide(self, ranks: ForecastRanks) -> tuple[str | None, str]:
         """Crossing-only alert decision for one scored close."""
+        with self._alert_lock:
+            return self._decide_locked(ranks)
+
+    def _decide_locked(
+            self, ranks: ForecastRanks) -> tuple[str | None, str]:
         # Threshold is a percentile rank or it is nothing: a
         # str threshold crashed the comparison, NaN silenced
         # every alert, -5 alerted on everything, True meant 1.
@@ -354,6 +364,12 @@ class MT5Forecaster:
     def maybe_alert(
         self, frames: dict
     ) -> tuple[str | None, str]:
+        with self._alert_lock:
+            return self._maybe_alert_locked(frames)
+
+    def _maybe_alert_locked(
+        self, frames: dict
+    ) -> tuple[str | None, str]:
         """(alert_text | None, note). ``note`` explains every None.
         Successful scorings update the last evaluation (for /status);
         failures record the last error."""
@@ -370,6 +386,15 @@ class MT5Forecaster:
         return self._decide(ranks)
 
     def score_and_record(
+        self, frames: dict
+    ) -> tuple[str | None, str, dict | None]:
+        # win6b: one scoring at a time — the record below reads
+        # _last_evaluation/_last_error the scoring just wrote; a
+        # concurrent scoring swapped them mid-record.
+        with self._alert_lock:
+            return self._score_and_record_locked(frames)
+
+    def _score_and_record_locked(
         self, frames: dict
     ) -> tuple[str | None, str, dict | None]:
         """Score once and return the structured record of what was

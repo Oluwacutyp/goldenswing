@@ -29,12 +29,14 @@ already did this right):
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 from .finite import sanitize_finite
@@ -51,6 +53,10 @@ _RESERVED_STEMS = frozenset(
     | {f"LPT{d}" for d in "0123456789\u00b9\u00b2\u00b3"})
 _ILLEGAL_CHARS = frozenset('<>:"|?*')
 _ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
+_POSIX_ENV_RE = re.compile(
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})")
+_BIDI_CHARS = frozenset(
+    "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
 
 
 def validate_state_path(path: str | Path, *,
@@ -90,9 +96,14 @@ def validate_state_path(path: str | Path, *,
                 f"a per-drive cwd): {raw!r}")
         text = text[2:]
     if text.startswith("~") and (
-            len(text) == 1 or text[1] in "\\/"):
+            len(text) == 1 or text[1] in "\\/"
+            or text[1].isalnum() or text[1] in "_-."):
+        # ~user is the same unexpanded-home shape as ~/ (win6c).
         raise ValueError(
             f"{what} starts with an unexpanded '~': {raw!r}")
+    if _POSIX_ENV_RE.search(text):
+        raise ValueError(
+            f"{what} contains an unexpanded $VAR: {raw!r}")
     if _ENV_VAR_RE.search(text):
         raise ValueError(
             f"{what} contains an unexpanded %VAR%: {raw!r}")
@@ -116,6 +127,18 @@ def validate_state_path(path: str | Path, *,
     components = [p for p in parts if p != ""]
     if not components:
         raise ValueError(f"{what} names no file: {raw!r}")
+    if re.match(r"^[\\/]{2}[^\\/]", text):
+        # UNC: \\server alone / \\server\\share name no file
+        # (win6c); GLOBALROOT is the NT device namespace in
+        # UNC clothing, never a share.
+        if components[0].casefold() == "globalroot":
+            raise ValueError(
+                f"{what} is in the NT device namespace: {raw!r}")
+        need = 2 if allow_dir else 3
+        if len(components) < need:
+            raise ValueError(
+                f"{what} is a UNC server/share, not a "
+                f"{'directory' if allow_dir else 'file'}: {raw!r}")
     for i, comp in enumerate(components):
         last = i == len(components) - 1
         if comp in (".", ".."):
@@ -135,8 +158,8 @@ def validate_state_path(path: str | Path, *,
                 f"reserved device name — writing it would go "
                 f"to the device, not a file: {raw!r}")
         bad = [c for c in comp
-               if c in _ILLEGAL_CHARS or ord(c) < 32
-               or ord(c) == 127]
+               if c in _ILLEGAL_CHARS or c in _BIDI_CHARS
+               or ord(c) < 32 or ord(c) == 127]
         if bad:
             kind = ("an ADS colon" if bad == [":"]
                     else f"illegal character {bad[0]!r}")
@@ -150,6 +173,35 @@ def validate_state_path(path: str | Path, *,
     return Path(path)
 
 
+def validate_state_dir(path: str | Path, *,
+                       what: str = "state directory") -> Path:
+    """A directory a store may own, or ValueError (win6c).
+
+    ``""``/``"."``/``".."``/``"/"`` passed as a store directory
+    named the cwd/root: clear()/cleanup_orphans() then deleted
+    store-shaped files (and every ``*.tmp``) in a directory the
+    store never owned.  A store dir must name a real component
+    below some parent."""
+    validated = validate_state_path(path, what=what, allow_dir=True)
+    if validated.name in ("", ".", ".."):
+        raise ValueError(
+            f"{what} names no owned directory: {path!r}")
+    return validated
+
+
+def _clean_component(text: str, max_len: int) -> str:
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    text = "".join(
+        "-" if (c in _ILLEGAL_CHARS or c in "\\/"
+                or c in _BIDI_CHARS
+                or ord(c) < 32 or ord(c) == 127) else c
+        for c in text)
+    text = text.strip(". ")[:max_len].rstrip(". ")
+    while len(text.encode("utf-8")) > 255 and text:
+        text = text[:-1].rstrip(". ")
+    return text
+
+
 def sanitize_name_component(value, *, fallback: str = "run",
                             max_len: int = 64) -> str:
     """One safe filename component from an untrusted token
@@ -157,33 +209,26 @@ def sanitize_name_component(value, *, fallback: str = "run",
     control characters, surrogates and trailing dots/spaces
     become ``-``; a reserved-device stem is prefixed; length
     is bounded.  Never empty, never a device, never a path."""
-    text = str(value) if value is not None else ""
-    text = text.encode("utf-8", "replace").decode("utf-8")
-    text = "".join(
-        "-" if (c in _ILLEGAL_CHARS or c in "\\/"
-                or ord(c) < 32 or ord(c) == 127) else c
-        for c in text)
     if isinstance(max_len, bool) or not isinstance(max_len, int) \
             or max_len < 1:
         max_len = 64
-    text = text.strip(". ")[:max_len].rstrip(". ")
+    # A caller max_len past the component limit minted names no
+    # filesystem accepts (win6c); bytes, not chars, are the limit.
+    max_len = min(max_len, 255)
+    text = _clean_component(
+        str(value) if value is not None else "", max_len)
+    # The fallback is untrusted-shaped input in EVERY branch:
+    # the reserved branch interpolated it verbatim, so
+    # sanitize("CON", fallback="../../evil") traversed (win6c).
+    fb = _clean_component(
+        str(fallback) if fallback is not None else "", max_len)
+    if not fb or fb.split(".", 1)[0].upper() in _RESERVED_STEMS:
+        fb = "run"
     if not text:
-        # The fallback itself is untrusted-shaped input to this
-        # seam: "../evil" returned verbatim was a traversal
-        # component wearing a sanitizer's name (win5c).
-        fb = str(fallback) if fallback is not None else ""
-        fb = fb.encode("utf-8", "replace").decode("utf-8")
-        fb = "".join(
-            "-" if (c in _ILLEGAL_CHARS or c in "\\/"
-                    or ord(c) < 32 or ord(c) == 127) else c
-            for c in fb).strip(". ")[:max_len].rstrip(". ")
-        if not fb or fb.split(".", 1)[0].upper() in _RESERVED_STEMS:
-            return "run"
         return fb
     if text.split(".", 1)[0].upper() in _RESERVED_STEMS:
-        text = f"{fallback}-{text}"
+        text = _clean_component(f"{fb}-{text}", 255)
     return text
-
 
 def safe_tmp_prefix(name: str) -> str:
     """mkstemp prefix for a sibling temp of ``name``.
@@ -210,19 +255,72 @@ def _no_duplicate_keys(pairs):
     return obj
 
 
-def loads_state_json(text):
+def loads_state_json(text, *, nonfinite_as_none: bool = False):
     """Strict state JSON parse (win5c): bare NaN/Infinity and
     duplicate keys are corruption, never a value.  Lenient
     ``json.loads`` read ``{"halted": true, ..., "halted":
     false}`` last-wins — a duplicated key silently cleared a
-    latched halt — and NaN back as poison."""
+    latched halt — and NaN back as poison.  Overflow exponents
+    (``1e999`` -> inf without parse_constant firing) and absurd
+    nesting (RecursionError escaping typed handlers) are the
+    same corruption in respelt form (win6c)."""
     if isinstance(text, (bytes, bytearray)):
         text = bytes(text).decode("utf-8-sig")
-    return json.loads(text, parse_constant=_reject_constant,
-                      object_pairs_hook=_no_duplicate_keys)
+    # Explicit depth bound: whether the C scanner raises
+    # RecursionError at a given depth depends on the caller's
+    # stack, so the same corrupt file crashed one load path
+    # and parsed on another (win6c).
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > 200:
+                raise ValueError("state JSON nested absurdly deep")
+        elif char in "]}":
+            depth -= 1
+
+    def finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            if nonfinite_as_none:
+                return None
+            raise ValueError(f"non-finite JSON number {token!r}")
+        return value
+
+    def bounded_int(token):
+        if len(token.lstrip("-")) > 1000:
+            raise ValueError("JSON integer token absurdly long")
+        return int(token)
+
+    try:
+        return json.loads(
+            text,
+            parse_constant=(lambda token: None)
+            if nonfinite_as_none else _reject_constant,
+                          parse_float=finite_float,
+                          parse_int=bounded_int,
+                          object_pairs_hook=_no_duplicate_keys)
+    except RecursionError as exc:
+        raise ValueError("state JSON nested absurdly deep") from exc
+
+#: A state file past this is corruption/planted bulk, not state:
+#: reading it whole OOMs startup before any validation (win6c).
+MAX_STATE_BYTES = 64 * 1024 * 1024
 
 
-def read_state_bytes(path: str | Path) -> bytes:
+def read_state_bytes(path: str | Path, *,
+                     max_bytes: int = MAX_STATE_BYTES) -> bytes:
     """Read a regular state file, refusing FIFO/device/dir.
 
     ``Path.read_bytes`` on a FIFO blocks until a writer appears
@@ -230,21 +328,34 @@ def read_state_bytes(path: str | Path) -> bytes:
     the store lock (win5c).  O_NONBLOCK makes the open itself
     prompt; fstat then refuses anything that is not a regular
     file (a symlink TO a regular file stays legitimate)."""
+    path = validate_state_path(path, what="state read path")
+    if isinstance(max_bytes, bool) \
+            or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError(f"max_bytes must be an int >= 1: {max_bytes!r}")
     fd = os.open(str(path), os.O_RDONLY
                  | getattr(os, "O_NONBLOCK", 0)
                  | getattr(os, "O_BINARY", 0))
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise OSError(f"state path is not a regular file: {path}")
+        if info.st_size > max_bytes:
+            raise OSError(
+                f"state file oversized ({info.st_size} > "
+                f"{max_bytes} bytes): {path}")
         chunks = []
+        total = 0
         while True:
             chunk = os.read(fd, 1 << 20)
             if not chunk:
                 return b"".join(chunks)
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(
+                    f"state file grew past {max_bytes} bytes: {path}")
             chunks.append(chunk)
     finally:
         os.close(fd)
-
 
 def read_state_text(path: str | Path) -> str:
     return read_state_bytes(path).decode("utf-8-sig")
@@ -254,41 +365,59 @@ def _check_wire_keys(value, seen=None) -> None:
     """Refuse dicts whose keys collide AFTER JSON stringification
     ({1: .., "1": ..}, {True: .., "true": ..}): they serialize
     to duplicate wire keys and every reader keeps only one
-    value — silent record loss at the seam (win5c)."""
+    value — silent record loss at the seam (win5c).  Iterative:
+    recursion died with RecursionError on absurd nesting before
+    sanitize_finite's depth cap could degrade it (win6c)."""
     if seen is None:
         seen = set()
-    if id(value) in seen:
-        return
-    if isinstance(value, dict):
-        seen.add(id(value))
-        wire = set()
-        for key, sub in value.items():
-            if isinstance(key, str):
-                name = key
-            elif key is True:
-                name = "true"
-            elif key is False:
-                name = "false"
-            elif key is None:
-                name = "null"
-            elif isinstance(key, (int, float)):
-                name = json.dumps(key)
-            else:
-                continue  # json itself refuses exotic keys loudly
-            if name in wire:
-                raise ValueError(
-                    f"duplicate JSON wire key {name!r} after "
-                    "key stringification")
-            wire.add(name)
-            _check_wire_keys(sub, seen)
-    elif isinstance(value, (list, tuple)):
-        seen.add(id(value))
-        for sub in value:
-            _check_wire_keys(sub, seen)
-
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        if isinstance(node, dict):
+            seen.add(id(node))
+            wire = set()
+            for key, sub in node.items():
+                if isinstance(key, str):
+                    name = key
+                elif key is True:
+                    name = "true"
+                elif key is False:
+                    name = "false"
+                elif key is None:
+                    name = "null"
+                elif isinstance(key, (int, float)):
+                    name = json.dumps(key)
+                else:
+                    stack.append(sub)
+                    continue  # json refuses exotic keys loudly
+                if name in wire:
+                    raise ValueError(
+                        f"duplicate JSON wire key {name!r} after "
+                        "key stringification")
+                wire.add(name)
+                stack.append(sub)
+        elif isinstance(node, (list, tuple)):
+            seen.add(id(node))
+            stack.extend(node)
 
 _append_locks: dict[str, threading.RLock] = {}
 _append_locks_guard = threading.Lock()
+
+
+def canonical_lock_key(path: str | Path) -> str:
+    """Lock-dict key for a state path: case/unicode respellings
+    of one file on a case-insensitive filesystem must share ONE
+    lock (win6c); extra sharing on POSIX is harmless.  A
+    symlink-loop parent raised RuntimeError out of resolve(),
+    escaping every typed handler at the seam."""
+    try:
+        resolved = str(Path(path).resolve())
+    except (OSError, RuntimeError) as exc:
+        raise OSError(f"state path does not resolve: {path}: {exc}") \
+            from exc
+    return unicodedata.normalize("NFC", resolved).casefold()
 
 
 def _lock_for(path: Path) -> threading.RLock:
@@ -300,7 +429,7 @@ def _lock_for(path: Path) -> threading.RLock:
     # append on one path) serialize against each other, and a
     # serializer callback re-entering the seam on the same
     # thread must not self-deadlock (conc4a).
-    key = str(path.resolve())
+    key = canonical_lock_key(path)
     with _append_locks_guard:
         return _append_locks.setdefault(key, threading.RLock())
 
@@ -344,12 +473,28 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
     # a different file than named: refuse before any replace.
     validate_state_path(dst, what="replace destination")
     if isinstance(attempts, bool) \
-            or not isinstance(attempts, int) or attempts < 1:
+            or not isinstance(attempts, int) \
+            or not 1 <= attempts <= 100 or not callable(_sleep):
         # attempts=0/-3 with a PermissionError fell out of the
         # loop and returned None — a replace that never landed
         # reported as success (win5c).
         raise ValueError(
-            f"attempts must be an exact int >= 1, got {attempts!r}")
+            f"attempts must be an exact int in [1, 100] with a "
+            f"callable sleep, got {attempts!r}")
+    # A FIFO/symlink/dir source replaced the destination WITH
+    # that shape: state path became a FIFO wedging every later
+    # read, or a symlink the next append wrote through (win6c).
+    # Same-file (respelled/hardlink alias) replace deletes the
+    # source name / errors on Windows — never a state update.
+    if not stat.S_ISREG(os.lstat(src).st_mode):
+        raise OSError(f"replace source is not a regular file: {src}")
+    try:
+        same = os.path.samefile(src, dst)
+    except OSError:
+        same = False
+    if same:
+        raise OSError(
+            f"replace source and destination are one file: {dst}")
     delay = 0.02
     for attempt in range(attempts):
         try:
@@ -523,28 +668,32 @@ def append_jsonl(path: str | Path, record: dict, *,
                       default=default) + "\n"
     with _lock_for(path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        prefix = ""
+        # lstat FIRST (win6c): the torn-tail open ran before the
+        # regular-file check, and a DANGLING symlink was appended
+        # through, creating its target file wherever it pointed.
+        # A symlink to an existing regular file is the pinned
+        # alias spelling of one journal (conc4a) and still works.
         try:
-            if path.stat().st_size > 0:
-                with path.open("rb") as fh:
-                    fh.seek(-1, os.SEEK_END)
-                    if fh.read(1) != b"\n":
-                        prefix = "\n"
+            mode = path.lstat().st_mode
+            existed = True
         except FileNotFoundError:
-            pass
-        existed = path.exists()
-        try:
-            non_regular = existed and not stat.S_ISREG(
-                path.stat().st_mode)
-        except FileNotFoundError:
+            mode = None
             existed = False
-            non_regular = False
-        if non_regular:
-            # FIFO/device/dir at the journal path: the O_WRONLY
-            # open below blocks forever on a FIFO, holding the
-            # append lock (win5c).
+        if existed and stat.S_ISLNK(mode):
+            try:
+                mode = path.stat().st_mode
+            except FileNotFoundError:
+                raise OSError(
+                    f"journal path is a dangling symlink: {path}")
+        if existed and not stat.S_ISREG(mode):
             raise OSError(
                 f"journal path is not a regular file: {path}")
+        prefix = ""
+        if existed and path.stat().st_size > 0:
+            with path.open("rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    prefix = "\n"
         # O_APPEND + one write of prefix+line: the kernel
         # positions at the true end atomically, so a second
         # process appending concurrently cannot interleave

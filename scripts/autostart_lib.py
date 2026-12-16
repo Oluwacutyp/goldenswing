@@ -54,7 +54,7 @@ import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PosixPath, WindowsPath
 
 WATCHDOG_MINUTES = 5
@@ -359,8 +359,12 @@ def query_ps(spec: TaskSpec) -> str:
         "$tt = (@($t.Triggers) | ForEach-Object "
         "{ \"$($_.CimClass.CimClassName):$($_.Enabled)"
         ":$($_.UserId):$($_.Repetition.Interval)"
-        ":$($_.EndBoundary)\" }) "
+        ":$($_.EndBoundary):$($_.Delay)"
+        ":$($_.RandomDelay)\" }) "
         "-join ','; "
+        "$timeTrig = ($t.Triggers | Where-Object "
+        "{ $_.CimClass.CimClassName -eq "
+        "'MSFT_TaskTimeTrigger' } | Select-Object -First 1); "
         "$state = if ([string]$t.State -eq 'Disabled') "
         "{ 'Disabled' } elseif ([string]$t.State -eq 'Unknown') "
         "{ 'Unknown' } else { 'Ready' }; "
@@ -389,6 +393,8 @@ def query_ps(spec: TaskSpec) -> str:
         '|runonlyifidle=$($t.Settings.RunOnlyIfIdle)'
         '|disallowstartonremoteappsession='
         '$($t.Settings.DisallowStartOnRemoteAppSession)'
+        '|allowhardterminate=$($t.Settings.AllowHardTerminate)'
+        '|timestart=$($timeTrig.StartBoundary)'
         '|taskpath=$($t.TaskPath)|" }')
 
 
@@ -396,9 +402,9 @@ def expected_action_line(spec: TaskSpec) -> str:
     return (f"{spec.python}|{spec.arguments}"
             f"|wd={spec.working_dir}"
             "|actions=1|triggers=3"
-            "|triggertypes=MSFT_TaskBootTrigger:True:::,"
-            "MSFT_TaskLogonTrigger:True:::,"
-            f"MSFT_TaskTimeTrigger:True::PT{WATCHDOG_MINUTES}M:"
+            "|triggertypes=MSFT_TaskBootTrigger:True::::PT1M:,"
+            "MSFT_TaskLogonTrigger:True:::::,"
+            f"MSFT_TaskTimeTrigger:True::PT{WATCHDOG_MINUTES}M:::"
             f"|rep=PT{WATCHDOG_MINUTES}M"
             "|repduration=P3650D"
             "|state=Ready|enabled=True"
@@ -412,6 +418,7 @@ def expected_action_line(spec: TaskSpec) -> str:
             "|runonlyifnetworkavailable=False"
             "|runonlyifidle=False"
             "|disallowstartonremoteappsession=False"
+            "|allowhardterminate=True|timestart="
             "|taskpath=\\|")
 
 
@@ -539,8 +546,23 @@ def journal(journal_dir: Path, text: str) -> None:
         pass  # journaling never blocks a start
 
 
+def _result_rc(res) -> int | None:
+    """The result's exit code read ONCE, exact int only: a
+    lying property flipping between the type check and the
+    value check (1 then 0) read a failed query as success and
+    registered blind."""
+    try:
+        rc = getattr(res, "returncode", None)
+    except Exception:  # noqa: BLE001 - unreadable result
+        return None
+    return rc if type(rc) is int else None
+
+
 def _result_text(res, attr: str) -> str:
-    value = getattr(res, attr, "")
+    try:
+        value = getattr(res, attr, "")
+    except Exception:  # noqa: BLE001 - unreadable result
+        return ""
     if type(value) is bytes:
         value = value.decode("utf-8-sig", errors="replace")
     if type(value) is not str:
@@ -560,19 +582,22 @@ def _duration_days(value: str) -> float | None:
     if not text:
         return float("inf")
     m = re.fullmatch(
-        r"P(?:([0-9]+(?:\.[0-9]+)?)W)?(?:([0-9]+(?:\.[0-9]+)?)D)?"
+        r"P(?:([0-9]+(?:\.[0-9]+)?)Y)?"
+        r"(?:([0-9]+(?:\.[0-9]+)?)M)?"
+        r"(?:([0-9]+(?:\.[0-9]+)?)W)?(?:([0-9]+(?:\.[0-9]+)?)D)?"
         r"(?:T(?:([0-9]+(?:\.[0-9]+)?)H)?(?:([0-9]+(?:\.[0-9]+)?)M)?"
         r"(?:([0-9]+(?:\.[0-9]+)?)S)?)?", text, re.IGNORECASE)
     if m and any(g and len(g) > 15 for g in m.groups()):
-        # Fullwidth digits matched \d, and a 400-digit duration
-        # overflowed to inf and read as indefinite-healthy:
-        # unreadable is drift, never conforming.
+        # A 400-digit duration overflowed to inf and read as
+        # indefinite-healthy: unreadable is drift, never
+        # conforming.
         return None
     if m and any(m.groups()):
-        weeks, days, hours, minutes, seconds = (
+        years, months, weeks, days, hours, minutes, seconds = (
             float(g) if g else 0.0 for g in m.groups())
-        return (weeks * 7 + days + hours / 24
-                + minutes / 1440 + seconds / 86400)
+        return (years * 365 + months * 30 + weeks * 7 + days
+                + hours / 24 + minutes / 1440
+                + seconds / 86400)
     m = re.fullmatch(
         r"(?:([0-9]+)\.)?([0-9]+):([0-9]+):([0-9]+)"
         r"(?:\.[0-9]+)?", text)
@@ -601,6 +626,87 @@ def _normalize_action_line(line: str, spec=None) -> str:
             return "|repduration=P3650D|"
         return m.group(0)
     line = re.sub(r"\|repduration=([^|]*)\|", sub, line)
+
+    def _dur_field(field, target_s, canonical):
+        def repl(m):
+            days = _duration_days(m.group(1))
+            if days is not None \
+                    and abs(days * 86400 - target_s) < 1:
+                return f"|{field}={canonical}|"
+            return m.group(0)
+        return repl
+
+    # Equivalent duration spellings Windows may store
+    # (PT240S for the 4-minute limit, PT300S for the 5-minute
+    # repetition) are the same shape, not drift: reading them
+    # as drift made verify fail on an installed task forever.
+    line = re.sub(r"\|executiontimelimit=([^|]*)\|",
+                  _dur_field("executiontimelimit", 240, "PT4M"),
+                  line)
+    line = re.sub(r"\|rep=([^|]*)\|",
+                  _dur_field("rep", WATCHDOG_MINUTES * 60,
+                             f"PT{WATCHDOG_MINUTES}M"), line)
+
+    def _rep_interval(m):
+        days = _duration_days(m.group(2))
+        if days is not None and abs(
+                days * 86400 - WATCHDOG_MINUTES * 60) < 1:
+            return (m.group(1) + f"PT{WATCHDOG_MINUTES}M"
+                    + m.group(3))
+        return m.group(0)
+
+    line = re.sub(
+        r"(MSFT_TaskTimeTrigger:True::)([^:,]*)(:)",
+        _rep_interval, line)
+    # A time trigger whose StartBoundary is already past is
+    # repeating now (healthy); a future one never fires until
+    # then and stays drift.
+    def _timestart(m):
+        value = m.group(1).strip()
+        if not value:
+            return m.group(0)
+        try:
+            parsed = datetime.fromisoformat(
+                value.replace("Z", "+00:00"))
+        except ValueError:
+            return m.group(0)
+        if parsed.tzinfo is None:
+            # StartBoundary is box-local wall time.
+            parsed = parsed.replace(
+                tzinfo=datetime.now().astimezone().tzinfo)
+        if parsed <= datetime.now(timezone.utc) \
+                + timedelta(minutes=5):
+            return "|timestart=|"
+        return m.group(0)
+
+    line = re.sub(r"\|timestart=([^|]*)\|", _timestart, line)
+    # Principal/enum/bool spellings are case-insensitive on
+    # Windows; the stored case is not drift.
+    for field in ("user", "logon", "runlevel", "instances",
+                  "state", "enabled", "startwhenavailable",
+                  "disallowstartifonbatteries",
+                  "stopifgoingonbatteries",
+                  "runonlyifnetworkavailable", "runonlyifidle",
+                  "disallowstartonremoteappsession",
+                  "allowhardterminate"):
+        line = re.sub(
+            r"\|" + field + r"=([^|]*)\|",
+            lambda m, f=field: f"|{f}={m.group(1).lower()}|",
+            line)
+    # Execute / working-dir / script paths compare
+    # case-insensitively (NTFS); the --gs/--devon flag does not.
+    parts = line.split("|")
+    if len(parts) >= 3:
+        parts[0] = parts[0].lower()
+        if parts[1].startswith('"'):
+            end = parts[1].find('"', 1)
+            if end > 0:
+                parts[1] = (parts[1][:end + 1].lower()
+                            + parts[1][end + 1:])
+        for i, part in enumerate(parts):
+            if part.startswith("wd="):
+                parts[i] = "wd=" + part[3:].lower()
+        line = "|".join(parts)
     user = getattr(spec, "user", None)
     if isinstance(user, str) and user:
         # -AtLogOn may store the registering user or empty (any
@@ -644,6 +750,7 @@ def _ghost_reason(spec) -> str | None:
             or spec.name != spec.name.rstrip(". ") \
             or any(c in spec.name for c in '\\/:*?"<>|') \
             or any(ord(c) < 32 or ord(c) == 127
+                   or unicodedata.category(c) == "Cf"
                    for c in spec.name) \
             or spec.name.split(".", 1)[0].upper() \
             in _RESERVED_NAMES:
@@ -660,6 +767,7 @@ def _ghost_reason(spec) -> str | None:
     if not isinstance(spec.arguments, str) \
             or not isinstance(spec.description, str) \
             or any(ord(c) < 32 or ord(c) == 127
+                   or unicodedata.category(c) == "Cf"
                    for c in spec.description):
         return "unreadable arguments/description"
     if spec.arguments != spec.arguments.strip() \
@@ -679,6 +787,11 @@ def _ghost_reason(spec) -> str | None:
     if args.startswith('"'):
         end = args.find('"', 1)
         script = args[1:end] if end > 0 else ""
+        if end > 0 and end + 1 < len(args) \
+                and not args[end + 1].isspace():
+            # "script"--gs concatenates into ONE argv token
+            # under Windows parsing: python cannot open it.
+            return f"unreadable arguments {spec.arguments!r:.80}"
         rest = args[end + 1:].split() if end > 0 else []
     else:
         parts = args.split()
@@ -711,6 +824,18 @@ def _ghost_reason(spec) -> str | None:
             ok = False
         if not ok:
             return f"{label} {path} missing/empty"
+    if str(python).lower().endswith(".exe"):
+        # A text file renamed python.exe exists and is
+        # non-empty, but can never run: existence is not
+        # runnability, and the task would verify perfect
+        # while never firing.
+        try:
+            with open(python, "rb") as fh:
+                magic = fh.read(2)
+        except (OSError, ValueError):
+            magic = b""
+        if magic != b"MZ":
+            return f"python {python} is not a PE executable"
     return None
 
 
@@ -733,14 +858,13 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         return "failed"
     try:
         res = runner(query_ps(spec))
-        if type(getattr(res, "returncode", 1)) is not int \
-                or getattr(res, "returncode", 1) != 0:
+        if _result_rc(res) != 0:
             # Query failure is UNKNOWN, not drift: registering
             # blind on a broken CIM/task service fabricates an
             # install that may never have happened.
             journal(journal_dir,
                     f"{spec.name}: query FAILED "
-                    f"(exit {getattr(res, 'returncode', '?')}): "
+                    f"(exit {_result_rc(res)}): "
                     f"{_result_text(res, 'stderr').strip()[:300]} "
                     f"— task state unknown, not registering")
             return "failed"
@@ -754,11 +878,10 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
                     f"task state unknown, not registering")
             return "failed"
         res = runner(register_ps(spec))
-        if type(getattr(res, "returncode", 1)) is not int \
-                or getattr(res, "returncode", 1) != 0:
+        if _result_rc(res) != 0:
             journal(journal_dir,
                     f"{spec.name}: register FAILED "
-                    f"(exit {getattr(res, 'returncode', '?')}): "
+                    f"(exit {_result_rc(res)}): "
                     f"{_result_text(res, 'stderr').strip()[:300]}")
             return "failed"
         # Verify, never trust the register exit code alone: a
@@ -766,14 +889,13 @@ def ensure_installed(spec: TaskSpec, journal_dir: Path, *,
         # NOT installed, whatever Register-ScheduledTask said.
         verify = runner(query_ps(spec))
         verified = _clean_line(_result_text(verify, "stdout"))
-        if type(getattr(verify, "returncode", 1)) is not int \
-                or getattr(verify, "returncode", 1) != 0 \
+        if _result_rc(verify) != 0 \
                 or _normalize_action_line(verified, spec) != \
                 _normalize_action_line(expected_action_line(spec), spec):
             journal(journal_dir,
                     f"{spec.name}: register unverified — "
                     f"re-query exit "
-                    f"{getattr(verify, 'returncode', '?')}, "
+                    f"{_result_rc(verify)}, "
                     f"task reads {verified[:160] or 'unreadable'}")
             return "failed"
         state = "installed" if current == "MISSING" else "repaired"
