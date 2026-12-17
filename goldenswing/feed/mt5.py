@@ -175,6 +175,60 @@ def _fin(value) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _margin_num(value) -> float | None:
+    """Strict broker-money number (size8b): a real int/float
+    read stored, never bool/str/Decimal/Fraction/numpy32 or
+    a lying __float__ hook — the terminal sends Python floats,
+    and _fin's numbers.Real acceptance let a Fraction
+    subclass claim $4 over a stored denormal at the margin
+    seam.  Margin/account money only; tick/bar seams keep
+    _fin's wider producer shapes."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    try:
+        v = float.__float__(value) if isinstance(value, float) \
+            else float(int.__int__(value))
+    except OverflowError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _respelled_account_attr(info) -> str | None:
+    """Respelled duplicate account field (size8b, mirroring
+    execution/mt5.py size7b): FreeMargin / margin-free /
+    fullwidth twins beside the canonical field make the
+    account money ambiguous — the feed read canonical and
+    ignored the twin sizing then trusted."""
+    import unicodedata
+    canonical = {"balance", "equity", "margin", "margin_free",
+                 "currency", "login", "leverage", "trade_mode"}
+    normalised = {n.replace("_", "") for n in canonical}
+    normalised.add("freemargin")
+    homoglyphs = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+                  "\u0456": "i", "\u0440": "p", "\u0441": "c",
+                  "\u0445": "x", "\u0443": "y", "\u043a": "k",
+                  "\u043c": "m", "\u043d": "h", "\u0442": "t",
+                  "\u0432": "b", "\u0455": "s", "\u0458": "j"}
+    try:
+        attrs = vars(info)
+    except Exception:  # noqa: BLE001 — no __dict__, no twins
+        return None
+    if not isinstance(attrs, dict):
+        return None
+    for key in list(dict.keys(attrs)):
+        if not isinstance(key, str) or key in canonical:
+            continue
+        norm = unicodedata.normalize("NFKC", key).casefold()
+        norm = "".join(
+            homoglyphs.get(ch, ch) for ch in norm
+            if unicodedata.category(ch) not in ("Mn", "Me", "Cf")
+            and ch not in "_- .")
+        if norm in normalised:
+            return key
+    return None
+
+
 def _exact_int(value) -> int | None:
     """Exact int within int64 (the terminal's own width):
     login/ticket/magic beyond it are corrupt, absent."""
@@ -3607,18 +3661,28 @@ class MT5Feed:
         hand-rolled formula that can drift from the broker.  None
         when the terminal cannot compute it (caller refuses the
         order rather than guessing).
-        """
-        # Direction exactly +-1 (0/2/True read SELL), finite
-        # positive volume/price, finite margin (inf margin
-        # passed margin >= 0 and sized against infinity).
-        # direction=1.0 read BUY via ==; exact int only.
+
+        Size8b: the decision stage now judges like placement
+        (size7b) — it previously had none of it, so a denormal/
+        sub-cent/flat/proportional-tiny calc sized the order
+        before the placement gate ever saw it.  Cent floor,
+        volume-scaling probe, sandwich re-verify of the real
+        volume after the probe (a probe-aware calc lying first
+        and telling the truth after refuses), strict stored
+        numeric types, and the implied-margin floor when the
+        contract/rate/leverage basis is readable — present-but-
+        junk basis poisons the claim, a claimed or junk
+        leverage falls to the capped-leverage floor, and a
+        gold symbol with no readable basis still gets the
+        standard-contract floor.  Basis wholly absent on a
+        non-gold explicit symbol skips coherence (placement
+        re-judges at the send boundary)."""
         if type(direction) is not int or direction not in (1, -1):
             return None
-        vol, px = _fin(volume), _fin(price)
-        if vol is None or px is None or not 0 < vol <= _MAX_VOLUME \
-                or not _MIN_PRICE <= px <= _MAX_PRICE:
-            # Absurd volume / denormal price priced a margin
-            # claim sizing then trusted (feed7a audit).
+        vol, px = _margin_num(volume), _margin_num(price)
+        if vol is None or px is None \
+                or not 1e-8 <= vol <= 100_000 \
+                or not _MIN_PRICE <= px <= 1e7:
             return None
         symbol = self._feed_symbol()
         if symbol is None or self._is_shutdown():
@@ -3632,16 +3696,103 @@ class MT5Feed:
             else "ORDER_TYPE_SELL"))
         if order_type != (0 if direction > 0 else 1):
             return None
-        try:
-            margin = mt5.order_calc_margin(order_type, symbol,
-                                           vol, px)
-        except Exception:
+
+        def calc(v):
+            try:
+                raw = mt5.order_calc_margin(
+                    order_type, symbol, v, px)
+            except Exception:  # noqa: BLE001 — unknown margin
+                return None
+            m = _margin_num(raw)
+            return m if m is not None \
+                and 0.01 <= m <= 1e15 else None
+
+        margin = calc(vol)
+        if margin is None:
             return None
-        margin = _fin(margin)
-        # Zero margin for a positive order is a corrupt claim
-        # (feed7a audit): sizing against it is unbounded.
-        return margin if margin is not None and 0 < margin \
-            <= _MAX_VOLUME else None
+        # Scaling probe: double volume must cost materially
+        # more margin (tiered rates bend the ratio, they do
+        # not flatten it); half volume at the envelope top.
+        if vol <= 50_000:
+            probe = calc(vol * 2.0)
+            if probe is None \
+                    or not 1.5 * margin <= probe <= 4.0 * margin:
+                return None
+        else:
+            probe = calc(vol / 2.0)
+            if probe is None \
+                    or not 0.25 * margin <= probe \
+                    <= margin / 1.5:
+                return None
+        # Sandwich re-verify (size8b): the real volume priced
+        # again after the probe must agree with the first
+        # number — a counting calc that lies on the first
+        # real call and is honest after refuses here.
+        again = calc(vol)
+        if again is None or abs(again - margin) \
+                > max(0.01, 0.02 * margin):
+            return None
+        # Implied-margin coherence, when the basis is readable.
+        try:
+            info = mt5.symbol_info(symbol)
+        except Exception:  # noqa: BLE001 — basis unreadable:
+            info = None     # decision stage; placement re-judges
+        if info is not None:
+            if isinstance(info, (bool, int, float, str, bytes,
+                                 list, tuple, dict, set)):
+                return None
+            name = _attr(info, "name")
+            if name is not None and _plain_str(name) != symbol:
+                return None
+            _absent = object()
+            contract_raw = _attr(info, "trade_contract_size",
+                                 _absent)
+            initial_raw = _attr(info, "margin_initial", _absent)
+            contract = _margin_num(contract_raw) \
+                if contract_raw is not _absent else None
+            initial = _margin_num(initial_raw) \
+                if initial_raw is not _absent else None
+            # Present-but-junk basis is corrupt evidence, not
+            # an absent basis to skip past.
+            if contract_raw is not _absent and contract_raw \
+                    is not None and (contract is None
+                                     or not 0.01 <= contract
+                                     <= 1e7):
+                return None
+            if initial_raw is not _absent and initial_raw \
+                    is not None and (initial is None
+                                     or initial < 0
+                                     or 0 < initial < 0.01):
+                return None
+            expected = None
+            if initial is not None and initial > 0:
+                expected = initial * vol
+            else:
+                lev = None
+                try:
+                    acct = mt5.account_info()
+                    lev = _margin_num(_attr(acct, "leverage"))
+                except Exception:  # noqa: BLE001 — capped floor
+                    lev = None
+                # Claimed leverage past any retail book, or
+                # junk leverage, cannot license a tiny calc:
+                # the floor uses at most 1:10000 (the /4 slack
+                # still admits implied 1:40000).
+                lev_eff = min(lev, 10_000.0) \
+                    if lev is not None and lev > 0 else 10_000.0
+                if contract is not None and contract > 0:
+                    expected = vol * contract * px / lev_eff
+                elif _gold_symbol_name(symbol):
+                    # No readable basis on a gold symbol: the
+                    # standard 100oz contract floor stands
+                    # (a present cent-account contract above
+                    # prices its own honest smaller margin).
+                    expected = vol * 100.0 * px / lev_eff
+            if expected is not None and (
+                    not math.isfinite(expected)
+                    or margin < expected / 4.0):
+                return None
+        return margin
 
     def account_state(self) -> dict:
         """Account state, straight from the terminal — MT5 is the
@@ -3654,15 +3805,23 @@ class MT5Feed:
                 f"account_info raised: {exc}") from exc
         if info is None:
             raise MT5Unavailable("account_info failed")
+        _twin = _respelled_account_attr(info)
+        if _twin is not None:
+            raise MT5Unavailable(
+                f"account_info corrupt: respelled duplicate "
+                f"field {_twin!r} beside the canonical account "
+                f"fields — ambiguous account money")
         # NaN balance/equity served into sizing/risk as truth;
         # junk raised raw.  Corrupt account = unavailable, loud.
+        # Strict stored numeric (size8b): Decimal/Fraction/
+        # lying-hook money is not a terminal shape.
         money = {}
         for key, attr in (("balance", "balance"),
                           ("equity", "equity"),
                           ("margin", "margin"),
                           ("free_margin", "margin_free")):
-            v = _fin(_attr(info, attr))
-            if v is None or abs(v) > _MAX_VOLUME \
+            v = _margin_num(_attr(info, attr))
+            if v is None or abs(v) > 1e15 \
                     or (key == "margin" and v < 0):
                 # Used margin cannot be negative (balance/
                 # equity/free margin legitimately can in a
@@ -3672,15 +3831,20 @@ class MT5Feed:
                     f"account_info corrupt {attr}: "
                     f"{_attr(info, attr)!r}")
             money[key] = v
-        # Coherence (feed7a audit): free margin above equity
-        # (margin >= 0 by definition) is corrupt account
-        # state sizing/risk served as truth.
-        if money["free_margin"] > money["equity"] + max(
-                1.0, 1e-6 * abs(money["equity"])):
+        # Coherence (feed7a, tightened size8b): free margin
+        # above equity is corrupt, and the identity
+        # equity - free == margin must hold (credit is inside
+        # equity) — the old $1 slack minted $0.99 and a
+        # margin=500 beside free==equity sized as clean.
+        # Cent-level tolerance only, mirroring placement.
+        _tol = max(0.02, abs(money["equity"]) * 1e-9)
+        if money["free_margin"] > money["equity"] + _tol \
+                or abs(money["equity"] - money["free_margin"]
+                       - money["margin"]) > _tol:
             raise MT5Unavailable(
                 "account_info incoherent: free_margin "
-                f"{money['free_margin']} > equity "
-                f"{money['equity']}")
+                f"{money['free_margin']}, equity "
+                f"{money['equity']}, margin {money['margin']}")
         login = _exact_int(_attr(info, "login", 0))
         leverage = _exact_int(_attr(info, "leverage", 0))
         currency = _attr(info, "currency", "")

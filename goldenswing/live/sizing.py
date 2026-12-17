@@ -164,10 +164,19 @@ def _plain_float(x) -> float | None:
         if isinstance(x, float):
             v = float.__float__(x)
         elif isinstance(x, int):
+            if int.__int__(x).bit_length() > 4096:
+                return None
             v = float(int.__int__(x))
         elif isinstance(x, Decimal):
+            # A 200k-digit Decimal is a scan, not a number
+            # (size8a): honest money/R carries <64 digits.
+            if len(Decimal.as_tuple(x).digits) > 64:
+                return None
             v = float(Decimal.__str__(x))
         elif type(x) is Fraction:
+            if x.numerator.bit_length() > 8192 \
+                    or x.denominator.bit_length() > 8192:
+                return None
             v = x.numerator / x.denominator
         else:
             v = _numpy_plain(x)
@@ -195,14 +204,23 @@ def D(x) -> Decimal:
         raise ValueError(f"not a sizing number: {x!r}")
     try:
         if isinstance(x, Decimal):
+            if len(Decimal.as_tuple(x).digits) > 64:
+                raise ValueError("sizing number too many digits")
             out = Decimal(Decimal.__str__(x))
         elif isinstance(x, float):
             out = Decimal(repr(float.__float__(x)))
         elif isinstance(x, int):
+            if int.__int__(x).bit_length() > 4096:
+                raise ValueError("sizing number too many bits")
             out = Decimal(int.__int__(x))
         elif isinstance(x, str):
+            if len(str.__str__(x)) > 256:
+                raise ValueError("sizing number text too long")
             out = Decimal(str.__str__(x))
         elif type(x) is Fraction:
+            if x.numerator.bit_length() > 8192 \
+                    or x.denominator.bit_length() > 8192:
+                raise ValueError("sizing fraction too many bits")
             out = Decimal(x.numerator) / Decimal(x.denominator)
         else:
             v = _numpy_plain(x)
@@ -330,9 +348,18 @@ class SizingResult:
             drag = _d(self.drag)
         except ValueError:
             return False
+        # Raw/lots coherence (size8a): quantization floors DOWN,
+        # so lots > raw is possible ONLY on the min floor, and
+        # that floor's realized risk always exceeds the
+        # authorization.  A forged ok with lots=50 over raw=0.01
+        # (or an override claim over raw=100) read ok before.
+        if self.min_override:
+            coherent = raw < lots and realized >= risk
+        else:
+            coherent = lots <= raw and realized <= risk
         return (0 < lots <= _VOL_CEIL and raw >= 0 and risk > 0
                 and realized >= 0 and drag == risk - realized
-                and (self.min_override or realized <= risk))
+                and coherent)
 
     @property
     def estimated_stop_exposure(self) -> Decimal:
@@ -359,6 +386,14 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     """
     zero = Decimal(0)
     try:
+        # Caller scalars snapshotted BEFORE any spec/constraints
+        # getter runs (size8a): open_volume was read after the
+        # tick getters, and a tick_value property that erased
+        # the caller's open-volume cell sized 10 lots into
+        # 0.01 of VOLUME_LIMIT headroom.
+        risk_money = D(risk_money)
+        stop_distance = D(stop_distance)
+        open_vol = D(open_volume)
         # Supplied-but-falsy constraints (0/""/[]/False) are junk,
         # not "use the spec": the old `or` silently dropped a
         # supplied ceiling and sized at VOLUME_MAX (size4d).
@@ -375,11 +410,8 @@ def size_for_risk(risk_money, stop_distance, spec, *,
                 _read_twice(lambda: constraints.max_volume),
                 _read_twice(lambda: constraints.step),
                 D(_lim) if _lim is not None else None)
-        risk_money = D(risk_money)
-        stop_distance = D(stop_distance)
         tick_size = _read_twice(lambda: spec.tick_size)
         tick_value = _read_twice(lambda: spec.tick_value)
-        open_vol = D(open_volume)
     except Exception:  # noqa: BLE001 - unreadable input declines
         return SizingResult("decline_nonpositive", None, zero,
                             zero, zero, zero)
@@ -474,8 +506,12 @@ def _canon_row_key(key) -> str:
     if not isinstance(key, str):
         return ""
     text = unicodedata.normalize("NFKC", str.__str__(key))
+    # Homoglyph fold (size8a): Cyrillic/Greek lookalikes in a
+    # verdict key ("w\u0456n") canon'd to a non-ASCII string
+    # that matched nothing.  _KEY_CONFUSABLES is the pool's
+    # fold table, resolved at call time.
     return "".join(
-        ch for ch in text.casefold()
+        _KEY_CONFUSABLES.get(ch, ch) for ch in text.casefold()
         if ch.isalnum()
         and unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
 
@@ -570,6 +606,7 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
         skipped += 1
         broken = rows is not None
     _seen = 0
+    _seen_alerts = set()
     while True:
         _seen += 1
         if _seen > _KELLY_ROW_CAP:
@@ -597,13 +634,28 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
             # __float__.  Non-dict rows are unreadable evidence.
             if not isinstance(r, dict):
                 raise TypeError("row not a dict")
+            # Row shape cap (size8a): a 200k-key row cost >1s of
+            # twin scanning per row on the order path; honest
+            # PerformanceBook rows carry ~11 short keys.
+            if dict.__len__(r) > 512:
+                raise TypeError("row too many keys")
             # Respelled twin key (size7a): {"r_net": 2,
             # "r_net\u200b": -1} is two contradictory reads of
             # one field — the row is absent evidence, never the
             # exact-key claim another reader might not pick.
             for _k in dict.keys(r):
-                if _k != "r_net" and _canon_row_key(_k) == "rnet":
-                    raise TypeError("respelled r_net twin")
+                if isinstance(_k, str) \
+                        and len(str.__str__(_k)) > 128:
+                    raise TypeError("row key too long")
+                # Respelled twins of ANY verdict field (size8a):
+                # win/result/pnl_money respellings contradicted
+                # r_net while only the exact key was checked.
+                if _k not in ("r_net", "win", "result",
+                              "pnl_money", "alert_id") and \
+                        _canon_row_key(_k) in (
+                            "rnet", "win", "result", "pnlmoney",
+                            "alertid"):
+                    raise TypeError("respelled verdict twin")
             raw_r = dict.__getitem__(r, "r_net")
             value = _plain_float(raw_r)
             if value is None:
@@ -616,15 +668,49 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
                     raise TypeError("win field contradicts r_net")
             if dict.__contains__(r, "result"):
                 _res = dict.__getitem__(r, "result")
-                if isinstance(_res, str):
-                    _res = str.__str__(_res).strip().lower()
-                    if (_res == "win") != (value > 0) and \
-                            _res in ("win", "loss", "breakeven"):
+                if not isinstance(_res, str):
+                    raise TypeError("result field unreadable")
+                _res = _canon_row_key(_res)
+                if (_res == "win") != (value > 0) and \
+                        _res in ("win", "loss", "breakeven"):
+                    raise TypeError(
+                        "result field contradicts r_net")
+                if _res == "breakeven" and value != 0:
+                    raise TypeError(
+                        "result field contradicts r_net")
+            if dict.__contains__(r, "pnl_money"):
+                _pnl_raw = dict.__getitem__(r, "pnl_money")
+                if _pnl_raw is not None:
+                    _pnl = _plain_float(_pnl_raw)
+                    # Money sign is the same verdict as R sign
+                    # (size8a); opposite strict signs = forged
+                    # row.  Zero R with nonzero pnl (fees /
+                    # rounding) stays honest.
+                    if _pnl is None or (value > 0 and _pnl < 0) \
+                            or (value < 0 and _pnl > 0):
                         raise TypeError(
-                            "result field contradicts r_net")
-                    if _res == "breakeven" and value != 0:
-                        raise TypeError(
-                            "result field contradicts r_net")
+                            "pnl_money contradicts r_net")
+            if dict.__contains__(r, "alert_id"):
+                _aid = dict.__getitem__(r, "alert_id")
+                _aid_key = None
+                if isinstance(_aid, (str, int)) \
+                        and not isinstance(_aid, bool) and (
+                            not isinstance(_aid, str)
+                            or len(str.__str__(_aid)) <= 256):
+                    _aid_key = _layer_key(_aid)
+                elif type(_aid) is float \
+                        and math.isfinite(_aid) \
+                        and _aid == int(_aid) \
+                        and abs(_aid) <= 10 ** 18:
+                    _aid_key = str(int(_aid))
+                # One alert, one closed trade (size8a): the same
+                # alert_id x20 (duplicate-close shape) minted
+                # the Kelly cap from a single win.  Unknown /
+                # empty identity carries no dedupe claim.
+                if _aid_key:
+                    if _aid_key in _seen_alerts:
+                        raise TypeError("duplicate alert_id")
+                    _seen_alerts.add(_aid_key)
         except Exception:  # noqa: BLE001 - unreadable row skipped
             # r_net=10**400: float() overflows — skipped like any
             # other unreadable row, never raised (exec3).  A row
@@ -775,12 +861,26 @@ def _layer_key(layer_id) -> str:
     release the respelled leg."""
     if isinstance(layer_id, str):
         text = str.__str__(layer_id)
+        if len(text) > 512:
+            # A megabyte identity cost ~0.65s of normalization
+            # on EVERY pool read (size8a); alert ids are short.
+            raise ValueError("layer id too long")
     elif isinstance(layer_id, bool) or layer_id is None:
-        text = ""
+        # Junk identity is not the empty identity (size8a):
+        # None/True canonicalized to "" and could book/release
+        # the honest empty-alert_id leg (adopted/manual base
+        # positions carry alert_id="").  Empty STRING stays a
+        # bookable identity; junk types raise.
+        raise ValueError("layer id unreadable")
     elif isinstance(layer_id, int):
         text = str(int.__int__(layer_id))
+    elif isinstance(layer_id, float) \
+            and math.isfinite(float.__float__(layer_id)):
+        text = repr(float.__float__(layer_id))
+    elif isinstance(layer_id, Decimal) and Decimal.is_finite(layer_id):
+        text = Decimal.__str__(layer_id)
     else:
-        text = str(layer_id)
+        raise ValueError("layer id unreadable")
     decomposed = unicodedata.normalize("NFKD", text)
     kept = []
     for c in decomposed:
@@ -892,10 +992,15 @@ class RiskPool:
         # RLock per pool serialises the ledger; lazy creation
         # under a guard for unpickled/__new__ pools.
         lock = self.__dict__.get("_lock")
-        if lock is None:
+        if type(lock) is not type(threading.RLock()):
+            # Forged/plain lock (size8a): a plain Lock deadlocks
+            # book_external_stop's move_stop delegation, a junk
+            # lock raised unnamed on the order path.  Only the
+            # pool's own RLock shape is trusted; anything else
+            # is replaced under the guard.
             with _POOL_LOCK_GUARD:
                 lock = self.__dict__.get("_lock")
-                if lock is None:
+                if type(lock) is not type(threading.RLock()):
                     lock = self._lock = threading.RLock()
         with lock:
             yield
@@ -913,9 +1018,16 @@ class RiskPool:
         layers = getattr(self, "_layers", None)
         if type(layers) is not dict:
             return None
+        if dict.__len__(layers) > 4096:
+            # Forged mega-ledger (size8a): every read rescanned
+            # and re-normalized every key.  A position's layers
+            # are a handful; past the cap the ledger is
+            # unreadable and books the whole envelope.
+            return None
         seen = set()
         for key, layer in dict.items(layers):
-            if type(key) is not str or key != _layer_key(key) \
+            if type(key) is not str or len(key) > 512 \
+                    or key != _layer_key(key) \
                     or type(layer) is not _PoolLayer \
                     or id(layer) in seen:
                 return None
@@ -1149,6 +1261,17 @@ class RiskPool:
             raise ValueError(
                 f"implausible stop for layer {layer_id}: "
                 f"{new_stop} vs entry {_entry_d}")
+        # Sub-tick adverse stop (size8a): authorize refuses this
+        # geometry, but move_stop refunded ~the whole leg to a
+        # stop 0.001 from entry (tick 0.01) — unrepresentable
+        # geometry minting headroom under an open layer.
+        _adverse = (_entry_d - new_stop_d) * _pool_direction(
+            layer.direction) if _pool_direction(
+                layer.direction) is not None else None
+        if _adverse is not None and Decimal(0) < _adverse \
+                < D(layer.tick_size):
+            raise ValueError(
+                f"sub-tick stop for layer {layer_id}: {new_stop}")
         old_stop = layer.stop
         # Unreadable/mutated layer fields raise ValueError (the
         # move_stop contract), never crash arithmetic or refund
@@ -1231,7 +1354,18 @@ class RiskPool:
             raise ValueError(
                 f"implausible external stop for layer {layer_id}: "
                 f"{new_stop}")
+        _dir = _pool_direction(layer.direction)
+        if _dir is not None and Decimal(0) < \
+                (entry - new_stop_d) * _dir < D(layer.tick_size):
+            raise ValueError(
+                f"sub-tick external stop for layer {layer_id}: "
+                f"{new_stop}")
         old_raw = layer.raw_risk()
+        try:
+            old_accounted = max(Decimal(0), D(layer.accounted),
+                                old_raw)
+        except ValueError:
+            old_accounted = old_raw
         old_stop = layer.stop
         layer.stop = new_stop_d
         try:
@@ -1246,7 +1380,12 @@ class RiskPool:
             # flipping stop claimed profit-side geometry the
             # envelope above had refused, refunding the pool.
             return self.move_stop(layer_id, new_stop_d)
-        layer.accounted = new_risk
+        # Widening never mints headroom (size8a): accounted was
+        # reset to the new raw risk, so widening from breakeven
+        # (reserve 50 booked) to raw 10 dropped consumption
+        # 50 -> 10 while risk ROSE.  The friction reserve is
+        # released only by raw tightening, never by widening.
+        layer.accounted = max(new_risk, old_accounted)
         return old_raw - new_risk
 
     def remove(self, layer_id: str) -> Decimal:

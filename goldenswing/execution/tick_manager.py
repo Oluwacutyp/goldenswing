@@ -83,6 +83,8 @@ _CONFUSABLES = {
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
     "\u0443": "y", "\u0456": "i", "\u0458": "j",
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
+    "\u0251": "a", "\u2113": "l", "\u0131": "i",
+    "\u017f": "s", "\u04bb": "h", "\u0501": "d",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
 }
@@ -151,13 +153,39 @@ def layer_identity(value) -> str:
     other respelling folds.  Non-str reads as no identity."""
     if not isinstance(value, str):
         return ""
-    text = _canon(value, separators=False).replace("_", "-")
-    parts = text.split("-")
-    return "-".join(
-        part[:-2] if part.endswith(".0")
-        and part[:-2].isdigit()
-        and all(c in "0123456789" for c in part[:-2]) else part
-        for part in parts)
+    # Size8c: ANY separator run (".", "/", ":", "+", "=", "|",
+    # "--", leading/trailing) is one hyphen, unicode decimal
+    # digits fold to ASCII, and numeric parts lose leading
+    # zeros / integral ".00" dress — "t.01", "t/1" and "t-1"
+    # are one consumed trigger, never three layers.
+    text = _canon(value, separators=False)
+    out = []
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == "." and out and out[-1].isdigit():
+            j = i + 1
+            while j < len(text) and text[j] == "0":
+                j += 1
+            if j > i + 1 and (j == len(text)
+                              or not text[j].isalnum()):
+                i = j
+                continue
+        if unicodedata.category(c) == "Nd":
+            out.append(str(unicodedata.digit(c)))
+        elif c.isalnum():
+            out.append(c)
+        else:
+            out.append("-")
+        i += 1
+    parts = []
+    for part in "".join(out).split("-"):
+        if not part:
+            continue
+        if part.isdigit():
+            part = part.lstrip("0") or "0"
+        parts.append(part)
+    return "-".join(parts)
 
 
 # Price/volume magnitude envelope (geo4b): the executor's
@@ -823,12 +851,17 @@ def _locked(fn):
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
         lock = self.__dict__.get("_lock")
+        if type(lock) is not type(threading.RLock()):
+            # Size8c: a forged no-op context manager in _lock
+            # ran "serialised" methods concurrently and
+            # double-booked partials/layers.
+            lock = None
         if lock is None:      # unpickled / __new__-built instance
             # win6b: lazy creation raced — two threads minted
             # two locks and ran "serialised" methods concurrently.
             with _LOCK_CREATE_GUARD:
                 lock = self.__dict__.get("_lock")
-                if lock is None:
+                if type(lock) is not type(threading.RLock()):
                     lock = self._lock = threading.RLock()
         with lock:
             return fn(self, *args, **kwargs)
@@ -1312,7 +1345,11 @@ class TickManager:
         (the runner owns pricing/specs, this class owns state).
         """
         st = self._state(ticket)
-        vol = _pos_fin(volume)
+        # Size8c: exact Decimal volume is honest dress (the
+        # sizing path's own shape); a Decimal subclass stays out.
+        vol = _pos_fin(float(volume)) \
+            if type(volume) is Decimal and volume.is_finite() \
+            else _pos_fin(volume)
         current = _pos_fin(st.pos.volume) if st is not None else None
         orig = _pos_fin(st.pos.orig_volume) if st is not None else None
         if st is None or _is_true(st.pos.closed) or vol is None \
@@ -1320,6 +1357,16 @@ class TickManager:
             return False
         if orig is not None:
             current = min(current, orig)
+        # Size8c: off-grid/denormal external legs banked a
+        # remainder no broker grid holds and re-banked dust
+        # against it (apply() already refused this shape; the
+        # external seam did not).  A full remainder still banks.
+        _step = _volume_step(self.tick_cfg)
+        _grid_q = round(vol / _step)
+        if vol != current and (_grid_q < 1
+                               or abs(_grid_q * _step - vol)
+                               > 1e-9):
+            return False
         if vol > current:
             # Size5c: an external partial larger than the tracked
             # position is a corrupt claim — capping it closed
@@ -2354,14 +2401,24 @@ class TickManager:
                 # fires, carrying the skipped tiers with it.
                 step = _volume_step(tcfg)
                 prev_cum = sum(f for _t, f in tiers[:tiers_done])
-                banked_q = _quantize_down(prev_cum * orig, step)
+                # Size8c: external partials (runner trims) bank
+                # volume outside tiers_done — the tier leg is
+                # the cumulative declared split minus ALL
+                # volume already banked, never the full tier
+                # fraction on top of a trim (0.04 trimmed +
+                # 0.05 tier banked 90% at the 50% tier).
+                banked_q = max(
+                    _quantize_down(prev_cum * orig, step),
+                    round(orig - volume, 8))
                 cum = prev_cum
                 for idx in range(tiers_done, len(tiers)):
                     trig_r, frac = tiers[idx]
                     if pos.best_r < trig_r:
                         break
                     cum += frac
-                    vol = _quantize_down(cum * orig, step) - banked_q
+                    vol = _quantize_down(round(
+                        _quantize_down(cum * orig, step)
+                        - banked_q, 8), step)
                     vol = round(min(vol, volume), 8)
                     if 0 < round(volume - vol, 8) < step and vol < volume:
                         vol = round(vol - step, 8)
@@ -2381,9 +2438,14 @@ class TickManager:
             if crossed:
                 frac = _fin(getattr(ex, "partial_frac", None))
                 step = _volume_step(tcfg)
-                vol = _quantize_down(
+                # Size8c: same cumulative rule as tiers — an
+                # external trim already banked part of the
+                # declared pool split.
+                vol = _quantize_down(round(
                     (min(max(frac, 0.0), 1.0)
-                     if frac is not None else 0.0) * orig, step)
+                     if frac is not None else 0.0) * orig
+                    - max(0.0, round(orig - volume, 8)), 8),
+                    step)
                 vol = round(min(vol, volume), 8)
                 if 0 < round(volume - vol, 8) < step and vol < volume:
                     vol = round(vol - step, 8)

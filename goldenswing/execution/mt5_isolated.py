@@ -1006,6 +1006,13 @@ class IsolatedMT5Feed:
                 raise
             except Exception:  # noqa: BLE001 — unknown margin
                 return None
+            # Strict wire type (size8b): JSON numbers arrive
+            # int/float; Decimal/Fraction/numpy32 results are
+            # corrupt shapes at this seam, mirroring the
+            # direct executor's _strict_num.
+            if isinstance(result, bool) or not isinstance(
+                    result, (int, float)):
+                return None
             margin = _num(result)
             return margin if margin is not None \
                 and 0.01 <= margin <= 1e15 else None
@@ -1015,6 +1022,12 @@ class IsolatedMT5Feed:
         probe = calc(vol * 2.0)
         if probe is None \
                 or not 1.5 * margin <= probe <= 4.0 * margin:
+            return None
+        # Sandwich re-verify (size8b): real volume again
+        # after the probe must agree with the first number.
+        again = calc(vol)
+        if again is None or abs(again - margin) \
+                > max(0.01, 0.02 * margin):
             return None
         return margin
 
@@ -1061,9 +1074,12 @@ class IsolatedMT5Feed:
             for key in money:
                 acct[key] = None
         currency = acct.get("currency")
-        if not (isinstance(currency, str)
-                and 1 <= len(currency) <= 8
-                and all(33 <= ord(c) <= 126 for c in currency)):
+        # 3-letter code or absent (size8b): "U$D"/"USDX" rode
+        # as account currency; case normalised.
+        if isinstance(currency, str) and len(currency) == 3 \
+                and currency.isascii() and currency.isalpha():
+            acct["currency"] = currency.upper()
+        else:
             acct["currency"] = ""
         login = _ticket_int(acct.get("login"))
         acct["login"] = login if login is not None else 0
@@ -1383,9 +1399,9 @@ class IsolatedMT5Executor:
                 or max(abs(balance), abs(equity), abs(free)) > 1e15 \
                 or free > equity + max(0.02, abs(equity) * 1e-9) \
                 or not (isinstance(currency, str)
-                        and 1 <= len(currency) <= 8
-                        and all(33 <= ord(c) <= 126
-                                for c in currency)):
+                        and len(currency) == 3
+                        and currency.isascii()
+                        and currency.isalpha()):
             raise TypeError(
                 f"worker account_state reply corrupt ({result!r})")
         connected = result.get("connected") is True
@@ -1396,7 +1412,7 @@ class IsolatedMT5Executor:
         mode = result.get("trade_mode")
         return AccountState(
             balance=balance, equity=equity, free_margin=free,
-            currency=currency,
+            currency=currency.upper(),
             connected=connected,
             login=login if login is not None
             and 0 < login < 2 ** 63 else None,

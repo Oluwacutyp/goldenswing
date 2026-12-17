@@ -76,10 +76,17 @@ def _plain(v) -> float | None:
         if isinstance(v, float):
             out = float.__float__(v)
         elif isinstance(v, int):
+            if int.__int__(v).bit_length() > 4096:
+                return None
             out = float(int.__int__(v))
         elif isinstance(v, Decimal):
+            if len(Decimal.as_tuple(v).digits) > 64:
+                return None
             out = float(Decimal.__str__(v))
         elif type(v) is Fraction:
+            if v.numerator.bit_length() > 8192 \
+                    or v.denominator.bit_length() > 8192:
+                return None
             out = v.numerator / v.denominator
         elif type(v).__module__ == "numpy" \
                 and type(v).__name__ != "bool_":
@@ -94,20 +101,39 @@ def _plain(v) -> float | None:
     return out if math.isfinite(out) else None
 
 
+_MODE_CONFUSABLES = {
+    "\u0406": "I", "\u0456": "I", "\u041e": "O",
+    "\u043e": "O", "\u039f": "O", "\u03bf": "O",
+    "\u0410": "A", "\u0430": "A", "\u0415": "E",
+    "\u0435": "E", "\u0421": "C", "\u0441": "C",
+    "\u0420": "P", "\u0440": "P", "\u0425": "X",
+    "\u0445": "X", "\u0422": "T", "\u0442": "T",
+    "\u041d": "H", "\u041a": "K", "\u041c": "M",
+    "\u0412": "B", "\u0405": "S", "\u0455": "S",
+    "0": "O",
+}
+
+
 def _canon_mode(mode) -> str | None:
     """Canonical mode word (size7a): respellings of FIXED_LOTS
     (zero-width, hyphen/space separators, fullwidth) previously
     missed FAST_GROWTH_MODES and bypassed the one-trade guard
-    while still accepting the minimum."""
+    while still accepting the minimum.  Size8a: homoglyphs
+    (Cyrillic I/O), tab/dot/slash separators and digit-0-for-O
+    bypassed it the same way — every non-alphanumeric run is
+    one separator, lookalikes fold to their Latin twin."""
     if mode is None:
         return ""
     if not isinstance(mode, str):
         return None
     text = unicodedata.normalize("NFKC", str.__str__(mode))
-    text = "".join(
-        ch for ch in text
-        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
-    text = text.strip().upper().replace("-", "_").replace(" ", "_")
+    kept = []
+    for ch in text:
+        if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+            continue
+        ch = _MODE_CONFUSABLES.get(ch, ch)
+        kept.append(ch if ch.isalnum() else "_")
+    text = "".join(kept).upper()
     while "__" in text:
         text = text.replace("__", "_")
     return text.strip("_")
@@ -168,7 +194,15 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
         # verified cover against money that cannot exist.
         _free is not None and _equity is not None and _equity > 0
         and _free > _equity + 0.01)
-    if _shield_bad or _sl is None or _target is None \
+    # Past-money envelope (size8a): sl/equity/target at 1e308
+    # accepted the minimum with inf-scale min_risk/pct evidence
+    # journaled as a 300-digit number.  The sizing core's money
+    # ceiling is 1e15; past it the account read is corrupt.
+    _past_money = any(
+        v is not None and v > 1e15
+        for v in (_sl, _target, _equity, _free, _req))
+    if _shield_bad or _past_money or _sl is None \
+            or _target is None \
             or _equity is None or _equity <= 0 or _sl <= 0 \
             or _target < 0:
         return {"decision": "skip", "lots": 0.0, "min_risk": 0.0,
@@ -282,7 +316,9 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     (size4a; callers also guard, this is the pure layer)."""
     equity_plain = _plain(equity)
     if not isinstance(decision, dict) or not decision \
-            or equity_plain is None or equity_plain <= 0:
+            or dict.__len__(decision) > 512 \
+            or equity_plain is None or equity_plain <= 0 \
+            or equity_plain > 1e15:
         return "Risk: min lot n/a"
     # Stored dict values / stored numbers only (size6a), each
     # field snapshotted once (size7a).  A respelled twin key is
@@ -291,6 +327,8 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
               "target_risk", "mode", "guards", "warnings",
               "exceeds_halt_allowance", "log"}
     for _k in dict.keys(decision):
+        if isinstance(_k, str) and len(str.__str__(_k)) > 128:
+            return "Risk: min lot n/a"
         if isinstance(_k, str) and _k not in _known:
             _canon = "".join(
                 ch for ch in unicodedata.normalize(
@@ -321,9 +359,14 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         if lots_raw is not None and lots != 0.0:
             return "Risk: min lot n/a"
         log = _get("log")
+        # One status line (size8a): a forged log carried
+        # newlines + a megabyte of text into /status.
+        log_text = "".join(
+            ch if ch.isprintable() else " "
+            for ch in str.__str__(log)[:200]) \
+            if isinstance(log, str) else "skipped"
         return (f"SKIP: min lot risk "
-                f"${min_risk:.2f} — "
-                f"{str.__str__(log) if isinstance(log, str) else 'skipped'}")
+                f"${min_risk:.2f} — {log_text}")
     pct_raw = _get("min_risk_pct")
     pct_plain = _plain(pct_raw)
     if pct_plain is None and isinstance(pct_raw, float) \
@@ -346,6 +389,7 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     # minimum or normal-sizing None, canonical known mode, and
     # a bool halt flag agreeing with the 15% allowance.
     if verdict != "accept" or target is None or target < 0 \
+            or target > 1e15 or min_risk > 1e15 \
             or mode not in ("", "PERCENT") + tuple(FAST_GROWTH_MODES) \
             or str.__str__(mode_raw) != mode \
             or pct_plain is None or min_risk <= 0 \

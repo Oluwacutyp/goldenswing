@@ -112,7 +112,9 @@ def test_account_flips_real_between_filling_retries():
     fake = FlipFill([0, 0, 0, 2])
     res = MT5Executor(fake).place_order(req())
     assert res.ok is False
-    assert len(fake.sent) == 1      # second attempt never sent
+    # Size8b re-judges margin/demo at every send boundary:
+    # the flip is caught before the FIRST send now.
+    assert len(fake.sent) == 0      # no attempt ever sent
 
 
 def test_disconnected_terminal_never_sends():

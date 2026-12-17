@@ -518,10 +518,10 @@ _READ_COMMANDS = frozenset({
 
 def _command_rw(runner) -> _CommandRWLock:
     lock = getattr(runner, "_command_rw_lock", None)
-    if lock is None:
+    if type(lock) is not _CommandRWLock:
         with _LOCK_CREATE_GUARD:
             lock = getattr(runner, "_command_rw_lock", None)
-            if lock is None:
+            if type(lock) is not _CommandRWLock:
                 lock = _CommandRWLock()
                 runner._command_rw_lock = lock
     return lock
@@ -529,10 +529,13 @@ def _command_rw(runner) -> _CommandRWLock:
 
 def _runner_lock(runner, attr: str) -> threading.RLock:
     lock = getattr(runner, attr, None)
-    if lock is None:
+    if type(lock) is not type(threading.RLock()):
+        # Size8c: a forged no-op context manager stored as the
+        # mutation lock ran "serialised" sends/bookings
+        # concurrently — duplicate triggers double-booked.
         with _LOCK_CREATE_GUARD:
             lock = getattr(runner, attr, None)
-            if lock is None:
+            if type(lock) is not type(threading.RLock()):
                 lock = threading.RLock()
                 setattr(runner, attr, lock)
     return lock
@@ -960,10 +963,11 @@ def _spec_money(spec, distance, volume) -> float | None:
     as a cent at the policy gate.  The tick geometry is the
     ledger's own arithmetic (RiskPool raw risk); money_for_move
     must agree with it or the spec is unreadable."""
-    dist = _finite_float(distance)
-    vol = _finite_float(volume)
-    tick_size = _finite_float(getattr(spec, "tick_size", None))
-    tick_value = _finite_float(getattr(spec, "tick_value", None))
+    # Size8c: Decimal/Fraction dress reads stored here too.
+    dist = _layer_num(distance)
+    vol = _layer_num(volume)
+    tick_size = _layer_num(getattr(spec, "tick_size", None))
+    tick_value = _layer_num(getattr(spec, "tick_value", None))
     if dist is None or dist < 0 or vol is None or vol < 0 \
             or tick_size is None or tick_size <= 0 \
             or tick_value is None or tick_value <= 0:
@@ -975,7 +979,7 @@ def _spec_money(spec, distance, volume) -> float | None:
     if not callable(money):
         return None
     try:
-        claimed = _finite_float(money(abs(dist), vol))
+        claimed = _layer_num(money(abs(dist), vol))
     except Exception:  # noqa: BLE001 - unpriceable spec
         return None
     if claimed is None or claimed < 0 \
@@ -983,6 +987,27 @@ def _spec_money(spec, distance, volume) -> float | None:
                 1e-6, computed * 1e-6):
         return None
     return computed
+
+
+def _guard_money(spec, distance, volume) -> float | None:
+    """Risk money for guard/open-risk seams (size8c).
+
+    The guard trusted money_for_move alone: a spec claiming
+    $0.01 for a $25 risk (its own tick geometry pricing $25)
+    judged the order inside every room check.  When tick
+    geometry is present it must agree (_spec_money); a legacy
+    spec with no tick fields keeps its claimed money, read in
+    honest dress only."""
+    if getattr(spec, "tick_size", None) is not None or \
+            getattr(spec, "tick_value", None) is not None:
+        return _spec_money(spec, distance, volume)
+    money = getattr(spec, "money_for_move", None)
+    if not callable(money):
+        return None
+    try:
+        return _layer_num(money(distance, volume))
+    except Exception:  # noqa: BLE001 - unpriceable spec
+        return None
 
 
 def _exact_dict(value) -> dict | None:
@@ -16285,8 +16310,10 @@ class MT5Runner:
         is junk (refuse, retry when readable).  A leg leaving a
         sub-minimum remainder shrinks by a step; a leg at/above
         the held volume is the full remainder and sends whole."""
-        held_f = _strict_volume(held)
-        req_f = _finite_float(requested)
+        _held_n = _layer_num(held)
+        held_f = _held_n if _held_n is not None and \
+            0.001 <= _held_n <= 100.0 else None
+        req_f = _layer_num(requested)
         if held_f is None or req_f is None or req_f <= 0:
             return None
         if req_f >= held_f - 1e-9:
@@ -16297,9 +16324,18 @@ class MT5Runner:
             spec = None
         if spec is None:
             return None
-        step = _finite_float(getattr(spec, "volume_step", None))
-        minv = _finite_float(getattr(spec, "volume_min", None))
-        maxv = _finite_float(getattr(spec, "volume_max", None))
+        # Size8c: spec grid snapshotted read-twice — a spec
+        # flipping step between reads quantized on a grid the
+        # broker does not trade.
+        _grid = tuple(_layer_num(getattr(spec, n, None))
+                      for n in ("volume_step", "volume_min",
+                                "volume_max"))
+        _grid2 = tuple(_layer_num(getattr(spec, n, None))
+                       for n in ("volume_step", "volume_min",
+                                 "volume_max"))
+        if _grid != _grid2:
+            return None
+        step, minv, maxv = _grid
         if step is None or minv is None or step < 0.001 \
                 or minv <= 0 or step > minv or minv > 100.0 \
                 or (maxv is not None
@@ -16336,9 +16372,13 @@ class MT5Runner:
             return False
         # Exec5: frac<0 fell into sub-minimum branch and closed
         # the WHOLE position; junk frac/volume likewise.
-        _frac = _finite_float(frac)
-        _pvol = _strict_volume(getattr(pos, "volume", None))
-        _price = _strict_price(price)
+        _frac = _layer_num(frac)
+        _pvol_n = _layer_num(getattr(pos, "volume", None))
+        _pvol = _pvol_n if _pvol_n is not None and \
+            0.001 <= _pvol_n <= 100.0 else None
+        _price_n = _layer_num(price)
+        _price = _price_n if _price_n is not None and \
+            1e-4 <= _price_n <= 1e7 else None
         if _frac is None or not 0 < _frac <= 1 or _pvol is None \
                 or _price is None:
             # Size6c: held volume past the 100-lot envelope sent
@@ -16368,13 +16408,13 @@ class MT5Runner:
             # unquantized dust volume; the minimum field is
             # volume_min (min_volume never existed on the spec,
             # so a broker minimum above 0.01 was never read).
-            step = _finite_float(getattr(spec, "volume_step", None))
+            step = _layer_num(getattr(spec, "volume_step", None))
             _min_raw = getattr(spec, "volume_min", None)
             if _min_raw is None:
                 _min_raw = getattr(spec, "min_volume", None)
-            minv = _finite_float(_min_raw)
+            minv = _layer_num(_min_raw)
             _max_raw = getattr(spec, "volume_max", None)
-            maxv = _finite_float(_max_raw) \
+            maxv = _layer_num(_max_raw) \
                 if _max_raw is not None else 100.0
             if step is None or minv is None or step < 0.001 \
                     or minv <= 0 or step > minv or minv > 100.0 \
@@ -16394,6 +16434,21 @@ class MT5Runner:
             rounding="ROUND_FLOOR") * _step)
         vol = round(vol, 8)
         remainder = round(_pvol - vol, 8)
+
+        def _filled_on_grid(filled) -> bool:
+            # Size8c: an off-grid/denormal filled claim booked
+            # a remainder no broker grid holds and re-banked
+            # dust; 0/absent is the legacy full-fill shape, a
+            # full remainder banks whole.
+            if filled is None or filled == 0:
+                return True
+            if filled < 0 or filled > _pvol + 1e-9:
+                return False
+            if abs(filled - _pvol) <= 1e-9:
+                return True
+            _q = round(filled / step)
+            return _q >= 1 and filled >= minv - 1e-9 and \
+                abs(_q * step - filled) <= 1e-9
         if vol > maxv and remainder >= minv:
             # Size6c: volume_max was never read — a partial above
             # the broker maximum sent raw and died unnamed at the
@@ -16420,7 +16475,13 @@ class MT5Runner:
                 return False
             # Exec5 DONE_PARTIAL: filled < held is not a full
             # close — book the filled leg, keep tracking.
-            _filled = _finite_float(getattr(res, "volume", None))
+            _filled = _layer_num(getattr(res, "volume", None))
+            if not _filled_on_grid(_filled):
+                self.journal.log_note(
+                    f"mt5 {reason}: partial close ticket {ticket} "
+                    f"filled {_filled!r} off the broker grid — "
+                    "book unchanged, reconcile")
+                return False
             if _filled is not None and 0 < _filled \
                     < float(pos.volume) - 1e-9:
                 leg = self._book_partial_leg(
@@ -16460,7 +16521,13 @@ class MT5Runner:
                 f"{ticket} ({getattr(res, 'message', res)})")
             return False
         # Exec5 DONE_PARTIAL: book filled volume, not requested.
-        _filled = _finite_float(getattr(res, "volume", None))
+        _filled = _layer_num(getattr(res, "volume", None))
+        if not _filled_on_grid(_filled):
+            self.journal.log_note(
+                f"mt5 {reason}: partial close ticket {ticket} "
+                f"filled {_filled!r} off the broker grid — "
+                "book unchanged, reconcile")
+            return False
         if _filled is not None and _filled > vol:
             # Size6c: a fill ABOVE the request (up to the whole
             # position) booked only the requested leg, leaving a
@@ -23409,7 +23476,9 @@ class MT5Runner:
             # Size7c: a junk journal_path type crashed the
             # manifest (TypeError is not OSError).
             _size = 0
-        _cap_raw = _finite_float(getattr(self.cfg, "risk_pct", None))
+        # Size8c: Decimal-dress cap read junk and loosened a
+        # tight 0.5% cap to the 2% default in the manifest.
+        _cap_raw = _layer_num(getattr(self.cfg, "risk_pct", None))
         _cap = _cap_raw if _cap_raw is not None \
             and 0 < _cap_raw <= 0.10 else 0.02
         _cold = min(0.01, _cap)
@@ -23467,43 +23536,112 @@ class MT5Runner:
         Returns (fraction, evidence dict); the evidence is journaled
         by the callers that size orders.
         """
-        _playbook = playbook or "hot_scalp"
+        # Size8c: an explicit junk/empty population is NOT the
+        # hot_scalp default — a respelled live_context naming
+        # no population read hot_scalp's Kelly at the account
+        # cap.  Only an absent population defaults; a named
+        # one must be exact stored text in playbook shape.
+        if playbook is None:
+            _playbook = "hot_scalp"
+        elif isinstance(playbook, str) and _PB_NAME_RE.match(
+                str.__str__(playbook).strip()):
+            _playbook = str.__str__(playbook).strip()
+        else:
+            _playbook = None
         # The account cap is the ceiling for EVERY population: a
         # signal-carried risk_cap (live_context) larger than
         # cfg.risk_pct previously sized past the account cap
         # (cap=0.50 -> fraction 0.25 on a 0.02 account), and a
         # junk/negative cap produced a negative fraction
-        # (risk/sizing lane 2026-12-13).  Junk cap = account cap.
+        # (risk/sizing lane 2026-12-13).  Size8c: Decimal/
+        # Fraction/numpy dress reads at its stored value (a
+        # Decimal desk cap of 0.005 read junk and the account
+        # cap sized 4x the desk ceiling); an explicit junk cap
+        # fails TIGHT to the floor, never loose to the account.
         def _sane_cap(v):
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                return None
-            try:
-                f = float(v)
-            except (OverflowError, ValueError):
-                return None
+            f = _layer_num(v)
             # Config caps risk_pct at 0.10 (size5a): a mutated
             # 0.5 read as a sane cap and quarter-Kelly sized
-            # 25% of equity.  Past the config ceiling = junk,
-            # the documented default cap stands.
-            return f if math.isfinite(f) and 0 < f <= 0.10 else None
+            # 25% of equity.  Past the config ceiling = junk.
+            return f if f is not None and 0 < f <= 0.10 else None
         _account_cap = _sane_cap(getattr(self.cfg, "risk_pct", None)) \
             or 0.02
+        _cap_junk = cap is not None and _sane_cap(cap) is None
         _cap = _sane_cap(cap) if cap is not None else None
         _cap = min(_cap, _account_cap) if _cap is not None \
-            else _account_cap
-        try:
-            rows = [r for r in self.journal.performance().rows
-                    if r.get("playbook") == _playbook]
-        except Exception:  # noqa: BLE001 - cold start, never a guess
-            rows = []
+            else (min(_account_cap, 0.005) if _cap_junk
+                  else _account_cap)
+        rows = []
+        _deduped = 0
+        if _playbook is not None:
+            try:
+                _raw_rows = self.journal.performance().rows
+                if type(_raw_rows) in (list, tuple) and len(
+                        _raw_rows) <= 50000:
+                    _seen = set()
+                    for r in list(list.__iter__(_raw_rows)) \
+                            if type(_raw_rows) is list else \
+                            list(tuple.__iter__(_raw_rows)):
+                        # Stored rows only: a lying get() claimed
+                        # hot_scalp over a stored other-population
+                        # row and pooled its wins into this Kelly.
+                        if not isinstance(r, dict):
+                            continue
+                        _pb = _stored_get(r, "playbook")
+                        if not isinstance(_pb, str) or \
+                                str.__str__(_pb) != _playbook:
+                            continue
+                        # Size8c dedup (residual): one trade
+                        # replayed under one alert_id (any
+                        # respelling) with one outcome is ONE
+                        # sample — 30 copies minted the cap from
+                        # a single win.  A reused id with a
+                        # different outcome is a distinct trade.
+                        _aid = _stored_get(r, "alert_id")
+                        _aid_id = _layer_identity(
+                            _aid if isinstance(_aid, str)
+                            else str(_aid) if type(_aid) in (
+                                int, float) else "")
+                        if _aid_id:
+                            _fp = (
+                                _aid_id,
+                                _layer_num(_stored_get(r, "r_net")),
+                                _layer_num(_stored_get(
+                                    r, "pnl_money")),
+                                _stored_get(r, "direction")
+                                if type(_stored_get(
+                                    r, "direction")) is int
+                                else None,
+                                _stored_str(_stored_get(r, "phase")),
+                                _stored_str(_stored_get(r, "mode")),
+                                _stored_str(_stored_get(
+                                    r, "source")))
+                            if _fp in _seen:
+                                _deduped += 1
+                                continue
+                            _seen.add(_fp)
+                        rows.append(r)
+            except Exception:  # noqa: BLE001 - cold, never a guess
+                rows = []
         evidence = kelly_fraction(rows, cap=_cap)
-        fraction = float(evidence["fraction"])
+        fraction = _layer_num(evidence.get("fraction")) \
+            if isinstance(evidence, dict) else None
+        if fraction is None or not 0 < fraction:
+            fraction = min(0.01, _cap)
+            evidence = {"fraction": fraction,
+                        "source": "cold_start"}
         if fraction > _cap:
             # The cap binds the cold start too (see docstring).
             fraction = _cap
             evidence = dict(evidence)
             evidence["fraction"] = fraction
             evidence["cap_applied"] = True
+        if _deduped:
+            evidence = dict(evidence)
+            evidence["deduped_rows"] = _deduped
+        if _cap_junk:
+            evidence = dict(evidence)
+            evidence["cap_junk"] = True
         # Streak throttle (risk lane 2026-12-12, measured in
         # scripts/risk_sizing_sim.py): after >=3 consecutive
         # losses the fraction halves.  On the negative-edge
@@ -23511,17 +23649,35 @@ class MT5Runner:
         # max DD 0.471 -> 0.288; on the positive scenario it
         # costs ~10% median terminal equity.  The 6-loss halt
         # still decides stopping; this only sizes smaller
-        # inside a losing run.
-        try:
-            _streak = int(self.guards.state.get(
-                "consecutive_losses", 0))
-        except Exception:  # noqa: BLE001 - no streak read, no throttle
-            _streak = 0
-        if _streak >= 3:
+        # inside a losing run.  Size8c: stored state only (a
+        # lying get() hid a real streak), honest dress reads
+        # stored, and a present-but-junk streak throttles —
+        # unreadable loss state sizes smaller, never full.
+        _streak = 0
+        _streak_unreadable = False
+        _guards = getattr(self, "guards", None)
+        _state = getattr(_guards, "state", None) \
+            if _guards is not None else None
+        if _state is not None:
+            if not isinstance(_state, dict):
+                _streak_unreadable = True
+            elif dict.__contains__(_state, "consecutive_losses"):
+                _raw_streak = dict.get(
+                    _state, "consecutive_losses")
+                _streak_f = _layer_num(_raw_streak)
+                if _streak_f is None or _streak_f < 0 or \
+                        _streak_f != int(_streak_f) or \
+                        _streak_f > 10000:
+                    _streak_unreadable = True
+                else:
+                    _streak = int(_streak_f)
+        if _streak >= 3 or _streak_unreadable:
             fraction *= 0.5
             evidence = dict(evidence)
             evidence["fraction"] = fraction
-            evidence["streak_throttle"] = _streak
+            evidence["streak_throttle"] = (
+                _streak if not _streak_unreadable
+                else "unreadable")
         if playbook is not None or cap is not None:
             # The desk path names its population + cap on the
             # evidence, so the record reconstructs the size; the
@@ -24521,8 +24677,21 @@ class MT5Runner:
                 "(filled layer unbooked — pool understates)",
                 exc)
             return _drain("symbol spec unreadable")
-        if pool.authorize(alert_id, lots_v, entry_v, stop_v,
-                          direction_v, spec):
+        try:
+            _authorized = pool.authorize(
+                alert_id, lots_v, entry_v, stop_v,
+                direction_v, spec)
+        except Exception as exc:  # noqa: BLE001
+            # Size8c: a ledger dying mid-booking propagated
+            # after add_layer — funding stayed unconsumed and
+            # headroom spendable.  Drain + named False instead.
+            self._swallow_note(
+                "pool_book_layer",
+                f"pool authorize for ticket {tkt} "
+                "(filled layer unbooked — headroom drained)",
+                exc)
+            return _drain("pool authorize raised")
+        if _authorized is True:
             return True
         realized = _spec_money(
             spec, abs(entry_v - stop_v), lots_v)
@@ -24533,21 +24702,38 @@ class MT5Runner:
         # Book reality over the ceiling / under a duplicate key.
         key = alert_id
         suffix = 2
-        existing_ids = set(pool.layer_ids())
+        try:
+            existing_ids = set(pool.layer_ids())
+        except Exception as exc:  # noqa: BLE001 - drain, named
+            self._swallow_note(
+                "pool_book_layer",
+                f"pool layer_ids for ticket {tkt} "
+                "(filled layer unbooked — headroom drained)",
+                exc)
+            return _drain("pool layer_ids raised")
         while key in existing_ids or any(
                 _layer_identity(key) == _layer_identity(existing)
                 for existing in existing_ids):
             key = f"{alert_id}#dup{suffix}"
             suffix += 1
         book_filled = getattr(pool, "book_filled", None)
-        if book_filled is None or not book_filled(
-                key, lots_v, entry_v, stop_v, direction_v, spec):
+        try:
+            _booked = book_filled(
+                key, lots_v, entry_v, stop_v, direction_v, spec) \
+                if callable(book_filled) else None
+        except Exception as exc:  # noqa: BLE001 - drain, named
+            self._swallow_note(
+                "pool_book_layer",
+                f"pool book_filled for ticket {tkt} "
+                "(filled layer unbooked — headroom drained)",
+                exc)
+            return _drain("pool book_filled raised")
+        if _booked is not True:
             return _drain("still unbookable over the ceiling")
         self.journal.log_note(
             f"mt5 pool: filled layer {alert_id!r} on ticket "
             f"{tkt} booked over the ceiling as {key!r} — "
-            f"consumption {pool.consumption()} of budget "
-            f"{pool.budget}, headroom {pool.headroom()}")
+            "consumption over budget, headroom 0")
         return True
 
     def _heal_pool(self, ticket: int, pos, layers) -> RiskPool | None:
@@ -27386,6 +27572,37 @@ class MT5Runner:
                    verdict: dict | None = None,
                    entry_bar: int | None = None,
                    score=None, funding=None, zone_d=None) -> None:
+        """Exactly-once layer dispatch (size8c): the whole
+        evaluate-size-gate-send-book sequence serialises on
+        the mutation lock, so a concurrent duplicate trigger
+        re-evaluates AFTER the first booking (trigger consumed,
+        layers grown) instead of both passing the policy gate
+        on the same snapshot and double-booking.  A reentrant
+        callback on the same thread refuses named — the RLock
+        alone let it nest inside the first dispatch."""
+        with _runner_lock(self, "_mutation_lock"):
+            if getattr(self, "_layer_dispatch_active", False) \
+                    is not False:
+                self._layer_skip(
+                    "layer.duplicate_inflight",
+                    "mt5: layer refused — a layer dispatch is "
+                    "already in progress (duplicate/reentrant "
+                    "trigger); exactly one booking per trigger")
+                return
+            self._layer_dispatch_active = True
+            try:
+                return self._try_layer_locked(
+                    pb, sig, stats, verdict=verdict,
+                    entry_bar=entry_bar, score=score,
+                    funding=funding, zone_d=zone_d)
+            finally:
+                self._layer_dispatch_active = False
+
+    def _try_layer_locked(self, pb, sig, stats: dict,
+                          verdict: dict | None = None,
+                          entry_bar: int | None = None,
+                          score=None, funding=None,
+                          zone_d=None) -> None:
         """A signal while holding at the max_positions cap: layer
         or skip.  (Rebuild 2026-11-28: holding with room under
         the cap routes to a NEW base order instead — _try_layer
@@ -28095,17 +28312,31 @@ class MT5Runner:
         # Step 5: the trigger that produced this layer is consumed
         # (stacking policy trigger_duplicate input).  Marked on
         # fill, never on placement attempt.
-        if type(getattr(self, "_layer_trigger_ids", None)) \
-                is not dict:
-            self._layer_trigger_ids = {}
-        trigger_ids = dict.setdefault(
-            self._layer_trigger_ids, ticket, set())
-        if type(trigger_ids) is set:
-            set.add(trigger_ids, _sig_alert_id(pb_name, sig))
+        # Size8c: preserve consumed triggers across container
+        # dress — a frozenset/list ledger (restored state) read
+        # "corrupt, unrecorded" and the same trigger re-armed;
+        # a dict subclass reset lost every consumed trigger.
+        _trig_book = getattr(self, "_layer_trigger_ids", None)
+        if isinstance(_trig_book, dict):
+            self._layer_trigger_ids = {
+                k: v for k, v in dict.items(_trig_book)}
         else:
+            self._layer_trigger_ids = {}
+        _prior_triggers = dict.get(
+            self._layer_trigger_ids, ticket)
+        trigger_ids = set(_prior_triggers) \
+            if type(_prior_triggers) in (
+                set, frozenset, list, tuple) else set()
+        if _prior_triggers is not None and type(
+                _prior_triggers) not in (
+                set, frozenset, list, tuple):
             self.journal.log_note(
                 f"mt5: layer trigger ledger for ticket {ticket} "
-                "corrupt — trigger consumption unrecorded")
+                "corrupt — consumed set rebuilt with this "
+                "fill's trigger")
+        set.add(trigger_ids, _sig_alert_id(pb_name, sig))
+        dict.__setitem__(
+            self._layer_trigger_ids, ticket, trigger_ids)
         layers = self.tick_manager.layers(ticket)
         # RiskPool booking + funding-event consumption (A13/§4.2).
         # Booking reality (5c): an over-ceiling fill still books,
@@ -28144,25 +28375,33 @@ class MT5Runner:
                 continue
             valid_events.append((str.__str__(key), inv, kind))
         if valid_events:
-            if type(getattr(self, "_funded_events", None)) \
-                    is not dict:
-                self._funded_events = {}
-            consumed = dict.setdefault(
-                self._funded_events, ticket, set())
-            if type(consumed) is set:
-                for key, _inv, _kind in valid_events:
-                    set.add(consumed, key)
+            # Size8c: same preservation as the trigger ledger
+            # — a frozenset consumed set rebuilt WITHOUT its
+            # prior events re-funded them for the next layer.
+            _fund_book = getattr(self, "_funded_events", None)
+            if isinstance(_fund_book, dict):
+                self._funded_events = {
+                    k: v for k, v in dict.items(_fund_book)}
             else:
-                # Corrupt consumed ledger: these events are
-                # consumed NOW under a clean set, journaled —
-                # never left re-fundable (order6c).
-                self.journal.log_note(
-                    f"mt5 layer: funding ledger for ticket "
-                    f"{ticket} corrupt — consumed set rebuilt "
-                    "with this fill's events")
-                dict.__setitem__(
-                    self._funded_events, ticket,
-                    {key for key, _i, _k in valid_events})
+                self._funded_events = {}
+            _prior_funded = dict.get(self._funded_events, ticket)
+            if type(_prior_funded) in (
+                    set, frozenset, list, tuple):
+                consumed = set(_prior_funded)
+            else:
+                if _prior_funded is not None:
+                    # Corrupt consumed ledger: these events are
+                    # consumed NOW under a clean set, journaled —
+                    # never left re-fundable (order6c).
+                    self.journal.log_note(
+                        f"mt5 layer: funding ledger for ticket "
+                        f"{ticket} corrupt — consumed set rebuilt "
+                        "with this fill's events")
+                consumed = set()
+            for key, _inv, _kind in valid_events:
+                set.add(consumed, key)
+            dict.__setitem__(
+                self._funded_events, ticket, consumed)
         # Move the broker SL to the roll target (base breakeven,
         # or a funding event's tighter invalidation) — only if it
         # tightens the current broker SL, never looser, and never
@@ -28969,8 +29208,9 @@ class MT5Runner:
             # Stored finite positive real or None (risk6b): a
             # float subclass whose __float__ claimed ~0 shrank a
             # held position's risk to nothing; _finite_float
-            # reads the stored value exactly.
-            f = _finite_float(v)
+            # reads the stored value exactly.  Size8c: Decimal
+            # dress reads stored, not unstopped-by-type.
+            f = _layer_num(v)
             return f if f is not None and f > 0 else None
 
         # Risk6b: exact containers only, mirroring
@@ -29007,8 +29247,9 @@ class MT5Runner:
             if risk_price is None or volume is None:
                 unstopped += 1
             else:
-                money = _finite_float(
-                    spec.money_for_move(risk_price, volume))
+                # Size8c: cross-checked money — a lying spec
+                # read held risk as a cent and minted headroom.
+                money = _guard_money(spec, risk_price, volume)
                 if money is None or money < 0:
                     unstopped += 1
                 else:
@@ -29039,8 +29280,8 @@ class MT5Runner:
             cfg_symbol = str.__str__(cfg_symbol) \
                 if isinstance(cfg_symbol, str) else None
             if symbol is not None and symbol == cfg_symbol:
-                money = _finite_float(spec.money_for_move(
-                    abs(entry - sl), volume))
+                money = _guard_money(
+                    spec, abs(entry - sl), volume)
                 if money is None or money < 0:
                     unstopped += 1
                 else:
@@ -29048,8 +29289,8 @@ class MT5Runner:
                 continue
             try:
                 foreign_spec = self.executor.symbol_spec(symbol)
-                money = _finite_float(foreign_spec.money_for_move(
-                    abs(entry - sl), volume))
+                money = _guard_money(
+                    foreign_spec, abs(entry - sl), volume)
             except Exception:  # noqa: BLE001 - unreadable foreign
                 # exposure is unstopped, never zero, never a crash
                 unstopped += 1
@@ -29098,6 +29339,9 @@ class MT5Runner:
                                          frozenset):
             return 999
         try:
+            _layer_pendings = sum(
+                1 for s in dict.values(pendings)
+                if getattr(s, "is_layer", False) is True)
             _pending_slots = sum(
                 1 for s in dict.values(pendings)
                 # Exact True only: is_layer="false"/1 is junk,
@@ -29108,6 +29352,12 @@ class MT5Runner:
                 if getattr(s, "is_layer", False) is not True)
         except Exception:  # noqa: BLE001 - dying pending row
             return 999
+        # Size8c: ONE layer pending rides its held parent; an
+        # orphan layer pending (no parent held) or a second
+        # layer pending is a committed slot — both rode free
+        # and filled over max_positions.
+        _free_layer = 1 if tickets else 0
+        _pending_slots += max(0, _layer_pendings - _free_layer)
         return len(tickets) + _pending_slots + len(foreign)
 
     def _check_risk_guards(self, pb, sig, lots: float, stop0: float,
@@ -29185,7 +29435,7 @@ class MT5Runner:
             _state = self._open_risk_state(spec)
             if not isinstance(_state, tuple) or len(_state) != 2:
                 raise ValueError("open risk state unreadable")
-            open_risk = _finite_float(_state[0])
+            open_risk = _layer_num(_state[0])
             unstopped = _counter_value(_state[1])
             _open_count = _counter_value(self._open_slot_count())
             # Size7c: a negative/NaN open-risk or junk count
@@ -29194,8 +29444,10 @@ class MT5Runner:
             if open_risk is None or open_risk < 0 \
                     or unstopped is None or _open_count is None:
                 raise ValueError("open risk state unreadable")
-            new_risk = _finite_float(spec.money_for_move(
-                _dist, lots))
+            # Size8c: cross-checked against tick geometry —
+            # money_for_move alone claiming $0.01 judged a
+            # $25 risk inside every room check.
+            new_risk = _guard_money(spec, _dist, lots)
             if new_risk is None or new_risk <= 0:
                 raise ValueError("new risk money unreadable")
             decision = self.guards.check_new_trade(
@@ -29391,7 +29643,9 @@ class MT5Runner:
         # False and disabled both legs — junk falls back to the
         # documented defaults (5% buffer, 40% shield), never off.
         def _pct(name, default):
-            v = _finite_float(getattr(self.cfg, name, None))
+            # Size8c: Decimal shield/buffer read junk and the
+            # looser defaults governed (90% shield -> 40%).
+            v = _layer_num(getattr(self.cfg, name, None))
             return v if v is not None and 0.0 <= v <= 100.0 else default
         buffer_pct = _pct("margin_buffer_pct", 5.0)
         shield_pct = _pct("margin_shield_pct", 40.0)
@@ -29403,13 +29657,15 @@ class MT5Runner:
                 f"margin: unreadable layer flag {is_layer!r} "
                 "— no order", pb.name)
             return False
-        lots_f = _strict_volume(lots)
+        _lots_n = _layer_num(lots)
+        lots_f = _lots_n if _lots_n is not None and \
+            0.001 <= _lots_n <= 100.0 else None
         # Risk6b: stored rows only; respelled margin rows refuse.
         _respelled = _respelled_acct_keys(
             acct, ("balance", "equity", "free_margin", "margin"))
-        free = _finite_float(_stored_get(acct, "free_margin")) \
+        free = _layer_num(_stored_get(acct, "free_margin")) \
             if isinstance(acct, dict) and not _respelled else None
-        equity = _finite_float(_stored_get(acct, "equity")) \
+        equity = _layer_num(_stored_get(acct, "equity")) \
             if isinstance(acct, dict) and not _respelled else None
         if lots_f is None or free is None \
                 or equity is None or equity <= 0 or free < 0 \
@@ -29419,10 +29675,13 @@ class MT5Runner:
                 f"equity {equity}, lots {lots!r}) — no order", pb.name)
             return False
         lots = lots_f
-        entry = _finite_float(getattr(sig, "entry_ref", None))
-        direction = getattr(sig, "direction", None)
-        if entry is None or entry <= 0 or isinstance(direction, bool) \
-                or direction not in (1, -1):
+        entry = _layer_num(getattr(sig, "entry_ref", None))
+        # _strict_direction, not _exact_direction (the later
+        # definition returns 0 for junk, never None).
+        direction = _strict_direction(
+            getattr(sig, "direction", None))
+        if entry is None or not 1e-4 <= entry <= 1e7 \
+                or direction is None:
             self._record_blocked(
                 f"margin: unreadable entry/direction (entry {entry}, "
                 f"direction {direction!r}, lots {lots:.2f}) — "
@@ -29430,7 +29689,7 @@ class MT5Runner:
             return False
         try:
             margin_req = self.feed.order_margin(
-                volume=lots, price=entry, direction=int(direction))
+                volume=lots, price=entry, direction=direction)
         except Exception as exc:
             # Lane 29: as with the guard spec above — a margin
             # question the terminal cannot answer refuses with
@@ -29450,9 +29709,9 @@ class MT5Runner:
         if _respelled_acct_keys(
                 acct, ("balance", "equity", "free_margin",
                        "margin")) \
-                or _finite_float(_stored_get(acct, "free_margin")) \
+                or _layer_num(_stored_get(acct, "free_margin")) \
                 != free \
-                or _finite_float(_stored_get(acct, "equity")) \
+                or _layer_num(_stored_get(acct, "equity")) \
                 != equity:
             self._record_blocked(
                 "margin: account snapshot changed during the "
@@ -31031,7 +31290,19 @@ class MT5Runner:
             _lc = getattr(sig, "live_context", None)
             # Size7c: stored live_context rows only — a lying
             # get() named another desk's Kelly population / cap
-            # for this signal's lots.
+            # for this signal's lots.  Size8c: a RESPELLED
+            # kelly_playbook/risk_cap key (or a non-dict context)
+            # read as absent and sized from hot_scalp at the
+            # account cap — ambiguous context declines sizing.
+            _lc_junk = _lc is not None and (
+                not isinstance(_lc, dict)
+                or bool(_respelled_acct_keys(
+                    _lc, ("kelly_playbook", "risk_cap"))))
+            if _lc_junk:
+                self.journal.log_note(
+                    f"mt5: order DECLINED {pb.name}: live_context "
+                    "kelly population/cap respelled or unreadable "
+                    "— no order sized on a default population")
             _k, _kelly = self._dynamic_risk_fraction(
                 playbook=_stored_get(_lc, "kelly_playbook")
                 if isinstance(_lc, dict) else None,
@@ -31046,7 +31317,8 @@ class MT5Runner:
                 _respelled_acct_keys(
                     acct, ("balance", "equity", "free_margin")) \
                 else None
-            if _equity is None or not 0.0 < _equity <= 1e12 \
+            if _lc_junk or _equity is None \
+                    or not 0.0 < _equity <= 1e12 \
                     or _finite_float(_k) is None \
                     or not 0.0 < _k <= 0.10 \
                     or _finite_float(_session_mult) is None \

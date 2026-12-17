@@ -295,13 +295,18 @@ def test_account_incoherent_and_margin_claims_refused():
     fake.margin = 0.0  # zero margin for a real order: no size
     assert _feed(fake).order_margin(
         volume=0.1, price=4000.0, direction=1) is None
+    # Size8b: flat 12.5 at any volume refused at decision
+    # stage; honest scaling calc (400 at 0.1) stands.
     fake.margin = 12.5
     assert _feed(fake).order_margin(
         volume=1e308, price=4000.0, direction=1) is None
     assert _feed(fake).order_margin(
         volume=0.1, price=1e-300, direction=1) is None
     assert _feed(fake).order_margin(
-        volume=0.1, price=4000.0, direction=1) == 12.5
+        volume=0.1, price=4000.0, direction=1) is None
+    fake.order_calc_margin = lambda ot, s, vol, px: 4000.0 * vol
+    assert _feed(fake).order_margin(
+        volume=0.1, price=4000.0, direction=1) == 400.0
 
 
 # ------------------------------------------------------------ offset

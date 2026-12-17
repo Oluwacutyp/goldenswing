@@ -319,6 +319,34 @@ def _symbol_of(value) -> str | None:
     return None
 
 
+def _gold_like(symbol) -> bool:
+    """XAUUSD or a broker suffix variant, any case (size8b):
+    xauusd.m / XAUUSDpro / XAUUSD_i are the same gold book
+    for margin-floor purposes — a respelling with no
+    readable basis bypassed the gold floor entirely.  A bare
+    3-letter tail is a currency cross (XAUUSDJPY, gold
+    priced in yen), never a suffix: no contract floor is
+    assumed for a different instrument."""
+    stored = _stored_str(symbol)
+    if stored is None:
+        return False
+    import re
+    return re.fullmatch(
+        r"XAUUSD(?:[._-][A-Za-z0-9]{1,6}|[A-Za-z]|"
+        r"(?:pro|raw|ecn|std|mini|micro|cent|vip|prem|prime))?",
+        stored, re.IGNORECASE) is not None
+
+
+class _PreSendRefusal(Exception):
+    """Margin re-judge refusal raised out of _order_send's
+    local-reject resend loop (size8b): the resend is a new
+    send and must not go on a stale gate."""
+
+    def __init__(self, result):
+        super().__init__(result.message)
+        self.result = result
+
+
 def _config_int(value) -> int | None:
     """Operator-config integer (b46b): an exact int, or an
     integral stored float (50.0 from a JSON config is the same
@@ -1647,7 +1675,19 @@ class MT5Executor(Executor):
         (proportional-but-tiny calc = implied leverage far
         past the account's) is a lie, not a discount.  A
         foreign symbol_info answering this symbol poisons
-        the basis outright."""
+        the basis outright.
+
+        Size8b, deeper still: sandwich re-verify after the
+        probe (probe-aware counting calc); symbol_info
+        vanishing or junk-typed at margin time refuses
+        instead of skipping coherence; present-but-junk
+        contract/margin_initial basis poisons the claim
+        (absent stays absent); claimed leverage past 1:10000
+        and junk leverage beside a readable contract fall to
+        the capped floor, never to no floor; an overflowing
+        implied expectation refuses instead of skipping; a
+        gold respelling with no readable basis gets the
+        standard-contract floor."""
         if _symbol_of(symbol) is None \
                 or type(direction) is not int \
                 or direction not in (1, -1):
@@ -1688,33 +1728,61 @@ class MT5Executor(Executor):
                     or not 0.25 * margin <= probe \
                     <= margin / 1.5:
                 return None
-        # Implied-margin coherence, when the basis is readable.
+        # Sandwich re-verify (size8b): real volume again
+        # after the probe must agree with the first number.
+        again = calc(vol)
+        if again is None or abs(again - margin) \
+                > max(0.01, 0.02 * margin):
+            return None
+        # Implied-margin coherence.  symbol_info vanishing or
+        # junk-typed at the send boundary is corrupt basis,
+        # not a reason to skip the floor (size8b): the spec
+        # was readable moments earlier on the place path.
         try:
             info = mt5.symbol_info(symbol)
-        except Exception:  # noqa: BLE001 — basis unreadable:
-            info = None     # calc+scaling stand, coherence skips
-        if info is not None:
-            if not _info_matches(info, symbol):
-                return None
-            contract = _strict_num(
-                getattr(info, "trade_contract_size", None))
-            initial = _strict_num(
-                getattr(info, "margin_initial", None))
+        except Exception:  # noqa: BLE001 — basis corrupt
+            return None
+        if info is None or isinstance(
+                info, (bool, int, float, str, bytes, list,
+                       tuple, dict, set)):
+            return None
+        if not _info_matches(info, symbol):
+            return None
+        _absent = object()
+        contract_raw = getattr(info, "trade_contract_size",
+                               _absent)
+        initial_raw = getattr(info, "margin_initial", _absent)
+        contract = _strict_num(contract_raw) \
+            if contract_raw is not _absent else None
+        initial = _strict_num(initial_raw) \
+            if initial_raw is not _absent else None
+        if contract_raw is not _absent \
+                and contract_raw is not None and (
+                    contract is None
+                    or not 0.01 <= contract <= 1e7):
+            return None
+        if initial_raw is not _absent \
+                and initial_raw is not None and (
+                    initial is None or initial < 0
+                    or 0 < initial < 0.01):
+            return None
+        expected = None
+        if initial is not None and initial > 0:
+            # Fixed per-lot margin rate is the implied
+            # number, whatever leverage says.
+            expected = initial * vol
+        else:
             lev = _strict_num(leverage)
-            expected = None
-            if initial is not None and initial > 0:
-                # Fixed per-lot margin rate is the implied
-                # number, whatever leverage says.
-                expected = initial * vol
-            elif contract is not None \
-                    and 0 < contract <= 1e7 \
-                    and lev is not None \
-                    and 0 < lev <= 1_000_000:
-                expected = vol * contract * px / lev
-            if expected is not None \
-                    and math.isfinite(expected) \
-                    and margin < expected / 4.0:
-                return None
+            lev_eff = min(lev, 10_000.0) \
+                if lev is not None and lev > 0 else 10_000.0
+            if contract is not None and contract > 0:
+                expected = vol * contract * px / lev_eff
+            elif _gold_like(symbol):
+                expected = vol * 100.0 * px / lev_eff
+        if expected is not None and (
+                not math.isfinite(expected)
+                or margin < expected / 4.0):
+            return None
         return margin
 
     def _demo_refusal(self, acct=None) -> OrderResult | None:
@@ -1742,12 +1810,18 @@ class MT5Executor(Executor):
                 message="terminal not connected — refused "
                         "pre-send, never send blind",
                 reason_code="order.no_connection")
-        if getattr(acct, "trade_allowed", None) is False \
-                or getattr(acct, "trade_expert", None) is False:
+        _ta = getattr(acct, "trade_allowed", None)
+        _te = getattr(acct, "trade_expert", None)
+        if _ta is False or _te is False or (
+                _ta is not None and _ta is not True) or (
+                _te is not None and _te is not True):
+            # Present-but-junk flags (0/1/"false", size8b)
+            # read as allowed beside the is-False check; the
+            # real struct carries bools, absent abstains.
             return OrderResult(
                 False,
                 message="account trade_allowed/trade_expert is "
-                        "false — refused pre-send",
+                        "false or unreadable — refused pre-send",
                 reason_code="order.trade_disabled")
         # Unknown account refuses even under allow_live
         # (modes8a): no proven login = no proven account,
@@ -1881,12 +1955,19 @@ class MT5Executor(Executor):
                 and second.login is not None
                 and first.login != second.login) \
                 or first.currency != second.currency \
-                or first.trade_mode != second.trade_mode:
+                or first.trade_mode != second.trade_mode \
+                or (first.leverage is not None
+                    and second.leverage is not None
+                    and first.leverage != second.leverage):
+            # Leverage flipping mid-gate (size8b) is an
+            # account-terms change: each pass judged margin
+            # under different terms than the send would get.
             return refuse(
                 f"account identity changed during gate "
                 f"(login {first.login} -> {second.login}, "
                 f"currency {first.currency} -> "
-                f"{second.currency})")
+                f"{second.currency}, leverage "
+                f"{first.leverage} -> {second.leverage})")
         return None
 
     @staticmethod
@@ -2012,9 +2093,9 @@ class MT5Executor(Executor):
                          or abs(equity - free_margin - margin)
                          > _tol)) \
                 or not (currency is not None
-                        and 1 <= len(currency) <= 8
-                        and all(33 <= ord(c) <= 126
-                                for c in currency)):
+                        and len(currency) == 3
+                        and currency.isascii()
+                        and currency.isalpha()):
             raise MT5Unavailable(
                 f"account_info corrupt: balance {balance!r}, "
                 f"equity {equity!r}, margin_free "
@@ -2035,7 +2116,11 @@ class MT5Executor(Executor):
             if term else False
         return AccountState(
             balance=balance, equity=equity,
-            free_margin=free_margin, currency=currency,
+            free_margin=free_margin,
+            # Currency is a 3-letter code (size8b): "U$D"/
+            # "USDX"/"US" rode as account currency; case is
+            # normalised so usd->USD is not an identity flip.
+            currency=currency.upper(),
             connected=_connected,
             login=_login,
             leverage=leverage,
@@ -2227,7 +2312,8 @@ class MT5Executor(Executor):
                     else "order.invalid_price")
         return None
 
-    def _order_send(self, mt5, request: dict):
+    def _order_send(self, mt5, request: dict,
+                    pre_resend=None):
         """(res, note, exc): one order_send, plus deterministic
         local-validation retries (comment, deviation).  If the terminal rejects the comment itself
         (None + (-2, 'Invalid "comment" argument') — a LOCAL
@@ -2292,6 +2378,14 @@ class MT5Executor(Executor):
             # points.  Local validation definitively did not
             # execute, so the resend cannot duplicate.  Every
             # other field returns for named classification.
+            # The deterministic resend is a NEW send (size8b):
+            # margin re-judges before it — an account draining
+            # on the local rejection rode the stale gate.
+            if field in ("comment", "deviation") \
+                    and pre_resend is not None:
+                _guard = pre_resend()
+                if _guard is not None:
+                    raise _PreSendRefusal(_guard)
             if field == "comment" \
                     and sent_snapshot.get("comment") \
                     not in (None, "GS"):
@@ -2344,7 +2438,8 @@ class MT5Executor(Executor):
                     + suffix,
             reason_code="order.unknown_broker")
 
-    def _send_with_fillings(self, base: dict) -> OrderResult:
+    def _send_with_fillings(self, base: dict,
+                            margin_context=None) -> OrderResult:
         """Market DEAL send (open or close) with filling retries.
         Accepted retcodes are DEAL's own {10009, 10010}: PLACED
         (10008) here is a phantom fill, never ok.  DONE requires
@@ -2381,17 +2476,32 @@ class MT5Executor(Executor):
         self._validate_consts(mt5)
         requested = _strict_num(base.get("volume"))
         last: OrderResult | None = None
+        def _pre_send_guard():
+            # Margin (which includes the demo leg) re-judged
+            # immediately before EACH send attempt (size8b):
+            # an account draining between the place gate and
+            # the first send, or between filling-mode retries,
+            # never rides the stale gate.  Opens only — closes
+            # carry no margin context and reduce risk.
+            if margin_context is None:
+                return self._demo_refusal() \
+                    if "position" not in base else None
+            _sym, _dir, _vol, _px = margin_context
+            return self._margin_refusal(_sym, _dir, _vol, _px)
+
         for filling in self._filling_modes(base["symbol"]):
             if "position" not in base:
-                # Demo re-check immediately before EACH send
-                # attempt (exec8a): flipping to real between
-                # the margin gate and here, or between filling
-                # retries, never sends.
-                refusal = self._demo_refusal()
+                refusal = _pre_send_guard()
                 if refusal is not None:
                     return refusal
             request = dict(base, type_filling=filling)
-            res, note, exc = self._order_send(mt5, request)
+            try:
+                res, note, exc = self._order_send(
+                    mt5, request,
+                    pre_resend=_pre_send_guard
+                    if "position" not in base else None)
+            except _PreSendRefusal as _ref:
+                return _ref.result
             suffix = f" | {note}" if note else ""
             if exc is not None:  # outcome
                 # UNKNOWN: the send may have executed before the
@@ -2908,7 +3018,10 @@ class MT5Executor(Executor):
                 round(volume, 8), float(rounded["price"]))
         if refusal is not None:
             return refusal
-        return self._send_with_fillings(base)
+        return self._send_with_fillings(
+            base, margin_context=(
+                symbol, 1 if request.direction == 1 else -1,
+                round(volume, 8), float(rounded["price"])))
 
     def _place_pending(self, request: OrderRequest,
                        kind: str, magic: int | None = None
@@ -3026,10 +3139,21 @@ class MT5Executor(Executor):
             # order.unknown_broker (qm_m5 live case 2026-12-13).
             "type_filling": self._const(mt5, "ORDER_FILLING_RETURN"),
         }
-        refusal = self._demo_refusal()
+        # Margin re-judged immediately before the send
+        # (size8b, includes the demo leg): draining between
+        # the gate above and here rode the stale snapshot.
+        _dir = 1 if request.direction > 0 else -1
+        refusal = self._margin_refusal(
+            symbol, _dir, round(volume, 8), price)
         if refusal is not None:
             return refusal
-        res, note, exc = self._order_send(mt5, base)
+        try:
+            res, note, exc = self._order_send(
+                mt5, base,
+                pre_resend=lambda: self._margin_refusal(
+                    symbol, _dir, round(volume, 8), price))
+        except _PreSendRefusal as _ref:
+            return _ref.result
         suffix = f" | {note}" if note else ""
         if exc is not None:  # unknown outcome
             return OrderResult(

@@ -587,12 +587,17 @@ def test_oanda_note_success_monotonic():
 
 def test_order_margin_direction_exact_and_clean_fields():
     fake = FakeMT5()
+    # Size8b: a flat calc (12.5 at any volume) is refused at
+    # the decision stage; an honest scaling calc stands.
     fake.order_calc_margin = lambda *a: 12.5
     feed = _feed(fake)
     assert feed.order_margin(volume=0.1, price=3700.0,
                              direction=1.0) is None
     assert feed.order_margin(volume=0.1, price=3700.0,
-                             direction=1) == 12.5
+                             direction=1) is None
+    fake.order_calc_margin = lambda *a: 1250.0 * a[2]
+    assert feed.order_margin(volume=0.1, price=3700.0,
+                             direction=1) == 125.0
     fake.account.currency = b"USD"
     assert feed.account_state()["currency"] == "USD"
     fake.account.currency = 123
