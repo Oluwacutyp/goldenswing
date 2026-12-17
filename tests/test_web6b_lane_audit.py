@@ -74,8 +74,10 @@ def test_desk_win_rate_without_closes_is_not_a_fact():
     assert "contradict" in page
     payload = _desk_payload(page)
     assert payload["win_rate"] is None
-    row = payload["by_playbook"]["levels_h4"]
-    assert row["expectancy"] is None and row["win_rate"] is None
+    # chart7b: contradictory stats refuse split rows whole —
+    # neither table nor payload carries them as fact.
+    assert payload["by_playbook"] == {}
+    assert "levels_h4" not in page
     assert SECRET not in page
 
 

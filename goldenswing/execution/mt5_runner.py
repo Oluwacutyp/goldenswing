@@ -8248,6 +8248,19 @@ class MT5Runner:
         scan path, which adopts a scan candidate as a thesis
         child ahead of registration so the event lands exactly
         once in exactly this shape."""
+        # A numeric ts (restore/unreadable pass epoch ``now``)
+        # must land as ISO UTC: str(epoch) is unparseable as a
+        # journal stamp, so append silently restamped it to a
+        # different instant than cycle_ts (journal7c restamp).
+        if isinstance(ts, (int, float)) \
+                and not isinstance(ts, bool):
+            from datetime import datetime as _dt
+            from datetime import timezone as _tz
+            try:
+                ts = _dt.fromtimestamp(
+                    float(ts), _tz.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass    # journal restamps the unparseable
         for event in events:
             payload = dict(event)
             payload["cycle_ts"] = payload.pop("ts", None)

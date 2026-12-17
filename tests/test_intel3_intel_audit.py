@@ -491,7 +491,12 @@ PAYLOAD = "<img src=x onerror=alert(1)>"
 
 
 def test_render_chart_html_escapes(tmp_path):
-    spec = build_chart_spec(PAYLOAD, "M5", AS_OF, frame(), snap(),
+    # Canonical instrument only (intel8): a payload symbol is a
+    # named refusal, never an escaped title.  Free-text title /
+    # overlay label still escape.
+    with pytest.raises(ValueError):
+        build_chart_spec(PAYLOAD, "M5", AS_OF, frame(), snap())
+    spec = build_chart_spec("XAUUSD", "M5", AS_OF, frame(), snap(),
                             overlays=[Overlay(
                                 kind="touch",
                                 timestamp=pd.Timestamp("2026-12-01",
@@ -499,7 +504,7 @@ def test_render_chart_html_escapes(tmp_path):
                                 price=4005.0, label=PAYLOAD, source="s")])
     spec.title = PAYLOAD
     p = tmp_path / "c.html"
-    render_chart_html(spec, str(p), symbol=PAYLOAD)
+    render_chart_html(spec, str(p), symbol="XAUUSD")
     html = p.read_text()
     assert PAYLOAD not in html and "&lt;img" in html
 

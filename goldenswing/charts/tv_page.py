@@ -1596,8 +1596,15 @@ def _clean_cfg(cfg: dict) -> dict:
             if top is None or bottom is None \
                     or top < bottom or bottom <= 0 or top > 1e7:
                 continue
-            _frm, _to = (_epoch_ok(_get(band, "from")),
-                         _epoch_ok(_get(band, "to")))
+            _raw_frm, _raw_to = _get(band, "from"), _get(band, "to")
+            _frm, _to = _epoch_ok(_raw_frm), _epoch_ok(_raw_to)
+            if (_raw_frm is not None and _frm is None) or (
+                    _raw_to is not None and _to is None):
+                # A claimed span that is not a real epoch is
+                # corrupt, never an unbounded full-history band
+                # (battery48: from=200/to=100 drew everywhere).
+                # Absent/None bounds stay legitimately unbounded.
+                continue
             if _frm is not None and _to is not None and _to < _frm:
                 continue  # reversed band span is corrupt
             bands.append({

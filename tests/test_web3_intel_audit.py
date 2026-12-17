@@ -465,7 +465,7 @@ def test_webterminal_symbol_tick_alias_jump_future():
     client = WTClient([])
     feed = WebTerminalFeed(client, "XAUUSDm")
     tick = SimpleNamespace(symbol="XAUUSDm", bid=4000.0, ask=4000.3,
-                           timestamp=now - 60, spread=25)
+                           timestamp=now - 60, spread=30)
     client.cb(tick)
     tick.bid = 9999.0  # alias mutation after the push
     tick.ask = 9999.3
@@ -475,22 +475,23 @@ def test_webterminal_symbol_tick_alias_jump_future():
     # time alone never re-anchors — the old 10s window let a
     # single print 11s later jump 50% into the served quote.
     client.cb(SimpleNamespace(symbol="XAUUSDm", bid=4600.0, ask=4600.3,
-                              timestamp=now - 59, spread=25))
+                              timestamp=now - 59, spread=30))
     assert feed.tick()["bid"] == 4000.0
     client.cb(SimpleNamespace(symbol="XAUUSDm", bid=4600.0, ask=4600.3,
-                              timestamp=now - 30, spread=25))
+                              timestamp=now - 30, spread=30))
     assert feed.tick()["bid"] == 4000.0
     client.cb(SimpleNamespace(symbol="XAUUSDm", bid=4600.0, ask=4600.3,
-                              timestamp=now - 29, spread=25))
+                              timestamp=now - 29, spread=30))
     assert feed.tick()["bid"] == 4600.0
     # Future prints are refused, never served as live.
     with pytest.raises(ValueError):
-        tick_to_dict(SimpleNamespace(bid=4000.0, ask=4000.3,
+        tick_to_dict(SimpleNamespace(symbol="XAUUSDm", bid=4000.0,
+                                     ask=4000.3, spread=30,
                                      timestamp=now + 3600))
     client2 = WTClient([])
     feed2 = WebTerminalFeed(client2, "XAUUSDm")
     client2.cb(SimpleNamespace(symbol="XAUUSDm", bid=4000.0, ask=4000.3,
-                               timestamp=now + 3600, spread=25))
+                               timestamp=now + 3600, spread=30))
     assert feed2.tick() is None
 
 
@@ -586,7 +587,11 @@ console.log(JSON.stringify({first, capped: captured.data[0].length}));
     got = json.loads(out.stdout)
     first = got["first"]
     times = [b["time"] for b in first["data"][0]]
-    assert times == sorted(set(times)) and len(times) == 3
+    # Conflicting duplicates at t poison that instant (web7b
+    # contradictory twin): neither read is the bar, so only
+    # t+120 and t+240 survive the NaN/huge bars too.
+    assert times == sorted(set(times)) and len(times) == 2
+    assert 1764547200 not in times
     assert all(math.isfinite(b["close"]) and b["close"] <= 1e7
                for b in first["data"][0])
     fib_lines = [ln for ln in first["lines"]

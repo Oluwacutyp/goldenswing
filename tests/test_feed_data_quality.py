@@ -21,12 +21,17 @@ UTC = dt.timezone.utc
 
 
 def test_weekend_closed_market_is_not_a_feed_gap():
-    # Sat 2026-12-12 17:00 UTC; last H4/D1 closes are Fri's session
-    # (H4 open Fri 20:00 UTC closes Sat 00:00; D1 closes Sat 00:00).
+    # Sat 2026-12-12 17:00 UTC; last H4/D1 closes are Fri's
+    # session close, Fri 17:00 ET = 22:00 UTC (dayroll/data8c:
+    # H4 closes on the ET grid, D1 closes 17:00 ET).  A Sat
+    # 00:00 UTC close is after the market close — a fabricated
+    # weekend bar, never Friday's bar.
     now = dt.datetime(2026, 12, 12, 17, 0, tzinfo=UTC)
-    h4 = dt.datetime(2026, 12, 12, 0, 0, tzinfo=UTC)
-    health = check_data_health(h4, h4, now=now)
+    fri_close = dt.datetime(2026, 12, 11, 22, 0, tzinfo=UTC)
+    health = check_data_health(fri_close, fri_close, now=now)
     assert health.healthy, health.reason
+    sat = dt.datetime(2026, 12, 12, 0, 0, tzinfo=UTC)
+    assert not check_data_health(sat, sat, now=now).healthy
 
 
 def test_weekday_gap_still_fails_closed():

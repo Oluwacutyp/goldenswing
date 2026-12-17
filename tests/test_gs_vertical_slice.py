@@ -232,7 +232,14 @@ def test_simulated_execution_records_outcome():
     from goldenswing.intelligence.simulate import simulate_setup
     frames = _frames()
     bundle = build_bundle(SYMBOL, AS_OF, frames)
-    outcome = simulate_setup(bundle.setup, AS_OF, frames)
+    # build_bundle already simulated the setup and walked its
+    # lifecycle to closed; the recorded outcome is bundle.outcome.
+    # Re-simulating a closed setup would fabricate a second
+    # execution and is refused (intel5a dead-setup gate).
+    assert bundle.setup.state == "closed"
+    with pytest.raises(ValueError, match="closed"):
+        simulate_setup(bundle.setup, AS_OF, frames)
+    outcome = bundle.outcome
     assert outcome.filled
     assert outcome.fill_price == pytest.approx(4323.87, abs=0.5)
     assert outcome.exit in ("target", "stop", "invalidated", "expired")

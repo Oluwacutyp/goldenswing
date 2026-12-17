@@ -471,10 +471,14 @@ def test_paper_balance_finite_positive(balance, tmp_path):
 
 
 def test_paper_main_bad_balance_nonzero(tmp_path):
-    rc = paper.main(["--csv", str(tmp_path / "nope.csv"),
-                     "--balance", "nan",
-                     "--journal", str(tmp_path / "j.jsonl")])
-    assert rc != 0
+    # Argparse refusal raises SystemExit(2) (scripts7b neighbour
+    # contract), never a returned code a library caller could
+    # mistake for a handled refusal.
+    with pytest.raises(SystemExit) as exc:
+        paper.main(["--csv", str(tmp_path / "nope.csv"),
+                    "--balance", "nan",
+                    "--journal", str(tmp_path / "j.jsonl")])
+    assert exc.value.code == 2
 
 
 # ------------------------------------------------------------ range report

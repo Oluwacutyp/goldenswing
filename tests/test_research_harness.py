@@ -70,7 +70,9 @@ def test_xauusd_point_is_three_decimal(tmp_path):
     assert GS_EXPORT_MEDIAN_SPREAD_USD == pytest.approx(240 * 0.001)
     assert ExecutionAssumptions.gs_export().spread_usd == \
         pytest.approx(0.24)
-    (tmp_path / "mt5-M15-test.csv").write_text(
+    # Real export shape: the tag is the gold symbol (a "test"
+    # tag reads as foreign symbol TEST and is refused, data8c).
+    (tmp_path / "mt5-M15-XAUUSDm.csv").write_text(
         "time,open,high,low,close,volume,real_volume,spread\n"
         "2026-01-01 00:00:00+00:00,4221.906,4224.274,4219.087,"
         "4223.014,3259,0,240\n")

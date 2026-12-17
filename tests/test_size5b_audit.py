@@ -156,8 +156,12 @@ def test_ledger_render_impossible_and_junk_never_crashes():
 
 # ---------------------------------------------------------- reporting
 def test_reporting_stats_aliased_and_exact_dup_count_once():
-    row = {"alert_id": "a", "ticket": 1, "closed_ts": "t",
-           "opened_ts": "o", "r_net": 2.0, "pnl_money": 20.0}
+    # Real ISO stamps: a present-but-junk closed_ts is a
+    # fabrication artifact excluded from stats (jrnl7b).
+    row = {"alert_id": "a", "ticket": 1,
+           "closed_ts": "2026-12-12T02:00:00+00:00",
+           "opened_ts": "2026-12-12T01:00:00+00:00",
+           "r_net": 2.0, "pnl_money": 20.0}
     stats = rp._stats([row, row, dict(row)])
     assert stats["trades"] == 1
     assert stats["total_r"] == 2.0 and stats["total_pnl"] == 20.0

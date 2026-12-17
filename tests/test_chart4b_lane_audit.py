@@ -281,11 +281,17 @@ def test_web_candidate_sort_by_instant_not_string():
         {"bar": 1, "time": "2024-01-01T02:00:00+02:00", "entry": 3700,
          "stop": 3690, "target": 3750, "atr": 5, "r": None,
          "reason": "open", "hold": 1},
-        {"bar": 2, "time": "2024-01-01T01:00:00+00:00", "entry": 3701,
-         "stop": 3691, "target": 3751, "atr": 5, "r": None,
+        # Geometry far from the first: near-identical rows are
+        # one jitter-chained trade (chart6b), not two candidates.
+        {"bar": 2, "time": "2024-01-01T01:00:00+00:00", "entry": 3800,
+         "stop": 3790, "target": 3850, "atr": 5, "r": None,
          "reason": "open", "hold": 1}])
     times = [c["time"] for c in m["groups"][0]["candidates"]]
-    assert times[0].endswith("+02:00")  # 00:00Z before 01:00Z
+    # Sorted by instant (00:00Z before 01:00Z) and stamps are
+    # UTC-normalized (web7b), never the claimed +02:00 spelling
+    # beside the page's UTC labels.
+    assert times == ["2024-01-01T00:00:00+00:00",
+                     "2024-01-01T01:00:00+00:00"]
 
 
 def test_web_page_summary_must_agree_with_groups():

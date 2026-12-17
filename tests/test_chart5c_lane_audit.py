@@ -503,8 +503,12 @@ def test_intel_bundle_targets_capped_outcome_sign():
     ) as td:
         path = render_bundle_page(bundle, os.path.join(td, "b.html"))
         page = pathlib.Path(path).read_text()
-    # Target exit with negative R is not a fill fact.
-    assert "not filled" in page
+    # Target exit with negative R is not a fill fact.  Since
+    # intel8c only an exact SimulatedOutcome cohering with the
+    # setup renders a fill at all; this namespace outcome is
+    # "not recorded", never dressed as filled or not-filled.
+    assert "not recorded" in page
+    assert "-2.00R" not in page
     assert "8,699" not in page and "8699" not in page
 
 

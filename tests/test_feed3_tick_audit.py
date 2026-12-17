@@ -467,7 +467,11 @@ def test_to_utc_never_guesses_instant():
 
 def test_is_stale_future_is_stale():
     assert is_stale(BASE + timedelta(hours=2), "H1", BASE) is True
-    assert is_stale(BASE - timedelta(minutes=30), "H1", BASE) is False
+    # Inside the forming H1 window (11:30 stamp, 12:00 as_of) is
+    # an unclosed read claimed fresh — stale (intel8b).  The
+    # just-closed H1 bar opened 11:00: that one is fresh.
+    assert is_stale(BASE - timedelta(minutes=30), "H1", BASE) is True
+    assert is_stale(BASE - timedelta(minutes=60), "H1", BASE) is False
 
 
 def test_load_dirs_junk_refused_not_default():

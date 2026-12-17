@@ -95,8 +95,11 @@ def test_signal_web_carries_reader_section_and_absence():
               "M30": _frame(seed=10), "H4": _frame(seed=11)}
     data = measure_reader_on_frames(_frames(), direction=1,
                                     level=4260.0, stop=4245.0)
+    # Reader stamp inside the export window (frames end
+    # 2026-12-07): web7b drops a reader dated after the export
+    # as lookahead, so 2026-12-11 here was incoherent.
     reader = reader_surface_model(data, direction=1,
-                                  as_of="2026-12-11")
+                                  as_of="2026-12-07")
     model = build_signal_web_model(frames=frames, candidates=[],
                                    reader=reader)
     page = build_signal_web_page(model)

@@ -172,6 +172,14 @@ def _count(value) -> int | None:
     return n if n is not None and n >= 0 else None
 
 
+#: Underscore that can open/close emphasis: one NOT flanked by
+#: alphanumerics on both sides.  Intraword underscores
+#: (``fvg_limit``, paths) cannot form CommonMark emphasis, and
+#: escaping them (``fvg\\_limit``) broke grep/readability of
+#: registry names in the report/recap and plain-text stdout.
+_MD_UNDERSCORE_RE = re.compile(r"(?<![^\W_])_|_(?![^\W_])")
+
+
 def _md(value) -> str:
     """One markdown cell/line fragment: pipes and newlines in a
     label must not break the table or inject headings."""
@@ -180,7 +188,8 @@ def _md(value) -> str:
             .replace("[", "\\[").replace("]", "\\]")
             .replace("`", "'").replace("<", "‹")
             .replace(">", "›").replace("*", "\\*")
-            .replace("_", "\\_").replace("~", "\\~"))
+            .replace("~", "\\~"))
+    text = _MD_UNDERSCORE_RE.sub(r"\\_", text)
     # A label opening =/+/-/@ is a spreadsheet formula when
     # the rendered table is pasted into a sheet, never a name.
     return "'" + text if text[:1] in ("=", "+", "-", "@") else text

@@ -272,7 +272,10 @@ def _sensitive_key(key: str) -> bool:
     stored = _stored_str(key)
     if stored is None:
         return True
-    if stored == "expected_path":  # the measured overlay, not a path
+    if stored in ("expected_path", "session_levels",
+                  "session_range"):
+        # The measured overlays, not a path / session credential
+        # (battery48: "session" substring killed both overlays).
         return False
     if is_secret_key(stored):
         return True

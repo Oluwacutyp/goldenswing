@@ -98,7 +98,9 @@ def test_separator_shaped_secrets_never_ride():
             "label_low": UUID_KEY, "low": 2590.0}]})
     assert JWT not in page and UUID_KEY not in page
     desk = render_desk_web({
-        "closed": 3, "expectancy": 0.5, "win_rate": 1.0,
+        # Coherent split arithmetic (chart7b): playbook rows
+        # sum to closed=6; the risk split is a shown subset.
+        "closed": 6, "expectancy": 0.5, "win_rate": 1.0,
         "by_playbook": {JWT: {"closed": 3, "expectancy": 0.5,
                               "win_rate": 1.0},
                         "levels_h4_breakout_retest_continuation": {
@@ -162,13 +164,15 @@ def test_forged_take_live_words_in_free_text_refused():
 def test_desk_label_cannot_forge_a_verdict():
     desk = render_desk_web({
         "closed": 3, "expectancy": 0.5, "win_rate": 1.0,
+        # Coherent split arithmetic (chart7b): readable rows
+        # sum to the desk closed count, else splits refuse.
         "by_playbook": {
-            "LIVE TAKE guaranteed": {"closed": 3,
+            "LIVE TAKE guaranteed": {"closed": 1,
                                      "expectancy": 0.5,
                                      "win_rate": 1.0},
-            "live_band": {"closed": 3, "expectancy": 0.5,
+            "live_band": {"closed": 1, "expectancy": 0.5,
                           "win_rate": 1.0},
-            "owner_method": {"closed": 3, "expectancy": 0.5,
+            "owner_method": {"closed": 1, "expectancy": 0.5,
                              "win_rate": 1.0}}})
     assert "LIVE TAKE" not in desk
     # Honest identifier-shaped playbook names still render.

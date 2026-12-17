@@ -429,8 +429,11 @@ def test_evidence_registered_is_not_measured():
 
 
 def test_evidence_forged_verdict_dupes_and_secrets():
+    # web7c: a measured-group row's notes must themselves
+    # derive measured, else the row is a forged verdict and
+    # renders nothing; the secret in the note still scrubs.
     row = {"name": "p", "route": "r", "detector": "d",
-           "authority": "a", "notes": "token hunter2"}
+           "authority": "a", "notes": "MEASURED token hunter2"}
     # Census7c identity semantics: census rows are judged by
     # FAMILY (words/state/line derived from the measurement)
     # and groups by state CODE (title/meaning derived) — the

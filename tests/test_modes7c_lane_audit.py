@@ -43,7 +43,7 @@ def _config():
     return {
         "allow_live": False, "paused": False, "news_pause_enabled": True,
         "entry_gates_enabled": True, "startup_gate_enabled": True,
-        "hierarchy_required": True, "hot_scalp_live_enabled": False,
+        "hierarchy_required": True, "hot_scalp_live_enabled": True,
         "risk_pct": 0.01, "max_daily_trades": 10, "max_hourly_trades": 5,
         "max_positions": 3, "friday_close_hour": 20,
         "friday_close_action": "close", "margin_shield_pct": 40.0,
@@ -149,6 +149,11 @@ def test_config_honest_still_passes():
     snap = _healthy()
     snap["config"] = _config()
     assert _by(snap)["config"].status == PASS
+    # Hot-scalp sleeve OFF is not honest-pass: it WARNs named
+    # (config7b), so the honest fixture keeps it on.
+    snap["config"]["hot_scalp_live_enabled"] = False
+    row = _by(snap)["config"]
+    assert row.status == WARN and "hot_scalp" in row.detail
 
 
 @pytest.mark.parametrize("row", [

@@ -104,12 +104,19 @@ def test_same_instant_two_offsets_is_one_bar():
         datetime(2026, 12, 1, 10, tzinfo=timezone.utc),
         datetime(2026, 12, 1, 11, tzinfo=timezone.utc)])
     frame = pd.DataFrame(
+        {"open": [1.0, 1.0, 3.0], "high": [2.0, 2.0, 4.0],
+         "low": [0.5, 0.5, 2.5], "close": [1.5, 1.5, 3.5]},
+        index=idx)
+    rows = bars_to_rows(frame)
+    assert len(rows) == 2  # same instant, same bar: one bar
+    assert rows[0][1] == 1.0
+    # Conflicting reads of one instant poison it (web7b
+    # contradictory twin): neither spelling is the bar.
+    clash = pd.DataFrame(
         {"open": [1.0, 2.0, 3.0], "high": [2.0, 3.0, 4.0],
          "low": [0.5, 1.5, 2.5], "close": [1.5, 2.5, 3.5]},
         index=idx)
-    rows = bars_to_rows(frame)
-    assert len(rows) == 2  # duplicate instant deduped, last wins
-    assert rows[0][1] == 2.0
+    assert len(bars_to_rows(clash)) == 1
 
 
 # --- query strictness ------------------------------------------------

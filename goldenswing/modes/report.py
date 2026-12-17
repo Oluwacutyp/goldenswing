@@ -162,13 +162,19 @@ def _line(v, cap=200) -> str:
     return " ".join(text.split())[:cap]
 
 
+#: See execution.reporting._MD_UNDERSCORE_RE: intraword
+#: underscores cannot form emphasis; escaping them only
+#: mangles registry names (``fvg\\_limit``).
+_MD_UNDERSCORE_RE = re.compile(r"(?<![^\W_])_|_(?![^\W_])")
+
+
 def _md(v) -> str:
     text = (_line(v).replace("\\", "\\\\")
             .replace("|", "\\|").replace("[", "\\[")
             .replace("]", "\\]").replace("`", "'")
             .replace("<", "‹").replace(">", "›")
-            .replace("*", "\\*").replace("_", "\\_")
-            .replace("~", "\\~"))
+            .replace("*", "\\*").replace("~", "\\~"))
+    text = _MD_UNDERSCORE_RE.sub(r"\\_", text)
     # Spreadsheet-formula label, never a name.
     return "'" + text if text[:1] in ("=", "+", "-", "@") \
         else text

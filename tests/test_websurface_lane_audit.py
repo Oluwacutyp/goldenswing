@@ -177,7 +177,11 @@ def test_instrument_escaped_and_js_sinks_escaped():
     page = build_terminal_page(
         instrument="</span><script>alert(1)</script>")
     assert "<script>alert(1)</script>" not in page
-    assert "&lt;script&gt;" in page
+    # Canonical instrument only (web7c/chart7c): the payload
+    # is neither raw nor escaped in the page — the default
+    # instrument stands, never the claimed text.
+    assert "&lt;script&gt;" not in page
+    assert "alert(1)" not in page and "XAUUSD" in page
     assert "esc(s.last_bar)" in page
     # Trend/regime are whitelist-validated before escaping
     # (web5): a hostile trend string can never reach innerHTML

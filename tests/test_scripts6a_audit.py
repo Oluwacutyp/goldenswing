@@ -340,7 +340,12 @@ def test_compact_oversized_line_streamed_kept(tmp_path, monkeypatch):
     assert cj.main([str(src), str(dst),
                     "--cutoff", "2021-01-01"]) == 0
     kept = [json.loads(x) for x in dst.read_text().splitlines()]
-    assert kept == [big, rows[2]]
+    # Oversized line kept verbatim; the small dated bulky row
+    # dropped to an in-position compaction_pad (journal7c).
+    assert kept == [big,
+                    {"type": "compaction_pad",
+                     "dropped_type": "book_judgment"},
+                    rows[2]]
 
 
 def test_compact_1e999_bulky_record_kept():

@@ -339,7 +339,10 @@ def test_runner_restart_restores_thesis_and_journals_it(
     # hydration moment), never the thesis's original times —
     # the replay harness admits records by availability, and
     # this one was not available before it was written.
-    assert float(rec["ts"]) == rec["cycle_ts"]
+    # Journal ts is ISO UTC (journal7c); it must name the same
+    # hydration instant as cycle_ts, not a restamped later one.
+    rec_ts = datetime.fromisoformat(rec["ts"]).timestamp()
+    assert abs(rec_ts - rec["cycle_ts"]) < 0.001
     assert rec["cycle_ts"] > _ts(4, 6)
 
     # The following cycle maintains the restored thesis; it

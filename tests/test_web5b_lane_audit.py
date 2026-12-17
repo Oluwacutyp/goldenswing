@@ -186,9 +186,12 @@ def _payload(page):
 
 
 def test_desk_web_payload_carries_only_validated_numbers():
+    # Coherent counts (chart7b refuses contradictory splits
+    # whole): closed/proposed cover the split's 3 closes, so
+    # the row rides with its corrupt numbers nulled.
     page = render_desk_web({
-        "closed": 0, "expectancy": 999999999, "win_rate": 5,
-        "evaluated": 2.9, "proposed": 1, "participation_rate": 9,
+        "closed": 3, "expectancy": 999999999, "win_rate": 5,
+        "evaluated": 2.9, "proposed": 3, "participation_rate": 9,
         "by_playbook": {"qm": {"closed": 3, "expectancy": 1e9,
                                "win_rate": 9}}})
     payload = _payload(page)

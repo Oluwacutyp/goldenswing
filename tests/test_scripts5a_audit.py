@@ -84,7 +84,13 @@ def test_compact_invalid_time_bulky_record_kept_and_dst_private(tmp_path):
     dst = tmp_path / "out.jsonl"
     assert cj.main([str(src), str(dst), "--cutoff", "2021-01-01"]) == 0
     kept = [json.loads(x) for x in dst.read_text().splitlines()]
-    assert len(kept) == 3  # only the strictly-dated bulky row dropped
+    # Only the strictly-dated bulky row dropped, replaced
+    # in-position by a compaction_pad (journal7c always-pad:
+    # seq derives from line count).
+    assert [r["type"] for r in kept] == [
+        "book_judgment", "book_judgment",
+        "compaction_pad", "open"]
+    assert kept[2]["dropped_type"] == "book_judgment"
     assert os.stat(dst).st_mode & 0o077 == 0
 
 
@@ -618,7 +624,11 @@ def test_composed_compact_then_evaluation_reads(tmp_path):
     dst = tmp_path / "compact.jsonl"
     assert cj.main([str(src), str(dst), "--cutoff", "2021-01-01"]) == 0
     records, malformed = ev._read_journal_stream(dst)
-    assert malformed == 0 and len(records) == 1
+    # Dropped bulky slot rides as a compaction_pad (journal7c
+    # always-pad); evaluation reads it as a well-formed record.
+    assert malformed == 0
+    assert [r["type"] for r in records] == [
+        "compaction_pad", "note"]
     assert math.isfinite(len(records))
 
 

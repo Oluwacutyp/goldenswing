@@ -213,8 +213,16 @@ def ticker_line(ticker: dict) -> str:
     elif state == "live" and _age_v > 120.0:
         state = "stale"
     if price is None:
+        # A refused/absent price must not erase the freshness
+        # verdict (battery48): a "live" label with no readable
+        # age beside a junk symbol claimed "no tick yet"
+        # instead of freshness unknown; stale likewise.
         reason = ("market closed — no tick yet"
-                  if state == "closed_expected" else "no tick yet")
+                  if state == "closed_expected"
+                  else "freshness unknown — no usable tick"
+                  if state == "unknown"
+                  else "stale — no usable tick"
+                  if state == "stale" else "no tick yet")
         parts.append(symbol + " — " + reason)
     else:
         seg = f"{symbol} {price:,.2f}"

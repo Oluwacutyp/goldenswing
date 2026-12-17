@@ -77,12 +77,19 @@ def test_dotenv_inline_comment_and_duplicate_last_wins(
         "GS_SYMBOL=XAUUSD # broker symbol\n"
         "GS_TELEGRAM_CHAT_ID=111\n"
         "GS_TELEGRAM_CHAT_ID=222\n"
+        "GS_MODE=first\n"
+        "GS_MODE=second\n"
         'GS_QUOTED="a # b" # trailing\n')
-    for k in ("GS_SYMBOL", "GS_TELEGRAM_CHAT_ID", "GS_QUOTED"):
+    for k in ("GS_SYMBOL", "GS_TELEGRAM_CHAT_ID", "GS_MODE",
+              "GS_QUOTED"):
         monkeypatch.delenv(k, raising=False)
     mod._load_dotenv()
     assert os.environ["GS_SYMBOL"] == "XAUUSD"
-    assert os.environ["GS_TELEGRAM_CHAT_ID"] == "222"
+    # Conflicting duplicates of an AUTHORITY key never last-win:
+    # safest value (blank = no chat authority) stands (config7b).
+    # Last-wins remains the rule for non-authority duplicates.
+    assert os.environ["GS_TELEGRAM_CHAT_ID"] == ""
+    assert os.environ["GS_MODE"] == "second"
     assert os.environ["GS_QUOTED"] == "a # b"
 
 
