@@ -15,6 +15,7 @@ import pandas as pd
 
 from .data import (
     MAX_PRICE,
+    MIN_PRICE,
     TF_MINUTES,
     closed_bars,
     dropped_closed,
@@ -61,7 +62,7 @@ class SimulatedOutcome:
                 prices[name] = None
                 continue
             f = finite_number(v)
-            if f is None or not 0 < f <= MAX_PRICE:
+            if f is None or not MIN_PRICE <= f <= MAX_PRICE:
                 raise ValueError(f"outcome {name} malformed")
             prices[name] = f
         stamps = {}
@@ -75,6 +76,18 @@ class SimulatedOutcome:
         bars_held = exact_int(self.bars_held, 0, 100000)
         if bars_held is None:
             raise ValueError("outcome bars_held must be an exact count")
+        for _stamp in stamps.values():
+            if _stamp is not None and (
+                    not 2000 <= _stamp.year <= 2100
+                    or _stamp.second or _stamp.microsecond
+                    or _stamp.nanosecond):
+                # Fill/exit stamps are bar opens: minute-aligned
+                # inside the candle clock band.  A sub-second or
+                # ancient/future stamp is a fabricated fill time.
+                raise ValueError(
+                    "outcome stamp is not a bar-open instant")
+        if r_net == 0:
+            r_net = 0.0  # -0.00R is boundary dressing
         if not isinstance(filled, bool) or exit_ not in _EXITS:
             raise ValueError("outcome filled/exit malformed")
         if r_net is not None and abs(r_net) > 1000:
@@ -109,6 +122,25 @@ class SimulatedOutcome:
                 # Either mismatch is forged coherence.
                 raise ValueError(
                     "outcome bars_held incoherent with exit_ts")
+            if exit_ts is not None and bars_held > (
+                    exit_ts - fill_ts).total_seconds() // 60:
+                # Held bars cannot exceed the fill->exit span on
+                # the finest (M1) clock: 100000 bars in a minute
+                # is a fabricated holding period.
+                raise ValueError(
+                    "outcome bars_held exceeds fill->exit span")
+            if exit_ in ("target", "stop", "invalidated") \
+                    and exit_price is not None \
+                    and exit_price == fill_price:
+                raise ValueError(
+                    f"{exit_} outcome exits at the fill price")
+            if exit_ in ("stop", "invalidated") \
+                    and r_net is not None and r_net > -0.99:
+                # A stop/invalidation exit sits at-or-beyond the
+                # stop, so its R is -1 or worse (2dp rounding);
+                # -0.01R at a stop is fabricated geometry.
+                raise ValueError(
+                    f"{exit_} outcome cannot pay above -0.99R")
             if exit_ == "stop" and r_net is not None and r_net > 0:
                 raise ValueError("stop outcome cannot pay positive R")
             if exit_ == "target" and r_net is not None and r_net < 0:

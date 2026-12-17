@@ -54,6 +54,7 @@ frames, and the migration only reads their candidates.
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -74,6 +75,7 @@ from .data import (
     plain_list,
     plain_str,
     plain_tf,
+    safe_text,
     sound_bars,
     to_utc,
 )
@@ -304,7 +306,7 @@ def _clean_thesis(v) -> str:
     """A candidate thesis that may ride the record, or absent:
     bounded clean text (the bundle Thesis cap), never a
     megabyte/control-bearing string from a candidate object."""
-    plain = clean_text(v, 4000, allow_empty=True, multiline=True)
+    plain = safe_text(v, 4000, allow_empty=True, multiline=True)
     return redact_secret_text(plain) if plain is not None else ""
 
 
@@ -325,6 +327,13 @@ def _clean_reason(v) -> str:
         c if clean_text(c, 1, allow_empty=True,
                         multiline=True) is not None else " "
         for c in cleaned)
+    # Markdown/HTML injection is inert in escaped HTML and
+    # live in any markdown consumer of the record: strip the
+    # construct, keep the words (a reason must never crash).
+    cleaned = re.sub(r"!?\[([^\]]*)\]\s*\([^)]*\)", r"\1",
+                     cleaned)
+    cleaned = re.sub(r"<https?://[^>]*>", "", cleaned)
+    cleaned = re.sub(r"<[a-zA-Z/!][^>]*>", " ", cleaned)
     cleaned = redact_secret_text(cleaned)
     if len(cleaned) > 20000:
         cleaned = cleaned[:20000] + "…[truncated]"
@@ -351,6 +360,14 @@ class PlaybookResult:
         self.name = clean_text(self.name, 128)
         if self.name is None or not self.name:
             raise ValueError("result name must be non-empty text")
+        # Redact at storage like setup identity; a homoglyph /
+        # markdown name renders as one playbook and compares
+        # as another (or injects into record consumers).
+        self.name = redact_secret_text(self.name)
+        if not self.name.isascii() \
+                or safe_text(self.name, 128) is None:
+            raise ValueError(
+                "result name is a respelled playbook identity")
         self.status = plain_str(self.status)
         if self.status not in ("evaluated", "no_signal", "blocked",
                                "error"):
@@ -400,7 +417,11 @@ class PlaybookResult:
                 raise ValueError(
                     "evaluated setup playbook != result name")
             if plain_str(self.setup.state) in (
-                    "closed", "invalidated", "expired", "rejected"):
+                    "closed", "invalidated", "expired", "rejected",
+                    "filled", "managed"):
+                # Already executed is not a candidate either:
+                # a filled setup counting as evaluated/migrated
+                # dresses a past trade as a current signal.
                 raise ValueError(
                     "evaluated setup is terminal, not a candidate")
             if exact_int(self.n_candidates, 1, 10**9) is None:
@@ -420,6 +441,9 @@ class PlaybookResult:
         if thesis is None:
             raise ValueError(
                 "result thesis must be bounded clean text")
+        if safe_text(thesis, 4000, allow_empty=True,
+                     multiline=True) is None:
+            thesis = ""  # markdown thesis is absent, never live
         self.thesis = redact_secret_text(thesis)
         # Per-clock records are validated like the top level: a
         # fabricated evaluated clock (junk setup, invented
@@ -470,7 +494,8 @@ class PlaybookResult:
             if status == "evaluated" and (
                     setup is None or count < 1 or plain_str(
                         setup.state) in ("closed", "invalidated",
-                                         "expired", "rejected")):
+                                         "expired", "rejected",
+                                         "filled", "managed")):
                 raise ValueError(
                     "evaluated clock must carry its candidate")
             if status != "evaluated" and setup is not None:
@@ -491,6 +516,21 @@ class PlaybookResult:
                            for k, v in phases.items()},
                 "reason": _clean_reason(rec["reason"])}
         self.clocks = clean_clocks
+        if clean_clocks:
+            # The top record is the sum of its clocks, never a
+            # fabricated count stapled to honest clock records;
+            # an evaluated clock under a no_signal top is two
+            # truths for one evaluation.
+            if self.n_candidates != sum(
+                    rec["n_candidates"]
+                    for rec in clean_clocks.values()):
+                raise ValueError(
+                    "result n_candidates != sum of clock counts")
+            if self.status == "no_signal" and any(
+                    rec["status"] == "evaluated"
+                    for rec in clean_clocks.values()):
+                raise ValueError(
+                    "no_signal result carries an evaluated clock")
         if self.status == "evaluated" \
                 and self.name in VOL_PLAYBOOKS:
             # The top setup IS one clock's evaluated setup
@@ -639,6 +679,36 @@ def _candidate_ts(cand, trig_frame: pd.DataFrame) -> pd.Timestamp | None:
         return _signal_ts(cand.outcome.signal, trig_frame)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _distinct_candidates(cands, trig_frame) -> list:
+    """Candidates with aliases collapsed: the same object (or
+    the same signal facts) repeated is ONE candidate, never
+    many earners inflating the count.  Unreadable signals key
+    by identity only — they are skipped downstream anyway."""
+    seen = set()
+    out = []
+    for cand in cands:
+        key = ("id", id(cand))
+        try:
+            sig = cand.outcome.signal
+            ts = _candidate_ts(cand, trig_frame)
+            targets = plain_list(sig.targets) \
+                if sig.targets is not None else []
+            facts = (ts, exact_int(sig.direction, -1, 1),
+                     finite_number(sig.entry_ref),
+                     finite_number(sig.invalidation),
+                     tuple(finite_number(t) for t in targets)
+                     if targets is not None else None)
+            if ts is not None and None not in facts[1:]:
+                key = ("sig", facts)
+        except Exception:  # noqa: BLE001 - identity key stands
+            key = ("id", id(cand))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cand)
+    return out
 
 
 def _fresh_candidate(ts, frame, as_of, tf=None) -> bool:
@@ -817,7 +887,7 @@ def _evaluate_vol(name: str, frames: dict[str, pd.DataFrame],
                 "reason": f"{clock}: candidates() returned "
                           f"{type(cands).__name__}, not a list"}
             continue
-        cands = cand_list
+        cands = _distinct_candidates(cand_list, frame)
         total_cands += len(cands)
         at_or_before = []
         for cand in cands:
@@ -947,9 +1017,12 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
     if spec is None:
         # Honest error, no fabricated role map: an unregistered
         # playbook has no declared clocks to report.
+        safe_name = exact if exact is not None \
+            and exact == exact.strip() and exact \
+            and exact.isascii() \
+            and safe_text(exact, 128) is not None else "unregistered"
         return PlaybookResult(
-            name=exact if exact is not None
-            and exact == exact.strip() and exact else repr(name),
+            name=safe_name,
             status="error", role_map=None,
             reason=f"unregistered playbook {name!r}")
     name = exact
@@ -1077,7 +1150,7 @@ def evaluate_playbook(name: str, frames: dict[str, pd.DataFrame],
             name=name, status="error", role_map=role_map,
             reason=(f"candidates() returned "
                     f"{type(cands).__name__}, not a list"))
-    cands = cand_list
+    cands = _distinct_candidates(cand_list, trig_frame)
     at_or_before = []
     for cand in cands:
         ts = _aware(_candidate_ts(cand, trig_frame))
@@ -1181,7 +1254,7 @@ def migration_status(results: dict[str, PlaybookResult]) -> dict:
                         clean.setup is not None
                         and plain_str(clean.setup.state) not in (
                             "closed", "invalidated", "expired",
-                            "rejected")
+                            "rejected", "filled", "managed")
                         and clean.n_candidates >= 1))
             except (ValueError, TypeError, AttributeError):
                 honest = False

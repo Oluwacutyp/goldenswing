@@ -57,11 +57,23 @@ def setup(**kw):
 
 def state(tf="M5", structure="uptrend", as_of=AS_OF, last=None,
           symbol="XAUUSD"):
+    if last is None:
+        # On-grid last bar (intel9b pin: the old default
+        # stamped an H4 at 05:00, off its clock's grid).
+        dur = {"D1": 1440, "H4": 240, "H2": 120, "H1": 60,
+               "M30": 30, "M15": 15, "M5": 5, "M3": 3,
+               "M1": 1}[tf]
+        epoch = int(as_of.timestamp()) // (dur * 60) * (dur * 60)
+        last = pd.Timestamp(epoch, unit="s", tz="UTC") \
+            - pd.Timedelta(minutes=dur)
     return TimeframeState(
         symbol=symbol, timeframe=tf, as_of=as_of,
-        last_close_ts=last or as_of, last_close=4000.0,
-        structure=structure, regime="trend", atr=2.0, n_bars=60,
-        data_quality="ok")
+        last_close_ts=last, last_close=4000.0,
+        # Regime the reader could mint for this structure
+        # (intel9b pin: range structure carried trend regime).
+        structure=structure,
+        regime="range" if structure == "range" else "trend",
+        atr=2.0, n_bars=60, data_quality="ok")
 
 
 def kinds(states):
@@ -295,7 +307,8 @@ def test_np_bool_and_numpy_numbers():
 
 # 12 bundle validation + aliasing
 def _bundle(**kw):
-    a = {"symbol": "X", "as_of": AS_OF, "feed_snapshot_id": "f",
+    a = {"symbol": "XAUUSD", "as_of": AS_OF,  # intel9b symbol pin
+         "feed_snapshot_id": "f",
          "charts": {}, "thesis": Thesis("a", "b", "c", "d"),
          "role_map": RM, "strategy_version": "v", "setup": setup(),
          "relationships": SimpleNamespace(

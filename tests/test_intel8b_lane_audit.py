@@ -41,7 +41,12 @@ def frame(n=80, tfmin=5, end=None, freq=None):
 
 def state(tf="H4", last=None, **kw):
     if last is None:
-        last = AS - pd.Timedelta(minutes=D.TF_MINUTES[tf])
+        # On-grid last bar (intel9b pin: the old default filed
+        # a D1 stamped midday, off its own clock's grid).
+        dur = D.TF_MINUTES[tf]
+        epoch = int(AS.timestamp()) // (dur * 60) * (dur * 60)
+        last = pd.Timestamp(epoch, unit="s", tz="UTC") \
+            - pd.Timedelta(minutes=dur)
     d = {"symbol": "XAUUSD", "timeframe": tf, "as_of": AS,
          "last_close_ts": last, "last_close": 4000.0,
          "structure": "uptrend", "regime": "trend", "atr": 5.0,
@@ -60,7 +65,8 @@ def mksetup(**kw):
 
 
 def bundle(**kw):
-    a = {"symbol": "X", "as_of": AS, "feed_snapshot_id": "f",
+    a = {"symbol": "XAUUSD",  # intel9b: state symbol coherence
+          "as_of": AS, "feed_snapshot_id": "f",
          "charts": {}, "thesis": B.Thesis("a", "b", "c", "d"),
          "role_map": RM, "strategy_version": "v",
          "setup": mksetup(),
@@ -92,7 +98,9 @@ def test_grid_alias_factor2_and_junk():
     hourly = frame(n=60, tfmin=60)
     per = SIT.situation_from_slice(
         {}, {"H1": hourly, "M30": hourly.copy()}, AS)["per_tf"]
-    assert per["H1"]["data_quality"] == "ok"
+    # Identical content under two clocks is one sample on
+    # both (intel9b pin: the copy formerly minted H1 ok).
+    assert per["H1"]["data_quality"] != "ok"
     assert per["M30"]["data_quality"] != "ok"
     for junk in (None, "junk", 123, [], {"a": 1}):
         assert D.grid_defects(junk, "M5") > 0
@@ -222,7 +230,7 @@ def test_relationship_conflicts_and_text_injection():
         "H4", "M5", None, "M5", "M5", "M5", "M5,H4", " 30  m ")
     # Respelled invalidation order / horizon spacing is one map.
     assert rm.invalidation_tf == "H4,M5"
-    assert rm.expected_horizon == "30 m"
+    assert rm.expected_horizon == "30m"  # intel9b canonical
 
 
 # 7. Situation: identical frame object under two clocks is one
@@ -262,8 +270,13 @@ def test_bundle_frame_and_state_coherence():
     with pytest.raises(ValueError):
         bundle(states={"D1": state(
             "D1", last=AS - pd.Timedelta(minutes=5))})
-    ok = bundle(frames={"M5": frame()},
-                states={"M5": state("M5")})
+    # State is the read of its frame (intel9b pin: last_close
+    # formerly disagreed with the frame's last close).
+    ok_frame = frame()
+    ok = bundle(frames={"M5": ok_frame},
+                states={"M5": state(
+                    "M5",
+                    last_close=float(ok_frame["close"].iloc[-1]))})
     rec = ok.run_record()
     assert rec["timeframes"]["M5"]["data_quality"] == "ok"
     assert rec["timeframes"]["M5"]["n_bars"] == 100

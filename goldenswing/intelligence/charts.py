@@ -120,8 +120,13 @@ def _symbol_ok(v) -> str | None:
     clean = _ud.normalize("NFKC", text)
     if _claim_symbol(clean):
         return None  # TAKE/L1VE is not an instrument (chart8c)
-    return clean if re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else None
+    if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean):
+        return None
+    # Case is a respelling: xauusd is XAUUSD, canonicalized
+    # (a broker suffix after the dot keeps its case: XAUUSD.m).
+    base, dot, suffix = clean.partition(".")
+    return base.upper() + dot + suffix
 
 
 def _price_ok(v) -> float | None:
@@ -197,6 +202,12 @@ def _scrub_claims(clean: str) -> str:
     # Angle brackets are markup, not label text: a script tag
     # in a label is injection at every HTML seam downstream.
     clean = clean.replace("<", "").replace(">", "")
+    # Markdown link/image + ANSI bracket dressing: inert in
+    # escaped HTML, live in markdown/terminal consumers.
+    # Strip the construct; the words still face claim scrub.
+    clean = re.sub(r"!?\[([^\]]*)\]\s*\([^)]*\)", r"\1",
+                   clean)
+    clean = re.sub(r"\[[0-9;]*m", "", clean)
     toks = clean.split(" ")
     out = []
     i = 0
@@ -216,7 +227,14 @@ def _scrub_claims(clean: str) -> str:
             if "".join(letters) in _CLAIM_WORDS:
                 i = j
                 continue
-        core = _unquote(tok) if "%" in tok else tok
+        core = tok
+        for _ in range(3):  # double-encoded claims decode too
+            if "%" not in core:
+                break
+            decoded = _unquote(core)
+            if decoded == core:
+                break
+            core = decoded
         core = core.strip(",;()[]{}<>\"'")
         folds = _fold_variants(core)
         if folds & _CLAIM_WORDS or _encoded_claim(core):
@@ -694,7 +712,12 @@ class ChartSpec:
                     "spec overlay far from candle scale")
             key = (clean.kind, clean.timestamp, clean.price,
                    clean.price_end)
-            if key in seen_ov:
+            if key in seen_ov or any(
+                    k[0] == clean.kind and k[1] == clean.timestamp
+                    and abs(k[2] - clean.price) <= 0.01
+                    for k in seen_ov):
+                # Epsilon-priced twins are one marker stated
+                # twice, counted as two annotations.
                 raise ValueError("spec overlay duplicate")
             seen_ov.add(key)
             if clean.kind in ("entry", "stop", "target", "zone"):
@@ -718,8 +741,11 @@ class ChartSpec:
         if "entry" in by_kind:
             entry_price = by_kind["entry"].price
             for kind in ("stop", "target"):
-                if kind in by_kind and \
-                        by_kind[kind].price == entry_price:
+                if kind in by_kind and abs(
+                        by_kind[kind].price - entry_price) \
+                        < entry_price * 1e-6:
+                    # Epsilon off the entry is on the entry at
+                    # display precision: fabricated risk/reward.
                     raise ValueError(
                         f"spec {kind} line sits on the entry")
             if "stop" in by_kind and "target" in by_kind and (
@@ -881,11 +907,21 @@ def build_chart_spec(symbol: str, timeframe: str, as_of: pd.Timestamp,
             return False  # far-scale overlay: absent (chart8c)
         key = (clean.kind, clean.timestamp, clean.price,
                clean.price_end)
-        if key in seen_ov:
-            return False
+        if key in seen_ov or any(
+                k[0] == clean.kind and k[1] == clean.timestamp
+                and abs(k[2] - clean.price) <= 0.01
+                for k in seen_ov):
+            return False  # epsilon twin: absent
         if clean.kind in ("entry", "stop", "target", "zone") \
                 and clean.kind in singleton_kinds:
             return False  # second claimed geometry: absent
+        if (clean.kind == "zone" and singleton_kinds & {
+                "entry", "stop", "target"}) or (
+                clean.kind in ("entry", "stop", "target")
+                and "zone" in singleton_kinds):
+            # Zone plus setup lines is two geometries; the
+            # second representation is absent, never a crash.
+            return False
         seen_ov.add(key)
         singleton_kinds.add(clean.kind)
         ovs.append(clean)
@@ -1496,13 +1532,16 @@ def render_bundle_page(bundle, path: str) -> str:
     # one, silently dropped before) is a named refusal: the
     # page must never label H1 candles as M5.
     datas = {}
+    try:
+        # Snapshot once: a flipping as_of must not validate
+        # charts against one instant and title another.
+        bundle_as_of = to_utc(getattr(bundle, "as_of", None))
+    except ValueError:
+        bundle_as_of = None
     if charts:
-        try:
-            bundle_as_of = to_utc(getattr(bundle, "as_of", None))
-        except ValueError:
+        if bundle_as_of is None:
             raise ValueError(
-                "bundle as_of is unusable — cannot render charts"
-            ) from None
+                "bundle as_of is unusable — cannot render charts")
         for tf, spec in charts.items():
             if plain_tf(tf) is None:
                 raise ValueError(f"bundle chart timeframe {tf!r} unknown")
@@ -1550,10 +1589,35 @@ def render_bundle_page(bundle, path: str) -> str:
             # fill, however plausible its sign.
             direction_o = setup.direction
             risk = abs(setup.entry - setup.stop)
+            entry_tf = plain_tf(setup.role_map.entry_tf)
+            step = pd.Timedelta(minutes=TF_MINUTES[entry_tf]) \
+                if entry_tf is not None else None
             coherent = (
                 abs(clean_outcome.fill_price - setup.entry)
                 <= 1e-6
-                and clean_outcome.fill_ts >= setup.formed_ts)
+                and clean_outcome.fill_ts >= setup.formed_ts
+                and step is not None
+                and clean_outcome.bars_held <= 96
+                # The simulation horizon is 96 entry bars from
+                # formation to fill and fill to exit (bundle
+                # _forward_hours): a fill/exit a month later on
+                # an M5 clock is not this setup's simulation,
+                # and bars_held is the fill->exit span on that
+                # clock, never a fabricated count.
+                and clean_outcome.fill_ts
+                <= setup.formed_ts + step * 96
+                and clean_outcome.fill_ts.value
+                % (TF_MINUTES[entry_tf] * 60 * 10**9) == 0
+                and (clean_outcome.exit_ts is None or (
+                    clean_outcome.exit_ts
+                    <= clean_outcome.fill_ts + step * 96
+                    and (clean_outcome.exit_ts
+                         - clean_outcome.fill_ts).total_seconds()
+                    % (TF_MINUTES[entry_tf] * 60) == 0
+                    and clean_outcome.bars_held <= (
+                        clean_outcome.exit_ts
+                        - clean_outcome.fill_ts).total_seconds()
+                    // (TF_MINUTES[entry_tf] * 60))))
             if coherent and clean_outcome.exit == "expired":
                 outcome_text = (
                     f"filled at {_fmt(clean_outcome.fill_price)}, "
@@ -1579,11 +1643,8 @@ def render_bundle_page(bundle, path: str) -> str:
                         f"exit {_esc(clean_outcome.exit)} at "
                         f"{_fmt(clean_outcome.exit_price)}, "
                         f"{clean_outcome.r_net:+.2f}R")
-    try:
-        bundle_as_of_text = to_utc(
-            getattr(bundle, "as_of", None)).isoformat()
-    except ValueError:
-        bundle_as_of_text = ""
+    bundle_as_of_text = bundle_as_of.isoformat() \
+        if bundle_as_of is not None else ""
     feed_text = _esc(getattr(bundle, "feed_snapshot_id", ""))
     strategy_text = _esc(getattr(bundle, "strategy_version", ""))
     sections = []
@@ -1707,8 +1768,9 @@ class VisualQAReport:
         if failures is None or len(failures) > 10000 or any(
                 clean_text(f, 2000) is None for f in failures):
             raise ValueError("qa failures must be bounded text list")
-        self.failures = [redact_secret_text(clean_text(f, 2000))
-                         for f in failures]
+        self.failures = [
+            redact_secret_text(_scrub_claims(clean_text(f, 2000)))
+            for f in failures]
         if self.passed and self.failures:
             raise ValueError("qa passed with failures is forged")
         if self.passed and not self.checked:
@@ -1731,8 +1793,8 @@ class VisualQAReport:
                     getattr(self, "checked", None), 0, 10**9)
                 or 0,
                 "failures": [
-                    redact_secret_text(
-                        (plain_str(f) or type(f).__name__)[:500])
+                    redact_secret_text(_scrub_claims(
+                        (plain_str(f) or type(f).__name__)[:500]))
                     for f in failures[:100]] or [
                     "qa report fields are forged/invalid"]}
         return {"passed": clean.passed,
@@ -1838,8 +1900,14 @@ def visual_qa(bundle) -> VisualQAReport:
             c_lo, c_hi = finite_number(c["low"]), finite_number(c["high"])
             lo = c_lo if lo is None else min(lo, c_lo)
             hi = c_hi if hi is None else max(hi, c_hi)
-        if seen_ts and getattr(spec, "stale", None) is False \
+        _missing = object()
+        _stale_claim = getattr(spec, "stale", _missing)
+        if seen_ts and _stale_claim is not _missing \
+                and _stale_claim is not True \
                 and is_stale(max(seen_ts), tf, as_of):
+            # stale=0/"false"/None present is a fresh claim in
+            # falsy dressing; only a missing attribute (duck
+            # spec) makes no claim, and True flags honestly.
             # Honest stale specs flag themselves; a spec
             # claiming fresh over a stale last candle is a
             # forged freshness claim.

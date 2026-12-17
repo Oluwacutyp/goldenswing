@@ -467,10 +467,12 @@ def test_bundle_fabricated_fill_not_claimed(tmp_path):
 
 
 def test_bundle_outcome_r_mismatch_not_claimed(tmp_path):
-    html = _bundle_page(tmp_path, SimulatedOutcome(
-        True, 3900.0, TS, "stop", 3890.0,
-        TS + pd.Timedelta(minutes=5), -0.01, 1))
-    assert "-0.01R" not in html
+    # Intel9c: a stop paying -0.01R is refused at outcome
+    # construction, before any page can claim it.
+    with pytest.raises(ValueError):
+        SimulatedOutcome(
+            True, 3900.0, TS, "stop", 3890.0,
+            TS + pd.Timedelta(minutes=5), -0.01, 1)
 
 
 def test_bundle_filled_expiry_not_called_not_filled(tmp_path):

@@ -65,7 +65,8 @@ def state(tf="M5"):
 
 
 def bundle(**kw):
-    a = {"symbol": "X", "as_of": AS_OF, "feed_snapshot_id": "f",
+    a = {"symbol": "XAUUSD", "as_of": AS_OF,  # intel9b symbol pin
+         "feed_snapshot_id": "f",
          "charts": {}, "thesis": B.Thesis("a", "b", "c", "d"),
          "role_map": RM, "strategy_version": "v", "setup": mksetup(),
          "relationships": SimpleNamespace(as_dict=lambda: {"x": 1}),

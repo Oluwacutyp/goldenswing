@@ -20,12 +20,14 @@ import pandas as pd
 from ..charts.safe_json import redact_secret_text
 from .data import (
     MAX_PRICE,
+    MIN_PRICE,
     clean_text,
     exact_int,
     finite_number,
     plain_dict,
     plain_list,
     plain_str,
+    safe_text,
     to_utc,
 )
 from .roles import TimeframeRoleMap
@@ -61,10 +63,10 @@ def _validate_geometry(direction, entry, stop, targets):
     if d not in (1, -1):
         raise ValueError("setup direction must be exactly +1/-1")
     e, st = finite_number(entry), finite_number(stop)
-    if e is None or not 0 < e <= MAX_PRICE:
+    if e is None or not MIN_PRICE <= e <= MAX_PRICE:
         raise ValueError("setup entry must be finite positive, "
                          "within magnitude cap")
-    if st is None or not 0 < st <= MAX_PRICE:
+    if st is None or not MIN_PRICE <= st <= MAX_PRICE:
         raise ValueError("setup stop must be finite positive, "
                          "within magnitude cap")
     if (st - e) * d >= 0:
@@ -82,7 +84,7 @@ def _validate_geometry(direction, entry, stop, targets):
     ts = []
     for t in raw_targets:
         ft = finite_number(t)
-        if ft is None or not 0 < ft <= MAX_PRICE \
+        if ft is None or not MIN_PRICE <= ft <= MAX_PRICE \
                 or (ft - e) * d < e * 1e-6 \
                 or abs(ft - e) > 200 * risk \
                 or abs(ft - e) > 2 * e:
@@ -118,7 +120,13 @@ def validate_setup(setup) -> None:
         # is not qm_m5); a secret-shaped identity is forgery
         # past construction, which redacts at storage.
         if v is None or not v.strip() or v != v.strip() \
-                or redact_secret_text(v) != v:
+                or redact_secret_text(v) != v \
+                or safe_text(v, 128) is None \
+                or not v.isascii():
+            # Homoglyph identity (Cyrillic м in qm_m5) renders
+            # as the registered name and compares as another;
+            # markdown identity is injection in every record
+            # consumer.  Identity text is exact ASCII.
             raise ValueError(
                 f"setup {name} must be bounded clean text")
     _validate_geometry(setup.direction, setup.entry, setup.stop,
@@ -134,6 +142,10 @@ def validate_setup(setup) -> None:
         # was two answers for one field.
         raise ValueError("setup formed_ts must be a timestamp")
     formed = to_utc(setup.formed_ts)
+    if not 2000 <= formed.year <= 2100:
+        # Outside the candle clock band [2000, 2100] a formed
+        # stamp is ancient/future dressing, not a setup time.
+        raise ValueError("setup formed_ts outside clock band")
     if plain_str(setup.state) not in LIFECYCLE:
         raise ValueError(f"unknown lifecycle state {setup.state!r}")
     history = plain_list(setup.history)
@@ -148,9 +160,16 @@ def validate_setup(setup) -> None:
         h = {"state": plain_str(h["state"]), "ts": h["ts"],
              "reason": clean_text(h["reason"], 1024)}
         if h["state"] not in LIFECYCLE or h["reason"] is None \
-                or not h["reason"].strip():
+                or not h["reason"].strip() \
+                or safe_text(h["reason"], 1024) is None \
+                or redact_secret_text(h["reason"]) != h["reason"]:
+            # A secret/markdown history reason forged past
+            # construction (which redacts at storage) must not
+            # validate as an auditable lifecycle record.
             raise ValueError(f"setup history[{i}] is malformed")
         ts = to_utc(h["ts"])
+        if not 2000 <= ts.year <= 2100:
+            raise ValueError("setup history ts outside clock band")
         if ts < formed:
             raise ValueError("setup history ts precedes formation")
         if i == 0 and (h["state"] != "observed" or ts != formed):
@@ -255,7 +274,8 @@ class Setup:
         reason = clean_text(reason, 1024)
         if reason is not None:
             reason = redact_secret_text(reason)
-        if reason is None or not reason.strip():
+        if reason is None or not reason.strip() \
+                or safe_text(reason, 1024) is None:
             raise ValueError(
                 "transition reason must be bounded non-empty text")
         allowed = _AFTER.get(self.state, ())

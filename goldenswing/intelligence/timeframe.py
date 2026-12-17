@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 import pandas as pd
@@ -221,36 +222,89 @@ class TimeframeState:
 
 
 def state_claim_ok(clean) -> bool:
-    """A normalized state may ground a claim (intel8b): not an
-    unclosed bar claimed fresh (last stamp inside the forming
-    window), structure/regime the reader could mint at this
-    bar count, no flat-ATR structure, and swings/levels that
-    are geometrically possible at one stamp (a swing high
-    below its own bar's swing low, support above resistance
-    at one stamp, are forged evidence)."""
+    """A normalized state may ground a claim (intel8b/9b): not
+    an unclosed bar claimed fresh (last stamp inside the
+    forming window), stamps ON this clock's grid (a D1
+    stamped midday or an H4 stamped on the H1 grid is another
+    clock's bar filed as this one), structure/regime the
+    reader could mint at this bar count and in combination,
+    no flat-ATR claim, ATR not above price, and swings/levels
+    that are geometrically possible (a swing high below its
+    own bar's swing low, support above resistance at one
+    stamp, a pivot at the last bar with no confirming bars
+    after it, same-kind pivots too close to both be strict
+    pivots, or swings contradicting the claimed structure,
+    are forged evidence)."""
     from .data import TF_MINUTES
     if clean.data_quality == "missing":
         return True
-    dur = pd.Timedelta(minutes=TF_MINUTES[clean.timeframe])
+    mins = TF_MINUTES[clean.timeframe]
+    dur = pd.Timedelta(minutes=mins)
     if clean.as_of - dur < clean.last_close_ts < clean.as_of:
+        return False
+    step_ns = mins * 60 * 1_000_000_000
+    if clean.last_close_ts.value % step_ns != 0:
         return False
     if clean.structure != "unclear" and clean.n_bars < 7:
         return False
     if clean.regime != "unclear" and clean.n_bars < 30:
         return False
-    if clean.structure != "unclear" and clean.atr == 0:
+    if (clean.structure != "unclear"
+            or clean.regime != "unclear") and clean.atr == 0:
+        return False
+    # Regime/structure pairs _regime cannot mint: "trend"
+    # needs a trending structure, "range" a ranging one.
+    if clean.regime == "trend" and clean.structure not in (
+            "uptrend", "downtrend"):
+        return False
+    if clean.regime == "range" and clean.structure != "range":
+        return False
+    last_close = finite_number(clean.last_close)
+    if last_close is not None and clean.atr > last_close:
         return False
     for items, hi_kind, lo_kind in (
             (clean.swings, "high", "low"),
             (clean.levels, "resistance", "support")):
         by_ts = {}
         for item in items:
+            if item["ts"].value % step_ns != 0:
+                return False
             by_ts.setdefault(item["ts"], {})[item["kind"]] = \
                 item["price"]
         for pair in by_ts.values():
             if hi_kind in pair and lo_kind in pair \
                     and pair[hi_kind] < pair[lo_kind]:
                 return False
+    # Pivot geometry (window 3): a swing needs three bars
+    # after it, and same-kind strict pivots sit at least four
+    # bars apart — closer, each is inside the other's window
+    # and neither can be strictly beyond the other.
+    for kind in ("high", "low"):
+        stamps = sorted(item["ts"] for item in clean.swings
+                        if item["kind"] == kind)
+        if stamps and stamps[-1] > clean.last_close_ts - 3 * dur:
+            return False
+        if any(b - a < 4 * dur
+               for a, b in pairwise(stamps)):
+            return False
+    # Structure is the swings' own read when both sides have
+    # two pivots (_structure): a claim contradicting its own
+    # swings is forged, however fresh it is dressed.
+    highs = sorted((item for item in clean.swings
+                    if item["kind"] == "high"),
+                   key=lambda item: item["ts"], reverse=True)
+    lows = sorted((item for item in clean.swings
+                   if item["kind"] == "low"),
+                  key=lambda item: item["ts"], reverse=True)
+    if len(highs) >= 2 and len(lows) >= 2:
+        hh = highs[0]["price"] > highs[1]["price"]
+        hl = lows[0]["price"] > lows[1]["price"]
+        lh = highs[0]["price"] < highs[1]["price"]
+        ll = lows[0]["price"] < lows[1]["price"]
+        expected = ("uptrend" if hh and hl else
+                    "downtrend" if lh and ll else "range")
+        if clean.structure != expected:
+            return False
     return True
 
 
@@ -392,6 +446,18 @@ def _structure(frame: pd.DataFrame, swings: list[dict],
     if conflicted:
         clean = [c for c in clean
                  if (c["kind"], c["ts"]) not in conflicted]
+    # A swing high below its own bar's swing low is forged
+    # evidence: both sides of that stamp are absent, never a
+    # structure read (intel9b).
+    by_ts: dict = {}
+    for c in clean:
+        if c["ts"] is not None:
+            by_ts.setdefault(c["ts"], {})[c["kind"]] = c["price"]
+    impossible = {ts for ts, pair in by_ts.items()
+                  if "high" in pair and "low" in pair
+                  and pair["high"] < pair["low"]}
+    if impossible:
+        clean = [c for c in clean if c["ts"] not in impossible]
     if clean and all(s["ts"] is not None for s in clean):
         # Order is time, not list position: chronological input
         # read inverted (rising swings called downtrend) when
@@ -481,8 +547,17 @@ def _levels(swings: list[dict]) -> list[dict]:
             continue
         seen[key] = price
         levels.append({"price": price, "kind": kind, "ts": ts})
-    return [lv for lv in levels
-            if (lv["kind"], lv["ts"]) not in conflicted]
+    levels = [lv for lv in levels
+              if (lv["kind"], lv["ts"]) not in conflicted]
+    # Support above resistance at one stamp is forged: both
+    # sides absent, never a level (intel9b).
+    by_ts: dict = {}
+    for lv in levels:
+        by_ts.setdefault(lv["ts"], {})[lv["kind"]] = lv["price"]
+    impossible = {ts for ts, pair in by_ts.items()
+                  if "resistance" in pair and "support" in pair
+                  and pair["resistance"] < pair["support"]}
+    return [lv for lv in levels if lv["ts"] not in impossible]
 
 
 def _dropped_closed(raw, frame: pd.DataFrame, timeframe: str,

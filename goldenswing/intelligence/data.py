@@ -157,21 +157,65 @@ def clean_text(v, cap: int, *, allow_empty: bool = False,
     return plain
 
 
+# Leet/homoglyph letter classes: "t0ken", "passw0rd" and a
+# Cyrillic-o "token" are the same credential key as "token"
+# (intel9b); a quoted JSON key, an encoded separator
+# ("token%3D...", "token&#61;...") and a bare credential shape
+# (AKIA..., ghp_..., sk-...) leak exactly as the plain form did.
+_FLEX_LETTERS = {
+    "a": "a4@\u0430\u03b1", "b": "b8\u0432\u03b2",
+    "c": "c\u0441", "e": "e3\u0435\u03b5", "g": "g9",
+    "h": "h\u04bb\u043d", "i": "i1!\u0456\u03b9\u0131",
+    "k": "k\u043a\u03ba", "l": "l1\u0142", "m": "m\u043c",
+    "n": "n\u03b7", "o": "o0\u043e\u03bf\u00f8",
+    "p": "p\u0440\u03c1", "r": "r", "s": "s5$\u0455",
+    "t": "t7\u0442\u03c4", "u": "u\u03c5", "v": "v\u03bd",
+    "w": "w\u03c9", "x": "x\u0445\u03c7", "y": "y\u0443",
+}
+
+
+def _flex_key(key: str) -> str:
+    return r"[\s_-]*".join(
+        "".join(f"[{_FLEX_LETTERS.get(c, c)}]" for c in word)
+        for word in key.split())
+
+
+_SECRET_KEYS = (
+    "api key", "access token", "refresh token", "auth token",
+    "client secret", "api secret", "secret key", "access key",
+    "private key", "session key", "authorization", "credentials",
+    "credential", "passphrase", "passcode", "password", "passwd",
+    "secret", "token", "cookie", "session", "bearer", "jwt",
+    "auth")
+_SECRET_SEP = r"(?:\s*[:=]\s*|%3[da]|&#(?:61|58);|&equals;)"
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)\b(bearer(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
-    r"|\b(authorization\s*[:=]\s*(?:basic|bearer|token)\s+)\S+"
-    r"|\b((?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
-    r"auth[ _-]?token|token|secret|password|passwd|credential|"
-    r"passcode|passphrase|private[ _-]?key|session[ _-]?key)"
-    r"\s*[:=]\s*)\S+"
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"([\"']?(?:"
+    + "|".join(_flex_key(k) for k in _SECRET_KEYS)
+    + r")[\"']?" + _SECRET_SEP
+    + r"(?:basic|bearer|token)?\s*[\"']?)[^\s\"',}]+"
+    r"|(?<![A-Za-z0-9_])(" + _flex_key("bearer")
+    + r"(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
     r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----\s*)\S+"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
     r"\.[A-Za-z0-9_-]{4,}\b"
-    r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
-# Markdown link/image or raw HTML: inert in escaped HTML, live
-# in any markdown/HTML consumer of the record (intel8b).
+    r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{20,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    r"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
+    r"|\bAIza[A-Za-z0-9_-]{35}\b"
+    r"|\bglpat-[A-Za-z0-9_-]{20,}\b")
+# Markdown link/image (inline or reference-style, with its link
+# definition) or raw HTML: inert in escaped HTML, live in any
+# markdown/HTML consumer of the record (intel8b/9b).
 _MARKUP_RE = re.compile(
-    r"!?\[[^\]]*\]\s*\(|<[a-zA-Z/!][^>]*>|<https?://")
+    r"!?\[[^\]]*\]\s*(?:\(|\[[^\]]*\])"
+    r"|^\s{0,3}\[[^\]]+\]:\s*(?:https?://|javascript:|data:|//|/)"
+    r"|<[a-zA-Z/!][^>]*>|<https?://"
+    r"|\b(?:javascript|vbscript):|\bdata:text/html",
+    re.IGNORECASE | re.MULTILINE)
 
 
 def redact_secrets(text: str) -> str:
@@ -206,6 +250,10 @@ def fold_key(name) -> str:
                      if unicodedata.category(c)
                      not in ("Cf", "Cs", "Mn", "Me"))
     folded = folded.strip().casefold().translate(_CONFUSABLES)
+    # Leet respellings are one identity too: "c0nfidence" /
+    # "conf1dence" beside "confidence" is a shadow duplicate,
+    # and "t0ken" is a credential key (intel9b).
+    folded = folded.translate(_LEET)
     return re.sub(r"[\s_\-]+", "", folded)
 
 
@@ -792,6 +840,14 @@ _CONFUSABLES = str.maketrans({
     "\u0458": "j", "\u04bb": "h", "\u03bf": "o", "\u03b1": "a",
     "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    "\u0432": "b", "\u043d": "h", "\u043c": "m", "\u0442": "t",
+    "\u043a": "k", "\u0455": "s", "\u03b2": "b", "\u03b7": "n",
+    "\u03c5": "u", "\u03c9": "w", "\u0131": "i", "\u0142": "l",
+    "\u00f8": "o",
+})
+_LEET = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t",
+    "@": "a", "$": "s", "!": "i",
 })
 
 
@@ -801,7 +857,8 @@ def _fold_header(name) -> str:
     folded = "".join(c for c in folded
                      if unicodedata.category(c)
                      not in ("Cf", "Cs", "Mn", "Me"))
-    return folded.strip().casefold().translate(_CONFUSABLES)
+    return folded.strip().casefold().translate(
+        _CONFUSABLES).translate(_LEET)
 
 
 def _check_csv_headers(df, need, path) -> None:
@@ -997,8 +1054,9 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
         # CLOCK.  Half-count alone let 12 morning H1 bars pose
         # as a D1 and 120 M1 bars (2h) pose as an H4; :30-offset
         # H1 bars are not H1 bars at all.  So: lower bars sit
-        # on the inferred lower grid, at least half the
-        # window's bars are present, they span at least half
+        # on the inferred lower grid, at least three-quarters
+        # of the window's bars are present with no internal
+        # hole beyond one missing bar, they span at least half
         # the window, and both halves carry bars.
         # Edge-completeness stays too strict for real gold
         # hours (the daily break eats the midnight/last H1).
@@ -1031,16 +1089,21 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
                 hi_i = int(np.searchsorted(
                     epoch, ts.value + mins * 60 * 10**9))
                 count = hi_i - lo_i
-                if count * 3 < expected * 2 or count == 0:
+                if count * 4 < expected * 3 or count == 0:
                     # Half coverage minted a D1 from two
-                    # concentrated clusters and an H4 from
-                    # two H1 bars (intel8b); two-thirds is
-                    # the floor (daily-break H4 is 3/4).
+                    # concentrated clusters (intel8b) and
+                    # evenly-thin two-thirds coverage (every
+                    # third H1 missing) minted one missing
+                    # every third extreme (intel9b);
+                    # three-quarters is the floor (the
+                    # daily-break H4 is exactly 3/4, a real
+                    # D1 is 23/24).
                     continue
                 if count > 1 and int(np.diff(
-                        epoch[lo_i:hi_i]).max()) > 4 * step:
-                    continue  # long internal hole: clusters,
-                    # not coverage of the window
+                        epoch[lo_i:hi_i]).max()) > 2 * step:
+                    continue  # internal hole beyond the one
+                    # missing bar of the daily break (gap of
+                    # two steps): clusters, not coverage
                 span = (epoch[hi_i - 1] - epoch[lo_i]) / 1e9
                 if span * 2 < mins * 60 - step / 1e9:
                     continue

@@ -60,6 +60,7 @@ Deliberate non-applications (structural, not oversight):
 """
 from __future__ import annotations
 
+import html
 import json
 import math
 import re
@@ -67,6 +68,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -220,8 +222,19 @@ def _fold_text(value) -> str:
     text = _plain_str(value)
     if text is None:
         return ""
+    # Encoded identities (intel9a): "&#72;igh" / "%43%50%49" are
+    # the same vocabulary, encoded — decode before matching.
+    if "&" in text:
+        text = html.unescape(text)
+    if "%" in text and len(text) <= 512:
+        text = urllib.parse.unquote(text)
     text = unicodedata.normalize("NFKC", text)
     text = text.translate(_ZW_TABLE).translate(_CONFUSABLES)
+    # Every format/invisible character (tag payloads U+E00xx,
+    # arabic letter mark, ...) hides vocabulary the same way
+    # the enumerated zero-widths did (intel9a).
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch) != "Cf")
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text
                    if not unicodedata.category(ch).startswith("M"))
@@ -230,11 +243,23 @@ def _fold_text(value) -> str:
 
 _EXTREME_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
-    + "|".join(r"[\s\-]+".join(
+    + "|".join(r"[\s\-_/]+".join(
         re.escape(part) for part in re.split(r"[\s\-]+", key))
+        # Plural multiword prints are the same print ("Rate
+        # Decisions"); acronym plurals stay out ("NFPS" is a
+        # different token, feed3 boundary — intel9a).
+        + ("s?" if re.search(r"[\s\-]", key) else "")
         for key in EXTREME_TITLES)
     + r")(?![A-Za-z0-9])",
     re.IGNORECASE)
+
+_LEET = str.maketrans({"0": "O", "1": "I", "3": "E", "4": "A",
+                       "5": "S", "7": "T", "@": "A", "$": "S",
+                       "|": "I", "!": "I"})
+_SECRET_RE = re.compile(
+    r"(?i)\b(?:sk[-_][A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}"
+    r"|AKIA[A-Z0-9]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}"
+    r"|bearer\s+[A-Za-z0-9._-]{6,})")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b.")
 
@@ -250,8 +275,12 @@ def _norm_text(value) -> str:
     text = unicodedata.normalize("NFKC", text)
     text = _ANSI_RE.sub(" ", text.translate(_ZW_TABLE))
     text = "".join(
-        ch if unicodedata.category(ch)[0] not in "Cc" else " "
+        ch if unicodedata.category(ch) not in
+        ("Cc", "Cf", "Zl", "Zp") else " "
         for ch in text)
+    # A credential pasted into a title must not ride into
+    # journals/Telegram renders (intel9a).
+    text = _SECRET_RE.sub("[redacted]", text)
     text = re.sub(r"[\[\](){}<>`\\*_~#|]", " ", text)
     return " ".join(text.split())[:NEWS_MAX_TITLE_CHARS].strip()
 
@@ -263,25 +292,63 @@ def _is_extreme(title) -> bool:
     # Dash variants are word separators, not glue:
     # "Non–Farm" / "Rate-Decision" are the same print.
     folded = re.sub(r"[\u2010-\u2015]", "-", folded)
-    return bool(_EXTREME_RE.search(folded))
+    if _EXTREME_RE.search(folded):
+        return True
+    # Leet / dotted-acronym respellings (intel9a): "CP1",
+    # "CPl", "C.P.I." are the same print.  The leet fold is a
+    # second matching pass only — stored titles stay honest.
+    leet = folded.translate(_LEET)
+    leet = re.sub(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]?\b",
+                  lambda m: m.group(0).replace(".", ""), leet)
+    leet = re.sub(r"(?i)\bCPL\b", "CPI", leet)
+    return bool(_EXTREME_RE.search(leet))
 
 
 def _is_high_impact(value) -> bool:
     """Impact vocabulary: "High", "High Impact", "high-impact",
     zero-width/fullwidth drift, the red folder, numeric 3 — all
-    the same print.  "Holiday" / "Medium" / "Low" never pause."""
+    the same print.  "Holiday" / "Medium" / "Low" never pause.
+    intel9a: leet ("H1gh"), bracketed/emoji dress ("(High)",
+    red circle, "red folder"), encoded forms, and Decimal /
+    Fraction / numpy 3 are the same print too."""
     if isinstance(value, bool):
         return False
-    if isinstance(value, (int, float)):
-        return value == 3
-    text = _fold_text(value).strip().lower().strip(".!,")
-    text = " ".join(re.split(r"[\s\-_]+", text))
-    return text in ("high", "high impact", "red", "3")
+    if not isinstance(value, (str, bytes, bytearray)):
+        return finite_or(value, -1.0) == 3.0
+    text = _fold_text(value).strip().lower()
+    if "🔴" in text:
+        return True
+    text = text.strip(" .!,()[]{}<>*_~#|")
+    if any(ch.isalpha() for ch in text):
+        text = text.translate(_LEET).lower()
+    text = text.strip(" .!,()[]{}<>*_~#|")
+    text = " ".join(re.split(r"[\s\-_/;:]+", text))
+    return text in ("high", "high impact", "red", "red folder",
+                    "3", "3.0", "iii")
 
 
 def _norm_country(value) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, (str, bytes, bytearray)):
+        num = finite_or(value, -1.0)
+        return "USD" if num == 840.0 else None
     text = _fold_text(value).strip().upper()
+    # Flag emoji are regional-indicator pairs: 🇺🇸 == "US".
+    flags = "".join(
+        chr(ord(ch) - 0x1F1E6 + ord("A")) for ch in text
+        if 0x1F1E6 <= ord(ch) <= 0x1F1FF)
+    if flags:
+        text = flags
     text = re.sub(r"[.\s\-_$]+", "", text)
+    text = re.sub(r"\.0$", "", text)
+    if text == "8400":  # "840.0" with the dot stripped above
+        text = "840"
+    # Leet country ("U5D") folds only when it lands on a known
+    # alias — never invent a country from digits (intel9a).
+    leet = text.translate(_LEET)
+    if leet in _COUNTRY_ALIASES:
+        text = leet
     if not text:
         return None
     return _COUNTRY_ALIASES.get(text, text)
@@ -301,7 +368,8 @@ def preprint_action(*, style_family: str, stop_distance: float,
     # exempt on base, and a corrupt read must never waive the rule.
     stop = finite_or(stop_distance, -1.0)
     rng = finite_or(event_range, -1.0)
-    if style_family == "swing" and rng > 0 and stop >= 2.0 * rng:
+    family = _fold_text(style_family).strip().lower()
+    if family == "swing" and rng > 0 and stop >= 2.0 * rng:
         return "exempt"
     return "secure"
 
@@ -312,6 +380,14 @@ def preprint_action(*, style_family: str, stop_distance: float,
 _EPOCH_LO = 946684800.0
 _EPOCH_HI = 4102444800.0
 _TZ_ABBREV = {"EST": -5, "EDT": -4, "UTC": 0, "GMT": 0}
+#: Fixed-offset zone labels other fetchers stamp (intel9a):
+#: a CET/CEST/BST/JST row was dropped whole on base, hiding the
+#: print.  US zone labels read as US zones (calendar context).
+_TZ_OFFSETS = {"CET": 1, "CEST": 2, "BST": 1, "EET": 2,
+               "EEST": 3, "JST": 9, "AEST": 10, "AEDT": 11,
+               "PST": -8, "PDT": -7, "MST": -7, "MDT": -6,
+               "CST": -6, "CDT": -5, "AST": -4, "ADT": -3,
+               "AKST": -9, "AKDT": -8, "HST": -10}
 _ET_LABELS = {"EST", "EDT", "ET", "EASTERN", "AMERICA/NEW_YORK"}
 
 
@@ -373,12 +449,21 @@ def _parse_times(raw) -> list[datetime]:
                                 _et_wall_instants(dt)) if u]
         sane = _sane_utc(dt)
         return [sane] if sane else []
-    if isinstance(raw, (int, float)):
-        # Epoch seconds, sane band only (feed3 lane).  Range
-        # comparison first: isfinite(10**400) itself raises.
-        if not _EPOCH_LO <= raw <= _EPOCH_HI:
+    if isinstance(raw, dict):
+        # Mongo/JSON wrapper shapes (intel9a): {"$date": ...}.
+        for key in ("$date", "iso", "value", "timestamp"):
+            if key in dict.keys(raw):
+                return _parse_times(dict.get(raw, key))
+        return []
+    if not isinstance(raw, (str, bytes, bytearray)):
+        # Epoch seconds, sane band only (feed3 lane), any honest
+        # numeric dress (Decimal/Fraction/numpy — intel9a).
+        # finite_or reads stored values; a lying __float__ or a
+        # huge int is absent, never a crash or a guess.
+        epoch = finite_or(raw, -1.0)
+        if not _EPOCH_LO <= epoch <= _EPOCH_HI:
             return []
-        return [datetime.fromtimestamp(raw, tz=timezone.utc)]
+        return [datetime.fromtimestamp(epoch, tz=timezone.utc)]
     text = _plain_str(raw)
     if text is None:
         return []
@@ -395,7 +480,8 @@ def _parse_times(raw) -> list[datetime]:
     text = re.sub(r"\s*[\[(](?:UTC|GMT)[\])]$", " UTC", text,
                   flags=re.IGNORECASE)
     abbrev = re.search(
-        r"\s*(EST|EDT|ET|EASTERN|AMERICA/NEW_YORK|UTC|GMT)$",
+        r"\s*(EST|EDT|ET|EASTERN|AMERICA/NEW_YORK|UTC|GMT"
+        r"|[A-Z]{3,4}|(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?)$",
         text, re.IGNORECASE)
     if abbrev:
         label = abbrev.group(1).upper()
@@ -408,7 +494,19 @@ def _parse_times(raw) -> list[datetime]:
             # (or EDT in January) must not shift the print 1h.
             return [u for u in (_sane_utc(x) for x in
                                 _et_wall_instants(naive)) if u]
-        sane = _sane_utc(naive.replace(tzinfo=timezone.utc))
+        offset = _TZ_OFFSETS.get(label)
+        if offset is None and re.fullmatch(
+                r"(?:UTC|GMT)[+-]\d{1,2}(?::?\d{2})?", label):
+            sign = 1 if label[3] == "+" else -1
+            digits = label[4:].replace(":", "")
+            hours = int(digits[:2]) if len(digits) > 2 \
+                else int(digits)
+            mins = int(digits[2:]) if len(digits) > 2 else 0
+            offset = sign * (hours + mins / 60.0)
+        if offset is None and label not in ("UTC", "GMT"):
+            return []
+        sane = _sane_utc(naive.replace(
+            tzinfo=timezone(timedelta(hours=offset or 0))))
         return [sane] if sane else []
     dt = None
     iso = text[:-1] + "+00:00" if text[-1:] in "Zz" else text
@@ -436,7 +534,11 @@ def _parse_naive_body(text: str) -> datetime | None:
     body = re.sub(r"(?i)\b(am|pm)\b",
                   lambda m: m.group(1).upper(), body)
     fmts = ["%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M",
-            "%m-%d-%Y %I:%M %p", "%Y-%m-%d %I:%M %p",
+            "%m-%d-%Y %I:%M %p", "%m-%d-%Y %H:%M",
+            "%Y-%m-%d %I:%M %p", "%Y/%m/%d %H:%M",
+            "%Y/%m/%d %I:%M %p",
+            "%b %d, %Y %I:%M %p", "%b %d, %Y %H:%M",
+            "%B %d, %Y %I:%M %p", "%d-%b-%Y %H:%M",
             "%a, %d %b %Y %H:%M:%S", "%a, %d %b %Y %H:%M",
             "%d %b %Y %H:%M"]
     # DMY only when unambiguous (first field > 12); an
@@ -475,11 +577,21 @@ def _coerce_now(raw) -> datetime:
 
 _FIELD_ALIASES = {
     "title": "title", "name": "title", "event": "title",
-    "headline": "title",
+    "headline": "title", "eventname": "title",
+    "eventtitle": "title",
     "country": "country", "currency": "country",
+    "currencycode": "country", "countrycode": "country",
+    "ccy": "country",
     "impact": "impact", "importance": "impact",
+    "impactlevel": "impact", "importancelevel": "impact",
+    "severity": "impact",
     "date": "date", "datetime": "date", "timestamp": "date",
     "start": "date", "starttime": "date", "time": "time",
+    "releasedate": "date", "releasetime": "date",
+    "scheduledat": "date", "scheduledtime": "date",
+    "eventdate": "date", "eventtime": "date",
+    "startdate": "date", "startsat": "date",
+    "dateutc": "date", "datetimeutc": "date",
 }
 
 
@@ -506,7 +618,14 @@ def _row_fields(item) -> dict[str, list]:
                            _fold_text(key).lower())
         field = _FIELD_ALIASES.get(canon_key)
         if field is not None:
-            fields.setdefault(field, []).append(value)
+            # List-wrapped values ({"impact": ["High"]}) are
+            # the same field, not absent data (intel9a).
+            if isinstance(value, (list, tuple)) \
+                    and field != "country":
+                fields.setdefault(field, []).extend(
+                    list(value)[:8])
+            else:
+                fields.setdefault(field, []).append(value)
     return fields
 
 
@@ -517,11 +636,13 @@ def _clean_events_diag(rows, now: datetime):
     alone throws away.  One bad row never poisons the rest;
     low-impact rows never pause; duplicates collapse; events
     outside a sane horizon around ``now`` are corrupt/stale."""
-    diag = {"raw_rows": 0, "total_rows": 0, "parseable_rows": 0,
+    diag = {"raw_rows": 0, "distinct_rows": 0,
+            "total_rows": 0, "parseable_rows": 0,
             "usd_high_rows": 0, "raw_min": None, "raw_max": None,
             "max_high_per_day": 0, "max_extreme_per_day": 0}
     events: list[NewsEvent] = []
     seen: set = set()
+    seen_rows: set = set()
     # Any iterable of rows, bounded; a stream that dies mid-way
     # keeps the rows already read.  str/bytes/dict are wrong
     # shapes here (wrapper shapes unwrap at the load level).
@@ -553,7 +674,20 @@ def _clean_events_diag(rows, now: datetime):
             continue
         if not fields:
             continue
+        # Coverage evidence counts DISTINCT rows (intel9a):
+        # two low prints copied 10x aliased a full-week raw
+        # span on base and minted covering/OK.  total_rows
+        # above still counts every copy (flood ceiling).
+        row_key = tuple(sorted(
+            (k, tuple(_fold_text(v).lower()
+                      if isinstance(v, (str, bytes)) else repr(v)
+                      for v in vals))
+            for k, vals in fields.items()))
+        distinct = row_key not in seen_rows
+        seen_rows.add(row_key)
         diag["raw_rows"] += 1
+        if distinct:
+            diag["distinct_rows"] += 1
         # Every stamp the row carries: a date+time pair that
         # disagrees pauses BOTH instants (the lying half must
         # not hide the print), as does a DST-ambiguous stamp.
@@ -703,7 +837,8 @@ def _raw_span_ok(diag: dict, now: datetime) -> bool:
     must span THIS week — Monday-ish to Friday-ish.  A span
     from 10-days-ago junk to a future Friday proved nothing
     about this week yet read covering/OK on base."""
-    if diag.get("raw_rows", 0) < NEWS_FULL_PAYLOAD_ROWS:
+    if diag.get("distinct_rows",
+                diag.get("raw_rows", 0)) < NEWS_FULL_PAYLOAD_ROWS:
         return False
     raw_min, raw_max = diag.get("raw_min"), diag.get("raw_max")
     if not isinstance(raw_min, datetime) \
@@ -820,12 +955,16 @@ def _unwrap_payload(data):
         for key, value in list(dict.items(data))[:16]:
             canon = re.sub(r"[^a-z]", "", _fold_text(key).lower())
             if canon in ("events", "data", "calendar", "results",
-                         "items") and isinstance(
-                             value, (list, tuple)):
+                         "items") and value is not None \
+                    and not isinstance(value, (str, bytes, dict)):
                 return value
         if _row_fields(data):
             return [data]
         return None
+    if isinstance(data, (list, tuple)) and data and all(
+            isinstance(item, (list, tuple)) for item in data):
+        # Nested-list payload [[row, ...]] (intel9a).
+        return [row for group in data for row in group][:5000]
     return data
 
 
@@ -1131,7 +1270,11 @@ class NewsCalendar:
         check ``calendar_status`` for known-quiet vs UNKNOWN."""
         now = self._now(now)
         best: tuple[NewsEvent, float] | None = None
-        for ev in _sanitize_events(self._serve(now)[0]):
+        try:
+            served = self._serve(now)[0]
+        except Exception:  # noqa: BLE001 — blindness, named by
+            return None  # calendar_status; never raise (intel9a)
+        for ev in _sanitize_events(served):
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
             mins = (start - now).total_seconds() / 60.0
             if ev.time + timedelta(minutes=NEWS_AFTER_MIN) < now:
@@ -1150,7 +1293,11 @@ class NewsCalendar:
         silently "no extreme coming" (feed4 lane)."""
         now = self._now(now)
         best: tuple[NewsEvent, float] | None = None
-        for ev in _sanitize_events(self._serve(now)[0]):
+        try:
+            served = self._serve(now)[0]
+        except Exception:  # noqa: BLE001 — see next_event
+            return None
+        for ev in _sanitize_events(served):
             if not _is_extreme(ev.title):
                 continue
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
@@ -1175,7 +1322,11 @@ class NewsCalendar:
         now = self._now(now)
         found: NewsEvent | None = None
         found_end: datetime | None = None
-        for ev in _sanitize_events(self._serve(now)[0]):
+        try:
+            served = self._serve(now)[0]
+        except Exception:  # noqa: BLE001 — see next_event
+            return None
+        for ev in _sanitize_events(served):
             if not _is_extreme(ev.title):
                 continue
             end = ev.time + timedelta(minutes=NEWS_AFTER_MIN)
@@ -1276,9 +1427,15 @@ class NewsCalendar:
                     <= NEWS_MAX_RAW_ROWS:
                 raw_min = _parse_time(data.get("raw_min"))
                 raw_max = _parse_time(data.get("raw_max"))
+                # Claimed span must contain the events it
+                # vouches for (intel9a): a forged Mon..Fri span
+                # around a Sunday event minted covering/OK.
                 if raw_min is not None and raw_max is not None \
-                        and raw_min <= raw_max:
+                        and raw_min <= raw_max \
+                        and all(raw_min <= e.time <= raw_max
+                                for e in events):
                     diag["raw_rows"] = raw_rows
+                    diag["distinct_rows"] = raw_rows
                     diag["total_rows"] = max(
                         diag["total_rows"], raw_rows)
                     # Span evidence was parseable when saved;

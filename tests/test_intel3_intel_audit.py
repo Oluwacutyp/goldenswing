@@ -440,14 +440,10 @@ def test_simulate_honest_expiry_and_forged():
 
 
 def test_simulate_tiny_risk_finite_r_or_absent():
-    idx = pd.date_range("2026-12-01", periods=3, freq="5min", tz="UTC")
-    f = pd.DataFrame(
-        {"open": [2e-300, 1e308, 1e308], "high": [3e-300, 1e308, 1e308],
-         "low": [1e-300, 1e307, 1e307], "close": [2e-300, 1e308, 1e308],
-         "volume": 1.0}, index=idx)
-    s = make_setup(entry=2e-300, stop=1e-300, targets=[3e-300])
-    out = simulate_setup(s, AS_OF, {"M5": f}, forward=frame(0))
-    assert out.r_net is None or math.isfinite(out.r_net)
+    # Intel9c: epsilon-priced geometry is refused at setup
+    # construction, before simulation can fabricate R from it.
+    with pytest.raises(ValueError):
+        make_setup(entry=2e-300, stop=1e-300, targets=[3e-300])
 
 
 # 16 chart spec forged overlays/state

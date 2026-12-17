@@ -28,6 +28,7 @@ import pandas as pd
 from .data import (
     closed_bars,
     dropped_closed,
+    exact_frame,
     feed_snapshot_id,
     finite_number,
     grid_defects,
@@ -60,6 +61,7 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
     # (intel8b aliased agreement).
     aliased = set()
     seen_ids = {}
+    seen_content = []
     for tf_key, raw_frame in frames.items():
         plain_key = plain_tf(tf_key)
         if plain_key is None:
@@ -69,6 +71,19 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
             aliased.add(seen_ids[id(raw_frame)])
         else:
             seen_ids[id(raw_frame)] = plain_key
+        # Identical content (a copy) under two clocks is the
+        # same one sample (intel9b): genuine clocks never
+        # carry byte-identical bars on identical stamps.
+        if exact_frame(raw_frame) and len(raw_frame):
+            for other_tf, other in seen_content:
+                try:
+                    same = raw_frame.equals(other)
+                except Exception:  # noqa: BLE001 - junk absent
+                    same = False
+                if same:
+                    aliased.add(plain_key)
+                    aliased.add(other_tf)
+            seen_content.append((plain_key, raw_frame))
     for tf, raw in frames.items():
         # Unknown TF is absent — it never disables the closed-bar
         # filter and reads future bars.

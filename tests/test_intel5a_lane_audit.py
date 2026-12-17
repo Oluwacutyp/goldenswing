@@ -51,12 +51,16 @@ def mksetup(**kw):
 
 
 def state(tf="H4", structure="uptrend", quality="ok", as_of=AS_OF,
-          last=None, symbol="XAUUSD", n=100):
-    last = last if last is not None else as_of - pd.Timedelta(
-        minutes=D.TF_MINUTES[tf])
+          last=None, symbol="XAUUSD", n=100, last_close=4000.0):
+    if last is None:
+        # On-grid last bar (intel9b pin: a D1 stamped midday).
+        dur = D.TF_MINUTES[tf]
+        epoch = int(as_of.timestamp()) // (dur * 60) * (dur * 60)
+        last = pd.Timestamp(epoch, unit="s", tz="UTC") \
+            - pd.Timedelta(minutes=dur)
     return T.TimeframeState(
         symbol=symbol, timeframe=tf, as_of=as_of, last_close_ts=last,
-        last_close=4000.0, structure=structure, regime="trend",
+        last_close=last_close, structure=structure, regime="trend",
         atr=5.0, n_bars=n, data_quality=quality, source="x",
         provenance="y")
 
@@ -400,9 +404,14 @@ def test_playbook_aux_health_and_ancient_candidate(monkeypatch):
 
 # 11 bundle aliasing / coherence
 def _bundle(**kw):
-    frames = {tf: frame(80, min(D.TF_MINUTES[tf], 240))
+    # Coherent frames/states (intel9b pin: D1/H4 frames were
+    # byte-identical aliases and no state was its frame's read).
+    frames = {tf: frame(80, D.TF_MINUTES[tf],
+                        end=state(tf).last_close_ts)
               for tf in D.NINE_TFS}
-    states = {tf: state(tf) for tf in D.NINE_TFS}
+    states = {tf: state(
+        tf, last_close=float(frames[tf]["close"].iloc[-1]))
+        for tf in D.NINE_TFS}
     charts = {tf: C.build_chart_spec("XAUUSD", tf, AS_OF,
                                      frames[tf], states[tf])
               for tf in D.NINE_TFS}

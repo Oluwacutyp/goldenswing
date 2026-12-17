@@ -252,15 +252,19 @@ def _clean_record_value(value, depth=0, budget=None):
         for k, v in raw.items():
             key = clean_text(k, 256, allow_empty=True) \
                 if isinstance(k, str) else None
+            folded_key = fold_key(key) if key is not None else ""
             if key is None or key in out \
-                    or fold_key(key) in folded \
-                    or fold_key(key) in (
-                        "apikey", "accesstoken", "refreshtoken",
-                        "authtoken", "token", "secret",
-                        "password", "passwd", "credential",
-                        "authorization", "privatekey"):
+                    or folded_key in folded \
+                    or any(stem in folded_key for stem in (
+                        "apikey", "accesskey", "token", "secret",
+                        "password",
+                        "passwd", "credential", "authorization",
+                        "privatekey", "bearer", "cookie",
+                        "session", "jwt")):
                 # Respelled shadow keys and credential keys
-                # are a poisoned record (intel8b).
+                # (any stem, leet/homoglyph-folded: "t0ken",
+                # "client_secret", "session_id") are a
+                # poisoned record (intel8b/9b).
                 return None
             folded.add(fold_key(key))
             clean = _clean_record_value(v, depth + 1, budget)
@@ -299,20 +303,33 @@ def _plain_relationships(rel_clean):
     """The validated relationships snapshot as a plain object:
     a real RelationshipExplanation when the record has that
     shape, else a namespace whose as_dict returns a copy of
-    the one captured record."""
-    try:
-        rels = [Relationship(**r)
-                for r in rel_clean["relationships"]]
-        return RelationshipExplanation(
-            relationships=rels,
-            plain_language=rel_clean["plain_language"])
-    except Exception:  # noqa: BLE001 - dummy records stay dummy
-        record = copy.deepcopy(rel_clean)
-        plain = record.get("plain_language")
-        return SimpleNamespace(
-            as_dict=lambda: copy.deepcopy(record),
-            plain_language=plain if isinstance(plain, str)
-            else "")
+    the one captured record.  An explanation-SHAPED record
+    (relationships/plain_language keys, respelled or not)
+    that does not validate as an explanation is refused,
+    never recorded as a dummy: a forged alignment with
+    confidence 99 rode the record that way (intel9b).  Only
+    a record with neither key stays a dummy."""
+    folded = {fold_key(k) for k in rel_clean}
+    if folded & {"relationships", "plainlanguage"}:
+        if set(rel_clean) != {"relationships", "plain_language"} \
+                or not isinstance(rel_clean["relationships"],
+                                  list):
+            raise ValueError(
+                "bundle relationships explanation malformed")
+        try:
+            rels = [Relationship(**r)
+                    for r in rel_clean["relationships"]]
+            return RelationshipExplanation(
+                relationships=rels,
+                plain_language=rel_clean["plain_language"])
+        except Exception as exc:
+            raise ValueError(
+                "bundle relationships explanation malformed"
+            ) from exc
+    record = copy.deepcopy(rel_clean)
+    return SimpleNamespace(
+        as_dict=lambda: copy.deepcopy(record),
+        plain_language="")
 
 
 @dataclass
@@ -387,6 +404,16 @@ class Bundle:
         as_of = to_utc(self.as_of)
         snap["as_of"] = as_of
         self.as_of = as_of
+        # A slice snapshot id names its instant: an id for a
+        # different instant is another bundle's provenance
+        # filed on this record (intel9b).
+        slice_id = re.match(
+            r"^slice-([0-9]{8}T[0-9]{6}Z)-",
+            snap["feed_snapshot_id"])
+        if slice_id and slice_id.group(1) != as_of.strftime(
+                "%Y%m%dT%H%M%SZ"):
+            raise ValueError(
+                "bundle feed_snapshot_id instant != as_of")
         charts = plain_dict(self.charts)
         states = plain_dict(self.states)
         frames = plain_dict(self.frames)
@@ -442,6 +469,15 @@ class Bundle:
         if not isinstance(rel_clean, dict):
             raise ValueError(  # noqa: TRY004 - named refusal
                 "bundle relationships malformed")
+        # Explanation-shaped records validate as explanations
+        # at this bundle's instant: a relationship stamped
+        # after as_of is lookahead in the record (intel9b).
+        plain_rel = _plain_relationships(rel_clean)
+        if isinstance(plain_rel, RelationshipExplanation) and any(
+                r.timestamp > as_of
+                for r in plain_rel.relationships):
+            raise ValueError(
+                "bundle relationship after as_of (lookahead)")
         snap["relationships"] = rel_clean
         for tf, df in frames.items():
             if plain_tf(tf) is None \
@@ -461,6 +497,18 @@ class Bundle:
                     raise ValueError(
                         f"bundle frame {tf} not sound closed "
                         "bars of its clock")
+        # One sample filed under two clocks (same object or a
+        # byte-identical copy) is aliased agreement, refused
+        # in the Bundle itself, not only in build_bundle
+        # (intel9b).
+        frame_items = [(tf, df) for tf, df in frames.items()
+                       if isinstance(df, pd.DataFrame) and len(df)]
+        for i, (tf_a, df_a) in enumerate(frame_items):
+            for tf_b, df_b in frame_items[i + 1:]:
+                if df_a is df_b or df_a.equals(df_b):
+                    raise ValueError(
+                        f"bundle frames aliased: {tf_a}/{tf_b} "
+                        "are one sample")
         self.frames = frames
         snap["frames"] = frames
         clean_states = {}
@@ -474,6 +522,32 @@ class Bundle:
             if to_utc(clean_st.as_of) != as_of:
                 raise ValueError(
                     f"bundle state {tf} as_of != bundle as_of")
+            if plain_str(clean_st.symbol) != snap["symbol"]:
+                # Another instrument's read (or a homoglyph
+                # respelling of this one) filed in this
+                # bundle is incoherent evidence (intel9b).
+                raise ValueError(
+                    f"bundle state {tf} symbol != bundle symbol")
+            frame_tf = frames.get(tf)
+            if clean_st.data_quality != "missing" \
+                    and isinstance(frame_tf, pd.DataFrame) \
+                    and len(frame_tf):
+                # The state is the read OF its frame: its last
+                # bar stamp and close are the frame's last
+                # bar, never a different sample's (intel9b).
+                frame_close = finite_number(
+                    frame_tf["close"].iloc[-1]) \
+                    if "close" in frame_tf.columns else None
+                if clean_st.last_close_ts != frame_tf.index.max() \
+                        or frame_close is None \
+                        or finite_number(clean_st.last_close) \
+                        is None \
+                        or abs(finite_number(clean_st.last_close)
+                               - frame_close) > max(
+                                   1e-9, abs(frame_close) * 1e-12):
+                    raise ValueError(
+                        f"bundle state {tf} is not the read "
+                        "of its frame")
             if clean_st.data_quality != "missing" and (
                     not state_claim_ok(clean_st)
                     or clean_st.last_close_ts > as_of
@@ -530,19 +604,22 @@ class Bundle:
             if name is None or not re.fullmatch(
                     r"[A-Za-z0-9_.-]+", name) or ".." in name:
                 raise ValueError("bundle setup record playbook")
-            if name in seen_playbooks:
+            # Respelled identities are one identity: "QM-M5"
+            # beside "qm_m5", " S2" beside "s2", mint no
+            # second evaluated setup (intel9b).
+            if fold_key(name) in seen_playbooks:
                 raise ValueError(
                     f"bundle setup record duplicate {name!r}")
-            seen_playbooks.add(name)
+            seen_playbooks.add(fold_key(name))
             rec = {**rec, "playbook": name}
             if "setup_id" in rec:
                 sid = clean_text(rec["setup_id"], 128)
                 if sid is None or not sid.strip():
                     raise ValueError("bundle setup record setup_id")
-                if sid in seen_setup_ids:
+                if fold_key(sid) in seen_setup_ids:
                     raise ValueError(
                         f"bundle setup record duplicate id {sid!r}")
-                seen_setup_ids.add(sid)
+                seen_setup_ids.add(fold_key(sid))
                 rec["setup_id"] = sid
             if "formed_ts" in rec:
                 formed = to_utc(rec["formed_ts"])
@@ -651,24 +728,33 @@ class Bundle:
             if geometry_keys:
                 # One sample filed under two playbooks mints
                 # two evaluated setups from one geometry
-                # (intel8b aliased agreement).
-                geo_key = (rec["direction"], rec["entry"],
-                           rec["stop"],
-                           tuple(rec.get("targets", [])),
+                # (intel8b aliased agreement); an epsilon
+                # respelling of the prices is the same
+                # geometry (intel9b).
+                geo_key = (rec["direction"],
+                           round(rec["entry"], 6),
+                           round(rec["stop"], 6),
+                           tuple(round(t, 6) for t in
+                                 rec.get("targets", [])),
                            rec.get("formed_ts"),
                            str(rec.get("role_map")))
                 if geo_key in seen_geometry:
                     raise ValueError(
                         "bundle setup record aliased geometry")
                 seen_geometry.add(geo_key)
-                if rec.get("setup_id") == setup_dict["setup_id"] \
+                if fold_key(rec.get("setup_id") or "") \
+                        == fold_key(setup_dict["setup_id"]) \
+                        and rec.get("setup_id") is not None \
                         and (rec["direction"]
                              != setup_dict["direction"]
-                             or rec["entry"]
-                             != setup_dict["entry"]
-                             or rec["stop"] != setup_dict["stop"]
-                             or list(rec.get("targets", []))
-                             != list(setup_dict["targets"])):
+                             or round(rec["entry"], 6)
+                             != round(setup_dict["entry"], 6)
+                             or round(rec["stop"], 6)
+                             != round(setup_dict["stop"], 6)
+                             or [round(t, 6) for t in
+                                 rec.get("targets", [])]
+                             != [round(t, 6) for t in
+                                 setup_dict["targets"]]):
                     raise ValueError(
                         "bundle setup record contradicts the "
                         "lead setup under its own id")

@@ -19,9 +19,24 @@ Exact blueprint §6 names:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from .data import TF_MINUTES, plain_str, plain_tf, safe_text
+
+# A pure-duration horizon ("30m", "30 min", "0.5h") is one
+# identity in canonical minutes; free-text horizons ("M5
+# scalp, 30-120 min", "multi-day") stay as declared.
+_PURE_HORIZON_RE = re.compile(
+    r"^(-?[0-9]+(?:\.[0-9]+)?)\s*"
+    r"(s|sec|secs|second|seconds|m|min|mins|minute|minutes|"
+    r"h|hr|hrs|hour|hours|d|day|days)$", re.IGNORECASE)
+_HORIZON_UNIT_MINUTES = {
+    "s": 1 / 60, "sec": 1 / 60, "secs": 1 / 60,
+    "second": 1 / 60, "seconds": 1 / 60, "m": 1.0, "min": 1.0,
+    "mins": 1.0, "minute": 1.0, "minutes": 1.0, "h": 60.0,
+    "hr": 60.0, "hrs": 60.0, "hour": 60.0, "hours": 60.0,
+    "d": 1440.0, "day": 1440.0, "days": 1440.0}
 
 
 @dataclass(frozen=True)
@@ -80,8 +95,22 @@ class TimeframeRoleMap:
             raise ValueError(
                 "role map expected_horizon must be bounded text")
         # Canonical: a respelled " 30m " is the same horizon,
-        # not a second identity.
+        # not a second identity; pure durations canonicalize
+        # to minutes ("30 min" / "0.5h" == "30m", intel9b),
+        # and an impossible pure duration (zero/negative,
+        # shorter than the entry clock, beyond a year) is
+        # refused, never stored as a thesis horizon.
         horizon = " ".join(horizon.split())
+        pure = _PURE_HORIZON_RE.match(horizon)
+        if pure:
+            minutes = float(pure.group(1)) \
+                * _HORIZON_UNIT_MINUTES[pure.group(2).lower()]
+            if not TF_MINUTES[clocks["entry_tf"]] <= minutes \
+                    <= 366 * 1440:
+                raise ValueError(
+                    f"role map expected_horizon {horizon!r} "
+                    "impossible for its entry clock")
+            horizon = f"{minutes:g}m"
         object.__setattr__(self, "expected_horizon", horizon)
         # Clock coherence (every registered map satisfies it):
         # context is the broadest clock, formation inside it,

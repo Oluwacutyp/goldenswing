@@ -24,8 +24,11 @@ are called, not gated on.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 
+from ..finite import finite_or
 from .confirmation import evaluate_confirmation
 from .displacement import evaluate_displacement
 from .sweep import classify_sweep
@@ -48,22 +51,81 @@ SMT_PLAYBOOKS = frozenset({
     "qm_m5", "qm_d1"})
 
 
+_SECRET_RE = re.compile(
+    r"(?i)\b(?:sk[-_][A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}"
+    r"|AKIA[A-Z0-9]{6,}|bearer\s+[A-Za-z0-9._-]{6,})")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b.")
+#: Colour ceiling: the table's largest honest colour is the
+#: MSB +15; a forged 1e9 colour minted score on base (intel9a).
+MAX_COLOUR = 25.0
+
+
+def _clean_text(value, cap: int = 200) -> str:
+    """Kind/detail/key text rendered downstream: plain,
+    ANSI/control/markdown/secret payload stripped, capped."""
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", "replace")
+    elif isinstance(value, str):
+        text = str.__str__(value)
+    else:
+        return ""
+    text = _ANSI_RE.sub(" ", text)
+    text = "".join(
+        ch if unicodedata.category(ch) not in
+        ("Cc", "Cf", "Zl", "Zp") else " " for ch in text)
+    text = _SECRET_RE.sub("[redacted]", text)
+    text = re.sub(r"[\[\](){}<>`\\*_~#|]", " ", text)
+    return " ".join(text.split())[:cap].strip()
+
+
+def _safe_direction(value) -> int:
+    """Exactly +1/-1 from honest numeric dress, else 0.
+    bool/1.9/NaN/string directions minted or raised on base."""
+    if isinstance(value, (bool, str, bytes, bytearray)):
+        return 0
+    num = finite_or(value, 0.0)
+    return int(num) if num in (1.0, -1.0) else 0
+
+
+def _safe_positive(value) -> float | None:
+    if isinstance(value, (bool, str, bytes, bytearray)):
+        return None
+    num = finite_or(value, -1.0)
+    return num if num > 0 else None
+
+
+def _safe_colour(value) -> float:
+    if isinstance(value, (bool, str, bytes, bytearray)):
+        return 0.0
+    return min(max(finite_or(value, 0.0), 0.0), MAX_COLOUR)
+
+
 def smt_funding_event(smt_event, *, playbook: str, direction: int,
                       at_level: bool) -> FundingEvent | None:
     """The S7 funding leg: an SMT event whose direction backs a
     REVERSAL playbook's trade AT A LEVEL becomes a funding event
     (colour +5) — the same evidentiary tier as a sweep print.
     Returns None when any leg of that sentence is missing."""
-    if smt_event is None or not at_level:
+    # Type-dress legs (intel9a): at_level="false" is truthy,
+    # direction=1.9 truncated to 1, NaN raised, a respelled
+    # playbook ("V-Reversal") is the same honest playbook.
+    if smt_event is None or at_level is not True:
         return None
-    if playbook not in SMT_PLAYBOOKS:
+    canon = re.sub(r"[\s\-]+", "_",
+                   _clean_text(playbook, cap=64).lower())
+    if canon not in SMT_PLAYBOOKS:
         return None
-    if int(getattr(smt_event, "direction", 0)) != int(direction):
+    want = _safe_direction(direction)
+    got = _safe_direction(getattr(smt_event, "direction", 0))
+    if want == 0 or got != want:
         return None
     return FundingEvent(
-        kind=str(getattr(smt_event, "kind", "smt")),
+        kind=_clean_text(getattr(smt_event, "kind", "smt"),
+                         cap=64) or "smt",
         colour=SMT_COLOUR,
-        detail=str(getattr(smt_event, "detail", "SMT divergence")))
+        detail=_clean_text(
+            getattr(smt_event, "detail", "SMT divergence"))
+        or "SMT divergence")
 
 
 @dataclass
@@ -75,11 +137,23 @@ class FundingEvent:
     detail: str = ""
     key: str = ""           # stable dedupe key (kind:bar identity)
 
+    def __post_init__(self) -> None:
+        # Forged events sanitize (intel9a): NaN/inf/huge colour,
+        # inf invalidation and ANSI/markdown kind/detail rode
+        # into score and journals on base.
+        self.kind = _clean_text(self.kind, cap=64) or "event"
+        self.colour = _safe_colour(self.colour)
+        self.invalidation = _safe_positive(self.invalidation)
+        self.detail = _clean_text(self.detail)
+        self.key = _clean_text(self.key, cap=128)
+
     def to_dict(self) -> dict:
-        return {"kind": self.kind, "colour": float(self.colour),
-                "invalidation": (None if self.invalidation is None
-                                 else float(self.invalidation)),
-                "detail": self.detail, "key": self.key}
+        # Re-sanitize: post-init mutation is the same forgery.
+        return {"kind": _clean_text(self.kind, cap=64) or "event",
+                "colour": _safe_colour(self.colour),
+                "invalidation": _safe_positive(self.invalidation),
+                "detail": _clean_text(self.detail),
+                "key": _clean_text(self.key, cap=128)}
 
 
 @dataclass
@@ -89,37 +163,84 @@ class FundingReport:
     confirm_decision: str = ""
     logs: list = field(default_factory=list)
 
+    def _deduped(self) -> list:
+        """Events with duplicate non-empty keys counted once:
+        one sample aliased as many minted 4x colour on base
+        (intel9a).  Forged non-event entries are absent."""
+        out, seen = [], set()
+        events = self.events if isinstance(
+            self.events, (list, tuple)) else []
+        for event in list(events)[:200]:
+            if not isinstance(event, FundingEvent):
+                continue
+            key = _clean_text(event.key, cap=128)
+            if key and key in seen:
+                continue
+            seen.add(key)
+            out.append(event)
+        return out
+
     @property
     def colour(self) -> float:
-        return sum(e.colour for e in self.events)
+        return sum(_safe_colour(e.colour)
+                   for e in self._deduped())
 
     def to_dict(self) -> dict:
-        return {"events": [e.to_dict() for e in self.events],
+        return {"events": [e.to_dict() for e in self._deduped()],
                 "colour_total": float(self.colour),
-                "runaway": bool(self.runaway),
-                "confirm_decision": self.confirm_decision}
+                "runaway": self.runaway is True,
+                "confirm_decision": _clean_text(
+                    self.confirm_decision, cap=64)}
 
 
 def _absorption(frame, *, direction: int, atr: float,
                 zone: dict) -> FundingEvent | None:
     """A12: >= 2 failed pushes into the zone over the recent bars,
     the latest closing back inside with a rejection wick."""
-    if frame is None or len(frame) < 3 or atr <= 0:
+    direction = _safe_direction(direction)
+    atr = _safe_positive(atr)
+    if frame is None or direction == 0 or atr is None:
         return None
-    top, bottom = float(zone["top"]), float(zone["bottom"])
-    bars = frame.tail(8)
+    try:
+        if len(frame) < 3 or not isinstance(zone, dict):
+            return None
+        top = _safe_positive(dict.get(zone, "top"))
+        bottom = _safe_positive(dict.get(zone, "bottom"))
+    except Exception:  # noqa: BLE001 — degenerate, absent
+        return None
+    if top is None or bottom is None or top <= bottom:
+        return None
+    try:
+        work = frame
+        if work.index.has_duplicates:
+            # One bar aliased as 8 pushes minted absorption
+            # colour on base (intel9a).
+            work = work[~work.index.duplicated(keep="last")]
+        if not work.index.is_monotonic_increasing:
+            work = work.sort_index()
+        bars = work.tail(8)
+        rows = [(row["high"], row["low"], row["close"],
+                 row["open"]) for _, row in bars.iterrows()]
+        last_index = bars.index[-1]
+    except Exception:  # noqa: BLE001 — degenerate, absent
+        return None
     pushes = 0
     last_reject = False
-    for _, row in bars.iterrows():
-        h, l, c, o = (float(row["high"]), float(row["low"]),
-                      float(row["close"]), float(row["open"]))
-        rng = max(h - l, 1e-9)
+    for raw_h, raw_l, raw_c, raw_o in rows:
+        h = _safe_positive(raw_h)
+        low = _safe_positive(raw_l)
+        c = _safe_positive(raw_c)
+        o = _safe_positive(raw_o)
+        if None in (h, low, c, o) or h < low:
+            last_reject = False
+            continue
+        rng = max(h - low, 1e-9)
         if direction > 0:
-            into = l < top and c >= bottom       # pushed in, held
-            wick = (c - l) / rng                  # lower rejection
+            into = low < top and c >= bottom  # pushed in, held
+            wick = (c - low) / rng            # lower rejection
         else:
             into = h > bottom and c <= top
-            wick = (h - c) / rng                  # upper rejection
+            wick = (h - c) / rng              # upper rejection
         if into:
             pushes += 1
             last_reject = wick >= 0.4
@@ -133,7 +254,7 @@ def _absorption(frame, *, direction: int, atr: float,
             invalidation=inv,
             detail=f"{pushes} failed pushes into the zone, "
                    "latest rejected on closes",
-            key=f"absorption:{bars.index[-1]}")
+            key=f"absorption:{last_index}")
     return None
 
 
@@ -152,9 +273,39 @@ def detect_funding_events(frame, *, direction: int, atr: float,
     (zones.to_dict shape) when the decision is at a zone.
     """
     report = FundingReport()
-    if frame is None or len(frame) < 3 or atr <= 0:
+    # Degenerate legs (intel9a): NaN atr passed `atr <= 0` as
+    # False and minted absorption with NaN invalidation; a
+    # string atr raised; direction 0/NaN/bool fell into the
+    # short branch.  All read absent, named in the log.
+    direction = _safe_direction(direction)
+    atr = _safe_positive(atr)
+    try:
+        frame_len = len(frame) if frame is not None else 0
+    except Exception:  # noqa: BLE001 — lying frame, absent
+        frame_len = 0
+    if frame is None or frame_len < 3 or atr is None \
+            or direction == 0:
         report.logs.append("funding: no frame/atr — no events")
         return report
+    disp_min_atr = _safe_positive(disp_min_atr) or 1.5
+    volume_spike_min = _safe_positive(volume_spike_min) or 1.5
+    if zone is not None:
+        zone_top = _safe_positive(
+            dict.get(zone, "top")) if isinstance(zone, dict) \
+            else None
+        zone_bottom = _safe_positive(
+            dict.get(zone, "bottom")) if isinstance(zone, dict) \
+            else None
+        if zone_top is None or zone_bottom is None \
+                or zone_top <= zone_bottom:
+            report.logs.append("funding: incoherent zone ignored")
+            zone = None
+    if sweep is not None:
+        sweep_ok = isinstance(sweep, dict) and \
+            _safe_positive(dict.get(sweep, "wick")) is not None
+        if not sweep_ok:
+            report.logs.append("funding: incoherent sweep ignored")
+            sweep = None
     # --- sweep (also feeds displacement's required input)
     sweep_dict = sweep
     if zone is not None:

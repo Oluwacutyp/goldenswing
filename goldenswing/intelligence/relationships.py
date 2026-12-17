@@ -85,6 +85,16 @@ class Relationship:
         conf = finite_number(self.confidence)
         if conf is None or not 0 <= conf <= 1:
             raise ValueError("relationship confidence must be 0..1")
+        # Confidence coherence (intel9b): a named relationship
+        # with zero evidence present claims nothing, and an
+        # absent read is never certain — stale_or_missing is
+        # the engine's 0.5 "no claim", not a finding.
+        if self.kind == "stale_or_missing" and conf > 0.5:
+            raise ValueError(
+                "stale_or_missing confidence must be <= 0.5")
+        if self.kind != "stale_or_missing" and conf == 0:
+            raise ValueError(
+                "named relationship confidence must be > 0")
         object.__setattr__(self, "confidence", conf)
         object.__setattr__(self, "timestamp", to_utc(self.timestamp))
         if self.expiry is not None:
@@ -147,6 +157,12 @@ class RelationshipExplanation:
                     "explanation duplicate relationship "
                     f"{key}")
             seen.add(key)
+        # One explanation, one decision instant: relationships
+        # stamped a year apart are two readings spliced into
+        # one record (intel9b).
+        if len({r.timestamp for r in self.relationships}) > 1:
+            raise ValueError(
+                "explanation relationships span instants")
         plain = safe_text(self.plain_language, 20000,
                           allow_empty=True, multiline=True)
         if plain is None:
@@ -336,6 +352,21 @@ def explain_relationships(
             valid[seen_ids[id(raw)]] = None
         elif st is not None:
             seen_ids[id(raw)] = tf
+    # An identical non-empty swing list filed under two
+    # clocks is one sample copied, not two independent reads
+    # agreeing (intel9b): genuine clocks' pivot lists differ.
+    seen_swings = {}
+    for tf, st in list(valid.items()):
+        if st is None or not st.swings:
+            continue
+        sig = tuple(sorted(
+            (item["kind"], item["ts"], item["price"])
+            for item in st.swings))
+        if sig in seen_swings:
+            valid[tf] = None
+            valid[seen_swings[sig]] = None
+        else:
+            seen_swings[sig] = tf
     used = [st for st in valid.values() if st is not None]
     # Per-pair timestamps (intel7b): an unrelated valid/forged
     # state at a far-future as_of must not poison every
@@ -420,6 +451,18 @@ def explain_relationships(
             plain_language="No timeframe pair is present — no "
                            "relationship is claimed from absent "
                            "reads.")
+    # One explanation, one instant (intel9b): per-pair stamps
+    # from incoherent states are normalized to the earliest
+    # relationship instant, never spliced into one record
+    # claiming agreement across decision instants.
+    if len({r.timestamp for r in rels}) > 1:
+        stamp = min(r.timestamp for r in rels)
+        rels = [Relationship(
+            kind=r.kind, from_tf=r.from_tf, to_tf=r.to_tf,
+            description=r.description, evidence=r.evidence,
+            confidence=r.confidence, timestamp=stamp,
+            expiry=r.expiry if r.expiry is None
+            or r.expiry >= stamp else None) for r in rels]
     lines = []
     for r in rels:
         lines.append(f"- {r.from_tf} → {r.to_tf} [{r.kind}]: "
