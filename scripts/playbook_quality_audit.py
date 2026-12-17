@@ -69,8 +69,8 @@ def _out_refusal(path):
     """Symlink/ancestor/non-regular/hardlink report destinations
     refuse: write_text truncates through every one of them."""
     path = Path(path)
-    if not str(path).strip():
-        return "refusing blank report path"
+    if not str(path).strip() or str(path).strip() == "-":
+        return "refusing blank/dash report path"
     absolute = path if path.is_absolute() else Path.cwd() / path
     if any(a.is_symlink() for a in absolute.parents):
         return f"refusing symlinked ancestor for report path {path}"
@@ -356,10 +356,12 @@ def _audit_one(spec, frames, states, months) -> dict:
     gate, low_r, high_r = [], [], []
     excluded_nonfinite = 0
     seen_cands = set()
+    unique_candidates = 0
     for c in cands:
         if id(c) in seen_cands:
             continue  # same candidate object twice double-counts
         seen_cands.add(id(c))
+        unique_candidates += 1
         sig = c.outcome.signal
         try:
             ok_ctx, _ = pb.check_context(c, ctx)
@@ -373,6 +375,12 @@ def _audit_one(spec, frames, states, months) -> dict:
                 / len(sig.entry_zone)
         else:
             continue
+        key = (getattr(c, "signal_index", None),
+               getattr(sig, "direction", None), entry)
+        if key in seen_cands:
+            unique_candidates -= 1
+            continue  # distinct copy of one signal (scripts8a)
+        seen_cands.add(key)
         geo = assess_geometry(
             entry=entry, invalidation=sig.invalidation,
             targets=sig.targets, direction=sig.direction,
@@ -403,7 +411,7 @@ def _audit_one(spec, frames, states, months) -> dict:
             low_r.append(c.r_net)
         elif bucket == "high_r":
             high_r.append(c.r_net)
-    return {"candidates": len(cands),
+    return {"candidates": unique_candidates,
             "gate_passing": _summ(gate),
             "gate_passing_per_month": round(len(gate) / months, 2),
             "excluded_nonfinite_r": excluded_nonfinite,

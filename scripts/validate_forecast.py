@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         print("--out and --json conflict: choose one output",
               file=sys.stderr)
         return 2
-    if args.out is not None and not args.out.strip():
+    if args.out is not None and args.out.strip() in ("", "-"):
         print("--out must not be empty", file=sys.stderr)
         return 2
     if args.out is not None and (
@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         # report, destroying the evidence being validated.
         print("--out must not be the journal itself", file=sys.stderr)
         return 2
-    if not args.journal.strip():
+    if args.journal.strip() in ("", "-"):
         print("--journal must not be empty", file=sys.stderr)
         return 2
     _journal = Path(args.journal)

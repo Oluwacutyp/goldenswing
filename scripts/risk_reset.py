@@ -12,6 +12,8 @@ the trade journal.
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 import re
 import sys
@@ -201,6 +203,53 @@ def main(argv: list[str] | None = None) -> int:
         # when no state file was ever read.
         print(f"risk state file not found: {state_path}")
         return 2
+    # Strict pre-read BEFORE constructing RiskGuards
+    # (scripts8c): construction quarantines a corrupt state
+    # file (moves it aside) and voids/rolls some latched
+    # halts — running this script on a corrupt file cleared
+    # the halt by quarantine with no journal note, and a
+    # second run found no state at all.  Degenerate state
+    # refuses here, file untouched.
+    try:
+        raw_text = state_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"risk state unreadable: {exc}")
+        return 2
+
+    def _no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    def _finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite number")
+        return value
+
+    try:
+        raw_state = json.loads(
+            raw_text, object_pairs_hook=_no_dupes,
+            parse_constant=lambda tok: (_ for _ in ()).throw(
+                ValueError(tok)),
+            parse_float=_finite)
+    except ValueError as exc:
+        print(f"risk state is not strict JSON ({exc}); "
+              "refusing, file untouched")
+        return 2
+    if type(raw_state) is not dict:
+        print("risk state is not a JSON object; refusing, "
+              "file untouched")
+        return 2
+    if "halted" in raw_state and type(
+            raw_state["halted"]) is not bool:
+        print("risk state halted flag is not a boolean: "
+              f"{raw_state['halted']!r}; refusing to guess")
+        return 2
+    raw_halted = raw_state.get("halted") is True
     guards = RiskGuards(state_path, RiskConfig())
     if getattr(guards, "load_error", None):
         print(f"risk state unreadable: {guards.load_error}")
@@ -223,6 +272,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print("halt cleared.")
         actions.append("halt cleared")
+    elif raw_halted:
+        # The guards load itself voided/rolled the latched
+        # halt (legacy cause / new trading day): that is a
+        # halt cleared during this run, never "nothing to
+        # reset" — name it and journal the rationale.
+        print("halt was latched in the state file and was "
+              "cleared by the guards load (legacy/day roll).")
+        actions.append("halt cleared by load roll/void")
     else:
         print("halt is not latched.")
 

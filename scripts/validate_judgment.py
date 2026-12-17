@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         print("--out and --json conflict: choose one output",
               file=sys.stderr)
         return 2
-    if args.out is not None and not args.out.strip():
+    if args.out is not None and args.out.strip() in ("", "-"):
         print("--out must not be empty", file=sys.stderr)
         return 2
     if args.out is not None and (Path(args.out).is_symlink()
@@ -111,6 +111,10 @@ def main(argv: list[str] | None = None) -> int:
                                            or Path(args.out).stat().st_nlink > 1))):
         print("--out is a symlink/FIFO (or under a symlinked "
               "directory) — refusing", file=sys.stderr)
+        return 2
+    if args.journal.strip() in ("", "-"):
+        print("--journal must not be blank or '-'",
+              file=sys.stderr)
         return 2
     _journal = Path(args.journal)
     if _journal.is_symlink() or (_journal.exists()

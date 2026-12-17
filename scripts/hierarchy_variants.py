@@ -428,6 +428,17 @@ def simulate_m5(fr, entry_idx, d, entry, stop):
             and np.isfinite(_lo).all()):
         # NaN bars: every comparison False read as a timeout.
         return None, None
+    if entry <= 0 or stop <= 0 or (_bars <= 0).any() \
+            or (_hi < _bars).any() or (_lo > _bars).any() \
+            or (_hi < _lo).any():
+        # Negative/impossible prices minted R (scripts8b).
+        return None, None
+    _a = max(0, entry_idx - 1)
+    if not (_lo[_a:entry_idx + 1].min() - SPREAD <= entry
+            <= _hi[_a:entry_idx + 1].max() + SPREAD):
+        # Stale fill: entry price never traded in/near the entry
+        # bar, yet the next bar "hit" its target (scripts8b).
+        return None, None
     target = entry + d * 1.5 * risk
     end = min(entry_idx + 288, len(m5.c) - 1)
     for k in range(entry_idx + 1, end + 1):

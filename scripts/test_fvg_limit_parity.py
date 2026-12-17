@@ -76,7 +76,13 @@ def main(argv=None) -> int:
     tracker = __import__(
         "goldenswing.v2_confluence.fvg",
         fromlist=["FVGTracker"]).FVGTracker(max_age_bars=100)
-    h, l, c = df["high"].to_numpy(), df["low"].to_numpy(), df["close"].to_numpy()
+    # copy=True: under pandas Copy-on-Write a bare to_numpy()
+    # array is read-only (owner live failure 2026-12-17,
+    # "assignment destination is read-only"); the parity read
+    # must own writable arrays identical CoW on/off.
+    h, l, c = (df["high"].to_numpy(copy=True),
+               df["low"].to_numpy(copy=True),
+               df["close"].to_numpy(copy=True))
     touch_events = []
     for i in range(n):
         tracker.on_bar(h[i], l[i], i)

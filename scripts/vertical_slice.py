@@ -78,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     for flag, value in (("--out-dir", args.out_dir),
                         ("--m1-dir", args.m1_dir)):
-        if value is not None and not value.strip():
+        if value is not None and value.strip() in ("", "-"):
             print(f"{flag} must not be blank", file=sys.stderr)
             return 2
     if args.m1_dir is not None and (
@@ -100,8 +100,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"--out-dir refused (symlink or not a "
                   f"directory): {args.out_dir}", file=sys.stderr)
             return 2
-    if not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ].*)?$",
-                    args.as_of.strip()):
+    if not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+            r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?Z?)?",
+            args.as_of.strip()):
         # "now"/"2026" parse into instants the operator never
         # named; the decision instant must be spelled out.
         print(f"--as-of must be an ISO date/datetime: "

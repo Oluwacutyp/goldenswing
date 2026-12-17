@@ -263,7 +263,7 @@ def _write_record_atomic(out: Path, record: dict) -> None:
 
 
 def _path_arg(value: str) -> Path:
-    if not value.strip():
+    if value.strip() in ("", "-"):
         raise argparse.ArgumentTypeError(
             "path must not be blank (blank once meant the cwd)")
     return Path(value)

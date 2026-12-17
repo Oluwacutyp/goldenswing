@@ -67,8 +67,8 @@ def _out_refusal(path):
     """Symlink/ancestor/non-regular/hardlink report destinations
     refuse: write_text truncates through every one of them."""
     path = Path(path)
-    if not str(path).strip():
-        return "refusing blank report path"
+    if not str(path).strip() or str(path).strip() == "-":
+        return "refusing blank/dash report path"
     absolute = path if path.is_absolute() else Path.cwd() / path
     if any(a.is_symlink() for a in absolute.parents):
         return f"refusing symlinked ancestor for report path {path}"

@@ -328,7 +328,7 @@ def _load_tick_spreads(paths: list[Path]) -> pd.Series:
 
 
 def _path_arg(value: str) -> Path:
-    if not value.strip():
+    if value.strip() in ("", "-"):
         # Blank spelled Path("."): the cwd silently became the
         # M1 dir / tick file / verdict destination.
         raise argparse.ArgumentTypeError("path must not be blank")

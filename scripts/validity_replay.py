@@ -47,9 +47,34 @@ MAX_HOLD = 96
 
 
 def load(tf):
-    df = pd.read_csv(EXP / f"mt5-{tf}-20251201-20261211.csv",
-                     parse_dates=["time"])
-    return df.sort_values("time").reset_index(drop=True)
+    """Export frame, validated (scripts8b): duplicate/conflicting,
+    unsorted or future stamps, NaN/impossible OHLC and a respelled
+    tf interpolated into the path used to measure as history."""
+    import stat as _stat
+    if type(tf) is not str or tf not in ("H1", "H4", "D1"):
+        raise ValueError(f"unknown timeframe {tf!r}")
+    src = EXP / f"mt5-{tf}-20251201-20261211.csv"
+    if src.is_symlink() or not _stat.S_ISREG(src.lstat().st_mode):
+        raise ValueError(f"{tf}: not a regular export file")
+    df = pd.read_csv(src, parse_dates=["time"])
+    if df.columns.duplicated().any() or not {
+            "time", "open", "high", "low", "close"} <= set(
+            df.columns):
+        raise ValueError(f"{tf}: missing/duplicate columns")
+    times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
+    if (not len(df) or times.has_duplicates
+            or not times.is_monotonic_increasing
+            or times.isna().any()
+            or times.max() > pd.Timestamp.now(tz="UTC")):
+        raise ValueError(f"{tf}: duplicate/unsorted/future stamps")
+    vals = df[["open", "high", "low", "close"]].to_numpy(
+        dtype=float)
+    if (not np.isfinite(vals).all() or (vals <= 0).any()
+            or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
+            or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
+        raise ValueError(f"{tf}: impossible OHLC")
+    df = df.assign(time=times.tz_localize(None))
+    return df.reset_index(drop=True)
 
 
 
@@ -113,18 +138,34 @@ def outcome(h1, fill_i, d, level, inv, target):
         return None, None
     level, inv, target, d = float(level), float(inv), float(target), int(d)
     risk = (level - inv) * d
-    if not risk > 0 or (target - level) * d <= 0:
+    if not risk > 0 or (target - level) * d <= 0 \
+            or level <= 0 or inv <= 0 or target <= 0 \
+            or SPREAD / risk > 0.10 or fill_i >= len(h1) - 1:
+        # Negative/epsilon geometry and last-bar fills minted R.
         return None, None
     cost_r = SPREAD / risk
     hi, lo, cl = h1["high"].values, h1["low"].values, \
         h1["close"].values
+    try:
+        _hi = np.asarray(hi, dtype=float)
+        _lo = np.asarray(lo, dtype=float)
+        _cl = np.asarray(cl, dtype=float)
+    except (TypeError, ValueError):
+        return None, None
+    if not (np.isfinite(_hi).all() and np.isfinite(_lo).all()
+            and np.isfinite(_cl).all() and (_cl > 0).all()
+            and (_hi >= _cl).all() and (_lo <= _cl).all()
+            and (_hi >= _lo).all()):
+        return None, None  # NaN/impossible bars (scripts8b)
     for j in range(fill_i, min(len(h1), fill_i + MAX_HOLD)):
         hit_stop = lo[j] <= inv if d > 0 else hi[j] >= inv
         hit_tgt = hi[j] >= target if d > 0 else lo[j] <= target
         if hit_stop:
             return -1.0 - cost_r, j
         if hit_tgt:
-            return 1.5 - cost_r, j
+            # Actual target distance, not a hardcoded 1.5R: a
+            # target 0.1R away used to book 1.5R (scripts8b).
+            return (target - level) * d / risk - cost_r, j
     j = min(len(h1) - 1, fill_i + MAX_HOLD - 1)
     return d * (cl[j] - level) / risk - cost_r, j
 

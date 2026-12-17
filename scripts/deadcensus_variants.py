@@ -456,6 +456,26 @@ def simulate_target(fr, entry_idx, d, entry, stop, target):
         return None, None
     if (target - entry) * d <= 0:
         return None, None
+    if entry <= 0 or stop <= 0 or target <= 0 \
+            or entry_idx >= len(m5.c) - 1:
+        # Negative prices / last-bar entry minted R (scripts8b).
+        return None, None
+    try:
+        _c = np.asarray(m5.c, dtype=float)
+        _hi = np.asarray(m5.h, dtype=float)
+        _lo = np.asarray(m5.lo, dtype=float)
+    except (TypeError, ValueError):
+        return None, None
+    if not (np.isfinite(_c).all() and np.isfinite(_hi).all()
+            and np.isfinite(_lo).all()) or (_c <= 0).any() \
+            or (_hi < _c).any() or (_lo > _c).any() \
+            or (_hi < _lo).any():
+        # NaN/impossible bars read as a timeout (scripts8b).
+        return None, None
+    _a = max(0, entry_idx - 1)
+    if not (_lo[_a:entry_idx + 1].min() - SPREAD <= entry
+            <= _hi[_a:entry_idx + 1].max() + SPREAD):
+        return None, None  # stale fill never traded (scripts8b)
     end = min(entry_idx + 288, len(m5.c) - 1)
     for k in range(entry_idx + 1, end + 1):
         if d > 0:

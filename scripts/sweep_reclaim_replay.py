@@ -21,8 +21,39 @@ EXPORT = Path.home() / "workspace/gs-mt5-export-20261211"
 
 
 def load(tf: str) -> pd.DataFrame:
-    f = next(EXPORT.glob(f"mt5-{tf}-*.csv"))
-    return pd.read_csv(f, parse_dates=["time"]).reset_index(drop=True)
+    """Export frame, validated (scripts8b): duplicate/conflicting,
+    unsorted or future stamps, NaN/impossible OHLC and a respelled
+    tf interpolated into the path used to measure as history."""
+    import stat as _stat
+    if type(tf) is not str or tf not in ("M15", "H1"):
+        raise ValueError(f"unknown timeframe {tf!r}")
+    _hits = sorted(EXPORT.glob(f"mt5-{tf}-*.csv"))
+    if len(_hits) != 1:
+        # next(glob) silently measured whichever export the
+        # filesystem listed first (scripts8b).
+        raise ValueError(f"{tf}: {len(_hits)} export files")
+    src = _hits[0]
+    if src.is_symlink() or not _stat.S_ISREG(src.lstat().st_mode):
+        raise ValueError(f"{tf}: not a regular export file")
+    df = pd.read_csv(src, parse_dates=["time"])
+    if df.columns.duplicated().any() or not {
+            "time", "open", "high", "low", "close"} <= set(
+            df.columns):
+        raise ValueError(f"{tf}: missing/duplicate columns")
+    times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
+    if (not len(df) or times.has_duplicates
+            or not times.is_monotonic_increasing
+            or times.isna().any()
+            or times.max() > pd.Timestamp.now(tz="UTC")):
+        raise ValueError(f"{tf}: duplicate/unsorted/future stamps")
+    vals = df[["open", "high", "low", "close"]].to_numpy(
+        dtype=float)
+    if (not np.isfinite(vals).all() or (vals <= 0).any()
+            or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
+            or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
+        raise ValueError(f"{tf}: impossible OHLC")
+    df = df.assign(time=times.tz_localize(None))
+    return df.reset_index(drop=True)
 
 
 

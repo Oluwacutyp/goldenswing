@@ -39,12 +39,18 @@ def r_stream(path=None):
     refusal (ValueError), never a silently thinned population
     the sizing verdict then pretends was the market."""
     path = Path(path) if path is not None else EXP
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise ValueError(f"export CSV not found: {path}")
     with open(path, newline="") as fh:
         reader = csv.DictReader(fh)
         fields = reader.fieldnames or []
-        missing = [c for c in ("open", "high", "low", "close")
+        if len(fields) != len(set(fields)):
+            # DictReader last-wins: a duplicated close column
+            # silently replaced the first claim (scripts8a).
+            raise ValueError(
+                f"export CSV duplicate columns {fields}: {path}")
+        missing = [c for c in ("time", "open", "high", "low",
+                               "close")
                    if c not in fields]
         if missing:
             raise ValueError(
@@ -67,18 +73,35 @@ def r_stream(path=None):
             raise ValueError(
                 f"export row {i + 2} is not numeric") from None
         if not all(_fin(v) is not None and v > 0
-                   for v in (o, h, low, c)) or h < low:
+                   for v in (o, h, low, c)) or h < low \
+                or o > h or o < low or c > h or c < low:
             raise ValueError(
                 f"export row {i + 2} is not a real bar "
                 f"(o={o} h={h} l={low} c={c})")
         stamp = r.get("time")
-        if stamp:
-            if prev_time is not None and stamp <= prev_time:
-                raise ValueError(
-                    f"export time not strictly increasing at "
-                    f"row {i + 2} ({stamp} after {prev_time}) — "
-                    "a shuffled export is lookahead")
-            prev_time = stamp
+        # Instants, not spellings: mixed-offset stamps sort
+        # lexicographically while running backwards in time,
+        # and a missing/future stamp is not a bar time (8a).
+        from datetime import datetime, timedelta, timezone
+        try:
+            instant = datetime.fromisoformat(
+                str(stamp).strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(
+                f"export row {i + 2} time is not ISO: "
+                f"{stamp!r}") from None
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        if instant > datetime.now(timezone.utc) \
+                + timedelta(days=1):
+            raise ValueError(
+                f"export row {i + 2} is future-stamped")
+        if prev_time is not None and instant <= prev_time:
+            raise ValueError(
+                f"export time not strictly increasing at "
+                f"row {i + 2} ({stamp}) — "
+                "a shuffled export is lookahead")
+        prev_time = instant
         bars.append((o, h, low, c))
     closes = [b[3] for b in bars]
     ema = closes[0]
@@ -253,7 +276,7 @@ def main(argv=None):
                     help="MT5 M15 export CSV "
                          f"(default: {EXP})")
     args = ap.parse_args(argv)
-    if args.export is not None and not args.export.strip():
+    if args.export is not None and args.export.strip() in ("", "-"):
         print("--export must not be blank")
         return 2
     try:

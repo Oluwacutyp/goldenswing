@@ -215,6 +215,8 @@ def _out_refusal(out: Path) -> str | None:
     state into this run (stale trades analysed as fresh, a latched
     kill switch silently halting the engine).  Refuse a non-empty
     out dir; a fresh subdir is the operator's explicit choice."""
+    if str(out).strip() in ("", "-", "."):
+        return "--out must not be blank or '-': refusing"
     if out.is_symlink() or any(a.is_symlink()
                                for a in out.parents):
         # A symlinked --out (or ancestor) silently redirected
@@ -392,8 +394,12 @@ def _telegram_post(token: str, method: str, *, json_payload: dict | None = None,
     def _clean(text) -> str:
         # The token lives in the URL: an error echoing it (or
         # the API description naming it) must not log it.
-        out = str(text)[:200]
-        return out.replace(token, "[redacted]") if token else out
+        # Redact BEFORE truncating: truncate-first left a
+        # partial token when it straddled the cut (scripts8a).
+        out = str(text)
+        if token:
+            out = out.replace(token, "[redacted]")
+        return out[:200]
 
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -507,7 +513,8 @@ def notify_telegram(report: dict | None, out_dir, *, error=None,
             return f"Telegram notify sent (summary), document failed: {detail2}"
         return (f"Telegram notify sent (summary + results.json): {detail2}")
     except Exception as exc:  # noqa: BLE001 — notify must never crash
-        return f"Telegram notify failed: {type(exc).__name__}: {exc}"
+        # Type only: the exception text can carry the token URL.
+        return f"Telegram notify failed: {type(exc).__name__}"
 
 
 

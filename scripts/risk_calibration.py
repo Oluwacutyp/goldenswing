@@ -57,8 +57,17 @@ def main(argv: list[str] | None = None) -> int:
         allow_abbrev=False).parse_args(argv)
     df = load_gold_h1()
     if df is None or len(df) < 2 \
-            or not df.index.is_monotonic_increasing:
+            or not df.index.is_monotonic_increasing \
+            or df.index.has_duplicates or df.index.isna().any():
         print("INCONCLUSIVE: H1 data missing/short/non-monotonic; "
+              "no calibration is stated.")
+        return 3
+    from datetime import datetime, timedelta, timezone
+    _last = df.index[-1].to_pydatetime()
+    if _last.tzinfo is None:
+        _last = _last.replace(tzinfo=timezone.utc)
+    if _last > datetime.now(timezone.utc) + timedelta(days=1):
+        print("INCONCLUSIVE: H1 data is future-stamped; "
               "no calibration is stated.")
         return 3
     states = read_and_featurize(df, load_peers())
@@ -139,6 +148,20 @@ def main(argv: list[str] | None = None) -> int:
               "recommendation is stated.")
         return 3
     print(f"in-sample MaxDD: {m['max_dd_pct']:.2f}%")
+    # The recommendation below is the historical envelope's, not
+    # a derivation from THIS book: printing it over a book whose
+    # measured tail already breaches it states a guard the data
+    # just disproved (scripts8a).
+    if (m["max_dd_pct"] > 15.0
+            or min(day_pnl.values()) < -300.0
+            or min(week_pnl.values()) < -500.0):
+        print("INCONCLUSIVE: measured tail (MaxDD "
+              f"{m['max_dd_pct']:.2f}%, worst day "
+              f"${min(day_pnl.values()):.0f}, worst week "
+              f"${min(week_pnl.values()):.0f}) already breaches "
+              "the historical guard envelope — no recommendation "
+              "is stated from this book.")
+        return 3
 
     print("\nRecommended RiskConfig (tail guards, not normal-operation "
           "trips):")

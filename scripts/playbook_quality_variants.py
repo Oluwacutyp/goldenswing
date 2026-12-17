@@ -148,13 +148,22 @@ def simulate(direction, entry, stop, inval, target_r, h,l,c, start, max_hold=96)
     if not (h.ndim == l.ndim == c.ndim == 1
             and len(h) == len(l) == len(c)
             and np.isfinite(h).all() and np.isfinite(l).all()
-            and np.isfinite(c).all()):
+            and np.isfinite(c).all() and (c > 0).all()
+            and (h >= c).all() and (l <= c).all()
+            and (h >= l).all()):
         return None
     direction = int(direction)
     entry, stop, inval = float(entry), float(stop), float(inval)
     target_r = float(target_r)
     risk=(entry-stop)*direction
     if not risk>0: return None
+    if entry <= 0 or stop <= 0 or inval <= 0 \
+            or (entry - inval) * direction <= 0 \
+            or target_r > 10 or SPREAD / risk > 0.10:
+        # Negative prices, wrong-side invalidation, absurd target
+        # multiple and epsilon risk (no friction cap) minted R
+        # in the variant sims (scripts8b).
+        return None
     target=entry+direction*target_r*risk
     for k in range(start+1, min(start+max_hold+1,len(c))):
         if direction==1 and c[k]<inval: return (c[k]-entry)/risk - SPREAD/risk
@@ -203,7 +212,42 @@ def main(argv=None) -> int:
     if refusal is not None:
         print(refusal, file=sys.stderr)
         return 2
-    raw={tf:obd.load(tf) for tf in ("M15","H1","H4","D1")}
+    try:
+        raw={tf:obd.load(tf) for tf in ("M15","H1","H4","D1")}
+    except Exception as exc:  # noqa: BLE001 - named, not a crash
+        print(f"export frames not loaded: {type(exc).__name__}",
+              file=sys.stderr)
+        return 1
+    # pq_audit refused shuffled/duplicate frames; this replay
+    # measured them as-is — a shuffled export is lookahead and
+    # duplicate stamps double-book bars (scripts8a).
+    from datetime import datetime, timedelta, timezone
+    for tf, df in raw.items():
+        try:
+            times = pd.DatetimeIndex(df["time"])
+            cols = df[["open", "high", "low", "close"]] \
+                .to_numpy(dtype=float)
+        except Exception:  # noqa: BLE001 - corrupt frame
+            print(f"INCONCLUSIVE: {tf} frame is corrupt",
+                  file=sys.stderr)
+            return 3
+        last = times[-1].to_pydatetime() if len(times) else None
+        if last is not None and last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        if (not len(df) or times.hasnans or times.has_duplicates
+                or not times.is_monotonic_increasing
+                or not np.isfinite(cols).all() or (cols <= 0).any()
+                or (df["high"] < df["low"]).any()
+                or (df["open"] > df["high"]).any()
+                or (df["open"] < df["low"]).any()
+                or (df["close"] > df["high"]).any()
+                or (df["close"] < df["low"]).any()
+                or (last is not None and last > datetime.now(
+                    timezone.utc) + timedelta(days=1))):
+            print(f"INCONCLUSIVE: {tf} frame is empty/shuffled/"
+                  "duplicate/future/impossible — no variant "
+                  "reading is stated.", file=sys.stderr)
+            return 3
     frames={tf:df.set_index(pd.DatetimeIndex(df["time"])) for tf,df in raw.items()}
     h1=frames["H1"];  _o,h,l,c=[h1[x].to_numpy(float) for x in ("open","high","low","close")]
     times=h1.index
@@ -254,6 +298,9 @@ def main(argv=None) -> int:
             geo=assess_geometry(entry=entry,invalidation=inval,targets=sig.targets,direction=d,atr=sig.atr)
             fric=assess_entry_friction(entry=entry,stop=stop,spread_price=SPREAD)
             if not (ok and cand.base_score>=pb.live_threshold and not geo.refused and not getattr(fric,"refused",False)): continue
+            key=(idx,d,entry,stop)
+            if key in seen: continue  # distinct copy, one signal
+            seen.add(key)
             V["base"].append(cand.r_net)
             V["target2R"].append(simulate(d,entry,stop,inval,2.0,h,l,c,idx))
             V["target3R"].append(simulate(d,entry,stop,inval,3.0,h,l,c,idx))

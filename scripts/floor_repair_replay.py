@@ -288,8 +288,18 @@ def sim_roster(frame, g):
         return None
     target = float(target)
     risk = (entry - stop) * d
-    if not risk > 0 or (target - entry) * d <= 0:
+    if not risk > 0 or (target - entry) * d <= 0 \
+            or entry <= 0 or inv <= 0 or target <= 0 \
+            or (entry - inv) * d <= 0 or SPREAD / risk > 0.10 \
+            or g["t"] >= len(c) - 1:
+        # Stale/negative fills and epsilon risk minted R; the
+        # roster sim had no friction cap (scripts8b).
         return None
+    if not (np.isfinite(h).all() and np.isfinite(l).all()
+            and np.isfinite(c).all() and (c > 0).all()
+            and (h >= c).all() and (l <= c).all()
+            and (h >= l).all()):
+        return None  # NaN/impossible bars (scripts8b)
     for k in range(g["t"] + 1, min(g["t"] + 49, len(c))):
         if (d == 1 and c[k] < inv) or (d == -1 and c[k] > inv):
             return d * (c[k] - entry) / risk - SPREAD / risk

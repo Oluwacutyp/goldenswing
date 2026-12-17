@@ -9,23 +9,94 @@ alignment amplify them? H4 FVG zones split two ways:
 Outcome: touch -> hold 0.5 ATR (respect) or close-through (violate).
 """
 import sys
-sys.path.insert(0, '.')
+from pathlib import Path
 
-import csv
+# Repo-rooted, never cwd: sys.path '.' imported whatever
+# goldenswing the caller's directory happened to hold, and
+# the relative CSV path read a different file per cwd.
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+DEFAULT_CSV = (REPO / 'data'
+               / 'OANDA_XAU_USD_H1_20241001_20261012.csv')
+
 from goldenswing.v2_confluence.fvg import FVGTracker
 
 
 def load_h1(path):
+    """Load OHLC, refusing unsound bars (scripts8c): duplicate
+    header columns (DictReader last-wins priced closes at 999),
+    extra/missing fields, blank rows, respelled floats
+    (1_0/unicode digits), NaN/inf/non-positive prices,
+    open/close outside [low, high], and non-increasing
+    timestamps (out-of-order or aware/naive duplicate instants)
+    used to flow through and exit 0 on a fabricated reading."""
+    import csv
+    import math
+    import re
+    from datetime import datetime, timezone
+
     ts, o, h, l, c = [], [], [], [], []
-    with open(path) as f:
-        for row in csv.DictReader(f):
-            ts.append(row['ts'])
-            o.append(float(row['open'])); h.append(float(row['high']))
-            l.append(float(row['low'])); c.append(float(row['close']))
+    prev = None
+    with open(path, newline="") as f:
+        reader = csv.reader(f)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise ValueError("empty csv: no header") from None
+        if len(header) != len(set(header)) or any(
+                not col.strip() for col in header):
+            raise ValueError(f"duplicate/blank header: {header!r}")
+        required = ("ts", "open", "high", "low", "close")
+        missing = [k for k in required if k not in header]
+        if missing:
+            raise ValueError(f"missing columns: {missing}")
+        idx = {k: header.index(k) for k in required}
+        for i, row in enumerate(reader):
+            if not row or all(not cell.strip() for cell in row):
+                raise ValueError(f"row {i}: blank row")
+            if len(row) != len(header):
+                raise ValueError(
+                    f"row {i}: {len(row)} fields, "
+                    f"header has {len(header)}")
+            try:
+                stamp = datetime.fromisoformat(
+                    row[idx["ts"]].replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(f"row {i}: {exc}") from exc
+            stamp = (stamp.replace(tzinfo=timezone.utc)
+                     if stamp.tzinfo is None
+                     else stamp.astimezone(timezone.utc))
+            if prev is not None and stamp <= prev:
+                raise ValueError(
+                    f"row {i}: timestamps not strictly "
+                    "increasing (duplicate/out-of-order bar)")
+            prev = stamp
+            vals = []
+            for k in ("open", "high", "low", "close"):
+                text = row[idx[k]]
+                if not re.fullmatch(
+                        r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
+                        r"([eE][+-]?[0-9]{1,3})?", text):
+                    raise ValueError(
+                        f"row {i}: {k} is not a plain "
+                        f"ASCII number: {text!r}")
+                vals.append(float(text))
+            if not all(math.isfinite(v) and v > 0 for v in vals):
+                raise ValueError(
+                    f"row {i}: non-finite/non-positive OHLC")
+            if vals[1] < max(vals[0], vals[3]) or \
+                    vals[2] > min(vals[0], vals[3]):
+                raise ValueError(
+                    f"row {i}: open/close outside [low, high]")
+            ts.append(row[idx["ts"]])
+            o.append(vals[0]); h.append(vals[1])
+            l.append(vals[2]); c.append(vals[3])
     return ts, o, h, l, c
 
 
 def resample(ts, o, h, l, c, n):
+    if type(n) is not int or n < 1:
+        raise ValueError(f'resample width must be a positive int, got {n!r}')
     ts2, o2, h2, l2, c2 = [], [], [], [], []
     for i in range(0, len(c) - n + 1, n):
         ts2.append(ts[i]); o2.append(o[i])
@@ -67,7 +138,12 @@ def main(argv=None):
         print('usage: test_tier1_veto.py (no arguments)',
               file=sys.stderr)
         return 2
-    ts, o, h, l, c = load_h1('data/OANDA_XAU_USD_H1_20241001_20261012.csv')
+    try:
+        ts, o, h, l, c = load_h1(DEFAULT_CSV)
+    except (OSError, ValueError) as exc:
+        print(f'cannot load {DEFAULT_CSV}: {exc}',
+              file=sys.stderr)
+        return 2
     _, o4, h4, l4, c4 = resample(ts, o, h, l, c, 4)
     _, od, hd, ld, cd = resample(ts, o, h, l, c, 24)
     n4, nd = len(c4), len(cd)

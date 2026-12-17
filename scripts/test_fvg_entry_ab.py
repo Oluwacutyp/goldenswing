@@ -22,36 +22,76 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import csv
 from goldenswing.v2_confluence.fvg import FVGTracker
 
 
 def load_ohlc(path):
-    """Load OHLC, refusing unsound bars: NaN/inf/non-positive
-    prices, high<low, duplicate or unparseable timestamps used
-    to flow through and exit 0 on an empty reading."""
+    """Load OHLC, refusing unsound bars (scripts8c): duplicate
+    header columns (DictReader last-wins priced closes at 999),
+    extra/missing fields, blank rows, respelled floats
+    (1_0/unicode digits), NaN/inf/non-positive prices,
+    open/close outside [low, high], and non-increasing
+    timestamps (out-of-order or aware/naive duplicate instants)
+    used to flow through and exit 0 on a fabricated reading."""
+    import csv
     import math
-    from datetime import datetime
+    import re
+    from datetime import datetime, timezone
 
     ts, o, h, l, c = [], [], [], [], []
-    seen = set()
-    with open(path) as f:
-        for i, row in enumerate(csv.DictReader(f)):
+    prev = None
+    with open(path, newline="") as f:
+        reader = csv.reader(f)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise ValueError("empty csv: no header") from None
+        if len(header) != len(set(header)) or any(
+                not col.strip() for col in header):
+            raise ValueError(f"duplicate/blank header: {header!r}")
+        required = ("ts", "open", "high", "low", "close")
+        missing = [k for k in required if k not in header]
+        if missing:
+            raise ValueError(f"missing columns: {missing}")
+        idx = {k: header.index(k) for k in required}
+        for i, row in enumerate(reader):
+            if not row or all(not cell.strip() for cell in row):
+                raise ValueError(f"row {i}: blank row")
+            if len(row) != len(header):
+                raise ValueError(
+                    f"row {i}: {len(row)} fields, "
+                    f"header has {len(header)}")
             try:
                 stamp = datetime.fromisoformat(
-                    str(row['ts']).replace('Z', '+00:00'))
-                vals = [float(row[k]) for k in
-                        ('open', 'high', 'low', 'close')]
-            except (KeyError, TypeError, ValueError) as exc:
+                    row[idx["ts"]].replace("Z", "+00:00"))
+            except ValueError as exc:
                 raise ValueError(f"row {i}: {exc}") from exc
-            if stamp in seen:
-                raise ValueError(f"row {i}: duplicate timestamp")
-            seen.add(stamp)
+            stamp = (stamp.replace(tzinfo=timezone.utc)
+                     if stamp.tzinfo is None
+                     else stamp.astimezone(timezone.utc))
+            if prev is not None and stamp <= prev:
+                raise ValueError(
+                    f"row {i}: timestamps not strictly "
+                    "increasing (duplicate/out-of-order bar)")
+            prev = stamp
+            vals = []
+            for k in ("open", "high", "low", "close"):
+                text = row[idx[k]]
+                if not re.fullmatch(
+                        r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)"
+                        r"([eE][+-]?[0-9]{1,3})?", text):
+                    raise ValueError(
+                        f"row {i}: {k} is not a plain "
+                        f"ASCII number: {text!r}")
+                vals.append(float(text))
             if not all(math.isfinite(v) and v > 0 for v in vals):
-                raise ValueError(f"row {i}: non-finite/non-positive OHLC")
-            if vals[1] < vals[2]:
-                raise ValueError(f"row {i}: high < low")
-            ts.append(row['ts'])
+                raise ValueError(
+                    f"row {i}: non-finite/non-positive OHLC")
+            if vals[1] < max(vals[0], vals[3]) or \
+                    vals[2] > min(vals[0], vals[3]):
+                raise ValueError(
+                    f"row {i}: open/close outside [low, high]")
+            ts.append(row[idx["ts"]])
             o.append(vals[0]); h.append(vals[1])
             l.append(vals[2]); c.append(vals[3])
     return ts, o, h, l, c
@@ -80,6 +120,17 @@ def simulate(zones_events, o, h, l, c, mode, min_pen_atr=0.0, offset_atr=0.0):
                    certainty — price demonstrably traded there.
     Fill price is always the limit price.
     """
+    if mode not in ('limit', 'confirm', 'confirmation'):
+        # An unknown mode used to fall into the confirmation
+        # branch and report its numbers under the typed name.
+        raise ValueError(f'unknown simulate mode: {mode!r}')
+    import math as _math
+    for _name, _val in (('min_pen_atr', min_pen_atr),
+                        ('offset_atr', offset_atr)):
+        if type(_val) not in (int, float) \
+                or not _math.isfinite(_val) or _val < 0:
+            raise ValueError(
+                f'{_name} must be finite and >= 0, got {_val!r}')
     n = len(c)
     results = []
     for zone, touch_idx in zones_events:

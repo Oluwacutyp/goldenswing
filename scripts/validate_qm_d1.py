@@ -172,9 +172,12 @@ def report(label: str, d1: pd.DataFrame) -> dict:
     raw_cands = pb.candidates(ctx)
     seen, cands = set(), []
     for c in raw_cands:
-        if id(c) in seen:
+        key = (getattr(c, "signal_index", None),
+               getattr(c, "direction", None))
+        if id(c) in seen or key in seen:
             continue
         seen.add(id(c))
+        seen.add(key)
         if type(c.signal_index) is int \
                 and 0 <= c.signal_index < len(d1) \
                 and type(c.direction) is int \
@@ -373,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--replay-oct14", action="store_true",
                     help="attempt the Oct 14 2026 setup replay")
     args = ap.parse_args(argv)
-    if args.csv is not None and not str(args.csv).strip():
+    if args.csv is not None and str(args.csv).strip() in ("", "-"):
         print('--csv must not be blank', file=sys.stderr)
         return 2
     if args.csv is not None:

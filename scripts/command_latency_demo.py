@@ -34,7 +34,6 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-os.environ.setdefault("GS_TELEGRAM_CHAT_ID", "12345")
 
 from goldenswing.alerts.commands import CommandResult
 from goldenswing.execution.mt5_commands import MT5_COMMANDS
@@ -249,9 +248,15 @@ def main(wait_s: float = 15.0, argv=None) -> int:
     # id/token in the environment must neither break the demo
     # (commands from OWNER ignored) nor be exercised by it.
     _prev_env = {k: os.environ.get(k) for k in
-                 ("GS_TELEGRAM_CHAT_ID", "GS_TELEGRAM_BOT_TOKEN")}
+                 ("GS_TELEGRAM_CHAT_ID", "GS_TELEGRAM_BOT_TOKEN",
+                  "GS_TELEGRAM_OWNER_ID",
+                  "GS_TELEGRAM_ALERT_CHAT_IDS",
+                  "GS_TELEGRAM_BOT_USERNAME")}
     os.environ["GS_TELEGRAM_CHAT_ID"] = OWNER
-    os.environ.pop("GS_TELEGRAM_BOT_TOKEN", None)
+    for _var in ("GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_OWNER_ID",
+                 "GS_TELEGRAM_ALERT_CHAT_IDS",
+                 "GS_TELEGRAM_BOT_USERNAME"):
+        os.environ.pop(_var, None)
     try:
         return _main_inner(wait_s, failures)
     finally:

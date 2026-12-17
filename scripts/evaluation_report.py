@@ -372,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action=_OnceAction, default=None,
                         help="also write the snapshot JSON here")
     args = parser.parse_args(argv)
-    if args.json is not None and not args.json.strip():
+    if args.json is not None and args.json.strip() in ("", "-"):
         # A blank --json was silently ignored: the operator
         # asked for a snapshot that was never written.
         print("--json path must not be blank")

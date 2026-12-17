@@ -376,10 +376,12 @@ def send_telegram_summary(text: str, chat_id: str | None = None,
             [call, "--method", "sendMessage",
              "--data", json.dumps({"chat_id": chat, "text": text})],
             capture_output=True, text=True, timeout=60)
-    except FileNotFoundError as exc:
-        return {"sent": False, "error": f"tg-call not found: {exc}"}
+    except FileNotFoundError:
+        return {"sent": False, "error": "tg-call not found"}
     except Exception as exc:  # noqa: BLE001 - reported, not raised
-        return {"sent": False, "error": f"tg-call failed: {exc}"}
+        # Type only: subprocess errors can echo chat/text args.
+        return {"sent": False,
+                "error": f"tg-call failed: {type(exc).__name__}"}
     try:
         payload = bfe._strict_json_obj(
             (proc.stdout or "{}").encode())
@@ -678,18 +680,31 @@ def main(argv: list[str] | None = None) -> int:
         if refusal is not None:
             print(refusal, file=sys.stderr)
             return 2
-    if args.out is not None and not args.out.strip():
+    if args.out is not None and args.out.strip() in ("", "-"):
         print("--out must not be empty", file=sys.stderr)
         return 2
-    if args.cache_dir is not None and not args.cache_dir.strip():
+    if args.cache_dir is not None and args.cache_dir.strip() in ("", "-"):
         print("--cache-dir must not be empty", file=sys.stderr)
         return 2
     for _flag, _val in (("--terminal-path", args.terminal_path),
                         ("--start", args.start),
                         ("--end", args.end)):
-        if _val is not None and not _val.strip():
+        if _val is not None and _val.strip() in ("", "-"):
             # Blank silently meant default terminal / window.
             print(f"{_flag} must not be empty", file=sys.stderr)
+            return 2
+    import re as _re
+    for _flag, _val in (("--start", args.start),
+                        ("--end", args.end)):
+        if _val is not None and not _re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+                r"([T ][0-9]{2}:[0-9]{2}(:[0-9]{2})?Z?)?",
+                _val.strip()):
+            # Slash/compact/PM/offset respellings parse to a
+            # window the operator never named (scripts8a):
+            # 01/02/2026 is Jan 2 to pandas, Feb 1 to a human.
+            print(f"{_flag} must be ISO YYYY-MM-DD[THH:MM[:SS]Z]: "
+                  f"{_val!r}", file=sys.stderr)
             return 2
     # Flag conflicts were silently resolved by precedence: e.g.
     # --coverage --fetch-only ran coverage and never fetched,
@@ -711,6 +726,14 @@ def main(argv: list[str] | None = None) -> int:
                             or args.telegram_chat):
         conflicts.append("--fetch-only with run-only flags "
                          "(--out/--allow-*/--telegram-chat)")
+    if (args.coverage or args.fetch_only) and args.no_telegram:
+        # Neither mode sends a summary: --no-telegram was
+        # silently ignored (scripts8a).
+        conflicts.append("--coverage/--fetch-only with "
+                         "--no-telegram")
+    if args.no_telegram and args.telegram_chat:
+        conflicts.append("--no-telegram with --telegram-chat "
+                         "(chat would be ignored)")
     if conflicts:
         print("conflicting flags: " + "; ".join(conflicts),
               file=sys.stderr)

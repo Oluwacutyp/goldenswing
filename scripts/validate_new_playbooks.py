@@ -135,11 +135,17 @@ def main(argv: list[str] | None = None) -> int:
         raw_cands = pb.candidates(ctx)
         seen, cands = set(), []
         for c in raw_cands:
-            if id(c) in seen:
+            # Distinct objects, same signal: id() dedupe let 40
+            # copies of one trade clear the 30-trade bar (8a).
+            key = (getattr(c, "signal_index", None),
+                   getattr(c, "direction", None))
+            if id(c) in seen or key in seen:
                 continue
             seen.add(id(c))
+            seen.add(key)
             if type(getattr(c, "signal_index", None)) is int \
-                    and 0 <= c.signal_index < len(df):
+                    and 0 <= c.signal_index < len(df) \
+                    and getattr(c, "direction", None) in (1, -1):
                 cands.append(c)
         rs = [c.outcome.r_net for c in cands]
         s = summarize(rs)

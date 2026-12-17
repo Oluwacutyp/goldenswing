@@ -65,8 +65,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("journal path must not be blank")
     path = Path(args.journal) if args.journal else \
         REPO_ROOT / "data" / "trade_journal.jsonl"
-    if path.is_symlink():
-        print(f"paper journal is a symlink — refusing: {_md(path)}")
+    _absolute = path if path.is_absolute() else Path.cwd() / path
+    if path.is_symlink() or any(
+            a.is_symlink() for a in _absolute.parents):
+        # An ancestor link reads a journal the operator never
+        # named, same as a final-component link (scripts8c).
+        print(f"paper journal is/under a symlink — "
+              f"refusing: {_md(path)}")
         return 1
     if not path.is_file():
         # A missing journal is an error, never a reason to create

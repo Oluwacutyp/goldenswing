@@ -115,6 +115,24 @@ def simulate(direction, entry, stop, inval, target_r, h, l, c, start,
     risk = (entry - stop) * direction
     if not risk > 0:
         return None
+    if entry <= 0 or stop <= 0 or inval <= 0 \
+            or (entry - inval) * direction <= 0 \
+            or target_r > 10 or SPREAD / risk > 0.10:
+        # Negative prices, wrong-side invalidation, absurd target
+        # multiple and epsilon risk (no friction cap) minted R
+        # in the variant sims (scripts8b).
+        return None
+    try:
+        h, l, c = (np.asarray(x, dtype=float) for x in (h, l, c))
+    except (TypeError, ValueError):
+        return None
+    if not (h.ndim == l.ndim == c.ndim == 1
+            and len(h) == len(l) == len(c)
+            and np.isfinite(h).all() and np.isfinite(l).all()
+            and np.isfinite(c).all() and (c > 0).all()
+            and (h >= c).all() and (l <= c).all()
+            and (h >= l).all()):
+        return None  # NaN/impossible bars (scripts8b)
     target = entry + direction * target_r * risk
     for k in range(start + 1, min(start + max_hold + 1, len(c))):
         if direction == 1 and c[k] < inval:

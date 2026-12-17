@@ -208,6 +208,24 @@ def simulate(policy, entries, H, L, C, atr):
                 or not math.isfinite(float(atr[_i])) \
                 or float(atr[_i]) <= 0:
             raise ValueError(f"forged entry {(_i, _d)!r}")
+    try:
+        _H = [float(v) for v in H]
+        _L = [float(v) for v in L]
+        _C = [float(v) for v in C]
+    except (TypeError, ValueError):
+        raise ValueError("bar arrays are not numeric") from None
+    if any(not math.isfinite(v) or v <= 0
+           for v in _H + _L + _C) \
+            or any(h < lo or not lo <= c <= h
+                   for h, lo, c in zip(_H, _L, _C)):
+        # NaN/impossible bars read as a horizon exit at -cost
+        # only, booking a fabricated trade (scripts8b).
+        raise ValueError("corrupt bar arrays")
+    for _i, _d in entries:
+        if _i >= len(C) - 1:
+            raise ValueError(f"entry on last bar {_i}")
+        if SPREAD / float(atr[_i]) > 0.10:
+            raise ValueError(f"epsilon ATR at entry {_i}")
     n = len(C)
     out=[]
     for i,d in entries:

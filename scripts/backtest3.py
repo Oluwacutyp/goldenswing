@@ -19,8 +19,12 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"{OUT} is a symlink/directory/FIFO/hardlink — refusing",
               file=sys.stderr)
         return 2
-    _delegate(sys.argv[1:] if argv is None else argv)
-    return 0
+    rc = _delegate(sys.argv[1:] if argv is None else argv)
+    # The delegate's verdict is the wrapper's: discarding it
+    # exited 0 over a failed backtest (scripts8a).
+    if rc is None:
+        return 0
+    return rc if type(rc) is int else 2
 
 
 if __name__ == "__main__":

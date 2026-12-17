@@ -27,7 +27,8 @@ _CREDENTIAL_VARS = (
     "GS_TELEGRAM_BOT_TOKEN", "GS_TELEGRAM_CHAT_ID",
     "GS_TELEGRAM_ALERT_CHAT_IDS", "GS_SMTP_HOST", "GS_SMTP_PORT",
     "GS_SMTP_USER", "GS_SMTP_PASSWORD", "GS_ALERT_EMAIL_TO",
-    "GS_ALERT_OUTBOX")
+    "GS_ALERT_OUTBOX", "GS_TELEGRAM_OWNER_ID",
+    "GS_TELEGRAM_BOT_USERNAME")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -113,7 +114,11 @@ def main(argv: list[str] | None = None) -> int:
         return _main_inner()
     finally:
         for var, value in saved.items():
-            if value is not None:
+            if value is None:
+                # Exact restore: a credential the demo itself
+                # set must not leak into the caller's env.
+                os.environ.pop(var, None)
+            else:
                 os.environ[var] = value
 
 

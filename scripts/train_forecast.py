@@ -208,6 +208,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="bundle path (default: "
                          "data/forecast_models.joblib)")
     args = ap.parse_args(argv)
+    if args.out is not None and str(args.out).strip() \
+            in ("", "-", "."):
+        print("--out must not be blank or '-'", file=sys.stderr)
+        return 2
     out = args.out if args.out is not None else (
         Path(__file__).resolve().parents[1] / "data"
         / "forecast_models.joblib")

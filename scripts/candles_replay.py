@@ -43,8 +43,33 @@ LADDER = {"M5": "M15", "M15": "H1", "H1": "H4", "H4": "D1",
 
 
 def load(tf):
-    df = pd.read_csv(EXP / f"mt5-{tf}-20251201-20261211.csv",
-                     parse_dates=["time"])
+    """Export frame, validated (scripts8b): duplicate/conflicting,
+    unsorted or future stamps, NaN/impossible OHLC and a respelled
+    tf interpolated into the path used to measure as history."""
+    import stat as _stat
+    if type(tf) is not str or tf not in ("M5", "M15", "H1", "H4", "D1"):
+        raise ValueError(f"unknown timeframe {tf!r}")
+    src = EXP / f"mt5-{tf}-20251201-20261211.csv"
+    if src.is_symlink() or not _stat.S_ISREG(src.lstat().st_mode):
+        raise ValueError(f"{tf}: not a regular export file")
+    df = pd.read_csv(src, parse_dates=["time"])
+    if df.columns.duplicated().any() or not {
+            "time", "open", "high", "low", "close"} <= set(
+            df.columns):
+        raise ValueError(f"{tf}: missing/duplicate columns")
+    times = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True))
+    if (not len(df) or times.has_duplicates
+            or not times.is_monotonic_increasing
+            or times.isna().any()
+            or times.max() > pd.Timestamp.now(tz="UTC")):
+        raise ValueError(f"{tf}: duplicate/unsorted/future stamps")
+    vals = df[["open", "high", "low", "close"]].to_numpy(
+        dtype=float)
+    if (not np.isfinite(vals).all() or (vals <= 0).any()
+            or (vals[:, 1] < vals[:, [0, 2, 3]].max(axis=1)).any()
+            or (vals[:, 2] > vals[:, [0, 1, 3]].min(axis=1)).any()):
+        raise ValueError(f"{tf}: impossible OHLC")
+    df = df.assign(time=times.tz_localize(None))
     return df.set_index("time")
 
 
@@ -133,6 +158,23 @@ def simulate(o, h, l, c, t, d, atr):
             or t + 1 >= len(c)):
         return None
     d, atr = int(d), float(atr)
+    if SPREAD / atr > 0.10 or atr > 1e6:
+        # Epsilon ATR minted -2.4e8R; absurd ATR a free pass.
+        return None
+    try:
+        o, h, l, c = (np.asarray(x, dtype=float)
+                      for x in (o, h, l, c))
+    except (TypeError, ValueError):
+        return None
+    if not (o.ndim == h.ndim == l.ndim == c.ndim == 1
+            and len(o) == len(h) == len(l) == len(c)
+            and np.isfinite(o).all() and np.isfinite(h).all()
+            and np.isfinite(l).all() and np.isfinite(c).all()
+            and (c > 0).all() and (h >= c).all()
+            and (l <= c).all() and (h >= l).all()
+            and (o >= l).all() and (o <= h).all()):
+        # NaN/negative/impossible bars minted NaN or fake R.
+        return None
     entry = o[t + 1]
     risk = atr
     stop = entry - d * risk

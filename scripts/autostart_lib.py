@@ -1124,11 +1124,17 @@ def _value_opted_out(value) -> bool:
 
 
 def opted_out(env: dict | None = None) -> bool:
-    env = os.environ if env is None else env
-    if type(env) is not dict and not hasattr(env, "get"):
-        return True  # unreadable env: fail closed, do not install
-    if isinstance(env, dict) and type(env) is not dict:
-        return True  # a dict subclass lies through get()
+    if env is None:
+        # Stored rows only (scripts8c): a replaced/lying
+        # environ mapping whose get() invents an opt-in is
+        # not authority for installing.
+        env = _stored_env()
+    elif type(env) is dict:
+        env = dict(dict.items(env))
+    else:
+        # A dict subclass or custom mapping lies through
+        # get()/keys(); unreadable env fails closed.
+        return True
     # Windows env names are case-insensitive and a padded /
     # respelled key carrying the owner's stop is still the
     # stop: reading only the exact key invented ON.  Any

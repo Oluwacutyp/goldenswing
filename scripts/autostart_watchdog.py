@@ -1561,8 +1561,10 @@ def main(argv: list[str] | None = None) -> int:
                 lib.journal(
                     journal_dir,
                     "Devon: GS_DEVON_START_CMD has unbalanced "
-                    f"quotes ({cmd[:120]!r}) — falling back to "
-                    "default start command")
+                    # Never journal the command itself: it can
+                    # carry a token argument (scripts8c).
+                    f"quotes ({len(cmd)} chars) — falling back "
+                    "to default start command")
                 cmd = ""
             else:
                 try:
@@ -1571,7 +1573,9 @@ def main(argv: list[str] | None = None) -> int:
                     lib.journal(
                         journal_dir,
                         "Devon: GS_DEVON_START_CMD unparseable "
-                        f"({cmd[:120]!r}) — falling back to "
+                        # Length only, never the command text:
+                        # it can carry a token argument.
+                        f"({len(cmd)} chars) — falling back to "
                         "default start command")
                     start = []
                 start = [a.strip('"') if os.name == "nt" else a

@@ -78,6 +78,13 @@ def _journal_refusal(journal: Path, force: bool) -> str | None:
         return f"--journal {journal} is/under a symlink"
     if journal.exists() and not journal.is_file():
         return f"--journal {journal} is not a regular file"
+    if journal.exists() and journal.stat().st_nlink > 1:
+        # A hardlinked journal is another file's other name
+        # (scripts8c): even --force must not unlink/replace
+        # through an alias the operator may not know about.
+        return f"--journal {journal} is hardlinked (alias)"
+    if not journal.parent.is_dir():
+        return f"--journal parent is not a directory: {journal.parent}"
     if force:
         return None
     data_dir = (REPO_ROOT / "data").resolve()

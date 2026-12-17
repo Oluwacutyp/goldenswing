@@ -72,8 +72,8 @@ def _out_refusal(path):
     """Symlink/ancestor/non-regular/hardlink report destinations
     refuse: write_text truncates through every one of them."""
     path = Path(path)
-    if not str(path).strip():
-        return "refusing blank report path"
+    if not str(path).strip() or str(path).strip() == "-":
+        return "refusing blank/dash report path"
     absolute = path if path.is_absolute() else Path.cwd() / path
     if any(a.is_symlink() for a in absolute.parents):
         return f"refusing symlinked ancestor for report path {path}"
@@ -146,6 +146,8 @@ def _load(path: Path) -> pd.DataFrame:
         # first silently wins — ambiguous evidence.
         raise ValueError(f"{path}: duplicate columns {_header}")
     df = pd.read_csv(path, parse_dates=["ts"])
+    if len(df) == 0:
+        raise ValueError(f"{path}: no bars")
     for col in ("open", "high", "low", "close"):
         if col not in df.columns:
             raise ValueError(f"{path}: missing column {col!r}")
@@ -367,6 +369,11 @@ def main(argv: list[str] | None = None) -> int:
         if exc.code == 2:
             return 2
         raise
+    for _flag, _val in (("--m5", args.m5), ("--m15", args.m15)):
+        if str(_val).strip() in ("", "-", "."):
+            print(f"{_flag} must not be blank or '-'",
+                  file=sys.stderr)
+            return 2
     if args.out is not None:
         _refusal = _out_refusal(args.out)
         if _refusal is not None:

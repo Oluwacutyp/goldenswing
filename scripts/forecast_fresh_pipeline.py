@@ -46,7 +46,7 @@ def _check_frame(df, name):
     # is not an MT5 export field.
     _allowed = {"open", "high", "low", "close", "volume",
                 "tick_volume", "real_volume", "spread"}
-    if type(df) is not pd.DataFrame \
+    if type(df) is not pd.DataFrame or len(df) == 0 \
             or df.columns.duplicated().any() \
             or any(type(c) is not str or c not in _allowed
                    for c in df.columns) \
@@ -55,6 +55,10 @@ def _check_frame(df, name):
         raise ValueError(f"{name}: corrupt/respelled frame shape")
     if not df.index.is_monotonic_increasing:
         raise ValueError(f"{name}: timestamps not increasing")
+    # Never mutate the caller's frame: df[col]=vals on a
+    # slice is a silent no-op for the parent under
+    # Copy-on-Write and a dtype rewrite without it (8a).
+    df = df.copy()
     if len(df) and df.index[-1].to_pydatetime() > \
             datetime.now(timezone.utc) + timedelta(days=1):
         raise ValueError(f"{name}: future-stamped bars")
@@ -324,6 +328,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--export", action=_OnceAction, type=Path, default=EXPORT)
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
     args = ap.parse_args(argv)
+    if str(args.export).strip() in ("", "-", ".") or (
+            args.out is not None and str(args.out).strip()
+            in ("", "-", ".")):
+        # --export '' spelled Path('.'): the cwd silently
+        # became the export dir (scripts8a).
+        print("--export/--out must not be blank or '-'",
+              file=sys.stderr)
+        return 2
     if args.export.is_symlink() or any(
             a.is_symlink() for a in args.export.absolute().parents) \
             or not args.export.is_dir():

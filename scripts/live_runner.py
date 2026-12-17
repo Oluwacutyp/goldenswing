@@ -22,7 +22,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.execution.runner import main  # noqa: E402
 
+
+def _exit_code(rc) -> int:
+    """None/0 is success; an exact int propagates; anything
+    else (a summary dict, "failed", True) is an unreadable
+    verdict and must not exit 0 (scripts8c)."""
+    if rc is None:
+        return 0
+    if type(rc) is int:
+        return rc
+    print(f"live runner returned an unreadable verdict: "
+          f"{type(rc).__name__}", file=sys.stderr)
+    return 1
+
+
 if __name__ == "__main__":
-    _rc = main()
-    # A nonzero runner verdict used to exit 0.
-    raise SystemExit(_rc if type(_rc) is int else 0)
+    raise SystemExit(_exit_code(main()))

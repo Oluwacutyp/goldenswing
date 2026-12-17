@@ -192,8 +192,13 @@ def simulate(o, h, l, c, atr, entry_bar, direction, entry, stop,
     entry, stop, target = float(entry), float(stop), float(target)
     risk = (entry - stop) * direction
     if not risk > 0 or not _isfinite(risk) \
-            or SPREAD / risk > 1e6 \
+            or SPREAD / risk > 0.10 \
+            or entry <= 0 or stop <= 0 or target <= 0 \
+            or entry_bar >= len(c) - 1 \
             or (target - entry) * direction <= 0:
+        # Epsilon risk booked r_net=-240000; negative prices and
+        # last-bar entries minted R (scripts8b).  Friction cap
+        # matches every other replay sim.
         return None
     try:
         _arrays = [np.asarray(x, dtype=float)
@@ -203,6 +208,15 @@ def simulate(o, h, l, c, atr, entry_bar, direction, entry, stop,
     if not all(np.isfinite(a).all() for a in _arrays):
         # NaN bars read as a timeout exit at a NaN close.
         return None
+    _o, _h, _l, _c = _arrays
+    if not (len(_o) == len(_h) == len(_l) == len(_c)
+            and (_c > 0).all() and (_h >= _c).all()
+            and (_l <= _c).all() and (_h >= _l).all()):
+        return None  # impossible bars (scripts8b)
+    _a = max(0, entry_bar - 1)
+    if not (_l[_a:entry_bar + 1].min() - SPREAD <= entry
+            <= _h[_a:entry_bar + 1].max() + SPREAD):
+        return None  # stale fill never traded (scripts8b)
     mfe = mae = 0.0
     end = min(entry_bar + MAX_HOLD, len(c) - 1)
     outcome, exit_price, exit_bar = "timeout", c[end], end
