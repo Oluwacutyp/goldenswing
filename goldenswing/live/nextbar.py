@@ -99,12 +99,59 @@ def _strict_num(value) -> float | None:
         elif isinstance(value, Decimal):
             out = Decimal.__float__(value)
         elif isinstance(value, Fraction):
-            out = Fraction.__float__(value)
+            # geo7b: __float__ reads numerator/denominator
+            # property claims; judge the stored pair.
+            out = float(Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator")))
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+def _exact_frac(value) -> Fraction | None:
+    """Exact stored rational (geo7b): Decimal/Fraction/
+    longdouble a hair beyond a chase boundary rounded onto
+    it in float; boundaries judge the exact stored value.
+    Fraction numerator/denominator PROPERTIES are claims —
+    the stored _numerator/_denominator are the value."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        if isinstance(value, np.floating):
+            if isinstance(value, np.longdouble):
+                num, den = np.longdouble.as_integer_ratio(value)
+                return Fraction(int(num), int(den))
+            out = np.floating.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, np.integer):
+            return Fraction(np.integer.__int__(value))
+        if isinstance(value, Decimal):
+            sign, digits, exponent = Decimal.as_tuple(value)
+            if not isinstance(exponent, int):
+                return None
+            num = 0
+            for digit in digits:
+                num = num * 10 + digit
+            if sign:
+                num = -num
+            if exponent >= 0:
+                return Fraction(num * 10 ** exponent)
+            return Fraction(num, 10 ** (-exponent))
+        if isinstance(value, Fraction):
+            return Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator"))
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
+    return None
+
 
 
 def _exact_int(value) -> int | None:
@@ -128,8 +175,11 @@ def _stored_dict(value) -> dict | None:
     if not isinstance(value, dict):
         return None
     try:
+        # geo7b: only exact plain-str keys are evidence — a
+        # respelled key whose __eq__/__hash__ claim the exact
+        # key overwrote it in the dict itself.
         return {k: dict.__getitem__(value, k)
-                for k in dict.keys(value)}
+                for k in dict.keys(value) if type(k) is str}
     except Exception:  # noqa: BLE001 - corrupt container
         return None
 
@@ -277,6 +327,13 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
                    "ATR / edge / FVG / direction — invalidate, "
                    "no chase")
         return out
+    close_e = _exact_frac(bar_s.get("close")) \
+        if bar_s is not None else None
+    atr_e = _exact_frac(atr)
+    fvg_top_e = _exact_frac(fvg_s.get("top")) \
+        if fvg_s is not None else None
+    fvg_bottom_e = _exact_frac(fvg_s.get("bottom")) \
+        if fvg_s is not None else None
     breakout_dir, edge, atr = dir_v, edge_v, atr_v
     waits_used = waits_v
     if zone_low is not None:
@@ -297,7 +354,15 @@ def decide_next_bar(attempt: dict, next_bar: dict, *, edge: float,
         near_edge = fvg["top"] if breakout_dir > 0 \
             else fvg["bottom"]
         dist_fvg = (close - near_edge) * breakout_dir / atr
-        if dist_fvg > _cap_ceiling(MISSED_FVG_ATR, 1.0):
+        near_e = fvg_top_e if breakout_dir > 0 else fvg_bottom_e
+        missed_e = (
+            close_e is not None and near_e is not None
+            and atr_e is not None and atr_e > 0
+            and (close_e - near_e) * breakout_dir
+            > Fraction(_cap_ceiling(MISSED_FVG_ATR, 1.0)) * atr_e)
+        if missed_e or (close_e is None
+                        and dist_fvg > _cap_ceiling(
+                            MISSED_FVG_ATR, 1.0)):
             out.decision, out.reason = "invalidate", "missed"
             out.log = ("missed, price ran >1 ATR from FVG, no "
                        "chase — back to STATE 1")

@@ -601,7 +601,14 @@ def _chase_num(value) -> float | None:
         elif isinstance(value, Decimal):
             out = Decimal.__float__(value)
         elif isinstance(value, Fraction):
-            out = Fraction.__float__(value)
+            # geo7b: Fraction.__float__ reads the numerator/
+            # denominator PROPERTIES — a subclass stored 3800
+            # claiming numerator 3700 market-filled at the
+            # claim.  The stored _numerator/_denominator are
+            # the value; judge those.
+            out = float(Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator")))
         else:
             import numpy as np
 
@@ -615,6 +622,52 @@ def _chase_num(value) -> float | None:
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+
+def _chase_exact(value) -> Fraction | None:
+    """Exact stored rational for cap-boundary arithmetic
+    (geo7b): a Decimal/Fraction/longdouble a hair beyond
+    ==0.5xATR rounded onto the cap in float and market-
+    filled; the boundary is judged on the exact stored
+    value.  Honest dress measures the same, junk is None."""
+    if isinstance(value, (bool, str, bytes)):
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        if isinstance(value, Decimal):
+            sign, digits, exponent = Decimal.as_tuple(value)
+            if not isinstance(exponent, int):
+                return None  # NaN / inf dress
+            num = 0
+            for digit in digits:
+                num = num * 10 + digit
+            if sign:
+                num = -num
+            if exponent >= 0:
+                return Fraction(num * 10 ** exponent)
+            return Fraction(num, 10 ** (-exponent))
+        if isinstance(value, Fraction):
+            return Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator"))
+        import numpy as np
+
+        if isinstance(value, np.floating):
+            if isinstance(value, np.longdouble):
+                num, den = np.longdouble.as_integer_ratio(value)
+                return Fraction(int(num), int(den))
+            out = np.floating.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, np.integer) \
+                and not isinstance(value, np.bool_):
+            return Fraction(np.integer.__int__(value))
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
+    return None
 
 
 def _chase_direction(value) -> int | None:
@@ -643,12 +696,17 @@ def _stored_dict(value) -> dict | None:
     a dict subclass whose ``.get`` claims a sane zone/profile
     (or flips between the envelope check and the geometry
     read) is judged on what it actually holds; respelled
-    duplicate keys never override the exact stored key."""
+    duplicate keys never override the exact stored key.
+    geo7b: a respelled key whose __eq__/__hash__ CLAIM the
+    exact key overwrote it in the dict itself (zone bottom
+    3850 -> claimed 3600, market fill past a failed zone) —
+    only exact plain-str keys are stored evidence; a lying
+    key is dropped, never judged as the key it claims."""
     if not isinstance(value, dict):
         return None
     try:
         return {k: dict.__getitem__(value, k)
-                for k in dict.keys(value)}
+                for k in dict.keys(value) if type(k) is str}
     except Exception:  # noqa: BLE001 - corrupt container
         return None
 
@@ -689,6 +747,14 @@ def _atr_measurable(atr, price, entry_ref) -> float | None:
     if out is None or price_v is None or entry_v is None:
         return None
     anchor = max(price_v, entry_v)
+    atr_e, price_e, entry_e = (_chase_exact(atr),
+                               _chase_exact(price),
+                               _chase_exact(entry_ref))
+    if atr_e is not None and price_e is not None \
+            and entry_e is not None:
+        anchor_e = max(price_e, entry_e)
+        return out if anchor_e * Fraction(1, 100000) < atr_e \
+            <= anchor_e * Fraction(1, 2) else None
     return out if anchor * 1e-5 < out <= anchor * 0.5 else None
 
 
@@ -703,7 +769,16 @@ def _chase_capped(direction, price, entry_ref, atr) -> bool:
     price_v, entry_v = _chase_num(price), _chase_num(entry_ref)
     if dir_v is None or price_v is None or entry_v is None:
         return True
-    measurable = _atr_measurable(atr, price_v, entry_v)
+    measurable = _atr_measurable(atr, price, entry_ref)
+    price_e, entry_e, atr_e = (_chase_exact(price),
+                               _chase_exact(entry_ref),
+                               _chase_exact(atr))
+    if price_e is not None and entry_e is not None:
+        chase_e = dir_v * (price_e - entry_e)
+        if measurable is None or atr_e is None:
+            return chase_e > 0
+        cap = Fraction(_bounded_cap(_MARKET_CHASE_CAP_ATR, 0.50))
+        return chase_e > cap * atr_e
     if measurable is None:
         return dir_v * (price_v - entry_v) > 0
     return dir_v * (price_v - entry_v) \
@@ -787,6 +862,7 @@ def select_order_type(*, direction: int, price: float,
         return ("invalid", 0.0,
                 (f"degenerate selection inputs: direction "
                  f"{direction!r}, price {price!r}"))
+    price_exact_in = _chase_exact(price)
     direction, price = dir_v, price_v
     if intent_family is not None:
         intent_family = str.__str__(intent_family) \
@@ -807,7 +883,9 @@ def select_order_type(*, direction: int, price: float,
                 ("chase skip declaration corrupt: "
                  f"{chase_skip_atr!r} — bucket unmeasurable, "
                  "no order"))
+    skip_exact_in = _chase_exact(chase_skip_atr)
     chase_skip_atr = _skip
+    entry_exact_in = _chase_exact(entry_ref)
     entry_v = _chase_num(entry_ref)
     if entry_v is None:
         return ("invalid", 0.0,
@@ -831,6 +909,14 @@ def select_order_type(*, direction: int, price: float,
     atr_measurable = _atr_measurable(atr, price, entry_ref)
     tol = (_bounded_cap(_AT_LEVEL_ATR, 0.25) * atr_measurable
            if atr_measurable is not None else 0.0)
+    # Exact boundary values (geo7b): zone-failed / QM bucket /
+    # at-level comparisons judge the exact stored dress, so a
+    # hair beyond a boundary never rounds onto it in float.
+    price_e, entry_e, atr_e = (price_exact_in, entry_exact_in,
+                               _chase_exact(atr))
+    tol_e = (Fraction(_bounded_cap(_AT_LEVEL_ATR, 0.25)) * atr_e
+             if atr_measurable is not None and atr_e is not None
+             else Fraction(0))
     if zone is not None:
         # Stored-items snapshot (geo6b): a zone dict whose
         # .get claims a sane band over a stored failed band
@@ -844,11 +930,20 @@ def select_order_type(*, direction: int, price: float,
             return ("invalid", 0.0,
                     "corrupt zone — the zone-failed check cannot "
                     "run, no order selected blind")
-        if direction > 0 and price < bottom - tol:
+        bottom_e, top_e = (_chase_exact(zone_s.get("bottom")),
+                           _chase_exact(zone_s.get("top")))
+        zone_failed = (
+            direction > 0 and price_e is not None
+            and bottom_e is not None
+            and price_e < bottom_e - tol_e) or (
+            direction < 0 and price_e is not None
+            and top_e is not None
+            and price_e > top_e + tol_e)
+        if zone_failed and direction > 0:
             return ("invalid", 0.0,
                     f"zone failed: price {price:.2f} below POI "
                     f"bottom {bottom:.2f} (long)")
-        if direction < 0 and price > top + tol:
+        if zone_failed and direction < 0:
             return ("invalid", 0.0,
                     f"zone failed: price {price:.2f} above POI "
                     f"top {top:.2f} (short)")
@@ -866,6 +961,10 @@ def select_order_type(*, direction: int, price: float,
     if intent_family != "market" \
             and _finite_positive(chase_skip_atr):
         _chase = direction * (price - entry_ref)
+        _chase_e = (direction * (price_e - entry_e)
+                    if price_e is not None and entry_e is not None
+                    else None)
+        _skip_e = skip_exact_in
         if _chase > 0 and atr_measurable is None:
             # Declared skip bucket, unmeasurable ATR (geo4b):
             # cannot prove price is OUTSIDE the adverse-
@@ -876,21 +975,27 @@ def select_order_type(*, direction: int, price: float,
                      f"past entry {entry_ref:.2f} with degenerate "
                      "ATR — bucket cannot be ruled out, "
                      "no order"))
-        if atr_measurable is not None and 0.0 < _chase \
-                <= float(chase_skip_atr) * atr_measurable:
+        if atr_measurable is not None and _chase_e is not None \
+                and _skip_e is not None and atr_e is not None \
+                and 0 < _chase_e <= _skip_e * atr_e:
             return ("invalid", 0.0,
                     (f"chase skip: price {price:.2f} already "
                      f"{_chase:.2f} past entry {entry_ref:.2f} "
                      f"(0-{float(chase_skip_atr):.2f} ATR adverse-"
                      "selection bucket, qmchase measured) — no "
                      "order, never rest a limit into the return"))
-    if abs(float(price) - float(entry_ref)) <= tol:
+    _at_level = (price_e is not None and entry_e is not None
+                 and abs(price_e - entry_e) <= tol_e)
+    if _at_level:
         # At-or-better: market (a better fill than POI is not
         # chasing).  Past POI on the wrong side: the move already
         # left the zone — rest a LIMIT at the POI and wait for the
         # pullback; never pay worse than the marked level.
-        at_or_better = (direction > 0 and price <= entry_ref) or \
-            (direction < 0 and price >= entry_ref)
+        at_or_better = (
+            direction > 0 and price_e is not None
+            and entry_e is not None and price_e <= entry_e) or (
+            direction < 0 and price_e is not None
+            and entry_e is not None and price_e >= entry_e)
         if at_or_better:
             # Urgency / volume-profile dispatch: a thick level
             # (near POC / high-volume node) with moderate urgency
@@ -954,9 +1059,10 @@ def select_order_type(*, direction: int, price: float,
     _cap_note = ("chase unmeasurable: degenerate ATR"
                  if atr_measurable is None else ">0.50 ATR")
     if direction > 0:
-        if entry_ref < price - tol:
+        if entry_e is not None and price_e is not None \
+                and entry_e < price_e - tol_e:
             if intent_family == "market" and not _chase_capped(
-                    direction, price, entry_ref, atr):
+                    direction, price_e, entry_e, atr):
                 return ("market", float(price),
                         f"continuation: entry {entry_ref:.2f} behind "
                         f"price {price:.2f} — the break already ran; "
@@ -972,9 +1078,10 @@ def select_order_type(*, direction: int, price: float,
         return ("stop", float(entry_ref),
                 f"breakout: entry {entry_ref:.2f} above price "
                 f"{price:.2f} — stop beyond level")
-    if entry_ref > price + tol:
+    if entry_e is not None and price_e is not None \
+            and entry_e > price_e + tol_e:
         if intent_family == "market" and not _chase_capped(
-                direction, price, entry_ref, atr):
+                direction, price_e, entry_e, atr):
             return ("market", float(price),
                     f"continuation: entry {entry_ref:.2f} behind "
                     f"price {price:.2f} — the break already ran; "

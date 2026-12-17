@@ -95,7 +95,8 @@ def _canonical_kind(v) -> str:
         if unicodedata.category(c)
         not in ("Cf", "Cc", "Mn", "Me"))
     text = unicodedata.normalize("NFKC", text)
-    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    text = text.lower().translate(_CONFUSABLES)
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
 
 
 def _stored_seq(v, limit=10000):
@@ -303,8 +304,18 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
             return EntryType.LIMIT_AT_ZONE
         if setup_kind in aggressive_kinds:
             return EntryType.MARKET_ON_CONFIRM
-        if _canonical_kind(setup_kind) in (
-                patient_kinds | aggressive_kinds):
+        # Homoglyph / separator-free respellings of a known
+        # kind are that kind attempted (geo7c: "sr_flіp",
+        # "s r flip", "srflip" rested a limit through the
+        # strong-validation default); any non-ASCII kind
+        # fails closed to market.
+        canon = _canonical_kind(setup_kind)
+        compact = canon.replace("_", "")
+        known_compact = {k.replace("_", "")
+                         for k in patient_kinds | aggressive_kinds}
+        if canon in (patient_kinds | aggressive_kinds) \
+                or compact in known_compact \
+                or not setup_kind.isascii():
             return EntryType.MARKET_ON_CONFIRM
     # default: strong validation -> limit, weak -> market.  Only a
     # real, re-validated pass rests a limit: invalid/foreign/forged
@@ -313,8 +324,9 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
     # once (geo6c): subclass properties claiming a pass over a
     # stored failure are ignored.
     if isinstance(validation, CandleValidation):
-        fields = validation.__dict__ \
-            if isinstance(validation.__dict__, dict) else {}
+        fields = _real_fields(validation, CandleValidation)
+        if fields is None:
+            return EntryType.MARKET_ON_CONFIRM
         checked = CandleValidation(fields.get("valid"),
                                    fields.get("pattern"),
                                    fields.get("strength"))
@@ -402,6 +414,34 @@ def choose_entry_type(setup_kind: str, validation: CandleValidation) -> EntryTyp
 # sweep_reclaim / hh_hl, so the trigger enforces it.
 # ------------------------------------------------------------------
 
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ѕ": "s", "һ": "h",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ο": "o",
+    "ρ": "p", "τ": "t", "χ": "x"})
+
+
+def _real_fields(obj, base):
+    """Real instance fields or None (geo7c): a subclass
+    __dict__ property claimed a strong validation over a
+    stored failure and rested a limit."""
+    for cls in type(obj).__mro__:
+        if cls is base:
+            break
+        if "__dict__" in cls.__dict__ \
+                or "__getattribute__" in cls.__dict__:
+            return None
+    try:
+        fields = obj.__dict__
+    except Exception:  # noqa: BLE001
+        return None
+    if type(fields) is dict:
+        return fields
+    if isinstance(fields, dict):
+        return dict(dict.items(fields))
+    return None
+
+
 #: Canonical shape order: listing order for ``shapes`` and the
 #: tie-break when several shapes confirm on the same bar.
 SHAPE_PRIORITY = (
@@ -415,6 +455,7 @@ SHAPE_PRIORITY = (
     "displacement", "volume_spike",
     "sweep_reclaim", "fvg_reaction",
 )
+_SHAPE_PRIORITY = tuple(SHAPE_PRIORITY)  # frozen (geo7c)
 #: Break-bar body >= 1.0x ATR counts as displacement — the QM rule
 #: (playbooks/qm_m5 DISPLACEMENT_BODY_ATR), mirrored here so this
 #: module does not import the playbook package.
@@ -460,13 +501,13 @@ class POIConfirmation:
         if stored_shapes is not None:
             for shape in stored_shapes:
                 if type(shape) is str \
-                        and shape in SHAPE_PRIORITY \
+                        and shape in _SHAPE_PRIORITY \
                         and shape not in seen:
                     seen.append(shape)
         stored_idx = {}
         if isinstance(self.bar_indices, dict):
             for k, v in dict.items(self.bar_indices):
-                if type(k) is str and k in SHAPE_PRIORITY and (
+                if type(k) is str and k in _SHAPE_PRIORITY and (
                         type(v) in (int, str)
                         or (type(v) is float
                             and math.isfinite(v))
@@ -475,7 +516,7 @@ class POIConfirmation:
                     stored_idx[k] = v
         if self.confirmed is True \
                 and type(self.shape) is str \
-                and self.shape in SHAPE_PRIORITY \
+                and self.shape in _SHAPE_PRIORITY \
                 and self.bar_index is not None \
                 and stored_shapes == []:
             # Bare construction (shape + label, no shapes list)
@@ -484,7 +525,7 @@ class POIConfirmation:
             stored_idx.setdefault(self.shape, self.bar_index)
         if self.confirmed is not True \
                 or type(self.shape) is not str \
-                or self.shape not in SHAPE_PRIORITY \
+                or self.shape not in _SHAPE_PRIORITY \
                 or self.shape not in seen \
                 or self.bar_index is None:
             self.confirmed = False
@@ -683,6 +724,23 @@ def _finite(*vals: float) -> bool:
     return all(np.isfinite(v) for v in vals)
 
 
+def _sound_label(labels, pos):
+    """Bar label or the position (geo7c: unhashable /
+    mixed-type / NaN labels crashed the live trigger in
+    set/min comparisons)."""
+    try:
+        lab = labels[pos]
+    except Exception:  # noqa: BLE001
+        return pos
+    if type(lab) in (int, str):
+        return lab
+    if type(lab) is float and math.isfinite(lab):
+        return lab
+    if type(lab).__name__ in ("Timestamp", "datetime", "date"):
+        return lab
+    return pos
+
+
 def _candle_hits(o, h, l, c, labels, direction: int,
                  poi_bottom: float, poi_top: float) -> dict:
     """Single / 2-3 bar candle shapes on the frame arrays.
@@ -694,7 +752,7 @@ def _candle_hits(o, h, l, c, labels, direction: int,
 
     def _record(shape: str, pos: int) -> None:
         if shape not in hits:
-            hits[shape] = labels[pos]
+            hits[shape] = (pos, _sound_label(labels, pos))
 
     m = len(o)
     for pos in range(m):
@@ -751,7 +809,7 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
 
     def _record(shape: str, pos: int) -> None:
         if shape not in hits:
-            hits[shape] = labels[pos]
+            hits[shape] = (pos, _sound_label(labels, pos))
 
     n = len(o)
     frame_set = set(frame_positions)
@@ -884,7 +942,8 @@ def _lookback_hits(o, h, l, c, v, labels, frame_positions,
             if len(prior) < VOLUME_MIN_PRIOR:
                 continue
             mean = float(prior.mean())
-            if mean > 0 and v[j] >= VOLUME_SPIKE_MULT * mean:
+            if math.isfinite(mean) and mean > 1e-9 \
+                    and v[j] >= VOLUME_SPIKE_MULT * mean:
                 _record("volume_spike", j)
 
     # --- sweep of the POI edge + reclaim --------------------------
@@ -941,9 +1000,6 @@ def _extract_arrays(df):
     """(open, high, low, close, volume|None, labels) or None."""
     try:
         cols = df.columns
-        if not all(col in cols
-                   for col in ("open", "high", "low", "close")):
-            return None
         # Numeric-string / bool columns coerce silently through
         # to_numpy(dtype=float) — a corrupt shape, not producer
         # bars (risk5b).  Only real int/float dtypes are bars.
@@ -952,10 +1008,24 @@ def _extract_arrays(df):
         # volume takes the same dtype gate (string volume
         # minted volume_spike), and arrays are copies so later
         # frame mutation cannot rewrite bars mid-scan.
+        # Respelled column is that column; duplicate
+        # canonical columns are ambiguous (geo7c).
+        actual: dict = {}
+        for col in list(cols):
+            if isinstance(col, str):
+                canon = _canonical_kind(col)
+                if canon in ("open", "high", "low", "close",
+                             "volume"):
+                    if canon in actual:
+                        return None
+                    actual[canon] = col
+        if not all(col in actual
+                   for col in ("open", "high", "low", "close")):
+            return None
         series = {}
         for col in ("open", "high", "low", "close", "volume"):
-            if col in cols:
-                series[col] = df[col]
+            if col in actual:
+                series[col] = df[actual[col]]
         if any(getattr(series[col].dtype, "kind", "") not in "fiu"
                for col in ("open", "high", "low", "close")):
             return None
@@ -1003,6 +1073,12 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     if poi_bottom > poi_top:
         raise ValueError(
             f"inverted POI band: bottom {poi_bottom} > top {poi_top}")
+    if poi_top - poi_bottom <= max(1e-9, poi_bottom * 1e-6):
+        # Zero/epsilon-width band is not a zone (geo7c: a
+        # point band confirmed a rejection).
+        return POIConfirmation(False, "none", None,
+                               "degenerate POI band",
+                               shapes=[], bar_indices={})
     try:
         frame_len = len(frame) if frame is not None else 0
     except Exception:  # noqa: BLE001 - hostile frame
@@ -1030,18 +1106,22 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
     # confirmed from outside the window (geo6c).  With
     # duplicates, lookback shapes abstain unless context IS
     # the frame (same extracted arrays, positions exact).
+    def _unique_labels(vals):
+        try:
+            return len(set(vals)) == len(vals)
+        except Exception:  # noqa: BLE001 — unhashable labels
+            return False
     if ctx_arrays is f_arrays:
         frame_positions = list(range(len(clabels)))
-    elif len(set(labels)) == len(labels) \
-            and len(set(clabels)) == len(clabels):
+    elif _unique_labels(labels) and _unique_labels(clabels):
         frame_labels = set(labels)
         frame_positions = [p for p, lab in enumerate(clabels)
                            if lab in frame_labels]
     else:
         frame_positions = []
     if not frame_positions and ctx_arrays is not f_arrays \
-            and len(set(labels)) == len(labels) \
-            and len(set(clabels)) == len(clabels) \
+            and _unique_labels(labels) \
+            and _unique_labels(clabels) \
             and len(labels) and len(clabels):
         # Fall back to time-range overlap when labels do not align.
         # Incomparable label types are corrupt data, not a crash
@@ -1059,11 +1139,15 @@ def confirm_at_poi(frame, direction: int, poi_bottom: float,
         return POIConfirmation(False, "none", None,
                                "no confirming candle at POI",
                                shapes=[], bar_indices={})
-    prio = {s: i for i, s in enumerate(SHAPE_PRIORITY)}
-    best_shape, best_label = min(
-        hits.items(), key=lambda kv: (kv[1], prio.get(kv[0], 99)))
+    prio = {s: i for i, s in enumerate(_SHAPE_PRIORITY)}
+    # Earliest confirming POSITION wins (geo7c: comparing
+    # mixed-type labels crashed); labels are journal data.
+    best_shape, (_pos, best_label) = min(
+        hits.items(),
+        key=lambda kv: (kv[1][0], prio.get(kv[0], 99)))
     shapes = sorted(hits, key=lambda s: prio.get(s, 99))
     return POIConfirmation(
         True, best_shape, best_label,
         f"confirmed via {', '.join(shapes)}",
-        shapes=shapes, bar_indices=dict(hits))
+        shapes=shapes,
+        bar_indices={k: v[1] for k, v in hits.items()})

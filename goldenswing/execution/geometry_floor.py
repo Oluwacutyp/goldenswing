@@ -71,9 +71,11 @@ the invalidation floor.
 """
 from __future__ import annotations
 
+import array
 import itertools
 import math
 import numbers
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -135,21 +137,28 @@ class GeometryAssessment:
             raise TypeError(
                 "GeometryAssessment is exact-type: a subclass "
                 "verdict is not a floor reading")
+        # dict.get/__setitem__, never stored.get (geo7): a
+        # lying dict subclass installed as __dict__
+        # claims a pass its stored content denies.
         stored = object.__getattribute__(self, "__dict__")
         for name in ("inv_distance", "tgt_distance",
                      "range_distance", "atr", "inv_x", "tgt_x",
                      "range_x"):
-            stored[name] = _finite(stored.get(name))
-        detail = stored.get("detail")
-        stored["detail"] = str.__str__(detail)[:500] \
-            if isinstance(detail, str) else ""
-        if stored.get("refused") is not True \
+            dict.__setitem__(stored, name,
+                             _finite(dict.get(stored, name)))
+        detail = dict.get(stored, "detail")
+        dict.__setitem__(
+            stored, "detail",
+            str.__str__(detail)[:500]
+            if isinstance(detail, str) else "")
+        if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
-            stored["refused"] = True
-            if not stored["detail"]:
-                stored["detail"] = (
-                    "geometry floor: inconsistent/forged "
-                    "assessment — fail closed, no order")
+            dict.__setitem__(stored, "refused", True)
+            if not dict.get(stored, "detail"):
+                dict.__setitem__(stored, "detail",
+                                 "geometry floor: inconsistent/"
+                                 "forged assessment — fail "
+                                 "closed, no order")
 
     def __getattribute__(self, name):
         # Verdict reads as stored + consistent (geo6):
@@ -161,13 +170,13 @@ class GeometryAssessment:
                     "range_x", "detail"):
             stored = object.__getattribute__(self, "__dict__")
             if name == "refused":
-                return stored.get("refused") is not False \
+                return dict.get(stored, "refused") is not False \
                     or not _pass_consistent(stored)
             if name == "detail":
-                detail = stored.get("detail")
+                detail = dict.get(stored, "detail")
                 return str.__str__(detail)[:500] \
                     if isinstance(detail, str) else ""
-            return _finite(stored.get(name))
+            return _finite(dict.get(stored, name))
         return object.__getattribute__(self, name)
 
     @property
@@ -181,14 +190,14 @@ def _pass_consistent(stored: dict) -> bool:
     the DISTANCES themselves must clear the floors — a true
     invalidation leg below 0.30x ATR with a claimed inv_x
     inside the old 1e-6 window is a refusal."""
-    atr = _finite(stored.get("atr"))
-    inv_d = _finite(stored.get("inv_distance"))
-    inv_x = _finite(stored.get("inv_x"))
-    tgt_d = _finite(stored.get("tgt_distance"))
-    tgt_x = _finite(stored.get("tgt_x"))
-    rng_d = _finite(stored.get("range_distance"))
-    rng_x = _finite(stored.get("range_x"))
-    if stored.get("refused") is not False or atr is None \
+    atr = _finite(dict.get(stored, "atr"))
+    inv_d = _finite(dict.get(stored, "inv_distance"))
+    inv_x = _finite(dict.get(stored, "inv_x"))
+    tgt_d = _finite(dict.get(stored, "tgt_distance"))
+    tgt_x = _finite(dict.get(stored, "tgt_x"))
+    rng_d = _finite(dict.get(stored, "range_distance"))
+    rng_x = _finite(dict.get(stored, "range_x"))
+    if dict.get(stored, "refused") is not False or atr is None \
             or not _PASS_MIN < atr <= _PRICE_MAX \
             or inv_d is None or inv_x is None \
             or inv_x < MIN_INVALIDATION_ATR \
@@ -276,6 +285,28 @@ def _direction(value) -> int:
     return 0
 
 
+def _stored_iter(values):
+    """Iterator over a stored container's own items, read
+    through the base class — or None when ``values`` is not a
+    stored container (geo7: deque/array/ndarray subclasses
+    judged on stored items, never a lying ``__iter__``; a
+    masked array reads through the masked base)."""
+    for kind in (list, tuple, frozenset, set, deque,
+                 array.array):
+        if isinstance(values, kind):
+            return kind.__iter__(values)
+    masked = None
+    for base in type(values).__mro__:
+        if base.__module__.startswith("numpy.ma") \
+                and base.__name__ == "MaskedArray":
+            masked = base
+            break
+        if base.__module__ == "numpy" \
+                and base.__name__ == "ndarray":
+            return (masked or base).__iter__(values)
+    return None
+
+
 def _nearest_target(targets, entry: float, direction: int):
     """(nearest target ahead, declared state) — the floor measures
     the NEAREST declared target in the trade direction, never
@@ -289,23 +320,19 @@ def _nearest_target(targets, entry: float, direction: int):
     read as "no target" and skip the check)."""
     if targets is None:
         return None, "none"
-    if isinstance(targets, (str, bytes, dict)):
+    # Bytes-like containers iterate byte values, not prices
+    # (geo7); a string iterates characters, a dict labels.
+    if isinstance(targets, (str, bytes, bytearray, dict,
+                               memoryview)):
         return None, "corrupt"
     try:
         # Cap consumption: read at most cap+1 — an unbounded
         # iterable must not drain to prove it is over.  A
-        # list/tuple/set subclass is read through the base
-        # iterator (geo6): stored targets, never a lying
+        # stored-container subclass is read through the base
+        # iterator (geo6/7): stored targets, never a lying
         # ``__iter__`` claiming a far rung.
-        if isinstance(targets, list):
-            it = list.__iter__(targets)
-        elif isinstance(targets, tuple):
-            it = tuple.__iter__(targets)
-        elif isinstance(targets, frozenset):
-            it = frozenset.__iter__(targets)
-        elif isinstance(targets, set):
-            it = set.__iter__(targets)
-        else:
+        it = _stored_iter(targets)
+        if it is None:
             it = iter(targets)
         seq = list(itertools.islice(it, _MAX_TARGETS + 1))
     except TypeError:
@@ -515,14 +542,14 @@ def _revalidated(geo) -> GeometryAssessment:
     try:
         stored = object.__getattribute__(geo, "__dict__")
         return GeometryAssessment(
-            refused=stored.get("refused"),
-            inv_distance=stored.get("inv_distance"),
-            tgt_distance=stored.get("tgt_distance"),
-            range_distance=stored.get("range_distance"),
-            atr=stored.get("atr"),
-            inv_x=stored.get("inv_x"), tgt_x=stored.get("tgt_x"),
-            range_x=stored.get("range_x"),
-            detail=stored.get("detail", ""))
+            refused=dict.get(stored, "refused"),
+            inv_distance=dict.get(stored, "inv_distance"),
+            tgt_distance=dict.get(stored, "tgt_distance"),
+            range_distance=dict.get(stored, "range_distance"),
+            atr=dict.get(stored, "atr"),
+            inv_x=dict.get(stored, "inv_x"), tgt_x=dict.get(stored, "tgt_x"),
+            range_x=dict.get(stored, "range_x"),
+            detail=dict.get(stored, "detail", ""))
     except Exception:  # noqa: BLE001 - hostile attribute
         return GeometryAssessment(
             refused=True,

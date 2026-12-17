@@ -244,21 +244,17 @@ def _sub_setup(frame, m15_fvg: dict, direction: int,
     if top is None or bottom is None or top < bottom:
         return None
     try:
-        n = len(frame)
+        n = pd.DataFrame.__len__(frame) \
+            if isinstance(frame, pd.DataFrame) else 0
         if n < 2 * SWING_N + 5:
             return None
         # Snapshot arrays read once (geo6b): masked/lying
         # sub-TF frames fall back to the M15 limit, never
         # crash or shift bars mid-search.
-        arrays = {}
-        for col in ("high", "low", "close"):
-            series = frame[col]
-            if getattr(series.dtype, "kind", "") not in "fiu" \
-                    or len(series) != n:
-                return None
-            arrays[col] = np.array(
-                series.to_numpy(dtype=float), dtype=float,
-                copy=True)
+        stored = _stored_frame(frame, ("high", "low", "close"))
+        if stored is None:
+            return None
+        _index, arrays = stored
         h, l, c = arrays["high"], arrays["low"], arrays["close"]
         if not all(np.all(np.isfinite(a)) and np.all(a > 0)
                    for a in (h, l, c)):
@@ -362,12 +358,125 @@ def _strict_num(x) -> float | None:
         elif isinstance(x, Decimal):
             v = Decimal.__float__(x)
         elif isinstance(x, Fraction):
-            v = Fraction.__float__(x)
+            v = float(Fraction(
+                object.__getattribute__(x, "_numerator"),
+                object.__getattribute__(x, "_denominator")))
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return v if math.isfinite(v) else None
+
+def _exact_frac(value) -> Fraction | None:
+    """Exact stored rational (geo7b): Decimal/Fraction/
+    longdouble a hair beyond a chase boundary rounded onto
+    it in float; boundaries judge the exact stored value.
+    Fraction numerator/denominator PROPERTIES are claims —
+    the stored _numerator/_denominator are the value."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        if isinstance(value, np.floating):
+            if isinstance(value, np.longdouble):
+                num, den = np.longdouble.as_integer_ratio(value)
+                return Fraction(int(num), int(den))
+            out = np.floating.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, np.integer):
+            return Fraction(np.integer.__int__(value))
+        if isinstance(value, Decimal):
+            sign, digits, exponent = Decimal.as_tuple(value)
+            if not isinstance(exponent, int):
+                return None
+            num = 0
+            for digit in digits:
+                num = num * 10 + digit
+            if sign:
+                num = -num
+            if exponent >= 0:
+                return Fraction(num * 10 ** exponent)
+            return Fraction(num, 10 ** (-exponent))
+        if isinstance(value, Fraction):
+            return Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator"))
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
+    return None
+
+
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03b5": "e", "\u03bf": "o", "\u03c1": "p",
+    "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03bc": "u",
+})
+
+
+def _fold_vocab(value) -> str:
+    """Vocabulary from stored text (geo7b): NFKC + confusable
+    homoglyphs + combining/format marks + punctuation all
+    fold to the word they spell — "missed\u0301", Cyrillic-
+    e "missed" and "missed!" bind as missed, never proceed
+    as an unknown verdict."""
+    if not isinstance(value, str):
+        return ""
+    folded = unicodedata.normalize("NFKC", str.__str__(value))
+    folded = folded.translate(_CONFUSABLES)
+    folded = unicodedata.normalize("NFD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
+    folded = unicodedata.normalize("NFC", folded).lower()
+    out = "".join(ch if ch.isalnum() else "_" for ch in folded)
+    return "_".join(part for part in out.split("_") if part)
+
+
+def _stored_frame(frame, cols=("open", "high", "low", "close")):
+    """(index, arrays) from the frame's STORED data (geo7b):
+    a DataFrame subclass whose __getitem__/columns/__len__
+    claim shifted bars (always lying, not just flipping)
+    is judged on what it stores via base-class reads;
+    lying column names fabricate no OHLC.  None = corrupt."""
+    if not isinstance(frame, pd.DataFrame):
+        return None
+    try:
+        n = pd.DataFrame.__len__(frame)
+        stored_cols = pd.DataFrame.__dict__["columns"].__get__(
+            frame, pd.DataFrame)
+        col_names = [c for c in pd.Index.to_list(stored_cols)
+                     if type(c) is str]
+        if not all(col in col_names for col in cols):
+            return None
+        stored_index = pd.DataFrame.__dict__["index"].__get__(
+            frame, pd.DataFrame)
+        index = pd.Index.to_list(stored_index)
+        if len(index) != n:
+            return None
+        arrays = {}
+        for col in cols:
+            series = pd.DataFrame.__getitem__(frame, col)
+            if not isinstance(series, pd.Series):
+                return None
+            dtype = pd.Series.__dict__["dtype"].fget(series)
+            if getattr(dtype, "kind", "") not in "fiu" \
+                    or pd.Series.__len__(series) != n:
+                return None
+            arrays[col] = np.array(
+                pd.Series.to_numpy(series, dtype=float),
+                dtype=float, copy=True)
+        return index, arrays
+    except Exception:  # noqa: BLE001 - corrupt frame shape
+        return None
 
 
 def _exact_direction(value) -> int | None:
@@ -390,12 +499,7 @@ def _canonical_decision(value) -> str:
     respellings (zero-width/fullwidth/case/padding), bind as
     the decision they store — never a market plan minted
     from a do-not-chase verdict."""
-    if not isinstance(value, str):
-        return ""
-    folded = unicodedata.normalize("NFKC", str.__str__(value))
-    folded = "".join(ch for ch in folded
-                     if unicodedata.category(ch) != "Cf")
-    return folded.strip().lower()
+    return _fold_vocab(value)
 
 
 def _stored_dict(value) -> dict | None:
@@ -403,8 +507,11 @@ def _stored_dict(value) -> dict | None:
     if not isinstance(value, dict):
         return None
     try:
+        # geo7b: only exact plain-str keys are evidence — a
+        # respelled key whose __eq__/__hash__ claim the exact
+        # key overwrote it in the dict itself.
         return {k: dict.__getitem__(value, k)
-                for k in dict.keys(value)}
+                for k in dict.keys(value) if type(k) is str}
     except Exception:  # noqa: BLE001 - corrupt container
         return None
 
@@ -417,6 +524,8 @@ def _stored_items(value) -> list | None:
         return list(list.__iter__(value))
     if isinstance(value, tuple):
         return list(tuple.__iter__(value))
+    if isinstance(value, (set, frozenset)):
+        return list(set.__iter__(value))
     return None
 
 
@@ -471,6 +580,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     tier); tiering never gates.
     """
     plan = EntryPlan()
+    atr_e = _exact_frac(atr)
     atr_v = _strict_num(atr)
     dir_v = _exact_direction(direction)
     if dir_v is None:
@@ -478,7 +588,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                            "STATE 5: direction is not +/-1 — no entry")
     direction = dir_v
     try:
-        n_bars = len(frame_m15) if frame_m15 is not None else 0
+        n_bars = pd.DataFrame.__len__(frame_m15) \
+            if isinstance(frame_m15, pd.DataFrame) else 0
     except Exception:  # noqa: BLE001 - hostile frame shape
         n_bars = 0
     if frame_m15 is None or n_bars == 0 \
@@ -522,6 +633,17 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     conf_kind = str.__str__(conf_kind_raw) \
         if isinstance(conf_kind_raw, str) else "none"
     flags_items = _stored_items(flags_raw)
+    if flags_items is None and flags_raw is not None:
+        # geo7b: generator/other iterable flags — consume
+        # bounded; a container dying mid-iteration sizes
+        # DOWN (complex), never up at full size.
+        try:
+            import itertools
+
+            flags_items = list(itertools.islice(
+                iter(flags_raw), 10000))
+        except Exception:  # noqa: BLE001 - dying container
+            flags_items = ["complex_pullback"]
     complex_pullback = flags_items is not None and any(
         isinstance(f, str)
         and str.__str__(f) == "complex_pullback"
@@ -541,10 +663,25 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         plan.invalid_reason = "no FVG for entry"
         plan.log = "STATE 5: no FVG — no entry"
         return plan
-    try:
-        last_close = _strict_num(frame_m15["close"].iloc[-1])
-    except Exception:  # noqa: BLE001 - corrupt frame shape
+    # Stored bars only (geo7b): fabricated column reads
+    # claiming a near close over a stored runaway close
+    # minted a market plan at the claim.
+    stored_frame = _stored_frame(frame_m15)
+    if stored_frame is None:
         last_close = None
+    else:
+        _idx, _arrays = stored_frame
+        _closes = _arrays["close"]
+        last_close = (_strict_num(float(_closes[-1]))
+                      if len(_closes) and all(
+                          np.all(np.isfinite(a))
+                          and np.all(a > 0)
+                          for a in _arrays.values())
+                      and np.all(_arrays["high"] >= np.maximum(
+                          _arrays["open"], _arrays["close"]))
+                      and np.all(_arrays["low"] <= np.minimum(
+                          _arrays["open"], _arrays["close"]))
+                      else None)
     if last_close is None or last_close <= 0:
         return _invalidate(plan, "corrupt last close",
                            "STATE 5: last close unreadable — no entry")
@@ -572,6 +709,8 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
             return _invalidate(plan, "corrupt FVG geometry",
                                "STATE 5: FVG top/bottom unreadable "
                                "or inverted — no entry")
+        fvg_top_e = _exact_frac(fvg.get("top", last_close))
+        fvg_bottom_e = _exact_frac(fvg.get("bottom", last_close))
         fvg_ce = _strict_num(
             fvg.get("ce", (fvg_top + fvg_bottom) / 2.0))
         if fvg_ce is None or not fvg_bottom <= fvg_ce <= fvg_top:
@@ -580,6 +719,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                                "— no entry")
     else:
         fvg_top = fvg_bottom = fvg_ce = last_close
+        fvg_top_e = fvg_bottom_e = Fraction(last_close)
     bars_since_v = _strict_num(bars_since_raw)
     if bars_since_v is None or bars_since_v != int(bars_since_v) \
             or bars_since_v < 0:
@@ -627,8 +767,20 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                 and conf_decision == "wait_retracement"):
             dist_edge = min(abs(last_close - fvg_top),
                             abs(last_close - fvg_bottom)) / atr
-            if dist_edge <= _cap_ceiling(
-                    MARKET_EDGE_MAX_ATR, 0.25):
+            # Exact boundary (geo7b): dress FVG/ATR a hair
+            # beyond 0.25 ATR must not round onto market.
+            close_e = Fraction(last_close)
+            dist_edge_e = (
+                min(abs(close_e - fvg_top_e),
+                    abs(close_e - fvg_bottom_e)) / atr_e
+                if fvg_top_e is not None
+                and fvg_bottom_e is not None
+                and atr_e is not None and atr_e > 0 else None)
+            if (dist_edge_e is not None and dist_edge_e
+                    <= Fraction(_cap_ceiling(
+                        MARKET_EDGE_MAX_ATR, 0.25))) or (
+                    dist_edge_e is None and dist_edge
+                    <= _cap_ceiling(MARKET_EDGE_MAX_ATR, 0.25)):
                 # Leaving? last close farther from the FVG than
                 # the CHoCH-bar close was.
                 plan.entry_type = "market"
@@ -646,8 +798,22 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         dist_fvg = 0.0 if fvg_bottom <= last_close <= fvg_top else \
             min(abs(last_close - fvg_top),
                 abs(last_close - fvg_bottom)) / atr
+        close_e = Fraction(last_close)
+        dist_fvg_e = (
+            Fraction(0) if fvg_bottom_e is not None
+            and fvg_top_e is not None
+            and fvg_bottom_e <= close_e <= fvg_top_e
+            else min(abs(close_e - fvg_top_e),
+                     abs(close_e - fvg_bottom_e)) / atr_e
+            if fvg_top_e is not None
+            and fvg_bottom_e is not None
+            and atr_e is not None and atr_e > 0 else None)
         if (not retraced and plan.entry_type == "market"
-                and dist_fvg > _cap_ceiling(NO_CHASE_ATR, 1.0)):
+                and ((dist_fvg_e is not None and dist_fvg_e
+                      > Fraction(_cap_ceiling(
+                          NO_CHASE_ATR, 1.0)))
+                     or (dist_fvg_e is None and dist_fvg
+                         > _cap_ceiling(NO_CHASE_ATR, 1.0)))):
             plan.valid = False
             plan.entry_type = "none"
             plan.invalid_reason = "missed, price ran >1 ATR, no chase"
@@ -745,7 +911,12 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         try:
             opp_items = list(opposite_levels)[:10000]
         except Exception:  # noqa: BLE001 - corrupt container
-            opp_items = []
+            # geo7b: a container dying mid-iteration after
+            # yielding a near level discarded it and minted
+            # R:R from farther geometry — fail closed.
+            return _invalidate(
+                plan, "corrupt opposite levels container",
+                "STATE 5: opposite levels unreadable — no entry")
     for lv in (opp_items or []):
         lv_v = _strict_num(lv)
         if lv_v is None or lv_v <= 0:
@@ -795,8 +966,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
         zone_level_raw = getattr(zone, "level", 0.0)
     else:
         tier_raw, zone_tf_raw, zone_level_raw = "MAJOR", "?", 0.0
-    tier = str.__str__(tier_raw) \
-        if isinstance(tier_raw, str) else "MAJOR"
+    tier = _fold_vocab(tier_raw).upper() or "MAJOR"
     if tier == "MINOR":
         mult *= _cap_ceiling(MINOR_SIZE_MULT, 0.5)
         plan.flags.append("minor_half_size")
@@ -806,8 +976,7 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
     if late_confirm is True:
         mult *= _cap_ceiling(LATE_CONFIRM_SIZE_MULT, 0.5)
         plan.flags.append("late_confirm_half_size")
-    risk_tier_s = str.__str__(risk_tier) \
-        if isinstance(risk_tier, str) else None
+    risk_tier_s = _fold_vocab(risk_tier).upper() or None
     if risk_tier_s in TIER_SPECS:
         tier_mult = _strict_num(
             TIER_SPECS[risk_tier_s]["size_mult"])

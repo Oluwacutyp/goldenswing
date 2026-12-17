@@ -61,6 +61,8 @@ _CONFUSABLES = str.maketrans({
     "у": "y", "х": "x", "і": "i", "ѕ": "s", "һ": "h",
     "α": "a", "ε": "e", "ι": "i", "κ": "k", "ο": "o",
     "ρ": "p", "τ": "t", "χ": "x",
+    "ʟ": "l", "օ": "o", "ս": "s", "ɑ": "a", "ɪ": "i",
+    "ꮪ": "s", "ꮮ": "l",
 })
 
 
@@ -154,7 +156,16 @@ def normalize_exit_reason(reason: str) -> str:
         return "unknown"
     if r in EXIT_REASONS:
         return r
-    return _ALIASES.get(r, r)
+    if r in _ALIASES:
+        return _ALIASES[r]
+    # Composite of known reasons ("sl/tp1", "sl sl") is
+    # ambiguous, never a fresh journal vocabulary word.
+    parts = r.split("_")
+    known = set(EXIT_REASONS) | set(_ALIASES)
+    if len(parts) > 1 and sum(
+            part in known for part in parts) >= 2:
+        return "unknown"
+    return r
 
 
 def partial_r(*, entry_price: float, stop: float, direction: int,
@@ -178,7 +189,12 @@ def partial_r(*, entry_price: float, stop: float, direction: int,
     risk = (entry_price - stop) * direction
     if risk <= max(1e-9, abs(entry_price) * 1e-6):
         return 0.0
-    return (exit_price - entry_price) * direction / risk
+    out = (exit_price - entry_price) * direction / risk
+    # Absurd R is corrupt geometry, not expectancy (geo7c:
+    # risk a hair above the epsilon floor minted 1.57M R;
+    # realized_r already refuses |R| beyond 1e6).
+    return out if math.isfinite(out) and abs(out) <= 1e6 \
+        else 0.0
 
 
 def realized_r(partials, final_r: float) -> float:
@@ -255,6 +271,27 @@ def build_journal_entry(state_payload: dict, *, reason: str,
     # values, "false" journaled late_confirm=True, string
     # numbers rode through, and partials/narrative aliased
     # the caller's containers for later mutation.
+    # Snapshot exit scalars/partials BEFORE payload()
+    # (geo7c reentrancy: payload() appended a forged
+    # partial to the caller's list and it journaled).
+    reason_snap = normalize_exit_reason(reason)
+    realized_snap = _num(realized)
+    if realized_snap is not None and abs(realized_snap) > 1e6:
+        realized_snap = None  # absurd R never journals
+    pnl_snap = _num(pnl_dollars) \
+        if pnl_dollars is not None else None
+    if pnl_snap is not None and abs(pnl_snap) > 1e12:
+        pnl_snap = None
+    exit_snap = _num(exit_price) \
+        if exit_price is not None else None
+    if exit_snap is not None \
+            and not 1e-4 <= exit_snap <= 1e7:
+        exit_snap = None
+    partials_snap = []
+    for part in (_stored_seq(partials)
+                 if partials is not None else []) or []:
+        if isinstance(part, dict):
+            partials_snap.append(dict(_stored_items(part)))
     if hasattr(state_payload, "payload"):
         raw_payload = state_payload.payload()
     else:
@@ -273,7 +310,9 @@ def build_journal_entry(state_payload: dict, *, reason: str,
             from ..finite import _clean_str
             return _clean_str(str.__str__(v)[:500])
         if isinstance(v, (int, float)) or type(v) is Fraction:
-            return _num(v)
+            out = _num(v)
+            return out if out is not None \
+                and abs(out) <= 1e12 else None
         if isinstance(v, dict):
             return {str.__str__(k): _clean_value(val, depth + 1)
                     for k, val in _stored_items(v, 64)
@@ -298,11 +337,8 @@ def build_journal_entry(state_payload: dict, *, reason: str,
         return payload.get(name) is True
 
     clean_partials = []
-    stored_partials = _stored_seq(partials) \
-        if partials is not None else []
-    for part in stored_partials or []:
-        if isinstance(part, dict):
-            fields = dict(_stored_items(part))
+    for fields in partials_snap:
+        if True:
             frac, r = _num(fields.get("fraction")), \
                 _num(fields.get("r"))
             if frac is not None and r is not None \
@@ -312,19 +348,44 @@ def build_journal_entry(state_payload: dict, *, reason: str,
     narrative = _stored_seq(payload.get("narrative")) or []
     atr_ratio = _num(payload["atr_ratio"]) \
         if "atr_ratio" in payload else 0.0
+    if atr_ratio is not None \
+            and not 0.0 <= atr_ratio <= 1e6:
+        atr_ratio = None
     direction = _direction(payload.get("direction"))
+    # Incoherent entry geometry never journals a claimed
+    # win (geo7c: stop/target on the wrong side of entry
+    # with realized +2.5R).
+    entry_section = _section("entry")
+    if direction is not None and isinstance(
+            entry_section, dict):
+        def _field(*names):
+            for name in names:
+                v = entry_section.get(name)
+                if isinstance(v, (int, float)):
+                    return v
+            return None
+        entry_px = _field("price", "entry_price", "entry")
+        stop_px = _field("stop", "stop_loss", "sl",
+                         "invalidation")
+        target_px = _field("target", "tp", "tp1",
+                           "take_profit")
+        if entry_px is not None and (
+                (stop_px is not None
+                 and (entry_px - stop_px) * direction <= 0)
+                or (target_px is not None
+                    and (target_px - entry_px)
+                    * direction <= 0)):
+            realized_snap = None
     return sanitize_finite({
         "kind": "narrative_exit",
-        "exit_reason": normalize_exit_reason(reason),
-        "realized_r": _num(realized),
-        "pnl_dollars": _num(pnl_dollars)
-        if pnl_dollars is not None else None,
-        "exit_price": _num(exit_price)
-        if exit_price is not None else None,
+        "exit_reason": reason_snap,
+        "realized_r": realized_snap,
+        "pnl_dollars": pnl_snap,
+        "exit_price": exit_snap,
         "partials": clean_partials,
         "direction": direction if direction is not None else 0,
         "regime": _text("regime", "unknown"),
-        "entry": _section("entry"),
+        "entry": entry_section,
         "zone": _section("zone"),
         "sweep": _section("sweep"),
         "displacement": _section("displacement"),

@@ -32,10 +32,12 @@ finding 2.2).
 from __future__ import annotations
 
 import math
+import unicodedata
 from decimal import Decimal
 from fractions import Fraction
 
 import numpy as np
+import pandas as pd
 
 from ..reader.session_timeframes import session_of
 from .hierarchy import TF_MINUTES
@@ -79,12 +81,96 @@ def _strict_num(value) -> float | None:
         elif isinstance(value, Decimal):
             out = Decimal.__float__(value)
         elif isinstance(value, Fraction):
-            out = Fraction.__float__(value)
+            # geo7b: __float__ reads numerator/denominator
+            # property claims; judge the stored pair.
+            out = float(Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator")))
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+def _exact_frac(value) -> Fraction | None:
+    """Exact stored rational (geo7b): Decimal/Fraction/
+    longdouble a hair beyond a chase boundary rounded onto
+    it in float; boundaries judge the exact stored value.
+    Fraction numerator/denominator PROPERTIES are claims —
+    the stored _numerator/_denominator are the value."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        if isinstance(value, np.floating):
+            if isinstance(value, np.longdouble):
+                num, den = np.longdouble.as_integer_ratio(value)
+                return Fraction(int(num), int(den))
+            out = np.floating.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, np.integer):
+            return Fraction(np.integer.__int__(value))
+        if isinstance(value, Decimal):
+            sign, digits, exponent = Decimal.as_tuple(value)
+            if not isinstance(exponent, int):
+                return None
+            num = 0
+            for digit in digits:
+                num = num * 10 + digit
+            if sign:
+                num = -num
+            if exponent >= 0:
+                return Fraction(num * 10 ** exponent)
+            return Fraction(num, 10 ** (-exponent))
+        if isinstance(value, Fraction):
+            return Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator"))
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
+    return None
+
+
+def _stored_frame(frame, cols=("open", "high", "low", "close")):
+    """(index, arrays) from the frame's STORED data (geo7b):
+    a DataFrame subclass whose __getitem__/columns/__len__
+    claim shifted bars (always lying, not just flipping)
+    is judged on what it stores via base-class reads;
+    lying column names fabricate no OHLC.  None = corrupt."""
+    if not isinstance(frame, pd.DataFrame):
+        return None
+    try:
+        n = pd.DataFrame.__len__(frame)
+        stored_cols = pd.DataFrame.__dict__["columns"].__get__(
+            frame, pd.DataFrame)
+        col_names = [c for c in pd.Index.to_list(stored_cols)
+                     if type(c) is str]
+        if not all(col in col_names for col in cols):
+            return None
+        stored_index = pd.DataFrame.__dict__["index"].__get__(
+            frame, pd.DataFrame)
+        index = pd.Index.to_list(stored_index)
+        if len(index) != n:
+            return None
+        arrays = {}
+        for col in cols:
+            series = pd.DataFrame.__getitem__(frame, col)
+            if not isinstance(series, pd.Series):
+                return None
+            dtype = pd.Series.__dict__["dtype"].fget(series)
+            if getattr(dtype, "kind", "") not in "fiu" \
+                    or pd.Series.__len__(series) != n:
+                return None
+            arrays[col] = np.array(
+                pd.Series.to_numpy(series, dtype=float),
+                dtype=float, copy=True)
+        return index, arrays
+    except Exception:  # noqa: BLE001 - corrupt frame shape
+        return None
 
 
 def _exact_direction(value) -> int | None:
@@ -212,7 +298,18 @@ def _lookback_bars(tf: str) -> int:
     # Stored tf text only (geo6b): a str subclass stored "M5"
     # claiming "H1" via __eq__/__hash__ shrank the lookback
     # window; respelled clocks read as the H1 default.
-    tf = str.__str__(tf) if isinstance(tf, str) else ""
+    # geo7b: respelled clock ("M5\u200b", fullwidth, combining
+    # mark) folds to the clock it spells — it must not shrink
+    # the M5 lookback to the H1 default and age out the test.
+    if isinstance(tf, str):
+        folded = unicodedata.normalize("NFKC", str.__str__(tf))
+        folded = unicodedata.normalize("NFD", folded)
+        folded = "".join(
+            ch for ch in folded
+            if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
+        tf = "".join(ch for ch in folded.upper() if ch.isalnum())
+    else:
+        tf = ""
     raw_minutes = TF_MINUTES.get(tf, 60.0)
     minutes = _strict_num(raw_minutes)
     if minutes is None or not 1.0 <= minutes <= 43200.0:
@@ -243,7 +340,8 @@ def chase_blocked(df, direction: int, entry_ref: float,
     # direction read as "opposite" and passed, NaN bars made
     # every test comparison False and passed.
     try:
-        n_bars = len(df) if df is not None else 0
+        n_bars = pd.DataFrame.__len__(df) \
+            if isinstance(df, pd.DataFrame) else 0
     except Exception:  # noqa: BLE001 - hostile frame shape
         n_bars = 0
     if df is None or n_bars < 2:
@@ -259,6 +357,7 @@ def chase_blocked(df, direction: int, entry_ref: float,
         return True, (f"chase unmeasurable: entry "
                       f"{entry_ref!r} — waiting, no chase "
                       "selected blind")
+    entry_e = _exact_frac(entry_ref)
     entry_ref = entry
     lookback = _lookback_bars(tf)
     try:
@@ -270,21 +369,10 @@ def chase_blocked(df, direction: int, entry_ref: float,
         # between the check and the use.  The whole frame is
         # validated, not only the lookback window: levels are
         # derived from all of it.
-        cols = list(df.columns)
-        if not all(col in cols for col in
-                   ("open", "high", "low", "close")):
+        stored = _stored_frame(df)
+        if stored is None:
             raise ValueError("corrupt OHLC shape")
-        index = list(df.index)
-        arrays = {}
-        for col in ("open", "high", "low", "close"):
-            series = df[col]
-            if getattr(series.dtype, "kind", "") not in "fiu" \
-                    or len(series) != n_bars \
-                    or len(index) != n_bars:
-                raise ValueError("corrupt OHLC shape")
-            arrays[col] = np.array(
-                series.to_numpy(dtype=float), dtype=float,
-                copy=True)
+        index, arrays = stored
         o, h = arrays["open"], arrays["high"]
         low, c = arrays["low"], arrays["close"]
         if not all(np.all(np.isfinite(a)) and np.all(a > 0)
@@ -298,9 +386,16 @@ def chase_blocked(df, direction: int, entry_ref: float,
         return True, ("chase unmeasurable: corrupt entry-clock "
                       "frame — waiting for the retest / real leg")
     atr_raw = _strict_num(atr_value)
-    atr = atr_raw if atr_raw is not None \
-        and entry_ref * 1e-5 < atr_raw <= entry_ref * 0.5 else 0.0
-    tol = _cap_ceiling(CHASE_TOLERANCE_ATR, 0.25) * atr
+    atr_e = _exact_frac(atr_value)
+    atr_ok = atr_raw is not None and (
+        entry_e * Fraction(1, 100000) < atr_e
+        <= entry_e * Fraction(1, 2)
+        if entry_e is not None and atr_e is not None
+        else entry_ref * 1e-5 < atr_raw <= entry_ref * 0.5)
+    atr = atr_raw if atr_ok else 0.0
+    tol_e = (Fraction(_cap_ceiling(CHASE_TOLERANCE_ATR, 0.25))
+             * atr_e if atr_ok and atr_e is not None
+             else Fraction(0))
     for lv in levels:
         level = _strict_num(lv["level"])
         push, label = lv["push"], lv["label"]
@@ -314,12 +409,15 @@ def chase_blocked(df, direction: int, entry_ref: float,
                             lookback)
         if test != "sweep_fail":
             continue  # no failed test: nothing to protect against
-        if push == 1 and entry_ref > level + tol:
+        beyond = entry_e is not None and (
+            entry_e > Fraction(level) + tol_e if push == 1
+            else entry_e < Fraction(level) - tol_e)
+        if push == 1 and beyond:
             return True, (
                 f"manipulation: {label} {level:.1f} swept and failed, "
                 f"entry {entry_ref:.1f} chases past it — waiting for "
                 f"the retest / real leg")
-        if push == -1 and entry_ref < level - tol:
+        if push == -1 and beyond:
             return True, (
                 f"manipulation: {label} {level:.1f} swept and failed, "
                 f"entry {entry_ref:.1f} chases past it — waiting for "

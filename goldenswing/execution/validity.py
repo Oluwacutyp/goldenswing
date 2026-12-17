@@ -56,7 +56,7 @@ context:
   persisted; the learning is journaled by the caller.
 
 The kill floor is a conviction level, pre-declared
-(``KILL_CONVICTION``), not a tuned bar count.  Sensitivity to
+(``_KILL_CONVICTION``), not a tuned bar count.  Sensitivity to
 it is measured in ``scripts/validity_replay.py`` with labelled
 variants; the floor itself is doctrine (below ~1/3 conviction
 the setup is more likely dead than alive), not a fit.
@@ -68,12 +68,15 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
 from itertools import islice
 
 #: Conviction below this = the setup is dead.  Doctrine, not a
 #: fit: at 0.35 the evidence says the setup is roughly twice as
 #: likely dead as alive.
-KILL_CONVICTION = 0.35
+_KILL_CONVICTION = 0.35
+KILL_CONVICTION = _KILL_CONVICTION  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 #: Log-odds memory: each bar keeps this fraction of the state
 #: and the rest decays toward neutral (0), NOT back to the
@@ -82,31 +85,37 @@ KILL_CONVICTION = 0.35
 #: holds conviction near 0.5 (alive) forever, while sustained
 #: contrary evidence collapses it regardless of how strong
 #: the setup looked at placement.
-DECAY = 0.55
+_DECAY = 0.55
+DECAY = _DECAY  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 #: How hard one bar's evidence moves log-odds.  The update is
-#: GAIN * sum(w*v) / sqrt(sum(w)): evidence accumulates (many
+#: _GAIN * sum(w*v) / sqrt(sum(w)): evidence accumulates (many
 #: readings arguing the same way move conviction more than one
 #: — a plain mean would let weak neutral readings dilute a
 #: strong contrary context into never killing anything), with
 #: sqrt damping so producer count alone cannot dominate.
-GAIN = 0.45
+_GAIN = 0.45
+GAIN = _GAIN  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 #: Weight bounds for learning: evidence can fade toward
 #: irrelevance or grow to dominance, never flip sign (a
 #: producer's semantics are its sign; magnitude is learned).
-WEIGHT_MIN = 0.05
-WEIGHT_MAX = 4.0
+_WEIGHT_MIN = 0.05
+WEIGHT_MIN = _WEIGHT_MIN  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
+_WEIGHT_MAX = 4.0
+WEIGHT_MAX = _WEIGHT_MAX  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 #: Online learning rate for outcome feedback.
-LEARN_LR = 0.03
+_LEARN_LR = 0.03
+LEARN_LR = _LEARN_LR  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 #: Force is log-odds for overwhelming facts (breach = -4),
 #: added directly — never scaled by the learned weight (a
 #: faded weight muted a breach to -0.2; a maxed weight
 #: quadrupled it).  Clamp so one corrupt reading cannot pin
 #: conviction forever.
-FORCE_MAX = 10.0
+_FORCE_MAX = 10.0
+FORCE_MAX = _FORCE_MAX  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 #: Cap on one bar's total POSITIVE move (value accumulation
 #: + positive force).  Support stacking — fifty distinct
@@ -115,7 +124,8 @@ FORCE_MAX = 10.0
 #: At 1.5 a breach bar from the log-odds cap lands at
 #: 0.55*3 + 1.5 - 4 = -0.85: dead, same bar, always.
 #: Negative moves are uncapped: erosion is the safe side.
-POS_MOVE_MAX = 1.5
+_POS_MOVE_MAX = 1.5
+POS_MOVE_MAX = _POS_MOVE_MAX  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 #: Log-odds cap.  At the old +/-20 a forged/persisted state
 #: sat at conviction ~1.0 and a breach (force -4, value -1)
@@ -123,12 +133,17 @@ POS_MOVE_MAX = 1.5
 #: was arithmetically outvoted by stale certainty.  At 3.0
 #: (conviction ~0.95, the prior ceiling) a breach bar lands
 #: at 0.55*3 - 4 - 0.45 = -2.8: dead, same bar, always.
-LOG_ODDS_MAX = 3.0
+_LOG_ODDS_MAX = 3.0
+LOG_ODDS_MAX = _LOG_ODDS_MAX  # public alias; internals use the frozen private copy (geo7c: mutated module constants resurrected dead setups)
 
 _MAX_EVIDENCE = 10000
 _MAX_BARS = 10000
 _MAX_NAME = 128
 _MAX_DETAIL = 500
+_AGE_NAMES = frozenset({
+    "age", "age_bars", "age_bar", "ages", "aging", "ttl",
+    "expiry", "expire", "expires", "time_in_force",
+    "bars_resting", "resting_bars", "resting_age"})
 
 
 def _fin(v):
@@ -187,6 +202,29 @@ def _stored_seq(v, limit=_MAX_EVIDENCE):
     return [get(v, i) for i in range(min(n, limit))]
 
 
+def _real_fields(obj, base):
+    """Real instance fields or None (geo7c): a subclass
+    __dict__ property / __getattribute__ override claimed
+    support/live/muted fields over stored kill/dead ones at
+    every judging boundary.  Forged descriptor = no fields;
+    callers fail closed (neutral/dead/plain voice)."""
+    for cls in type(obj).__mro__:
+        if cls is base:
+            break
+        if "__dict__" in cls.__dict__ \
+                or "__getattribute__" in cls.__dict__:
+            return None
+    try:
+        fields = obj.__dict__
+    except Exception:  # noqa: BLE001 — unreadable object
+        return None
+    if type(fields) is dict:
+        return fields
+    if isinstance(fields, dict):
+        return dict(_stored_items(fields))
+    return None
+
+
 #: Sentinel: JSON text that failed strict parsing.  A state
 #: record that cannot be read honestly is DEAD, never the
 #: plain alive prior (geo6c); weights fall back to defaults.
@@ -229,7 +267,8 @@ def _canonical_values(record, name):
     ``name`` — respelled critical keys ("alive\u200b": false)
     were ignored and the dead marker never capped."""
     return [v for k, v in record.items()
-            if type(k) is str and _canonical_name(k) == name]
+            if isinstance(k, str)
+            and _canonical_name(k) == name]
 
 
 def _pos(v):
@@ -271,7 +310,9 @@ def _canonical_name(v) -> str:
     producer) is the single "unknown" voice.  Junk/overlong
     names are "unknown", never a fresh identity per forgery.
     Producer names are ASCII snake_case by contract."""
-    if type(v) is not str:
+    if isinstance(v, str):
+        v = str.__str__(v)  # stored spelling, never claimed
+    else:
         return "unknown"
     # NFD first: NFKC composes "a"+combining-grave into the
     # single non-ASCII "à" before marks can strip (geo6c).
@@ -291,6 +332,11 @@ def _canonical_name(v) -> str:
     name = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
     if not name or len(name) > _MAX_NAME:
         return "unknown"
+    # Age synonyms are the same clock voice (geo7c):
+    # "age_bars"/"ttl"/"expiry" argued with force as fresh
+    # producers; time never argues however it is named.
+    if name in _AGE_NAMES:
+        return "age"
     return name
 
 
@@ -298,10 +344,11 @@ def _weight_key(k):
     """Canonical weight-dict key or None: non-str/empty/
     overlong keys are dropped, never folded into the
     "unknown" producer's weight."""
-    if type(k) is not str:
+    if not isinstance(k, str):
         return None
     name = _canonical_name(k)
-    if name == "unknown" and k.strip().lower() != "unknown":
+    if name == "unknown" \
+            and str.__str__(k).strip().lower() != "unknown":
         return None
     return name
 
@@ -425,7 +472,7 @@ class Evidence:
                 and type(self.value) is float
                 and -1.0 <= self.value <= 1.0
                 and type(self.force) is float
-                and -FORCE_MAX <= self.force <= FORCE_MAX
+                and -_FORCE_MAX <= self.force <= _FORCE_MAX
                 and not (self.name == "age"
                          and (self.value or self.force))):
             return
@@ -446,7 +493,7 @@ class Evidence:
         object.__setattr__(
             self, "force",
             0.0 if name == "age" else
-            max(-FORCE_MAX, min(FORCE_MAX, f))
+            max(-_FORCE_MAX, min(_FORCE_MAX, f))
             if f is not None else 0.0)
 
 
@@ -468,16 +515,14 @@ def _sound_evidence(ev) -> Evidence:
             and type(ev.value) is float \
             and -1.0 <= ev.value <= 1.0 \
             and type(ev.force) is float \
-            and -FORCE_MAX <= ev.force <= FORCE_MAX \
+            and -_FORCE_MAX <= ev.force <= _FORCE_MAX \
             and not (ev.name == "age" and (ev.value or ev.force)):
         return ev
-    try:
-        fields = ev.__dict__
-        return Evidence(fields.get("name"), fields.get("value"),
-                        fields.get("detail"),
-                        fields.get("force"))
-    except Exception:  # noqa: BLE001 — unreadable = neutral
+    fields = _real_fields(ev, Evidence)
+    if fields is None:
         return Evidence("unknown", 0.0)
+    return Evidence(fields.get("name"), fields.get("value"),
+                    fields.get("detail"), fields.get("force"))
 
 
 #: Starting weights: research priors, replaced by learned
@@ -500,6 +545,7 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "liquidity": 0.8,
     "age": 0.0,
 }
+_DEFAULT_WEIGHTS = dict(DEFAULT_WEIGHTS)
 
 
 @dataclass
@@ -507,21 +553,30 @@ class EvidenceWeights:
     """Learnable evidence magnitudes, persisted by the caller."""
 
     weights: dict = field(
-        default_factory=lambda: dict(DEFAULT_WEIGHTS))
+        default_factory=lambda: dict(_DEFAULT_WEIGHTS))
     outcomes: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.weights, dict):
-            self.weights = dict(DEFAULT_WEIGHTS)
+            self.weights = dict(_DEFAULT_WEIGHTS)
         else:
             # Canonical keys, bounded, first voice wins: a
             # persisted "Structure" must be structure's weight,
             # not a second producer's.
-            canon: dict[str, object] = {}
+            canon: dict[str, float] = {}
             for k, v in _stored_items(self.weights):
                 name = _weight_key(k)
-                if name is not None:
-                    canon.setdefault(name, v)
+                if name is None:
+                    continue
+                # Duplicate canonical voices take the
+                # smaller (geo7c: first-wins let a claimed
+                # 4.0 outvote a stored 0.05); corrupt = plain.
+                fv = _fin(v)
+                cand = (0.0 if name == "age" else
+                        max(_WEIGHT_MIN, min(_WEIGHT_MAX, fv))
+                        if fv is not None else 1.0)
+                canon[name] = min(canon[name], cand) \
+                    if name in canon else cand
             self.weights = canon
         if _count(self.outcomes) is None:
             self.outcomes = 0
@@ -534,32 +589,26 @@ class EvidenceWeights:
         # subclass-forged weights object is plain voice, and a
         # dict subclass that lies through __contains__/items
         # is snapshotted plain or abstains.
-        stored = self.__dict__.get("weights") \
-            if isinstance(self.__dict__, dict) else None
-        if type(stored) is not dict:
-            if not isinstance(stored, dict):
-                return 1.0
-            stored = dict(_stored_items(stored))
-        if name in stored:
-            raw = stored[name]
-        else:
-            # Forged in after construction under a variant
-            # spelling: still the same producer's weight.
-            raw = 1.0
-            for k, v in _stored_items(stored):
-                if _weight_key(k) == name:
-                    raw = v
-                    break
-        if type(raw) is float and math.isfinite(raw):
-            return max(WEIGHT_MIN, min(WEIGHT_MAX, raw))
-        w = _fin(raw)
-        if w is None:
-            return 1.0  # corrupt weight = plain voice, not max
-        return max(WEIGHT_MIN, min(WEIGHT_MAX, w))
+        fields = _real_fields(self, EvidenceWeights)
+        if fields is None:
+            return 1.0  # forged descriptor: plain voice
+        stored = fields.get("weights")
+        if not isinstance(stored, dict):
+            return 1.0
+        # Every canonical spelling is the same voice; the
+        # smaller reading wins (geo7c duplicate forgery).
+        cands = []
+        for k, v in _stored_items(stored):
+            if _weight_key(k) == name:
+                fv = _fin(v)
+                cands.append(
+                    max(_WEIGHT_MIN, min(_WEIGHT_MAX, fv))
+                    if fv is not None else 1.0)
+        return min(cands) if cands else 1.0
 
     def learn(self, evidence: list, *, conviction: float,
               outcome_valid: bool,
-              lr: float = LEARN_LR) -> dict:
+              lr: float = _LEARN_LR) -> dict:
         """Online logistic gradient from one resolved outcome.
 
         ``evidence`` is the snapshot that produced
@@ -582,15 +631,24 @@ class EvidenceWeights:
             return {}
         conv = max(0.0, min(1.0, conv))
         err = (1.0 if outcome_valid else 0.0) - conv
+        # Snapshot weights/outcomes BEFORE consuming the
+        # evidence stream (geo7c reentrancy: a generator
+        # mutating weights mid-yield taught at claimed
+        # magnitudes); forged descriptor teaches nothing.
+        fields = _real_fields(self, EvidenceWeights)
+        if fields is None:
+            return {}
+        stored_w = fields.get("weights")
+        working = dict(_stored_items(stored_w)) \
+            if isinstance(stored_w, dict) \
+            else dict(_DEFAULT_WEIGHTS)
+        outcomes0 = _count(fields.get("outcomes")) or 0
         # One producer, one voice per outcome: duplicate
         # readings of the same name average into a single
         # step, so the journaled delta is the delta applied.
         items = _evidence_items(evidence)
         if not items:
             return {}
-        if type(self.__dict__.get("weights")) is not dict:
-            object.__setattr__(
-                self, "weights", dict(DEFAULT_WEIGHTS))
         by_name: dict[str, list[float]] = {}
         for item in items:
             if not isinstance(item, Evidence):
@@ -610,18 +668,20 @@ class EvidenceWeights:
                 for v in values):
             return {}  # nothing argued: no outcome counted
         deltas: dict[str, float] = {}
+        snap = EvidenceWeights(weights=dict(working),
+                               outcomes=outcomes0)
         for name, values in by_name.items():
-            # Unbound: a subclass weight() must not teach.
-            w = EvidenceWeights.weight(self, name)
+            # Unbound on the snapshot: a subclass weight()
+            # or a reentrant mutation must not teach.
+            w = EvidenceWeights.weight(snap, name)
             step = rate * err * (sum(values) / len(values))
-            new = max(WEIGHT_MIN, min(WEIGHT_MAX, w + step))
+            new = max(_WEIGHT_MIN, min(_WEIGHT_MAX, w + step))
             if new != w:
-                self.__dict__["weights"][name] = new
+                working[name] = new
                 deltas[name] = round(new - w, 4)
+        object.__setattr__(self, "weights", working)
         object.__setattr__(
-            self, "outcomes",
-            min(10 ** 9, (_count(
-                self.__dict__.get("outcomes")) or 0) + 1))
+            self, "outcomes", min(10 ** 9, outcomes0 + 1))
         return deltas
 
     def to_dict(self) -> dict:
@@ -629,8 +689,10 @@ class EvidenceWeights:
         # in-memory dict must not write NaN/extremes to disk
         # for the next restart to inherit.
         weights: dict[str, float] = {}
-        stored = self.__dict__.get("weights") \
-            if isinstance(self.__dict__, dict) else None
+        fields = _real_fields(self, EvidenceWeights)
+        if fields is None:
+            return {"weights": {}, "outcomes": 0}
+        stored = fields.get("weights")
         if isinstance(stored, dict):
             keys = [k for k, _v in _stored_items(stored)]
             for k in keys:
@@ -639,8 +701,7 @@ class EvidenceWeights:
                     weights.setdefault(
                         name, EvidenceWeights.weight(self, name))
         return {"weights": weights,
-                "outcomes": _count(
-                    self.__dict__.get("outcomes")) or 0}
+                "outcomes": _count(fields.get("outcomes")) or 0}
 
     @classmethod
     def from_dict(cls, d) -> EvidenceWeights:
@@ -657,23 +718,28 @@ class EvidenceWeights:
         record = _load_record(d)
         if record is _CORRUPT_RECORD or not record:
             return cls()
-        w = dict(DEFAULT_WEIGHTS)
-        raw = record.get("weights")
-        if isinstance(raw, dict):
-            seen: set = set()
+        w = dict(_DEFAULT_WEIGHTS)
+        # Respelled top-level "weights\u200b" is the weights
+        # record (geo7c: it was ignored and a muted voice
+        # restored at full default); every canonical copy
+        # merges at the smaller reading.
+        seen: set = set()
+        for raw in _canonical_values(record, "weights"):
+            if not isinstance(raw, dict):
+                continue
             for k, v in _stored_items(raw):
                 name = _weight_key(k)
                 if name is None:
                     continue
                 fv = _fin(v)
-                if fv is None:
-                    continue  # keep default; NaN is not dominance
+                # Corrupt voice = its default candidate: it
+                # cannot be outvoted by a duplicate 4.0.
                 cand = (0.0 if name == "age" else
-                        max(WEIGHT_MIN, min(WEIGHT_MAX, fv)))
-                # One producer, one voice: respelled duplicates
-                # cannot raise the weight above the stored min
-                # (a single honest learned weight stands).
-                w[name] = min(w[name], cand) if name in seen else cand
+                        max(_WEIGHT_MIN, min(_WEIGHT_MAX, fv))
+                        if fv is not None
+                        else _DEFAULT_WEIGHTS.get(name, 1.0))
+                w[name] = min(w[name], cand) \
+                    if name in seen else cand
                 seen.add(name)
         outcomes = [_count(v) for v in
                     _canonical_values(record, "outcomes")]
@@ -735,7 +801,7 @@ class ValidityState:
         self.prior = _prior(self.prior)
         lo = _fin(self.log_odds)
         self.log_odds = (
-            max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, lo))
+            max(-_LOG_ODDS_MAX, min(_LOG_ODDS_MAX, lo))
             if lo is not None else _logit(self.prior))
         if _count(self.bars_judged) is None:
             self.bars_judged = 0
@@ -758,10 +824,11 @@ class ValidityState:
         extremes are capped so a breach can always collapse
         the state, and a corrupt value falls back to the
         (sanitized) prior, never to a parsed string."""
-        fields = self.__dict__ if isinstance(
-            self.__dict__, dict) else {}
+        fields = _real_fields(self, ValidityState)
+        if fields is None:
+            return -_LOG_ODDS_MAX  # forged descriptor: dead
         lo = _fin(fields.get("log_odds"))
-        return (max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, lo))
+        return (max(-_LOG_ODDS_MAX, min(_LOG_ODDS_MAX, lo))
                 if lo is not None
                 else _logit(_prior(fields.get("prior"))))
 
@@ -771,7 +838,7 @@ class ValidityState:
 
     @property
     def alive(self) -> bool:
-        return self.conviction >= KILL_CONVICTION
+        return self.conviction >= _KILL_CONVICTION
 
     @classmethod
     def from_score(cls, score: float | None) -> ValidityState:
@@ -805,14 +872,23 @@ class ValidityState:
         reading on every field."""
         record = _load_record(d)
         if record is _CORRUPT_RECORD:
-            return cls(prior=0.05, log_odds=-LOG_ODDS_MAX)
+            return cls(prior=0.05, log_odds=-_LOG_ODDS_MAX)
         if record is None:
             return cls()
         priors = [_prior(v) for v in
                   _canonical_values(record, "prior")]
-        log_odds = [_fin(v) for v in
-                    _canonical_values(record, "log_odds")]
-        log_odds = [v for v in log_odds if v is not None]
+        # Huge exact ints saturate at the cap (geo7c:
+        # -10**400 overflowed _fin to None and the dead
+        # record restored at the alive prior).
+        log_odds = []
+        for v in _canonical_values(record, "log_odds"):
+            fv = _fin(v)
+            if fv is None and isinstance(v, int) \
+                    and not isinstance(v, bool):
+                fv = (_LOG_ODDS_MAX if int.__int__(v) > 0
+                      else -_LOG_ODDS_MAX)
+            if fv is not None:
+                log_odds.append(fv)
         bars = [_count(v) for v in
                 _canonical_values(record, "bars_judged")]
         bars = [b for b in bars if b is not None]
@@ -820,19 +896,47 @@ class ValidityState:
             prior=min(priors) if priors else 0.6,
             log_odds=min(log_odds) if log_odds else None,
             bars_judged=min(bars) if bars else 0,
-            last_movers=record.get("movers")
-            if isinstance(record.get("movers"), (list, tuple))
-            else record.get("last_movers"))
+            last_movers=next(
+                (v for v in _canonical_values(record, "movers")
+                 + _canonical_values(record, "last_movers")
+                 if isinstance(v, (list, tuple))), None))
         caps = []
-        if any(v is False for v in
+        # Dead marker in any dress caps (geo7c: alive=0 /
+        # "false" / numpy False were ignored and log_odds
+        # alone resurrected the setup).
+        def _dead_marker(v):
+            if v is False:
+                return True
+            if type(v) in (int, float) and v == 0:
+                return True
+            if isinstance(v, str) and _canonical_name(v) in (
+                    "false", "no", "dead"):
+                return True
+            return type(v).__module__ == "numpy" \
+                and type(v).__name__ == "bool_" and not v
+        if any(_dead_marker(v) for v in
                _canonical_values(record, "alive")):
-            caps.append(_logit(KILL_CONVICTION) - 0.01)
+            caps.append(_logit(_KILL_CONVICTION) - 0.01)
         for raw in _canonical_values(record, "conviction"):
             conv = _fin(raw)
-            if conv is not None and 0.0 <= conv <= 1.0:
-                # +0.001: to_dict rounds conviction to 4dp; the
-                # honest round-trip must not erode itself.
-                caps.append(_logit(min(0.95, conv + 0.001)))
+            if conv is None and type(raw) in (Decimal, Fraction):
+                try:
+                    conv = float(raw)
+                except Exception:  # noqa: BLE001
+                    conv = None
+            if conv is None and isinstance(raw, str):
+                try:
+                    conv = float(str.__str__(raw).strip())
+                except ValueError:
+                    conv = None
+            if conv is not None and math.isfinite(conv) \
+                    and 0.0 <= conv <= 1.0:
+                # Exact recorded conviction caps (geo7c:
+                # the +0.001 tolerance resurrected a
+                # recorded 0.349 below the kill floor;
+                # honest round-trips also carry log_odds,
+                # which caps at the true reading).
+                caps.append(_logit(min(0.95, conv)))
         if caps:
             state.log_odds = min(state.log_odds, min(caps))
         return state
@@ -841,8 +945,7 @@ class ValidityState:
         # Stored fields via unbound reads: a subclass
         # conviction/alive property must not journal a keep,
         # and forged movers never persist as NaN/objects.
-        fields = self.__dict__ if isinstance(
-            self.__dict__, dict) else {}
+        fields = _real_fields(self, ValidityState) or {}
         lo = ValidityState._log_odds(self)
         conv = _sigmoid(lo)
         return {
@@ -850,7 +953,7 @@ class ValidityState:
             "conviction": round(conv, 4),
             "log_odds": round(lo, 4),
             "bars_judged": _count(fields.get("bars_judged")) or 0,
-            "alive": conv >= KILL_CONVICTION,
+            "alive": conv >= _KILL_CONVICTION,
             "movers": _sound_movers(fields.get("last_movers")),
         }
 
@@ -896,7 +999,7 @@ class Verdict:
                            if conv is not None else 0.0)
         # Alive is derived, never asserted over a corrupt
         # conviction (NaN + alive=True journaled a keep).
-        self.alive = self.conviction >= KILL_CONVICTION
+        self.alive = self.conviction >= _KILL_CONVICTION
         self.movers = _sound_movers(self.movers)
         stored_ev = _stored_seq(self.evidence)
         self.evidence = (
@@ -907,15 +1010,13 @@ class Verdict:
             if type(self.detail) is str else ""
 
     def _conviction(self) -> float:
-        fields = self.__dict__ if isinstance(
-            self.__dict__, dict) else {}
+        fields = _real_fields(self, Verdict) or {}
         conv = _fin(fields.get("conviction"))
         return max(0.0, min(1.0, conv)) if conv is not None \
             else 0.0
 
     def _sound_movers(self) -> list:
-        fields = self.__dict__ if isinstance(
-            self.__dict__, dict) else {}
+        fields = _real_fields(self, Verdict) or {}
         return _sound_movers(fields.get("movers"))
 
     def kill_detail(self) -> str:
@@ -928,7 +1029,7 @@ class Verdict:
             + (f" — {m['detail']}" if m["detail"] else "")
             for m in neg[:4])
         return (f"conviction collapsed to "
-                f"{self._conviction():.2f} (< {KILL_CONVICTION}): "
+                f"{self._conviction():.2f} (< {_KILL_CONVICTION}): "
                 f"{bits or 'no single mover — sustained drift'}")
 
     def keep_detail(self) -> str:
@@ -966,6 +1067,28 @@ def rejudge(state: ValidityState, evidence: list,
         weights = EvidenceWeights()
     if not isinstance(state, ValidityState):
         state = ValidityState()
+    # Snapshot state + weights BEFORE consuming the
+    # evidence stream (geo7c reentrancy: a generator
+    # flipping a dead state's log_odds mid-yield
+    # resurrected it, because pre_lo was read after).
+    _sfields = _real_fields(state, ValidityState)
+    _pre_lo = ValidityState._log_odds(state)
+    _prior0 = _prior(_sfields.get("prior")) \
+        if _sfields is not None else 0.05
+    _bars0 = _count(_sfields.get("bars_judged")) \
+        if _sfields is not None else None
+    _hist0 = _sfields.get("history") \
+        if _sfields is not None else None
+    _wfields = _real_fields(weights, EvidenceWeights)
+    if _wfields is None:
+        weights = EvidenceWeights()
+    else:
+        _stored_w = _wfields.get("weights")
+        weights = EvidenceWeights(
+            weights=dict(_stored_items(_stored_w))
+            if isinstance(_stored_w, dict)
+            else dict(_DEFAULT_WEIGHTS),
+            outcomes=_count(_wfields.get("outcomes")) or 0)
     by_name: dict[str, list] = {}
     for item in _evidence_items(evidence):
         if isinstance(item, Evidence):
@@ -1019,18 +1142,18 @@ def rejudge(state: ValidityState, evidence: list,
             "detail": ev.detail})
     accum = (weighted / math.sqrt(total_w)
              if total_w > 0 else 0.0)
-    fields = state.__dict__ if isinstance(
-        state.__dict__, dict) else {}
-    pre_lo = ValidityState._log_odds(state)
-    # One bar's positive move is capped (POS_MOVE_MAX):
+    fields = {"prior": _prior0, "bars_judged": _bars0,
+              "history": _hist0}
+    pre_lo = _pre_lo
+    # One bar's positive move is capped (_POS_MOVE_MAX):
     # support stacking cannot outvote a breach force.
     # Negative moves stay uncapped — erosion is fail-closed.
-    move = GAIN * accum
-    pos_move = min(POS_MOVE_MAX, max(move, 0.0) + force_pos)
+    move = _GAIN * accum
+    pos_move = min(_POS_MOVE_MAX, max(move, 0.0) + force_pos)
     neg_move = min(move, 0.0) + force_neg
-    new_lo = max(-LOG_ODDS_MAX, min(LOG_ODDS_MAX, (
-        DECAY * pre_lo + pos_move + neg_move)))
-    if _sigmoid(pre_lo) < KILL_CONVICTION:
+    new_lo = max(-_LOG_ODDS_MAX, min(_LOG_ODDS_MAX, (
+        _DECAY * pre_lo + pos_move + neg_move)))
+    if _sigmoid(pre_lo) < _KILL_CONVICTION:
         # Dead is terminal for the state: neutral decay
         # toward 0.5 (or a supportive bar after the caller
         # crashed before its terminal transition) must never
@@ -1052,7 +1175,7 @@ def rejudge(state: ValidityState, evidence: list,
         state, "last_movers", [dict(m) for m in movers])
     conv = _sigmoid(new_lo)
     verdict = Verdict(
-        conviction=conv, alive=conv >= KILL_CONVICTION,
+        conviction=conv, alive=conv >= _KILL_CONVICTION,
         movers=movers, evidence=list(evidence), detail="")
     verdict.detail = (verdict.keep_detail() if verdict.alive
                       else verdict.kill_detail())
@@ -1118,7 +1241,8 @@ def _copy_ctx_value(v, depth: int = 0):
     if isinstance(v, Evidence):
         return _copy_evidence(v)
     if depth > 4:
-        return v
+        return None  # geo7c: deep alias let a vandal
+        # producer rewrite the caller's nested containers
     if isinstance(v, dict):
         return {k: _copy_ctx_value(val, depth + 1)
                 for k, val in _stored_items(v, 10000)}
@@ -1134,15 +1258,31 @@ def _copy_ctx_value(v, depth: int = 0):
         copied = [_copy_ctx_value(x, depth + 1) for x in stored]
         return copied if isinstance(v, list) else tuple(copied)
     if isinstance(v, (set, frozenset)):
-        return type(v)(v)
+        # Stored items, never a lying subclass __iter__.
+        get = set.__iter__ if isinstance(v, set) \
+            else frozenset.__iter__
+        return type(v)(tuple(get(v))[:10000])
     # Array-like (numpy frame columns): copy so in-place
     # writes cannot reach the caller or later producers.
-    if hasattr(v, "shape") and callable(
-            getattr(v, "copy", None)):
+    # Only an exact ndarray copies itself (geo7c: a lying
+    # copy() claimed intact bars); other array-likes
+    # materialize once, bounded, so every producer reads
+    # the same snapshot.
+    if type(v).__module__ == "numpy" \
+            and type(v).__name__ == "ndarray":
         try:
             return v.copy()
         except Exception:  # noqa: BLE001 — read as-is
             return v
+    if hasattr(v, "__next__") or (
+            hasattr(v, "shape") and hasattr(v, "__iter__")):
+        out = []
+        try:
+            for item in islice(iter(v), _MAX_BARS + 1):
+                out.append(item)  # noqa: PERF402 — prefix kept on stream death
+        except Exception:  # noqa: BLE001,S110 — keep yielded prefix
+            pass
+        return out
     return v
 
 
@@ -1159,6 +1299,107 @@ def producers() -> list:
     return list(_PRODUCERS)
 
 
+_CTX_KEYS = frozenset({
+    "direction", "level", "invalidation", "zone", "target",
+    "atr", "frames", "entry_tf", "price", "current_score",
+    "score_floor", "placed_score", "regime_direction",
+    "age_bars", "bars_in_zone", "touches", "extra", "kind",
+    "hour_utc", "atr_ratio", "recent_move_atr"})
+_FRAME_COLS = frozenset(
+    {"open", "high", "low", "close", "volume", "hour"})
+
+
+def _canonical_ctx(ctx):
+    """(canonical ctx, corrupt?) — respelled known keys are
+    the key (geo7c: "price\u200b" breached while exact
+    "price" read intact and masked the breach); duplicate
+    canonical known keys / clocks / frame columns with
+    differing values are a corrupt record, fail-closed."""
+    out: dict = {}
+    corrupt = False
+
+    def _put(store, key, value):
+        nonlocal corrupt
+        if key in store:
+            try:
+                same = store[key] is value or store[key] == value
+            except Exception:  # noqa: BLE001
+                same = False
+            if not same:
+                corrupt = True
+            return
+        store[key] = value
+
+    for k, v in _stored_items(ctx, 10000):
+        if isinstance(k, str) \
+                and _canonical_name(k) in _CTX_KEYS:
+            _put(out, _canonical_name(k), v)
+        else:
+            _put(out, k, v)
+    frames = out.get("frames")
+    if isinstance(frames, dict):
+        canon_frames: dict = {}
+        ambiguous_clocks = set()
+        for k, v in _stored_items(frames, 64):
+            if not isinstance(k, str):
+                continue
+            clock = _canonical_name(k).upper()
+            if isinstance(v, dict):
+                frame: dict = {}
+                for fk, fv in _stored_items(v, 64):
+                    if isinstance(fk, str) and \
+                            _canonical_name(fk) in _FRAME_COLS:
+                        _put(frame, _canonical_name(fk), fv)
+                    else:
+                        _put(frame, fk, fv)
+                v = frame
+            # Duplicate canonical clock is ambiguous:
+            # drop that clock, other clocks still read
+            # (geo6c pinned shape, not a corrupt record).
+            if clock in canon_frames:
+                ambiguous_clocks.add(clock)
+            canon_frames[clock] = v
+        for clock in ambiguous_clocks:
+            canon_frames.pop(clock, None)
+        out["frames"] = canon_frames
+    return out, corrupt
+
+
+def _geometry_kill(ctx):
+    """Incoherent level/invalidation/target/zone geometry
+    is overwhelming evidence, never an abstention other
+    producers outvote (geo7c: invalidation on the profit
+    side + target on the loss side argued support)."""
+    d = _dir(ctx.get("direction"))
+    level = _pos(ctx.get("level"))
+    if d is None or level is None:
+        return None
+    inv = _pos(ctx.get("invalidation"))
+    if inv is not None and (level - inv) * d <= 0:
+        return "invalidation not on the loss side of level"
+    target = _pos(ctx.get("target"))
+    if target is not None and (target - level) * d <= 0:
+        return "target not on the profit side of level"
+    bottom, top = _zone_bounds(ctx.get("zone"))
+    if bottom is not None and top is not None \
+            and bottom >= top:
+        return "zone inverted or zero-width"
+    return None
+
+
+def _zone_bounds(zone):
+    if isinstance(zone, dict):
+        vals = {}
+        for k, v in _stored_items(zone, 16):
+            if isinstance(k, str):
+                vals[_canonical_name(k)] = v
+        return _pos(vals.get("bottom")), _pos(vals.get("top"))
+    stored = _stored_seq(zone, 4)
+    if stored is not None and len(stored) == 2:
+        return _pos(stored[0]), _pos(stored[1])
+    return None, None
+
+
 def gather_evidence(ctx: dict) -> list:
     """Every registered producer reads the current context.
     A producer that crashes abstains — a failed read is not
@@ -1168,7 +1409,33 @@ def gather_evidence(ctx: dict) -> list:
     # Snapshot: a producer mutating ctx must not rewrite the
     # context later producers (or the caller) read — a vandal
     # producer flipped direction/price for the breach read.
-    ctx = dict(_stored_items(ctx, 10000))
+    ctx, corrupt = _canonical_ctx(ctx)
+    if corrupt:
+        return [Evidence(
+            "invalidation_breach", -1.0,
+            "duplicate canonical context keys — corrupt record",
+            force=-4.0)]
+    incoherent = _geometry_kill(ctx)
+    if incoherent is not None:
+        # Named geometry evidence, not a breach claim:
+        # wrong-side invalidation itself stays absent
+        # (pinned), but support producers cannot outvote
+        # incoherent geometry into a keep.
+        return [Evidence(
+            "geometry_incoherence", -1.0,
+            f"incoherent setup geometry: {incoherent}",
+            force=-4.0)]
+    # Materialize streams/containers ONCE (geo7c: a dying
+    # close generator was re-consumed per producer and
+    # exhausted before the breach read); per-producer
+    # snapshots then copy plain lists.
+    ctx = _ctx_snapshot(ctx)
+    # Extra readings snapshot before producers run: a
+    # producer mutating the caller's extra list (reentrancy)
+    # must not inject readings into this gather.
+    extra_snapshot = [_sound_evidence(e)
+                      for e in _evidence_items(ctx.get("extra"))
+                      if isinstance(e, Evidence)]
     out: list = []
     try:
         registry = tuple(_PRODUCERS)
@@ -1182,10 +1449,7 @@ def gather_evidence(ctx: dict) -> list:
             ev = None
         if isinstance(ev, Evidence):
             out.append(_sound_evidence(ev))
-    extra = ctx.get("extra")
-    out.extend(_sound_evidence(e)
-               for e in _evidence_items(extra)
-               if isinstance(e, Evidence))
+    out.extend(extra_snapshot)
     return out
 
 
@@ -1244,7 +1508,17 @@ def _frame_arrays(frame):
         return {}
     if not isinstance(frame, dict):
         return None
-    frame = dict(_stored_items(frame, 64))
+    canon: dict = {}
+    for k, v in _stored_items(frame, 64):
+        if isinstance(k, str) \
+                and _canonical_name(k) in _FRAME_COLS:
+            name = _canonical_name(k)
+            if name in canon and canon[name] is not v:
+                return None  # duplicate column: ambiguous
+            canon[name] = v
+        else:
+            canon[k] = v
+    frame = canon
     arrays = {}
     for key in ("open", "high", "low", "close"):
         if frame.get(key) is None:
@@ -1283,7 +1557,7 @@ def _frames(ctx: dict) -> dict:
     out: dict = {}
     ambiguous = set()
     for k, v in _stored_items(f, 64):
-        if type(k) is not str:
+        if not isinstance(k, str):
             continue
         name = _canonical_name(k).upper()
         if name in out:
@@ -1313,10 +1587,43 @@ def _entry_arrays(ctx: dict, *, fallback: bool):
 
 
 def _entry_last_close(ctx: dict):
-    """Entry clock's last closed bar close, or None."""
+    """Entry clock's last closed bar close, or None.
+
+    A close stream that dies mid-iteration keeps its last
+    yielded close (geo7c: the breach close was discarded
+    with the stream and a stale intact price masked it);
+    graded array reads still abstain on a broken stream."""
     arrays = _entry_arrays(ctx, fallback=False)
     closes = arrays.get("close") if arrays else None
-    return closes[-1] if closes else None
+    if closes:
+        return closes[-1]
+    frame = _frames(ctx).get(_entry_tf(ctx))
+    if not isinstance(frame, dict):
+        return None
+    raw = None
+    for k, v in _stored_items(frame, 64):
+        if isinstance(k, str) \
+                and _canonical_name(k) == "close":
+            if raw is not None and raw is not v:
+                return None
+            raw = v
+    if raw is None or isinstance(
+            raw, (str, bytes, dict, set, frozenset)):
+        return None
+    stored = _stored_seq(raw, _MAX_BARS + 1)
+    if stored is not None:
+        return _pos(stored[-1]) if stored \
+            and len(stored) <= _MAX_BARS else None
+    last = None
+    count = 0
+    try:
+        for item in raw:
+            last, count = item, count + 1
+            if count > _MAX_BARS:
+                return None
+    except Exception:  # noqa: BLE001,S110 — keep last yielded
+        pass
+    return _pos(last) if count else None
 
 
 def _kind(ctx: dict):
@@ -1329,9 +1636,9 @@ def _kind(ctx: dict):
     kind = ctx.get("kind")
     if kind is None or kind == "":
         return "limit"
-    if type(kind) is not str:
+    if not isinstance(kind, str):
         return None
-    kind = kind.strip().lower()
+    kind = _canonical_name(kind)
     return kind if kind in ("limit", "stop") else None
 
 
@@ -1545,12 +1852,13 @@ def _level_integrity(ctx: dict):
     """The entry level/zone itself: a close through the zone's
     far edge, graded by how far, argues the level is consumed;
     price respecting the zone argues it still holds."""
-    zone = ctx.get("zone")
     price = _pos(ctx.get("price"))
-    if price is None or not isinstance(zone, (list, tuple)) \
-            or len(zone) != 2:
+    if price is None:
         return None
-    bottom, top = _pos(zone[0]), _pos(zone[1])
+    # Runner passes {"bottom","top"} dict (geo7c: only
+    # list/tuple read, so the live zone read abstained);
+    # lying list reads stored.
+    bottom, top = _zone_bounds(ctx.get("zone"))
     if bottom is None or top is None or bottom >= top:
         return None  # inverted/corrupt zone is absent
     d = _dir(ctx.get("direction"))

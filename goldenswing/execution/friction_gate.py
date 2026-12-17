@@ -93,19 +93,26 @@ class FrictionAssessment:
             raise TypeError(
                 "FrictionAssessment is exact-type: a subclass "
                 "verdict is not a gate reading")
+        # dict.get/__setitem__, never stored.get (geo7): a
+        # lying dict subclass installed as __dict__
+        # claims a pass its stored content denies.
         stored = object.__getattribute__(self, "__dict__")
         for name in ("spread_price", "stop_distance", "ratio"):
-            stored[name] = _finite(stored.get(name))
-        detail = stored.get("detail")
-        stored["detail"] = str.__str__(detail)[:500] \
-            if isinstance(detail, str) else ""
-        if stored.get("refused") is not True \
+            dict.__setitem__(stored, name,
+                             _finite(dict.get(stored, name)))
+        detail = dict.get(stored, "detail")
+        dict.__setitem__(
+            stored, "detail",
+            str.__str__(detail)[:500]
+            if isinstance(detail, str) else "")
+        if dict.get(stored, "refused") is not True \
                 and not _pass_consistent(stored):
-            stored["refused"] = True
-            if not stored["detail"]:
-                stored["detail"] = (
-                    "friction gate: inconsistent/forged "
-                    "assessment — fail closed, no order")
+            dict.__setitem__(stored, "refused", True)
+            if not dict.get(stored, "detail"):
+                dict.__setitem__(stored, "detail",
+                                 "friction gate: inconsistent/"
+                                 "forged assessment — fail "
+                                 "closed, no order")
 
     def __getattribute__(self, name):
         # Verdict reads as stored + consistent (geo6): mutating
@@ -116,13 +123,13 @@ class FrictionAssessment:
                     "ratio", "detail"):
             stored = object.__getattribute__(self, "__dict__")
             if name == "refused":
-                return stored.get("refused") is not False \
+                return dict.get(stored, "refused") is not False \
                     or not _pass_consistent(stored)
             if name == "detail":
-                detail = stored.get("detail")
+                detail = dict.get(stored, "detail")
                 return str.__str__(detail)[:500] \
                     if isinstance(detail, str) else ""
-            return _finite(stored.get(name))
+            return _finite(dict.get(stored, name))
         return object.__getattribute__(self, name)
 
     @property
@@ -137,10 +144,10 @@ def _pass_consistent(stored: dict) -> bool:
     alone).  Geo6: the tolerance window is float noise only —
     a true ratio above 0.10 with a claimed ratio inside the
     old 1e-6 window is a refusal."""
-    spread = _finite(stored.get("spread_price"))
-    stop = _finite(stored.get("stop_distance"))
-    ratio = _finite(stored.get("ratio"))
-    return stored.get("refused") is False \
+    spread = _finite(dict.get(stored, "spread_price"))
+    stop = _finite(dict.get(stored, "stop_distance"))
+    ratio = _finite(dict.get(stored, "ratio"))
+    return dict.get(stored, "refused") is False \
         and spread is not None and stop is not None \
         and ratio is not None \
         and spread > _PASS_SPREAD_FLOOR \

@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import itertools
 import math
-import numbers
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
@@ -89,14 +88,58 @@ def _num(value) -> float | None:
         elif isinstance(value, Decimal):
             out = Decimal.__float__(value)
         elif isinstance(value, Fraction):
-            out = Fraction.__float__(value)
-        elif isinstance(value, numbers.Real):
-            out = float(value)
+            out = float(Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator")))
+        # geo7b: no numbers.Real branch — a virtual-Real
+        # dress stored far claiming near via __float__
+        # planned at the claim.  Honest producers are the
+        # concrete types above.
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
         return None
     return out if math.isfinite(out) else None
+
+def _exact_frac(value) -> Fraction | None:
+    """Exact stored rational (geo7b) for the planned-floor
+    boundary: dress a hair under 1.50R rounded onto the
+    floor in float and selected."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        if isinstance(value, np.floating):
+            if isinstance(value, np.longdouble):
+                num, den = np.longdouble.as_integer_ratio(value)
+                return Fraction(int(num), int(den))
+            out = np.floating.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, np.integer):
+            return Fraction(np.integer.__int__(value))
+        if isinstance(value, Decimal):
+            sign, digits, exponent = Decimal.as_tuple(value)
+            if not isinstance(exponent, int):
+                return None
+            num = 0
+            for digit in digits:
+                num = num * 10 + digit
+            if sign:
+                num = -num
+            if exponent >= 0:
+                return Fraction(num * 10 ** exponent)
+            return Fraction(num, 10 ** (-exponent))
+        if isinstance(value, Fraction):
+            return Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator"))
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
+    return None
 
 
 def _price(value) -> float | None:
@@ -121,8 +164,11 @@ def _stored_dict(value) -> dict | None:
     if not isinstance(value, dict):
         return None
     try:
+        # geo7b: only exact plain-str keys are evidence — a
+        # respelled key whose __eq__/__hash__ claim the exact
+        # key overwrote it in the dict itself.
         return {k: dict.__getitem__(value, k)
-                for k in dict.keys(value)}
+                for k in dict.keys(value) if type(k) is str}
     except Exception:  # noqa: BLE001 - corrupt container
         return None
 
@@ -146,20 +192,33 @@ def _snapshot_frame(frame):
     if frame is None:
         return None
     try:
-        n = len(frame)
-        cols = list(frame.columns)
-        index = list(frame.index)
+        # Stored data only (geo7b): fabricated column reads
+        # invented objectives from a flat stored frame.
+        if not isinstance(frame, pd.DataFrame):
+            return None
+        n = pd.DataFrame.__len__(frame)
+        stored_cols = pd.DataFrame.__dict__["columns"].__get__(
+            frame, pd.DataFrame)
+        col_names = [c for c in pd.Index.to_list(stored_cols)
+                     if type(c) is str]
+        stored_index = pd.DataFrame.__dict__["index"].__get__(
+            frame, pd.DataFrame)
+        index = pd.Index.to_list(stored_index)
         arrays = {}
         for col in ("open", "high", "low", "close"):
-            if col not in cols:
+            if col not in col_names:
                 return None
-            series = frame[col]
-            if getattr(series.dtype, "kind", "") not in "fiu" \
-                    or len(series) != n or len(index) != n:
+            series = pd.DataFrame.__getitem__(frame, col)
+            if not isinstance(series, pd.Series):
+                return None
+            dtype = pd.Series.__dict__["dtype"].fget(series)
+            if getattr(dtype, "kind", "") not in "fiu" \
+                    or pd.Series.__len__(series) != n \
+                    or len(index) != n:
                 return None
             arrays[col] = np.array(
-                series.to_numpy(dtype=float), dtype=float,
-                copy=True)
+                pd.Series.to_numpy(series, dtype=float),
+                dtype=float, copy=True)
         if not all(np.all(np.isfinite(a)) and np.all(a > 0)
                    and np.all(a <= _PRICE_MAX)
                    for a in arrays.values()) \
@@ -1006,7 +1065,9 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
     # cfg fields read exactly once (geo6b): a flipping
     # property cannot validate at the 1.50R floor and plan
     # at a claimed lower one.
-    floor = _num(getattr(cfg, "min_planned_net_rr", None))
+    _floor_raw = getattr(cfg, "min_planned_net_rr", None)
+    floor = _num(_floor_raw)
+    floor_e = _exact_frac(_floor_raw)
     step_r = _num(getattr(cfg, "min_ladder_step_r", None))
     min_net_rr = _num(getattr(cfg, "min_net_reward_risk", None))
     cfg_ok = isinstance(cfg, HotScalpConfig) \
@@ -1085,6 +1146,19 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             and not isinstance(leg_kinds, (list, tuple)):
         corrupt = True
     pairs = list(zip(prices, kinds))
+    mid_e, stop_e, spread_e = (_exact_frac(entry_mid),
+                               _exact_frac(stop),
+                               _exact_frac(spread))
+    entry_e = (mid_e + d * spread_e / 2
+               if mid_e is not None and spread_e is not None
+               and d != 0 else None)
+    risk_e = ((entry_e - stop_e) * d
+              if entry_e is not None and stop_e is not None
+              and d != 0 else None)
+    exact_by_price = {}
+    for _raw, _px in zip(raw_prices, prices):
+        if _px is not None:
+            exact_by_price.setdefault(_px, _exact_frac(_raw))
     if not corrupt:
         # Nearest-first, kinds riding their prices: an
         # unsorted hierarchy must not skip the nearer
@@ -1110,6 +1184,7 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
             if tf in ("M15", "H1") else None)
         if _price(src.get("price")) is None \
                 or _price(src.get("price")) != pairs[anchor_idx][0] \
+                or expected_source is None \
                 or source != expected_source \
                 or not (swing_ts is None
                         or (isinstance(swing_ts, str)
@@ -1152,7 +1227,15 @@ def _plan_targets(*, hierarchy_prices: list[float], direction: int,
                 reason = ("no net reward remains at the "
                           "attainable entry — the spread eats "
                           "the gross reward")
-            elif net_rr < floor:
+            elif (exact_by_price.get(price) is not None
+                    and entry_e is not None
+                    and spread_e is not None
+                    and risk_e is not None and risk_e > 0
+                    and floor_e is not None
+                    and (exact_by_price[price] - entry_e) * d
+                    - spread_e / 2 < floor_e * risk_e) or (
+                    exact_by_price.get(price) is None
+                    and net_rr < floor):
                 verdict = "rejected"
                 reason = (f"pays net reward {net_rr:.2f}R but "
                           f"below the {floor:.2f}R "

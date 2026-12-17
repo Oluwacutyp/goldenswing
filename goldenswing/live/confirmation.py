@@ -138,7 +138,11 @@ def _strict_num(value) -> float | None:
         elif isinstance(value, Decimal):
             out = Decimal.__float__(value)
         elif isinstance(value, Fraction):
-            out = Fraction.__float__(value)
+            # geo7b: __float__ reads numerator/denominator
+            # property claims; judge the stored pair.
+            out = float(Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator")))
         else:
             return None
     except Exception:  # noqa: BLE001 - unreadable stored value
@@ -160,6 +164,117 @@ def _exact_direction(value) -> int | None:
         return None
     return stored if stored in (1, -1) else None
 
+def _exact_frac(value) -> Fraction | None:
+    """Exact stored rational (geo7b): Decimal/Fraction/
+    longdouble a hair beyond a chase boundary rounded onto
+    it in float; boundaries judge the exact stored value.
+    Fraction numerator/denominator PROPERTIES are claims —
+    the stored _numerator/_denominator are the value."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        return None
+    try:
+        if isinstance(value, float):
+            out = float.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, int):
+            return Fraction(int.__int__(value))
+        if isinstance(value, np.floating):
+            if isinstance(value, np.longdouble):
+                num, den = np.longdouble.as_integer_ratio(value)
+                return Fraction(int(num), int(den))
+            out = np.floating.__float__(value)
+            return Fraction(out) if math.isfinite(out) else None
+        if isinstance(value, np.integer):
+            return Fraction(np.integer.__int__(value))
+        if isinstance(value, Decimal):
+            sign, digits, exponent = Decimal.as_tuple(value)
+            if not isinstance(exponent, int):
+                return None
+            num = 0
+            for digit in digits:
+                num = num * 10 + digit
+            if sign:
+                num = -num
+            if exponent >= 0:
+                return Fraction(num * 10 ** exponent)
+            return Fraction(num, 10 ** (-exponent))
+        if isinstance(value, Fraction):
+            return Fraction(
+                object.__getattribute__(value, "_numerator"),
+                object.__getattribute__(value, "_denominator"))
+    except Exception:  # noqa: BLE001 - unreadable stored value
+        return None
+    return None
+
+
+_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03b5": "e", "\u03bf": "o", "\u03c1": "p",
+    "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+    "\u03bc": "u",
+})
+
+
+def _fold_vocab(value) -> str:
+    """Vocabulary from stored text (geo7b): NFKC + confusable
+    homoglyphs + combining/format marks + punctuation all
+    fold to the word they spell — "missed\u0301", Cyrillic-
+    e "missed" and "missed!" bind as missed, never proceed
+    as an unknown verdict."""
+    if not isinstance(value, str):
+        return ""
+    folded = unicodedata.normalize("NFKC", str.__str__(value))
+    folded = folded.translate(_CONFUSABLES)
+    folded = unicodedata.normalize("NFD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
+    folded = unicodedata.normalize("NFC", folded).lower()
+    out = "".join(ch if ch.isalnum() else "_" for ch in folded)
+    return "_".join(part for part in out.split("_") if part)
+
+
+def _stored_frame(frame, cols=("open", "high", "low", "close")):
+    """(index, arrays) from the frame's STORED data (geo7b):
+    a DataFrame subclass whose __getitem__/columns/__len__
+    claim shifted bars (always lying, not just flipping)
+    is judged on what it stores via base-class reads;
+    lying column names fabricate no OHLC.  None = corrupt."""
+    if not isinstance(frame, pd.DataFrame):
+        return None
+    try:
+        n = pd.DataFrame.__len__(frame)
+        stored_cols = pd.DataFrame.__dict__["columns"].__get__(
+            frame, pd.DataFrame)
+        col_names = [c for c in pd.Index.to_list(stored_cols)
+                     if type(c) is str]
+        if not all(col in col_names for col in cols):
+            return None
+        stored_index = pd.DataFrame.__dict__["index"].__get__(
+            frame, pd.DataFrame)
+        index = pd.Index.to_list(stored_index)
+        if len(index) != n:
+            return None
+        arrays = {}
+        for col in cols:
+            series = pd.DataFrame.__getitem__(frame, col)
+            if not isinstance(series, pd.Series):
+                return None
+            dtype = pd.Series.__dict__["dtype"].fget(series)
+            if getattr(dtype, "kind", "") not in "fiu" \
+                    or pd.Series.__len__(series) != n:
+                return None
+            arrays[col] = np.array(
+                pd.Series.to_numpy(series, dtype=float),
+                dtype=float, copy=True)
+        return index, arrays
+    except Exception:  # noqa: BLE001 - corrupt frame shape
+        return None
+
 
 def _canonical_decision(value) -> str:
     """Decision vocabulary from the STORED text (geo6b):
@@ -169,13 +284,7 @@ def _canonical_decision(value) -> str:
     the do-not-chase verdict binds however it is spelled.
     Unknown stored text stays unknown (documented fail-open
     for verdicts this gate does not know)."""
-    if not isinstance(value, str):
-        return ""
-    stored = str.__str__(value)
-    folded = unicodedata.normalize("NFKC", stored)
-    folded = "".join(ch for ch in folded
-                     if unicodedata.category(ch) != "Cf")
-    return folded.strip().lower()
+    return _fold_vocab(value)
 
 
 def _stored_dict(value) -> dict | None:
@@ -184,8 +293,11 @@ def _stored_dict(value) -> dict | None:
     if not isinstance(value, dict):
         return None
     try:
+        # geo7b: only exact plain-str keys are evidence — a
+        # respelled key whose __eq__/__hash__ claim the exact
+        # key overwrote it in the dict itself.
         return {k: dict.__getitem__(value, k)
-                for k in dict.keys(value)}
+                for k in dict.keys(value) if type(k) is str}
     except Exception:  # noqa: BLE001 - corrupt container
         return None
 
@@ -390,10 +502,12 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
                           atr: float) -> ConfirmVerdict:
     """STATE 4: CHoCH/BOS + FVG price + time overlap."""
     base = ConfirmVerdict()
+    atr_e = _exact_frac(atr)
     atr_v = _strict_num(atr)
     dir_v = _exact_direction(direction)
     try:
-        n_bars = len(frame) if frame is not None else 0
+        n_bars = pd.DataFrame.__len__(frame) \
+            if isinstance(frame, pd.DataFrame) else 0
     except Exception:  # noqa: BLE001 - hostile frame shape
         n_bars = 0
     if frame is None or n_bars < 2 or atr_v is None \
@@ -415,20 +529,10 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         base.log = "FVG without CHoCH/BOS — awaiting FVG"
         return base
     try:
-        cols = list(frame.columns)
-        index = list(frame.index)
-        arrays = {}
-        for col in ("open", "high", "low", "close"):
-            if col not in cols:
-                raise ValueError("corrupt OHLC shape")
-            series = frame[col]
-            if getattr(series.dtype, "kind", "") not in "fiu" \
-                    or len(series) != n_bars \
-                    or len(index) != n_bars:
-                raise ValueError("corrupt OHLC shape")
-            arrays[col] = np.array(
-                series.to_numpy(dtype=float), dtype=float,
-                copy=True)
+        stored = _stored_frame(frame)
+        if stored is None:
+            raise ValueError("corrupt OHLC shape")
+        index, arrays = stored
         if not all(np.all(np.isfinite(a)) and np.all(a > 0)
                    and np.all(a <= 1e7)
                    for a in arrays.values()) \
@@ -446,6 +550,8 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     n = n_bars
     top = _strict_num(fvg.get("top"))
     bottom = _strict_num(fvg.get("bottom"))
+    top_e = _exact_frac(fvg.get("top"))
+    bottom_e = _exact_frac(fvg.get("bottom"))
     fvg_pos_v = _strict_num(fvg.get("bar_pos", -1))
     if top is None or bottom is None or top <= 0 or bottom <= 0 \
             or top < bottom \
@@ -536,11 +642,22 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         overlap = min(abs(first["price"] - top),
                       abs(first["price"] - bottom)) / atr
     base.overlap_atr = overlap
+    overlap_e = (
+        Fraction(0) if bottom_e is not None
+        and top_e is not None
+        and bottom_e <= Fraction(first["price"]) <= top_e
+        else min(abs(Fraction(first["price"]) - top_e),
+                 abs(Fraction(first["price"]) - bottom_e)) / atr_e
+        if top_e is not None and bottom_e is not None
+        and atr_e is not None and atr_e > 0 else None)
     base.break_price = first["price"]
     base.break_pos = first["pos"]
     # CHoCH extreme = the broken swing level (BOS-hold reference).
     base.choch_extreme = float(first["swing"])
-    if overlap > _cap_ceiling(PRICE_FAR_ATR, 0.5):
+    if (overlap_e is not None and overlap_e
+            > Fraction(_cap_ceiling(PRICE_FAR_ATR, 0.5))) or (
+            overlap_e is None
+            and overlap > _cap_ceiling(PRICE_FAR_ATR, 0.5)):
         base.decision = "wait_retracement"
         base.kind = "msb" if msb else first["kind"]
         base.log = (f"CHoCH far from FVG, no overlap "
@@ -605,6 +722,14 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
     last_close = float(c[-1])
     dist_to_fvg = 0.0 if bottom <= last_close <= top else \
         min(abs(last_close - top), abs(last_close - bottom)) / atr
+    dist_to_fvg_e = (
+        Fraction(0) if bottom_e is not None
+        and top_e is not None
+        and bottom_e <= Fraction(last_close) <= top_e
+        else min(abs(Fraction(last_close) - top_e),
+                 abs(Fraction(last_close) - bottom_e)) / atr_e
+        if top_e is not None and bottom_e is not None
+        and atr_e is not None and atr_e > 0 else None)
     bos_holds = True
     # BOS holds = no close back through the CHoCH extreme
     # (the broken swing level) after CHoCH.
@@ -638,7 +763,11 @@ def evaluate_confirmation(frame, *, displacement, direction: int,
         base.log = ("complex pullback, FVG unmitigated, BOS "
                     "holds, window extended to 12 M15")
         return base
-    if dist_to_fvg > _cap_ceiling(MISSED_RUNAWAY_ATR, 1.0):
+    if (dist_to_fvg_e is not None and dist_to_fvg_e
+            > Fraction(_cap_ceiling(
+                MISSED_RUNAWAY_ATR, 1.0))) or (
+            dist_to_fvg_e is None and dist_to_fvg
+            > _cap_ceiling(MISSED_RUNAWAY_ATR, 1.0)):
         base.decision = "missed"
         base.log = (f"missed retracement, FVG left behind "
                     f"(price {dist_to_fvg:.1f} ATR away, "

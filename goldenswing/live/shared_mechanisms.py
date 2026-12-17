@@ -43,10 +43,12 @@ re-priced.
 """
 from __future__ import annotations
 
+import array
 import itertools
 import math
 import numbers
 import unicodedata
+from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 
@@ -164,29 +166,46 @@ def _direction(value) -> int:
     return 0
 
 
+def _stored_iter(values):
+    """Iterator over a stored container's own items, read
+    through the base class — or None when ``values`` is not a
+    stored container.  Geo6/7: a list/tuple/set/deque/array/
+    ndarray subclass is judged on what it stores, never a
+    lying ``__iter__`` claiming a clearing target list.  A
+    masked array reads through the masked base, so a masked
+    rung stays masked (geo6).  No user code runs here."""
+    for base, kind in ((list, list), (tuple, tuple),
+                       (frozenset, frozenset), (set, set),
+                       (deque, deque), (array.array, array.array)):
+        if isinstance(values, kind):
+            return base.__iter__(values)
+    masked = None
+    for base in type(values).__mro__:
+        if base.__module__.startswith("numpy.ma") \
+                and base.__name__ == "MaskedArray":
+            masked = base
+            break
+        if base.__module__ == "numpy" \
+                and base.__name__ == "ndarray":
+            return (masked or base).__iter__(values)
+    return None
+
+
 def _bounded_seq(values, cap=_MAX_LEVELS):
     """At most ``cap + 1`` items of an iterable, or None when
     the container is corrupt / hostile / over the cap.  A
     scalar is one item; None is [].  Never drains unbounded."""
     if values is None:
         return []
-    if isinstance(values, (str, bytes, dict)):
+    # Bytes-like containers iterate byte values, not prices
+    # (geo7: bytearray([12]) minted a trade on a 10.0 entry);
+    # a string iterates characters, a dict labels.
+    if isinstance(values, (str, bytes, bytearray, dict,
+                               memoryview)):
         return None
-    # Geo6: a list/tuple/set subclass is read through the base
-    # class iterator — its stored items, never a lying
-    # ``__iter__`` claiming a valid ladder/target list.  Any
-    # other iterable (generator, numpy array) is read once
-    # into a snapshot; its elements are judged stored.
     try:
-        if isinstance(values, list):
-            it = list.__iter__(values)
-        elif isinstance(values, tuple):
-            it = tuple.__iter__(values)
-        elif isinstance(values, frozenset):
-            it = frozenset.__iter__(values)
-        elif isinstance(values, set):
-            it = set.__iter__(values)
-        else:
+        it = _stored_iter(values)
+        if it is None:
             it = iter(values)
         seq = list(itertools.islice(it, cap + 1))
     except TypeError:
@@ -196,16 +215,135 @@ def _bounded_seq(values, cap=_MAX_LEVELS):
     return seq if len(seq) <= cap else None
 
 
+def _bounded_seqs(containers) -> list:
+    """Bounded snapshots of several containers, stored
+    containers first (geo7): a generator consumed first must
+    not forge — by appending to or mutating — a stored
+    container read second.  Stored snapshots run no user
+    code, so taking them first closes the window."""
+    pending = object()
+    seqs: list = [pending] * len(containers)
+    for stored_first in (True, False):
+        for i, values in enumerate(containers):
+            if seqs[i] is not pending:
+                continue
+            if values is None:
+                seqs[i] = []
+            elif (_stored_iter(values) is not None) \
+                    is stored_first:
+                seqs[i] = _bounded_seq(values)
+    return seqs
+
+
+def _prices_from_seq(seq) -> list[float] | None:
+    if seq is None:
+        return None
+    out = [_price(v) for v in seq]
+    return None if any(v is None for v in out) else out
+
+
 def _price_list(values) -> list[float] | None:
     """Declared prices as a list, or None when the container or
     any element is corrupt.  A string iterates characters and a
     dict iterates labels — neither is a target list.  A scalar
     price is one declared target.  None/empty is []."""
-    seq = _bounded_seq(values)
-    if seq is None:
-        return None
-    out = [_price(v) for v in seq]
-    return None if any(v is None for v in out) else out
+    return _prices_from_seq(_bounded_seq(values))
+
+
+# Deep-snapshot sentinel: a nested value too deep / wide /
+# respelled to snapshot is junk wherever it is judged.
+_JUNK = object()
+
+
+def _snapshot_value(value, registry=None):
+    """A deep copy of a nested container value (geo7).
+
+    Two phases: every stored container is copied first, with
+    no user callback; only then is each copied dict's own
+    ``get`` checked against its stored items (the geo5
+    hostile-dict rule — a deep copy must not launder a
+    hostile dict into a plain one).  A disagreeing/raising
+    dict node becomes junk in the copy.  By the time any
+    callback fires, everything judged is already copied, so
+    the callback cannot rewrite legs/fractions in place
+    while they are being validated.  Scalars pass through
+    and are judged on their stored value downstream."""
+    own_registry = registry is None
+    if own_registry:
+        registry = []
+
+    def snap(v, depth, setter):
+        if depth > 6:
+            return _JUNK
+        if isinstance(v, dict):
+            try:
+                items = list(dict.items(v))
+            except Exception:  # noqa: BLE001 - hostile dict
+                return _JUNK
+            if len(items) > _MAX_LEVELS or any(
+                    type(k) is not str for k, _ in items):
+                return _JUNK
+            out = {}
+            registry.append((v, items, setter))
+            for k, item in items:
+                out[k] = snap(item, depth + 1,
+                              lambda junk, out=out, k=k:
+                              out.__setitem__(k, junk))
+            return out
+        it = _stored_iter(v)
+        if it is not None:
+            seq = list(itertools.islice(it, _MAX_LEVELS + 1))
+            if len(seq) > _MAX_LEVELS:
+                return _JUNK
+            out = [None] * len(seq)
+            for i, item in enumerate(seq):
+                out[i] = snap(item, depth + 1,
+                              lambda junk, out=out, i=i:
+                              out.__setitem__(i, junk))
+            return out
+        return v
+
+    root = [None]
+    copied = snap(value, 0, lambda junk: root.__setitem__(0, junk))
+    if own_registry:
+        _run_snapshot_checks(registry)
+    # With a shared registry the caller runs the checks once
+    # every sibling value is copied (geo7 cross-value window:
+    # a nested callback must not rewrite a not-yet-copied
+    # fractions list); the root box rides the registry so a
+    # disagreeing root still patches to junk.
+    else:
+        registry.append((None, root, None))
+    return (root, copied) if not own_registry else \
+        root[0] if root[0] is not None else copied
+
+
+def _run_snapshot_checks(registry):
+    for original, items, setter in registry:
+        if original is not None \
+                and not _dict_get_agrees(original, items):
+            setter(_JUNK)
+
+
+def _snapshot_values(values, registry=None):
+    """Deep snapshots of several values, ALL copied before
+    ANY get callback fires (see ``_snapshot_value``).  With a
+    shared ``registry`` the checks are the caller's to run
+    later; roots then resolve after those checks."""
+    own = registry is None
+    if own:
+        registry = []
+    roots = [_snapshot_value(v, registry) for v in values]
+    if own:
+        _run_snapshot_checks(registry)
+        return [root[0] if root[0] is not None else copied
+                for root, copied in roots]
+    return roots
+
+
+def _resolve_roots(roots):
+    return [root[0] if root[0] is not None else copied
+            for root, copied in roots]
 
 
 # ------------------------------------------------------- 1. R floor
@@ -223,13 +361,17 @@ def _net_r(*, attainable: float, stop: float, target: float,
     return net if math.isfinite(net) else 0.0
 
 
-def _dict_snapshot(mapping) -> dict | None:
-    """A dict's STORED items as a plain dict, read once, or
-    None.  Geo6: a dict subclass whose ``get`` claims a valid
-    leg/ladder while storing junk is read through
-    ``dict.items`` — stored content only.  Keys must be exact
-    plain strings: a lying str-subclass key (stored "junk",
-    claiming "price" via hash/eq) is corrupt, never a field."""
+def _dict_stored(mapping, registry=None):
+    """(deep snapshot, original items) of a dict's STORED
+    content, read with no user callback, or None.  Geo6: a
+    dict subclass whose ``get`` claims a valid leg/ladder
+    while storing junk is read through ``dict.items``.
+    Keys must be exact plain strings: a lying str-subclass
+    key (stored "junk", claiming "price" via hash/eq) is
+    corrupt, never a field.  Geo7: values are deep-copied
+    here, before any ``get`` callback can fire, so the
+    callback cannot rewrite nested legs/fractions in place
+    while they are being validated."""
     if not isinstance(mapping, dict):
         return None
     try:
@@ -238,18 +380,56 @@ def _dict_snapshot(mapping) -> dict | None:
         return None
     if any(type(k) is not str for k, _ in items):
         return None
+    if registry is not None:
+        # Checks deferred to the caller; values resolve then.
+        roots = _snapshot_values([v for _, v in items], registry)
+        return (({k: root for (k, _), root
+                  in zip(items, roots)}, items), True)
+    copied = _snapshot_values([v for _, v in items])
+    return ({k: v for (k, _), v in zip(items, copied)}, items)
+
+
+def _dict_get_agrees(mapping, items) -> bool:
     # A dict whose own ``get`` disagrees with its stored items
     # (or raises — geo5's hostile dict) is corrupt shape, even
     # when the stored items look valid: two readings of one
     # record is exactly the ambiguity fail-closed rejects.
-    # The snapshot above is what gets judged either way.
+    # The snapshot taken before this check is what gets judged
+    # either way; the callback cannot rewrite it (geo7).
     for key, value in items:
         try:
             if mapping.get(key) is not value:
-                return None
+                return False
         except Exception:  # noqa: BLE001 - hostile dict subclass
-            return None
-    return dict(items)
+            return False
+    return True
+
+
+def _dict_snapshot(mapping) -> dict | None:
+    """A dict's STORED items as a plain dict, read once, or
+    None (see ``_dict_stored``)."""
+    stored = _dict_stored(mapping)
+    if stored is None:
+        return None
+    snapshot, items = stored
+    return snapshot if _dict_get_agrees(mapping, items) else None
+
+
+def _dict_snapshots(seq) -> list:
+    """Snapshots of every dict in ``seq`` (None elsewhere),
+    ALL stored content copied before ANY ``get`` callback
+    fires (geo7): leg 1's callback mutating leg 2's dict in
+    place must not rewrite the ladder being validated."""
+    stored = [_dict_stored(item) for item in seq]
+    out = []
+    for item, entry in zip(seq, stored):
+        if entry is None:
+            out.append(None)
+            continue
+        snapshot, items = entry
+        out.append(snapshot
+                   if _dict_get_agrees(item, items) else None)
+    return out
 
 
 # Homoglyphs that respell a field name without changing how
@@ -274,7 +454,36 @@ def _canonical_key(key: str) -> str:
                    if ch not in "_- .\u200b\u200c\u200d\ufeff")
 
 
-def _extension_levels(values) -> list[tuple[float, str]]:
+def _prepare_extensions(values):
+    """Extension entries snapshotted with no user callback,
+    or None when the container is corrupt.  Geo7: a stored
+    container is prepared BEFORE a generator of declared
+    targets is consumed, so the generator cannot forge an
+    extension level by appending to / mutating the container
+    mid-read; every dict's stored content is copied before
+    any ``get`` callback fires (that check is deferred to
+    judging, where it can no longer rewrite anything)."""
+    seq = _bounded_seq(values)
+    if seq is None:
+        return None
+    # One shared registry: NO get callback fires during
+    # prepare, nested or otherwise (see docstring).
+    registry: list = []
+    prepared = []
+    for item in seq:
+        if isinstance(item, dict):
+            prepared.append(
+                ("dict", _dict_stored(item, registry), item))
+        elif isinstance(item, (list, tuple)):
+            prepared.append(
+                ("pair", _snapshot_value(item, registry), None))
+        else:
+            prepared.append(("junk", None, None))
+    return prepared, registry
+
+
+def _extension_levels(values=None, prepared=_JUNK
+                      ) -> list[tuple[float, str]]:
     """Real levels beyond the declared targets, with provenance.
 
     Each entry is ``(price, source)`` or a dict carrying
@@ -283,17 +492,32 @@ def _extension_levels(values) -> list[tuple[float, str]]:
     NaN — none is a real level, and an invented extension
     would trade geometry nobody measured.  A level without a
     named source is dropped too: provenance is the point."""
-    seq = _bounded_seq(values)
-    if seq is None:
+    if prepared is _JUNK:
+        prepared = _prepare_extensions(values)
+    if prepared is None:
         return []
+    entries, registry = prepared
+    # Deferred get-agreement checks (geo7): every stored
+    # snapshot already exists, so a callback mutating a later
+    # entry in place rewrites nothing that gets judged.
+    _run_snapshot_checks(registry)
+    snaps = []
+    for kind, entry, original in entries:
+        if kind == "dict" and entry is not None:
+            (snap_roots, items), _deferred = entry
+            snapshot = {k: _resolve_roots([root])[0]
+                        for k, root in snap_roots.items()}
+            snaps.append(snapshot if _dict_get_agrees(
+                original, items) else None)
+        else:
+            snaps.append(None)
     out: list[tuple[float, str]] = []
-    for item in seq:
-        if isinstance(item, dict):
+    for (kind, item, _original), snap in zip(entries, snaps):
+        if kind == "dict":
             # Stored items, read once (geo6): a lying dict
             # subclass, a respelled/extra key, or two price
             # fields disagreeing (level vs price) is ambiguous
             # provenance — the entry is dropped, never guessed.
-            snap = _dict_snapshot(item)
             if snap is None or not set(snap) <= {
                     "level", "target", "price", "source"}:
                 continue
@@ -303,10 +527,11 @@ def _extension_levels(values) -> list[tuple[float, str]]:
                 continue
             price = _price(snap[price_keys[0]])
             source = _stored_str(snap["source"])
-        elif isinstance(item, (list, tuple)):
+        elif kind == "pair":
             # Stored pair (geo6): a tuple subclass lying via
             # __getitem__/__len__ reads as what it stores.
-            pair = _bounded_seq(item, cap=2)
+            pair = _bounded_seq(
+                _resolve_roots([item])[0], cap=2)
             if pair is None or len(pair) != 2:
                 continue
             price, source = _price(pair[0]), _stored_str(pair[1])
@@ -429,6 +654,12 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
                 "reason": "r_floor: stop distance / spread "
                           "outside the sane envelope — corrupt "
                           "geometry, no trade"}
+    # Geo7: a stored extension container is snapshotted
+    # before the declared targets are consumed — a generator
+    # of targets must not forge an extension level by
+    # appending to / mutating it mid-read.
+    prepared_ext = _prepare_extensions(extension_levels) \
+        if _stored_iter(extension_levels) is not None else _JUNK
     declared = _price_list(targets)
     if declared is None:
         return {**refuse,
@@ -487,7 +718,10 @@ def assess_r_floor(*, entry_fill: float, stop: float, direction: int,
     # the planned rung exactly as in plan_further above, so
     # ladder spacing is measured from the planned target.
     extensions = sorted(
-        ((p, s) for p, s in _extension_levels(extension_levels)
+        ((p, s) for p, s in _extension_levels(
+            extension_levels,
+            prepared=None if prepared_ext is _JUNK
+            else prepared_ext)
          if (p - first) * d > 0),
         key=lambda ps: (ps[0] - attainable) * d) \
         if first_r >= floor_f - 0.25 else []
@@ -628,19 +862,23 @@ def _valid_legs(raw, direction: int = 0) -> list | None:
     proportional to the R gaps (one implied risk, one implied
     entry inside the sane envelope).  Anything else is no
     ladder — bank nothing, journal nothing."""
-    if isinstance(raw, (str, bytes, dict)):
+    if isinstance(raw, (str, bytes, bytearray, dict,
+                             memoryview)):
         return None
     seq = _bounded_seq(raw)
     if seq is None or len(seq) != 3:
         return None
     legs = []
-    for leg, role, frac in zip(seq, ("tp1", "tp2", "runner"),
-                               LADDER_FRACTIONS):
+    # All legs snapshotted before any get callback fires
+    # (geo7): leg 1's callback mutating leg 2 in place must
+    # not rewrite the ladder being validated.
+    snaps = _dict_snapshots(seq)
+    for snap, role, frac in zip(snaps, ("tp1", "tp2", "runner"),
+                                LADDER_FRACTIONS):
         # Stored items, exact declared keys (geo6): a lying
         # dict subclass, an extra/respelled key ("price\\u200b"
         # beside "price"), a str subclass claiming the role/
         # source, or a lying price scalar is no declared leg.
-        snap = _dict_snapshot(leg)
         if snap is None or set(snap) != {
                 "role", "price", "fraction", "r_multiple",
                 "source"} \
@@ -708,15 +946,22 @@ class LadderDeclaration:
                 "declaration is not a declared ladder")
         stored = object.__getattribute__(self, "__dict__")
         for name in ("tp1", "tp2", "runner"):
-            stored[name] = _num(stored.get(name))
-        raw_legs = stored.get("legs")
+            dict.__setitem__(
+                stored, name, _num(dict.get(stored, name)))
+        raw_legs = dict.get(stored, "legs")
         if isinstance(raw_legs, (list, tuple)):
-            snapshot = []
-            for leg in _bounded_seq(raw_legs, cap=_MAX_LEVELS) \
-                    or []:
-                snap = _dict_snapshot(leg)
-                snapshot.append(snap if snap is not None else leg)
-            stored["legs"] = snapshot
+            seq = _bounded_seq(raw_legs, cap=_MAX_LEVELS) or []
+            # Batch snapshot (geo7): no leg's get callback
+            # fires until every leg's stored content is copied.
+            snaps = _dict_snapshots(seq)
+            # A corrupt dict leg snapshots as junk, never as
+            # the original object (geo7): a sibling's get
+            # callback may have mutated that original into a
+            # valid leg during the agreement checks.
+            dict.__setitem__(stored, "legs", [
+                snap if snap is not None
+                else {} if isinstance(leg, dict) else leg
+                for snap, leg in zip(snaps, seq)])
 
     def __getattribute__(self, name):
         # Fields read as stored (geo6): a mutated/forged
@@ -724,8 +969,11 @@ class LadderDeclaration:
         # access; nothing else can claim a different ladder.
         if name in ("tp1", "tp2", "runner", "legs"):
             stored = object.__getattribute__(self, "__dict__")
-            return stored.get(
-                name, [] if name == "legs" else None)
+            # dict.get, never stored.get (geo7): a lying dict
+            # subclass installed as __dict__ claims a ladder
+            # its stored content denies.
+            return dict.get(
+                stored, name, [] if name == "legs" else None)
         return object.__getattribute__(self, name)
 
     def journal(self) -> dict:
@@ -740,10 +988,10 @@ class LadderDeclaration:
         if type(self) is not LadderDeclaration:
             return empty
         stored = object.__getattribute__(self, "__dict__")
-        legs = _valid_legs(stored.get("legs"))
+        legs = _valid_legs(dict.get(stored, "legs"))
         if legs is None:
             return empty
-        fields = [_price(stored.get(name))
+        fields = [_price(dict.get(stored, name))
                   for name in ("tp1", "tp2", "runner")]
         # Exact agreement (geo6): a tp field a hair off its
         # leg price is not the declared ladder.
@@ -802,8 +1050,11 @@ def declare_ladder(*, entry: float, stop: float, direction: int,
         return LadderDeclaration(None, None, None, [])
     ahead: list[float] = []
     declared_any = False
-    for src in (targets, structural_levels):
-        prices = _price_list(src)
+    # Stored containers snapshotted before any generator is
+    # consumed (geo7): a targets generator must not forge a
+    # structural level by appending to that list mid-read.
+    for seq in _bounded_seqs([targets, structural_levels]):
+        prices = _prices_from_seq(seq)
         if prices is None:
             return LadderDeclaration(None, None, None, [])
         if prices:
@@ -875,10 +1126,10 @@ _JOURNAL_KEYS = ("tp1", "tp2", "runner", "legs", "fractions")
 def _ladder_legs(ladder, direction: int = 0) -> list | None:
     if type(ladder) is LadderDeclaration:
         stored = object.__getattribute__(ladder, "__dict__")
-        legs = _valid_legs(stored.get("legs"), direction)
+        legs = _valid_legs(dict.get(stored, "legs"), direction)
         if legs is None:
             return None
-        fields = [_price(stored.get(name))
+        fields = [_price(dict.get(stored, name))
                   for name in ("tp1", "tp2", "runner")]
         if any(f is None or f != leg["price"]
                for f, leg in zip(fields, legs)):
