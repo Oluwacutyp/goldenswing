@@ -41,6 +41,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pandas as pd
 
@@ -278,9 +279,20 @@ def _numeric_series(series) -> pd.Series:
                          dtype=float)
     if pd.api.types.is_numeric_dtype(dtype):
         return series.astype(float)
-    return series.map(
-        lambda v: _fin(v) if _fin(v) is not None else float("nan")
-    ).astype(float)
+    def _num(v):
+        # Exact Decimal dress (feed8a audit): Decimal prices
+        # are honest numbers; NaN/inf/denormal/huge Decimals
+        # are absent like any other corrupt print.
+        if type(v) is Decimal:
+            try:
+                v = float(v)
+            except (OverflowError, ValueError):
+                return float("nan")
+            return v if math.isfinite(v) else float("nan")
+        f = _fin(v)
+        return f if f is not None else float("nan")
+
+    return series.map(_num).astype(float)
 
 
 def _tf_tuple(value, default=()) -> tuple[str, ...]:
@@ -1354,6 +1366,34 @@ class MT5Feed:
             return False, f"reconnect failed: {exc}"
 
     # --------------------------------------------------------------- bars
+    @staticmethod
+    def _plain_tf(tf) -> str | None:
+        """Plain known TF name, or None (feed8a audit): an
+        eq/format-lying str subclass misrouted _closed_only
+        into the MN1 branch and closed_bar_close into H4."""
+        plain = _plain_str(tf)
+        return plain if plain in _TF_CONSTS else None
+
+    def _check_bar_identity(self, expected_symbol,
+                            offset0) -> None:
+        """TOCTOU gate (feed8a audit): a broker callback
+        flipping shutdown / cfg.symbol / UTC offset during
+        symbol_select/copy_rates still served bars stamped
+        and labelled under the flipped identity."""
+        if self._is_shutdown():
+            raise MT5Unavailable(
+                "MT5 feed shut down during bar fetch")
+        if expected_symbol is not None \
+                and self._feed_symbol() != expected_symbol:
+            raise MT5Unavailable(
+                "MT5 feed symbol changed during bar fetch "
+                f"({expected_symbol!r} -> "
+                f"{self._feed_symbol()!r})")
+        if self._offset_seconds() != offset0:
+            raise MT5Unavailable(
+                "MT5 UTC offset changed during bar fetch "
+                f"({offset0!r} -> {self._offset_seconds()!r})")
+
     def _tf_const(self, tf: str) -> int:
         # Exact canonical const only: True/1.5 int()-truncated
         # to a WRONG timeframe, 999 fetched an unknown clock,
@@ -1364,8 +1404,10 @@ class MT5Feed:
         # enforced: a const that is canonical for another TF
         # but unique here still names one real clock, and the
         # spacing floor in warm/fetch catches a mislabel.)
-        if not isinstance(tf, str) or tf not in _TF_CONSTS:
+        plain_tf = self._plain_tf(tf)
+        if plain_tf is None:
             raise MT5Unavailable(f"invalid timeframe {tf!r}")
+        tf = plain_tf
         mt5 = self._lib()
         const = _exact_int(_attr(mt5, f"TIMEFRAME_{tf}"))
         if const is None or const not in _TF_CONSTS.values():
@@ -1669,8 +1711,13 @@ class MT5Feed:
         # Two periods: the latest CLOSED bar opened up to two
         # periods ago (MN1 at month-end, W1 late in the week);
         # the forming bar is one period fresher than that.
-        period = timedelta(seconds=_TF_PERIOD_S.get(tf, 3600.0))
+        tf = self._plain_tf(tf)
+        period = timedelta(
+            seconds=_TF_PERIOD_S.get(tf, 3600.0))
         base = self._warm_stale_after(tf) + 2 * period
+        now = _aware_utc(now)
+        if now is None:
+            return base
         try:
             from ..live.market_hours import (
                 last_market_close,
@@ -1692,11 +1739,22 @@ class MT5Feed:
         not this timeframe's.  Broker offsets snap to whole/
         half hours, so hourly+ opens sit at :00/:30 UTC and
         sub-hourly opens on their minute grid."""
-        if frame is None or len(frame) < 3 \
-                or tf not in _TF_PERIOD_S:
-            # <3 bars cannot prove a series clock; depth
-            # floors already name those degraded.
+        tf = MT5Feed._plain_tf(tf)
+        if tf is None:
+            return "unknown timeframe"
+        if frame is None or len(frame) < 2:
+            # One bar: depth floors name it degraded/thin;
+            # two bars prove the series clock (feed8a).
             return None
+        if type(frame) is not pd.DataFrame \
+                or not isinstance(frame.index, pd.DatetimeIndex) \
+                or frame.index.tz is None \
+                or bool(frame.index.hasnans):
+            return "bar stamps unreadable"
+        # Two bars prove the clock (feed8a audit): H1 opens
+        # at :37 cannot come from a whole/half-hour broker
+        # offset; the old <3 exemption served thin off-grid
+        # frames as a healthy refresh/range.
         period = _TF_PERIOD_S[tf]
         minutes = frame.index.minute
         seconds = frame.index.second
@@ -1718,18 +1776,42 @@ class MT5Feed:
         differ).  Wrong-TF spacing (M5 bars wearing H1) and a
         stale latest bar are fail-closed, never served
         healthy (feed4a audit)."""
+        tf = self._plain_tf(tf)
+        if tf is None:
+            return "unknown timeframe"
         if frame is None or len(frame) == 0:
             return "no bars"
+        if type(frame) is not pd.DataFrame \
+                or not isinstance(frame.index, pd.DatetimeIndex) \
+                or frame.index.tz is None \
+                or bool(frame.index.hasnans):
+            # Naive/RangeIndex/NaT frames crashed raw here
+            # (feed8a audit); unreadable stamps never live.
+            return "bar stamps unreadable"
+        now = _aware_utc(now)
+        if now is None:
+            return "freshness clock unreadable"
         if not frame.index.is_monotonic_increasing:
             return "bar stamps out of order"
         latest = frame.index[-1].to_pydatetime()
         age = now - latest
+        if age < -timedelta(seconds=_FUTURE_SKEW_S):
+            # Future latest bar (feed8a audit): negative age
+            # passed every staleness bound.
+            return f"future latest bar {frame.index[-1]}"
         if age > self._freshness_allowance(tf, now):
             return f"stale latest bar {frame.index[-1]}"
         grid = self._grid_error(tf, frame)
         if grid is not None:
             return grid
-        if len(frame) >= 3 and tf in _TF_PERIOD_S:
+        if len(frame) >= 2 and tf != "MN1":
+            # Thin sub-period spacing (feed8a audit): two
+            # M5-spaced bars wearing H1 passed under len>=3.
+            _diffs = frame.index.to_series().diff() \
+                .dt.total_seconds().dropna()
+            if bool((_diffs < _TF_PERIOD_S[tf] - 1.0).any()):
+                return f"sub-{tf} bar spacing (off-grid)"
+        if len(frame) >= 3:
             diffs = frame.index.to_series().diff() \
                 .dt.total_seconds().dropna()
             if tf == "MN1":
@@ -1770,6 +1852,8 @@ class MT5Feed:
         if mid is None or mid <= 0 or frame is None \
                 or len(frame) == 0:
             return None
+        if type(frame) is not pd.DataFrame:
+            return "bar scale unreadable (frame subclass)"
         try:
             close = _fin(frame["close"].iloc[-1])
             # Median too (feed6r audit): a foreign-scale head
@@ -1798,7 +1882,8 @@ class MT5Feed:
         self._cursor_errors.pop(tf, None)
 
     def bars_for(self, symbol: str, tf: str, count: int, *,
-                 warn_short: bool = True) -> pd.DataFrame:
+                 warn_short: bool = True,
+                 _feed_symbol_expected=None) -> pd.DataFrame:
         """Latest ``count`` bars for an arbitrary symbol (e.g. DXY)
         — same contract as :meth:`bars` (forming bar included).
 
@@ -1825,11 +1910,13 @@ class MT5Feed:
         if count_i is None or not 1 <= count_i <= 100000:
             raise MT5Unavailable(f"invalid bar count {count!r}")
         count = count_i
+        offset0 = self._offset_seconds()
         try:
             selected = mt5.symbol_select(symbol, True) is True
         except Exception as exc:
             raise MT5Unavailable(
                 f"symbol_select({symbol}) raised: {exc}") from exc
+        self._check_bar_identity(_feed_symbol_expected, offset0)
         if not selected:
             raise MT5Unavailable(
                 f"symbol_select({symbol}) failed — the broker does not "
@@ -1842,6 +1929,8 @@ class MT5Feed:
             and 1 <= retries <= 20 else 3
         last_err: object = None
         for attempt in range(1, retries + 1):
+            self._check_bar_identity(
+                _feed_symbol_expected, offset0)
             try:
                 rates = mt5.copy_rates_from_pos(
                     symbol, self._tf_const(tf), 0, count)
@@ -1876,6 +1965,8 @@ class MT5Feed:
                         "will be thinner than 3 years",
                         symbol, tf, len(rates), count)
                 frame = self._frame(rates, expected_symbol=symbol)
+                self._check_bar_identity(
+                    _feed_symbol_expected, offset0)
                 # Over-return cap: count=5 returning 1000 bars
                 # served all 1000; latest `count` clean bars
                 # is the deal (cap after cleaning so corrupt/
@@ -1915,8 +2006,9 @@ class MT5Feed:
             raise MT5Unavailable(
                 "invalid feed symbol "
                 f"{_plain_str(_cfg_attr(self.cfg, 'symbol'))!r}")
-        return self.bars_for(symbol, tf, count,
-                             warn_short=warn_short)
+        return self.bars_for(
+            symbol, tf, count, warn_short=warn_short,
+            _feed_symbol_expected=symbol)
 
     def bars_range(self, tf: str, start: datetime, end: datetime
                    ) -> pd.DataFrame:
@@ -1938,10 +2030,13 @@ class MT5Feed:
             raise MT5Unavailable(
                 "invalid feed symbol "
                 f"{_plain_str(_cfg_attr(self.cfg, 'symbol'))!r}")
-        return self.bars_range_for(symbol, tf, start, end)
+        return self.bars_range_for(
+            symbol, tf, start, end,
+            _feed_symbol_expected=symbol)
 
     def bars_range_for(self, symbol: str, tf: str, start: datetime,
-                       end: datetime) -> pd.DataFrame:
+                       end: datetime, *,
+                       _feed_symbol_expected=None) -> pd.DataFrame:
         """``bars_range`` for an arbitrary symbol (the /export_fx
         route: majors + crosses + gold off the owner's terminal).
 
@@ -1974,7 +2069,8 @@ class MT5Feed:
         # Bounded window (feed4a audit): a decade of H1 in one
         # call is an unbounded terminal/memory load; exporters
         # chunk monthly, backfills chunk in fetch_new_all.
-        period_s = _TF_PERIOD_S.get(tf)
+        tf = self._plain_tf(tf)
+        period_s = _TF_PERIOD_S.get(tf) if tf else None
         if period_s is None:
             raise MT5Unavailable(f"invalid timeframe {tf!r}")
         expected = (end - start).total_seconds() / period_s
@@ -1984,11 +2080,13 @@ class MT5Feed:
                 f"copy_rates_range({symbol} {tf}) window too "
                 f"large: ~{expected:.0f} bars > "
                 f"{_MAX_RANGE_BARS} cap — chunk the range")
+        offset0 = self._offset_seconds()
         try:
             selected = mt5.symbol_select(symbol, True) is True
         except Exception as exc:
             raise MT5Unavailable(
                 f"symbol_select({symbol}) raised: {exc}") from exc
+        self._check_bar_identity(_feed_symbol_expected, offset0)
         if not selected:
             raise MT5Unavailable(
                 f"symbol_select({symbol}) failed — the broker does "
@@ -2001,6 +2099,7 @@ class MT5Feed:
             raise MT5Unavailable(
                 f"copy_rates_range({symbol} {tf}) raised: {exc}"
             ) from exc
+        self._check_bar_identity(_feed_symbol_expected, offset0)
         if rates is not None and _broker_rows(rates) is None:
             raise MT5Unavailable(
                 f"copy_rates_range({symbol} {tf}) junk return: "
@@ -2016,6 +2115,7 @@ class MT5Feed:
                 raise MT5Unavailable(
                     f"copy_rates_range({symbol} {tf}) raised: "
                     f"{exc}") from exc
+        self._check_bar_identity(_feed_symbol_expected, offset0)
         if rates is not None and _broker_rows(rates) is None:
             raise MT5Unavailable(
                 f"copy_rates_range({symbol} {tf}) junk return: "
@@ -2032,6 +2132,7 @@ class MT5Feed:
                 f"copy_rates_range({symbol} {tf}) over-return: "
                 f"{len(rates)} bars > {_MAX_RANGE_BARS} cap")
         frame = self._frame(rates, expected_symbol=symbol)
+        self._check_bar_identity(_feed_symbol_expected, offset0)
         # The naive-datetime retry is read by the terminal in
         # SERVER time: without a window filter it leaks bars from
         # outside [start, end) into export chunks / backfills
@@ -2057,6 +2158,13 @@ class MT5Feed:
         if grid is not None:
             raise MT5Unavailable(
                 f"copy_rates_range({symbol} {tf}) {grid}")
+        if len(frame) >= 2 and tf != "MN1":
+            _thin = frame.index.to_series().diff() \
+                .dt.total_seconds().dropna()
+            if bool((_thin < period_s - 1.0).any()):
+                raise MT5Unavailable(
+                    f"copy_rates_range({symbol} {tf}) sub-{tf} "
+                    "bar spacing (off-grid)")
         if len(frame) >= 3 and tf != "MN1":
             # Wrong-clock range (feed6b audit): H4-spaced bars
             # served as an H1 range.  Sub-period spacing is a
@@ -2259,7 +2367,7 @@ class MT5Feed:
                 if col not in df.columns:
                     df[col] = 0
             df = df[["open", "high", "low", "close", "volume",
-                     "real_volume", "spread"]]
+                     "real_volume", "spread"]].copy()
             for col in df.columns:
                 df[col] = _numeric_series(df[col])
             df.index = pd.DatetimeIndex(df.index, tz="UTC")
@@ -2278,6 +2386,12 @@ class MT5Feed:
                 return None
             want = _warm_map(self.cfg).get(tf, 2000)
             if len(df) < min(want, max(100, want // 2)):
+                return None
+            # Off-grid / foreign-scale cache (feed8a audit):
+            # spacing+content checks passed a :37-stamped or
+            # EURUSD-scale cache as warmup truth.
+            if self._grid_error(tf, df) is not None \
+                    or self._scale_error(df) is not None:
                 return None
             if len(df) > 2 and tf in TF_MINUTES:
                 diffs = df.index.to_series().diff().dt.total_seconds()
@@ -2311,6 +2425,10 @@ class MT5Feed:
         if csv_path is None or type(frame) is not pd.DataFrame \
                 or len(frame) == 0:
             return
+        if self._plain_tf(tf) is not None and (
+                self._grid_error(tf, frame) is not None
+                or self._scale_error(frame) is not None):
+            return  # never bank off-grid/foreign cache truth
         try:
             import tempfile
             os.makedirs(os.path.dirname(csv_path), exist_ok=True)
@@ -2367,7 +2485,7 @@ class MT5Feed:
                 if col not in df.columns:
                     df[col] = 0
             df = df[["open", "high", "low", "close", "volume",
-                     "real_volume", "spread"]]
+                     "real_volume", "spread"]].copy()
             for col in df.columns:
                 df[col] = _numeric_series(df[col])
             df.index = pd.DatetimeIndex(df.index, tz="UTC")
@@ -2411,11 +2529,24 @@ class MT5Feed:
             columns=["open", "high", "low", "close", "volume",
                      "real_volume", "spread"],
             index=pd.DatetimeIndex([], tz="UTC", name="_ts"))
-        if not isinstance(tf, str) or tf not in _TF_CONSTS:
-            if isinstance(tf, str) and tf.strip():
-                self._warm_errors[tf] = f"unknown timeframe {tf!r}"
+        plain_tf = self._plain_tf(tf)
+        if plain_tf is None:
+            # Junk/whitespace TF (feed8a audit) vanished
+            # silently and poll stayed healthy.
+            key = (_plain_str(tf) or "").strip() \
+                or repr(tf)[:64]
+            self._warm_errors[key] = \
+                f"unknown timeframe {tf!r}"[:128]
             return empty
+        tf = plain_tf
         self._tf_attempted.add(tf)
+        symbol0 = self._feed_symbol()
+        if self._is_shutdown():
+            # Shutdown warm (feed8a audit) served the disk
+            # cache as a live warmup.
+            self._warm_errors[tf] = \
+                "warmup refused: feed shut down"
+            return empty
         want = _exact_int(_warm_map(self.cfg).get(tf, 2000))
         want = want if want is not None and 1 <= want <= 100000 \
             else 2000
@@ -2424,6 +2555,22 @@ class MT5Feed:
         elif not self._offset_calibrated:
             self._load_persisted_offset()
         cached = self._load_warmup_cache(tf)
+
+        def _cache_servable() -> bool:
+            # Fallback cache must re-earn the warm verdict
+            # (feed8a audit): a scale-fatal live fetch fell
+            # back to the same foreign-scale cache unchecked,
+            # and a shutdown/symbol flip mid-fetch served it.
+            if cached is None or self._is_shutdown() \
+                    or self._feed_symbol() != symbol0:
+                return False
+            if now - cached.index[-1].to_pydatetime() \
+                    > self._freshness_allowance(tf, now):
+                return False
+            _err, _fatal = self._warm_verdict(
+                tf, cached.tail(want), want, now)
+            return not _fatal
+
         if cached is not None:
             try:
                 delta = self._closed_only(
@@ -2475,6 +2622,10 @@ class MT5Feed:
                             f"{cached.index[-1]} and empty delta")
                     merged = cached
                 merged = merged.tail(want)
+                if self._is_shutdown() \
+                        or self._feed_symbol() != symbol0:
+                    raise ValueError(
+                        "warmup identity changed during fetch")
                 error, fatal = self._warm_verdict(
                     tf, merged, want, now)
                 if fatal:
@@ -2503,9 +2654,7 @@ class MT5Feed:
             # recovery unreachable (2026-12-13 startup sim).
             # H1 empty still refuses startup in the runner.
             # A usable cache beats an empty frame.
-            fresh_cache = cached is not None and (
-                now - cached.index[-1].to_pydatetime()
-                <= self._freshness_allowance(tf, now))
+            fresh_cache = _cache_servable()
             self._warm_errors[tf] = f"warmup fetch failed: {exc}"
             _log.warning(
                 "MT5 warmup %s fetch failed (%s: %s) — %s",
@@ -2524,12 +2673,15 @@ class MT5Feed:
             # as truth (feed4a audit).
             self._warm_errors[tf] = error
             _log.warning("MT5 warmup %s refused: %s", tf, error)
-            if cached is not None and (
-                    now - cached.index[-1].to_pydatetime()
-                    <= self._freshness_allowance(tf, now)):
+            if _cache_servable():
                 served = cached.tail(want)
                 self._tf_last_bar[tf] = served.index[-1]
                 return served
+            return empty
+        if self._is_shutdown() \
+                or self._feed_symbol() != symbol0:
+            self._warm_errors[tf] = \
+                "warmup identity changed during fetch"
             return empty
         if error is not None:
             self._warm_errors[tf] = error
@@ -2546,10 +2698,10 @@ class MT5Feed:
         3-day-old M1 cache silently.  Intraday TFs get hours
         (a Monday full fetch is cheap and correct); macro TFs
         keep the weekend span."""
+        tf = MT5Feed._plain_tf(tf)
         if tf in ("D1", "W1", "MN1"):
             return timedelta(days=4)
-        minutes = TF_MINUTES.get(tf, 60.0) \
-            if isinstance(tf, str) else 60.0
+        minutes = TF_MINUTES.get(tf, 60.0) if tf else 60.0
         return max(timedelta(hours=12),
                    timedelta(minutes=3.0 * float(minutes)))
 
@@ -2654,11 +2806,20 @@ class MT5Feed:
                 raw_since = None
             if raw_since is not None:
                 if isinstance(raw_since, bool) or not isinstance(
-                        raw_since, (datetime, str)):
+                        raw_since, (datetime, str)) or (
+                        isinstance(raw_since, str)
+                        and ":" not in raw_since):
+                    # Date-only cursor guessed midnight
+                    # (feed8a audit, closed_bar_close parity).
                     since = "junk"
                 else:
                     try:
-                        since = pd.Timestamp(raw_since)
+                        _plain_since = _plain_dt(raw_since) \
+                            if isinstance(raw_since, datetime) \
+                            else raw_since
+                        if _plain_since is None:
+                            raise ValueError("degenerate cursor")
+                        since = pd.Timestamp(_plain_since)
                         if pd.isna(since):
                             since = "junk"
                         elif since.tzinfo is None:
@@ -2769,6 +2930,16 @@ class MT5Feed:
                         backfill_error = (
                             "gap backfill partial; hole before "
                             "refresh window")
+                    if len(backfill) and \
+                            self._scale_error(backfill) is not None:
+                        # Foreign-scale backfill head (feed8a
+                        # audit) welded to a gold refresh and
+                        # read healthy; scale was only checked
+                        # on the refresh frame.
+                        backfill_error = (
+                            "gap backfill foreign scale; bars "
+                            "since cursor are missing")
+                        backfill = empty.copy()
                     if len(backfill):
                         frame = pd.concat([backfill, frame])
                         frame = frame.sort_index()
@@ -2832,36 +3003,43 @@ class MT5Feed:
         for the whole week/month.  MN1 uses one calendar month,
         never 43200min (a 31-day month would close a day early).
         """
-        if frame is None or not isinstance(frame, pd.DataFrame):
+        if frame is None or type(frame) is not pd.DataFrame:
+            # Subclass getitem/index lies (feed6r clean parity).
             return pd.DataFrame(
                 columns=["open", "high", "low", "close", "volume",
                          "real_volume", "spread"],
                 index=pd.DatetimeIndex([], tz="UTC"))
         if len(frame) == 0:
-            return frame
-        if not isinstance(tf, str) or tf not in _TF_PERIOD_S:
+            return pd.DataFrame(frame).copy(deep=True)
+        tf = MT5Feed._plain_tf(tf)
+        if tf is None:
             _log.warning("closed_only unknown TF %r — empty", tf)
-            return frame.iloc[0:0]
+            return pd.DataFrame(frame.iloc[0:0]).copy(deep=True)
         try:
             now_ts = pd.Timestamp(now)
         except Exception:  # noqa: BLE001
-            return frame.iloc[0:0]
+            return pd.DataFrame(frame.iloc[0:0]).copy(deep=True)
         if pd.isna(now_ts):
-            return frame.iloc[0:0]
+            return pd.DataFrame(frame.iloc[0:0]).copy(deep=True)
         if now_ts.tzinfo is None:
             now_ts = now_ts.tz_localize("UTC")
         if not isinstance(frame.index, pd.DatetimeIndex):
-            return frame.iloc[0:0]
+            return pd.DataFrame(frame.iloc[0:0]).copy(deep=True)
         if frame.index.tz is None:
             # Tz-naive raised TypeError and, called outside the
             # per-TF try, killed every TF's refresh.
             frame = frame.copy()
             frame.index = frame.index.tz_localize("UTC")
+        # Copy out (feed8a audit): empty/unknown returns
+        # aliased the caller's frame; a subclass frame's
+        # lying getitem rode through the slice.
         if tf == "MN1":
-            return frame[
-                frame.index + pd.DateOffset(months=1) <= now_ts]
+            return pd.DataFrame(frame[
+                frame.index + pd.DateOffset(months=1)
+                <= now_ts]).copy(deep=True)
         cutoff = now_ts - pd.Timedelta(seconds=_TF_PERIOD_S[tf])
-        return frame[frame.index <= cutoff]
+        return pd.DataFrame(
+            frame[frame.index <= cutoff]).copy(deep=True)
 
     def poll_status(self) -> dict:
         """Healthy only on evidence (feed4a audit): terminal
@@ -3665,6 +3843,10 @@ class MT5Feed:
             raise ValueError(
                 f"closed_bar_close junk tick_time {tick_time!r}"
             ) from exc
+        tf = _plain_str(tf)
+        if tf is None:
+            raise ValueError(
+                f"closed_bar_close unknown TF {tf!r}")
         if tf in ("H4", "D1", "W1", "MN1"):
             from datetime import time as _time_cls
             from zoneinfo import ZoneInfo
@@ -3707,7 +3889,7 @@ class MT5Feed:
                     close = datetime.combine(prev, _time_cls(17, 0),
                                              tzinfo=ny_tz)
             return pd.Timestamp(close.astimezone(timezone.utc))
-        if not isinstance(tf, str) or tf not in TF_MINUTES:
+        if tf not in TF_MINUTES:
             raise ValueError(f"closed_bar_close unknown TF {tf!r}")
         minutes = TF_MINUTES[tf]
         return ts.floor(f"{int(minutes)}min")

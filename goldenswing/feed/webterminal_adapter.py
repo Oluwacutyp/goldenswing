@@ -40,6 +40,7 @@ import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from itertools import islice
 from typing import Protocol
 
@@ -137,10 +138,18 @@ def _exact_int(value) -> int | None:
         return None
     if isinstance(value, int):
         return int.__int__(value)
+    # Numpy scalars by stored value; any other Integral is
+    # absent, never __int__-trusted (feed8c: a lying
+    # Integral re-stamped the record).
     try:
-        return int(value)
-    except (OverflowError, ValueError):
+        import numpy as _np
+
+        if isinstance(value, _np.integer) \
+                and not isinstance(value, _np.bool_):
+            return int(_np.asarray(value).item())
+    except Exception:  # noqa: BLE001 — junk scalar absent
         return None
+    return None
 
 
 def _offset(value) -> int:
@@ -166,9 +175,20 @@ def _fin(value):
             v = float.__float__(value)
         elif isinstance(value, int):
             v = float(int.__int__(value))
+        elif isinstance(value, Fraction):
+            v = (float(Fraction.numerator.__get__(value))
+                 / float(Fraction.denominator.__get__(value)))
         else:
-            v = float(value)
-    except (OverflowError, ValueError):
+            # Numpy by stored value; any other Real is
+            # absent, never __float__-trusted (feed8c).
+            import numpy as _np
+
+            if isinstance(value, (_np.integer, _np.floating)) \
+                    and not isinstance(value, _np.bool_):
+                v = float(_np.asarray(value).item())
+            else:
+                return None
+    except (OverflowError, ValueError, ZeroDivisionError):
         return None  # 10**400 is absent, not a crash
     return v if math.isfinite(v) else None
 
@@ -191,6 +211,15 @@ _BASIC_RE = re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}")
 _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
     r"\.[A-Za-z0-9_-]{4,}")
+_TOKEN_SHAPE_RE = re.compile(
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|\bsk-[A-Za-z0-9]{20,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_SESSION_KV_RE = re.compile(
+    r"(?i)\b(session|cookie|sessionid|csrf|xsrf)"
+    r"(\s*(?:[:=]|%3[dD])\s*)\S+")
 _QUOTED_KV_RE = re.compile(
     r"(?i)\b(bot_token|api[-_]?key|apikey|access_token|"
     r"auth_token|password|passwd|pwd|secret|token)"
@@ -211,6 +240,8 @@ def _safe_detail(exc) -> str:
     detail = _BEARER_RE.sub("Bearer <redacted>", detail)
     detail = _BASIC_RE.sub("Basic <redacted>", detail)
     detail = _JWT_RE.sub("<redacted>", detail)
+    detail = _TOKEN_SHAPE_RE.sub("<redacted>", detail)
+    detail = _SESSION_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _QUOTED_KV_RE.sub(r"\1\2<redacted>", detail)
     detail = _BOT_TOKEN_RE.sub("<redacted>", detail)
     detail = _AWS_KEY_RE.sub("<redacted>", detail)
@@ -280,7 +311,7 @@ def _check_spacing(frame, tf: str, symbol: str, *,
             raise MT5Unavailable(
                 f"web-terminal {symbol} {tf}: sub-monthly bar "
                 "spacing (wrong timeframe reply)")
-        if median and len(frame) >= 3 \
+        if median and len(frame) >= 2 \
                 and bool((diffs > 32 * 86400).any()):
             raise MT5Unavailable(
                 f"web-terminal {symbol} {tf}: spacing is not "
@@ -305,6 +336,14 @@ def _check_spacing(frame, tf: str, symbol: str, *,
         raise MT5Unavailable(
             f"web-terminal {symbol} {tf}: spacing "
             f"{float(diffs.median()):.0f}s is not {tf} "
+            f"({period}s) (wrong timeframe reply)")
+    if median and len(frame) == 2 \
+            and float(diffs.iloc[0]) != period:
+        # Thin reply (feed8c): two daily bars wearing M1
+        # evaded the >=3 median check and served as M1.
+        raise MT5Unavailable(
+            f"web-terminal {symbol} {tf}: spacing "
+            f"{float(diffs.iloc[0]):.0f}s is not {tf} "
             f"({period}s) (wrong timeframe reply)")
     if median and len(frame) >= 3 \
             and float(diffs.median()) != period:
@@ -460,7 +499,7 @@ def candles_to_frame(candles: Sequence[CandleLike],
                 or None in (o, h, lo, cl) \
                 or min(o, h, lo, cl) < MIN_PRICE \
                 or max(o, h, lo, cl) > MAX_PRICE or h < lo \
-                or h > lo * 1.5 + 1.0 \
+                or h > lo * 1.5 \
                 or not lo <= o <= h or not lo <= cl <= h \
                 or vol is None or spread is None \
                 or real_vol is None:
@@ -636,8 +675,11 @@ def tick_to_dict(tick: TickLike,
     # Epsilon above locked is locked too (feed7b audit).
     if bid is None or ask is None or bid < MIN_PRICE or ask <= bid \
             or ask > MAX_PRICE \
-            or ask - bid <= 1e-9 * bid \
-            or ask - bid > max(0.05 * bid, 1.0) \
+            or ask - bid <= 1e-6 * bid \
+            or ask - bid > 0.5 * bid \
+            or ask - bid > max(
+                DIVERGENT_DUPLICATE_FRACTION * bid,
+                min(DIVERGENT_DUPLICATE_FLOOR, bid)) \
             or stamp is None \
             or not EPOCH_FLOOR <= stamp < EPOCH_CEILING:
         raise ValueError(
@@ -744,6 +786,21 @@ class WebTerminalFeed:
             # _last_tick_bid beside the cached quote let a
             # jump print pass as continuation.  Inconsistent
             # stored state drops the print, clears the cache.
+            if self._last_tick is None and (
+                    self._last_tick_ts is not None
+                    or self._last_tick_bid is not None
+                    or self._anchor_bid is not None
+                    or self._jump_anchor is not None
+                    or self._jump_count != 0):
+                # Orphan poisoned state beside no cache
+                # (feed8c): it confirmed the first jump
+                # print of a fresh stream.
+                self._last_tick_ts = None
+                self._last_tick_bid = None
+                self._anchor_bid = None
+                self._jump_anchor = None
+                self._jump_count = 0
+                return
             if self._last_tick is not None:
                 _cb = _fin(dict.get(self._last_tick, "bid")) \
                     if isinstance(self._last_tick, dict) else None
@@ -754,6 +811,33 @@ class WebTerminalFeed:
                     self._last_tick_ts = None
                     self._last_tick_bid = None
                     self._anchor_bid = None
+                    self._jump_anchor = None
+                    self._jump_count = 0
+                    return
+                # Anchor/jump poison (feed8c): a jump_count
+                # of 99 confirmed a lone jump print, an
+                # anchor of 1.0 diverted the same-stamp
+                # series.  Reset the judgement state to the
+                # cached quote and drop this print; the
+                # cached quote itself stays served.
+                _anchor = _fin(self._anchor_bid)
+                _jump = _fin(self._jump_anchor) \
+                    if self._jump_anchor is not None else None
+                _jump_ok = (
+                    type(self._jump_count) is int
+                    and 0 <= self._jump_count < 3
+                    and (self._jump_count == 0)
+                    == (self._jump_anchor is None)
+                    and (self._jump_anchor is None
+                         or (_jump is not None
+                             and MIN_PRICE <= _jump <= MAX_PRICE)))
+                _anchor_ok = _anchor is not None and abs(
+                    _cb - _anchor) <= max(
+                        DIVERGENT_DUPLICATE_FLOOR,
+                        DIVERGENT_DUPLICATE_FRACTION
+                        * abs(_anchor))
+                if not _jump_ok or not _anchor_ok:
+                    self._anchor_bid = _cb
                     self._jump_anchor = None
                     self._jump_count = 0
                     return
@@ -866,36 +950,44 @@ class WebTerminalFeed:
         count = _exact_int(count)
         if count is None or not 1 <= count <= 100000:
             raise MT5Unavailable("invalid bar count")
+        # Pin snapshot (feed8c): the client callback flipped
+        # _symbol/_utc_offset_seconds mid-call and a foreign
+        # series was judged/shifted under the flipped pin.
+        pin, offset = self._symbol, self._utc_offset_seconds
         try:
-            reply = self._get_candles(self._symbol, tf,
-                                             count=count)
+            reply = self._get_candles(pin, tf, count=count)
         except Exception as exc:
             raise MT5Unavailable(
                 "web-terminal get_candles raised: "
                 f"{_safe_detail(exc)}") from exc
+        if self._symbol != pin \
+                or self._utc_offset_seconds != offset:
+            raise MT5Unavailable(
+                "web-terminal feed identity mutated during "
+                "get_candles")
         candles = _candle_list(reply)
         if not candles:
             raise MT5Unavailable(
-                f"web-terminal get_candles({self._symbol} {tf}) "
+                f"web-terminal get_candles({pin} {tf}) "
                 "returned nothing usable")
-        frame = candles_to_frame(candles, self._utc_offset_seconds,
+        frame = candles_to_frame(candles, offset,
                                  timeframe=tf,
-                                 expected_symbol=self._symbol)
+                                 expected_symbol=pin)
         if not len(frame):
             # All-corrupt reply: never silently used as history,
             # exactly like an empty raw reply.
             raise MT5Unavailable(
-                f"web-terminal get_candles({self._symbol} {tf}) "
+                f"web-terminal get_candles({pin} {tf}) "
                 f"returned {len(candles)} corrupt record(s)")
         if len(frame) > count:
             frame = frame.tail(count)
-        _check_gap(frame, tf, self._symbol)
-        _check_spacing(frame, tf, self._symbol, median=True)
-        _check_freshness(frame, tf, self._symbol)
+        _check_gap(frame, tf, pin)
+        _check_spacing(frame, tf, pin, median=True)
+        _check_freshness(frame, tf, pin)
         if len(frame) < count and warn_short:
             _log.warning(
                 "web-terminal %s %s: %d bars, requested %d — short "
-                "history", self._symbol, tf, len(frame), count)
+                "history", pin, tf, len(frame), count)
         return frame
 
     def bars_range(self, tf: str, start: datetime,
@@ -946,30 +1038,36 @@ class WebTerminalFeed:
                 f"web-terminal bars_range({self._symbol} {tf}) "
                 "window exceeds the candle cap")
         offset = self._utc_offset_seconds
+        pin = self._symbol
         floor = datetime(2000, 1, 1, tzinfo=timezone.utc)
         ceil = datetime(2100, 1, 1, tzinfo=timezone.utc)
         from_ts = int(max(start_utc, floor).timestamp()) + offset
         to_ts = int(min(end_utc, ceil).timestamp()) + offset
         try:
-            reply = self._get_candles(self._symbol, tf,
+            reply = self._get_candles(pin, tf,
                                              from_ts=from_ts,
                                              to_ts=to_ts)
         except Exception as exc:
             raise MT5Unavailable(
                 "web-terminal get_candles raised: "
                 f"{_safe_detail(exc)}") from exc
+        if self._symbol != pin \
+                or self._utc_offset_seconds != offset:
+            raise MT5Unavailable(
+                "web-terminal feed identity mutated during "
+                "get_candles")
         candles = _candle_list(reply)
         if candles is None:
             raise MT5Unavailable(
-                f"web-terminal get_candles({self._symbol} {tf}) "
+                f"web-terminal get_candles({pin} {tf}) "
                 "returned an unusable reply shape")
         if not candles:
             return candles_to_frame([], offset)
         frame = candles_to_frame(candles, offset, timeframe=tf,
-                                 expected_symbol=self._symbol)
+                                 expected_symbol=pin)
         if not len(frame):
             raise MT5Unavailable(
-                f"web-terminal get_candles({self._symbol} {tf}) "
+                f"web-terminal get_candles({pin} {tf}) "
                 f"returned {len(candles)} corrupt record(s)")
         lo, hi = pd.Timestamp(start_utc), pd.Timestamp(end_utc)
         frame = frame[(frame.index >= lo) & (frame.index < hi)]
@@ -980,10 +1078,10 @@ class WebTerminalFeed:
             # (web4c).  A genuinely empty window is the
             # client's empty reply, handled above.
             raise MT5Unavailable(
-                f"web-terminal get_candles({self._symbol} {tf}) "
+                f"web-terminal get_candles({pin} {tf}) "
                 "returned only bars outside the requested window")
-        _check_gap(frame, tf, self._symbol)
-        _check_spacing(frame, tf, self._symbol, median=False)
+        _check_gap(frame, tf, pin)
+        _check_spacing(frame, tf, pin, median=False)
         return frame
 
     def tick(self) -> dict | None:
@@ -1015,14 +1113,27 @@ class WebTerminalFeed:
             _time_ok = dict.get(self._last_tick, "time") \
                 == self._last_tick_ts
             _sym = dict.get(self._last_tick, "symbol", self._symbol)
+            _anchor = _fin(self._anchor_bid)
             sound = (
                 _time_ok and _sym == self._symbol
+                and self._last_tick_bid == bid
+                and _anchor is not None and bid is not None
+                and abs(bid - _anchor) <= max(
+                    DIVERGENT_DUPLICATE_FLOOR,
+                    DIVERGENT_DUPLICATE_FRACTION * abs(_anchor))
+                and type(self._jump_count) is int
+                and 0 <= self._jump_count < 3
+                and (self._jump_count == 0)
+                == (self._jump_anchor is None)
                 and all(v is not None and 0 <= v <= MAX_VOLUME
                         for v in _vols)
                 and bid is not None and ask is not None
                 and MIN_PRICE <= bid < ask <= MAX_PRICE
-                and ask - bid > 1e-9 * bid
-                and ask - bid <= max(0.05 * bid, 1.0)
+                and ask - bid > 1e-6 * bid
+                and ask - bid <= 0.5 * bid
+                and ask - bid <= max(
+                    DIVERGENT_DUPLICATE_FRACTION * bid,
+                    min(DIVERGENT_DUPLICATE_FLOOR, bid))
                 and mid is not None and bid <= mid <= ask
                 # Mid is the midpoint, not any in-spread value
                 # (feed6r audit): mid=bid served as the quote.
@@ -1044,5 +1155,16 @@ class WebTerminalFeed:
                 self._jump_anchor = None
                 self._jump_count = 0
                 return None
-            return {k: dict.__getitem__(self._last_tick, k)
-                    for k in dict.keys(self._last_tick)}
+            # Plain canonical rebuild (feed8c): extra keys
+            # and lying float/datetime subclasses in a
+            # mutated cache never ride the served quote.
+            _ts = self._last_tick_ts.astimezone(timezone.utc)
+            return {
+                "bid": float(bid), "ask": float(ask),
+                "mid": float(mid), "spread": float(spread),
+                "time": datetime(
+                    _ts.year, _ts.month, _ts.day, _ts.hour,
+                    _ts.minute, _ts.second, _ts.microsecond,
+                    tzinfo=timezone.utc),
+                "tick_volume": float(_vols[0]),
+                "real_volume": float(_vols[1])}

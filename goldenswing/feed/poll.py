@@ -280,7 +280,7 @@ class FeedConfig:
 
         # This is the GC=F feed (feed6b audit): a foreign
         # ticker in config was fetched and relabeled gold.
-        _sym = self.symbol.strip() \
+        _sym = str.__str__(self.symbol).strip() \
             if isinstance(self.symbol, str) else ""
         if _sym != "GC=F":
             _log.warning("FeedConfig symbol=%r invalid — "
@@ -289,7 +289,7 @@ class FeedConfig:
         # PollingFeed is the H1 feed (data5b audit): a 5m/junk
         # interval silently served a different clock under
         # the H1 name.  "60m" is yfinance's H1 alias.
-        _int = self.interval.strip().lower() \
+        _int = str.__str__(self.interval).strip().lower() \
             if isinstance(self.interval, str) else ""
         if _int == "60m":
             _int = "1h"
@@ -298,8 +298,9 @@ class FeedConfig:
                          "'1h' stands", self.interval)
             _int = "1h"
         self.interval = _int
-        _num("poll_seconds", 300.0, 0.0, 86400.0,
-             lo_exclusive=True)
+        # Denormal/epsilon poll (feed8b audit): 5e-324 passed
+        # the >0 floor and busy-looped the network feed.
+        _num("poll_seconds", 300.0, 1.0, 86400.0)
         if isinstance(self.recent_days, bool) \
                 or not isinstance(self.recent_days, int) \
                 or not 1 <= int.__int__(self.recent_days) <= 3650:
@@ -317,7 +318,7 @@ class FeedConfig:
             _log.warning("FeedConfig weekend_grace=%r invalid "
                          "— default True stands", self.weekend_grace)
         self.weekend_grace = _grace
-        _num("max_backoff_seconds", 900.0, 0.0, 86400.0)
+        _num("max_backoff_seconds", 900.0, 1.0, 86400.0)
 
 
 # ------------------------------------------------------------- fetching
@@ -335,6 +336,19 @@ def _empty_bars() -> pd.DataFrame:
 def _fin(value, default):
     num = _safe_float(value)
     return default if num is None else num
+
+
+_CFG_DEAD = object()
+
+
+def _cfg_attr(cfg, attr, default=None):
+    """Config read that cannot crash the loop (feed8b audit):
+    a raising cfg property crashed poll_status/poll_interval
+    into the runner; unreadable config is absent config."""
+    try:
+        return getattr(cfg, attr, default)
+    except Exception:  # noqa: BLE001
+        return default
 
 
 def _since_or_none(since):
@@ -410,6 +424,32 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
         if key in seen and seen[key] != c:
             return empty
         seen[key] = c
+    # Divergent duplicate column (feed8b audit): exact
+    # open/open with divergent prints first-won silently;
+    # an identical duplicate still dedupes below.
+    _by_norm: dict[str, list[int]] = {}
+    for _i, _c in enumerate(labels):
+        if isinstance(_c, str):
+            _by_norm.setdefault(_norm_name(_c), []).append(_i)
+    for _key, _pos in _by_norm.items():
+        if len(_pos) < 2 or _key not in (
+                "open", "high", "low", "close", "volume"):
+            continue
+        _cols = [_numeric_series(df.iloc[:, _i]).to_numpy(
+            copy=True) for _i in _pos]
+        for _other in _cols[1:]:
+            _diff = [abs(float(_a) - float(_b))
+                     for _a, _b in zip(_cols[0], _other)
+                     if not math.isnan(float(_a))
+                     and not math.isnan(float(_b))]
+            _floor = 100.0 if _key == "volume" else max(
+                _DIVERGENT_FLOOR,
+                _DIVERGENT_FRACTION * max(
+                    (abs(float(_v)) for _v in _cols[0]
+                     if not math.isnan(float(_v))),
+                     default=0.0))
+            if _diff and max(_diff) > _floor:
+                return empty
     df.columns = [c.lower() if isinstance(c, str) else c
                   for c in labels]
     df = df.loc[:, ~df.columns.duplicated(keep="first")]
@@ -455,11 +495,15 @@ def normalize_bars(raw: pd.DataFrame) -> pd.DataFrame:
     for ts, grp in df.groupby(level=0):
         # OHLC-wide (feed6r audit): same-close divergent-high
         # prints kept the poison high.
-        if len(grp) > 1 and any(
+        if len(grp) > 1 and (any(
                 grp[col].max() - grp[col].min() > max(
                     _DIVERGENT_FLOOR,
                     _DIVERGENT_FRACTION * abs(grp["close"].iloc[0]))
-                for col in ("open", "high", "low", "close")):
+                for col in ("open", "high", "low", "close"))
+                # Divergent volume only (feed8b audit): the
+                # poison print's volume last-won whole.
+                or grp["volume"].max() - grp["volume"].min()
+                > max(100.0, grp["volume"].min())):
             divergent.add(ts)
     if divergent:
         df = df[~df.index.isin(divergent)]
@@ -484,12 +528,15 @@ def fetch_recent(symbol: str, days: int = 5,
             or not 1 <= int.__int__(days) <= 3650:
         raise ValueError(f"invalid fetch days {days!r}")
     days = int.__int__(days)  # lying int subclass __str__
-    if not isinstance(symbol, str) or not str.__str__(symbol).strip() \
-            or not isinstance(interval, str) \
-            or not str.__str__(interval).strip():
-        raise ValueError("invalid fetch symbol/interval")
+    if not isinstance(symbol, str) \
+            or not isinstance(interval, str):
+        raise ValueError("invalid fetch symbol/interval")  # noqa: TRY004
+    # Exact stored spellings first (feed8b audit): a lying
+    # strip/iter claimed a clean identity over stored junk.
     symbol = str.__str__(symbol).strip()
     interval = str.__str__(interval).strip()
+    if not symbol or not interval:
+        raise ValueError("invalid fetch symbol/interval")
     import yfinance as yf
 
     raw = yf.download(symbol, period=f"{days}d", interval=interval,
@@ -581,7 +628,13 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
     # interval of this feed: open + 1h <= now.
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=1)
     closed = df[df.index <= cutoff]
-    return closed.iloc[:-1] if len(closed) == len(df) else closed
+    if len(closed) == len(df) and len(closed) \
+            and closed.index[-1] > cutoff - pd.Timedelta(hours=1):
+        # Top-of-hour ambiguity only (feed8b audit): a newest
+        # bar closed hours ago cannot be forming; withholding
+        # it masked a stale series behind a fresh poll stamp.
+        return closed.iloc[:-1]
+    return closed
 
 
 # ---------------------------------------------------------- market hours
@@ -630,15 +683,21 @@ class PollingFeed:
     def poll_interval(self) -> float:
         # Capped exponent: 2**2000 failures OverflowError'd the
         # loop's sleep computation.  Config re-validated at use.
-        base = _fin(getattr(self.cfg, "poll_seconds", None), 300.0)
-        base = base if 0 < base <= 86400.0 else 300.0
-        cap = _fin(getattr(self.cfg, "max_backoff_seconds", None),
+        base = _fin(_cfg_attr(self.cfg, "poll_seconds"), 300.0)
+        base = base if 1.0 <= base <= 86400.0 else 300.0
+        cap = _fin(_cfg_attr(self.cfg, "max_backoff_seconds"),
                    900.0)
-        cap = cap if 0 <= cap <= 86400.0 else 900.0
+        cap = cap if 1.0 <= cap <= 86400.0 else 900.0
         failures = self._failures if isinstance(
-            self._failures, int) and self._failures > 0 else 0
+            self._failures, int) \
+            and not isinstance(self._failures, bool) \
+            and self._failures > 0 else 0
         if failures:
-            return min(base * (2 ** min(failures, 30)), cap)
+            # Never retry faster than the poll cadence
+            # (feed8b audit): a zero/sub-base cap busy-looped
+            # a dead feed instead of backing off.
+            return max(base,
+                       min(base * (2 ** min(failures, 30)), cap))
         return base
 
     def warm_start(self) -> pd.DataFrame:
@@ -654,7 +713,7 @@ class PollingFeed:
         try:
             recent = drop_forming_bar(normalize_bars(
                 fetch_recent("GC=F",
-                             getattr(self.cfg, "recent_days", 5),
+                             _cfg_attr(self.cfg, "recent_days", 5),
                              self._interval())))
             df = pd.concat([history, recent])
             df = df[~df.index.duplicated(keep="last")].sort_index()
@@ -707,7 +766,7 @@ class PollingFeed:
         try:
             recent = drop_forming_bar(normalize_bars(
                 fetch_recent("GC=F",
-                             getattr(self.cfg, "recent_days", 5),
+                             _cfg_attr(self.cfg, "recent_days", 5),
                              self._interval())))
         except Exception as exc:
             self._note_failure(str(exc))
@@ -753,8 +812,12 @@ class PollingFeed:
         # Re-capped at use (feed4c): a mutated 1e12 stale window
         # was honoured and a dead feed read ok forever.  The
         # caps are FeedConfig's own construction bounds.
-        stale_poll = _fin(getattr(self.cfg, "stale_poll_minutes",
-                                  None), 30.0)
+        _stale_poll_raw = _cfg_attr(
+            self.cfg, "stale_poll_minutes", _CFG_DEAD)
+        if _stale_poll_raw is _CFG_DEAD:
+            return {"ok": False,
+                    "reason": "feed config unreadable"}
+        stale_poll = _fin(_stale_poll_raw, 30.0)
         if not 0 < stale_poll <= 10080.0:
             stale_poll = 30.0
         if idle > stale_poll:
@@ -772,14 +835,18 @@ class PollingFeed:
                     "reason": "newest bar stamp unreadable"}
         age_h = (datetime.now(timezone.utc)
                  - bar_ts.to_pydatetime()).total_seconds() / 3600.0
-        stale_bar = _fin(getattr(self.cfg, "stale_bar_hours",
-                                 None), 8.0)
+        stale_bar = _fin(_cfg_attr(self.cfg, "stale_bar_hours"),
+                         8.0)
         stale_h = stale_bar if 0 < stale_bar <= 8760.0 else 8.0
         # Weekend grace is bounded (data4b audit): an ancient
         # bar read fresh forever while the market was closed.
-        if getattr(self.cfg, "weekend_grace", None) is True \
-                and market_closed_now():
-            stale_h = max(stale_h, 120.0)
+        if _cfg_attr(self.cfg, "weekend_grace") is True:
+            try:
+                _closed = market_closed_now()
+            except Exception:  # noqa: BLE001 — no grace on a
+                _closed = False  # dead calendar, never a crash
+            if _closed:
+                stale_h = max(stale_h, 120.0)
         if age_h < -(60.0 / 3600.0) or age_h > stale_h:
             return {"ok": False,
                     "reason": f"newest closed bar is {age_h:.1f}h old"}
@@ -848,18 +915,30 @@ class ReplayFeed:
     def exhausted(self) -> bool:
         return self._cursor >= len(self._df)
 
+    def _stored_ok(self) -> bool:
+        # Stored-vs-claimed (feed8b audit): a mutated
+        # _warm_bars beyond the frame read healthy whole.
+        return (isinstance(self._warm_bars, int)
+                and not isinstance(self._warm_bars, bool)
+                and 0 <= self._warm_bars <= len(self._df)
+                and isinstance(self._chunk, int)
+                and not isinstance(self._chunk, bool)
+                and self._chunk >= 1
+                and isinstance(self._cursor, int)
+                and not isinstance(self._cursor, bool)
+                and 0 <= self._cursor <= len(self._df))
+
     def warm_start(self) -> pd.DataFrame:
+        if not self._stored_ok():
+            self._cursor_error = "replay cursor unreadable"
+            return self._df.iloc[0:0].copy()
         self._cursor = self._warm_bars
         self._last_since = None
         self._last_out = None
         return self._df.iloc[:self._warm_bars].copy()
 
     def fetch_new(self, since: pd.Timestamp) -> pd.DataFrame:
-        if not isinstance(self._cursor, int) \
-                or isinstance(self._cursor, bool) \
-                or not 0 <= self._cursor <= len(self._df) \
-                or not isinstance(self._chunk, int) \
-                or self._chunk < 1:
+        if not self._stored_ok():
             # Stored-vs-claimed (feed7b audit): a negative
             # release cursor served a wrong chunk, status ok.
             self._cursor_error = "replay cursor unreadable"
@@ -877,6 +956,14 @@ class ReplayFeed:
             # chunk (the fetch_new contract), never the next
             # one — the chunk was silently skipped (feed5b).
             return self._last_out.copy()
+        if self._last_out is not None and len(self._last_out) \
+                and self._last_since is not None \
+                and self._last_since < cursor \
+                < self._last_out.index[-1]:
+            # Partial-append retry (feed8b audit): the cursor
+            # inside the released chunk skipped its remainder.
+            return self._last_out[
+                self._last_out.index > cursor].copy()
         if len(self._df) and cursor > self._df.index[-1]:
             # Past the frame end is exhaustion, not an error.
             return self._df.iloc[0:0].copy()
@@ -892,9 +979,7 @@ class ReplayFeed:
         return out.copy()
 
     def poll_status(self) -> dict:
-        if not isinstance(self._cursor, int) \
-                or isinstance(self._cursor, bool) \
-                or not 0 <= self._cursor <= len(self._df):
+        if not self._stored_ok():
             return {"ok": False,
                     "reason": "replay cursor unreadable",
                     "exhausted": False}

@@ -94,9 +94,10 @@ MAX_PRICE = 1e7
 #: Below the CSV's 5-decimal price resolution a print writes
 #: as 0.00000 — a zero warehouse row (data4b audit).
 MIN_PRICE = 1e-5
-#: Degenerate-spread bound (data4b audit): ask = 2x bid was
-#: warehoused under spread <= bid.  Beyond 5% of bid (floored
-#: at 1 price unit) is a corrupt print.
+#: Legacy degenerate-spread bound (data4b audit), kept for
+#: importers; the live bound is _spread_degenerate (feed8c:
+#: epsilon width, ask beyond 1.5x bid, or width beyond the
+#: divergent-print bound is corrupt).
 MAX_SPREAD_FRACTION = 0.05
 MAX_VOLUME = 1e12
 
@@ -178,8 +179,8 @@ _MAX_NORMALIZE_ROWS = 20_000_000
 #: locked row, 4_000 / 4e3 / spaced numerics, 1.0 volume,
 #: respelled/offset stamp) is a row this logger never wrote —
 #: corrupt stored series, never a seed (feed7c).
-_STORED_PRICE_RE = re.compile(r"^[0-9]+\.[0-9]{5}$")
-_STORED_VOLUME_RE = re.compile(r"^[0-9]+$")
+_STORED_PRICE_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.[0-9]{5}$")
+_STORED_VOLUME_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 
 
 def _plain_str(value) -> str:
@@ -228,9 +229,16 @@ def _dir_under_symlink(directory) -> bool:
 
 def _spread_degenerate(bid: float, ask: float) -> bool:
     # Floor capped at the bid (feed4a audit): bid 0.01 /
-    # ask 1.01 passed under a flat 1.0 floor.
-    return ask - bid > max(MAX_SPREAD_FRACTION * bid,
-                           min(1.0, bid))
+    # ask 1.01 passed under a flat 1.0 floor.  Round8: an
+    # epsilon spread (4000 / 4000.00001) is locked-in-effect
+    # zero friction, an ask beyond 1.5x bid is crossed-in-
+    # effect, and a spread beyond the divergent-print bound
+    # (0.25% of bid, floored at 1) is a corrupt print — the
+    # old 5% bound warehoused bid 4000.5 / ask 4100.
+    width = ask - bid
+    return width <= 1e-6 * bid or width > 0.5 * bid or width > max(
+        DIVERGENT_DUPLICATE_FRACTION * bid,
+        min(DIVERGENT_DUPLICATE_FLOOR, bid))
 
 
 #: Tick-to-tick continuity (feed4a audit): a lone print
@@ -448,6 +456,8 @@ class TickLogger:
         tail = {"cols": TICK_CSV_COLUMNS, "key": None, "bid": None,
                 "ask": None, "tick_volume": None,
                 "real_volume": None, "anchor_bid": None,
+                "anchor_ask": None, "anchor_tvol": None,
+                "anchor_rvol": None,
                 "jump_anchor": None, "jump_count": 0,
                 "seen": set(), "jump_seen": set(), "sig": None,
                 "blocked": False}
@@ -578,11 +588,20 @@ class TickLogger:
                 now = datetime.now(timezone.utc)
                 valid = []
                 for raw in lines:
+                    text = raw.decode("utf-8", "replace")
                     row = self._valid_seed_row(
-                        raw.decode("utf-8", "replace"),
-                        tail["cols"], day, now)
+                        text, tail["cols"], day, now)
                     if row is not None:
                         valid.append(row)
+                    elif self._structured_corrupt_row(
+                            text, tail["cols"], day, now):
+                        # A tick-shaped row of this day/series
+                        # with corrupt prices (feed8c:
+                        # divergent ask beside a valid row)
+                        # is a poisoned series, not junk to
+                        # scan past.  Foreign/future/torn
+                        # lines stay ignorable anti-brick.
+                        tail["blocked"] = True
                 if valid and any(
                         valid[i][0] < valid[i - 1][0]
                         for i in range(1, len(valid))):
@@ -600,23 +619,67 @@ class TickLogger:
                     # poisoned — its tail also bricked real
                     # ticks as jump prints.  Blocked.
                     seen_rows = set()
-                    anchor_key = anchor_bid = None
+                    anchor_row = None
                     for row in valid:
                         if row in seen_rows:
                             tail["blocked"] = True
                             break
                         seen_rows.add(row)
-                        if row[0] == anchor_key and abs(
-                                row[1] - anchor_bid) > max(
-                                DIVERGENT_DUPLICATE_FLOOR,
-                                DIVERGENT_DUPLICATE_FRACTION
-                                * abs(anchor_bid)):
+                        if anchor_row is not None \
+                                and row[0] == anchor_row[0] and (
+                                abs(row[1] - anchor_row[1]) > max(
+                                    DIVERGENT_DUPLICATE_FLOOR,
+                                    DIVERGENT_DUPLICATE_FRACTION
+                                    * abs(anchor_row[1]))
+                                # Ask/volume divergence beside a
+                                # stable bid (feed8c): one stamp,
+                                # one series.
+                                or abs(row[2] - anchor_row[2]) > max(
+                                    DIVERGENT_DUPLICATE_FLOOR,
+                                    DIVERGENT_DUPLICATE_FRACTION
+                                    * abs(anchor_row[1]))
+                                or any(
+                                    max(row[i], anchor_row[i])
+                                    > 1000 * min(row[i],
+                                                 anchor_row[i])
+                                    + 10000
+                                    for i in (3, 4))):
                             tail["blocked"] = True
                             break
-                        if row[0] != anchor_key:
-                            anchor_key, anchor_bid = row[0], row[1]
+                        if anchor_row is None \
+                                or row[0] != anchor_row[0]:
+                            anchor_row = row
+                    if valid and not tail["blocked"]:
+                        # Stored jump continuity (feed8c): a
+                        # lone jump print at the tail seeded
+                        # the poison level; the logger only
+                        # writes a jump after a confirming
+                        # cluster of JUMP_CONFIRM_PRINTS.
+                        last_bid = valid[0][1]
+                        i = 1
+                        while i < len(valid):
+                            if abs(valid[i][1] - last_bid) <= \
+                                    MAX_TICK_JUMP_FRACTION \
+                                    * last_bid:
+                                last_bid = valid[i][1]
+                                i += 1
+                                continue
+                            jump_bid = valid[i][1]
+                            run = 0
+                            while i + run < len(valid) and abs(
+                                    valid[i + run][1] - jump_bid) \
+                                    <= MAX_TICK_JUMP_FRACTION \
+                                    * jump_bid:
+                                run += 1
+                            if run < JUMP_CONFIRM_PRINTS:
+                                tail["blocked"] = True
+                                break
+                            last_bid = valid[i + run - 1][1]
+                            i += run
                     if tail["blocked"]:
                         valid = []
+                if tail["blocked"]:
+                    valid = []
                 if valid:
                     key, bid, ask, tvol, rvol = valid[-1]
                     tail["key"] = key
@@ -625,8 +688,12 @@ class TickLogger:
                     tail["tick_volume"] = tvol
                     tail["real_volume"] = rvol
                     # Anchor: FIRST bid at the seeded stamp.
-                    tail["anchor_bid"] = next(
-                        b for k, b, *_ in valid if k == key)
+                    _anchor = next(r for r in valid
+                                   if r[0] == key)
+                    tail["anchor_bid"] = _anchor[1]
+                    tail["anchor_ask"] = _anchor[2]
+                    tail["anchor_tvol"] = _anchor[3]
+                    tail["anchor_rvol"] = _anchor[4]
                     tail["seen"] = {row for row in valid
                                     if row[0] == key}
                 elif lines:
@@ -719,6 +786,30 @@ class TickLogger:
                     or vol % 1 != 0:
                 return None
         return key, bid, ask, tvol, rvol
+
+    def _structured_corrupt_row(self, line, cols, day, now):
+        try:
+            fields = next(csv.reader(io.StringIO(line)), [])
+        except Exception:  # noqa: BLE001 — junk line absent
+            return False
+        if len(fields) != len(cols):
+            return False
+        row = dict(zip(cols, fields))
+        if "symbol" in row and row["symbol"] != self.symbol:
+            return False
+        key = _tick_ts_key(None, row.get("time", ""))
+        if key is None or row.get("time", "") != key.isoformat() \
+                or key.strftime("%Y%m%d") != day \
+                or key > now + timedelta(seconds=60):
+            return False
+        # Numeric-but-corrupt only: a junk-bid tail line is
+        # torn junk the seed scans past (feed3), a numeric
+        # divergent/epsilon/leading-zero row is poison.
+        numeric = re.compile(
+            r"^[0-9][0-9_]*(\.[0-9]+)?([eE][+-]?[0-9]+)?$")
+        return all(numeric.match(row.get(col, ""))
+                   for col in ("bid", "ask", "spread",
+                               "tick_volume", "real_volume"))
 
     def _note_floor(self, key) -> None:
         if key is not None and (self._floor_key is None
@@ -875,6 +966,40 @@ class TickLogger:
             and (info.st_dev, info.st_ino) == self._dir_sig \
             and not _dir_under_symlink(self.directory)
 
+    def _state_snapshot(self):
+        tails = {}
+        for day, tail in self._tails.items():
+            copied = dict(tail)
+            for key in ("seen", "jump_seen"):
+                if isinstance(copied.get(key), set):
+                    copied[key] = set(copied[key])
+            tails[day] = copied
+        return (self._disabled, _plain_str(self.symbol)
+                if isinstance(self.symbol, str) else None,
+                str(self.directory), self.retain_days,
+                self._dir_sig, self._day, id(self._fh),
+                self._expected_size, self.rows,
+                self.dropped_foreign, self.dropped_out_of_order,
+                self.dropped_divergent, self.dropped_future,
+                self.dropped_corrupt, self.dropped_duplicate,
+                self.dropped_ancient, self._floor_key, tails)
+
+    def _state_restore(self, snap) -> None:
+        (self._disabled, symbol, directory, self.retain_days,
+         self._dir_sig, self._day, _fh_id,
+         self._expected_size, self.rows, self.dropped_foreign,
+         self.dropped_out_of_order, self.dropped_divergent,
+         self.dropped_future, self.dropped_corrupt,
+         self.dropped_duplicate, self.dropped_ancient,
+         self._floor_key, self._tails) = snap
+        if symbol is not None:
+            self.symbol = symbol
+        self.directory = Path(directory)
+        if id(self._fh) != _fh_id:
+            # Handle swapped/closed by the callback: force a
+            # re-seed/reopen on the next tick.
+            self._close_locked()
+
     def _log_locked(self, tick: dict) -> bool:
         try:
             if self._disabled or not isinstance(tick, dict):
@@ -891,6 +1016,54 @@ class TickLogger:
             # the entry check; revalidated before the open.
             symbol = _plain_str(self.symbol)
             directory = Path(_plain_str(os.fspath(self.directory)))
+            # Claimed-vs-stored + callback state (feed8c): a
+            # lying get() relabeled a stored foreign print as
+            # the logger's own, bytes keys hid a second claim,
+            # and a get() callback mutating tail/floor state
+            # appended an inversion.  Capture claimed values
+            # through get() (callbacks fire and are judged),
+            # compare against the underlying stored dict, and
+            # refuse + restore on any logger-state mutation.
+            _snap = self._state_snapshot()
+            _stored = dict(dict.items(tick))
+            for _k in _stored:
+                if isinstance(_k, bytes):
+                    try:
+                        _decoded = _k.decode("utf-8", "strict")
+                    except UnicodeDecodeError:
+                        _decoded = ""
+                    if _norm_name(_decoded) in _KNOWN_TICK_NORM:
+                        self.dropped_corrupt += 1
+                        return False
+            try:
+                _claimed = {k: tick.get(k) for k in _stored}
+            except Exception:  # noqa: BLE001 — dying dict absent
+                self._state_restore(_snap)
+                self.dropped_corrupt += 1
+                return False
+            if self._state_snapshot() != _snap:
+                self._state_restore(_snap)
+                self.dropped_corrupt += 1
+                return False
+            for _k, _v in _claimed.items():
+                _sv = _stored[_k]
+                if _v is _sv:
+                    continue
+                if type(_v) in (str, int, float, bool) \
+                        and type(_sv) in (str, int, float, bool) \
+                        and _v == _sv \
+                        and isinstance(_v, bool) \
+                        == isinstance(_sv, bool):
+                    continue
+                if isinstance(_v, datetime) \
+                        and isinstance(_sv, datetime) \
+                        and _tick_ts_key(_v, "") \
+                        == _tick_ts_key(_sv, "") \
+                        and _tick_ts_key(_v, "") is not None:
+                    continue
+                self.dropped_corrupt += 1
+                return False
+            tick = _claimed
             # Respelled known keys (feed7c): Symbol=EURUSD is a
             # foreign claim, never an ignorable extra field.
             # Underlying keys only — a lying dict subclass's
@@ -1100,6 +1273,21 @@ class TickLogger:
                     if abs(bid - anchor) > bound:
                         self.dropped_divergent += 1
                         return False
+                    # Ask/volume divergence beside a stable
+                    # bid (feed8c).
+                    anchor_ask = tail.get("anchor_ask")
+                    if anchor_ask is not None and abs(
+                            ask - anchor_ask) > bound:
+                        self.dropped_divergent += 1
+                        return False
+                    for _vol, _anchor_vol in (
+                            (tvol, tail.get("anchor_tvol")),
+                            (rvol, tail.get("anchor_rvol"))):
+                        if _anchor_vol is not None and max(
+                                _vol, _anchor_vol) > 1000 * min(
+                                _vol, _anchor_vol) + 10000:
+                            self.dropped_divergent += 1
+                            return False
                 if tail.get("bid") is not None and abs(
                         bid - tail["bid"]) \
                         > MAX_TICK_JUMP_FRACTION * tail["bid"]:
@@ -1171,6 +1359,9 @@ class TickLogger:
             if key is not None:
                 if tail.get("key") != key:
                     tail["anchor_bid"] = bid
+                    tail["anchor_ask"] = ask
+                    tail["anchor_tvol"] = tvol
+                    tail["anchor_rvol"] = rvol
                     tail["seen"] = {exact}
                 else:
                     tail.setdefault("seen", set()).add(exact)
@@ -1267,7 +1458,13 @@ class TickLogger:
                 dir_fd = os.open(
                     self.directory,
                     os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
-                if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+                _opened = os.fstat(dir_fd)
+                if not stat.S_ISDIR(_opened.st_mode) \
+                        or (_opened.st_dev, _opened.st_ino) \
+                        != self._dir_sig:
+                    # Warehouse replaced between the intact
+                    # check and the open (feed8c): the fd
+                    # pins a foreign tree — never prune it.
                     os.close(dir_fd)
                     return []
             try:
@@ -1467,6 +1664,16 @@ def normalize_tick_frame(df, symbol: str = ""):
     # symbol; a Bid column is a second price claim.  Ambiguous
     # frame, empty export — never a silent pick.
     for col_name in df.columns:
+        if isinstance(col_name, bytes):
+            try:
+                _decoded = col_name.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                _decoded = ""
+            if _norm_name(_decoded) in _KNOWN_TICK_NORM:
+                _log.warning(
+                    "normalize_tick_frame: bytes column %r "
+                    "— empty export", col_name)
+                return empty
         if isinstance(col_name, str):
             plain = _plain_str(col_name)
             if plain not in _KNOWN_TICK_KEYS and \
@@ -1501,17 +1708,25 @@ def normalize_tick_frame(df, symbol: str = ""):
     times = _tick_times(df["time"]).dt.floor("us")
     now = pd.Timestamp.now(tz="UTC")
     label = _clean_symbol(symbol)
+    # _spread_degenerate parity (feed8c): epsilon width,
+    # ask beyond 1.5x bid, or width beyond the divergent
+    # bound is corrupt, never an export row.
     spread_bound = work["bid"].clip(upper=1.0)
     spread_bound = spread_bound.where(
-        spread_bound >= work["bid"] * MAX_SPREAD_FRACTION,
-        work["bid"] * MAX_SPREAD_FRACTION)
+        spread_bound >= work["bid"]
+        * DIVERGENT_DUPLICATE_FRACTION,
+        work["bid"] * DIVERGENT_DUPLICATE_FRACTION)
     ok = times.notna() \
         & (times >= pd.Timestamp(MIN_TICK_YEAR, 1, 1, tz="UTC")) \
         & (times <= now + pd.Timedelta(seconds=60)) \
         & (work["bid"] >= MIN_PRICE) \
         & (work["ask"] > work["bid"]) \
         & (work["ask"] <= MAX_PRICE) \
-        & ((work["ask"] - work["bid"]) <= spread_bound)
+        & ((work["ask"] - work["bid"]) <= spread_bound) \
+        & ((work["ask"] - work["bid"])
+           > 1e-6 * work["bid"]) \
+        & ((work["ask"] - work["bid"])
+           <= 0.5 * work["bid"])
     if "symbol" in df.columns:
         cleaned = df["symbol"].map(
             lambda v: _clean_symbol(v) or None)
@@ -1553,6 +1768,7 @@ def normalize_tick_frame(df, symbol: str = ""):
     keep = []
     seen = set()
     anchor_ts, anchor_bid = None, None
+    anchor_ask = anchor_vol = anchor_rvol = None
     last_bid = None
     jump_anchor = None
     pending: list[tuple] = []
@@ -1567,9 +1783,21 @@ def normalize_tick_frame(df, symbol: str = ""):
         # jump print dropped below must not anchor its stamp
         # and brand the real print there divergent (feed5c
         # audit; the logger never moved its tail for it).
-        if ts == anchor_ts and abs(bid - anchor_bid) > max(
-                DIVERGENT_DUPLICATE_FLOOR,
-                DIVERGENT_DUPLICATE_FRACTION * abs(anchor_bid)):
+        if ts == anchor_ts and (
+                abs(bid - anchor_bid) > max(
+                    DIVERGENT_DUPLICATE_FLOOR,
+                    DIVERGENT_DUPLICATE_FRACTION
+                    * abs(anchor_bid))
+                or (anchor_ask is not None and abs(
+                    ask - anchor_ask) > max(
+                        DIVERGENT_DUPLICATE_FLOOR,
+                        DIVERGENT_DUPLICATE_FRACTION
+                        * abs(anchor_bid)))
+                or (anchor_vol is not None and any(
+                    max(v, a) > 1000 * min(v, a) + 10000
+                    for v, a in ((_vol_key(vol), anchor_vol),
+                                 (_vol_key(rvol),
+                                  anchor_rvol))))):
             continue
         if last_bid is not None and abs(bid - last_bid) \
                 > MAX_TICK_JUMP_FRACTION * last_bid:
@@ -1598,6 +1826,9 @@ def normalize_tick_frame(df, symbol: str = ""):
                     anchor_ts, anchor_bid = next(
                         (ts_, bid_) for _j, ts_, bid_ in pending
                         if ts_ == pending[-1][1])
+                    anchor_ask = ask
+                    anchor_vol = _vol_key(vol)
+                    anchor_rvol = _vol_key(rvol)
                 pending = []
                 jump_anchor = None
                 last_bid = bid
@@ -1608,6 +1839,9 @@ def normalize_tick_frame(df, symbol: str = ""):
         last_bid = bid
         if ts != anchor_ts:
             anchor_ts, anchor_bid = ts, bid
+            anchor_ask = ask
+            anchor_vol = _vol_key(vol)
+            anchor_rvol = _vol_key(rvol)
     work = work.iloc[keep].reset_index(drop=True)
     times = times.iloc[keep].reset_index(drop=True)
     out = pd.DataFrame(index=range(len(work)))
@@ -1742,6 +1976,13 @@ def export_tick_history(feed, start: datetime, end: datetime,
     # truncates the prior file.  Write through the held fd
     # (feed6r-c): closing it and writing by name let a swapped
     # symlink/FIFO/hardlink tmp receive the export.
+    if out_path.is_symlink() or not _parent_intact():
+        # Parent swapped during the symbol read / normalize
+        # (feed8c): refuse before any tmp is created through
+        # the swapped tree.
+        raise ValueError(
+            f"export_tick_history path {out_path} parent was "
+            "swapped; refusing to write through it")
     import tempfile
     fd, tmp_name = tempfile.mkstemp(
         dir=str(out_path.parent), prefix=out_path.name + ".",
