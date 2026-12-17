@@ -38,6 +38,8 @@ from .data import (
     plain_seq,
     plain_str,
     plain_tf,
+    redact_secrets,
+    safe_text,
     sound_bars,
     to_utc,
 )
@@ -87,7 +89,7 @@ class TimeframeState:
         symbol = clean_text(self.symbol, 64)
         if symbol is None or not symbol.strip():
             raise ValueError("state symbol must be bounded clean text")
-        object.__setattr__(self, "symbol", symbol)
+        object.__setattr__(self, "symbol", redact_secrets(symbol))
         timeframe = plain_tf(self.timeframe)
         if timeframe is None:
             raise ValueError(f"unknown timeframe {self.timeframe!r}")
@@ -177,8 +179,8 @@ class TimeframeState:
             # rewrite the frozen state's swings/levels.
             object.__setattr__(self, name, tuple(cleaned))
         for name in ("source", "provenance"):
-            v = clean_text(getattr(self, name), 2000,
-                           allow_empty=True, multiline=True)
+            v = safe_text(getattr(self, name), 2000,
+                          allow_empty=True, multiline=True)
             if v is None:
                 raise ValueError(f"state {name} must be bounded text")
             object.__setattr__(self, name, v)
@@ -201,6 +203,10 @@ class TimeframeState:
         if clean.last_close_ts > clean.as_of:
             raise ValueError(
                 "state last_close_ts after as_of (future evidence)")
+        if clean.data_quality != "missing" and not state_claim_ok(
+                clean):
+            raise ValueError(
+                "state claim impossible/unclosed; not a read")
         last = finite_number(clean.last_close)
         if last is None:
             return (f"{clean.timeframe}: "
@@ -214,11 +220,53 @@ class TimeframeState:
                 f"{len(clean.swings)} swings")
 
 
+def state_claim_ok(clean) -> bool:
+    """A normalized state may ground a claim (intel8b): not an
+    unclosed bar claimed fresh (last stamp inside the forming
+    window), structure/regime the reader could mint at this
+    bar count, no flat-ATR structure, and swings/levels that
+    are geometrically possible at one stamp (a swing high
+    below its own bar's swing low, support above resistance
+    at one stamp, are forged evidence)."""
+    from .data import TF_MINUTES
+    if clean.data_quality == "missing":
+        return True
+    dur = pd.Timedelta(minutes=TF_MINUTES[clean.timeframe])
+    if clean.as_of - dur < clean.last_close_ts < clean.as_of:
+        return False
+    if clean.structure != "unclear" and clean.n_bars < 7:
+        return False
+    if clean.regime != "unclear" and clean.n_bars < 30:
+        return False
+    if clean.structure != "unclear" and clean.atr == 0:
+        return False
+    for items, hi_kind, lo_kind in (
+            (clean.swings, "high", "low"),
+            (clean.levels, "resistance", "support")):
+        by_ts = {}
+        for item in items:
+            by_ts.setdefault(item["ts"], {})[item["kind"]] = \
+                item["price"]
+        for pair in by_ts.values():
+            if hi_kind in pair and lo_kind in pair \
+                    and pair[hi_kind] < pair[lo_kind]:
+                return False
+    return True
+
+
+def _dropped_ok(dropped) -> bool:
+    return dropped is None or (
+        type(dropped) is pd.DatetimeIndex
+        and dropped.tz is not None
+        and dropped.is_monotonic_increasing
+        and not dropped.has_duplicates
+        and not dropped.hasnans)
+
+
 def _atr(frame: pd.DataFrame, n: int = 14, _clean: bool = False,
          dropped=None) -> float:
     n = exact_int(n, 1, 10000)
-    if dropped is not None \
-            and type(dropped) is not pd.DatetimeIndex:
+    if not _dropped_ok(dropped):
         return 0.0
     if not _clean:
         frame = sound_bars(frame)
@@ -265,8 +313,7 @@ def _swings(frame: pd.DataFrame, window: int = 3,
     must not compress its neighbours into adjacency."""
     window = exact_int(window, 1, 1000)
     limit = exact_int(limit, 1, 1000)
-    if dropped is not None \
-            and type(dropped) is not pd.DatetimeIndex:
+    if not _dropped_ok(dropped):
         return []
     if not _clean:
         frame = sound_bars(frame)
@@ -454,6 +501,7 @@ def get_timeframe_snapshot(
     symbol = clean_text(symbol, 64)
     if symbol is None or not symbol.strip():
         raise ValueError(f"symbol must be non-empty text: {symbol!r}")
+    symbol = redact_secrets(symbol)
     timeframe = plain_tf(timeframe)
     if timeframe is None:
         raise ValueError(f"unknown timeframe {timeframe!r}")
@@ -529,7 +577,8 @@ def evaluate_timeframe(
         known = ("structure", "regime", "swings", "levels",
                  "volatility")
         requested = plain_seq(requested_analyses)
-        if requested is None or not all(
+        if requested is None or len(requested) != len(
+                {plain_str(a) for a in requested}) or not all(
                 plain_str(a) in known for a in requested):
             raise ValueError(
                 f"requested_analyses must name analyses from "

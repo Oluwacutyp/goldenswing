@@ -44,6 +44,11 @@ class SimulatedOutcome:
     bars_held: int = 0
 
     def __post_init__(self):
+        if type(self) is not SimulatedOutcome:
+            # A subclass property can claim filled/target
+            # while the stored fields hold another outcome.
+            raise ValueError(
+                f"not a SimulatedOutcome: {type(self).__name__}")
         # Capture each field ONCE and validate the captures: a
         # flipping property must not validate as one outcome
         # and store another (intel7a TOCTOU).
@@ -113,6 +118,35 @@ class SimulatedOutcome:
                 # Invalidation is a close through the stop: loss side.
                 raise ValueError(
                     "invalidated outcome cannot pay positive R")
+            if exit_ == "expired" and exit_ts is not None \
+                    and bars_held == 0:
+                # A reached expiry held bars; a same-stamp
+                # expiry is a fabricated horizon.
+                raise ValueError(
+                    "expired outcome exit_ts without held bars")
+            if r_net is not None and exit_price is not None:
+                # Price/R coherence (intel8c): R is recorded
+                # to 2dp from the setup geometry, whose risk
+                # sits in [entry*1e-6, entry*0.5].  An exit at
+                # the fill paying +500R, or an exit most of
+                # the price away paying -0.01R, implies a risk
+                # no setup geometry can carry.
+                if round(r_net, 2) != r_net:
+                    raise ValueError(
+                        "outcome r_net is not recorded to 2dp")
+                if r_net == 0:
+                    if abs(exit_price - fill_price) \
+                            > fill_price * 0.003:
+                        raise ValueError(
+                            "outcome zero R with a moved exit")
+                else:
+                    implied = abs(exit_price - fill_price) \
+                        / abs(r_net)
+                    if not fill_price * 5e-7 <= implied \
+                            <= fill_price * 1.05:
+                        raise ValueError(
+                            "outcome price/R imply impossible "
+                            "risk distance")
         # Store the validated captures, plain.
         self.filled = filled
         self.exit = exit_
@@ -206,11 +240,20 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
     frames = plain_dict(frames)
     if frames is None:
         raise ValueError("frames must be a dict of timeframe frames")
+    for key in frames:
+        # A respelled clock key ("m5" beside "M5") is a
+        # second, ambiguous truth for one clock.
+        if isinstance(key, str) and plain_tf(key) is None \
+                and plain_str(key).strip().upper() in TF_MINUTES:
+            raise ValueError(
+                f"respelled timeframe frame key {key!r}")
     if entry_tf is None:
         raise ValueError("unknown entry timeframe")
-    if state in ("rejected", "invalidated", "expired"):
-        # A dead setup has no execution to simulate; recording
-        # an "expired, unfilled" outcome for it fabricates one.
+    if state in ("rejected", "invalidated", "expired",
+                 "filled", "managed", "closed"):
+        # A dead or already-executed setup has no execution
+        # left to simulate; recording a fresh outcome for it
+        # fabricates a second execution.
         raise ValueError(
             f"setup is {state}; nothing to simulate")
     if formed > as_of:
@@ -227,6 +270,23 @@ def simulate_setup(setup: Setup, as_of: pd.Timestamp,
         from .data import load_forward
         forward = load_forward(as_of, entry_tf, hours=8.0)
     forward_raw = forward
+    if type(forward) is not pd.DataFrame:
+        # Junk/subclass forward is not absent data: silently
+        # dropping it fabricated an unfilled expiry.
+        raise ValueError("forward bars must be a DataFrame")
+    if len(forward) and not isinstance(forward.index,
+                                        pd.DatetimeIndex):
+        raise ValueError("forward bars carry no datetime clock")
+    if len(forward) and isinstance(forward.index,
+                                    pd.DatetimeIndex) \
+            and forward.index.tz is not None \
+            and not forward.index.is_monotonic_increasing:
+        # A shuffled forward clock evaded the corrupt-bar
+        # check below (which needs a monotonic clock) and
+        # dropped the whole stream into a fabricated expiry.
+        raise ValueError(
+            "forward bars are not on a monotonic clock — "
+            "outcome cannot be recorded honestly")
     if isinstance(forward, pd.DataFrame) and len(forward) \
             and isinstance(forward.index, pd.DatetimeIndex) \
             and forward.index.has_duplicates:

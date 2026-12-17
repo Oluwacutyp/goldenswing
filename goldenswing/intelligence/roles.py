@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .data import TF_MINUTES, clean_text, plain_str, plain_tf
+from .data import TF_MINUTES, plain_str, plain_tf, safe_text
 
 
 @dataclass(frozen=True)
@@ -71,14 +71,17 @@ class TimeframeRoleMap:
         if not parts or not all(plain_tf(p) for p in parts) \
                 or len(set(parts)) != len(parts):
             raise ValueError(f"role map invalidation_tf {inv!r}")
+        # Canonical order: "M5,H4" is the same map as "H4,M5",
+        # not a second identity (intel8b).
+        parts.sort(key=lambda part: -TF_MINUTES[part])
         object.__setattr__(self, "invalidation_tf", ",".join(parts))
-        horizon = clean_text(raw["expected_horizon"], 128)
+        horizon = safe_text(raw["expected_horizon"], 128)
         if horizon is None or not horizon.strip():
             raise ValueError(
                 "role map expected_horizon must be bounded text")
         # Canonical: a respelled " 30m " is the same horizon,
         # not a second identity.
-        horizon = horizon.strip()
+        horizon = " ".join(horizon.split())
         object.__setattr__(self, "expected_horizon", horizon)
         # Clock coherence (every registered map satisfies it):
         # context is the broadest clock, formation inside it,

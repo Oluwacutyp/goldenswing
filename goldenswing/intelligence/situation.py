@@ -55,6 +55,20 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
     as_of = to_utc(as_of)
     per_tf: dict[str, dict] = {}
     frames = plain_dict(frames) or {}
+    # Identical frame object under two clocks is one sample:
+    # it cannot corroborate itself across timeframes
+    # (intel8b aliased agreement).
+    aliased = set()
+    seen_ids = {}
+    for tf_key, raw_frame in frames.items():
+        plain_key = plain_tf(tf_key)
+        if plain_key is None:
+            continue
+        if id(raw_frame) in seen_ids:
+            aliased.add(plain_key)
+            aliased.add(seen_ids[id(raw_frame)])
+        else:
+            seen_ids[id(raw_frame)] = plain_key
     for tf, raw in frames.items():
         # Unknown TF is absent — it never disables the closed-bar
         # filter and reads future bars.
@@ -65,6 +79,9 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
         absent = {"volatility": {"atr": 0.0, "atr_ratio": None,
                                  "atr_state": None},
                   "structure_phase": None}
+        if tf in aliased:
+            per_tf[tf] = {**absent, "data_quality": "gap"}
+            continue
         if not len(frame):
             per_tf[tf] = {**absent, "data_quality": "missing"}
             continue
@@ -94,7 +111,10 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
                         if len(series) else None)
             atr = finite_number(series.iloc[-1]) if len(series) else None
         except Exception:  # noqa: BLE001
-            baseline = atr = None
+            # A reader exception is a gap, never an ok read
+            # with absent fields dressed fresh (intel8b).
+            per_tf[tf] = {**absent, "data_quality": "gap"}
+            continue
         atr_state = None
         ratio = None
         if baseline is not None and baseline > 0 \
@@ -129,7 +149,8 @@ def situation_from_slice(states: dict, frames: dict[str, pd.DataFrame],
             # phase serializes as what it is (intel7a).
             phase = plain_str(classify_regime(frame).structure)
         except Exception:  # noqa: BLE001
-            phase = None
+            per_tf[tf] = {**absent, "data_quality": "gap"}
+            continue
         if phase not in ("uptrend", "downtrend", "range", "unclear"):
             phase = None
         per_tf[tf] = {

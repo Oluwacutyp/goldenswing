@@ -30,7 +30,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 from types import SimpleNamespace
 
 import pandas as pd
@@ -54,7 +54,8 @@ from .data import (
     sound_bars,
     to_utc,
 )
-from .setup import validate_setup
+from .setup import copy_setup, validate_setup
+from .simulate import SimulatedOutcome
 from .timeframe import TimeframeState
 
 OVERLAY_KINDS = ("swing_high", "swing_low", "level", "entry", "stop",
@@ -114,7 +115,9 @@ def _symbol_ok(v) -> str | None:
     text = clean_text(v, 64)
     if text is None:
         return None
-    clean = _ud.normalize("NFKC", text).strip()
+    if text != text.strip():
+        return None  # padded symbol is a respelled identity
+    clean = _ud.normalize("NFKC", text)
     return clean if re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9._#+\-]{0,31}", clean) else None
 
@@ -160,7 +163,7 @@ def copy_library(out_dir: Path) -> Path:
     loaded by the page (the old exists() check served both)."""
     if type(out_dir) is str:
         raw_dir = plain_str(out_dir)
-    elif type(out_dir).__name__ in ("PosixPath", "WindowsPath"):
+    elif type(out_dir) in (PosixPath, WindowsPath):
         raw_dir = os.fspath(out_dir)
     else:
         # A Path subclass whose __fspath__ claims another tree
@@ -283,10 +286,26 @@ def _candle_ts(c):
     raw = plain_c.get("ts") if plain_c is not None else None
     if isinstance(raw, str):
         raw = plain_str(raw)
-        if not _CANDLE_TS_RE.match(raw.strip()):
+        text = raw.strip()
+        if not _CANDLE_TS_RE.match(text):
             return None
+        # A respelled offset is not an instant: +00:60
+        # normalized to +01:00, +14:01 is outside the real
+        # UTC-offset band, offset seconds are not a clock.
+        tail = text[16:]
+        offset = None
+        sign_at = max(tail.rfind("+"), tail.rfind("-"))
+        if sign_at >= 0:
+            offset = tail[sign_at:]
+        if offset is not None:
+            digits = offset[1:].replace(":", "")
+            if len(digits) not in (4, 6) or int(digits[2:4]) > 59 \
+                    or (len(digits) == 6 and digits[4:] != "00") \
+                    or int(digits[:2]) * 60 + int(digits[2:4]) \
+                    > 14 * 60:
+                return None
         try:
-            ts = pd.Timestamp(raw.strip())
+            ts = pd.Timestamp(text)
         except Exception:  # noqa: BLE001
             return None
         if pd.isna(ts) or ts.tzinfo is None:
@@ -497,6 +516,40 @@ class ChartSpec:
                 singleton_kinds.add(clean.kind)
             cleaned.append(clean)
         self.overlays = cleaned
+        by_kind = {o.kind: o for o in cleaned}
+        if "zone" in by_kind and any(
+                kind in by_kind
+                for kind in ("entry", "stop", "target")):
+            # One representation only: a zone plus setup lines
+            # is two claimed geometries on one chart.
+            raise ValueError(
+                "spec zone and setup lines drawn together")
+        if "entry" in by_kind:
+            entry_price = by_kind["entry"].price
+            for kind in ("stop", "target"):
+                if kind in by_kind and \
+                        by_kind[kind].price == entry_price:
+                    raise ValueError(
+                        f"spec {kind} line sits on the entry")
+            if "stop" in by_kind and "target" in by_kind and (
+                    by_kind["stop"].price - entry_price) * (
+                    by_kind["target"].price - entry_price) > 0:
+                # Stop and target on the same side of entry is
+                # geometry no direction can trade.
+                raise ValueError(
+                    "spec stop/target incoherent vs entry")
+        if normalized:
+            bars = {_candle_ts(c): c for c in normalized}
+            for overlay in cleaned:
+                if overlay.kind in ("swing_high", "swing_low") \
+                        and overlay.timestamp in bars:
+                    bar = bars[overlay.timestamp]
+                    want = bar["high"] if overlay.kind \
+                        == "swing_high" else bar["low"]
+                    if abs(overlay.price - want) > 0.01:
+                        raise ValueError(
+                            "spec swing marker is not its "
+                            "bar's high/low (fabricated swing)")
         title = clean_text(self.title, MAX_TITLE_CHARS,
                            allow_empty=True)
         provenance = clean_text(
@@ -1048,7 +1101,7 @@ def _legend_html(spec: ChartSpec, data: dict) -> str:
                      if plain_str(ov.kind) == "touch")
         parts.append(
             f'<span class="tgt">&#9679; TOUCH</span> '
-            f'{_esc(touch.label)}')
+            f'{_esc(getattr(touch, "label", ""))}')
     if {"entry", "stop", "target"} <= kinds:
         parts.append(
             '<span class="ent">ENTRY</span> &nbsp;'
@@ -1059,11 +1112,12 @@ def _legend_html(spec: ChartSpec, data: dict) -> str:
                     if plain_str(ov.kind) == "zone")
         parts.append(
             f'<span class="tgt">shaded band</span> = '
-            f'{_esc(zone.label)}')
+            f'{_esc(getattr(zone, "label", ""))}')
     for note in [ov for ov in overlays
                  if plain_str(ov.kind) == "annotation"][:3]:
         parts.append(
-            f'<span class="lvl">&#9679; NOTE</span> {_esc(note.label)}')
+            f'<span class="lvl">&#9679; NOTE</span> '
+            f'{_esc(getattr(note, "label", ""))}')
     if plain_data is not None and plain_data.get("sessions"):
         parts.append('<span class="lvl">&#9679; LDN / NY / ASIA</span> '
                      'session open')
@@ -1078,14 +1132,14 @@ def _chart_head_html(spec: ChartSpec, data: dict) -> str:
     title = plain_str(plain_data.get("title")) \
         if plain_data is not None else None
     if title is None:
-        title = plain_str(spec.title) or ""
+        title = plain_str(getattr(spec, "title", None)) or ""
     subtitle = title.split(" — ", 1)[1] if " — " in title else title
     if plain_data is not None and plain_data.get("stale") is True \
             and "[STALE]" not in subtitle:
         subtitle = f"{subtitle} [STALE]".strip()
     return (
         f'<div class="chart-head"><b>{_esc(plain_data.get("symbol") if plain_data else "")} '
-        f'{_esc(plain_tf(spec.timeframe))}</b> &nbsp; '
+        f'{_esc(plain_tf(getattr(spec, "timeframe", None)))}</b> &nbsp; '
         f'<span class="dim">{_esc(subtitle)} &middot; '
         f'{_esc(plain_data.get("session") if plain_data else "")} (UTC)</span></div>'
         f'<div class="legend">{_legend_html(spec, data)}</div>')
@@ -1099,7 +1153,7 @@ def _write_page(path, html: str, what: str) -> str:
     ValueError — never a bare OSError/KeyError crash."""
     if type(path) is str:
         raw_path = plain_str(path)
-    elif type(path).__name__ in ("PosixPath", "WindowsPath"):
+    elif type(path) in (PosixPath, WindowsPath):
         raw_path = os.fspath(path)
     else:
         raise ValueError(
@@ -1245,41 +1299,72 @@ def render_bundle_page(bundle, path: str) -> str:
     setup = getattr(bundle, "setup", None)
     if setup is not None:
         try:
-            validate_setup(setup)
+            # One validated snapshot for the whole page: the
+            # setup section and the outcome coherence check
+            # read the same facts.
+            setup = copy_setup(setup)
         except (ValueError, TypeError, AttributeError):
             # Incoherent/forged geometry (stop on the profit
             # side, target behind entry) is not rendered as a
             # LONG/SHORT fact; the setup section is absent.
             setup = None
     outcome = getattr(bundle, "outcome", None)
-    # Snapshot once: flipping getters passed the check with
-    # one fill and printed another (chart7c).
-    _o_filled = getattr(outcome, "filled", None)
-    _o_fill = _price_ok(getattr(outcome, "fill_price", None))
-    _o_exit_price = _price_ok(getattr(outcome, "exit_price", None))
-    _o_exit = plain_str(getattr(outcome, "exit", None))
-    _o_r_raw = getattr(outcome, "r_net", None)
-    _o_r = finite_number(_o_r_raw)
-    outcome_ok = (
-        _o_filled is True and _o_fill is not None
-        and _o_exit_price is not None
-        and _o_exit in ("target", "stop", "invalidated", "expired")
-        and (_o_r_raw is None or _o_r is not None)
-        and not (_o_r is not None and (
-            (_o_exit == "target" and _o_r < 0)
-            or (_o_exit in ("stop", "invalidated") and _o_r > 0))))
-    if outcome_ok:
-        r = _o_r
-        outcome_text = (
-            f"filled at {_fmt(_o_fill)}, "
-            f"exit {_esc(_o_exit)} at "
-            f"{_fmt(_o_exit_price)}, "
-            f"{r:+.2f}R" if r is not None else
-            f"filled at {_fmt(_o_fill)}, "
-            f"exit {_esc(_o_exit)} at "
-            f"{_fmt(_o_exit_price)}")
-    else:
-        outcome_text = "not filled"
+    outcome_text = "not recorded"
+    if type(outcome) is SimulatedOutcome:
+        try:
+            clean_outcome = SimulatedOutcome(**{
+                k: getattr(outcome, k) for k in (
+                    "filled", "fill_price", "fill_ts", "exit",
+                    "exit_price", "exit_ts", "r_net",
+                    "bars_held")})
+        except (ValueError, TypeError, AttributeError):
+            clean_outcome = None
+        if clean_outcome is not None and not clean_outcome.filled:
+            outcome_text = "not filled"
+        elif clean_outcome is not None and setup is not None:
+            # The outcome must cohere with THIS setup's
+            # geometry (intel8c): a fill at another price, an
+            # exit short of the target/stop, or R that is not
+            # the geometry's own arithmetic is a fabricated
+            # fill, however plausible its sign.
+            direction_o = setup.direction
+            risk = abs(setup.entry - setup.stop)
+            coherent = (
+                abs(clean_outcome.fill_price - setup.entry)
+                <= 1e-6
+                and clean_outcome.fill_ts >= setup.formed_ts)
+            if coherent and clean_outcome.exit == "expired":
+                outcome_text = (
+                    f"filled at {_fmt(clean_outcome.fill_price)}, "
+                    "expired (no exit price)")
+            elif coherent and clean_outcome.r_net is not None:
+                want_r = round(
+                    direction_o * (clean_outcome.exit_price
+                                   - clean_outcome.fill_price)
+                    / risk, 2)
+                if clean_outcome.exit == "target":
+                    coherent = bool(setup.targets) and \
+                        direction_o * (clean_outcome.exit_price
+                                       - setup.targets[0]) \
+                        >= -1e-9
+                else:  # stop / invalidated: at/beyond the stop
+                    coherent = direction_o * (
+                        clean_outcome.exit_price - setup.stop) \
+                        <= 1e-9
+                if coherent and clean_outcome.r_net == want_r:
+                    outcome_text = (
+                        f"filled at "
+                        f"{_fmt(clean_outcome.fill_price)}, "
+                        f"exit {_esc(clean_outcome.exit)} at "
+                        f"{_fmt(clean_outcome.exit_price)}, "
+                        f"{clean_outcome.r_net:+.2f}R")
+    try:
+        bundle_as_of_text = to_utc(
+            getattr(bundle, "as_of", None)).isoformat()
+    except ValueError:
+        bundle_as_of_text = ""
+    feed_text = _esc(getattr(bundle, "feed_snapshot_id", ""))
+    strategy_text = _esc(getattr(bundle, "strategy_version", ""))
     sections = []
     for tf, spec in ((tf, charts[tf]) for tf in datas):
         sections.append(
@@ -1299,16 +1384,16 @@ def render_bundle_page(bundle, path: str) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GoldenSwing signal bundle — {_esc(symbol)} as of {_esc(getattr(bundle, 'as_of', ''))}</title>
+<title>GoldenSwing signal bundle — {_esc(symbol)} as of {_esc(bundle_as_of_text)}</title>
 <style>{_CSS}</style>
 <script src="{LIB_FILENAME}"></script>
 </head>
 <body>
 <div class="page">
 <h1>GoldenSwing signal bundle — {_esc(symbol)}</h1>
-<p class="sub">Decision instant {_esc(getattr(bundle, 'as_of', ''))} (UTC) &middot; feed snapshot
-<code>{_esc(getattr(bundle, 'feed_snapshot_id', ''))}</code> &middot; strategy
-{_esc(getattr(bundle, 'strategy_version', ''))}</p>
+<p class="sub">Decision instant {_esc(bundle_as_of_text)} (UTC) &middot; feed snapshot
+<code>{feed_text}</code> &middot; strategy
+{strategy_text}</p>
 <div class="meta">
 <b>Setup:</b> {_esc(getattr(setup, 'playbook', ''))} {_esc(getattr(setup, 'setup_id', ''))} &middot;
 direction {'LONG' if direction == 1 else 'SHORT' if direction == -1 else 'n/a'} &middot;
@@ -1409,14 +1494,29 @@ class VisualQAReport:
             raise ValueError("qa passed with no checks is forged")
 
     def as_dict(self) -> dict:
-        failures = plain_list(self.failures) or []
-        return {"passed": self.passed is True and not failures,
-                "checked": exact_int(self.checked, 0, 10**9) or 0,
+        # Revalidate: a report forged past construction
+        # (passed flipped True, failures cleared) serializes
+        # as a failure, never as the claimed pass.
+        try:
+            clean = VisualQAReport(
+                passed=self.passed, checked=self.checked,
+                failures=self.failures)
+        except (ValueError, TypeError, AttributeError):
+            failures = plain_list(
+                getattr(self, "failures", None)) or []
+            return {
+                "passed": False,
+                "checked": exact_int(
+                    getattr(self, "checked", None), 0, 10**9)
+                or 0,
                 "failures": [
-                    (plain_str(f) or type(f).__name__)[:500]
-                    for f in (list.__getitem__(failures, slice(None, 100))
-                    if isinstance(failures, list) else [])]}
-
+                    redact_secret_text(
+                        (plain_str(f) or type(f).__name__)[:500])
+                    for f in failures[:100]] or [
+                    "qa report fields are forged/invalid"]}
+        return {"passed": clean.passed,
+                "checked": clean.checked,
+                "failures": list(clean.failures)}
 
 def visual_qa(bundle) -> VisualQAReport:
     """Deterministic visual QA (§7.4): every annotation must match
@@ -1517,6 +1617,14 @@ def visual_qa(bundle) -> VisualQAReport:
             c_lo, c_hi = finite_number(c["low"]), finite_number(c["high"])
             lo = c_lo if lo is None else min(lo, c_lo)
             hi = c_hi if hi is None else max(hi, c_hi)
+        if seen_ts and getattr(spec, "stale", None) is False \
+                and is_stale(max(seen_ts), tf, as_of):
+            # Honest stale specs flag themselves; a spec
+            # claiming fresh over a stale last candle is a
+            # forged freshness claim.
+            failures.append(
+                f"{tf}: last candle {max(seen_ts)} is stale "
+                f"vs as_of {as_of} but spec claims fresh")
         raw_frame = frames.get(tf)
         frame = sound_bars(raw_frame)
         frame_ok = isinstance(raw_frame, pd.DataFrame) and len(frame) \

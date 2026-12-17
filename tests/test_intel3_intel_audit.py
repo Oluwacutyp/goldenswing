@@ -201,7 +201,8 @@ def test_playbook_result_and_migration_forged():
     m = migration_status({"x": r})
     assert m["n_migrated"] == 0 and "x" in m["remaining"]
     r2 = PlaybookResult(name="y", status="no_signal", role_map=RM)
-    assert migration_status({"y": r2})["n_migrated"] == 1
+    # Unregistered names never count as migrated (intel8c).
+    assert migration_status({"y": r2})["n_migrated"] == 0
 
 
 def test_to_utc_and_snapshot_id_no_epoch_guess():

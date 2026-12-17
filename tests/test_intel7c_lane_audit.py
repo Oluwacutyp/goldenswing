@@ -118,7 +118,8 @@ def test_result_owns_setup_and_role_maps():
     result = P.PlaybookResult(
         name="vol_expansion_escape", status="evaluated",
         role_map=role, setup=mksetup(
-            playbook="vol_expansion_escape"), n_candidates=1,
+            playbook="vol_expansion_escape",
+            role_map=clock_role), n_candidates=1,
         clocks={"H4": {"role_map": clock_role,
                        "status": "evaluated",
                        "n_candidates": 1, "setup": clock_setup,

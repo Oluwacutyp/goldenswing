@@ -51,20 +51,34 @@ from .data import (
     TF_MINUTES,
     clean_text,
     closed_bars,
+    exact_frame,
     exact_int,
     feed_snapshot_id,
     finite_number,
+    fold_key,
+    is_stale,
     plain_dict,
     plain_list,
     plain_str,
     plain_tf,
+    redact_secrets,
+    safe_text,
+    sound_bars,
     to_utc,
 )
-from .relationships import explain_relationships
+from .relationships import (
+    Relationship,
+    RelationshipExplanation,
+    explain_relationships,
+)
 from .roles import TimeframeRoleMap
 from .setup import Setup, _validate_geometry, validate_setup
 from .simulate import SimulatedOutcome, simulate_setup
-from .timeframe import TimeframeState, get_timeframe_snapshot
+from .timeframe import (
+    TimeframeState,
+    get_timeframe_snapshot,
+    state_claim_ok,
+)
 
 # The nine slice timeframes, ladder order (top first).
 SLICE_TFS = NINE_TFS
@@ -87,8 +101,8 @@ class Thesis:
     def __post_init__(self):
         for name in ("formed", "triggered", "confirms",
                      "invalidates"):
-            v = clean_text(getattr(self, name), 4000,
-                           multiline=True)
+            v = safe_text(getattr(self, name), 4000,
+                          multiline=True)
             if v is None or not v.strip():
                 raise ValueError(
                     f"thesis {name} must be bounded non-empty text")
@@ -222,8 +236,8 @@ def _clean_record_value(value, depth=0, budget=None):
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
-        return clean_text(value, 20000, allow_empty=True,
-                          multiline=True)
+        return safe_text(value, 20000, allow_empty=True,
+                         multiline=True)
     if isinstance(value, int):
         n = int.__int__(value)
         return n if abs(n) <= 10 ** 15 else None
@@ -234,11 +248,21 @@ def _clean_record_value(value, depth=0, budget=None):
         if raw is None or len(raw) > 512:
             return None
         out = {}
+        folded = set()
         for k, v in raw.items():
             key = clean_text(k, 256, allow_empty=True) \
                 if isinstance(k, str) else None
-            if key is None or key in out:
+            if key is None or key in out \
+                    or fold_key(key) in folded \
+                    or fold_key(key) in (
+                        "apikey", "accesstoken", "refreshtoken",
+                        "authtoken", "token", "secret",
+                        "password", "passwd", "credential",
+                        "authorization", "privatekey"):
+                # Respelled shadow keys and credential keys
+                # are a poisoned record (intel8b).
                 return None
+            folded.add(fold_key(key))
             clean = _clean_record_value(v, depth + 1, budget)
             if clean is None and v is not None:
                 return None
@@ -269,6 +293,26 @@ def _clean_state(st) -> TimeframeState:
         swings=st.swings, levels=st.levels, n_bars=st.n_bars,
         data_quality=st.data_quality, source=st.source,
         provenance=st.provenance)
+
+
+def _plain_relationships(rel_clean):
+    """The validated relationships snapshot as a plain object:
+    a real RelationshipExplanation when the record has that
+    shape, else a namespace whose as_dict returns a copy of
+    the one captured record."""
+    try:
+        rels = [Relationship(**r)
+                for r in rel_clean["relationships"]]
+        return RelationshipExplanation(
+            relationships=rels,
+            plain_language=rel_clean["plain_language"])
+    except Exception:  # noqa: BLE001 - dummy records stay dummy
+        record = copy.deepcopy(rel_clean)
+        plain = record.get("plain_language")
+        return SimpleNamespace(
+            as_dict=lambda: copy.deepcopy(record),
+            plain_language=plain if isinstance(plain, str)
+            else "")
 
 
 @dataclass
@@ -309,7 +353,12 @@ class Bundle:
                 "bundle setup changed during validation; "
                 "refusing a flipping setup")
         self.setup = setup_copy
-        self.relationships = copy.deepcopy(self.relationships)
+        # Never deepcopy the caller's object: its __deepcopy__
+        # is arbitrary code and a flipping as_dict must not
+        # rewrite the record between validations (intel8b).
+        # Store the validated snapshot, reconstructed plain.
+        self.relationships = _plain_relationships(
+            snap["relationships"])
         self.outcome = SimulatedOutcome(**snap["outcome"])
         self.setups = copy.deepcopy(snap["setups"])
 
@@ -332,6 +381,7 @@ class Bundle:
             if v is None or not v.strip():
                 raise ValueError(
                     f"bundle {name} must be bounded clean text")
+            v = redact_secrets(v)
             snap[name] = v
             setattr(self, name, v)
         as_of = to_utc(self.as_of)
@@ -383,7 +433,12 @@ class Bundle:
         if not callable(getattr(relationships, "as_dict", None)):
             raise ValueError(  # noqa: TRY004 - named refusal
                 "bundle relationships malformed")
-        rel_clean = _clean_record_value(relationships.as_dict())
+        try:
+            rel_raw = relationships.as_dict()
+        except Exception as exc:
+            raise ValueError(
+                "bundle relationships malformed") from exc
+        rel_clean = _clean_record_value(rel_raw)
         if not isinstance(rel_clean, dict):
             raise ValueError(  # noqa: TRY004 - named refusal
                 "bundle relationships malformed")
@@ -392,6 +447,20 @@ class Bundle:
             if plain_tf(tf) is None \
                     or not isinstance(df, pd.DataFrame):
                 raise ValueError(f"bundle frame {tf!r} mismatched")
+            if len(df):
+                # Future/unclosed/corrupt bars in a
+                # bundle frame are lookahead evidence riding
+                # the record (intel8b), never silently kept.
+                sound = sound_bars(df)
+                plain_cols = [plain_str(c) for c in df.columns]
+                if not exact_frame(df) or df.index.tz is None \
+                        or str(df.index.tz) != "UTC" \
+                        or len(sound) != len(df) \
+                        or set(sound.columns) != set(plain_cols) \
+                        or df.index.max() > as_of:
+                    raise ValueError(
+                        f"bundle frame {tf} not sound closed "
+                        "bars of its clock")
         self.frames = frames
         snap["frames"] = frames
         clean_states = {}
@@ -405,6 +474,17 @@ class Bundle:
             if to_utc(clean_st.as_of) != as_of:
                 raise ValueError(
                     f"bundle state {tf} as_of != bundle as_of")
+            if clean_st.data_quality != "missing" and (
+                    not state_claim_ok(clean_st)
+                    or clean_st.last_close_ts > as_of
+                    or (clean_st.data_quality == "ok"
+                        and is_stale(clean_st.last_close_ts,
+                                     tf, as_of))):
+                # Stale/unclosed/impossible claimed ok is
+                # refused, never recorded as a fresh read
+                # (intel8b).
+                raise ValueError(
+                    f"bundle state {tf} claim incoherent")
             clean_states[tf] = clean_st
         self.states = clean_states
         snap["states"] = clean_states
@@ -437,6 +517,7 @@ class Bundle:
                       "outcome", "page", "r_net"}
         seen_playbooks = set()
         seen_setup_ids = set()
+        seen_geometry = set()
         clean_setups = []
         for raw_rec in setups:
             rec = plain_dict(raw_rec)
@@ -567,6 +648,30 @@ class Bundle:
                         frame_index=_rec_frame.index
                         if isinstance(_rec_frame, pd.DataFrame)
                         else None)
+            if geometry_keys:
+                # One sample filed under two playbooks mints
+                # two evaluated setups from one geometry
+                # (intel8b aliased agreement).
+                geo_key = (rec["direction"], rec["entry"],
+                           rec["stop"],
+                           tuple(rec.get("targets", [])),
+                           rec.get("formed_ts"),
+                           str(rec.get("role_map")))
+                if geo_key in seen_geometry:
+                    raise ValueError(
+                        "bundle setup record aliased geometry")
+                seen_geometry.add(geo_key)
+                if rec.get("setup_id") == setup_dict["setup_id"] \
+                        and (rec["direction"]
+                             != setup_dict["direction"]
+                             or rec["entry"]
+                             != setup_dict["entry"]
+                             or rec["stop"] != setup_dict["stop"]
+                             or list(rec.get("targets", []))
+                             != list(setup_dict["targets"])):
+                    raise ValueError(
+                        "bundle setup record contradicts the "
+                        "lead setup under its own id")
             if "page" in rec and plain_str(rec["page"]) != \
                     f"setup_{name}.html":
                 raise ValueError("bundle setup record page")
@@ -602,6 +707,8 @@ class Bundle:
                     "last_close": finite_number(st.last_close),
                     "last_close_ts": to_utc(
                         st.last_close_ts).isoformat(),
+                    "data_quality": plain_str(st.data_quality),
+                    "n_bars": st.n_bars,
                     "source": plain_str(st.source),
                     "provenance": plain_str(st.provenance),
                 } for tf, st in snap["states"].items()},
@@ -822,8 +929,8 @@ def _setup_thesis(setup: Setup, states: dict,
     validate_setup(setup)
     setup_dict = setup.as_dict()
     if thesis_text is not None:
-        thesis_text = clean_text(thesis_text, 4000,
-                                 allow_empty=True, multiline=True)
+        thesis_text = safe_text(thesis_text, 4000,
+                                allow_empty=True, multiline=True)
         if thesis_text is None:
             raise ValueError("thesis_text must be bounded text")
     states = plain_dict(states)
@@ -965,7 +1072,7 @@ def _esc(v) -> str:
     else:
         f = finite_number(v)
         text = f"{f:g}" if f is not None else ""
-    return _html.escape(text, quote=True)
+    return _html.escape(redact_secrets(text), quote=True)
 
 
 def _fmt(v) -> str:
@@ -1165,6 +1272,10 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
     # charts / simulation / record: caller mutation or a
     # flipping DataFrame subclass cannot make the state read
     # one data set and the outcome another (intel7a aliasing).
+    if len({id(frames[tf]) for tf in SLICE_TFS}) != len(SLICE_TFS):
+        raise ValueError(
+            "bundle frames aliased: one frame object filed "
+            "under two timeframes is one sample")
     frames = {**frames, **{
         tf: pd.DataFrame(frames[tf].copy(deep=True))
         for tf in SLICE_TFS}}
@@ -1198,8 +1309,8 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
             # flipping result cannot validate as one status
             # and render as another (intel7a TOCTOU).
             status = plain_str(getattr(r, "status", None))
-            reason = clean_text(getattr(r, "reason", ""), 4000,
-                                allow_empty=True, multiline=True)
+            reason = safe_text(getattr(r, "reason", ""), 4000,
+                               allow_empty=True, multiline=True)
             index_results[plain_str(name) or ""] = SimpleNamespace(
                 status=status, reason=reason or "")
             if status != "evaluated":
@@ -1232,9 +1343,9 @@ def build_bundle(symbol: str, as_of: pd.Timestamp,
                 raise ValueError(
                     f"evaluated result {name} formed after "
                     "as_of (lookahead)")
-            thesis_r = clean_text(getattr(r, "thesis", ""), 4000,
-                                  allow_empty=True,
-                                  multiline=True)
+            thesis_r = safe_text(getattr(r, "thesis", ""), 4000,
+                                 allow_empty=True,
+                                 multiline=True)
             if thesis_r is None:
                 raise ValueError(
                     f"result thesis for {name} not bounded text")

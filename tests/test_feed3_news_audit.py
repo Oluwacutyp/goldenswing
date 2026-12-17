@@ -52,8 +52,9 @@ def test_density_cap_never_evicts_extreme():
     cal = _cal(junk + [cpi])
     titles = [e.title for e in cal.events()]
     assert "CPI m/m" in titles
-    # Cap purpose preserved: the day still holds at most 12.
-    assert len(titles) == 12
+    # intel8a: cap = corrupt ceiling (20/day); the old 12 cap
+    # evicted a real 13th print inside an accepted payload.
+    assert len(titles) == 13
     st = cal.execution_state(day + timedelta(hours=13, minutes=30))
     assert st.paused and st.regime == "EXTREME_NEWS"
 
@@ -63,7 +64,7 @@ def test_density_cap_still_caps_non_extreme_flood():
     rows = [_row(f"Junk {i}", day + timedelta(minutes=30 * i))
             for i in range(30)]
     events = _clean_events(rows, NOW)
-    assert len(events) == 12
+    assert len(events) == 20  # intel8a: cap = corrupt ceiling
 
 
 # --------------------------------------------------------- 2. finite

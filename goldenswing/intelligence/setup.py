@@ -114,7 +114,11 @@ def validate_setup(setup) -> None:
         raise ValueError(f"not a Setup: {type(setup).__name__}")
     for name in ("setup_id", "playbook", "playbook_version"):
         v = clean_text(getattr(setup, name), 128)
-        if v is None or not v.strip():
+        # Padded identity is a respelled identity (" qm_m5 "
+        # is not qm_m5); a secret-shaped identity is forgery
+        # past construction, which redacts at storage.
+        if v is None or not v.strip() or v != v.strip() \
+                or redact_secret_text(v) != v:
             raise ValueError(
                 f"setup {name} must be bounded clean text")
     _validate_geometry(setup.direction, setup.entry, setup.stop,
@@ -157,14 +161,16 @@ def validate_setup(setup) -> None:
             raise ValueError(
                 f"illegal transition {prev_state!r} -> "
                 f"{h['state']!r} in history")
-        if prev_ts is not None and ts < prev_ts and h["state"] in (
-                "formed", "refined", "armed", "triggered",
-                "candidate", "approved", "order_pending"):
+        if prev_ts is not None and ts < prev_ts \
+                and h["state"] != "filled":
             # Lifecycle events occur in order; a refined event
-            # stamped before the formed event is a rewritten
-            # history.  (Fill/exit event times may precede the
-            # candidate's recording instant — those are replay
-            # facts, checked against formation above.)
+            # stamped before the formed event, a rejection
+            # predating formation, or a close stamped before
+            # its fill/management is a rewritten history.
+            # Only the fill itself may precede the candidate's
+            # recording instant (the fill bar is a replay fact,
+            # checked against formation above); everything
+            # after the fill is at/after the fill stamp.
             raise ValueError(
                 "setup history ts runs backwards at "
                 f"{h['state']!r}")
@@ -203,7 +209,10 @@ class Setup:
         for name in ("setup_id", "playbook", "playbook_version"):
             plain = clean_text(getattr(self, name), 128)
             if plain is not None:
-                setattr(self, name, plain)
+                # Redact at storage like thesis/reason: the
+                # attribute itself must not carry a secret to
+                # every consumer that prints it directly.
+                setattr(self, name, redact_secret_text(plain))
         raw_history = plain_list(self.history)
         if raw_history is None:
             raise ValueError("setup history must be a list")
@@ -258,9 +267,7 @@ class Setup:
         # the as_of at which the candidate was recorded.  Only
         # pre-formation is impossible — and pre-candidate
         # lifecycle events cannot run backwards.
-        if new_state in ("formed", "refined", "armed",
-                         "triggered", "candidate", "approved",
-                         "order_pending") and self.history:
+        if new_state != "filled" and self.history:
             last_ts = to_utc(self.history[-1]["ts"])
             if when < last_ts:
                 raise ValueError(
@@ -314,7 +321,9 @@ def copy_setup(setup) -> Setup:
     it by mutating the object they passed in."""
     validate_setup(setup)
     history = [
-        {"state": plain_str(h["state"]), "ts": h["ts"],
+        {"state": plain_str(h["state"]),
+         "ts": h["ts"] if isinstance(h["ts"], str)
+         else to_utc(h["ts"]).isoformat(),
          "reason": redact_secret_text(
              clean_text(h["reason"], 1024) or "")}
         for h in (plain_dict(x) for x in plain_list(setup.history))]

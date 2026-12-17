@@ -36,16 +36,16 @@ import pandas as pd
 
 from .data import (
     TF_MINUTES,
-    clean_text,
     finite_number,
     is_stale,
     plain_dict,
     plain_list,
     plain_str,
     plain_tf,
+    safe_text,
     to_utc,
 )
-from .timeframe import STRUCTURES, TimeframeState
+from .timeframe import STRUCTURES, TimeframeState, state_claim_ok
 
 KINDS = ("alignment", "pullback", "conflict", "reversal_attempt",
          "sweep_confirmation", "sequence", "range_test",
@@ -76,8 +76,8 @@ class Relationship:
             raise ValueError(
                 "relationship must run higher -> lower timeframe")
         for name in ("description", "evidence"):
-            v = clean_text(getattr(self, name), 2000,
-                           multiline=True)
+            v = safe_text(getattr(self, name), 2000,
+                          multiline=True)
             if v is None:
                 raise ValueError(
                     f"relationship {name} must be bounded text")
@@ -136,7 +136,10 @@ class RelationshipExplanation:
                 "expiry")}) for r in rels]
         seen = set()
         for r in self.relationships:
-            key = (r.from_tf, r.to_tf, r.kind)
+            # One claim per pair, any kind: alignment +
+            # conflict for one pair mints both readings of
+            # one sample (intel8b).
+            key = (r.from_tf, r.to_tf)
             if key in seen:
                 # Duplicate/conflicting claims for one pair
                 # inflate the record (intel7b).
@@ -144,8 +147,8 @@ class RelationshipExplanation:
                     "explanation duplicate relationship "
                     f"{key}")
             seen.add(key)
-        plain = clean_text(self.plain_language, 20000,
-                           allow_empty=True, multiline=True)
+        plain = safe_text(self.plain_language, 20000,
+                          allow_empty=True, multiline=True)
         if plain is None:
             raise ValueError(
                 "explanation plain_language must be bounded text")
@@ -186,22 +189,19 @@ def _valid_state(tf, state):
             levels=state.levels, n_bars=state.n_bars,
             data_quality=state.data_quality, source=state.source,
             provenance=state.provenance)
-    except (ValueError, TypeError, AttributeError):
-        return None
+    except Exception:  # noqa: BLE001 - a flipping property
+        return None  # raising anything is an absent read
     if clean.timeframe != plain_tf(tf):
         return None
     if clean.data_quality == "missing":
         # Constructor already enforces the missing shape.
         return clean
     if clean.last_close_ts > clean.as_of:
-        return None  # future evidence (last_close_ts is the
-        # close instant; == as_of is a just-closed bar)
-    if clean.structure != "unclear" and clean.n_bars < 7:
-        return None  # reader cannot mint structure under 7 bars
-    if clean.regime != "unclear" and clean.n_bars < 30:
-        return None  # regime reader needs 30 closes
-    if clean.structure != "unclear" and clean.atr == 0:
-        return None  # flat frame has no structure claim
+        return None  # future evidence (== as_of is the
+        # just-closed instant; inside the forming window is
+        # an unclosed bar claimed fresh, intel8b)
+    if not state_claim_ok(clean):
+        return None
     return clean
 
 
@@ -326,6 +326,16 @@ def explain_relationships(
     # extra state neither crashes nor sets the timestamp.
     valid = {tf: _valid_state(tf, states.get(tf))
              for tf in {t for pair in pairs for t in pair}}
+    # Identical object under two clocks is one sample filed
+    # twice, never two independent reads agreeing (intel8b).
+    seen_ids = {}
+    for tf, st in list(valid.items()):
+        raw = states.get(tf)
+        if st is not None and id(raw) in seen_ids:
+            valid[tf] = None
+            valid[seen_ids[id(raw)]] = None
+        elif st is not None:
+            seen_ids[id(raw)] = tf
     used = [st for st in valid.values() if st is not None]
     # Per-pair timestamps (intel7b): an unrelated valid/forged
     # state at a far-future as_of must not poison every
@@ -338,9 +348,11 @@ def explain_relationships(
         except Exception:  # noqa: BLE001 - junk is absent
             return None
 
+    # Junk extra states neither set the timestamp nor get
+    # their flipping properties read (intel8b).
     stamps = [st.as_of for st in used] + [
         t for t in (readable_as_of(states.get(tf))
-                    for tf in states) if t is not None]
+                    for tf in valid) if t is not None]
     fallback = min(stamps) if stamps else None
 
     def pair_ts(hi, lo):

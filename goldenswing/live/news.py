@@ -65,6 +65,7 @@ import math
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -121,7 +122,15 @@ NEWS_MAX_RAW_ROWS = 1000
 #: extreme — pre-print securing and reaction never fired.
 EXTREME_TITLES = ("NFP", "Non-Farm Employment Change", "CPI",
                   "FOMC", "Federal Funds Rate", "Rate Decision",
-                  "Core CPI")
+                  "Core CPI",
+                  # intel8a: the same prints under their full /
+                  # respelled names were merely HIGH, so the
+                  # pre-print and reaction rules never fired.
+                  "Non Farm Employment Change",
+                  "Nonfarm Employment Change",
+                  "Non-Farm Payrolls", "Nonfarm Payrolls",
+                  "Consumer Price Index",
+                  "Federal Open Market Committee")
 #: Currencies whose high-impact prints pause gold entries.
 #: FF rows carry ``country`` (the currency); it was dropped, so
 #: every currency's prints paused gold (~15-25/wk) and a GBP CPI
@@ -131,14 +140,34 @@ PAUSE_COUNTRIES = frozenset({"USD"})
 #: Country vocabulary drift (feed4 lane): the same USD print
 #: labelled US / USA / U.S. was dropped as foreign.
 _COUNTRY_ALIASES = {
-    "US": "USD", "USA": "USD", "USD": "USD",
+    "US": "USD", "USA": "USD", "USD": "USD", "840": "USD",
     "UNITEDSTATES": "USD", "UNITEDSTATESOFAMERICA": "USD",
     "USDOLLAR": "USD", "AMERICA": "USD",
 }
 #: Zero-width / BOM / soft-hyphen characters that vocabulary
 #: drift hides inside "High" / "CPI" / "USD" (feed4 lane).
+#: intel8a: bidi controls, word joiner and variation selectors
+#: hid the same way ("HIGH\u200e" dropped the row).
 _ZW_TABLE = dict.fromkeys(
-    map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
+    map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u200e\u200f\u2060"
+             "\u202a\u202b\u202c\u202d\u202e"
+             "\u2066\u2067\u2068\u2069"), None)
+_ZW_TABLE.update({cp: None for cp in range(0xFE00, 0xFE10)})
+#: Cyrillic/Greek lookalikes + dotless-i (intel8a): "UЅD" /
+#: "Hıgh" / "CΡI" are the same vocabulary, respelled.
+_CONFUSABLES = str.maketrans({
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X", "Ѕ": "S",
+    "І": "I", "Ј": "J", "а": "a", "е": "e", "о": "o", "р": "p",
+    "с": "c", "х": "x", "ѕ": "s", "і": "i", "ј": "j",
+    "Α": "A", "Β": "B", "Ε": "E", "Η": "H", "Ι": "I", "Κ": "K",
+    "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Χ": "X",
+    "Ζ": "Z", "ο": "o", "ρ": "p", "ı": "i", "ſ": "s",
+    "\u2212": "-", "\u2010": "-", "\u2011": "-",
+})
+#: Stored titles are rendered into journals / Telegram: cap the
+#: length and strip control/markdown payload (intel8a).
+NEWS_MAX_TITLE_CHARS = 160
 _ET = ZoneInfo("America/New_York")
 
 
@@ -171,40 +200,88 @@ class NewsExecution:
 #: Boundaries are alphanumeric edges, so "CPI m/m", "Core CPI",
 #: "FOMC Statement" and "Interest Rate Decision" still match,
 #: while "Core PCE ..." / "Non-Farm Payroll" stay HIGH.
+def _plain_str(value) -> str | None:
+    """Plain str from str/bytes, bypassing subclass overrides
+    (a forged str whose translate() raises must read as its
+    characters, never poison the calendar — intel8a)."""
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).decode("utf-8", "replace")
+        if isinstance(value, str):
+            return str.__str__(value)
+    except Exception:  # noqa: BLE001 — forged object, absent
+        return None
+    return None
+
+
+def _fold_text(value) -> str:
+    """Vocabulary folding for MATCHING: NFKC (fullwidth ->
+    ASCII), confusables, invisibles, combining marks."""
+    text = _plain_str(value)
+    if text is None:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(_ZW_TABLE).translate(_CONFUSABLES)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text
+                   if not unicodedata.category(ch).startswith("M"))
+    return unicodedata.normalize("NFC", text)
+
+
 _EXTREME_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
-    + "|".join(re.escape(key) for key in EXTREME_TITLES)
+    + "|".join(r"[\s\-]+".join(
+        re.escape(part) for part in re.split(r"[\s\-]+", key))
+        for key in EXTREME_TITLES)
     + r")(?![A-Za-z0-9])",
     re.IGNORECASE)
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b.")
+
 
 def _norm_text(value) -> str:
-    if not isinstance(value, str):
+    """Stored title: plain, control/ANSI/bidi/markdown payload
+    stripped, length capped (intel8a — a 100KB title with an
+    escape sequence and a markdown link rode verbatim into
+    journals and Telegram renders)."""
+    text = _plain_str(value)
+    if text is None:
         return ""
-    return " ".join(value.translate(_ZW_TABLE).split())
+    text = unicodedata.normalize("NFKC", text)
+    text = _ANSI_RE.sub(" ", text.translate(_ZW_TABLE))
+    text = "".join(
+        ch if unicodedata.category(ch)[0] not in "Cc" else " "
+        for ch in text)
+    text = re.sub(r"[\[\](){}<>`\\*_~#|]", " ", text)
+    return " ".join(text.split())[:NEWS_MAX_TITLE_CHARS].strip()
 
 
 def _is_extreme(title) -> bool:
-    return isinstance(title, str) and bool(
-        _EXTREME_RE.search(title.translate(_ZW_TABLE)))
+    folded = _fold_text(title)
+    if not folded:
+        return False
+    # Dash variants are word separators, not glue:
+    # "Non–Farm" / "Rate-Decision" are the same print.
+    folded = re.sub(r"[\u2010-\u2015]", "-", folded)
+    return bool(_EXTREME_RE.search(folded))
 
 
 def _is_high_impact(value) -> bool:
     """Impact vocabulary: "High", "High Impact", "high-impact",
-    zero-width drift — all the same red folder.  "Holiday" /
-    "Medium" / "Low" never pause."""
-    if not isinstance(value, str):
+    zero-width/fullwidth drift, the red folder, numeric 3 — all
+    the same print.  "Holiday" / "Medium" / "Low" never pause."""
+    if isinstance(value, bool):
         return False
-    text = value.translate(_ZW_TABLE).strip().lower()
+    if isinstance(value, (int, float)):
+        return value == 3
+    text = _fold_text(value).strip().lower().strip(".!,")
     text = " ".join(re.split(r"[\s\-_]+", text))
-    return text in ("high", "high impact")
+    return text in ("high", "high impact", "red", "3")
 
 
 def _norm_country(value) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.translate(_ZW_TABLE).strip().upper()
-    text = re.sub(r"[.\s\-]+", "", text)
+    text = _fold_text(value).strip().upper()
+    text = re.sub(r"[.\s\-_$]+", "", text)
     if not text:
         return None
     return _COUNTRY_ALIASES.get(text, text)
@@ -235,91 +312,202 @@ def preprint_action(*, style_family: str, stop_distance: float,
 _EPOCH_LO = 946684800.0
 _EPOCH_HI = 4102444800.0
 _TZ_ABBREV = {"EST": -5, "EDT": -4, "UTC": 0, "GMT": 0}
+_ET_LABELS = {"EST", "EDT", "ET", "EASTERN", "AMERICA/NEW_YORK"}
+
+
+def _plain_datetime(raw) -> datetime | None:
+    """Plain datetime from a (possibly forged) subclass, reading
+    fields through the C descriptors so an overridden tzinfo /
+    year property cannot raise or lie (intel8a)."""
+    if not isinstance(raw, datetime):
+        return None
+    try:
+        get = lambda name: getattr(datetime, name).__get__(raw)
+        return datetime(get("year"), get("month"), get("day"),
+                        get("hour"), get("minute"), get("second"),
+                        get("microsecond"), tzinfo=get("tzinfo"),
+                        fold=get("fold"))
+    except Exception:  # noqa: BLE001 — forged object, absent
+        return None
+
+
+def _et_wall_instants(naive: datetime) -> list[datetime]:
+    """ET wall clock -> UTC instant(s).  An ambiguous fall-back
+    wall time (01:30 twice) and a nonexistent spring-forward
+    one (02:30 never) both yield BOTH candidate instants, so
+    the pause covers either occurrence (intel8a)."""
+    out = []
+    for fold in (0, 1):
+        cand = naive.replace(tzinfo=_ET, fold=fold)
+        utc = cand.astimezone(timezone.utc)
+        if utc not in out:
+            out.append(utc)
+        if fold == 0 and cand.utcoffset() == naive.replace(
+                tzinfo=_ET, fold=1).utcoffset():
+            break
+    return sorted(out)
+
+
+def _sane_utc(dt: datetime) -> datetime | None:
+    try:
+        dt = dt.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001 — lying tzinfo, absent
+        return None
+    # A calendar event outside a sane year band is corrupt data;
+    # year-9999 arithmetic raised OverflowError in window math.
+    return dt if 2000 <= dt.year <= 2100 else None
+
+
+def _parse_times(raw) -> list[datetime]:
+    """All instants a stamp can mean (usually one)."""
+    if isinstance(raw, bool):
+        return []
+    if isinstance(raw, datetime):
+        dt = _plain_datetime(raw)
+        if dt is None:
+            return []
+        if dt.tzinfo is None:
+            # Naive event stamps are FF wall clock — Eastern,
+            # never UTC (feed4 lane).
+            return [u for u in (_sane_utc(x) for x in
+                                _et_wall_instants(dt)) if u]
+        sane = _sane_utc(dt)
+        return [sane] if sane else []
+    if isinstance(raw, (int, float)):
+        # Epoch seconds, sane band only (feed3 lane).  Range
+        # comparison first: isfinite(10**400) itself raises.
+        if not _EPOCH_LO <= raw <= _EPOCH_HI:
+            return []
+        return [datetime.fromtimestamp(raw, tz=timezone.utc)]
+    text = _plain_str(raw)
+    if text is None:
+        return []
+    text = _fold_text(text).strip()
+    if len(text) > 128:
+        return []
+    if re.fullmatch(r"[+-]?\d{9,11}(\.\d+)?", text):
+        return _parse_times(float(text))  # epoch as string
+    if not re.search(r"\d{1,2}:\d{2}", text):
+        # Date-only fabricated a midnight print; absent data.
+        return []
+    # Leap second: clamp to :59, never drop the print.
+    text = re.sub(r":60(?=[.\s+Zz]|$)", ":59", text)
+    text = re.sub(r"\s*[\[(](?:UTC|GMT)[\])]$", " UTC", text,
+                  flags=re.IGNORECASE)
+    abbrev = re.search(
+        r"\s*(EST|EDT|ET|EASTERN|AMERICA/NEW_YORK|UTC|GMT)$",
+        text, re.IGNORECASE)
+    if abbrev:
+        label = abbrev.group(1).upper()
+        body = text[:abbrev.start()].strip()
+        naive = _parse_naive_body(body)
+        if naive is None or naive.tzinfo is not None:
+            return []
+        if label in _ET_LABELS:
+            # The ET wall clock is truth; an EST label in July
+            # (or EDT in January) must not shift the print 1h.
+            return [u for u in (_sane_utc(x) for x in
+                                _et_wall_instants(naive)) if u]
+        sane = _sane_utc(naive.replace(tzinfo=timezone.utc))
+        return [sane] if sane else []
+    dt = None
+    iso = text[:-1] + "+00:00" if text[-1:] in "Zz" else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        dt = _parse_naive_body(text)
+        if dt is None:
+            return []
+    if dt.tzinfo is None:
+        return [u for u in (_sane_utc(x) for x in
+                            _et_wall_instants(dt)) if u]
+    sane = _sane_utc(dt)
+    return [sane] if sane else []
+
+
+def _parse_naive_body(text: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        pass
+    body = re.sub(r"(?i)(\d)\s*(am|pm)\b",
+                  lambda m: f"{m.group(1)} {m.group(2).upper()}",
+                  text)
+    body = re.sub(r"(?i)\b(am|pm)\b",
+                  lambda m: m.group(1).upper(), body)
+    fmts = ["%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M",
+            "%m-%d-%Y %I:%M %p", "%Y-%m-%d %I:%M %p",
+            "%a, %d %b %Y %H:%M:%S", "%a, %d %b %Y %H:%M",
+            "%d %b %Y %H:%M"]
+    # DMY only when unambiguous (first field > 12); an
+    # ambiguous slash date keeps the MDY reading.
+    first = re.match(r"(\d{1,2})/", body)
+    if first and int(first.group(1)) > 12:
+        fmts.insert(0, "%d/%m/%Y %H:%M")
+        fmts.insert(1, "%d/%m/%Y %I:%M %p")
+    for fmt in fmts:
+        try:
+            return datetime.strptime(body, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def _parse_time(raw) -> datetime | None:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, datetime):
-        dt = raw
-        if dt.tzinfo is None:
-            # Naive event stamps are FF wall clock — Eastern,
-            # never UTC (feed4 lane: assuming UTC paused four
-            # to five hours early).
-            dt = dt.replace(tzinfo=_ET)
-        try:
-            dt = dt.astimezone(timezone.utc)
-        except (ValueError, OverflowError):
-            return None
-        return dt if 2000 <= dt.year <= 2100 else None
-    if isinstance(raw, (int, float)):
-        # Epoch seconds from a non-FF fetcher: accepted only
-        # inside the sane band (feed3 lane — dropped on base).
-        # Range comparison first: math.isfinite(10**400) itself
-        # raises OverflowError; nan/inf fail the band anyway.
-        if not _EPOCH_LO <= raw <= _EPOCH_HI:
-            return None
-        return datetime.fromtimestamp(raw, tz=timezone.utc)
-    if not isinstance(raw, str):
-        return None
-    text = raw.translate(_ZW_TABLE).strip()
-    if not re.search(r"\d{1,2}:\d{2}", text):
-        # A date-only string ("2026-12-15") fabricated a
-        # midnight print; no time of day is absent data.
-        return None
-    dt = None
-    abbrev = re.search(r"\s(EST|EDT|UTC|GMT)$", text, re.IGNORECASE)
-    if abbrev:
-        offset = _TZ_ABBREV[abbrev.group(1).upper()]
-        body = text[:abbrev.start()].strip()
-        try:
-            naive = datetime.fromisoformat(body)
-        except ValueError:
-            return None
-        if naive.tzinfo is not None:
-            return None
-        dt = naive.replace(
-            tzinfo=timezone(timedelta(hours=offset)))
-    else:
-        try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
-            body = re.sub(r"(?i)\b(am|pm)\b",
-                          lambda m: m.group(1).upper(), text)
-            for fmt in ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M",
-                        "%m-%d-%Y %I:%M %p"):
-                try:
-                    dt = datetime.strptime(body, fmt)
-                    break
-                except ValueError:
-                    continue
-            if dt is None:
-                return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=_ET)  # FF wall clock, never UTC
-    try:
-        dt = dt.astimezone(timezone.utc)
-    except (ValueError, TypeError, OverflowError):
-        return None
-    # A calendar event outside a sane year band is corrupt data;
-    # year-9999 arithmetic raised OverflowError in the window math.
-    if not 2000 <= dt.year <= 2100:
-        return None
-    return dt
+    times = _parse_times(raw)
+    return times[0] if times else None
 
 
 def _coerce_now(raw) -> datetime:
     """Any clock reading -> aware UTC datetime, never raises.
-    Naive reads as UTC (the tick-clock convention); garbage reads
-    as the wall clock (news is a real-time gate)."""
-    if isinstance(raw, datetime) and 2000 <= raw.year <= 2100:
+    Naive reads as UTC (the tick-clock convention); garbage
+    reads as the wall clock (news is a real-time gate)."""
+    dt = _plain_datetime(raw)
+    if dt is not None and 2000 <= dt.year <= 2100:
         try:
-            if raw.tzinfo is None:
-                return raw.replace(tzinfo=timezone.utc)
-            return raw.astimezone(timezone.utc)
-        except (ValueError, OverflowError):
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:  # noqa: BLE001,S110 — lying tzinfo
             pass
     return datetime.now(timezone.utc)
+
+
+_FIELD_ALIASES = {
+    "title": "title", "name": "title", "event": "title",
+    "headline": "title",
+    "country": "country", "currency": "country",
+    "impact": "impact", "importance": "impact",
+    "date": "date", "datetime": "date", "timestamp": "date",
+    "start": "date", "starttime": "date", "time": "time",
+}
+
+
+def _row_fields(item) -> dict[str, list]:
+    """Canonical fields from a row, collecting EVERY respelled
+    duplicate (Title/impact/ｉｍｐａｃｔ/date_time/currency):
+    on base only the exact FF spelling was read, so a respelled
+    CPI row vanished inside a covering payload and the print
+    read NORMAL/OK (intel8a).  Dict storage is read directly,
+    bypassing a forged subclass's get()/items()."""
+    fields: dict[str, list] = {}
+    if isinstance(item, dict):
+        pairs = list(dict.items(item))[:64]
+    else:
+        try:
+            store = object.__getattribute__(item, "__dict__")
+        except Exception:  # noqa: BLE001 — not a row object
+            return fields
+        if not isinstance(store, dict):
+            return fields
+        pairs = list(dict.items(store))[:64]
+    for key, value in pairs:
+        canon_key = re.sub(r"[^a-z0-9]", "",
+                           _fold_text(key).lower())
+        field = _FIELD_ALIASES.get(canon_key)
+        if field is not None:
+            fields.setdefault(field, []).append(value)
+    return fields
 
 
 def _clean_events_diag(rows, now: datetime):
@@ -329,21 +517,25 @@ def _clean_events_diag(rows, now: datetime):
     alone throws away.  One bad row never poisons the rest;
     low-impact rows never pause; duplicates collapse; events
     outside a sane horizon around ``now`` are corrupt/stale."""
-    diag = {"raw_rows": 0, "parseable_rows": 0,
+    diag = {"raw_rows": 0, "total_rows": 0, "parseable_rows": 0,
             "usd_high_rows": 0, "raw_min": None, "raw_max": None,
             "max_high_per_day": 0, "max_extreme_per_day": 0}
     events: list[NewsEvent] = []
     seen: set = set()
-    # Any iterable of rows (a generator fetcher silently yielded
-    # an empty calendar on base), bounded so an endless stream
-    # cannot hang the order path; a stream that dies mid-way
+    # Any iterable of rows, bounded; a stream that dies mid-way
     # keeps the rows already read.  str/bytes/dict are wrong
-    # shapes, never iterated as rows.
+    # shapes here (wrapper shapes unwrap at the load level).
     if rows is None or isinstance(rows, (str, bytes, dict)):
         return events, diag
     try:
-        iterator = iter(rows)
-    except TypeError:
+        # Bypass a forged list/tuple subclass's __iter__.
+        if isinstance(rows, list):
+            iterator = list.__iter__(rows)
+        elif isinstance(rows, tuple):
+            iterator = tuple.__iter__(rows)
+        else:
+            iterator = iter(rows)
+    except Exception:  # noqa: BLE001 — uniterable is absent
         return events, diag
     lo = now - timedelta(days=14)
     hi = now + timedelta(days=21)
@@ -354,36 +546,53 @@ def _clean_events_diag(rows, now: datetime):
             break
         except Exception:  # noqa: BLE001 — dead stream, keep rows
             break
-        if not isinstance(item, dict):
+        diag["total_rows"] += 1
+        try:
+            fields = _row_fields(item)
+        except Exception:  # noqa: BLE001,S112 — lying row, absent
+            continue
+        if not fields:
             continue
         diag["raw_rows"] += 1
-        when = _parse_time(item.get("date"))
-        if when is None:
-            when = _parse_time(item.get("time"))
-        if when is None or not lo <= when <= hi:
+        # Every stamp the row carries: a date+time pair that
+        # disagrees pauses BOTH instants (the lying half must
+        # not hide the print), as does a DST-ambiguous stamp.
+        times: list[datetime] = []
+        for value in fields.get("date", []) \
+                + fields.get("time", []):
+            for when in _parse_times(value):
+                if lo <= when <= hi and when not in times:
+                    times.append(when)
+        if not times:
             continue
         diag["parseable_rows"] += 1
-        if diag["raw_min"] is None or when < diag["raw_min"]:
-            diag["raw_min"] = when
-        if diag["raw_max"] is None or when > diag["raw_max"]:
-            diag["raw_max"] = when
-        if not _is_high_impact(item.get("impact", "")):
+        for when in times:
+            if diag["raw_min"] is None or when < diag["raw_min"]:
+                diag["raw_min"] = when
+            if diag["raw_max"] is None or when > diag["raw_max"]:
+                diag["raw_max"] = when
+        # Conflicting respelled duplicates fail closed: any
+        # High among impact spellings, USD among countries.
+        if not any(_is_high_impact(v)
+                   for v in fields.get("impact", [])):
             continue
-        # Missing/garbage country is ABSENT, never defaulted to
-        # USD: a foreign print with a dropped country paused
-        # gold as if it were the USD print (feed3 lane).  Real
-        # FF rows always carry country.  US/USA/U.S. aliases are
-        # the same print (feed4 lane).
-        country = _norm_country(item.get("country"))
-        if country is None or country not in PAUSE_COUNTRIES:
+        countries = {_norm_country(v)
+                     for v in fields.get("country", [])}
+        countries.discard(None)
+        if not countries & PAUSE_COUNTRIES:
+            # Missing/garbage/foreign country is ABSENT, never
+            # defaulted to USD (feed3 lane).
             continue
-        title = _norm_text(item.get("title", ""))
-        key = (title.lower(), when)
-        if key in seen:
-            continue
-        seen.add(key)
-        events.append(NewsEvent(title=title, time=when,
-                                impact="high", country=country))
+        titles = [_norm_text(v) for v in fields.get("title", [])]
+        title = next((t for t in titles if _is_extreme(t)),
+                     titles[0] if titles else "")
+        for when in times:
+            key = (title.lower(), when)
+            if key in seen:
+                continue
+            seen.add(key)
+            events.append(NewsEvent(title=title, time=when,
+                                    impact="high", country="USD"))
     events.sort(key=lambda e: e.time)
     diag["usd_high_rows"] = len(events)
     per_day: dict = {}
@@ -396,16 +605,11 @@ def _clean_events_diag(rows, now: datetime):
     diag["max_high_per_day"] = max(per_day.values(), default=0)
     diag["max_extreme_per_day"] = max(
         extreme_per_day.values(), default=0)
-    # Density sanity: a corrupt-but-fresh cache with hourly
-    # high events paused entries ~always for 24h.  Real USD
-    # high-impact density is a handful per day; cap per UTC day.
-    # The cap NEVER evicts an extreme: 12 junk high rows earlier
-    # in the day evicted the real CPI behind them and the print
-    # read NORMAL (feed3 lane).  Extremes are retained first
-    # (all of them — pausing is the fail-safe direction), then
-    # non-extremes fill the day up to the cap.  Floods beyond
-    # the corrupt ceilings are rejected whole at the calendar
-    # level (feed4 lane) — the cap is for sane payloads.
+    # Density cap = the corrupt ceiling (intel8a): the old
+    # 12/day cap evicted the 13th real non-extreme print inside
+    # an accepted (<=20/day) payload and it read NORMAL.
+    # Extremes are retained first; floods beyond the ceiling
+    # are rejected whole at the calendar level (feed4 lane).
     by_day: dict = {}
     for ev in events:
         by_day.setdefault(ev.time.date(), []).append(ev)
@@ -414,7 +618,8 @@ def _clean_events_diag(rows, now: datetime):
         extreme = [e for e in day_events if _is_extreme(e.title)]
         rest = [e for e in day_events if not _is_extreme(e.title)]
         capped.extend(extreme)
-        capped.extend(rest[:max(0, 12 - len(extreme))])
+        capped.extend(rest[:max(
+            0, NEWS_MAX_HIGH_PER_DAY - len(extreme))])
     capped.sort(key=lambda e: e.time)
     return capped, diag
 
@@ -423,18 +628,58 @@ def _clean_events(rows, now: datetime) -> list[NewsEvent]:
     return _clean_events_diag(rows, now)[0]
 
 
+def _sanitize_events(events) -> list[NewsEvent]:
+    """Repair a (possibly forged/mutated) cached event list:
+    plain titles, aware sane UTC instants, USD high only.
+    A naive cached stamp reads as UTC (cached events are UTC
+    instants); garbage entries drop, never raise (intel8a —
+    a forged naive event raised TypeError into the gate)."""
+    if not isinstance(events, (list, tuple)):
+        return []
+    out: list[NewsEvent] = []
+    seen: set = set()
+    for ev in list(events)[:500]:
+        try:
+            title = object.__getattribute__(ev, "title")
+            when = object.__getattribute__(ev, "time")
+            country = object.__getattribute__(ev, "country")
+        except Exception:  # noqa: BLE001,S112 — forged, absent
+            continue
+        if _norm_country(country) not in PAUSE_COUNTRIES:
+            continue
+        dt = _plain_datetime(when)
+        if dt is None:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = _sane_utc(dt)
+        if dt is None:
+            continue
+        clean_title = _norm_text(title)
+        key = (clean_title.lower(), dt)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(NewsEvent(title=clean_title, time=dt,
+                             impact="high", country="USD"))
+    out.sort(key=lambda e: e.time)
+    return out
+
+
 def _is_stale(events: list[NewsEvent], now: datetime) -> bool:
     """Every event fully past (pause window + reaction over):
     last week's calendar, however fresh its cache timestamp."""
-    if not events:
+    clean = _sanitize_events(events)
+    if not clean:
         return True
-    last_end = max(e.time for e in events) + timedelta(
-        minutes=NEWS_AFTER_MIN + NewsCalendar.REACTION_MIN)
+    last_end = max(e.time for e in clean) + timedelta(
+        minutes=NEWS_AFTER_MIN + 30.0)
     return last_end < now
 
 
 def _is_corrupt(diag: dict) -> bool:
     return (diag.get("raw_rows", 0) > NEWS_MAX_RAW_ROWS
+            or diag.get("total_rows", 0) > NEWS_MAX_RAW_ROWS
             or diag.get("max_high_per_day", 0) > NEWS_MAX_HIGH_PER_DAY
             or diag.get("max_extreme_per_day", 0)
             > NEWS_MAX_EXTREME_PER_DAY)
@@ -453,6 +698,25 @@ def _week_friday(now: datetime) -> datetime:
                     tzinfo=timezone.utc)
 
 
+def _raw_span_ok(diag: dict, now: datetime) -> bool:
+    """Full-shaped payload span evidence (intel8a): raw rows
+    must span THIS week — Monday-ish to Friday-ish.  A span
+    from 10-days-ago junk to a future Friday proved nothing
+    about this week yet read covering/OK on base."""
+    if diag.get("raw_rows", 0) < NEWS_FULL_PAYLOAD_ROWS:
+        return False
+    raw_min, raw_max = diag.get("raw_min"), diag.get("raw_max")
+    if not isinstance(raw_min, datetime) \
+            or not isinstance(raw_max, datetime):
+        return False
+    friday = _week_friday(now)
+    monday = friday - timedelta(days=4)
+    return (monday - timedelta(days=1) <= raw_min
+            <= now + timedelta(
+                days=NEWS_COVER_FIRST_EVENT_MAX_LEAD_DAYS)
+            and friday <= raw_max <= friday + timedelta(days=3))
+
+
 def _covering(events: list[NewsEvent], diag: dict,
               now: datetime) -> tuple[bool, str]:
     """Does this payload cover the current week?  (feed4 lane)
@@ -464,11 +728,14 @@ def _covering(events: list[NewsEvent], diag: dict,
     a failed fetch: fallback + bounded retry, never cached."""
     if _is_corrupt(diag):
         return False, "corrupt_payload_flood"
+    if diag.get("raw_rows", 0) >= NEWS_FULL_PAYLOAD_ROWS \
+            and diag.get("parseable_rows", 0) * 2 \
+            < diag.get("raw_rows", 0):
+        # Mostly-unparseable full payload: vocabulary drift
+        # hiding rows, never a known week (intel8a).
+        return False, "non_covering_unparseable_drift"
     if not events:
         if diag.get("raw_rows", 0) > 0:
-            # Non-empty payload, zero USD high rows: vocabulary
-            # drift or a truncated slice — degrade loudly, never
-            # read as a quiet week.
             return False, "zero_high_impact_rows"
         return False, "empty_calendar"
     first = min(e.time for e in events)
@@ -481,25 +748,14 @@ def _covering(events: list[NewsEvent], diag: dict,
         return False, "non_covering_stale_slice"
     if first <= now + timedelta(
             days=NEWS_COVER_FIRST_EVENT_MAX_LEAD_DAYS):
-        # Full-shaped payloads must also span to the week's
-        # Friday end: a Mon-Wed slice served Thursday is
-        # partial however fresh its last row is.
-        if diag.get("raw_rows", 0) >= NEWS_FULL_PAYLOAD_ROWS:
-            raw_max = diag.get("raw_max")
-            if raw_max is None or raw_max < _week_friday(now):
-                return False, "partial_week_slice"
+        if diag.get("raw_rows", 0) >= NEWS_FULL_PAYLOAD_ROWS \
+                and not _raw_span_ok(diag, now):
+            return False, "partial_week_slice"
         return True, "ok"
     # First USD print is days out: covering only when a
     # full-shaped raw payload spans the week (a genuinely quiet
     # Mon/Tue), never on a bare future-only slice.
-    raw_min, raw_max = diag.get("raw_min"), diag.get("raw_max")
-    if diag.get("raw_rows", 0) >= NEWS_FULL_PAYLOAD_ROWS \
-            and raw_min is not None and raw_max is not None \
-            and now - timedelta(days=NEWS_COVER_PAST_DAYS) \
-            <= raw_min <= now + timedelta(
-                days=NEWS_COVER_FIRST_EVENT_MAX_LEAD_DAYS) \
-            and _week_friday(now) <= raw_max \
-            <= now + timedelta(days=NEWS_COVER_FUTURE_DAYS):
+    if _raw_span_ok(diag, now):
         return True, "ok"
     return False, "non_covering_future_only"
 
@@ -509,19 +765,68 @@ def _serveable(events: list[NewsEvent] | None, now: datetime,
     """A last-known calendar still inside the current-week
     bounds — servable degraded while revalidation runs / after
     a failed fetch.  Outside the bounds it is poison, not
-    knowledge."""
-    if not events:
+    knowledge.  intel8a: a calendar whose last event ended
+    days ago (or whose first is days out after a clock jump)
+    is blindness (UNKNOWN), not NORMAL/STALE clear."""
+    clean = _sanitize_events(events)
+    if not clean:
         return False
-    first = min(e.time for e in events)
-    last = max(e.time for e in events)
+    first = min(e.time for e in clean)
+    last = max(e.time for e in clean)
     if first < now - timedelta(days=NEWS_COVER_PAST_DAYS):
         return False
     if last > now + timedelta(days=NEWS_COVER_FUTURE_DAYS):
         return False
-    if last < now - timedelta(days=NEWS_COVER_PAST_DAYS):
+    if last < now - timedelta(
+            days=NEWS_COVER_LAST_EVENT_MAX_AGE_DAYS):
         return False
-    return max_lead_days is None or first <= now + timedelta(
-        days=max_lead_days)
+    lead = NEWS_COVER_FIRST_EVENT_MAX_LEAD_DAYS \
+        if max_lead_days is None else max_lead_days
+    return first <= now + timedelta(days=lead)
+
+
+def _loads_strict(text):
+    """JSON with duplicate keys and NaN/Infinity constants
+    REJECTED (intel8a): json.loads silently let a second
+    "impact": "Low" override "High" and clear the print."""
+    def no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    def no_const(name):
+        raise ValueError(f"non-JSON constant {name}")
+
+    return json.loads(text, object_pairs_hook=no_dupes,
+                      parse_constant=no_const)
+
+
+def _unwrap_payload(data):
+    """Fetcher shape drift (intel8a): JSON text/bytes or a
+    wrapper dict ({"events": [...]}) is the same calendar,
+    not blindness; a bare row dict is a one-row calendar."""
+    if isinstance(data, (str, bytes, bytearray)):
+        text = _plain_str(data)
+        if text is None or len(text) > NEWS_MAX_RESPONSE_BYTES:
+            return None
+        try:
+            data = _loads_strict(text)
+        except Exception:  # noqa: BLE001 — bad JSON, absent
+            return None
+    if isinstance(data, dict):
+        for key, value in list(dict.items(data))[:16]:
+            canon = re.sub(r"[^a-z]", "", _fold_text(key).lower())
+            if canon in ("events", "data", "calendar", "results",
+                         "items") and isinstance(
+                             value, (list, tuple)):
+                return value
+        if _row_fields(data):
+            return [data]
+        return None
+    return data
 
 
 class NewsCalendar:
@@ -585,6 +890,33 @@ class NewsCalendar:
         revalidates in the background."""
         with self._lock:
             mono = time.monotonic()
+            # Forged/mutated state repair (intel8a): cached
+            # events sanitized, monotonic stamps and TTL/retry
+            # re-clamped — an inf _cached_mono pinned a calendar
+            # OK forever, a NaN TTL made every age check False.
+            self._cached = _sanitize_events(self._cached) or None
+            cached_mono = self._cached_mono
+            if not isinstance(cached_mono, (int, float)) \
+                    or isinstance(cached_mono, bool) \
+                    or not math.isfinite(cached_mono) \
+                    or cached_mono > mono + 60.0:
+                # Expired, never fresh: a 0 sentinel reads
+                # fresh while monotonic uptime is under a TTL.
+                self._cached_mono = mono - NEWS_MAX_CACHE_TTL_SEC
+            last_attempt = self._last_attempt_mono
+            if not isinstance(last_attempt, (int, float)) \
+                    or isinstance(last_attempt, bool) \
+                    or math.isnan(last_attempt) \
+                    or last_attempt > mono + 60.0:
+                self._last_attempt_mono = -math.inf
+            ttl = finite_or(self.cache_ttl_sec, -1.0)
+            self.cache_ttl_sec = min(max(
+                ttl if ttl > 0 else NEWS_CACHE_TTL_SEC,
+                NEWS_MIN_CACHE_TTL_SEC), NEWS_MAX_CACHE_TTL_SEC)
+            retry = finite_or(self.retry_sec, -1.0)
+            self.retry_sec = min(max(
+                retry if retry >= 0 else NEWS_RETRY_SEC,
+                NEWS_MIN_RETRY_SEC), NEWS_MAX_RETRY_SEC)
             usable = _serveable(self._cached, now)
             if usable and mono - self._cached_mono \
                     < self.cache_ttl_sec \
@@ -683,7 +1015,8 @@ class NewsCalendar:
         except Exception:  # noqa: BLE001 — outage is a state
             data = None
         if data is not None:
-            events, diag = _clean_events_diag(data, now)
+            events, diag = _clean_events_diag(
+                _unwrap_payload(data), now)
             covering, detail = _covering(events, diag, now)
             if covering:
                 # Only a covering calendar is ever disk-cached.
@@ -708,7 +1041,10 @@ class NewsCalendar:
 
     def events(self, now: datetime | None = None) -> list[NewsEvent]:
         """High-impact events (cached 24h; NFP fallback on failure)."""
-        return self._serve(self._now(now))[0]
+        try:
+            return _sanitize_events(self._serve(self._now(now))[0])
+        except Exception:  # noqa: BLE001 — never raise to caller
+            return self._fallback_events(self._now(now))
 
     def calendar_status(self, now: datetime | None = None) -> dict:
         """The calendar's own state, distinct from the pause
@@ -716,7 +1052,11 @@ class NewsCalendar:
         served degraded) / UNKNOWN (fallback — blindness, not a
         quiet week).  This is what makes a ``next_extreme_event``
         None honest."""
-        events, status, detail = self._serve(self._now(now))
+        try:
+            events, status, detail = self._serve(self._now(now))
+        except Exception:  # noqa: BLE001 — blindness, named
+            return {"status": "UNKNOWN", "degraded": True,
+                    "detail": "calendar_error", "event_count": 0}
         return {"status": status, "degraded": status != "OK",
                 "detail": detail, "event_count": len(events)}
 
@@ -730,9 +1070,22 @@ class NewsCalendar:
         paused; outside a KNOWN calendar it is NORMAL; with no
         covering calendar known it is UNKNOWN/degraded — never
         NORMAL quiet (feed4 lane).  ``paused`` stays False for
-        UNKNOWN: blindness is exposed, the caller decides."""
+        UNKNOWN: blindness is exposed, the caller decides.
+        An internal explosion PAUSES (intel8a): the gate path
+        must never raise into the runner (which reads an
+        exception as no-news on some surfaces) nor clear."""
+        try:
+            return self._execution_state_inner(now)
+        except Exception:  # noqa: BLE001 — fail closed
+            return NewsExecution(
+                paused=True, regime="UNKNOWN", degraded=True,
+                calendar_status="UNKNOWN",
+                detail="calendar_error")
+
+    def _execution_state_inner(self, now=None) -> NewsExecution:
         now = self._now(now)
         events, status, detail = self._serve(now)
+        events = _sanitize_events(events)
         in_window: NewsEvent | None = None
         for ev in events:
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
@@ -778,7 +1131,7 @@ class NewsCalendar:
         check ``calendar_status`` for known-quiet vs UNKNOWN."""
         now = self._now(now)
         best: tuple[NewsEvent, float] | None = None
-        for ev in self._serve(now)[0]:
+        for ev in _sanitize_events(self._serve(now)[0]):
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
             mins = (start - now).total_seconds() / 60.0
             if ev.time + timedelta(minutes=NEWS_AFTER_MIN) < now:
@@ -797,7 +1150,7 @@ class NewsCalendar:
         silently "no extreme coming" (feed4 lane)."""
         now = self._now(now)
         best: tuple[NewsEvent, float] | None = None
-        for ev in self._serve(now)[0]:
+        for ev in _sanitize_events(self._serve(now)[0]):
             if not _is_extreme(ev.title):
                 continue
             start = ev.time - timedelta(minutes=NEWS_BEFORE_MIN)
@@ -822,12 +1175,14 @@ class NewsCalendar:
         now = self._now(now)
         found: NewsEvent | None = None
         found_end: datetime | None = None
-        for ev in self._serve(now)[0]:
+        for ev in _sanitize_events(self._serve(now)[0]):
             if not _is_extreme(ev.title):
                 continue
             end = ev.time + timedelta(minutes=NEWS_AFTER_MIN)
+            reaction_min = min(max(finite_or(
+                self.REACTION_MIN, 30.0), 0.0), 240.0)
             if end <= now <= end + timedelta(
-                    minutes=self.REACTION_MIN) and (
+                    minutes=reaction_min) and (
                     found_end is None or end > found_end):
                 found, found_end = ev, end
         return found
@@ -845,14 +1200,16 @@ class NewsCalendar:
                 raise ValueError(
                     f"news calendar response exceeds "
                     f"{NEWS_MAX_RESPONSE_BYTES} bytes")
-            return json.loads(body.decode("utf-8"))
+            text = body if isinstance(body, str) else \
+                body.decode("utf-8")
+            return _loads_strict(text)
 
     def _fetch(self, now: datetime) -> list[NewsEvent]:
         try:
             data = self._fetcher(FF_CALENDAR_URL, 10)
         except Exception:
             return []
-        return _clean_events(data, now)
+        return _clean_events(_unwrap_payload(data), now)
 
     def _fallback_events(self, now: datetime) -> list[NewsEvent]:
         """Synthetic NFP: first Friday, 08:30 ET (13:30 UTC winter,
@@ -884,10 +1241,16 @@ class NewsCalendar:
         """(events, age_sec, diag) from disk, or None.  Coverage
         is the caller's check — a fresh timestamp never makes a
         poisoned payload covering."""
-        if self.cache_path is None or not self.cache_path.exists():
+        if self.cache_path is None:
             return None
         try:
-            data = json.loads(self.cache_path.read_text(encoding="utf-8-sig"))
+            # Bounded read (intel8a): the network fetch was
+            # capped at 1MB but the disk cache streamed whole.
+            if self.cache_path.stat().st_size \
+                    > NEWS_MAX_RESPONSE_BYTES:
+                return None
+            data = _loads_strict(
+                self.cache_path.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 return None
             ts = data.get("ts")
@@ -909,12 +1272,22 @@ class NewsCalendar:
             raw_rows = data.get("raw_rows")
             if isinstance(raw_rows, int) \
                     and not isinstance(raw_rows, bool) \
-                    and raw_rows > diag["raw_rows"]:
-                diag["raw_rows"] = raw_rows
-                for key in ("raw_min", "raw_max"):
-                    parsed = _parse_time(data.get(key))
-                    if parsed is not None:
-                        diag[key] = parsed
+                    and diag["raw_rows"] < raw_rows \
+                    <= NEWS_MAX_RAW_ROWS:
+                raw_min = _parse_time(data.get("raw_min"))
+                raw_max = _parse_time(data.get("raw_max"))
+                if raw_min is not None and raw_max is not None \
+                        and raw_min <= raw_max:
+                    diag["raw_rows"] = raw_rows
+                    diag["total_rows"] = max(
+                        diag["total_rows"], raw_rows)
+                    # Span evidence was parseable when saved;
+                    # the drift ratio must not reject the cache
+                    # for holding only the USD-high subset.
+                    diag["parseable_rows"] = max(
+                        diag["parseable_rows"], raw_rows)
+                    diag["raw_min"] = raw_min
+                    diag["raw_max"] = raw_max
             return events, max(age, 0.0), diag
         except Exception:
             return None

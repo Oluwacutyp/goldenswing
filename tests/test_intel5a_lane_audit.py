@@ -503,14 +503,14 @@ def test_visual_qa_omissions():
                      3990.0, "zone", "s", price_end=4020.0)]
     fr2 = fr.copy()
     fr2.iloc[-1] = [4000, 4030, 3980, 4001, 10]
-    spec2 = C.ChartSpec(
-        "M5", AS_OF,
-        candles=C.build_chart_spec("XAUUSD", "M5", AS_OF, fr2,
-                                   st5).candles,
-        overlays=ovs, title="t")
-    bun2 = SimpleNamespace(as_of=AS_OF, charts={"M5": spec2},
-                           frames={"M5": fr2}, setup=mksetup())
-    assert not C.visual_qa(bun2).passed
+    # Zone + lines together is refused at construction
+    # (intel8c), before QA ever sees two geometries.
+    with pytest.raises(ValueError):
+        C.ChartSpec(
+            "M5", AS_OF,
+            candles=C.build_chart_spec("XAUUSD", "M5", AS_OF, fr2,
+                                       st5).candles,
+            overlays=ovs, title="t")
     # Omitted interior candles: refused at spec construction,
     # and QA fails a hand-built spec that bypasses it.
     with pytest.raises(ValueError):

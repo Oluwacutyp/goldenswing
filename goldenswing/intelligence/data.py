@@ -85,7 +85,59 @@ def clean_text(v, cap: int, *, allow_empty: bool = False,
     return plain
 
 
-def _plain_key(k):
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)\b(bearer(?:\s*[:=]\s*|\s+))[A-Za-z0-9._~+/=-]{4,}"
+    r"|\b(authorization\s*[:=]\s*(?:basic|bearer|token)\s+)\S+"
+    r"|\b((?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
+    r"auth[ _-]?token|token|secret|password|passwd|credential|"
+    r"passcode|passphrase|private[ _-]?key|session[ _-]?key)"
+    r"\s*[:=]\s*)\S+"
+    r"|(-----BEGIN [A-Z ]*PRIVATE KEY-----\s*)\S+"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}\b"
+    r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
+# Markdown link/image or raw HTML: inert in escaped HTML, live
+# in any markdown/HTML consumer of the record (intel8b).
+_MARKUP_RE = re.compile(
+    r"!?\[[^\]]*\]\s*\(|<[a-zA-Z/!][^>]*>|<https?://")
+
+
+def redact_secrets(text: str) -> str:
+    """Credential-shaped values in plain text, redacted: a
+    thesis/reason/record carrying api_key=... must not ride
+    into the bundle page or run record (intel8b)."""
+    def _sub(m):
+        prefix = next((g for g in m.groups() if g), "")
+        return prefix + "[redacted]"
+    return _SECRET_TEXT_RE.sub(_sub, text)
+
+
+def safe_text(v, cap: int, *, allow_empty: bool = False,
+              multiline: bool = False) -> str | None:
+    """clean_text + secret redaction, refusing markdown/HTML
+    injection constructs outright (intel8b)."""
+    plain = clean_text(v, cap, allow_empty=allow_empty,
+                       multiline=multiline)
+    if plain is None or _MARKUP_RE.search(plain):
+        return None
+    return redact_secrets(plain)
+
+
+def fold_key(name) -> str:
+    """A record key's respelling fold: case/space/underscore/
+    hyphen/confusable variants are ONE identity, so a shadow
+    ``" confidence"`` beside ``confidence`` is a duplicate,
+    never a second fact (intel8b)."""
+    plain = plain_str(name) if isinstance(name, str) else ""
+    folded = unicodedata.normalize("NFKC", plain or "")
+    folded = "".join(c for c in folded
+                     if unicodedata.category(c)
+                     not in ("Cf", "Cs", "Mn", "Me"))
+    folded = folded.strip().casefold().translate(_CONFUSABLES)
+    return re.sub(r"[\s_\-]+", "", folded)
+
+
+def _plain_key(k, _depth=0):
     """(ok, canonical key): a lying key subclass (eq/hash
     claiming another key) is read as its stored value, never
     allowed to overwrite/collide with the real key (intel7b)."""
@@ -99,13 +151,18 @@ def _plain_key(k):
         f = float.__float__(k)
         return math.isfinite(f), f
     if isinstance(k, tuple):
-        parts = [_plain_key(x)
+        if _depth > 8:
+            return False, None
+        parts = [_plain_key(x, _depth + 1)
                  for x in tuple.__getitem__(k, slice(None))]
         if not all(ok for ok, _ in parts):
             return False, None
         return True, tuple(v for _, v in parts)
     if isinstance(k, frozenset):
-        parts = [_plain_key(x) for x in frozenset.__iter__(k)]
+        if _depth > 8:
+            return False, None
+        parts = [_plain_key(x, _depth + 1)
+                 for x in frozenset.__iter__(k)]
         if not all(ok for ok, _ in parts):
             return False, None
         return True, frozenset(v for _, v in parts)
@@ -124,7 +181,7 @@ def plain_dict(v) -> dict | None:
     as its underlying storage; duplicate keys after
     canonicalization (respelled duplicates) are absent, never
     last-wins."""
-    if not isinstance(v, dict):
+    if not isinstance(v, dict) or dict.__len__(v) > 100_000:
         return None
     out: dict = {}
     for k, val in dict.items(v):
@@ -145,8 +202,12 @@ def plain_list(v) -> list | None:
     subclass whose __iter__/__len__ invent sound content reads
     as its underlying storage."""
     if isinstance(v, list):
+        if list.__len__(v) > 100_000:
+            return None
         return list.__getitem__(v, slice(None))
     if isinstance(v, tuple):
+        if tuple.__len__(v) > 100_000:
+            return None
         return list(tuple.__getitem__(v, slice(None)))
     return None
 
@@ -157,8 +218,12 @@ def plain_seq(v) -> list | None:
     if out is not None:
         return out
     if isinstance(v, frozenset):
+        if frozenset.__len__(v) > 100_000:
+            return None
         return list(frozenset.__iter__(v))
     if isinstance(v, set):
+        if set.__len__(v) > 100_000:
+            return None
         return list(set.__iter__(v))
     return None
 
@@ -317,6 +382,12 @@ def is_stale(last_ts, tf, as_of) -> bool:
         return True
     if last > as_of:
         return True  # a future last bar is absent, never fresh
+    if as_of - pd.Timedelta(minutes=TF_MINUTES[tf]) < last < as_of:
+        # Inside the forming bar's window: neither a closed
+        # bar's open (<= as_of - duration) nor the just-closed
+        # instant (== as_of) — an unclosed read claimed fresh
+        # (intel8b; a D1 stamped five minutes ago).
+        return True
     age = as_of - (last + pd.Timedelta(minutes=TF_MINUTES[tf]))
     return age > pd.Timedelta(minutes=3 * TF_MINUTES[tf])
 
@@ -337,7 +408,9 @@ def grid_defects(frame, tf) -> int:
     a bar opening off its timeframe grid, or closer than one
     bar duration to its predecessor (1-minute bars filed as
     M5), is not a bar of that clock.  0 = clean clock."""
-    if not isinstance(frame, pd.DataFrame) or not len(frame):
+    if not isinstance(frame, pd.DataFrame):
+        return 1  # junk is never a clean clock (intel8b)
+    if not len(frame):
         return 0
     tf = plain_tf(tf)
     if tf is None or not exact_frame(frame) \
@@ -357,8 +430,13 @@ def grid_defects(frame, tf) -> int:
         # time as adjacency.  The MEDIAN gap names it — a real
         # frame's median gap is one bar (weekend/daily-break
         # gaps are the tail, never the median).
-        if len(diffs) >= 3 and float(np.median(diffs)) > 2 * step:
-            defects += int((diffs > 2 * step).sum())
+        if len(diffs) >= 3 and float(np.median(diffs)) > step:
+            # Median gap beyond one bar: bars of a coarser
+            # clock filed as this one (hourly as M30 passed
+            # the old 2x bound exactly — one sample minting
+            # two timeframes, intel8b).  A real frame's
+            # median gap is one bar; breaks are the tail.
+            defects += int((diffs > step).sum())
     return defects
 
 
@@ -389,13 +467,16 @@ def dropped_closed(raw, frame, timeframe, as_of):
     break / weekend without a market calendar)."""
     empty = pd.DatetimeIndex([], tz="UTC")
     timeframe = plain_tf(timeframe)
-    if timeframe is None or not exact_frame(raw) \
-            or not len(raw) \
-            or not exact_frame(frame) \
+    if timeframe is None or not isinstance(raw, pd.DataFrame) \
+            or not len(raw):
+        return empty, 0
+    if not exact_frame(raw) or not exact_frame(frame) \
             or raw.index.tz is None \
             or not raw.index.is_monotonic_increasing \
             or raw.index.has_duplicates or raw.index.isna().any():
-        return empty, 0
+        # An unsound raw clock poisons the read; reporting
+        # zero dropped dressed it clean (intel8b).
+        return empty, 1
     try:
         as_of = to_utc(as_of)
         index = raw.index.tz_convert("UTC")
@@ -843,8 +924,16 @@ def _aggregate(lower: pd.DataFrame, rule: str, minutes: int,
                 hi_i = int(np.searchsorted(
                     epoch, ts.value + mins * 60 * 10**9))
                 count = hi_i - lo_i
-                if count * 2 < expected or count == 0:
+                if count * 3 < expected * 2 or count == 0:
+                    # Half coverage minted a D1 from two
+                    # concentrated clusters and an H4 from
+                    # two H1 bars (intel8b); two-thirds is
+                    # the floor (daily-break H4 is 3/4).
                     continue
+                if count > 1 and int(np.diff(
+                        epoch[lo_i:hi_i]).max()) > 4 * step:
+                    continue  # long internal hole: clusters,
+                    # not coverage of the window
                 span = (epoch[hi_i - 1] - epoch[lo_i]) / 1e9
                 if span * 2 < mins * 60 - step / 1e9:
                     continue
