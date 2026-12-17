@@ -52,11 +52,25 @@ _RESERVED_STEMS = frozenset(
     | {f"COM{d}" for d in "0123456789\u00b9\u00b2\u00b3"}
     | {f"LPT{d}" for d in "0123456789\u00b9\u00b2\u00b3"})
 _ILLEGAL_CHARS = frozenset('<>:"|?*')
-_ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
+_ENV_VAR_RE = re.compile(
+    r"%[A-Za-z_][A-Za-z0-9_]*(?::[^%]*)?%|![A-Za-z_][A-Za-z0-9_]*!")
 _POSIX_ENV_RE = re.compile(
-    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})")
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\}|\([^)]*\))")
 _BIDI_CHARS = frozenset(
     "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
+
+
+def _is_format_char(char: str) -> bool:
+    """Invisible format/control respelling char (win7c): bidi
+    controls, LRM/RLM, Arabic letter mark, zero-width space,
+    word joiner, soft hyphen, C1 controls and lone surrogates
+    all pass a name check while naming a different-looking
+    file/key than the one displayed.  ZWNJ/ZWJ stay legitimate
+    (real names in several scripts need them)."""
+    if char in "\u200c\u200d":
+        return False
+    return char in _BIDI_CHARS or unicodedata.category(char) in (
+        "Cf", "Cc", "Cs")
 
 
 def validate_state_path(path: str | Path, *,
@@ -86,6 +100,10 @@ def validate_state_path(path: str | Path, *,
         raise ValueError(f"{what} is empty: {path!r}")
     if "\x00" in raw:
         raise ValueError(f"{what} contains a NUL byte: {raw!r}")
+    if len(raw) > 4096:
+        # Past every platform's path limit (win7c): mkdir/open
+        # failed with a bare ENAMETOOLONG far from the cause.
+        raise ValueError(f"{what} exceeds 4096 characters: {raw[:40]!r}...")
     text = raw
     # Drive prefix: C:\ or C:/ is absolute and fine; C:foo is
     # drive-relative and refused.  UNC \\srv\share is fine.
@@ -97,7 +115,7 @@ def validate_state_path(path: str | Path, *,
         text = text[2:]
     if text.startswith("~") and (
             len(text) == 1 or text[1] in "\\/"
-            or text[1].isalnum() or text[1] in "_-."):
+            or text[1].isalnum() or text[1] in "_-.+-"):
         # ~user is the same unexpanded-home shape as ~/ (win6c).
         raise ValueError(
             f"{what} starts with an unexpanded '~': {raw!r}")
@@ -158,8 +176,7 @@ def validate_state_path(path: str | Path, *,
                 f"reserved device name — writing it would go "
                 f"to the device, not a file: {raw!r}")
         bad = [c for c in comp
-               if c in _ILLEGAL_CHARS or c in _BIDI_CHARS
-               or ord(c) < 32 or ord(c) == 127]
+               if c in _ILLEGAL_CHARS or _is_format_char(c)]
         if bad:
             kind = ("an ADS colon" if bad == [":"]
                     else f"illegal character {bad[0]!r}")
@@ -190,11 +207,15 @@ def validate_state_dir(path: str | Path, *,
 
 
 def _clean_component(text: str, max_len: int) -> str:
+    # Bounded scan (win7c): a multi-MB token was cleaned whole
+    # to mint a <=255-byte component.  NFC so NFD/NFC spellings
+    # of one name mint ONE component, not two files that
+    # collide on normalization-insensitive filesystems.
+    text = unicodedata.normalize("NFC", text[:4096])
     text = text.encode("utf-8", "replace").decode("utf-8")
     text = "".join(
         "-" if (c in _ILLEGAL_CHARS or c in "\\/"
-                or c in _BIDI_CHARS
-                or ord(c) < 32 or ord(c) == 127) else c
+                or _is_format_char(c)) else c
         for c in text)
     text = text.strip(". ")[:max_len].rstrip(". ")
     while len(text.encode("utf-8")) > 255 and text:
@@ -222,11 +243,15 @@ def sanitize_name_component(value, *, fallback: str = "run",
     # sanitize("CON", fallback="../../evil") traversed (win6c).
     fb = _clean_component(
         str(fallback) if fallback is not None else "", max_len)
-    if not fb or fb.split(".", 1)[0].upper() in _RESERVED_STEMS:
+    # rstrip(". ") on the stem (win7c): "con .json" kept its
+    # internal space, the stem read "CON " and missed the
+    # reserved set — Win32 strips it and opens the device.
+    if not fb or fb.split(".", 1)[0].rstrip(". ").upper() \
+            in _RESERVED_STEMS:
         fb = "run"
     if not text:
         return fb
-    if text.split(".", 1)[0].upper() in _RESERVED_STEMS:
+    if text.split(".", 1)[0].rstrip(". ").upper() in _RESERVED_STEMS:
         text = _clean_component(f"{fb}-{text}", 255)
     return text
 
@@ -248,9 +273,20 @@ def _reject_constant(token):
 
 def _no_duplicate_keys(pairs):
     obj = {}
+    seen = set()
     for key, value in pairs:
-        if key in obj:
+        # Respelled duplicates (win7c): NFC/NFD spellings of one
+        # key coexisted, each consumer reading its own spelling;
+        # a format-char key ("halted\u200b") is the same
+        # respelling trick risk guards already treat as
+        # critical-field corruption.  Keys are identifiers —
+        # invisible characters in one are corruption.
+        if any(_is_format_char(c) for c in key):
+            raise ValueError(f"JSON key has format characters {key!r}")
+        folded = unicodedata.normalize("NFC", key)
+        if folded in seen:
             raise ValueError(f"duplicate JSON key {key!r}")
+        seen.add(folded)
         obj[key] = value
     return obj
 
@@ -264,8 +300,18 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False):
     (``1e999`` -> inf without parse_constant firing) and absurd
     nesting (RecursionError escaping typed handlers) are the
     same corruption in respelt form (win6c)."""
-    if isinstance(text, (bytes, bytearray)):
+    if isinstance(text, (bytes, bytearray, memoryview)):
         text = bytes(text).decode("utf-8-sig")
+    if not isinstance(text, str):
+        # Junk type raised TypeError past typed ValueError
+        # handlers (win7c); corrupt state is a ValueError.
+        raise ValueError(  # noqa: TRY004 - corrupt state
+            f"state JSON must be str/bytes, got {type(text).__name__}")
+    if len(text) > MAX_STATE_BYTES:
+        raise ValueError(
+            f"state JSON oversized ({len(text)} > "
+            f"{MAX_STATE_BYTES} chars)")
+    text = text.removeprefix("\ufeff")
     # Explicit depth bound: whether the C scanner raises
     # RecursionError at a given depth depends on the caller's
     # stack, so the same corrupt file crashed one load path
@@ -291,20 +337,36 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False):
             depth -= 1
 
     def finite_float(token):
+        if len(token) > 400:
+            raise ValueError("JSON float token absurdly long")
         value = float(token)
         if not math.isfinite(value):
             if nonfinite_as_none:
                 return None
             raise ValueError(f"non-finite JSON number {token!r}")
+        mantissa = token.lower().split("e", 1)[0]
+        if value == 0.0 and any(c in "123456789" for c in mantissa):
+            # Underflow (win7c): 1e-999 read back as exactly
+            # 0.0 — a nonzero peak/balance silently zeroed,
+            # the mirror image of the 1e999 overflow.
+            if nonfinite_as_none:
+                return None
+            raise ValueError(f"JSON number underflows to zero {token!r}")
         return value
 
     def bounded_int(token):
-        if len(token.lstrip("-")) > 1000:
+        if len(token.lstrip("-")) > 400:
             raise ValueError("JSON integer token absurdly long")
-        return int(token)
+        value = int(token)
+        if value.bit_length() > 1024:
+            # Past float-representable magnitude (win7c): a
+            # 500-digit int loaded fine, then float() on it
+            # raised OverflowError in numeric consumers.
+            raise ValueError("JSON integer past float magnitude")
+        return value
 
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             parse_constant=(lambda token: None)
             if nonfinite_as_none else _reject_constant,
@@ -313,6 +375,21 @@ def loads_state_json(text, *, nonfinite_as_none: bool = False):
                           object_pairs_hook=_no_duplicate_keys)
     except RecursionError as exc:
         raise ValueError("state JSON nested absurdly deep") from exc
+    # Lone surrogates in string values (win7c): json.loads
+    # manufactures them from \ud800 escapes; the first strict
+    # utf-8 encode downstream crashes, and the write seam
+    # silently degrades them to U+FFFD, changing identity.
+    stack = [parsed]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in node):
+                raise ValueError("state JSON string has lone surrogate")
+        elif isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return parsed
 
 #: A state file past this is corruption/planted bulk, not state:
 #: reading it whole OOMs startup before any validation (win6c).
@@ -330,8 +407,12 @@ def read_state_bytes(path: str | Path, *,
     file (a symlink TO a regular file stays legitimate)."""
     path = validate_state_path(path, what="state read path")
     if isinstance(max_bytes, bool) \
-            or not isinstance(max_bytes, int) or max_bytes < 1:
-        raise ValueError(f"max_bytes must be an int >= 1: {max_bytes!r}")
+            or not isinstance(max_bytes, int) \
+            or not 1 <= max_bytes <= MAX_STATE_BYTES:
+        # A caller-passed huge cap defeated the bound (win7c).
+        raise ValueError(
+            f"max_bytes must be an int in [1, {MAX_STATE_BYTES}]: "
+            f"{max_bytes!r}")
     fd = os.open(str(path), os.O_RDONLY
                  | getattr(os, "O_NONBLOCK", 0)
                  | getattr(os, "O_BINARY", 0))
@@ -362,12 +443,16 @@ def read_state_text(path: str | Path) -> str:
 
 
 def _check_wire_keys(value, seen=None) -> None:
-    """Refuse dicts whose keys collide AFTER JSON stringification
-    ({1: .., "1": ..}, {True: .., "true": ..}): they serialize
-    to duplicate wire keys and every reader keeps only one
-    value — silent record loss at the seam (win5c).  Iterative:
-    recursion died with RecursionError on absurd nesting before
-    sanitize_finite's depth cap could degrade it (win6c)."""
+    """Refuse dicts whose keys collide AFTER the seam's own
+    sanitization (win7c): sanitize_finite stringifies keys with
+    ``str(k)``, so {None: .., "None": ..}, {True: .., "True": ..},
+    {Decimal(1): .., "1": ..} and NFC/NFD or surrogate respellings
+    collapsed to ONE wire key and a value vanished silently —
+    the win5c {1: .., "1": ..} shape in respelt form.  Format-
+    char keys are refused to match the reader.  Huge ints are
+    refused here too: the writer must not mint state the
+    reader (float-magnitude bound) quarantines.  Iterative:
+    recursion died on absurd nesting (win6c)."""
     if seen is None:
         seen = set()
     stack = [value]
@@ -375,32 +460,64 @@ def _check_wire_keys(value, seen=None) -> None:
         node = stack.pop()
         if id(node) in seen:
             continue
+        if isinstance(node, bool):
+            continue
+        if isinstance(node, int):
+            if node.bit_length() > 1024:
+                raise ValueError(
+                    "state integer past float magnitude")
+            continue
         if isinstance(node, dict):
             seen.add(id(node))
             wire = set()
             for key, sub in node.items():
-                if isinstance(key, str):
+                if isinstance(key, bool):
+                    name = str(key)
+                elif isinstance(key, int):
+                    if key.bit_length() > 1024:
+                        raise ValueError(
+                            "state integer past float magnitude")
+                    name = str(key)
+                elif isinstance(key, str):
+                    if any(_is_format_char(c) for c in key):
+                        raise ValueError(
+                            f"state key has format characters {key!r}")
                     name = key
-                elif key is True:
-                    name = "true"
-                elif key is False:
-                    name = "false"
-                elif key is None:
-                    name = "null"
-                elif isinstance(key, (int, float)):
-                    name = json.dumps(key)
                 else:
-                    stack.append(sub)
-                    continue  # json refuses exotic keys loudly
-                if name in wire:
+                    # sanitize_finite str()s every other key type.
+                    try:
+                        name = str(key)
+                    except Exception as exc:
+                        raise ValueError(
+                            f"state key not stringifiable: {key!r}"
+                        ) from exc
+                # Surrogates degrade to U+FFFD in sanitize_finite;
+                # two surrogate keys collide there.  Both the
+                # sanitize spelling (str(True)="True") and the
+                # JSON wire spelling ("true") are claimed, so
+                # {True: .., "true": ..} stays refused (win5c).
+                name = name.encode("utf-8", "replace").decode("utf-8")
+                spellings = {name}
+                if key is True:
+                    spellings.add("true")
+                elif key is False:
+                    spellings.add("false")
+                elif key is None:
+                    spellings.add("null")
+                elif isinstance(key, float):
+                    spellings.add(json.dumps(key))
+                folded = {unicodedata.normalize("NFC", spelling)
+                          for spelling in spellings}
+                if folded & wire:
                     raise ValueError(
                         f"duplicate JSON wire key {name!r} after "
                         "key stringification")
-                wire.add(name)
+                wire |= folded
                 stack.append(sub)
-        elif isinstance(node, (list, tuple)):
+        elif isinstance(node, (list, tuple, set, frozenset)):
             seen.add(id(node))
             stack.extend(node)
+
 
 _append_locks: dict[str, threading.RLock] = {}
 _append_locks_guard = threading.Lock()
@@ -414,10 +531,17 @@ def canonical_lock_key(path: str | Path) -> str:
     escaping every typed handler at the seam."""
     try:
         resolved = str(Path(path).resolve())
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise OSError(f"state path does not resolve: {path}: {exc}") \
             from exc
-    return unicodedata.normalize("NFC", resolved).casefold()
+    # Win32 strips trailing dots/spaces per component (win7c):
+    # "state.json." IS state.json there, so it must share the
+    # lock / referenced-file identity, not fork it.
+    parts = [part.rstrip(". ") if part not in ("", ".", "..")
+             else part
+             for part in re.split(r"([\\/])", resolved)]
+    return unicodedata.normalize(
+        "NFC", "".join(parts)).casefold()
 
 
 def _lock_for(path: Path) -> threading.RLock:
@@ -514,6 +638,12 @@ def atomic_write_text(path: str | Path, text: str) -> None:
         raise TypeError(
             f"atomic_write_text text must be str, "
             f"got {type(text).__name__}")
+    if len(text.encode("utf-8", "replace")) > MAX_STATE_BYTES:
+        # Writer/reader asymmetry (win7c): minting a state file
+        # past the reader cap creates state every load then
+        # quarantines as oversized.  Refuse, old state intact.
+        raise ValueError(
+            f"state text oversized (> {MAX_STATE_BYTES} bytes)")
     path = validate_state_path(path)
     # Serialize against append/quarantine/other writers on the
     # same path (conc4a): quarantine's link+unlink racing this
@@ -666,6 +796,9 @@ def append_jsonl(path: str | Path, record: dict, *,
     line = json.dumps(sanitize_finite(record), allow_nan=False,
                       ensure_ascii=True,
                       default=default) + "\n"
+    if len(line.encode("utf-8")) > MAX_STATE_BYTES:
+        raise ValueError(
+            f"journal record oversized (> {MAX_STATE_BYTES} bytes)")
     with _lock_for(path):
         path.parent.mkdir(parents=True, exist_ok=True)
         # lstat FIRST (win6c): the torn-tail open ran before the
@@ -688,6 +821,14 @@ def append_jsonl(path: str | Path, record: dict, *,
         if existed and not stat.S_ISREG(mode):
             raise OSError(
                 f"journal path is not a regular file: {path}")
+        if existed and path.stat().st_nlink > 1:
+            # Hardlink write-through (win7c): appending via one
+            # name writes into every other name of the inode —
+            # a planted link (or a hardlink backup snapshot)
+            # receives journal records / is corrupted by them.
+            # Atomic replace breaks links safely; append cannot.
+            raise OSError(
+                f"journal path is hardlinked (write-through): {path}")
         prefix = ""
         if existed and path.stat().st_size > 0:
             with path.open("rb") as fh:

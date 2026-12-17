@@ -35,6 +35,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..state_io import (
+    MAX_STATE_BYTES,
     atomic_write_json,
     canonical_lock_key,
     fsync_dir,
@@ -88,6 +89,13 @@ class StateStore:
         if self.path.is_symlink():
             raise ValueError(
                 f"state store dir is a symlink: {self.path}")
+        if os.path.lexists(self.path) and not self.path.is_dir():
+            # Existing file/FIFO at the store path (win7c):
+            # loads read fresh {} (paths under a file lexist
+            # False) while saves crashed on mkdir — silent
+            # cold start masking a degenerate store.
+            raise ValueError(
+                f"state store path is not a directory: {self.path}")
         # Degenerate config falls back to the default buffer:
         # tail(-2) silently kept almost everything, tail(0)
         # kept nothing — neither is a buffer size.
@@ -97,6 +105,20 @@ class StateStore:
             and 0 < buffer_bars <= 100_000 else BUFFER_BARS)
         self.load_error: str | None = None
         self._lock = _store_lock(self.path)
+
+    def _swapped(self) -> bool:
+        """Store dir swapped for a symlink / non-dir AFTER
+        construction (win7c): saves wrote through to the
+        victim store and loads read its state as ours.
+        clear() already refused the swap; every op must."""
+        return self.path.is_symlink() or (
+            os.path.lexists(self.path) and not self.path.is_dir())
+
+    def _assert_not_swapped(self) -> None:
+        if self._swapped():
+            raise OSError(
+                f"state store dir swapped for a symlink/non-dir: "
+                f"{self.path}")
 
     # ---------------------------------------------------------------- paths
     @property
@@ -126,7 +148,15 @@ class StateStore:
         # (>255-byte component), and unicode-normalization
         # variants get a bounded sanitized stem + a hash of the
         # exact name, so distinct playbooks never share a file.
-        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", name):
+        # Lowercase reserved stems match the canonical shape
+        # (win7c): "con"/"nul"/"com1" minted con.json, which
+        # the seam refuses as a device — that playbook could
+        # never persist.  Reserved names take the hashed branch.
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", name) \
+                and name.upper() not in (
+                    {"CON", "PRN", "AUX", "NUL"}
+                    | {f"COM{d}" for d in "0123456789"}
+                    | {f"LPT{d}" for d in "0123456789"}):
             return self.path / "playbooks" / f"{name}.json"
         safe = "".join(c if c.isalnum() or c in "-_" else "_"
                        for c in name)
@@ -149,8 +179,10 @@ class StateStore:
             # A symlinked key is attacker-known key material
             # (planted link to a known file forges signed
             # pickles); a FIFO key blocks the read (win5c).
-            mode = self._key_path.lstat().st_mode
-            if not stat.S_ISREG(mode):
+            info = self._key_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                # Hardlinked key (win7c) is attacker-known key
+                # material exactly like the planted symlink.
                 return None
             # Bounded: a planted multi-MB "key" was read whole
             # into memory at every load (win6c).
@@ -221,13 +253,21 @@ class StateStore:
         the fixed ``bars.pkl.tmp`` name let two writers
         interleave into one torn file and replace each
         other's state (the state_io seam's whole point)."""
+        self._assert_not_swapped()
+        data = self._signed_pickle_bytes(obj)
+        if len(data) > MAX_STATE_BYTES:
+            # Past the reader cap the buffer loads as corrupt
+            # cold start (win7c); refuse, old buffer intact.
+            raise OSError(
+                f"state pickle oversized ({len(data)} > "
+                f"{MAX_STATE_BYTES} bytes)")
         self.path.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=dest.name + ".",
                                    suffix=".tmp",
                                    dir=str(self.path))
         try:
             with os.fdopen(fd, "wb") as f:
-                f.write(self._signed_pickle_bytes(obj))
+                f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             replace_with_retry(tmp, dest)
@@ -252,6 +292,9 @@ class StateStore:
     def load_bars(self) -> pd.DataFrame | None:
         """The persisted buffer, or None when there is nothing (or it
         is corrupt — corruption is reported, never silently used)."""
+        if self._swapped():
+            self.load_error = "state store dir swapped; cold start"
+            return None
         if not os.path.lexists(self._bars_path):
             return None
         try:
@@ -273,6 +316,7 @@ class StateStore:
     def save_meta(self, meta: dict) -> None:
         if not isinstance(meta, dict):
             raise TypeError("meta must be a dict")
+        self._assert_not_swapped()
         self.path.mkdir(parents=True, exist_ok=True)
         # timestamps -> isoformat for JSON safety
         clean = {k: (v.isoformat() if hasattr(v, "isoformat") else v)
@@ -281,6 +325,9 @@ class StateStore:
 
     @_locked
     def load_meta(self) -> dict:
+        if self._swapped():
+            self.load_error = "state store dir swapped; cold start"
+            return {}
         if not os.path.lexists(self._meta_path):
             return {}
         try:
@@ -297,6 +344,7 @@ class StateStore:
     def save_playbook(self, name: str, state: dict) -> None:
         if not isinstance(state, dict):
             raise TypeError("playbook state must be a dict")
+        self._assert_not_swapped()
         p = self._playbook_path(name)
         if os.path.lexists(p.parent) and (
                 p.parent.is_symlink() or not p.parent.is_dir()):
@@ -310,7 +358,17 @@ class StateStore:
 
     @_locked
     def load_playbook(self, name: str) -> dict:
+        if self._swapped():
+            self.load_error = "state store dir swapped; cold start"
+            return {}
         p = self._playbook_path(name)
+        if os.path.lexists(p.parent) and (
+                p.parent.is_symlink() or not p.parent.is_dir()):
+            # Ancestor-symlink read-through (win7c): save
+            # refused it, load read the victim's playbook.
+            self.load_error = (
+                "playbooks dir is not a real directory; cold start")
+            return {}
         if not os.path.lexists(p):
             # Pre-win5c file for a non-canonical name (e.g.
             # Alpha.json): warm resume must not cold-start
@@ -350,12 +408,16 @@ class StateStore:
         """Persist the paper executor snapshot (cron --once resume)."""
         if not isinstance(state, dict):
             raise TypeError("paper state must be a dict")
+        self._assert_not_swapped()
         self.path.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self._paper_path, state, indent=1,
                           default=str)
 
     @_locked
     def load_paper(self) -> dict:
+        if self._swapped():
+            self.load_error = "state store dir swapped; cold start"
+            return {}
         p = self._paper_path
         if not os.path.lexists(p):
             return {}
@@ -402,6 +464,9 @@ class StateStore:
         """The persisted stack frames, or None when there is nothing
         (pre-MTF store) or it is corrupt — corruption is reported,
         never silently used."""
+        if self._swapped():
+            self.load_error = "state store dir swapped; cold start"
+            return None
         if not os.path.lexists(self._stack_path):
             return None
         try:
@@ -449,7 +514,13 @@ class StateStore:
             try:
                 p.unlink(missing_ok=True)
             except OSError:
-                pass
+                # Known file replaced by a directory (win7c):
+                # remove it only if empty — a non-empty dir is
+                # foreign content, never rmtree'd.
+                try:
+                    p.rmdir()
+                except OSError:
+                    pass
         if playbooks.is_symlink() or (
                 os.path.lexists(playbooks)
                 and not playbooks.is_dir()):

@@ -105,6 +105,11 @@ _log = logging.getLogger(__name__)
 #: name -> (description, handler).  Populated by @command.
 COMMANDS: dict[str, tuple[str, Callable]] = {}
 
+#: win7b: registration check-then-set raced — two threads
+#: registering one name both passed `in` and the second silently
+#: shadowed the first handler.
+_COMMANDS_LOCK = threading.Lock()
+
 #: A reachable Telegram command name: ``/`` + 1-32 lowercase
 #: letters/digits/underscore (the Bot API command shape).  Dispatch
 #: lowercases the typed name, so a registered ``/Status`` or
@@ -199,17 +204,27 @@ def call_sender_once(fn, args, kwargs, *, required=()):
     # Snapshot exact containers (tg6b): a dict/list subclass
     # lying in items()/__iter__ must not choose which kwargs
     # the one sender call carries.
-    if type(kwargs) is not dict:
-        kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
+    if isinstance(kwargs, dict):
+        # Stored entries (win7b): dict.copy never honours a
+        # subclass keys()/__getitem__ claim.
+        kwargs = dict.copy(kwargs)
     else:
-        kwargs = dict(kwargs)
+        kwargs = {}
     if isinstance(args, tuple):
         args = tuple.__getitem__(args, slice(None))
-    elif type(args) is list:
+    elif isinstance(args, list):
         args = tuple(list.__getitem__(args, slice(None)))
+    else:
+        # A bare string unpacked into per-char sender arguments
+        # (win7b); junk args refuse before any send.
+        raise TypeError(
+            f"sender args must be a list/tuple, not "
+            f"{type(args).__name__}")
     try:
         params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
+    except BaseException:  # noqa: BLE001 — unreadable signature
+        # A lying __signature__ raising SystemExit (win7b) is an
+        # unreadable signature: call full, exactly once.
         return fn(*args, **kwargs)
     if any(prm.kind is inspect.Parameter.VAR_KEYWORD
            for prm in params.values()):
@@ -259,10 +274,11 @@ def command(name: str, description: str):
         if not callable(fn):
             raise TypeError(
                 f"command {normalized} handler is not callable")
-        if normalized in COMMANDS:
-            raise ValueError(
-                f"duplicate command registration: {normalized}")
-        COMMANDS[normalized] = (desc, fn)
+        with _COMMANDS_LOCK:
+            if normalized in COMMANDS:
+                raise ValueError(
+                    f"duplicate command registration: {normalized}")
+            COMMANDS[normalized] = (desc, fn)
         return fn
 
     return deco
@@ -1304,7 +1320,7 @@ class CommandRouter:
             if on_denied is not None:
                 try:
                     on_denied(chat_id, sender, text)
-                except Exception:  # noqa: BLE001 — denial hook never
+                except BaseException:  # noqa: BLE001 — denial hook never
                     _log.debug("denied-command hook failed",
                                exc_info=True)
 
@@ -1368,7 +1384,10 @@ class CommandRouter:
                 reply_chat
         try:
             result = handler(ctx, args)
-        except Exception as exc:         # a command never breaks the loop
+        except BaseException as exc:  # noqa: BLE001
+            # win7b: SystemExit from a dying collaborator
+            # propagated and killed the poll/worker loop; a
+            # command never breaks the loop, whatever it raises.
             return CommandResult(
                 text=f"{name} failed: {_safe_exc(exc)}"), reply_chat
         if not isinstance(result, CommandResult):
@@ -1382,10 +1401,15 @@ class CommandRouter:
             # Subclass with flipping field properties (tg6b):
             # read each field once into an exact result the
             # sender can trust.
-            result = CommandResult(
-                text=result.text, document=result.document,
-                photo=result.photo, caption=result.caption,
-                reply_markup=result.reply_markup)
+            try:
+                result = CommandResult(
+                    text=result.text, document=result.document,
+                    photo=result.photo, caption=result.caption,
+                    reply_markup=result.reply_markup)
+            except BaseException as exc:  # noqa: BLE001
+                return CommandResult(
+                    text=f"{name} failed: unreadable result "
+                         f"({_safe_exc(exc)})"), reply_chat
         return result, reply_chat
 
     def _registry_entry(self, name: str):
@@ -1400,12 +1424,27 @@ class CommandRouter:
         # unpacked to a different handler than it stored.
         if type(registry) is not dict:
             return None
-        keys = list(dict.keys(registry))
+        # win7b: the registry is live (extension contract) — a
+        # concurrent registration during the key snapshot raised
+        # RuntimeError into dispatch. Retry the snapshot; a
+        # registry that will not sit still resolves unknown.
+        keys = None
+        for _attempt in range(3):
+            try:
+                keys = list(dict.keys(registry))
+                break
+            except RuntimeError:
+                continue
+        if keys is None:
+            return None
         matches = [k for k in keys
                    if _normalize_command_name(k) == name]
         if len(matches) != 1:
             return None
-        entry = dict.__getitem__(registry, matches[0])
+        try:
+            entry = dict.__getitem__(registry, matches[0])
+        except KeyError:
+            return None
         # Stored items via the base class: a list/tuple subclass
         # lying in __iter__ unpacks to what it stores (tg6b).
         if isinstance(entry, tuple):
@@ -4283,8 +4322,11 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
                          d1_stale: bool) -> None:
     """Run one job to completion, then deliver its report."""
     try:
-        if _BACKTEST_RUNNER_OVERRIDE is not None:
-            report = _BACKTEST_RUNNER_OVERRIDE(job)
+        # Read once (win7b): check-then-call re-read let a
+        # concurrent clear/swap change the runner mid-job.
+        override = _BACKTEST_RUNNER_OVERRIDE
+        if override is not None:
+            report = override(job)
         else:
             report = _run_backtest_subprocess(job)
         summary, md = format_backtest_report(
@@ -4331,11 +4373,16 @@ def _finish_backtest_job(job: BacktestJob, ctx: CommandContext,
     # could land before this job's report — out-of-order
     # completion the owner reads as the wrong run's result.
     try:
-        deliver = getattr(ctx, "deliver", None)
+        try:
+            deliver = getattr(ctx, "deliver", None)
+        except BaseException:  # noqa: BLE001 — flipping ctx
+            deliver = None
         if callable(deliver):
             try:
                 deliver(result)
-            except Exception:
+            except BaseException:  # noqa: BLE001
+                # win7b: SystemExit from delivery killed the
+                # worker thread; containment matches Exception.
                 pass  # delivery failure must not resurrect the job
     finally:
         with _BACKTEST_LOCK:
@@ -4349,6 +4396,22 @@ def start_backtest_job(ctx: CommandContext, *, days: int,
                        playbook: str | None, drop_back: bool,
                        d1_stale: bool) -> tuple[BacktestJob | None, str | None]:
     """Start an async backtest job, or (None, reason) if one is running."""
+    # win7b: reports_dir read ONCE (bool-then-Path re-read let a
+    # flipping property send the job to a second directory), and
+    # only an exact str/Path names a directory.
+    reports_dir = getattr(ctx, "reports_dir", None)
+    from pathlib import PosixPath, WindowsPath
+    if type(reports_dir) in (Path, PosixPath, WindowsPath):
+        out_dir = Path(str(reports_dir))
+    elif type(reports_dir) is str and reports_dir:
+        out_dir = Path(reports_dir)
+    elif reports_dir is None:
+        out_dir = Path.cwd() / "data" / "reports"
+    else:
+        raise ValueError(
+            f"reports_dir is not a path: "
+            f"{type(reports_dir).__name__}")
+    out_dir.mkdir(parents=True, exist_ok=True)
     with _BACKTEST_LOCK:
         existing = _BACKTEST_JOBS.get("global")
         # Slot held until delivery completes (conc4b): a done
@@ -4356,9 +4419,6 @@ def start_backtest_job(ctx: CommandContext, *, days: int,
         # here delivered reports out of order.
         if existing is not None:
             return None, "already running"
-        out_dir = Path(ctx.reports_dir) if ctx.reports_dir else \
-            Path.cwd() / "data" / "reports"
-        out_dir.mkdir(parents=True, exist_ok=True)
         job = BacktestJob(days=days, playbook=playbook,
                           drop_back=drop_back, out_dir=out_dir)
         _BACKTEST_JOBS["global"] = job
@@ -4386,9 +4446,16 @@ def start_backtest_from_args(ctx: CommandContext, args: list[str], *,
     if error:
         return CommandResult(text=error)
     _d1_bars, d1_stale = _d1_coverage(ctx)
-    _job, busy = start_backtest_job(
-        ctx, days=days, playbook=playbook, drop_back=drop_back,
-        d1_stale=d1_stale)
+    try:
+        _job, busy = start_backtest_job(
+            ctx, days=days, playbook=playbook, drop_back=drop_back,
+            d1_stale=d1_stale)
+    except BaseException as exc:  # noqa: BLE001
+        # win7b: mkdir/thread.start failure freed the slot but
+        # propagated — the tap got no reply. Honest failure text.
+        return CommandResult(
+            text=f"📊 Backtest could not start: {_safe_exc(exc)} "
+                 "— no run started. Re-run with /backtest.")
     if busy:
         return CommandResult(
             text="📊 Backtest already running — wait for its report "

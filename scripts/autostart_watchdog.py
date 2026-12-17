@@ -113,6 +113,8 @@ def pid_alive(pid: int, *, killer=None) -> bool:
         return True  # exists, owned by someone else
     except (OSError, OverflowError, ValueError, TypeError):
         return False
+    except Exception:  # noqa: BLE001 - probe never raises
+        return False
     return True
 
 
@@ -233,7 +235,7 @@ def _norm(cmdline: str) -> str:
 
 
 _PYTHON_EXE = re.compile(
-    r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)?(?:td|t|_d|d)?|_d)?"
+    r"(?:pythonw?|pyw?|pypyw?)(?:\d+(?:\.\d+)?(?:td|t|_d|d)?|_d)?"
     r"(?:\.exe)?")
 
 
@@ -266,7 +268,7 @@ def _interp_script_index(tokens) -> int | None:
             return i
         if exe in ("py", "py.exe", "pyw", "pyw.exe",
                 "py_d", "py_d.exe", "pyw_d", "pyw_d.exe") and re.fullmatch(
-                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
+                r"-[1-9]\d*(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
                 token):
             i += 1
             continue
@@ -348,7 +350,18 @@ def _gs_executed(cmdline) -> tuple[str, list[str]] | None:
     script, args = got
     if _base(script) != "run_mt5.py":
         return None
+    skip_value = False
     for arg in args:
+        if skip_value:
+            # --supervisor-token VALUE is consumed by run_mt5's
+            # legacy stripper: --help/--engine-child there are
+            # data, the supervisor runs — reading it dead
+            # started a duplicate beside the live one.
+            skip_value = False
+            continue
+        if arg == "--supervisor-token":
+            skip_value = True
+            continue
         low = _arg_norm(arg)
         stem = low.split("=", 1)[0]
         if low in ("--help", "-h") or low == "--engine-child" \
@@ -387,11 +400,21 @@ def _canon_path(value) -> str:
                 break
     # Admin-share spelling of a local drive (\\localhost\C$\gs,
     # \\127.0.0.1\C$\gs) is this checkout, not a foreign copy.
-    m = re.match(r"^//(?:localhost|127\.0\.0\.1|127\.1|"
-                 r"0\.0\.0\.0|\[::1\])/([a-z])\$"
-                 r"(/.*)?$", text)
-    if m:
-        text = m.group(1) + ":" + (m.group(2) or "")
+    m = re.match(
+        r"^//(localhost(?:\.localdomain)?|ip6-localhost|"
+        r"127(?:\.\d{1,3}){3}|127\.1|0\.0\.0\.0|"
+        r"\[::1\]|\[::ffff:127(?:\.\d{1,3}){3}\]|"
+        r"\[0(?::0){6}:1\])/([a-z])\$(/.*)?$", text)
+    if m and all(int(o) <= 255 for o in
+                 re.findall(r"127\.(\d{1,3})\.(\d{1,3})"
+                            r"\.(\d{1,3})", m.group(1))
+                 for o in o):
+        # Whole 127/8 is loopback, as are the IPv4-mapped and
+        # expanded IPv6 spellings and localhost.localdomain:
+        # each read as a foreign copy and the watchdog started
+        # a duplicate beside the live supervisor.  An invalid
+        # octet (127.999...) is a DNS name, stays foreign.
+        text = m.group(2) + ":" + (m.group(3) or "")
     unc = text.startswith("//")
     raw_parts = text.split("/")
     parts: list[str] = []
@@ -471,7 +494,7 @@ def is_devon_cmdline(cmdline: str) -> bool:
             break
         if exe in ("py", "py.exe", "pyw", "pyw.exe",
                 "py_d", "py_d.exe", "pyw_d", "pyw_d.exe") and re.fullmatch(
-                r"-\d+(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
+                r"-[1-9]\d*(?:\.\d+)?(?:-\d+)?|-(?:32|64)|-V:.+",
                 token):
             i += 1
             continue
@@ -541,10 +564,23 @@ def scan_processes(runner=lib.run_ps,
         for r in rows:
             if type(r) is not dict:
                 continue
+            if any(type(k) is str and k not in (
+                    "ProcessId", "CommandLine", "CreationDate")
+                    and k.casefold() in (
+                        "processid", "commandline",
+                        "creationdate") for k in r):
+                # Case-respelled duplicate keys: which row is
+                # the supervisor is ambiguous — unknown, never
+                # a blank row reading as dead.
+                return None
             pid = r.get("ProcessId")
             if not _valid_pid(pid):
                 continue
             cmdline = r.get("CommandLine")
+            if type(cmdline) is str and len(cmdline) > 32767:
+                # Beyond the Windows command-line limit: junk
+                # table, unknown — never dead evidence.
+                return None
             if cmdline is not None and type(cmdline) is not str:
                 # Unreadable identity in the table: unknown,
                 # never a blank row reading as dead.
@@ -609,16 +645,57 @@ def _parse_time(text) -> float | None:
 
 
 def _cmdline_tokens(cmdline: str) -> list[str]:
-    """Whitespace tokens with quoted spans kept whole: a checkout
-    under a path with spaces ("C:\\golden swing\\...") split into
-    fragments no regex could reassemble — a foreign copy read as
-    this copy (watchdog never started ours) and ours could read
-    foreign.  Quotes are stripped from the token."""
+    """CommandLineToArgvW tokens: double-quoted spans keep a
+    path with spaces whole and CONCATENATE with adjacent
+    unquoted text ("script"--detach is ONE unopenable token),
+    backslash runs escape a following quote, and single quotes
+    are literal characters (python cannot open 'C:\\...').
+    The old regex split quoted spans from their neighbours and
+    stripped single quotes, reading both ghosts as a live
+    supervisor forever."""
     tokens = []
-    for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'|(\S+)',
-                         cmdline or ""):
-        tokens.append(next(g for g in m.groups()
-                           if g is not None))
+    cur: list[str] = []
+    in_quotes = False
+    started = False
+    i = 0
+    text = cmdline or ""
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            j = i
+            while j < len(text) and text[j] == "\\":
+                j += 1
+            run = j - i
+            if j < len(text) and text[j] == '"':
+                cur.append("\\" * (run // 2))
+                if run % 2:
+                    cur.append('"')
+                else:
+                    in_quotes = not in_quotes
+                started = True
+                i = j + 1
+            else:
+                cur.append("\\" * run)
+                started = True
+                i = j
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            started = True
+            i += 1
+            continue
+        if ch in " \t" and not in_quotes:
+            if started:
+                tokens.append("".join(cur))
+                cur = []
+                started = False
+            i += 1
+            continue
+        cur.append(ch)
+        started = True
+        i += 1
+    if started:
+        tokens.append("".join(cur))
     return tokens
 
 
@@ -674,11 +751,23 @@ def _clean_procs(procs) -> list[dict] | None:
     seen: dict[int, dict] = {}
     for row in procs:
         if type(row) is not dict:
+            if isinstance(row, dict):
+                # A dict subclass claiming supervisor identity
+                # can lie through get() between check and use:
+                # unknown, never skipped-and-dead.
+                return None
             continue
+        if any(type(k) is str and k not in (
+                "pid", "cmdline", "created")
+                and k.casefold() in ("pid", "cmdline", "created")
+                for k in row):
+            return None  # respelled identity keys: ambiguous
         pid = row.get("pid")
         if not _valid_pid(pid):
             continue
         cmdline = row.get("cmdline")
+        if type(cmdline) is str and len(cmdline) > 32767:
+            return None  # beyond Windows cmdline limit: junk
         if cmdline is not None and type(cmdline) is not str:
             # Lying/non-string cmdline is unreadable identity:
             # the whole scan is unknown, never blank-and-dead
@@ -726,7 +815,10 @@ def gs_verdict(procs: list[dict] | None,
         return Verdict(False, "scan FAILED — liveness unknown, "
                               "refusing to start on no evidence")
     pid_file = _clean_pid_file(pid_file)
-    repo = repo or lib.repo_root()
+    if type(repo) is str and repo.strip():
+        repo = Path(repo)
+    if type(repo) not in (Path, PosixPath, WindowsPath):
+        repo = lib.repo_root()
     me = os.getpid()
     foreign = [p for p in procs
                if p["pid"] != me
@@ -810,7 +902,19 @@ def _safe_tick_name(name) -> str:
     tick lock or crash-loop record."""
     import hashlib
 
-    raw = str(name)
+    if type(name) is not str:
+        return "tick_invalid"
+    # A letters-and-spaces respelling of a known system
+    # ("Golden Swing") is the same system: it honored the
+    # sticky kill switch but took a DIFFERENT tick lock and
+    # backoff record, so variant ticks raced a duplicate
+    # start.  Punctuation variants stay distinct systems.
+    if re.fullmatch(r"[^\W\d_]+(?:\s+[^\W\d_]+)*",
+                    name.strip()):
+        norm = re.sub(r"[^a-z0-9]+", "", _arg_norm(name))
+        if norm in ("goldenswing", "devon"):
+            return norm
+    raw = name
     safe = re.sub(r"[^a-z0-9_-]+", "_", raw.lower()) or "tick"
     if safe == raw.lower() and len(safe) <= 64:
         return safe
@@ -829,6 +933,10 @@ def tick_lock(journal_dir: Path, name: str):
     started anything again.  Release deletes only OUR lock
     (token-checked): a lock broken as stale and recreated by
     another tick must survive our exit."""
+    if type(name) is not str or not name.strip() \
+            or len(name) > 4096:
+        yield False  # unreadable lock identity: never start
+        return
     safe = _safe_tick_name(name)
     try:
         if type(journal_dir) is not str and type(journal_dir) \
@@ -925,16 +1033,38 @@ def tick_lock(journal_dir: Path, name: str):
         yield False
         return
     try:
-        os.write(fd, token.encode())
+        _write_all(fd, token.encode())
+    except OSError:
+        # Token never landed (disk full): holding an unnamed
+        # lock would wedge ticks until stale, and the write
+        # error crashed the tick.  Drop our lock, fail closed.
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            lock.unlink()
+        yield False
+        return
+    try:
         yield True
     finally:
         os.close(fd)
-        with contextlib.suppress(OSError):
-            # Capped regular-file read: a lock swapped for a
-            # symlink/FIFO during the tick must neither block
-            # the release nor delete through the link.
-            if _read_regular_capped(lock) == token:
-                lock.unlink()
+        # Release by RENAME, never read-then-unlink: a
+        # competitor lock landing between the token read and
+        # the unlink was deleted by our release and two ticks
+        # held the lock.  Rename moves exactly one file; a
+        # moved file that is not ours is linked back.
+        trash = journal_dir / (
+            f"autostart_{safe}.{os.getpid()}."
+            f"{time.time_ns()}.release")
+        try:
+            os.rename(lock, trash)
+        except OSError:
+            pass
+        else:
+            if _read_regular_capped(trash) != token:
+                with contextlib.suppress(OSError):
+                    os.link(trash, lock)
+            with contextlib.suppress(OSError):
+                trash.unlink()
 
 
 def backoff_wait_s(starts: list[float], now: float) -> float:
@@ -963,6 +1093,18 @@ def backoff_wait_s(starts: list[float], now: float) -> float:
     return max(0.0, wait - (now - max(recent)))
 
 
+def _write_all(fd, data: bytes) -> None:
+    # os.write may land partially (disk full, huge record):
+    # a torn starts/journal record read back as []/truncated
+    # and reset crash-loop backoff mid-loop.
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
 def _load_starts(state: Path) -> list[float]:
     try:
         text = _read_regular_capped(state)
@@ -985,6 +1127,10 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
     # caller must fail closed, or a state path that can never
     # be written (e.g. a non-empty directory) resets backoff
     # every tick and hammers a broken install forever.
+    if type(starts) not in (list, tuple) or len(starts) > 10000:
+        # A lying/huge iterable raised out of the tick or
+        # sorted unbounded junk: unreadable record, fail closed.
+        return False
     tmp = None
     replaced = False
     try:
@@ -1025,7 +1171,7 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                      0o644)
         try:
-            os.write(fd, json.dumps(clean).encode("utf-8"))
+            _write_all(fd, json.dumps(clean).encode("utf-8"))
         finally:
             os.close(fd)
         for attempt in range(12):
@@ -1049,7 +1195,9 @@ def _save_starts(state: Path, starts: list[float]) -> bool:
 def spawn_detached(argv: list[str], cwd: Path,
                    log_path: Path) -> int:
     if type(argv) not in (list, tuple) or not argv \
-            or not all(type(a) is str and a for a in argv):
+            or len(argv) > 1000 \
+            or not all(type(a) is str and a and len(a) <= 32767
+                       and "\x00" not in a for a in argv):
         raise ValueError(f"unreadable argv: {argv!r:.120}")
     argv = list(argv)
     if type(cwd) is not str and type(cwd) not in (
@@ -1116,13 +1264,20 @@ def check_and_start(name: str, alive, argv: list[str],
         # A lying str subclass (strip/casefold flips) slipped
         # past the sticky owner-stop name check below.
         return "unknown"
+    if isinstance(name, str) and len(name) > 4096:
+        return "unknown"
     name = name.strip() if isinstance(name, str) \
         and name.strip() else "System"
     if type(argv) in (list, tuple):
         # Snapshot at entry: argv mutated by the liveness
         # callable / another thread must not flip what spawns.
         argv = list(argv)
-    evidence = " ".join(str(evidence).splitlines())[:2000]
+    if type(evidence) is not str:
+        try:
+            evidence = str(evidence)
+        except Exception:  # noqa: BLE001 - junk evidence
+            evidence = ""
+    evidence = " ".join(evidence[:4000].splitlines())[:2000]
     evidence = evidence.replace("\r", " ").replace("\n", " ")
     if type(journal_dir) is str and journal_dir.strip():
         journal_dir = Path(journal_dir)
@@ -1207,8 +1362,15 @@ def check_and_start(name: str, alive, argv: list[str],
             now = time.time()
         safe = _safe_tick_name(name)
         state = journal_dir / f"autostart_{safe}_starts.json"
-        starts = [t for t in _load_starts(state)
-                  if t <= now + 300]
+        loaded = _load_starts(state)
+        plausible = [t for t in loaded
+                     if t <= time.time() + 300]
+        if plausible and now < max(plausible) - 300:
+            # A past/denormal now filtered every recorded start
+            # as "future" and bypassed crash-loop backoff
+            # entirely.  The record's own clock is the floor.
+            now = max(plausible)
+        starts = [t for t in loaded if t <= now + 300]
         wait = backoff_wait_s(starts, now)
         if wait > 0:
             lib.journal(journal_dir,
@@ -1343,7 +1505,17 @@ def main(argv: list[str] | None = None) -> int:
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--gs", action=_OnceAction, nargs=0, const=True)
     group.add_argument("--devon", action=_OnceAction, nargs=0, const=True)
-    args = ap.parse_args(argv)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        ap.error("argv must be plain strings")
+    if any(t in ("-h", "--help") for t in tokens) \
+            and len(tokens) > 1:
+        # --help swallows the rest: a tick invoked with
+        # --help --gs printed help, exited 0, and Task
+        # Scheduler recorded a successful tick that started
+        # nothing.
+        ap.error("--help takes no other arguments")
+    args = ap.parse_args(tokens)
     repo = lib.repo_root()
     journal_dir = repo / "data"
     if args.gs:

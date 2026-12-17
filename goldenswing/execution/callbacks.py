@@ -123,6 +123,23 @@ def _ascii_token(value, limit: int) -> str | None:
     return text
 
 
+#: Unforgeable snapshot marker (win7b): the old ``True`` marker
+#: could be carried by any flipping alert object, bypassing the
+#: snapshot entirely — claim key and order identity diverged and
+#: a duplicate tap placed twice.
+_SNAPSHOT_TOKEN = object()
+
+
+def _safe_cfg_label(value) -> str:
+    """Bounded config label; an unprintable mutated config value
+    must not crash the refusal that names it (win7b)."""
+    try:
+        text = str(value)
+    except BaseException:  # noqa: BLE001 — label only
+        text = f"<{type(value).__name__}>"
+    return _label(text, 32)
+
+
 def _snapshot_alert(alert):
     """Every alert field read ONCE and exactified (tg6b).
 
@@ -132,7 +149,7 @@ def _snapshot_alert(alert):
     twice.  A non-str alert_id with a flipping __str__ did the
     same.  The snapshot is the only alert the pipeline judges,
     claims, orders and journals.  None = no usable identity."""
-    if getattr(alert, "_gs_snapshot", False) is True:
+    if getattr(alert, "_gs_snapshot", None) is _SNAPSHOT_TOKEN:
         return alert
     if alert is None:
         return None
@@ -166,7 +183,7 @@ def _snapshot_alert(alert):
         factors = {}
     bar_index = _exact_int(read("bar_index"))
     return SimpleNamespace(
-        _gs_snapshot=True,
+        _gs_snapshot=_SNAPSHOT_TOKEN,
         alert_id=alert_id,
         instrument=_ascii_token(read("instrument"), 64) or "",
         mode=_label(read("mode"), 64),
@@ -451,6 +468,33 @@ class ExecutionCallbackHandler:
     def _place_outcome(self, executor: Executor, alert, *,
                        source: str,
                        check_guards: bool) -> tuple[bool, str, bool]:
+        # win7b: a pre-send collaborator raising (account_state /
+        # open_risk / guards / sizing) propagated out of handle()
+        # — the tap got no reply at all. Before place_order is
+        # invoked nothing was sent: honest refusal, claim
+        # released for a retry. After invocation the outcome is
+        # ambiguous: keep the claim, never invite a duplicate.
+        sent = [False]
+        try:
+            return self._place_outcome_inner(
+                executor, alert, source=source,
+                check_guards=check_guards, _sent=sent)
+        except Exception as exc:  # noqa: BLE001 — named refusal
+            label = "EXECUTE" if source == "execute" else "PAPER"
+            if sent[0]:
+                return False, (
+                    f"⛔ {label} outcome unknown "
+                    f"({_safe_exc(exc)}) — the order may have "
+                    "filled; duplicate tap blocked, reconcile "
+                    "the book before re-tapping."), True
+            return self._refuse(
+                alert, label,
+                "placement pipeline failed before any order "
+                f"was sent ({_safe_exc(exc)}) — nothing acted")
+
+    def _place_outcome_inner(self, executor: Executor, alert, *,
+                             source: str, check_guards: bool,
+                             _sent: list) -> tuple[bool, str, bool]:
         label = "EXECUTE" if source == "execute" else "PAPER"
         # One snapshot judges/orders/journals (tg6b); config and
         # collaborators are read once so flipping properties
@@ -472,22 +516,22 @@ class ExecutionCallbackHandler:
         entry, stop = alert.entry_ref, alert.invalidation
         if direction not in (1, -1):
             return self._refuse(alert, label,
-                                "alert direction is not exactly +/-1")
+                                "alert direction is not exactly +/-1", journal=journal)
         if not alert.instrument:
             return self._refuse(alert, label,
-                                "alert carries no instrument")
+                                "alert carries no instrument", journal=journal)
         if entry is None or stop is None or entry <= 0 or stop <= 0:
             return self._refuse(alert, label,
-                                "alert entry/stop not finite positive")
+                                "alert entry/stop not finite positive", journal=journal)
         if (direction == 1 and stop >= entry) or \
                 (direction == -1 and stop <= entry):
             return self._refuse(alert, label,
                                 "alert stop is on the wrong side "
-                                "(no valid stop distance)")
+                                "(no valid stop distance)", journal=journal)
         targets = alert.targets
         if targets is None:
             return self._refuse(alert, label,
-                                "alert targets are not a list")
+                                "alert targets are not a list", journal=journal)
         clean_targets = []
         for t in targets:
             ft = _fin(t)
@@ -495,7 +539,7 @@ class ExecutionCallbackHandler:
                     or (direction == -1 and ft >= entry):
                 return self._refuse(
                     alert, label,
-                    "alert target corrupt or on the wrong side")
+                    "alert target corrupt or on the wrong side", journal=journal)
             clean_targets.append(ft)
         risk_distance = abs(entry - stop)
         acct = executor.account_state()
@@ -506,7 +550,7 @@ class ExecutionCallbackHandler:
             balance, currency = None, ""
         if balance is None or balance <= 0:
             return self._refuse(alert, label,
-                                "account balance not finite positive")
+                                "account balance not finite positive", journal=journal)
         ctx = self._context_for(alert)
         # Config re-validated at use (size5a): risk_pct/fixed_lots
         # mutated after construction (5, "0.01", True, 10**400)
@@ -540,7 +584,7 @@ class ExecutionCallbackHandler:
                 try:
                     journal.log_note(
                         f"EXECUTE: fixed lots "
-                        f"{_label(str(fixed_lots_cfg), 32)} "
+                        f"{_safe_cfg_label(fixed_lots_cfg)} "
                         "ignored — live orders use dynamic sizing",
                         alert_id=alert.alert_id,
                         instrument=alert.instrument,
@@ -551,8 +595,8 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     "risk_pct config unreadable/out of range "
-                    f"({_label(str(risk_pct_cfg), 32)}) "
-                    "— sizing refused")
+                    f"({_safe_cfg_label(risk_pct_cfg)}) "
+                    "— sizing refused", journal=journal)
             result = size_for_risk(
                 balance * risk_pct,
                 float(risk_distance), spec)
@@ -560,14 +604,14 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     _label(getattr(result, "verdict", None), 128)
-                    or "sizing declined")
+                    or "sizing declined", journal=journal)
             lots = _exact_float(getattr(result, "lots", None))
             realized = _exact_float(
                 getattr(result, "realized_risk", None))
             if lots is None or lots <= 0 or realized is None \
                     or realized < 0:
                 return self._refuse(
-                    alert, label, "sizing result unreadable")
+                    alert, label, "sizing result unreadable", journal=journal)
             sizing = SizingResult(lots, realized, "")
         elif fixed_lots_cfg is not None:
             # Fixed-size mode: no risk_pct math. Floor to the volume
@@ -585,8 +629,8 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     "fixed lots / volume spec unreadable "
-                    f"({_label(str(fixed_lots_cfg), 32)}) "
-                    "— sizing refused")
+                    f"({_safe_cfg_label(fixed_lots_cfg)}) "
+                    "— sizing refused", journal=journal)
             vol_min, vol_max, step = spec_vals
             from decimal import ROUND_FLOOR, Decimal
             def _floor_steps(value):
@@ -600,12 +644,12 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     f"fixed lots {fixed} floors below the "
-                    f"broker minimum {vol_min}")
+                    f"broker minimum {vol_min}", journal=journal)
             risk_money = _exact_float(
                 spec.money_for_move(risk_distance, lots))
             if risk_money is None or risk_money < 0:
                 return self._refuse(
-                    alert, label, "fixed-lots risk unreadable")
+                    alert, label, "fixed-lots risk unreadable", journal=journal)
             sizing = SizingResult(lots, risk_money, "")
         else:
             # Sizing is the risk rule alone (survey 1.7-remainder):
@@ -614,8 +658,8 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     "risk_pct config unreadable/out of range "
-                    f"({_label(str(risk_pct_cfg), 32)}) "
-                    "— sizing refused")
+                    f"({_safe_cfg_label(risk_pct_cfg)}) "
+                    "— sizing refused", journal=journal)
             sizing = size_position(balance=balance,
                                    risk_pct=risk_pct,
                                    entry=entry, stop=stop,
@@ -624,14 +668,14 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     _label(getattr(sizing, "reason", None), 256)
-                    or "sizing declined")
+                    or "sizing declined", journal=journal)
             lots = _exact_float(getattr(sizing, "lots", None))
             risk_money = _exact_float(
                 getattr(sizing, "risk_money", None))
             if lots is None or lots <= 0 or risk_money is None \
                     or risk_money < 0:
                 return self._refuse(
-                    alert, label, "sizing result unreadable")
+                    alert, label, "sizing result unreadable", journal=journal)
             sizing = SizingResult(lots, risk_money, "")
         if magic is None or not 0 <= magic <= 2 ** 31 - 1:
             # Mutated magic (True / 10**30 / lying int) refuses
@@ -639,7 +683,7 @@ class ExecutionCallbackHandler:
             return self._refuse(
                 alert, label,
                 "magic config unreadable/out of range — "
-                "order refused")
+                "order refused", journal=journal)
         if check_guards:
             # Guard inputs exact (tg6b): a positions list stored
             # 10 claiming len 0 once passed max_positions, and
@@ -653,7 +697,7 @@ class ExecutionCallbackHandler:
                 raw_risk = ()
             if len(raw_risk) != 2:
                 return self._refuse(
-                    alert, label, "open-risk read unreadable")
+                    alert, label, "open-risk read unreadable", journal=journal)
             open_risk = _exact_float(raw_risk[0])
             unstopped = _exact_int(raw_risk[1])
             raw_positions = executor.positions()
@@ -671,7 +715,7 @@ class ExecutionCallbackHandler:
                     or open_count is None:
                 return self._refuse(
                     alert, label,
-                    "open book read unreadable — guard refused")
+                    "open book read unreadable — guard refused", journal=journal)
             decision = guards.check_new_trade(
                 balance=balance, open_risk_money=open_risk,
                 new_risk_money=sizing.risk_money,
@@ -681,7 +725,7 @@ class ExecutionCallbackHandler:
                 return self._refuse(
                     alert, label,
                     _label(getattr(decision, "reason", None), 256)
-                    or "guard refused")
+                    or "guard refused", journal=journal)
         request = OrderRequest(
             symbol=alert.instrument, direction=direction,
             volume=sizing.lots, stop_loss=stop,
@@ -696,6 +740,7 @@ class ExecutionCallbackHandler:
         # explicit ok=False releases the claim for a retry; every
         # other shape keeps it, so a re-tap can never place a
         # second order on top of a fill nobody recorded.
+        _sent[0] = True
         try:
             result = executor.place_order(request)
         except BaseException as exc:  # noqa: BLE001 — ambiguous outcome
@@ -719,7 +764,7 @@ class ExecutionCallbackHandler:
         if ok is False:
             return self._refuse(
                 alert, label,
-                f"executor refused: {message}")
+                f"executor refused: {message}", journal=journal)
         if ok is not True:
             return False, (
                 f"⛔ {label} {alert.instrument} outcome unknown "
@@ -753,7 +798,8 @@ class ExecutionCallbackHandler:
                      "duplicate tap blocked.")
         return True, text, True
 
-    def _refuse(self, alert, label: str, reason: str):
+    def _refuse(self, alert, label: str, reason: str,
+                journal=None):
         """(ok, text, keep_claim): a refusal before any broker
         send releases the claim — a retry may still trade.
         Reason is one redacted bounded line (tg6b): an executor
@@ -762,12 +808,18 @@ class ExecutionCallbackHandler:
         reason = _redact_text(_label(reason, 512)) \
             or "refused"
         instrument = alert.instrument if alert else "alert"
+        # win7b: the snapshot journal, never a re-read of
+        # self.journal (a flipping property crashed the refusal
+        # path); a journal dying with BaseException must not
+        # turn a decided refusal into a crash either.
         try:
-            self.journal.log_note(
+            note_journal = journal if journal is not None \
+                else self.journal
+            note_journal.log_note(
                 f"{label} refused: {reason}",
                 alert_id=alert.alert_id if alert else "",
                 instrument=instrument, action=label.lower())
-        except Exception:  # noqa: BLE001,S110 — refusal returns
+        except BaseException:  # noqa: BLE001,S110 — refusal returns
             pass
         return False, (f"⛔ {label} {instrument} refused "
                        f"— {reason}"), False

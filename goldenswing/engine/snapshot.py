@@ -27,9 +27,11 @@ import threading
 from pathlib import Path
 
 from ..state_io import (
+    MAX_STATE_BYTES,
     atomic_write_json,
     canonical_lock_key,
     loads_state_json,
+    read_state_bytes,
     read_state_text,
     replace_with_retry,
     safe_tmp_prefix,
@@ -43,14 +45,25 @@ PAGE_SIZE = 4096
 
 def page_hash(index: int, page_bytes: bytes) -> bytes:
     """leaf_i = H(page_index || page_bytes).  No watermark in the leaf."""
-    return hashlib.sha256(index.to_bytes(8, "big") + page_bytes).digest()
+    if isinstance(index, bool) or not isinstance(index, int) \
+            or not 0 <= index < 2 ** 64:
+        raise ValueError(f"page index must be an int in [0, 2**64): "
+                         f"{index!r}")
+    if not isinstance(page_bytes, (bytes, bytearray, memoryview)):
+        raise TypeError("page_bytes must be bytes")
+    return hashlib.sha256(
+        index.to_bytes(8, "big") + bytes(page_bytes)).digest()
 
 
 def merkle_root(leaves: list[bytes]) -> bytes:
     """Merkle root over page hashes.  Empty tree -> 32 zero bytes."""
+    if not isinstance(leaves, (list, tuple)) or any(
+            not isinstance(leaf, (bytes, bytearray))
+            or len(leaf) != 32 for leaf in leaves):
+        raise ValueError("merkle leaves must be 32-byte hashes")
     if not leaves:
         return b"\x00" * 32
-    level = list(leaves)
+    level = [bytes(leaf) for leaf in leaves]
     while len(level) > 1:
         nxt: list[bytes] = []
         for i in range(0, len(level), 2):
@@ -63,8 +76,15 @@ def merkle_root(leaves: list[bytes]) -> bytes:
 
 def snapshot_root(merkle: bytes, watermark: int, chain_n: bytes) -> bytes:
     """snapshot_root = H(merkle_root || watermark || chain_N)."""
+    watermark = _valid_watermark(watermark)
+    if not isinstance(merkle, (bytes, bytearray)) \
+            or len(merkle) != 32 \
+            or not isinstance(chain_n, (bytes, bytearray)) \
+            or len(chain_n) != 32:
+        raise ValueError("merkle root and chain_n must be 32 bytes")
     return hashlib.sha256(
-        merkle + int(watermark).to_bytes(8, "big") + bytes(chain_n)).digest()
+        bytes(merkle) + watermark.to_bytes(8, "big")
+        + bytes(chain_n)).digest()
 
 
 def atomic_write(path: str | Path, data: bytes) -> None:
@@ -78,6 +98,12 @@ def atomic_write(path: str | Path, data: bytes) -> None:
     and a held-open tmp refuses truncation on Windows), and
     the replace retries a transiently-open destination.
     """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"snapshot data must be bytes, got {type(data).__name__}")
+    if len(data) > MAX_STATE_BYTES:
+        raise ValueError(
+            f"snapshot data oversized (> {MAX_STATE_BYTES} bytes)")
     path = validate_state_path(path, what="snapshot path")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=safe_tmp_prefix(path.name),
@@ -121,6 +147,12 @@ def build_snapshot(pages: list[bytes], watermark: int,
     if not isinstance(pages, (list, tuple)) or any(
             not isinstance(pg, (bytes, bytearray)) for pg in pages):
         raise TypeError("pages must be a list of bytes")
+    if len(pages) > 1_000_000 or any(
+            len(pg) != PAGE_SIZE for pg in pages):
+        # page_size in the meta lied (win7c): short/huge pages
+        # built and verified as if they were 4 KiB pages.
+        raise ValueError(
+            f"pages must be at most 1000000 pages of {PAGE_SIZE} bytes")
     pages = [bytes(pg) for pg in pages]
     leaves = [page_hash(i, p) for i, p in enumerate(pages)]
     merkle = merkle_root(leaves)
@@ -156,7 +188,8 @@ def verify_snapshot(meta: dict, pages: list[bytes]) -> bool:
             return False
         leaves: list[bytes] = []
         for i, page in enumerate(pages):
-            if not isinstance(page, (bytes, bytearray)):
+            if not isinstance(page, (bytes, bytearray)) \
+                    or len(page) != PAGE_SIZE:
                 return False
             h = page_hash(i, bytes(page))
             if h.hex() != hashes[i]:
@@ -205,6 +238,17 @@ class SnapshotStore:
         self.manifest_path = self.dir / "manifest.json"
         self._lock = _store_lock(self.dir)
 
+    def _assert_not_swapped(self) -> None:
+        """Dir swapped for a symlink/non-dir after construction
+        (win7c): cleanup_orphans deleted *.tmp in the victim
+        directory and writes landed there.  Construction
+        refused a symlinked dir; every op must re-check."""
+        if self.dir.is_symlink() or (
+                os.path.lexists(self.dir) and not self.dir.is_dir()):
+            raise OSError(
+                f"snapshot store dir swapped for a symlink/non-dir: "
+                f"{self.dir}")
+
     # ---------------------------------------------------------- manifest
     @staticmethod
     def _validate_manifest(manifest) -> dict:
@@ -216,6 +260,14 @@ class SnapshotStore:
             raise ValueError(  # noqa: TRY004 - corrupt file
                 "snapshot manifest corrupt: not a manifest "
                 "object with list snapshots/cold_ranges")
+        if len(manifest.get("snapshots", [])) > 10000 \
+                or len(manifest.get("cold_ranges", [])) > 10000:
+            raise ValueError(
+                "snapshot manifest corrupt: absurd entry count")
+        if any(not isinstance(entry, dict)
+               for entry in manifest.get("cold_ranges", [])):
+            raise ValueError(
+                "snapshot manifest corrupt: bad cold_range entry")
         seen_watermarks = set()
         seen_paths = set()
         for snap in manifest.get("snapshots", []):
@@ -231,12 +283,28 @@ class SnapshotStore:
                 raise ValueError(
                     "snapshot manifest corrupt: bad "
                     "watermark/path") from exc
+            for field in ("snapshot_root", "chain_n"):
+                value = snap.get(field)
+                if value is not None and (
+                        not isinstance(value, str)
+                        or len(value) != 64
+                        or any(c not in "0123456789abcdefABCDEF"
+                               for c in value)):
+                    raise ValueError(
+                        "snapshot manifest corrupt: bad "
+                        f"{field} in snapshot entry")
             # Duplicate watermark/path entries (win6c): load
             # took the first, retention kept both, and which
             # snapshot a watermark meant was spelling order.
-            folded = canonical_lock_key(snap["path"]) \
-                if os.path.isabs(snap["path"]) else \
-                snap["path"].casefold()
+            # Respelled relative paths (win7c: "./x" vs "x",
+            # NFC vs NFD) bypassed the casefold-only check;
+            # canonicalize every spelling the same way.
+            try:
+                folded = canonical_lock_key(snap["path"])
+            except OSError as exc:
+                raise ValueError(
+                    "snapshot manifest corrupt: bad snapshot "
+                    "path") from exc
             if snap["watermark"] in seen_watermarks \
                     or folded in seen_paths:
                 raise ValueError(
@@ -249,6 +317,7 @@ class SnapshotStore:
         return manifest
 
     def read_manifest(self) -> dict:
+        self._assert_not_swapped()
         with self._lock:
             if not os.path.lexists(self.manifest_path):
                 return {"snapshots": [], "cold_ranges": []}
@@ -267,6 +336,7 @@ class SnapshotStore:
         # manifest written whole read back as corruption and
         # retention history was gone either way.
         manifest = self._validate_manifest(dict(manifest))
+        self._assert_not_swapped()
         with self._lock:
             # Strict JSON seam (win5c): bare json.dumps wrote
             # NaN tokens strict readers reject.
@@ -293,6 +363,15 @@ class SnapshotStore:
             # the very copy retention existed to keep.
             manifest = self.read_manifest()
             snap_path = self.dir / f"snapshot-{watermark}.json"
+            # Torn flip (win7c): overwriting the retained
+            # snapshot file, then failing the manifest flip,
+            # left the old manifest pointing at new meta —
+            # the retained copy destroyed by a failed write.
+            # Keep the old bytes and restore them on failure.
+            backup = None
+            if os.path.lexists(snap_path) \
+                    and stat.S_ISREG(snap_path.lstat().st_mode):
+                backup = read_state_bytes(snap_path)
             atomic_write_json(snap_path, meta, sort_keys=True)
             snaps = [s for s in manifest.get("snapshots", [])
                      if s["watermark"] != watermark]
@@ -303,7 +382,17 @@ class SnapshotStore:
             # Retain at most N and N_prev, newest first.
             snaps.sort(key=lambda s: s["watermark"], reverse=True)
             manifest["snapshots"] = snaps[:2]
-            self.write_manifest(manifest)
+            try:
+                self.write_manifest(manifest)
+            except BaseException:
+                try:
+                    if backup is None:
+                        snap_path.unlink(missing_ok=True)
+                    else:
+                        atomic_write(snap_path, backup)
+                except OSError:
+                    pass
+                raise
             return manifest
 
     def load_snapshot(self, watermark: int) -> dict | None:
@@ -325,7 +414,15 @@ class SnapshotStore:
                     raise ValueError(
                         "snapshot manifest corrupt: snapshot "
                         "path escapes the store directory")
-                meta = loads_state_json(read_state_text(resolved))
+                try:
+                    meta = loads_state_json(
+                        read_state_text(resolved))
+                except Exception as exc:
+                    # FIFO/dangling/dir meta raised bare OSError
+                    # past ValueError handlers (win7c).
+                    raise ValueError(
+                        f"snapshot corrupt: meta unreadable "
+                        f"({exc})") from exc
                 if not isinstance(meta, dict) \
                         or meta.get("watermark") != watermark \
                         or meta.get("snapshot_root") != snap.get(
@@ -371,8 +468,12 @@ class SnapshotStore:
                     pass
             referenced.add(canonical_lock_key(self.manifest_path))
             removed: list[str] = []
-            for suffix in (".tmp", ".part", ".shadow"):
-                for path in self.dir.glob(f"*{suffix}"):
+            # Case-insensitive suffix (win7c): an orphan
+            # "stale.TMP" survived cleanup on POSIX while the
+            # same name is an orphan temp on Windows.
+            for path in self.dir.iterdir():
+                if path.name.casefold().endswith(
+                        (".tmp", ".part", ".shadow")):
                     try:
                         # Skip dirs/FIFOs/devices (win5c): a
                         # directory named x.tmp crashed cleanup

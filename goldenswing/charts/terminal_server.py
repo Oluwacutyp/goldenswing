@@ -1413,18 +1413,28 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
     the engine process. Excess connections close at once."""
     daemon_threads = True
     request_queue_size = 64
-    _slots = BoundedSemaphore(32)
+
+    def __init__(self, *args, **kwargs):
+        # win7b: per-instance slots — the class attribute was
+        # shared by every terminal in the process, so saturating
+        # one starved all the others.
+        self._slots = BoundedSemaphore(32)
+        super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
             try:
                 request.close()
-            except Exception:  # noqa: BLE001, S110
+            except BaseException:  # noqa: BLE001, S110
+                # A close dying with BaseException must not kill
+                # the serve loop (win7b).
                 pass
             return
         try:
             super().process_request(request, client_address)
-        except Exception:
+        except BaseException:
+            # win7b: BaseException leaked the slot; 32 leaks and
+            # the terminal refuses every connection for life.
             self._slots.release()
             raise
 
@@ -1491,6 +1501,10 @@ class TerminalServer:
         self.port = self._httpd.server_address[1]
         self._thread: Thread | None = None
         self._closed = False
+        # win7b: True only once serve_forever is actually running
+        # on _thread — shutdown() on a never-started serve blocks
+        # forever.
+        self._serving = False
         # win6b: concurrent start()/stop() raced check-then-act
         # and spawned two serve_forever threads on one socket.
         self._lifecycle_lock = Lock()
@@ -1514,6 +1528,25 @@ class TerminalServer:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def _close_httpd_locked(self) -> None:
+        """Shut the current httpd down completely, whatever dies.
+
+        win7b: shutdown() raising left the socket unclosed and
+        the thread reference set, so restart rebound against a
+        live socket; shutdown() on a serve that never started
+        blocked forever holding the lifecycle lock."""
+        thread, self._thread = self._thread, None
+        serving, self._serving = self._serving, False
+        if serving and thread is not None and thread.is_alive():
+            try:
+                self._httpd.shutdown()
+            except BaseException:  # noqa: BLE001,S110 — close regardless
+                pass
+        try:
+            self._httpd.server_close()
+        except BaseException:  # noqa: BLE001,S110 — lifecycle completes
+            pass
+
     def start(self) -> str:
         """Start serving in a daemon thread; idempotent.
 
@@ -1524,23 +1557,34 @@ class TerminalServer:
         with self._lifecycle_lock:
             if self.running:
                 return self.url
-            if self._closed:
+            if self._closed or self._thread is not None:
+                # Stopped, failed-start, or serve thread died on
+                # its own: close the old socket and rebind rather
+                # than serving on a half-dead httpd whose shutdown
+                # flag may already be set.
+                self._close_httpd_locked()
                 self._httpd = self._bind()
                 self.port = self._httpd.server_address[1]
                 self._closed = False
-            self._thread = Thread(
+            thread = Thread(
                 target=self._httpd.serve_forever,
                 kwargs={"poll_interval": 0.25}, daemon=True)
-            self._thread.start()
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                # win7b: a thread that never started must not
+                # wedge stop() in shutdown() forever.
+                self._thread = None
+                self._serving = False
+                raise
+            self._serving = True
             return self.url
 
     def stop(self) -> None:
         """Stop serving; safe to call when never started, twice."""
         with self._lifecycle_lock:
-            if self._closed:
+            if self._closed and self._thread is None:
                 return
             self._closed = True
-            if self._thread is not None:
-                self._httpd.shutdown()
-                self._thread = None
-            self._httpd.server_close()
+            self._close_httpd_locked()

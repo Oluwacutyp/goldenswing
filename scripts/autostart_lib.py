@@ -431,7 +431,8 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
     the shared t3.small must never block supervisor startup or
     a watchdog tick forever.  Timeout reads as a failed call
     (rc 124), which callers already handle as unknown/failed."""
-    if type(script) is not str or "\x00" in script:
+    if type(script) is not str or "\x00" in script \
+            or len(script) > 30000:
         return subprocess.CompletedProcess(
             ["powershell"], 127, stdout="",
             stderr="powershell script unreadable")
@@ -511,7 +512,13 @@ def append_regular(path: Path, text: str) -> bool:
                 # A hardlinked log is its victim's other name:
                 # appending writes through into that file.
                 return False
-            os.write(fd, text.encode("utf-8", "replace"))
+            data = memoryview(text.encode("utf-8", "replace"))
+            while data:
+                # Partial write tore the journal record.
+                written = os.write(fd, data)
+                if written <= 0:
+                    return False
+                data = data[written:]
         finally:
             os.close(fd)
         return True
@@ -535,8 +542,13 @@ def journal(journal_dir: Path, text: str) -> None:
         # One decision, one line: embedded newlines in evidence
         # (cmdlines, stderr) must not forge journal entries;
         # ANSI/bidi format chars must not forge them visually.
+        if type(text) is not str:
+            try:
+                text = str(text)
+            except Exception:  # noqa: BLE001 - junk journal text
+                text = ""
         line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "",
-                      str(text))
+                      text[:4000])
         line = re.sub(r"\x1b.", "", line)
         line = "".join(
             ch if unicodedata.category(ch) != "Cf" else " "
@@ -567,7 +579,11 @@ def _result_text(res, attr: str) -> str:
     except Exception:  # noqa: BLE001 - unreadable result
         return ""
     if type(value) is bytes:
+        if len(value) > 64_000_000:
+            return ""  # unreadable, never decode unbounded junk
         value = value.decode("utf-8-sig", errors="replace")
+    if type(value) is str and len(value) > 64_000_000:
+        return ""
     if type(value) is not str:
         return ""
     # str.strip() does not remove a BOM.
@@ -851,6 +867,22 @@ def _ghost_reason(spec) -> str | None:
     # after register and then never starts anything.
     if rest not in (["--gs"], ["--devon"]):
         return f"unreadable arguments {spec.arguments!r:.80}"
+    if (spec.name == "GoldenSwing" and rest != ["--gs"]) or \
+            (spec.name == "Devon" and rest != ["--devon"]):
+        # A GoldenSwing task running the Devon watchdog (or
+        # vice versa) verifies string-perfect while the named
+        # system never starts.
+        return (f"task {spec.name} runs {rest[0]} watchdog: "
+                f"{spec.arguments!r:.80}")
+    py_base = re.split(r"[\\/]", str(spec.python))[-1].lower()
+    if not re.fullmatch(
+            r"(?:pythonw?|pyw?|pypyw?)"
+            r"(?:\d+(?:\.\d+)?(?:td|t|_d|d)?|_d)?(?:\.exe)?",
+            py_base):
+        # cmd.exe/notepad.exe are real MZ executables that
+        # cannot run the watchdog script as python: existence
+        # + MZ is not runnability.
+        return f"python {spec.python} is not a python interpreter"
     if re.split(r"[\\/]", script)[-1] != "autostart_watchdog.py":
         return f"arguments script is not the watchdog: {script}"
     for label, path, want_dir in (
@@ -1009,7 +1041,11 @@ def _value_opted_out(value) -> bool:
     # Only a recognized enable spelling installs: an owner who
     # wrote "none"/"never"/"stop" (or any junk) meant off, and
     # reading unknown values as ON installed against that stop.
-    return str(value).strip().lower() not in OPT_IN_VALUES
+    norm = "".join(
+        ch for ch in unicodedata.normalize(
+            "NFKC", str(value)).strip().lower()
+        if unicodedata.category(ch) != "Cf")
+    return norm not in OPT_IN_VALUES
 
 
 def opted_out(env: dict | None = None) -> bool:
@@ -1032,10 +1068,15 @@ def opted_out(env: dict | None = None) -> bool:
             key_text = key.decode("utf-8", errors="replace")
         elif type(key) is str:
             key_text = key
+        elif isinstance(key, str):
+            # A str-subclass key can lie about its spelling:
+            # unreadable env, fail closed (owner stop wins).
+            return True
         else:
             continue
         norm = "".join(
-            ch for ch in key_text.strip().casefold()
+            ch for ch in unicodedata.normalize(
+                "NFKC", key_text).strip().casefold()
             if unicodedata.category(ch) != "Cf")
         if norm == "gs_autostart_self_install":
             try:

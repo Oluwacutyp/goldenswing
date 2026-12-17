@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PosixPath, WindowsPath
@@ -150,7 +152,12 @@ def _append_regular(path, text: str) -> bool:
                 # A hardlinked outbox is its victim's other
                 # name: appending writes through into it.
                 return False
-            os.write(fd, text.encode("utf-8", "replace"))
+            data = memoryview(text.encode("utf-8", "replace"))
+            while data:
+                written = os.write(fd, data)
+                if written <= 0:
+                    return False
+                data = data[written:]
         finally:
             os.close(fd)
         return True
@@ -186,7 +193,13 @@ def _write_regular(path, text: str) -> bool:
                     or info.st_nlink > 1:
                 return False
             os.ftruncate(fd, 0)
-            os.write(fd, text.encode("utf-8", "replace"))
+            data = memoryview(text.encode("utf-8", "replace"))
+            while data:
+                # Partial write tore the armed marker.
+                written = os.write(fd, data)
+                if written <= 0:
+                    return False
+                data = data[written:]
         finally:
             os.close(fd)
         return True
@@ -266,8 +279,24 @@ class FeedWatchdog:
     def cfg(self, value) -> None:
         # A mutated junk cfg must not crash the loop it watches
         # (attribute access on a string raised in note_bar).
-        self._cfg = (value if isinstance(value, WatchdogConfig)
-                     else WatchdogConfig())
+        # A subclass is snapshotted into an exact config read
+        # once: a lying getter flipping timeframe_seconds
+        # between validation and use smuggled a huge staleness
+        # limit past every check.
+        if type(value) is WatchdogConfig:
+            self._cfg = value
+        elif isinstance(value, WatchdogConfig):
+            try:
+                self._cfg = WatchdogConfig(
+                    staleness_bars=value.staleness_bars,
+                    timeframe_seconds=value.timeframe_seconds,
+                    heartbeat_path=value.heartbeat_path,
+                    heartbeat_stale_s=value.heartbeat_stale_s,
+                    deadman_outbox=value.deadman_outbox)
+            except Exception:  # noqa: BLE001 - junk cfg
+                self._cfg = WatchdogConfig()
+        else:
+            self._cfg = WatchdogConfig()
 
     # ------------------------------------------------------------ bars
     def note_bar(self, bar_time: datetime) -> None:
@@ -440,8 +469,14 @@ class FeedWatchdog:
         except OSError:
             pass  # a stuck marker reads as unclean death, loud
         # the "dying" alert: silence must always mean something
-        self._alert(f"RUNNER STOPPED ({reason}) — this is the clean-"
-                    f"shutdown notice.  If you didn't stop it, investigate.")
+        if type(reason) is not str:
+            try:
+                reason = str(reason)
+            except Exception:  # noqa: BLE001 - junk reason
+                reason = "clean shutdown"
+        self._alert(f"RUNNER STOPPED ({reason[:200]}) — this is "
+                    f"the clean-shutdown notice.  If you didn't "
+                    f"stop it, investigate.")
 
     def check_previous_death(self) -> bool:
         """True if the previous loop died without disarming.  Call on
@@ -462,7 +497,20 @@ class FeedWatchdog:
 
     # ------------------------------------------------------------ internals
     def _alert(self, text: str) -> None:
-        text = " ".join(str(text).splitlines())[:1000]
+        if type(text) is not str:
+            try:
+                text = str(text)
+            except Exception:  # noqa: BLE001 - junk alert
+                text = ""
+        # Marker/evidence text carried ANSI/Cf into the outbox
+        # and console, forging alert lines visually.
+        text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "",
+                      text[:4000])
+        text = re.sub(r"\x1b.", "", text)
+        text = "".join(
+            ch if unicodedata.category(ch) != "Cf" else " "
+            for ch in text)
+        text = " ".join(text.splitlines())[:1000]
         if self.on_alert is not None:
             try:
                 self.on_alert(text)

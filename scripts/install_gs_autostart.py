@@ -97,15 +97,20 @@ def install() -> int:
         print("GS_AUTOSTART_SELF_INSTALL opt-out overridden "
               "by explicit install")
     results = lib.self_install(journal_dir, force=True)
-    if type(results) is not dict or not results:
+    # Exact shape only: a partial/forged result dict
+    # ({"GoldenSwing": "present"}, banana states, or
+    # skipped-nonwindows on Windows) read as a healthy
+    # install while a system was never provisioned.
+    if type(results) is not dict or set(results) != {
+            "GoldenSwing", "Devon"} or any(
+            type(state) is not str or state not in (
+                "present", "installed", "repaired",
+                "skipped-absent", "failed")
+            for state in results.values()):
         print("self-install returned no verifiable results",
               file=sys.stderr)
         return 1
     for name, state in results.items():
-        if type(name) is not str or type(state) is not str:
-            print("self-install returned forged results",
-                  file=sys.stderr)
-            return 1
         print(f"{name}: {state}")
     return 1 if "failed" in results.values() else 0
 
